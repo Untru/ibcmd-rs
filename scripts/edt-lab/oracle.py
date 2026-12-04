@@ -1697,6 +1697,8 @@ def parser():
 
 def main() -> int:
     args = parser().parse_args()
+    print('Installed EDT/native source I/O is disabled; use ibcmd-rs and frozen references.', file=sys.stderr)
+    return 1
     args.native = args.native.absolute()
     args.run = args.run.absolute()
     created = False

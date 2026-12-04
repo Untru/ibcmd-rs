@@ -687,6 +687,8 @@ def run_case(root, cache, native, reader, profile, case, before, target, before_
     common = ['--db-path=' + str(base), '--data=' + str(cache)]
 
     def invoke(label, argv, own=False, accepted=(0,)):
+        if not own and any(str(arg).lower() in ('import', 'export', 'load', 'save') for arg in argv[1:]):
+            raise RuntimeError('Native source I/O is disabled; only ibcmd-rs may import/export sources')
         reserve(root)
         start = time.monotonic()
         run_env=env.copy()
@@ -835,6 +837,8 @@ def main():
     parser.add_argument('--case', action='append', choices=sorted({case for case, *_ in CASES} | set(FIRST_CASES) | {RETAINED_BODY_CASE} | set(REGISTRY_CASES) | set(REGISTRY_ONLY_CASES) | set(RETAINED_DESCRIPTORS)), help='run only these isolated cases (repeatable); default is the complete selected matrix')
     parser.add_argument('--profile', action='append', choices=PROFILES, help='select one or both exact profiles; default is both')
     args = parser.parse_args()
+    if args.execute:
+        parser.error('Native source import/export is disabled: replay frozen stages and references using ibcmd-rs only.')
     lab = args.lab_root.resolve(strict=True)
     assert os.name == 'nt' and lab.drive.upper() == 'F:' and lab.is_dir()
     controls = args.controls.resolve(strict=True)

@@ -1,8 +1,9 @@
-"""Compare native and platform-free CommonForm generations on compact File controls.
+"""Replay frozen historical CommonForm references using only ibcmd-rs.
 
-The default only verifies the frozen inputs. Executing creates new disposable
-bases and immutable evidence under the F lab root, including an own import
-and a byte-identical copy of each native stage for the candidate.
+The default only verifies frozen inputs and the actual candidate identity.
+Executing creates disposable File copies under F and uses the candidate for
+every source import/export and apply. Historical native stages/postimages
+are read-only. New edits are own roundtrips, not new native measurements.
 """
 
 import argparse
@@ -122,9 +123,9 @@ def frozen_controls(lab):
 
 
 def disk_preflight(lab, plans):
-    # Four directed stages retain the two candidate bases and their write
-    # backups plus native base, exports, complete reader snapshots and logs.
-    # Only one fresh ~1 GiB native work cache is live at a time.
+    # Keep the three independent forward/inverse candidate bases, historical
+    # stage/applied copies, write backups, exports, complete snapshots, logs
+    # and own work dirs. No native platform process or cache is created.
     retained = 0
     for _, _, folder, _ in plans:
         db = (folder / 'applied.1CD').stat().st_size
@@ -133,9 +134,26 @@ def disk_preflight(lab, plans):
         retained += 40 * db + 20 * rows + 20 * source + 32 * MIB
     estimated = retained + 2 * GIB
     free = shutil.disk_usage(lab).free
-    return {'retained_allowance_bytes': retained, 'native_cache_allowance_bytes': 2 * GIB,
+    return {'retained_allowance_bytes': retained, 'own_work_allowance_bytes': 2 * GIB,
             'estimated_peak_bytes': estimated, 'free_bytes': free, 'reserve_bytes': 15 * GIB,
             'eligible': free >= 15 * GIB + estimated}
+
+
+def frozen_readback(lab, profile, mode, folder, entry):
+    root = lab / 'common-form-final-readback-7f188296'
+    manifest = root / 'manifest.json'
+    assert HARNESS.sha(manifest) == 'f773fb788c764d8a39fad456ba8ec42a39a55d6e1d7bdd0bbf5a3794e81076bd'
+    case = next(row for row in json.loads(manifest.read_bytes())['cases']
+                if (row['profile'], row['mode']) == (profile, mode))
+    assert case['exact']
+    native_step = next(step for step in case['steps'] if step['kind'] == 'native')
+    assert native_step['exit'] == 0 and native_step['source_sha256'] == entry['applied_sha256']
+    control = root / folder.parents[1].name
+    reference = control / 'native/xml'
+    assert HARNESS.tree(reference) == HARNESS.tree(control / 'own/xml')
+    assert len(HARNESS.tree(reference)) == case['files']
+    assert HARNESS.sha(folder / 'staged.1CD') == entry['staged_sha256']
+    return reference
 
 
 def main():
@@ -146,8 +164,6 @@ def main():
     parser.add_argument('--commit', required=True)
     parser.add_argument('--reader', required=True, type=Path)
     parser.add_argument('--reader-sha256', required=True)
-    parser.add_argument('--native27', required=True, type=Path)
-    parser.add_argument('--native85', required=True, type=Path)
     parser.add_argument('--profile', action='append', choices=tuple(CONTROLS))
     parser.add_argument('--mode', action='append', choices=('composition', 'presentation'))
     parser.add_argument('--execute', action='store_true')
@@ -157,29 +173,27 @@ def main():
     candidate, reader = (path.resolve(strict=True) for path in (args.candidate, args.reader))
     assert HARNESS.sha(candidate) == args.candidate_sha256.lower()
     assert HARNESS.sha(reader) == args.reader_sha256.lower()
-    binaries = dict(zip(CONTROLS, (args.native27.resolve(strict=True), args.native85.resolve(strict=True))))
-    plans = [plan for plan in frozen_controls(lab) if (not args.profile or plan[0] in args.profile) and (not args.mode or plan[1] in args.mode)]
-    assert plans
-    for profile, _, _, entry in plans:
-        assert HARNESS.sha(binaries[profile]) == entry['native_sha256']
-    disk = disk_preflight(lab, plans)
-    if not args.execute:
-        print(f'Validated {len(plans)} immutable native preimages; no writes')
-        print(json.dumps(disk))
-        return
-    HARNESS.reserve(lab)
-    assert disk['eligible'], 'F reserve plus retained compact case and fresh native cache allowance insufficient'
     own_env = dict(os.environ, PATH='', LANG='en_US.UTF-8')
     for key in list(own_env):
         if key.upper().startswith(('IBCMD_', 'V8', 'ONEC', 'JAVA_', 'JDK_', 'EDT_')):
             del own_env[key]
     info = json.loads(subprocess.check_output([str(candidate), 'build-info'], env=own_env, timeout=30))
-    assert info.get('commit') == args.commit and info.get('dirty') is False
-    run = lab / ('native-existing-common-form-' + uuid.uuid4().hex)
+    assert info.get('package') == 'ibcmd-rs' and info.get('commit') == args.commit and info.get('dirty') is False
+    plans = [plan for plan in frozen_controls(lab)
+             if (not args.profile or plan[0] in args.profile) and (not args.mode or plan[1] in args.mode)]
+    assert plans
+    references = {(p, m): frozen_readback(lab, p, m, f, e) for p, m, f, e in plans}
+    disk = disk_preflight(lab, plans)
+    if not args.execute:
+        print(f'Validated {len(plans)} frozen native stages, postimages and historical readbacks; no writes')
+        print(json.dumps(disk))
+        return
+    assert disk['eligible'], 'F reserve plus retained compact case allowance insufficient'
+    run = lab / ('own-existing-common-form-' + uuid.uuid4().hex)
     run.mkdir()
-    receipt = {'candidate': info, 'candidate_sha256': HARNESS.sha(candidate), 'reader_sha256': HARNESS.sha(reader),
-               'driver_sha256': HARNESS.sha(Path(__file__).resolve()), 'preflight': disk,
-               'retained_evidence': 'compact disposable bases, backups, immutable source/export trees and complete snapshots; per-case native work cache is temporary',
+    receipt = {'candidate': info, 'candidate_sha256': HARNESS.sha(candidate),
+               'reader_sha256': HARNESS.sha(reader), 'driver_sha256': HARNESS.sha(Path(__file__).resolve()),
+               'preflight': disk, 'native_processes': 0, 'scope': 'frozen native initial-stage replay and own-only existing source roundtrips',
                'cases': []}
     manifest = run / 'manifest.json'
 
@@ -191,147 +205,152 @@ def main():
     for profile, mode, folder, entry in plans:
         case = run / profile / mode
         case.mkdir(parents=True)
-        record = {'profile': profile, 'mode': mode, 'input_sha256': entry['applied_sha256'], 'native_sha256': HARNESS.sha(binaries[profile]), 'steps': [], 'stages': []}
+        reference = references[profile, mode]
+        reference_tree = HARNESS.tree(reference)
+        record = {'profile': profile, 'mode': mode, 'input_sha256': entry['applied_sha256'],
+                  'historical_native_export_sha256': hashlib.sha256(json.dumps(reference_tree,sort_keys=True).encode()).hexdigest(),
+                  'steps': [], 'edits': []}
         receipt['cases'].append(record)
         save()
-        with tempfile.TemporaryDirectory(prefix='common-form-oracle-cache-', dir=lab) as scratch:
-            cache_dir = Path(scratch).resolve(strict=True)
-            assert cache_dir.parent == lab
-            tmp = case / 'tmp'
-            tmp.mkdir()
-            oracle_env = dict(os.environ, TEMP=str(tmp), TMP=str(tmp), LANG='en_US.UTF-8')
-            candidate_env = dict(own_env, TEMP=str(tmp), TMP=str(tmp))
+        tmp = case / 'tmp'
+        tmp.mkdir()
+        candidate_env = dict(own_env, TEMP=str(tmp), TMP=str(tmp))
 
-            def invoke(label, argv, own=False, accepted=(0,)):
-                HARNESS.reserve(lab)
-                start = time.monotonic()
-                result = subprocess.run([str(value) for value in argv], cwd=case, env=candidate_env if own else oracle_env,
-                                        capture_output=True, timeout=900, creationflags=subprocess.CREATE_NO_WINDOW)
-                (case / f'{label}.stdout').write_bytes(result.stdout)
-                (case / f'{label}.stderr').write_bytes(result.stderr)
-                record['steps'].append({'name': label, 'exit': result.returncode, 'seconds': round(time.monotonic()-start, 3)})
-                save()
-                if accepted is not None and result.returncode not in accepted:
-                    raise RuntimeError(f'{profile}/{mode}/{label}: exit {result.returncode}')
-                return result.returncode
-
-            native_base = case / 'native-base'
-            native_base.mkdir()
-            native_db = native_base / '1Cv8.1CD'
-            shutil.copyfile(folder / 'applied.1CD', native_db)
-            assert HARNESS.sha(native_db) == entry['applied_sha256']
-
-            def config(label, base, command, own=False, *tail, accepted=(0,)):
-                exe = candidate if own else binaries[profile]
-                options = [f'--db-path={base}', f'--data={case / "own-data" if own else cache_dir}']
-                if own:
-                    options += [f'--platform={profile}']
-                return invoke(label, [exe, 'infobase', 'config', command, *options, *tail], own, accepted)
-
-            def read(label, base):
-                out = case / f'{label}.json'
-                invoke('read-' + label, [reader, base / '1Cv8.1CD', out], True)
-                return json.loads(out.read_bytes())
-
-            try:
-                before = read('before', native_base)
-                initial = case / 'initial'
-                config('export-before', native_base, 'export', False, initial)
-                clone = case / 'initial-own'
-                config('export-before-own', native_base, 'export', True, clone)
-                assert HARNESS.sha(native_db) == entry['applied_sha256'], 'baseline export changed the database'
-                record['before_xml_delta'] = source_delta(source_tree(initial), source_tree(clone))
-                assert not record['before_xml_delta']
-                base_tree = source_tree(initial)
-                assert set(p.stem for p in (initial / 'CommonForms').glob('*.xml')) == set(FORMS)
-                prior_tree = base_tree
-                for stage in ('body', 'flags', 'remove', 'restore'):
-                    source = case / ('source-' + stage)
-                    authored = create_source(initial, source, stage, profile)
-                    result = {'stage': stage, 'source_delta': source_delta(prior_tree, authored), 'lanes': []}
-                    record['stages'].append(result)
-                    imported_base = case / (stage + '-own-import')
-                    imported_base.mkdir()
-                    shutil.copyfile(native_db, imported_base / '1Cv8.1CD')
-                    config(stage + '-native-import', native_base, 'import', False, source)
-                    stage_base = case / (stage + '-own-native-stage')
-                    stage_base.mkdir()
-                    shutil.copyfile(native_db, stage_base / '1Cv8.1CD')
-                    result['native_stage_sha256'] = HARNESS.sha(native_db)
-                    assert HARNESS.sha(stage_base / '1Cv8.1CD') == result['native_stage_sha256']
-                    config(stage + '-native-apply', native_base, 'apply', False, '--dynamic=disable', '--force')
-                    native_export = case / (stage + '-native-export')
-                    config(stage + '-native-export', native_base, 'export', False, native_export)
-                    native_tree = source_tree(native_export)
-                    result['native_source_delta'] = source_delta(authored, native_tree)
-                    native_rows = read(stage + '-native', native_base)
-                    result['native_transition'] = HARNESS.file_snapshot_delta(before, native_rows)
-                    result['native_dbnames_unchanged'] = dbnames_payloads(native_rows) == dbnames_payloads(before)
-                    result['native_caches'] = {kind: cache(native_rows, name) for kind, name in CACHES.items()}
-                    assert not native_rows['services']['CONFIGSAVE']
-                    imported_before = HARNESS.sha(imported_base / '1Cv8.1CD')
-                    import_exit = config(stage + '-own-import', imported_base, 'import', True, source, accepted=None)
-                    for lane, base in [('own-import', imported_base), ('native-stage', stage_base)]:
-                        label = stage + '-' + lane
-                        if lane == 'own-import' and import_exit:
-                            result['lanes'].append({'lane': lane, 'refused_operation': 'import', 'exit': import_exit,
-                                                    'refusal_preserved_preimage': HARNESS.sha(base / '1Cv8.1CD') == imported_before,
-                                                    'logical_pass': False, 'strict_pass': False})
-                            save()
-                            continue
-                        apply_before = HARNESS.sha(base / '1Cv8.1CD')
-                        exit_code = config(label + '-apply', base, 'apply', True, '--dynamic=disable', '--force', accepted=None)
-                        if exit_code:
-                            result['lanes'].append({'lane': lane, 'refused_operation': 'apply', 'exit': exit_code,
-                                                    'refusal_preserved_preimage': HARNESS.sha(base / '1Cv8.1CD') == apply_before,
-                                                    'logical_pass': False, 'strict_pass': False})
-                            save()
-                            continue
-                        out = case / (label + '-export')
-                        config(label + '-export', base, 'export', True, out)
-                        actual = read(label, base)
-                        row = {'lane': lane, 'xml_delta': source_delta(native_tree, source_tree(out)),
-                               'full_xml_delta': source_delta(HARNESS.tree(native_export), HARNESS.tree(out)),
-                               'candidate_vs_native': HARNESS.file_snapshot_delta(native_rows, actual),
-                               'candidate_vs_before': HARNESS.file_snapshot_delta(before, actual),
-                               'dbnames_unchanged': dbnames_payloads(actual) == dbnames_payloads(native_rows) == dbnames_payloads(before),
-                               'caches': {kind: cache(actual, name) for kind, name in CACHES.items()},
-                               'stage_empty': not actual['services']['CONFIGSAVE']}
-                        result['lanes'].append(row)
-                        file_sha = HARNESS.sha(base / '1Cv8.1CD')
-                        config(label + '-repeat', base, 'apply', True, '--dynamic=disable', '--force')
-                        row['repeat_unchanged'] = HARNESS.sha(base / '1Cv8.1CD') == file_sha
-                        compare = row['candidate_vs_native']
-                        prior = row['candidate_vs_before']
-                        row['logical_pass'] = (not row['xml_delta'] and compare['table_definitions_equal'] and not compare['nonservice_tables_changed']
-                                               and prior['table_definitions_equal'] and not prior['nonservice_tables_changed'] and row['dbnames_unchanged']
-                                               and row['caches'] == result['native_caches'] and row['stage_empty'] and row['repeat_unchanged'])
-                        row['strict_pass'] = row['logical_pass'] and not row['full_xml_delta'] and not any(compare['service_raw_differences'].values())
-                        save()
-                    result['source_unchanged'] = source_tree(source) == authored
-                    transition = result['native_transition']
-                    result['logical_pass'] = (not result['native_source_delta'] and transition['table_definitions_equal'] and not transition['nonservice_tables_changed']
-                                              and result['native_dbnames_unchanged'] and result['source_unchanged'] and all(lane['logical_pass'] for lane in result['lanes']))
-                    result['strict_pass'] = result['logical_pass'] and all(lane['strict_pass'] for lane in result['lanes'])
-                    prior_tree = authored
-                    save()
-                record['inverse_native_xml_delta'] = source_delta(base_tree, source_tree(native_export))
-                record['inverse_native_caches_equal'] = result['native_caches'] == {kind: cache(before, name) for kind, name in CACHES.items()}
-                record['frozen_inputs_unchanged'] = (HARNESS.sha(folder/'applied.1CD') == entry['applied_sha256'] and HARNESS.sha(folder/'applied-rows.json') == entry['readback_sha256'] and HARNESS.tree(folder/'source') == entry['source'])
-                record['logical_pass'] = all(stage['logical_pass'] for stage in record['stages']) and not record['inverse_native_xml_delta'] and record['inverse_native_caches_equal']
-                record['logical_pass'] &= record['frozen_inputs_unchanged']
-                record['strict_pass'] = record['logical_pass'] and all(stage['strict_pass'] for stage in record['stages'])
-            except Exception as error:
-                record['error'] = str(error)
-                record['logical_pass'] = False
-                record['strict_pass'] = False
+        def invoke(label, argv, accepted=(0,)):
+            HARNESS.reserve(lab)
+            assert Path(argv[0]).resolve(strict=True) in (candidate, reader)
+            start = time.monotonic()
+            result = subprocess.run([str(value) for value in argv], cwd=case, env=candidate_env,
+                                    capture_output=True, timeout=900, creationflags=subprocess.CREATE_NO_WINDOW)
+            (case / f'{label}.stdout').write_bytes(result.stdout)
+            (case / f'{label}.stderr').write_bytes(result.stderr)
+            record['steps'].append({'name': label, 'exit': result.returncode, 'seconds': round(time.monotonic()-start, 3)})
             save()
-            print(profile, mode, 'logical PASS' if record['logical_pass'] else 'logical FAIL', 'strict PASS' if record['strict_pass'] else 'strict FAIL', flush=True)
-    receipt['logical_pass'] = all(record['logical_pass'] for record in receipt['cases'])
-    receipt['strict_pass'] = all(record['strict_pass'] for record in receipt['cases'])
+            if accepted is not None and result.returncode not in accepted:
+                raise RuntimeError(f'{profile}/{mode}/{label}: exit {result.returncode}')
+            return result.returncode
+
+        def config(label, base, command, *tail, accepted=(0,)):
+            return invoke(label, [candidate, 'infobase', 'config', command, f'--db-path={base}',
+                                  f'--data={case/("data-"+base.name)}', f'--platform={profile}', *tail], accepted)
+
+        def copy_base(label, source_image, expected_sha):
+            base = case / label
+            base.mkdir()
+            shutil.copyfile(source_image, base / '1Cv8.1CD')
+            assert HARNESS.sha(base / '1Cv8.1CD') == expected_sha
+            return base
+
+        def read(label, base):
+            out = case / f'{label}.json'
+            invoke('read-' + label, [reader, base / '1Cv8.1CD', out])
+            return json.loads(out.read_bytes())
+
+        def unchanged(before, after):
+            comparison = HARNESS.file_snapshot_delta(before, after)
+            return (comparison, comparison['table_definitions_equal'] and not comparison['nonservice_tables_changed']
+                    and dbnames_payloads(before) == dbnames_payloads(after))
+
+        try:
+            # Historical native ConfigSave and applied postimage are immutable,
+            # already recorded. The candidate is the only configuration tool.
+            initial_base = copy_base('frozen-stage', folder/'staged.1CD', entry['staged_sha256'])
+            historical_base = copy_base('frozen-applied', folder/'applied.1CD', entry['applied_sha256'])
+            historical_rows = read('historical-applied-current-reader', historical_base)
+            historical_cache = {kind: cache(historical_rows, name) for kind, name in CACHES.items()}
+            baseline = case/'baseline-own-export'
+            config('baseline-export', historical_base, 'export', baseline)
+            own_baseline_tree = HARNESS.tree(baseline)
+            record['baseline_xml_delta'] = source_delta(reference_tree, own_baseline_tree)
+            # An export regression must remain visible in the frozen-native
+            # score, but must not prevent independent own-only apply evidence.
+            assert HARNESS.sha(historical_base/'1Cv8.1CD') == entry['applied_sha256'], 'baseline export changed its source DB'
+            before_sha = HARNESS.sha(initial_base/'1Cv8.1CD')
+            rc = config('frozen-stage-apply', initial_base, 'apply', '--dynamic=disable', '--force', accepted=None)
+            initial_receipt = {'exit': rc}
+            if rc:
+                initial_receipt['refusal_preserved_preimage'] = HARNESS.sha(initial_base/'1Cv8.1CD') == before_sha
+                initial_receipt['logical_pass'] = initial_receipt['strict_pass'] = False
+            else:
+                initial_rows = read('frozen-stage-applied', initial_base)
+                initial_out = case/'frozen-stage-export'
+                config('frozen-stage-export', initial_base, 'export', initial_out)
+                initial_receipt['full_xml_delta'] = source_delta(reference_tree, HARNESS.tree(initial_out))
+                initial_receipt['same_candidate_export_delta'] = source_delta(own_baseline_tree, HARNESS.tree(initial_out))
+                initial_receipt['physical_delta'] = HARNESS.file_snapshot_delta(historical_rows,initial_rows)
+                initial_receipt['dbnames_equal'] = dbnames_payloads(historical_rows)==dbnames_payloads(initial_rows)
+                initial_receipt['cache_equal'] = historical_cache=={kind:cache(initial_rows,name) for kind,name in CACHES.items()}
+                initial_receipt['logical_pass'] = (not initial_receipt['full_xml_delta']
+                    and initial_receipt['physical_delta']['table_definitions_equal']
+                    and initial_receipt['dbnames_equal'] and initial_receipt['cache_equal']
+                    and not initial_rows['services']['CONFIGSAVE'])
+                initial_receipt['strict_pass'] = (initial_receipt['logical_pass']
+                    and not initial_receipt['physical_delta']['nonservice_tables_changed']
+                    and not any(initial_receipt['physical_delta']['service_raw_differences'].values()))
+            record['historical_initial_replay'] = initial_receipt
+            save()
+            for stage in ('body', 'flags', 'remove'):
+                base = copy_base(stage+'-base', folder/'applied.1CD', entry['applied_sha256'])
+                source = case/('source-'+stage)
+                authored = create_source(baseline, source, stage, profile)
+                row = {'stage': stage, 'source_delta': source_delta(source_tree(baseline), authored)}
+                record['edits'].append(row)
+                before_sha = HARNESS.sha(base/'1Cv8.1CD')
+                rc = config(stage+'-import', base, 'import', source, accepted=None)
+                if rc:
+                    row.update({'refused_operation':'import','exit':rc,'refusal_preserved_preimage':HARNESS.sha(base/'1Cv8.1CD')==before_sha,'logical_pass':False})
+                    save()
+                    continue
+                staged_sha = HARNESS.sha(base/'1Cv8.1CD')
+                rc = config(stage+'-apply', base, 'apply', '--dynamic=disable','--force',accepted=None)
+                if rc:
+                    row.update({'refused_operation':'apply','exit':rc,'refusal_preserved_preimage':HARNESS.sha(base/'1Cv8.1CD')==staged_sha,'logical_pass':False})
+                    save()
+                    continue
+                after = read(stage+'-applied',base)
+                out = case/(stage+'-export')
+                config(stage+'-export',base,'export',out)
+                row['xml_delta'] = source_delta(authored, source_tree(out))
+                row['physical_delta'], row['physical_unchanged'] = unchanged(historical_rows,after)
+                row['caches'] = {kind:cache(after,name) for kind,name in CACHES.items()}
+                row['body_caches_unchanged'] = stage!='body' or row['caches']==historical_cache
+                row['stage_empty'] = not after['services']['CONFIGSAVE']
+                settled_sha = HARNESS.sha(base/'1Cv8.1CD')
+                config(stage+'-repeat',base,'apply','--dynamic=disable','--force')
+                row['repeat_unchanged'] = HARNESS.sha(base/'1Cv8.1CD')==settled_sha
+                reverse = case/(stage+'-reverse-source')
+                expected_reverse = create_source(baseline,reverse,'restore',profile)
+                config(stage+'-reverse-import',base,'import',reverse)
+                config(stage+'-reverse-apply',base,'apply','--dynamic=disable','--force')
+                reverted = read(stage+'-reverted',base)
+                reverse_out = case/(stage+'-reverse-export')
+                config(stage+'-reverse-export',base,'export',reverse_out)
+                row['inverse_xml_delta'] = source_delta(expected_reverse,source_tree(reverse_out))
+                row['inverse_delta'],row['inverse_physical_unchanged'] = unchanged(historical_rows,reverted)
+                row['inverse_cache_equal'] = historical_cache=={kind:cache(reverted,name) for kind,name in CACHES.items()}
+                row['inverse_stage_empty'] = not reverted['services']['CONFIGSAVE']
+                row['source_unchanged'] = source_tree(source)==authored
+                row['logical_pass'] = (not row['xml_delta'] and row['physical_unchanged'] and row['body_caches_unchanged']
+                    and row['stage_empty'] and row['repeat_unchanged'] and not row['inverse_xml_delta']
+                    and row['inverse_physical_unchanged'] and row['inverse_cache_equal'] and row['inverse_stage_empty'] and row['source_unchanged'])
+                save()
+            record['frozen_inputs_unchanged'] = (HARNESS.sha(folder/'applied.1CD') == entry['applied_sha256']
+                and HARNESS.sha(folder/'staged.1CD') == entry['staged_sha256']
+                and HARNESS.sha(folder/'applied-rows.json') == entry['readback_sha256']
+                and HARNESS.tree(folder/'source') == entry['source'] and HARNESS.tree(reference)==reference_tree)
+            record['own_edit_logical_pass'] = (len(record['edits'])==3 and all(e['logical_pass'] for e in record['edits'])
+                                                and record['frozen_inputs_unchanged'])
+        except Exception as error:
+            record['error'] = f'{type(error).__name__}: {error}'
+            record['own_edit_logical_pass'] = False
+        save()
+        print(profile, mode, 'own edits PASS' if record['own_edit_logical_pass'] else 'own edits FAIL', flush=True)
+    receipt['own_edit_logical_pass'] = all(record['own_edit_logical_pass'] for record in receipt['cases'])
+    receipt['historical_initial_logical_pass'] = all(record.get('historical_initial_replay',{}).get('logical_pass',False) for record in receipt['cases'])
+    receipt['historical_initial_strict_pass'] = all(record.get('historical_initial_replay',{}).get('strict_pass',False) for record in receipt['cases'])
     save()
     print(manifest, HARNESS.sha(manifest), flush=True)
-    if not receipt['strict_pass']:
+    if not receipt['own_edit_logical_pass'] or not receipt['historical_initial_logical_pass']:
         raise SystemExit(1)
 
 

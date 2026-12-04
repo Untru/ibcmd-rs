@@ -188,6 +188,8 @@ def run_case(lab, root, cache, native, reader, plan, record, save):
     save()
 
     def invoke(label, argv):
+        if Path(argv[0]) == native and any(str(arg).lower() in ('import', 'export', 'load', 'save') for arg in argv[1:]):
+            raise RuntimeError('Native source I/O is disabled; use frozen evidence and ibcmd-rs only')
         reserve(lab)
         started = time.monotonic()
         result = subprocess.run([str(a) for a in argv], cwd=work, env=env, capture_output=True,
@@ -248,6 +250,8 @@ def main():
     parser.add_argument('--case', action='append', choices=CASES)
     parser.add_argument('--execute', action='store_true')
     args = parser.parse_args()
+    if args.execute:
+        parser.error('Native source import/export is disabled: use ibcmd-rs for all source I/O and read frozen native receipts instead.')
     lab = args.lab_root.resolve(strict=True)
     require(os.name == 'nt' and lab.is_dir() and lab.drive.upper() == 'F:', 'expected F laboratory on Windows')
     profiles, cases = tuple(args.profile or PROFILES), tuple(args.case or CASES)

@@ -68,6 +68,7 @@ def main():
     parser.add_argument("--probe-apply", action="store_true",
                         help="Record a separate activation probe; activation is not an import/export acceptance gate")
     args = parser.parse_args()
+    parser.error('Live native source I/O is disabled. Use frozen native references and ibcmd-rs only.')
     created = False
     try:
         args.input, args.run = args.input.absolute(), args.run.absolute()

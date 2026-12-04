@@ -295,6 +295,8 @@ class Case:
         return ['--dbms=MSSQLServer','--db-server=localhost','--db-name='+db.name]+(['--trust-server-certificate'] if own else [])
 
     def config(self, label, db, *args, own=False, accepted=(0,)):
+        if not own and any(str(arg).lower() in ('import', 'export', 'load', 'save') for arg in args):
+            raise RuntimeError('Native source I/O is disabled; use the verified ibcmd-rs candidate')
         self.custody(label+'-custody', db)
         data = self.run / 'candidate-data' if own else self.cache
         tool = self.args.binary if own else self.native
@@ -515,6 +517,8 @@ def main():
     parser.add_argument('--confirm-owned-targets',action='store_true')
     parser.add_argument('--keep-stage-backup',action='store_true')
     args=parser.parse_args()
+    if args.execute:
+        parser.error('Legacy native SQL source capture is disabled. Use frozen native evidence and ibcmd-rs-only SQL replay.')
     require(os.name=='nt' and ROOT.resolve(strict=True).drive.upper()=='F:', 'expected F laboratory')
     backends=('mssql','postgres') if args.backend=='all' else (args.backend,)
     for helper, digest in SQL_HELPERS.items():

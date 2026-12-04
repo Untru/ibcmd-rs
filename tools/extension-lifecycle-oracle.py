@@ -184,6 +184,8 @@ class Case:
         self.native_call("main-generation-initial", "infobase", "config", "generation-id", expected=None)
 
     def native_call(self, label, *args, expected=0, file_read=False):
+        if any(str(arg).lower() in ('import', 'export', 'load', 'save') for arg in args):
+            raise RuntimeError('Native configuration/extension source I/O is disabled')
         if self.backend == "pg" and not file_read and label != "initialize":
             self.bound(label + "-cluster")
         if self.backend == "mssql" and not file_read:
@@ -383,6 +385,8 @@ def main():
     parser.add_argument("--main-cf", type=Path, help="optional small authored main fixture already on F:")
     parser.add_argument("--main-cf-sha256")
     args = parser.parse_args()
+    if args.execute:
+        parser.error('Native configuration/extension source I/O is disabled; use ibcmd-rs and frozen native references only.')
     require(LAB.resolve().drive.upper()=="F:", "F lab unavailable")
     for name, expected in FROZEN_HASHES.items():
         require(sha(FROZEN/name)==expected, "existing frozen oracle identity differs: "+name)

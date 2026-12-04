@@ -146,3 +146,34 @@ raw blob differences are retained in the report. The native result is not an
 implementation: the typed existing job plan, actual candidate File/SQL
 publication, customized/user-created instances and membership changes remain
 open, including failure atomicity and populated unrelated data witnesses.
+
+## Frozen runtime evidence and candidate refusal (2026-12-04)
+
+The sealed ibcmd-rs `14ec97e87394a20fd545fdf5003f2234add7f53e`
+candidate (SHA-256 `af411188f435f7dc4badb91675de6d1645648f6fcda312247ef55b13c267d521`)
+refused all ten exact saved CONFIGSAVE stages before publication, with the
+complete File image unchanged in every case. Its refusal classified the
+retained `ScheduledJobStored` description/key/retry and predefined edits as
+unsupported. Manifest `scheduledjob-candidate-red-a181dc68de794178a6f2b5059f19f712`,
+SHA-256 `dd5698fef27f6ab520ba9ffceeb2515ea5f772e068a3953cc8e9e622796ef513`.
+
+A separate historical, partial 8.3.27.2214 control seeded a disposable
+database with two disabled generated runtime rows: an existing predefined
+instance with customized values and an ordinary instance with a different
+identity. The seed used the File mutation writer, source SHA-256
+`a7df5a0e64c29d6068f5f3391bca4fc13bd923835abee2cc100ab6533e8bfb91`,
+executable SHA-256
+`3b3998438f8dba3e76e732d489c58514526cf280bd197395c59d5e26a822f4d1`.
+The descriptor description/key and retry changes preserved both instance
+identities and customized runtime values. Turning Predefined off then
+removed only the predefined instance. The four physical readback SHA-256
+values (seeded, description/key, retry, predefined-off) are:
+
+- `d14ea4ad987b101309bfea58cb7fb2c14fae4973d9ef03398338b6779febf579`
+- `b9eeef637b326e4f4cdc9f17bc0253451bc1e47fb38874290d10ce36e19bf86d`
+- `386bbd0e517ca0748741a0a6b6ecac41dd1b92d12cf5c318dd23be72d43dafeF`
+- `7c351578d4ff957939a35ba7e7f5cc06108c4b798128de2ade356a0cb837da2a`
+
+The final repeat/inverse and the customized 8.5.1 control were not executed.
+These observations are frozen evidence; no new native source I/O is allowed.
+All new imports/exports and actual lifecycle replays use verified ibcmd-rs.

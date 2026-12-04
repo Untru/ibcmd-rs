@@ -158,3 +158,25 @@ and F reserve. The two composition controls contain a real distributed
 ExchangePlan; they deliberately remain open registration-work cases rather
 than being treated as ordinary Node controls. Live execution and registered
 changes still require evidence.
+
+## Own-only replay and historical boundary (2026-12-04)
+
+The earlier native capture plan is historical. The revised
+`tools/native-common-form-lifecycle.py` validates the frozen initial stages,
+applied images, source manifests, native XML and prior independent readback,
+then executes only the identified ibcmd-rs and the read-only physical reader.
+It reports frozen-stage replay distinct from own existing source edits and
+their inverse/repeat; strict raw service comparisons remain separate from
+logical equality. The old live-native SQL oracle is disabled; an own-only
+SQL runner must be used for new lifecycle tests.
+
+The first own-only run on sealed `680ff80d8dc207132bb9bf96aed7b5deb753a986`
+(binary SHA-256 `23f609373a3a28975b57ed8425b190de51bd14f937f10b31ec3298816e750488`)
+found a current export mismatch before any mutation: three generated Form.xml
+files on each profile, plus the FunctionalOption descriptor in the two
+composition controls. Manifest `own-existing-common-form-ba14e1b540404651ade887ebaad64af6`,
+SHA-256 `98479d43e014d1a3249a9625767d267d1b47ca597b3eec98bc2f4fee91831409`.
+All four were reported FAIL; none exercised the retained edits in that run.
+The revised driver preserves this absolute reference score but independently
+tests the candidate's own baseline roundtrip, so an export difference cannot
+hide a separate apply failure or prevent discovery of further failures.

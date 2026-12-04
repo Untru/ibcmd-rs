@@ -21,6 +21,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+# Historical manifest protocol and fake-CLI tests. Live source operations
+# must use ibcmd-rs with frozen references; do not use this native-capture path.
 
 $Cli = [ordered]@{
     NativeExport = "dump-sources"; CandidateExport = "mssql-dump-config"; Diff = "source-diff"
