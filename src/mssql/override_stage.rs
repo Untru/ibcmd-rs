@@ -40,10 +40,10 @@ use super::empty_stage::{
 use super::patch_refusal::ObjectFailure;
 use super::stage_guard::{in_scope, normalize_prefix};
 use super::{PreparedMetadataBodyStage, PreparedMetadataObjectStage, query_json, quote_ident};
-use crate::apply_check::{ObjectOp, check_tree_against_db};
+use crate::apply_check::{ObjectChange, ObjectOp, Verdict, check_tree_against_db};
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
-use crate::metadata_model::compile_descriptor;
+use crate::metadata_model::root::export::replace_child_roster;
 use crate::module_blob::{
     MetadataSource, deflate_raw, hex_sha256, inflate_raw, parse_simple_metadata_xml_properties,
 };
@@ -81,6 +81,8 @@ pub(super) struct Plan {
     /// Objects the target holds whose descriptor differs from the tree's:
     /// the object's id and its tree file.
     pub changed: Vec<(String, String)>,
+    /// The Configuration descriptor, if only its top-level child roster changes.
+    roster_change: Option<String>,
     /// Ids of objects the target holds and the tree lacks.
     pub removed: Vec<String>,
     /// Individual module rows of objects that stay in a full import.
@@ -125,6 +127,9 @@ pub(super) fn plan(args: &MssqlStageSourceObjectsArgs, sql: &SqlExec) -> Result<
             ObjectOp::Changed if in_scope(&scope, &object.file_name) => {
                 plan.changed
                     .push((object.id.clone(), object.file_name.clone()));
+                if object.kind == "Configuration" && only_child_roster_changed(&verdict, object) {
+                    plan.roster_change = Some(object.id.clone());
+                }
             }
             ObjectOp::Removed if !partial => plan.removed.push(object.id.clone()),
             _ => {}
@@ -134,6 +139,20 @@ pub(super) fn plan(args: &MssqlStageSourceObjectsArgs, sql: &SqlExec) -> Result<
     plan.changed.sort();
     plan.removed.sort();
     Ok(plan)
+}
+
+fn only_child_roster_changed(verdict: &Verdict, object: &ObjectChange) -> bool {
+    let child_reasons = verdict.reasons.iter().filter(|reason| {
+        reason.file_name == object.file_name
+            && reason
+                .path
+                .first()
+                .is_some_and(|segment| segment.name == "ChildObjects")
+    });
+    let child_notes = verdict.notes.iter().filter(|note| {
+        note.file_name == object.file_name && note.property.starts_with("ChildObjects/")
+    });
+    object.changes != 0 && child_reasons.count() + child_notes.count() == object.changes
 }
 
 /// A descriptor row compiled from the tree in place of the patched one.
@@ -201,7 +220,7 @@ pub(super) fn build(
     let descriptor_paths = descriptor_xmls_of(root, &walked.files);
     let files = read_descriptor_xmls(&descriptor_paths)?;
     let version = tree.version;
-    let context = EmptyStageContext::for_objects(root, version, &files, walked.listing)?;
+    let context = EmptyStageContext::for_patch(root, version, &files, walked.listing)?;
     drop(files);
 
     // Descriptors of objects the target holds: the compiler's row is used when
@@ -235,6 +254,12 @@ pub(super) fn build(
             if let Ok(grafted) = graft_constant_flag(&plain, &current_plain) {
                 plain = grafted;
             }
+        }
+        if plan.roster_change.as_ref() == Some(id)
+            && staged.is_some()
+            && let Ok(grafted) = replace_child_roster(&current_plain, &plain)
+        {
+            plain = grafted;
         }
         if plain == current_plain {
             continue;
@@ -308,7 +333,7 @@ fn compile_descriptor_row(
     let _listing = source_listing::install(context.listing.clone());
     let xml = context.descriptors.source.read_source(path)?;
     let properties = parse_simple_metadata_xml_properties(&xml)?;
-    let plain = catch(|| compile_descriptor(&properties.kind, path, &xml, &context.descriptors))?;
+    let plain = catch(|| context.compile_descriptor(&properties.kind, path, &xml))?;
     Ok((properties.uuid, properties.kind, plain))
 }
 

@@ -42,7 +42,7 @@ use crate::metadata_model::root::{
     ConfigurationFacts, MODULE_GROUP_CLASS_ID, configuration_facts, root_row, version_row,
     versions_row,
 };
-use crate::metadata_model::{DescriptorContext, compile_descriptor};
+use crate::metadata_model::{DescriptorContext, compile_descriptor, compile_patch_descriptor};
 use crate::module_blob::{
     MetadataSource, SimpleMetadataXmlProperties, deflate_raw, hex_sha256, inflate_raw,
     parse_simple_metadata_xml_properties,
@@ -92,6 +92,7 @@ pub(crate) struct EmptyStageObject {
 /// What every row of a tree needs besides its own XML.
 pub(crate) struct EmptyStageContext {
     pub extension: bool,
+    patch: bool,
     pub root: PathBuf,
     pub version: String,
     pub facts: ConfigurationFacts,
@@ -129,7 +130,18 @@ impl EmptyStageContext {
     /// stage still has base rows and the target's always-used constants. Each
     /// object is compiled with `SqlExec::detached(BASE_FREE_MISSING_ROW)`, which
     /// its writers take for "no base row".
-    pub fn for_objects(
+    pub fn for_patch(
+        root: &Path,
+        version: Option<&str>,
+        files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
+        listing: Option<std::sync::Arc<SourceListing>>,
+    ) -> Result<Self> {
+        let mut context = Self::for_objects(root, version, files, listing)?;
+        context.patch = true;
+        Ok(context)
+    }
+
+    fn for_objects(
         root: &Path,
         version: Option<&str>,
         files: &[(PathBuf, std::sync::Arc<Vec<u8>>)],
@@ -168,6 +180,7 @@ impl EmptyStageContext {
         let module_group = module_group_of(&configuration);
         Ok(Self {
             extension,
+            patch: false,
             root: root.to_path_buf(),
             version,
             facts,
@@ -175,6 +188,19 @@ impl EmptyStageContext {
             module_group,
             listing,
         })
+    }
+
+    pub(super) fn compile_descriptor(
+        &self,
+        kind: &str,
+        path: &Path,
+        xml: &[u8],
+    ) -> Result<Vec<u8>> {
+        if self.patch && !self.extension {
+            compile_patch_descriptor(kind, path, xml, &self.descriptors)
+        } else {
+            compile_descriptor(kind, path, xml, &self.descriptors)
+        }
     }
 }
 
@@ -456,7 +482,7 @@ pub(crate) fn prepare_empty_object(
                 &context.descriptors,
             )
         } else {
-            compile_descriptor(&properties.kind, path, &xml, &context.descriptors)
+            context.compile_descriptor(&properties.kind, path, &xml)
         }
     })
     .and_then(|plain| Ok((deflate_raw(&plain)?, plain)));

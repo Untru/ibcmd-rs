@@ -18,7 +18,7 @@ use super::{
     SHARE_REQUEST_TYPE_CLASS_ID, USE_PURPOSE_CLASS_ID, Wrapper, permission_flags, permission_table,
     permissions_of,
 };
-use crate::metadata_model::brace::{Brace, NIL_UUID, serialize};
+use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, serialize, serialize_row};
 use crate::metadata_model::export::values::{header, localized_element, reference_name};
 use crate::metadata_model::export::{
     Build, ExportContext, ObjectNames, atom, el, item, leaf, list, number, short, string, xml_text,
@@ -245,6 +245,70 @@ pub fn top_level_objects(row: &Brace) -> Result<Vec<(String, String)>> {
         .into_iter()
         .flat_map(|(kind, uuids)| uuids.into_iter().map(move |uuid| (kind.to_string(), uuid)))
         .collect())
+}
+
+/// Updates the roster of a stored 8.3 Configuration descriptor while keeping
+/// its properties, contained identities and CF footer. Use only after the
+/// tree comparison proves that the roster is the entire change.
+pub fn replace_child_roster(stored: &[u8], compiled: &[u8]) -> Result<Vec<u8>> {
+    let mut row = parse_row(stored)?;
+    let desired_row = parse_row(compiled)?;
+    let current = read_row(&row)?;
+    let desired = read_row(&desired_row)?;
+    if current.shape != ConfigurationShape::V68
+        || desired.shape > ConfigurationShape::V68
+        || current.uuid != desired.uuid
+        || current.contained != desired.contained
+        || serialize_row(&row) != stored
+    {
+        bail!("Configuration roster replacement requires a matching stored 8.3 descriptor");
+    }
+    let mut objects = desired.objects.into_iter().collect::<BTreeMap<_, _>>();
+    let [_, _, _, sections @ .., _] = row.as_list_mut().unwrap().as_mut_slice() else {
+        unreachable!("read_row validated the Configuration row");
+    };
+    for (node, section) in sections.iter_mut().zip(SECTIONS) {
+        let [_, body, ..] = node.as_list_mut().unwrap().as_mut_slice() else {
+            unreachable!("read_row validated the section");
+        };
+        let body = if matches!(section.wrapper, Wrapper::Directory) {
+            let [_, inner, ..] = body.as_list_mut().unwrap().as_mut_slice() else {
+                unreachable!("read_row validated the directory section");
+            };
+            inner
+        } else {
+            body
+        };
+        let [_, _, _, slots @ ..] = body.as_list_mut().unwrap().as_mut_slice() else {
+            unreachable!("read_row validated the section slots");
+        };
+        let mut seen = BTreeSet::new();
+        for slot in slots {
+            let [class, ..] = slot.as_list().unwrap() else {
+                unreachable!("read_row validated the collection");
+            };
+            let class_id = class.as_atom().unwrap();
+            if !seen.insert(class_id.to_string()) {
+                bail!("duplicate Configuration collection {class_id}");
+            }
+            let Some(kind) = section
+                .slots
+                .iter()
+                .find(|spec| spec.class_id == class_id)
+                .and_then(|spec| spec.kind)
+            else {
+                continue;
+            };
+            let ids = objects.remove(kind).unwrap_or_default();
+            let mut members = vec![class.clone(), Brace::num(ids.len() as i64)];
+            members.extend(ids.iter().map(|id| Brace::uuid(id)));
+            *slot = Brace::List(members);
+        }
+    }
+    if !objects.is_empty() {
+        bail!("the stored Configuration has no slot for a compiled child collection");
+    }
+    Ok(serialize_row(&row))
 }
 
 /// What the Configuration row contributes to a name index: itself (under
@@ -958,7 +1022,7 @@ mod tests {
     use super::super::super::objects::parts::compatibility;
     use super::super::super::{DescriptorContext, compile_descriptor};
     use super::super::{FUNCTIONALITIES, SECTIONS};
-    use super::top_level_objects;
+    use super::{replace_child_roster, top_level_objects};
 
     const NAMESPACES: &str = r#"xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#;
 
@@ -1143,5 +1207,24 @@ mod tests {
             top_level_objects(&tree).unwrap(),
             vec![("Language".to_string(), language_uuid.to_string())]
         );
+
+        // Simulate removing the language from a CF-loaded configuration. Its
+        // extension compatibility and opaque footer belong to the stored row.
+        let staged = staged.replace("{0,\"\",\"\"}", "{1,\"\",\"\"},\r\n{42}");
+        let removed = xml.replace("<Language>Русский</Language>", "").replace(
+            "<CompatibilityMode>Version8_3_27",
+            "<CompatibilityMode>Version8_3_24",
+        );
+        let compiled = compile_descriptor(
+            "Configuration",
+            &path,
+            removed.as_bytes(),
+            &descriptor_context,
+        )
+        .unwrap();
+        let grafted = replace_child_roster(staged.as_bytes(), &compiled).unwrap();
+        let expected = staged.replace(&format!(",1,{language_uuid}}}"), ",0}");
+        assert_ne!(expected, staged);
+        assert_eq!(grafted, expected.as_bytes());
     }
 }
