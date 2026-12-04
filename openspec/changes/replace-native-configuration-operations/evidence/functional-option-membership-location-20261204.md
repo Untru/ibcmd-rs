@@ -68,10 +68,17 @@ from acquiring a second full descriptor-graph/store census.
   independently inspected inventory is exactly `occurrences: []`; the
   baseline change appends only its empty file record, all prior bytes
   otherwise identical. Physical-adapter guard passed. Strict OpenSpec
-  validation passed. The additional multiple-option membership regression
-  and final integrated checks remain required.
+  validation passed. The final four targeted FunctionalOption tests passed,
+  including four multiple-option membership forward/inverse transitions
+  across both profiles, preserving the other option's complete cache
+  contribution. Final clippy for config-apply, restructure-engine, schema
+  and restructure, all targets `-D warnings`, passed. Integrated checks
+  remain required.
 
 The compact own-only SQL runner `tools/own-functional-option-stores-sql.py`
 reuses the existing exact candidate/hash and owned SQL custody guards. Dry-run
 binds four backend/profile cases (one DB per case; no frozen application
-base, no native executable). Live SQL evidence remains pending.
+base, no native executable). Generator preflight produced five files and
+25,480 bytes of baseline XML on 27 and 26,446 bytes on 1529; the option
+descriptor adds 1,279/1,334 bytes respectively. Live SQL evidence remains
+pending.

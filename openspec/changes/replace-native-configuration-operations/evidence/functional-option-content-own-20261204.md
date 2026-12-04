@@ -84,6 +84,22 @@ immutable comparison receipts and frozen reference inputs remain present.
 Manifest `own-retained-registry-sql-a1bf8216c7a242fdba15f8a0ad9f9597`,
 SHA-256 `585048bcb945aab12393cb6d8a5f27a964cbb35fd8fae88ab8abaf7d3a38480d`.
 
-The task's explicit MSSQL simultaneous removal acceptance is still pending;
-this evidence does not mark 6-fo complete or claim native same-stage SQL
-parity. Membership/Location changes are a separate proof and task.
+## MSSQL retained removal RED and cache-epoch correction
+
+The same sealed candidate ran the two exact MSSQL profile controls. Both
+own creation, baseline import/apply/export, authored Form removal/option
+reference import and complete stage census succeeded. Apply refused before
+mutation with `plan existing Help service publication: unclassified or
+duplicate typed cache update`. Both complete staged SQL preimages were
+unchanged; both disposable databases were dropped, absence verified.
+Manifest `own-retained-registry-sql-aca1673762164ea79ec949589506e306`,
+SHA-256 `3e6845d2d68d86b4d546558b780d4c85b84a8c9e7ed2a5eab979af0db71ece37`.
+
+Correction `948a2caedfcf5f6844478c9c092bd5572bc2bc84` adds exactly the
+schema-owned FunctionalOption inverse-cache identity to the MSSQL typed
+epoch-composition whitelist. Cache derivation, old-row binding, duplicate
+and conflicting prior-rewrite rejection remain unchanged. The permanent
+cache epoch composition regression passes, including the bound CF8 payload
+and duplicate/unknown refusals. Actual integrated MSSQL rerun remains
+pending; 6-fo is not marked complete. Membership/Location changes remain a
+separate proof and task. No native same-stage SQL parity is claimed.
