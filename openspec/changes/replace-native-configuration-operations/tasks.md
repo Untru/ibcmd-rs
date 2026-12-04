@@ -510,8 +510,12 @@ and `verify-change` / `review-change` to each integrated increment.
       and finalization, same-count replacement without matches, and
       recovery-downgrade refusal on both profiles.
       [Evidence](evidence/existing-enum-reduction-postgres-20261205.md).
-    - [ ] MSSQL populated reference migration with exact recovery on both
-      profiles; broader populated catalog, register, tabular-section and
+    - [x] MSSQL typed reference migration in the authored populated
+      Constants and Catalog cohort; exact allocated-generation and rowversion
+      recovery, later-DML-safe finalization, no-match replacement and additive
+      regression on both profiles.
+      [Evidence](evidence/existing-enum-reduction-mssql-20261205.md).
+    - [ ] Broader populated catalog, register, tabular-section and
       unique-key controls, arbitrary qualified mixed edits and independent
       same-stage measurements of retained reductions.
 - [ ] 6b2. Add initial CommonPicture and TextDocument/BinaryData CommonTemplate
