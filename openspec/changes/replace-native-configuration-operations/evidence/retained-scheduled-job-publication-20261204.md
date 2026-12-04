@@ -494,3 +494,30 @@ verified. Immutable manifest
 SHA-256 `d9eac4b3c280115a28536493eb128d9f247aabc0990d62740484c8e3d95017e0`.
 Neither partial trial counts as complete SQL membership acceptance; the
 corrected sealed integrated real-backend reruns are still required.
+
+### Corrected real MSSQL85 definition membership
+
+The independently integrated candidate `177e2bd9a09d6338c1f3135715ed5bd9b1ce54f9`
+from `6a180` includes both SQL scope corrections and the Schedule body
+implementation (fixture revision `0b42ad11c12cbeda47e11495a2dfcabd8171ac9f`,
+clean build-info, SHA-256
+`bb966d07ddc947cec0c42d325f7fe822727ef6d25f5942c8840657e9478d3a27`). It
+completed all six actual MSSQL85 definition-membership stages: first
+predefined add to a job-free configuration, ordinary second definition,
+populated predefined owner drop with an unrelated ordinary row, original
+definition reintroduction, populated ordinary owner drop, and final drop
+returning the source to its original job-free state. The wrong metadata
+UUID in the retained ordinary row refused with the full exact staged
+preimage unchanged. Each stage had a successful exact transactional
+rollback rehearsal, verified recovery backup, exact staged backup restore,
+deterministic reapply, own XML export and exact unstaged repeat. Ledger
+checks retained retired numbers and reused only the original definition
+allocation. The entire unaffected physical catalog, typed published schema,
+SchemaStorage and unrelated application data remained exact. Additional
+offline verification of all six saved original-apply and reapply postimages
+confirmed identical catalog/schema/registry/DBNames generations and runtime
+rows; the two new predefined instances used the exact source defaults and
+distinct instance identities. Unique F-owned database dropped and absence
+verified. No native source executable ran. Manifest
+`own-scheduled-job-sql-319578bb1e5943c4948837ae122ba7cf/manifest.json`
+SHA-256 `a1b66d4fa4f8d4ba291a9f34640f40505f913fdec7d9aa60dc2277fae95f7d94`.
