@@ -279,6 +279,111 @@ fn localized_details(
         })
         .collect()
 }
+
+fn without_extended_default_roles(document: &XmlDocument) -> Option<XmlDocument> {
+    let config = configuration(document).ok()?;
+    let info = one(config, "InternalInfo").ok()?;
+    let roles = one(one(config, "Properties").ok()?, "DefaultRoles").ok()?;
+    let readable_namespace = [info, config, document.root()]
+        .into_iter()
+        .find_map(|scope| {
+            scope
+                .attributes()
+                .iter()
+                .find_map(|attribute| match attribute.kind() {
+                    AttributeKind::Namespace(Some(prefix)) if prefix == "xr" => {
+                        Some(attribute.value())
+                    }
+                    _ => None,
+                })
+        });
+    if readable_namespace != Some("http://v8.1c.ru/8.3/xcf/readable")
+        || !roles.attributes().is_empty()
+        || info.children().iter().any(|node| match node {
+            XmlNode::Element(_) => false,
+            XmlNode::Text(text) => !text.value().trim().is_empty(),
+            _ => true,
+        })
+    {
+        return None;
+    }
+    let markers = elements(info)
+        .filter(|child| child.name().raw() == "xr:PropertyState")
+        .filter(|state| {
+            elements(state).any(|property| {
+                property.name().raw() == "xr:Property"
+                    && matches!(property.children(), [XmlNode::Text(value)] if value.value() == "DefaultRoles")
+            })
+        })
+        .collect::<Vec<_>>();
+    let [marker] = markers.as_slice() else {
+        return None;
+    };
+    let plain = elements(marker).collect::<Vec<_>>();
+    let [property, state] = plain.as_slice() else {
+        return None;
+    };
+    if !marker.attributes().is_empty()
+        || !property.attributes().is_empty()
+        || !state.attributes().is_empty()
+        || marker.children().iter().any(|node| match node {
+            XmlNode::Text(text) => !text.value().trim().is_empty(),
+            XmlNode::Element(_) => false,
+            _ => true,
+        })
+        || property.name().raw() != "xr:Property"
+        || state.name().raw() != "xr:State"
+        || !matches!(state.children(), [XmlNode::Text(value)] if value.value() == "Extended")
+    {
+        return None;
+    }
+    let xml_info = info.with_children(
+        info.children()
+            .iter()
+            .filter(
+                |node| !matches!(node, XmlNode::Element(element) if std::ptr::eq(element, *marker)),
+            )
+            .cloned()
+            .collect(),
+    );
+    // Keep an explicit empty container when the selected marker was its only entry.
+    let xml_info = if elements(&xml_info).next().is_none() {
+        info.with_children(Vec::new())
+    } else {
+        xml_info
+    };
+    let xml_config = config.with_children(
+        config
+            .children()
+            .iter()
+            .map(|node| match node {
+                XmlNode::Element(element) if std::ptr::eq(element, info) => {
+                    XmlNode::Element(xml_info.clone())
+                }
+                _ => node.clone(),
+            })
+            .collect(),
+    );
+    let root = if std::ptr::eq(document.root(), config) {
+        xml_config
+    } else {
+        document.root().with_children(
+            document
+                .root()
+                .children()
+                .iter()
+                .map(|node| match node {
+                    XmlNode::Element(element) if std::ptr::eq(element, config) => {
+                        XmlNode::Element(xml_config.clone())
+                    }
+                    _ => node.clone(),
+                })
+                .collect(),
+        )
+    };
+    Some(document.with_root(root))
+}
+
 /// Compare complete roots after masking only Version, measured description
 /// edits and caller-admitted child collections. Membership deltas are proposals: callers must prove
 /// their descriptor counterparts, and the compiled image must reproduce the
@@ -287,6 +392,25 @@ pub fn extension_root_edit(
     active: &[u8],
     edited: &[u8],
     allowed: impl Fn(&str) -> bool,
+) -> Result<ExtensionRootEdit, Vec<String>> {
+    compare_roots(active, edited, allowed, false)
+}
+
+/// The caller has separately proved that the native root stores DefaultRoles as Extended.
+/// EDT writes an explicit marker for that state; only this marker can be omitted in comparison.
+pub fn extension_root_edit_with_extended_default_roles(
+    active: &[u8],
+    edited: &[u8],
+    allowed: impl Fn(&str) -> bool,
+) -> Result<ExtensionRootEdit, Vec<String>> {
+    compare_roots(active, edited, allowed, true)
+}
+
+fn compare_roots(
+    active: &[u8],
+    edited: &[u8],
+    allowed: impl Fn(&str) -> bool,
+    native_roles_extended: bool,
 ) -> Result<ExtensionRootEdit, Vec<String>> {
     let parse =
         |s| XmlReader::from_slice(s).map_err(|e| vec![format!("invalid Configuration.xml: {e}")]);
@@ -323,9 +447,21 @@ pub fn extension_root_edit(
         _ => None,
     };
     let edit_details = detailed_information.is_some();
+    let comparison_edited = if native_roles_extended
+        && one(xp, "DefaultRoles").is_ok_and(|active_roles| {
+            one(yp, "DefaultRoles").is_ok_and(|roles| source_elements_equal(active_roles, roles))
+        }) {
+        without_extended_default_roles(&b)
+    } else {
+        None
+    };
     if documents_equal(
         &masked_document(&a, &allowed, edit_details),
-        &masked_document(&b, &allowed, edit_details),
+        &masked_document(
+            comparison_edited.as_ref().unwrap_or(&b),
+            &allowed,
+            edit_details,
+        ),
     ) {
         let before = old_children.iter().collect::<BTreeSet<_>>();
         let after = new_children.iter().collect::<BTreeSet<_>>();
@@ -386,6 +522,43 @@ pub fn equivalent_extension_root_layout(active: &[u8], edited: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_role_marker_needs_native_proof_and_an_unchanged_role_list() {
+        let native = r#"<Configuration xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" uuid="root"><InternalInfo/><Properties><DefaultRoles><xr:Item>Role.Users</xr:Item></DefaultRoles></Properties><ChildObjects/></Configuration>"#;
+        let marker = "<xr:PropertyState><xr:Property>DefaultRoles</xr:Property><xr:State>Extended</xr:State></xr:PropertyState>";
+        let edt = native.replace(
+            "<InternalInfo/>",
+            &format!("<InternalInfo>\n{marker}\n</InternalInfo>"),
+        );
+        assert!(!equivalent_extension_root_layout(
+            native.as_bytes(),
+            edt.as_bytes()
+        ));
+        extension_root_edit_with_extended_default_roles(native.as_bytes(), edt.as_bytes(), |_| {
+            false
+        })
+        .unwrap();
+        for changed in [
+            edt.replace("Role.Users", "Role.Other"),
+            edt.replace(">Extended<", ">Checked<"),
+            edt.replace(marker, &format!("{marker}{marker}")),
+            edt.replace(
+                "<xr:PropertyState>",
+                "<xr:PropertyState xmlns:xr='urn:other'>",
+            ),
+        ] {
+            assert!(
+                extension_root_edit_with_extended_default_roles(
+                    native.as_bytes(),
+                    changed.as_bytes(),
+                    |_| false
+                )
+                .is_err()
+            );
+        }
+    }
+
     #[test]
     fn extension_root_admits_a_changed_detail_in_an_existing_language() {
         let active = br#"<Configuration xmlns:v8="http://v8.1c.ru/8.1/data/core" uuid="root"><Properties><Name>Example</Name><DetailedInformation><v8:item><v8:lang>en</v8:lang><v8:content>Version 3</v8:content></v8:item><v8:item><v8:lang>ro</v8:lang><v8:content>Example</v8:content></v8:item></DetailedInformation></Properties><ChildObjects/></Configuration>"#;

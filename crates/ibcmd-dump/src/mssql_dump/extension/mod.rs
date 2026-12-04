@@ -1039,6 +1039,33 @@ fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
     }))
 }
 
+/// Read the control that the native XML projection currently omits for DefaultRoles.
+pub fn root_default_roles_are_extended(packed: &[u8]) -> Result<bool> {
+    let bytes = inflate_raw_deflate(packed)?;
+    let text = std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}');
+    let normalized = normalize_descriptor(text)?;
+    let Some(header_uuid) = super::refs::parse_configuration_header_uuid(&normalized.text) else {
+        return Ok(false);
+    };
+    let mut headers = normalized
+        .adopted
+        .iter()
+        .filter(|header| header.uuid.eq_ignore_ascii_case(&header_uuid));
+    let Some(header) = headers.next() else {
+        return Ok(false);
+    };
+    Ok(headers.next().is_none()
+        && header
+            .properties
+            .iter()
+            .filter(|(id, _)| {
+                properties::meaning("Configuration", id)
+                    == Some(properties::Meaning::Property("DefaultRoles"))
+            })
+            .map(|(_, state)| *state)
+            .eq([STATE_EXTENDED]))
+}
+
 pub use ibcmd_restructure::descriptor::AdoptedObject;
 
 /// The objects an extension image adopts: for every descriptor row named by the

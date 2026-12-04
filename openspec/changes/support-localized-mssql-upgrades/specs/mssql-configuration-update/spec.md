@@ -16,6 +16,12 @@ Extension import SHALL compare the native and EDT positions of an unchanged scal
 - **WHEN** the caller attempts to stage the extension
 - **THEN** the comparison reports the changed property and the stage remains unmodified.
 
+#### Scenario: EDT states the extension's existing DefaultRoles control explicitly
+
+- **GIVEN** an active root with DefaultRoles stored as Extended and an incoming EDT root with the same role list and one valid Extended marker
+- **WHEN** the caller proposes an otherwise supported root edit
+- **THEN** the loader accepts the marker during comparison and verifies the same control is stored in the proposed root before accepting the round trip.
+
 ### Requirement: Update localized DetailedInformation in an extension root
 
 Extension import SHALL support changes to the text of existing localized entries in the root DetailedInformation property when the stored root matches a supported envelope. The import SHALL compare the existing text with the source before replacing it and SHALL verify the exact resulting text by exporting the proposed image before staging it.

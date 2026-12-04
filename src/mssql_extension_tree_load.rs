@@ -173,10 +173,21 @@ fn compile_tree_edit_from_export(
         &mut keys,
         diff.changed.iter().chain(&diff.added).chain(&diff.removed),
     );
+    let root_key = keys.get("Configuration.xml").map(String::as_str);
+    let roles_extended = diff.changed.iter().any(|path| path == "Configuration.xml")
+        && root_default_roles_are_extended(active, root_key);
+    if roles_extended {
+        let old = std::fs::read(base_export.join("Configuration.xml"))?;
+        let new = std::fs::read(input_dir.join("Configuration.xml"))?;
+        if equivalent_root_with_extended_default_roles(&old, &new) {
+            diff.changed.retain(|path| path != "Configuration.xml");
+        }
+    }
     if diff.changed.is_empty() && diff.added.is_empty() && diff.removed.is_empty() {
         return Ok(None);
     }
-    let root_edit = compilation_root_edit(base_export, input_dir, &diff, &prefixes)?;
+    let root_edit =
+        compilation_root_edit(base_export, input_dir, &diff, &prefixes, roles_extended)?;
     let version_edit = root_edit.version;
     let details_edit = root_edit.detailed_information;
     let edits_root_properties = version_edit.is_some() || details_edit.is_some();
@@ -250,6 +261,7 @@ fn compile_tree_edit_from_export(
             tree: input_dir,
             active_export: base_export,
             prefixes: &prefixes,
+            roles_extended: roles_extended && root_default_roles_are_extended(&image, root_key),
         },
     )?;
 
@@ -505,13 +517,14 @@ fn validate_root_membership(
 /// are admitted here; their physical effects are classified by the planner.
 pub(crate) fn require_structural_root_correspondence(base: &Path, next: &Path) -> Result<()> {
     let diff = diff_trees_normalized(base, next)?;
-    compilation_root_edit(base, next, &diff, &[]).map(|_| ())
+    compilation_root_edit(base, next, &diff, &[], false).map(|_| ())
 }
 fn compilation_root_edit(
     base: &Path,
     input: &Path,
     diff: &TreeDiff,
     prefixes: &[String],
+    roles_extended: bool,
 ) -> Result<ibcmd_xml::extension_root::ExtensionRootEdit> {
     let root_selected = prefixes.is_empty() || under_prefixes("Configuration.xml", prefixes);
     if !root_selected && diff.added.iter().chain(&diff.removed).any(|path| {
@@ -524,12 +537,13 @@ fn compilation_root_edit(
     let new = std::fs::read_to_string(
         if root_selected { input } else { base }.join("Configuration.xml"),
     )?;
-    let edit = root_policy(&old, &new, true).map_err(|changed| {
-        anyhow!(
-            "unsupported extension root transition, nothing was staged: Configuration.xml ({})",
-            changed.join(", ")
-        )
-    })?;
+    let edit =
+        root_policy_with_native_roles(&old, &new, true, roles_extended).map_err(|changed| {
+            anyhow!(
+                "unsupported extension root transition, nothing was staged: Configuration.xml ({})",
+                changed.join(", ")
+            )
+        })?;
     validate_root_membership(base, input, diff, &edit)?;
     Ok(edit)
 }
@@ -720,6 +734,7 @@ struct Expected<'a> {
     tree: &'a Path,
     active_export: &'a Path,
     prefixes: &'a [String],
+    roles_extended: bool,
 }
 
 impl Expected<'_> {
@@ -773,11 +788,14 @@ fn verify_export(
         }
         let want = expected.root_of(path).join(path);
         let same = match (want.is_file(), back.contains(path)) {
-            (true, true) => same_content(
-                path,
-                &std::fs::read(&want).context("expected file")?,
-                &std::fs::read(scratch.0.join(path)).context("exported file")?,
-            ),
+            (true, true) => {
+                let want = std::fs::read(&want).context("expected file")?;
+                let back = std::fs::read(scratch.0.join(path)).context("exported file")?;
+                same_content(path, &want, &back)
+                    || (expected.roles_extended
+                        && path == "Configuration.xml"
+                        && equivalent_root_with_extended_default_roles(&back, &want))
+            }
             (false, false) => true,
             _ => false,
         };
@@ -929,12 +947,52 @@ fn root_policy(
     tree: &str,
     all_families: bool,
 ) -> std::result::Result<ibcmd_xml::extension_root::ExtensionRootEdit, Vec<String>> {
-    ibcmd_xml::extension_root::extension_root_edit(active.as_bytes(), tree.as_bytes(), |tag| {
+    root_policy_with_native_roles(active, tree, all_families, false)
+}
+
+fn root_policy_with_native_roles(
+    active: &str,
+    tree: &str,
+    all_families: bool,
+    roles_extended: bool,
+) -> std::result::Result<ibcmd_xml::extension_root::ExtensionRootEdit, Vec<String>> {
+    let allowed = |tag: &str| {
         if all_families {
             crate::mssql_dump::root_family_folder(tag).is_some()
         } else {
             TABLELESS_FAMILIES.iter().any(|(_, child)| *child == tag)
         }
+    };
+    if roles_extended {
+        ibcmd_xml::extension_root::extension_root_edit_with_extended_default_roles(
+            active.as_bytes(),
+            tree.as_bytes(),
+            allowed,
+        )
+    } else {
+        ibcmd_xml::extension_root::extension_root_edit(active.as_bytes(), tree.as_bytes(), allowed)
+    }
+}
+
+fn equivalent_root_with_extended_default_roles(active: &[u8], edited: &[u8]) -> bool {
+    ibcmd_xml::extension_root::extension_root_edit_with_extended_default_roles(
+        active,
+        edited,
+        |_| false,
+    )
+    .is_ok_and(|edit| edit.version.is_none() && edit.detailed_information.is_none())
+}
+
+fn root_default_roles_are_extended(image: &StorageImage, key: Option<&str>) -> bool {
+    key.and_then(|key| {
+        image
+            .entries()
+            .iter()
+            .find(|entry| entry.logical_key().as_str() == key)
+    })
+    .is_some_and(|entry| {
+        crate::mssql_dump::extension::root_default_roles_are_extended(entry.packed_payload())
+            .unwrap_or(false)
     })
 }
 #[cfg(test)]
@@ -1099,6 +1157,26 @@ pub(crate) fn stored_root_version(packed: &[u8], key: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_roles_marker_projection_checks_the_stored_control_state() {
+        const BASE: &str =
+            include_str!("../tests/fixtures/native-evidence/extension-root-version/base.txt");
+        let control = "6a447e3f-d9d7-4c97-a239-87e3fe6d8055";
+        for (text, extended) in [
+            (BASE.to_owned(), true),
+            (
+                BASE.replace(&format!("{control},3"), &format!("{control},2")),
+                false,
+            ),
+        ] {
+            let bytes = crate::module_blob::deflate_raw(text.as_bytes()).unwrap();
+            assert_eq!(
+                crate::mssql_dump::extension::root_default_roles_are_extended(&bytes).unwrap(),
+                extended
+            );
+        }
+    }
 
     #[test]
     fn native_root_version_patch_preserves_adoption_and_all_other_bytes() {
@@ -1913,7 +1991,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                compilation_root_edit(&old.0, &next.0, &diff, &prefixes).is_ok(),
+                compilation_root_edit(&old.0, &next.0, &diff, &prefixes, false).is_ok(),
                 valid,
                 "{prefixes:?}"
             );
@@ -1929,6 +2007,6 @@ mod tests {
         for files in [&mut diff.changed, &mut diff.added, &mut diff.removed] {
             files.retain(|p| under_prefixes(p, &prefixes));
         }
-        compilation_root_edit(&old.0, &next.0, &diff, &prefixes).unwrap();
+        compilation_root_edit(&old.0, &next.0, &diff, &prefixes, false).unwrap();
     }
 }
