@@ -4471,6 +4471,10 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    let mut metadata_field_declarations = metadata_field_declarations;
+    if let Some(extension) = extension::active() {
+        extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
+    }
     let information_register_field_refs = if extract_metadata_xml {
         build_information_register_field_reference_index_from_texts(
             metadata_texts,
@@ -5909,7 +5913,7 @@ fn dump_table_rows_streamed(
     );
     let field_part_started = Instant::now();
     let field_part_cpu = process_cpu_ms();
-    let metadata_field_declarations = if build_field_conversion_indexes {
+    let mut metadata_field_declarations = if build_field_conversion_indexes {
         build_metadata_field_declaration_index_from_texts(
             &index_metadata_texts,
             &object_refs,
@@ -5923,6 +5927,9 @@ fn dump_table_rows_streamed(
     } else {
         MetadataFieldDeclarationIndex::default()
     };
+    if let Some(extension) = extension::active() {
+        extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
+    }
     timings.prepare_field_declarations_ms += elapsed_ms(field_part_started);
     cpu_add(
         &mut timings,
