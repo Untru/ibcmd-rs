@@ -188,8 +188,10 @@ def schema_generation(snapshot):
     named = {}
     for relation in relations[1:]:
         fields = split_brace(relation)
-        require(fields[0].startswith('"') and fields[0].endswith('"') and fields[0] not in named, 'invalid DBSchema relation name')
-        named[fields[0][1:-1].lower()] = relation
+        require(fields[0].startswith('"') and fields[0].endswith('"'), 'invalid DBSchema relation name')
+        name = fields[0][1:-1].lower()
+        require(name not in named, 'duplicate DBSchema relation name')
+        named[name] = relation
     del current['currentschema']
     return named, current
 
@@ -587,6 +589,15 @@ def case_type(own, definition_membership=False, schedule_body=False):
                 physical_columns = [row for row in after['catalog']['columns'] if relation_of(row) == named.lower()]
                 require(len(physical_columns) == len(FIELDS) and
                         {row.get('column',row.get('column_name')).lower() for row in physical_columns} == set(FIELDS), 'physical job column census differs')
+                indexes = [row for row in after['catalog']['indexes'] if relation_of(row)==named.lower()]
+                require(len(indexes)==1, 'physical job index census differs')
+                if self.backend=='mssql':
+                    index = indexes[0]
+                    require(index['column'].lower()=='_id' and index['unique'] is True and index['kind']=='CLUSTERED' and not index['included'] and not index['descending'] and index['key_ordinal']==1, 'MSSQL job identity index differs')
+                else:
+                    index = indexes[0]
+                    expected = f'CREATE UNIQUE INDEX {named.lower()}_1 ON public.{named.lower()} USING btree (_id)'
+                    require(index['indexdef'].lower()==expected.lower(), 'PG job identity index differs')
                 values = after['tables'][named]
                 require(len(values) == int(seeded), 'wrong first runtime instance census')
                 if seeded:
