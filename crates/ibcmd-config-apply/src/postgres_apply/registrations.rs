@@ -114,6 +114,15 @@ fn fields(
     })
 }
 
+fn file_rows_query(f: &Fields) -> String {
+    // The native filename column uses a character type. Ask the protocol
+    // client for its text OID explicitly rather than a generic Other cell.
+    format!(
+        "SELECT {},{},{}::text FROM {}",
+        f.file_id, f.key, f.name, f.files
+    )
+}
+
 fn read_registers(
     connection: &mut PgConnection,
     definitions: &[PhysicalTable],
@@ -145,20 +154,15 @@ fn read_registers(
             Ok(())
         },
     )?;
-    query_on(
-        connection,
-        &format!("SELECT {},{},{} FROM {}", f.file_id, f.key, f.name, f.files),
-        &[],
-        &mut |mut row| {
-            crate::cancel::check()?;
-            rows.files.push(FileEntry {
-                registration: row.take_binary(0)?.as_slice().try_into()?,
-                key: row.take_binary(1)?.as_slice().try_into()?,
-                file: row.take_text(2)?,
-            });
-            Ok(())
-        },
-    )?;
+    query_on(connection, &file_rows_query(&f), &[], &mut |mut row| {
+        crate::cancel::check()?;
+        rows.files.push(FileEntry {
+            registration: row.take_binary(0)?.as_slice().try_into()?,
+            key: row.take_binary(1)?.as_slice().try_into()?,
+            file: row.take_text(2)?,
+        });
+        Ok(())
+    })?;
     rows.registrations.sort();
     rows.files.sort();
     Ok(rows)
@@ -415,4 +419,29 @@ pub(super) fn restore(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_filename_is_requested_as_protocol_text() {
+        let fields = Fields {
+            register: String::new(),
+            files: "public.\"files\"".into(),
+            id: String::new(),
+            kind: String::new(),
+            node: String::new(),
+            object: String::new(),
+            message: String::new(),
+            file_id: "\"owner\"".into(),
+            key: "\"key\"".into(),
+            name: "\"filename\"".into(),
+        };
+        assert_eq!(
+            file_rows_query(&fields),
+            "SELECT \"owner\",\"key\",\"filename\"::text FROM public.\"files\""
+        );
+    }
 }

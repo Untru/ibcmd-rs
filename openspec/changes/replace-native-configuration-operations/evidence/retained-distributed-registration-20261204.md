@@ -45,3 +45,37 @@ aggregate receipt SHA-256
 That run created no SQL databases. The actual SQL matrix includes seeded
 remote nodes, add/remove, selected and missing registration, marked-node
 refusal, rollback/recovery, reapplication, exact XML and repeat.
+
+## Live SQL acceptance, sealed integrated candidate
+
+Actual own-only matrix run `own-distributed-registration-cd64a65cbe`,
+candidate `baf5456f424b794d3b8efadbfc28864b6447a1a2`, SHA256
+`76c46c8c8c02a56c3a4a8972bedc8b3a8016c9c1a99982f01d78a1252eec0b62`,
+fixture pin `0b42ad11c12cbeda47e11495a2dfcabd8171ac9f`, aggregate manifest
+`dc73877a92cc57eab4a521853dba5fbc75fca68da50a3a02cabb70e6c4d8e7ef`.
+All four owned targets were dropped and their absence verified. The two
+MSSQL databases started from a 3,809,280-byte generated File seed each.
+
+| Backend / profile | Result | Individual manifest SHA256 |
+| --- | --- | --- |
+| MSSQL 8.3.27.2214 | Add and inverse remove, marked-node refusal, rehearsal, rollback backup/restore/reapply, own export/repeat exact | `c9c28abb4be00c20fc6e05088053476c5ed669751cb14bc0c6f638e8fe7f0475` |
+| MSSQL 8.5.1.1529 | Same complete cycle | `9e719dd75b6bd2049ba49b45b1658e8cab469910a7fa8f11348faa2ba947a74d` |
+| PostgreSQL 8.3.27.2214 | Initial apply safely refused lock contention `55P03` on the persistent catalog; exact preimage unchanged | `cbdff1bea0e0da5448d92f81877a8351a305b19ea5ec331429923fc015589ca0` |
+| PostgreSQL 8.5.1.1529 | Initial import/apply and actual remote-node registration seed succeeded; retained add refused a filename wire-type mismatch, exact staged preimage retained | `8b61065c845d06e0d75a30f2ee06304145a2205aab192ba53af8a70405a1e8f5` |
+
+Each successful SQL Server transition produced exactly three registration
+rows and their three filename rows; only the two proved registration
+relations changed among all nonservice relations, and the physical catalog
+was exact. The SQL Server marked-node control was refused before writing,
+then the original eligible stage was applied. The actual restore and
+reapply compared the full physical registration preimage and postimage, and
+the final unstaged repeat was exact. No native process was used.
+
+The actual PostgreSQL 1529 failure revealed that the driver treats its
+character-column OID as `Other` rather than `Text`. The registration row
+reader now explicitly requests that bound filename column as protocol
+`text`, without altering the physical definition, content, SQL mutation or
+lock. Targeted SQL generation regression 1/1, all four shared/actual File
+distributed-leaf tests, and scoped Clippy passed. The corrected live PG
+matrix is still required; the 27 lock refusal does not justify relaxing
+the persistent-catalog lock.
