@@ -79,3 +79,23 @@ lock. Targeted SQL generation regression 1/1, all four shared/actual File
 distributed-leaf tests, and scoped Clippy passed. The corrected live PG
 matrix is still required; the 27 lock refusal does not justify relaxing
 the persistent-catalog lock.
+
+## Both-profile PostgreSQL execution (2026-12-04)
+
+The clean `cb4a2840682b11cd8f162beb7fe5c810ecc8d9ab` binary
+(SHA256 `091569bd92bc7f432c312fc29ec2d89e222165f0e4897fc4bd2a4d381a4a0e38`)
+passed initial creation/apply, populated remote Node and historical
+registration seed, and exact retained source import on both profiles.
+Both actual retained add operations then refused with PostgreSQL 42804:
+`column "_filename" is of type mvarchar but expression is of type text`.
+The complete stage remained unchanged. All two databases were dropped
+and verified absent; 20,763,553 bytes of scratch were removed.
+Manifest `own-distributed-registration-6ed06263c1/manifest.json`,
+SHA256 `4dc27ec813459e8971424c59cf25c1e4628b5186f6af6fadd946ec245b096cf4`.
+
+The PostgreSQL mutation now obtains the exact, already verified filename
+column type from the shared physical renderer, retaining a text protocol
+parameter and explicitly converting it to the actual bounded storage
+type. The shared transaction, exact-row and before/after census checks
+are unchanged. The targeted SQL rendering regression passes for both
+read and insert; a new sealed actual SQL replay is required.

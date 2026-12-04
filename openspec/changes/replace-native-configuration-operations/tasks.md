@@ -212,8 +212,11 @@ and `verify-change` / `review-change` to each integrated increment.
   and both-profile 118-test metadata-model run pass. Both profiles also
   pass the complete own Table/Cube Form XML/CF/XML inverse including
   ConfigDumpInfo and correct nested paths. DimensionTable's
-  envelope, service projection and all-backend initial/existing publication
-  remain open under the managed external-source Form requirement.
+  envelope remains open; all four File XML/CF first-publication cycles now
+  also pass with the bound service plan, unchanged virtual allocations and
+  repeat. Live SQL first publication, retained changes and exact default-role/
+  native service ordering remain open under the managed external-source Form
+  requirement.
   Existing Role Rights now have closed descriptor/target graph validation,
   native dependent field denial projection and guarded source readback.
   [Planner evidence](evidence/existing-role-rights-20261203.md),
@@ -328,6 +331,10 @@ and `verify-change` / `review-change` to each integrated increment.
     historical file-list and node-pair decision; atomic File/PG/MSSQL
     publication and exact recovery; actual positive and refusal cases on
     both exact profiles, without platform commands (#817).
+    Both profiles pass File and MSSQL; both PostgreSQL staged adds exposed
+    the same filename storage-type mismatch. The renderer-based fix is
+    tested locally and awaits a fresh live replay.
+    [Evidence](evidence/retained-distributed-registration-20261204.md).
   - [ ] Compose complete retained descriptor-only display changes with the
     locked empty/live distributed registration decision, including populated
     user and application data preservation. Verify File, PostgreSQL and

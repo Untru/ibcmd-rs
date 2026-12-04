@@ -43,6 +43,17 @@ native physical execution on either required platform. DimensionTable is a
 separate class and its envelope must be independently established. All three
 families still require complete service and publication evidence; do not
 infer HelpProps role codes or registry preorder from display names.
+
+The initial service planner must use the same separately bound managed
+Form body and registry generation as other owner families, based on the
+already closed nested descriptor name graph. Its owner-specific class is
+read from the schema and verified against the actual descriptor edge, not
+derived from the form name. Preserve the existing EDS records' relative
+order, virtual allocations and unrelated type/name/help/XDTO caches; no
+additional physical table is allocated for a Form. The initial lane for
+direct Table/Cube forms with no default references is separate from
+complete same-stage native preorder/default-role evidence and retained
+publication. Missing body and mismatched collection class must refuse.
 The [read-only public CF census](evidence/eds-form-envelope-20261204.md)
 independently confirms both direct revision-13 descriptor records in one
 immutable upstream archive; the current-profile generated source tests

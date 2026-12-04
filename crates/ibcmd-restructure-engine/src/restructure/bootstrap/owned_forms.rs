@@ -35,10 +35,16 @@ struct FormFamily {
     envelope: OwnedFormEnvelope,
 }
 
+enum NameBinding<'a> {
+    Declare(&'a mut BTreeSet<String>),
+    Verify(&'a BTreeSet<String>),
+}
+
 #[derive(Default)]
 pub(super) struct InitialOwnedForms {
     pub forms: Vec<OwnedForm>,
     names: BTreeSet<String>,
+    identities: BTreeSet<String>,
     specialty_roles: BTreeMap<String, OwnedFormRole>,
 }
 
@@ -79,7 +85,7 @@ impl InitialOwnedForms {
             collection.identities,
             staged,
             context,
-            declared,
+            NameBinding::Declare(declared),
         )
     }
 
@@ -112,8 +118,54 @@ impl InitialOwnedForms {
             ids,
             staged,
             context,
-            declared,
+            NameBinding::Declare(declared),
         )
+    }
+
+    /// A nested EDS owner is reached through the already verified complete
+    /// descriptor graph, not the root declaration list. Require the exact
+    /// owner-specific raw collection class and use the same managed Form
+    /// body/service binder as the other families.
+    pub fn bind_eds_owners(
+        &mut self,
+        descriptors: &[super::owned_descriptors::OwnedDescriptor],
+        staged: &BTreeMap<String, &Vec<u8>>,
+        context: &mut ExportContext,
+        declared: &BTreeSet<String>,
+    ) -> Result<()> {
+        use ibcmd_restructure::schema::external_data_source_child_layout as eds;
+        let mut by_owner = BTreeMap::<&str, Vec<&super::owned_descriptors::OwnedDescriptor>>::new();
+        for child in descriptors
+            .iter()
+            .filter(|entry| entry.kind == eds::FORM_KIND)
+        {
+            by_owner.entry(&child.owner).or_default().push(child);
+        }
+        for owner in descriptors
+            .iter()
+            .filter(|entry| super::nested_external_sources::is_child(entry.kind))
+        {
+            let Some(children) = by_owner.remove(owner.id.as_str()) else {
+                continue;
+            };
+            let class = eds::forms_collection(owner.kind);
+            ensure!(
+                !class.is_empty() && children.iter().all(|entry| entry.class == class),
+                "nested EDS Form declaration class differs from its owner"
+            );
+            self.bind_identities(
+                &owner.id,
+                FormFamily {
+                    class,
+                    envelope: owned_form_envelope_for_owner(owner.kind)?,
+                },
+                children.into_iter().map(|entry| entry.id.clone()).collect(),
+                staged,
+                context,
+                NameBinding::Verify(declared),
+            )?;
+        }
+        Ok(())
     }
 
     fn bind_specialty_roles(
@@ -138,7 +190,7 @@ impl InitialOwnedForms {
         identities: Vec<String>,
         staged: &BTreeMap<String, &Vec<u8>>,
         context: &mut ExportContext,
-        declared: &mut BTreeSet<String>,
+        mut binding: NameBinding<'_>,
     ) -> Result<()> {
         let owner_name = context
             .names
@@ -146,9 +198,19 @@ impl InitialOwnedForms {
             .context("owned form parent has no name")?
             .to_owned();
         for id in identities {
+            match &mut binding {
+                NameBinding::Declare(declared) => ensure!(
+                    declared.insert(id.clone()),
+                    "owned form {id} has more than one metadata owner"
+                ),
+                NameBinding::Verify(declared) => ensure!(
+                    declared.contains(&id),
+                    "nested Form {id} is not in the bound descriptor graph"
+                ),
+            }
             ensure!(
-                declared.insert(id.clone()),
-                "owned form {id} has more than one metadata owner"
+                self.identities.insert(id.clone()),
+                "owned Form service identity has more than one owner"
             );
             let row = staged
                 .get(&id)
@@ -170,7 +232,13 @@ impl InitialOwnedForms {
                 self.names.insert(names.full_name.to_lowercase()),
                 "owned Form name is ambiguous"
             );
-            context.names.add(&names);
+            match &binding {
+                NameBinding::Declare(_) => context.names.add(&names),
+                NameBinding::Verify(_) => ensure!(
+                    context.names.name(&id) == Some(names.full_name.as_str()),
+                    "nested Form name differs from its verified owner graph"
+                ),
+            }
             self.forms.push(OwnedForm {
                 owner: owner.to_owned(),
                 class: family.class,

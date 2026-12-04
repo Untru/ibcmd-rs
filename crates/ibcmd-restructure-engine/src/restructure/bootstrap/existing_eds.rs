@@ -315,6 +315,7 @@ fn records(graph: &Graph, configuration: &str, classes: &[String]) -> Result<Vec
         &mut projected,
         &mut BTreeSet::new(),
         &mut BTreeMap::new(),
+        None,
     )?;
     ensure!(
         projected == classes,

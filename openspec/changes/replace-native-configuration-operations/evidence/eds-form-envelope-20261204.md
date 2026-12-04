@@ -100,3 +100,46 @@ evidenced for Table and Cube descriptors; complete generated service
 registry order, HelpProps role projection, initial and existing publication
 on all three backends, and the DimensionTable envelope remain separate
 open acceptance requirements. No service-layer refusal has been weakened.
+
+## Initial Table/Cube publication (2026-12-04)
+
+The new generated service-plan test first failed with exactly
+`unmeasured EDS child service kind Form`. The closed owned descriptor
+graph now binds the exact declared EDS Form collection, separately scoped
+identity and common managed Form body/service plan. The EDS graph consumes
+the bound records, preserving existing record order and virtual table and
+type allocations; no physical relation is added for a Form. Default
+references and the distinct DimensionTable envelope remain unadmitted by
+this measured direct Table/Cube lane.
+
+- `cargo test --locked -p ibcmd-restructure-engine --test bootstrap
+  initial_nested_eds_owned_managed_forms_are_bound_without_physical_allocation`:
+  first refusal above, then passed on both profiles; checks exact parent,
+  class, name and asset inventory, unchanged other registry records,
+  DBNames, physical count and HelpProps/TypeIndex/NamesTables/XDTO.
+  Negative missing body and wrong owner-class tests also pass; full
+  bootstrap suite 214/214.
+- The extended `cf_external_data_source::nested_eds_table_cube_managed_form_source_compiles_and_reads_back_on_both_profiles`
+  integration test now performs a real own File create/apply/export for
+  both XML import and CF load on both profiles (four database cycles)
+  in addition to the CF roundtrip. It passed 1/1,
+  including exact nested Form XML, body, stored descriptor inverse,
+  ConfigDumpInfo presence, and byte-identical repeat. The disposable
+  trees and each File database were removed and absence verified before
+  moving to the next case. The candidate has empty PATH and its platform
+  discovery environment removed.
+- `tools/own-eds-managed-forms-sql.py` dry-run binds both SQL backends,
+  both profiles, XML and CF ingress (eight cases), the public fixture pin
+  and ten generated source files per profile. Live first SQL publication
+  is still to be executed.
+- `cargo xtask affected --base 58f36bcf0a59f97a24d932c690e3ff70aa083aa3`
+  and `cargo xtask check --base 58f36bcf0a59f97a24d932c690e3ff70aa083aa3`:
+  all six steps passed, including 420 config-apply unit tests, its
+  integration suites, full restructure engine, and the five EDS tests.
+  The final expanded File XML/CF test and format/policy/strict OpenSpec
+  checks were rerun separately.
+
+This is concrete own-only initial publication; it is not independent
+same-stage native service/order evidence or the retained add/edit/remove
+cycle. The existing-stage EDS route still refuses a Form cohort that
+does not have a complete bound service plan.

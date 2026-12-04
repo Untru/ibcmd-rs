@@ -77,32 +77,41 @@ impl Drop for Tree {
     }
 }
 
+fn platform_free_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command.env("PATH", "");
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if ["IBCMD_", "V8", "ONEC", "JAVA_", "JDK_", "EDT_"]
+            .iter()
+            .any(|prefix| name.starts_with(*prefix))
+        {
+            command.env_remove(key);
+        }
+    }
+    command
+}
+
 fn bootstrap(source: &Path, cf: &Path, version: &str) -> std::process::Output {
     let platform = if version == "2.20" {
         "8.3.27.2214"
     } else {
         "8.5.1.1529"
     };
-    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    platform_free_command()
         .args(["cf", "bootstrap", "--base-free", "--platform", platform])
         .arg(source)
         .arg(cf)
-        .env("PATH", "")
         .output()
         .unwrap()
 }
 fn export(cf: &Path, source: &Path, version: &str, strict: bool) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    let mut command = platform_free_command();
     command.args(["cf", "export", "--source-version", version]);
     if strict {
         command.args(["--fail-on-opaque", "--index"]);
     }
-    command
-        .arg(cf)
-        .arg(source)
-        .env("PATH", "")
-        .output()
-        .unwrap()
+    command.arg(cf).arg(source).output().unwrap()
 }
 fn compatibility_export(cf: &Path, source: &Path, version: &str) {
     let output = export(cf, source, version, false);
@@ -318,6 +327,85 @@ fn nested_eds_table_cube_managed_form_source_compiles_and_reads_back_on_both_pro
                 "{profile}: Form body inverse"
             );
         }
+
+        // Initial own publication must consume the real nested Form rows,
+        // not just compile a CF that cannot be applied to an infobase.
+        // This test retains no database or source tree after the cycle.
+        for (verb, ingress) in [("import", &source), ("load", &cf)] {
+            let db_tree = Tree::new();
+            let db = db_tree.0.join("file-db");
+            fs::create_dir(&db).unwrap();
+            let run = |args: Vec<std::ffi::OsString>| {
+                platform_free_command()
+                    .arg("infobase")
+                    .args(args)
+                    .arg(format!("--db-path={}", db.display()))
+                    .arg(format!("--platform={profile}"))
+                    .output()
+                    .unwrap()
+            };
+            succeeded(&run(vec![
+                "create".into(),
+                "--create-database".into(),
+                "--locale=en_US".into(),
+            ]));
+            succeeded(&run(vec![
+                "config".into(),
+                verb.into(),
+                ingress.as_os_str().to_owned(),
+            ]));
+            let apply = || {
+                run(vec![
+                    "config".into(),
+                    "apply".into(),
+                    "--dynamic=disable".into(),
+                    "--force".into(),
+                ])
+            };
+            succeeded(&apply());
+            let file_export = db_tree.0.join("file-export");
+            succeeded(&run(vec![
+                "config".into(),
+                "export".into(),
+                file_export.as_os_str().to_owned(),
+            ]));
+            assert!(file_export.join("ConfigDumpInfo.xml").is_file());
+            let file_entries = base_free_entries(&file_export, version(dialect)).unwrap();
+            for (_, owner, id, form) in &ids {
+                assert_eq!(
+                    fs::read(file_export.join(format!("{form}.xml"))).unwrap(),
+                    fs::read(restored.join(format!("{form}.xml"))).unwrap(),
+                );
+                assert_eq!(
+                    fs::read(file_export.join(format!("{form}/Ext/Form.xml"))).unwrap(),
+                    fs::read(restored.join(format!("{form}/Ext/Form.xml"))).unwrap(),
+                );
+                let body = format!("{id}.0");
+                for key in [owner.as_str(), *id, body.as_str()] {
+                    assert_eq!(
+                        inflate_complete_row(&entries[key]).unwrap(),
+                        inflate_complete_row(&file_entries[key]).unwrap(),
+                        "{profile}: File {verb} publication and export inverse {key}",
+                    );
+                }
+            }
+            let applied = fs::read(db.join("1Cv8.1CD")).unwrap();
+            succeeded(&apply());
+            assert_eq!(
+                applied,
+                fs::read(db.join("1Cv8.1CD")).unwrap(),
+                "{profile}: repeated apply after {verb}"
+            );
+            let disposed_db = db_tree.0.clone();
+            drop(db_tree);
+            assert!(
+                !disposed_db.exists(),
+                "owned File case scratch was not removed"
+            );
+        }
+        let disposed = tree.0.clone();
+        drop(tree);
+        assert!(!disposed.exists(), "owned EDS test scratch was not removed");
     }
 }
 

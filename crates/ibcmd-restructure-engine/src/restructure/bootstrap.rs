@@ -368,6 +368,7 @@ pub fn plan_with_clock(
         subsystems::bind(subsystem_roots, &uuid, &staged, &mut context, &mut declared)?;
     let owned_descriptors =
         owned_descriptors::bind(&root_facts.children, &staged, &mut context, &mut declared)?;
+    owned.bind_eds_owners(&owned_descriptors, &staged, &mut context, &declared)?;
     let mut hidden_external_ids = BTreeSet::new();
     for child in &owned_descriptors {
         if nested_external_sources::is_child(child.kind) {
@@ -557,6 +558,7 @@ pub fn plan_with_clock(
                             &mut classes,
                             &mut descriptors,
                             &mut kinds,
+                            Some(&owned),
                         )?);
                         generated_owners.push(
                             verified

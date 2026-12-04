@@ -90,6 +90,7 @@ pub(super) struct Descriptor {
     full: String,
     generated: Vec<GeneratedTypeName>,
     refs: Vec<String>,
+    forms: Vec<String>,
     members: Vec<Member>,
     source: String,
     hierarchy: String,
@@ -137,6 +138,7 @@ impl Descriptor {
             }
         }
         let mut refs = Vec::new();
+        let mut forms = Vec::new();
         let mut members = Vec::new();
         if let Some(children) = object.child("ChildObjects") {
             for child in &children.children {
@@ -150,6 +152,29 @@ impl Descriptor {
                         .uuid
                         .clone();
                     refs.push(id);
+                    continue;
+                }
+                if child.name == eds::FORM_KIND {
+                    ensure!(
+                        is_child(kind) && child.attrs.is_empty() && child.children.is_empty(),
+                        "invalid EDS separate Form declaration"
+                    );
+                    // The direct Table/Cube envelope is independently
+                    // evidenced; an unknown owner cannot use this lane.
+                    ibcmd_metadata_model::metadata_model::common::owned_form_envelope_for_owner(
+                        kind,
+                    )?;
+                    let name = format!("{full}.{}.{}", eds::FORM_KIND, child.text);
+                    let form = context
+                        .index
+                        .objects
+                        .get(&name)
+                        .context("EDS Form is not a bound descriptor")?;
+                    ensure!(
+                        form.kind == eds::FORM_KIND && !forms.contains(&form.uuid),
+                        "duplicate or mismatched EDS Form identity"
+                    );
+                    forms.push(form.uuid.clone());
                     continue;
                 }
                 let known_member = matches!(
@@ -284,6 +309,7 @@ impl Descriptor {
             full,
             generated,
             refs,
+            forms,
             members,
             source: native_text(props.child_text("NameInDataSource").unwrap_or_default()),
             hierarchy: native_text(
@@ -393,12 +419,14 @@ impl Graph {
         classes: &mut Vec<String>,
         descriptors: &mut BTreeSet<String>,
         kinds: &mut BTreeMap<String, String>,
+        owned_forms: Option<&super::owned_forms::InitialOwnedForms>,
     ) -> Result<Vec<NewRecord>> {
         fn emit(
             n: &Node,
             parent: &str,
             classes: &mut Vec<String>,
             out: &mut Vec<NewRecord>,
+            owned_forms: Option<&super::owned_forms::InitialOwnedForms>,
         ) -> Result<()> {
             let d = &n.descriptor;
             out.push(record(
@@ -409,7 +437,7 @@ impl Graph {
                 classes,
             )?);
             for next in &n.children {
-                emit(next, &d.header.uuid, classes, out)?;
+                emit(next, &d.header.uuid, classes, out, owned_forms)?;
             }
             for member in &d.members {
                 out.push(record(
@@ -419,6 +447,19 @@ impl Graph {
                     (0, 0),
                     classes,
                 )?);
+            }
+            if !d.forms.is_empty() {
+                let bound = owned_forms
+                    .context("EDS Form service plan is absent")?
+                    .records_for_parent(&d.header.uuid, classes)?;
+                ensure!(
+                    d.forms
+                        .iter()
+                        .map(String::as_str)
+                        .eq(bound.iter().map(|record| record.uuid.as_str())),
+                    "EDS Form registry records differ from the complete owner declaration"
+                );
+                out.extend(bound);
             }
             Ok(())
         }
@@ -449,7 +490,7 @@ impl Graph {
             );
         }
         let mut result = Vec::new();
-        emit(&self.root, configuration, classes, &mut result)?;
+        emit(&self.root, configuration, classes, &mut result, owned_forms)?;
         Ok(result)
     }
     pub(super) fn allocation_count(&self) -> usize {

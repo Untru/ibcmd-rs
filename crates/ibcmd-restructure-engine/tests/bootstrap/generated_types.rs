@@ -12,6 +12,20 @@ const FAMILIES: &[(&str, &str)] = &[
     ("SettingsStorages", "SettingsStorage"),
     ("WSReferences", "WSReference"),
 ];
+const EDS_FORM_PROBES: &[(&str, &str, &str, &str)] = &[
+    (
+        "table",
+        "ProbeTableForm",
+        "e16a0000-0000-4000-8000-000000000011",
+        "87f7ae12-3120-4257-92a1-11beacd7b790",
+    ),
+    (
+        "cube",
+        "ProbeCubeForm",
+        "e16a0000-0000-4000-8000-000000000012",
+        "959bb0a7-39af-49f7-97cd-b9702bcf6cf0",
+    ),
+];
 
 fn append(configuration: &mut Vec<u8>, kind: &str, name: &str) {
     *configuration = String::from_utf8(configuration.clone())
@@ -128,7 +142,9 @@ pub(super) fn extend_standalone(
     ));
     if matches!(
         family,
-        "ExternalDataSourceNested" | "ExternalDataSourceNestedExtraField"
+        "ExternalDataSourceNested"
+            | "ExternalDataSourceNestedExtraField"
+            | "ExternalDataSourceNestedForms"
     ) {
         // Existing compact clean-room matrix fixture, no private config.
         let matrix =
@@ -171,6 +187,39 @@ pub(super) fn extend_standalone(
                     .replace("Поле1", "ДополнительноеПоле")
                     .replace("<NameInDataSource>Test<", "<NameInDataSource>ExtraSource<");
                 xml.insert_str(end, &extra);
+            }
+            if family == "ExternalDataSourceNestedForms" {
+                for (_, form_name, form_id, _) in
+                    EDS_FORM_PROBES.iter().filter(|probe| probe.0 == name)
+                {
+                    let donor = std::fs::read_to_string(public.join(
+                        "Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml",
+                    ))
+                    .unwrap();
+                    let donor_id = MetadataXml::parse(donor.as_bytes())
+                        .unwrap()
+                        .object()
+                        .unwrap()
+                        .attr("uuid")
+                        .unwrap()
+                        .to_owned();
+                    let form_xml = donor
+                        .replace(&donor_id, form_id)
+                        .replace("CovOwnedScalarButtonCheck_true", form_name);
+                    xml = xml.replace(
+                        "</ChildObjects>",
+                        &format!("<Form>{form_name}</Form></ChildObjects>"),
+                    );
+                    files.push((
+                        source.join(
+                            PathBuf::from(&path)
+                                .with_extension("")
+                                .join("Forms")
+                                .join(format!("{form_name}.xml")),
+                        ),
+                        Arc::new(form_xml.into_bytes()),
+                    ));
+                }
             }
             files.push((source.join(path), Arc::new(xml.into_bytes())));
         }
@@ -680,6 +729,124 @@ fn initial_nested_external_source_matches_native_virtual_relations_and_cache_sha
             .insert(format!("{table}.999"), deflate(b"unclassified").unwrap());
         regenerate_versions(&mut invalid);
         assert!(plan(&invalid, &opts).is_err());
+    }
+}
+
+#[test]
+fn initial_nested_eds_owned_managed_forms_are_bound_without_physical_allocation() {
+    use ibcmd_restructure::schema::external_data_source_child_layout as eds;
+    use ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan;
+    use ibcmd_restructure_engine::si;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let input = |family| {
+            member_source_input(
+                profile,
+                false,
+                None,
+                false,
+                MemberSource {
+                    generated_type_standalone: Some(family),
+                    ..Default::default()
+                },
+            )
+        };
+        let before = plan(&input("ExternalDataSourceNested"), &opts).unwrap();
+        let stage = input("ExternalDataSourceNestedForms");
+        let after = plan(&stage, &opts).unwrap();
+        let cache = |result: &BootstrapPlan, name: &str| {
+            inflate(
+                &result
+                    .params
+                    .iter()
+                    .find(|row| row.name == name)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap()
+        };
+        for name in [
+            rows::TYPE_INDEX,
+            rows::NAMES_TABLES,
+            rows::HELP_PROPS,
+            rows::XDTO,
+        ] {
+            assert_eq!(
+                cache(&before, name),
+                cache(&after, name),
+                "{profile:?}: unrelated cache {name}"
+            );
+        }
+        assert_eq!(before.created_tables.len(), after.created_tables.len());
+        assert_eq!(before.names.entries, after.names.entries);
+        let old = si::parse(&cache(&before, rows::REGISTRY)).unwrap();
+        let new = si::parse(&cache(&after, rows::REGISTRY)).unwrap();
+        assert_eq!(new.records.len(), old.records.len() + EDS_FORM_PROBES.len());
+        assert_eq!(
+            new.records
+                .iter()
+                .filter(|record| !EDS_FORM_PROBES.iter().any(|probe| probe.2 == record.uuid))
+                .map(|record| (
+                    &record.uuid,
+                    &record.parent,
+                    &new.classes[record.kind],
+                    &record.name
+                ))
+                .collect::<Vec<_>>(),
+            old.records
+                .iter()
+                .map(|record| (
+                    &record.uuid,
+                    &record.parent,
+                    &old.classes[record.kind],
+                    &record.name
+                ))
+                .collect::<Vec<_>>(),
+        );
+        for (owner, name, id, parent) in EDS_FORM_PROBES {
+            let record = &new.records[new.index_of(id).unwrap()];
+            assert_eq!(record.parent, *parent);
+            assert_eq!(record.name, *name);
+            assert_eq!(
+                new.classes[record.kind],
+                if *owner == "table" {
+                    eds::TABLE_FORMS_COLLECTION
+                } else {
+                    eds::CUBE_FORMS_COLLECTION
+                }
+            );
+            assert!(after.asset_rows.contains(&format!("{id}.0")));
+        }
+        let mut missing = stage.clone();
+        missing
+            .staged_rows
+            .remove(&format!("{}.0", EDS_FORM_PROBES[0].2))
+            .unwrap();
+        regenerate_versions(&mut missing);
+        assert!(
+            plan(&missing, &opts).is_err(),
+            "missing declared EDS form body"
+        );
+        let mut wrong_class = stage.clone();
+        let table = EDS_FORM_PROBES[0].3;
+        let row = String::from_utf8(inflate(&wrong_class.staged_rows[table]).unwrap()).unwrap();
+        assert_eq!(row.matches(eds::TABLE_FORMS_COLLECTION).count(), 1);
+        wrong_class.staged_rows.insert(
+            table.to_owned(),
+            deflate(
+                row.replace(eds::TABLE_FORMS_COLLECTION, eds::CUBE_FORMS_COLLECTION)
+                    .as_bytes(),
+            )
+            .unwrap(),
+        );
+        regenerate_versions(&mut wrong_class);
+        assert!(
+            plan(&wrong_class, &opts).is_err(),
+            "foreign EDS Form owner class"
+        );
     }
 }
 

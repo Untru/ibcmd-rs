@@ -66,6 +66,7 @@ struct Fields {
     file_id: String,
     key: String,
     name: String,
+    name_type: String,
 }
 
 fn fields(
@@ -100,6 +101,11 @@ fn fields(
         register.columns.len() == 5 && files.columns.len() == 3,
         "PostgreSQL registration columns differ"
     );
+    let filename = files
+        .columns
+        .iter()
+        .find(|column| column.name.eq_ignore_ascii_case(reg::FILE_NAME))
+        .context("PostgreSQL registration filename field absent")?;
     Ok(Fields {
         register: physical::qualified(&register.name.to_ascii_lowercase())?,
         files: physical::qualified(&files.name.to_ascii_lowercase())?,
@@ -111,6 +117,7 @@ fn fields(
         file_id: column(files, reg::FILE_REGISTER_ID)?,
         key: column(files, reg::FILE_KEY)?,
         name: column(files, reg::FILE_NAME)?,
+        name_type: renderer.column_type(filename)?,
     })
 }
 
@@ -120,6 +127,16 @@ fn file_rows_query(f: &Fields) -> String {
     format!(
         "SELECT {},{},{}::text FROM {}",
         f.file_id, f.key, f.name, f.files
+    )
+}
+
+fn file_insert_query(f: &Fields) -> String {
+    // The protocol parameter is text but the native extension's mvarchar
+    // column does not accept an implicit text assignment. Use the actual
+    // previously verified physical column type, including its bound.
+    format!(
+        "INSERT INTO {} ({},{},{}) VALUES ($1::bytea,$2::bytea,$3::text::{}) RETURNING {},{}",
+        f.files, f.file_id, f.key, f.name, f.name_type, f.file_id, f.key
     )
 }
 
@@ -338,10 +355,7 @@ fn rewrite(
         if !old_files.contains_key(key) {
             exact_mutation(
                 connection,
-                &format!(
-                    "INSERT INTO {} ({},{},{}) VALUES ($1::bytea,$2::bytea,$3::text) RETURNING {},{}",
-                    f.files, f.file_id, f.key, f.name, f.file_id, f.key
-                ),
+                &file_insert_query(&f),
                 &[
                     SqlParam::Binary(&row.registration),
                     SqlParam::Binary(&row.key),
@@ -438,10 +452,15 @@ mod tests {
             file_id: "\"owner\"".into(),
             key: "\"key\"".into(),
             name: "\"filename\"".into(),
+            name_type: "public.mvarchar(128)".into(),
         };
         assert_eq!(
             file_rows_query(&fields),
             "SELECT \"owner\",\"key\",\"filename\"::text FROM public.\"files\""
+        );
+        assert_eq!(
+            file_insert_query(&fields),
+            "INSERT INTO public.\"files\" (\"owner\",\"key\",\"filename\") VALUES ($1::bytea,$2::bytea,$3::text::public.mvarchar(128)) RETURNING \"owner\",\"key\""
         );
     }
 }
