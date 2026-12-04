@@ -270,7 +270,10 @@ and `verify-change` / `review-change` to each integrated increment.
   shares the ordered direct-member registry proof with Report/DataProcessor,
   without touching physical owner data or HelpProps. First publication and
   membership/body changes on both File profiles and twelve directed SQL
-  planner transitions are covered; other owners and live SQL remain open.
+  planner transitions are covered. Two compact native-preimage File cycles
+  preserve every unrelated physical table, HelpProps and inverse registry
+  payload; compressed representation and same-stage native/live SQL proofs,
+  as well as other owners, remain open.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,

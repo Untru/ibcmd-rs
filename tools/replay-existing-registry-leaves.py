@@ -364,10 +364,10 @@ def prepare_physical_template_edit(profile,initial,source):
     ):
         owner=f'{kind}/CovTemplate.xml'
         raw=(source/owner).read_bytes()
-        old=b'\t\t</ChildObjects>'
+        old=b'\n\t\t</ChildObjects>'
         assert raw.count(old)==1
         line_end=b'\r\n' if b'\r\n' in raw else b'\n'
-        (source/owner).write_bytes(native.replace_bytes_once(raw,old,f'\t\t\t<Template>{name}</Template>'.encode()+line_end+old))
+        (source/owner).write_bytes(native.replace_bytes_once(raw,old,f'\n\t\t\t<Template>{name}</Template>'.encode()+line_end+old[1:]))
         donor=f'CovTemplateType_{template_type}'
         xml=(initial/f'CommonTemplates/{donor}.xml').read_bytes()
         ident=str(uuid.uuid5(uuid.NAMESPACE_URL,f'ibcmd-rs/817/{profile}/{owner_tag}/OwnedTemplate')).encode()
