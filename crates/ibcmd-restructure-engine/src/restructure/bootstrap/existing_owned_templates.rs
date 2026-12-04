@@ -6,16 +6,21 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::bodies::template_kind::TemplateKind;
 use ibcmd_metadata_model::metadata_model::{
-    bodies_rows::body_row_suffix, common::owned_template_service_facts, compile_descriptor,
-    objects::child_object_order,
+    bodies_rows::body_row_suffix,
+    common::owned_template_service_facts,
+    compile_descriptor,
+    export::object_names,
+    objects::{child_collection_kind, child_object_order},
 };
 use ibcmd_restructure::{
     brace::{Brace, NIL_UUID, parse_row_strict},
     configuration_service::{ConfigurationVersions, inflate_complete_row},
-    descriptor::{Coll, TEMPLATES, owner_collections, validate_complete_member_collections},
+    descriptor::{
+        Coll, TEMPLATES, layout, owner_collections, validate_complete_member_collections,
+    },
     service_cache::{
-        CATALOG_KIND, DATA_PROCESSOR_KIND, DOCUMENT_KIND, REPORT_COMPOSITION_PROPERTY, REPORT_KIND,
-        TEMPLATE_KIND, configuration_rows, rows,
+        EXCHANGE_PLAN_KIND, REPORT_COMPOSITION_PROPERTY, REPORT_KIND, TEMPLATE_KIND,
+        configuration_rows, rows,
     },
 };
 
@@ -29,7 +34,6 @@ use crate::{
         caches::{
             facts::ObjectFacts,
             help_props::HelpProps,
-            members::{Members, attribute_class},
             slots::{RecordMap, owner_record},
         },
         names::deflate,
@@ -55,6 +59,12 @@ pub struct ExistingOwnedTemplatesProjection {
     pub removed_rows: BTreeSet<String>,
     pub changed_templates: BTreeSet<String>,
     pub new_bodies: BTreeSet<String>,
+    /// Present on both sides, with a changed complete body payload.
+    pub changed_bodies: BTreeSet<String>,
+    /// Complete non-distributed ExchangePlan owner census, or None if any
+    /// plan can register configuration changes. A backend must separately
+    /// bind DBNames and the physical absence of registration relations.
+    pub registration_free_node_ids: Option<BTreeSet<String>>,
 }
 
 type Stored<'a> = BTreeMap<String, &'a Vec<u8>>;
@@ -74,35 +84,49 @@ fn descriptor(graph: &Graph, stored: &Stored<'_>, kind: &str, id: &str) -> Resul
     Ok(tree)
 }
 
-pub fn owned_template_owner_supported(kind: &str) -> bool {
-    matches!(
-        kind,
-        CATALOG_KIND | DOCUMENT_KIND | REPORT_KIND | DATA_PROCESSOR_KIND
-    )
+fn registration_free_nodes(graph: &Graph, stored: &Stored<'_>) -> Result<Option<BTreeSet<String>>> {
+    let mut nodes = BTreeSet::new();
+    let mut distributed = false;
+    for (_, ids) in graph
+        .facts
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == EXCHANGE_PLAN_KIND)
+    {
+        for id in ids {
+            let tree = descriptor(graph, stored, EXCHANGE_PLAN_KIND, id)?;
+            let facts = ObjectFacts::parse(EXCHANGE_PLAN_KIND, &tree)?;
+            ensure!(
+                facts.uuid == *id && nodes.insert(id.clone()),
+                "exchange plan identity census differs"
+            );
+            distributed |= super::exchange_plans::is_distributed(&facts)?;
+        }
+    }
+    Ok((!distributed).then_some(nodes))
 }
 
-fn direct_members(graph: &Graph, owner: &str, kind: &str, tree: &Brace) -> Result<Vec<RootMember>> {
+pub fn owned_template_owner_supported(kind: &str) -> bool {
+    layout(kind).is_some_and(|schema| {
+        schema
+            .collections
+            .iter()
+            .any(|(_, collection)| matches!(collection, Coll::Templates))
+    })
+}
+
+fn direct_members(owner: &str, kind: &str, tree: &Brace) -> Result<Vec<RootMember>> {
     let raw = owner_collections(kind, tree)?;
-    let members = Members::parse(kind, tree)?;
+    let names = object_names(kind, tree)?;
+    ensure!(names.uuid == owner, "owner direct member identity differs");
     let mut result = Vec::new();
+    let mut seen = BTreeSet::new();
     for (class, collection) in child_object_order(kind)? {
         let (_, _, values) = raw
             .iter()
             .find(|(id, _, _)| *id == class)
             .context("owner collection absent from registry-order model")?;
-        let ids = if Some(class) == attribute_class(kind) {
-            members
-                .attributes
-                .iter()
-                .map(|attribute| attribute.uuid.clone())
-                .collect::<Vec<_>>()
-        } else if matches!(collection, Coll::TabularSections { .. }) {
-            members
-                .sections
-                .iter()
-                .map(|section| section.uuid.clone())
-                .collect()
-        } else if matches!(collection, Coll::Forms | Coll::Templates) {
+        let ids = if matches!(collection, Coll::Forms | Coll::Templates) {
             values
                 .iter()
                 .map(|value| {
@@ -112,30 +136,38 @@ fn direct_members(graph: &Graph, owner: &str, kind: &str, tree: &Brace) -> Resul
                         .to_owned())
                 })
                 .collect::<Result<Vec<_>>>()?
-        } else if matches!(collection, Coll::Commands(_)) && !values.is_empty() {
-            let (path, xml) = graph.descriptor(owner)?;
-            let mut commands = super::command_groups::PhysicalCommands::default();
-            commands.bind(kind, owner, tree, xml, path, &graph.compiler)?;
-            commands
-                .commands(owner)
-                .iter()
-                .map(|command| command.header.uuid.clone())
-                .collect()
         } else {
-            ensure!(
-                values.is_empty(),
-                "owned Template lifecycle mixes an unrepresented collection"
-            );
-            Vec::new()
+            // The same schema reader that builds the closed name graph
+            // enumerates inline identities, including directly owned enum
+            // values, accounting flags and task addressing attributes. Do
+            // not treat nested section attributes as direct siblings.
+            let tag = child_collection_kind(&collection)
+                .context("unknown inline member collection in registry order")?;
+            let prefix = format!("{}.{tag}.", names.full_name);
+            names
+                .children
+                .iter()
+                .filter(|(path, _)| {
+                    path.strip_prefix(&prefix)
+                        .is_some_and(|name| !name.is_empty() && !name.contains('.'))
+                })
+                .map(|(_, id)| id.clone())
+                .collect::<Vec<_>>()
         };
         ensure!(
             ids.len() == values.len(),
             "owner direct membership census differs"
         );
-        result.extend(ids.into_iter().map(|uuid| RootMember {
-            uuid,
-            class: class.to_owned(),
-        }));
+        for uuid in ids {
+            ensure!(
+                seen.insert(uuid.clone()),
+                "duplicate direct member identity"
+            );
+            result.push(RootMember {
+                uuid,
+                class: class.to_owned(),
+            });
+        }
     }
     Ok(result)
 }
@@ -362,6 +394,8 @@ pub fn project_existing_owned_templates(
         removed_rows: BTreeSet::new(),
         changed_templates: BTreeSet::new(),
         new_bodies: BTreeSet::new(),
+        changed_bodies: BTreeSet::new(),
+        registration_free_node_ids: registration_free_nodes(&old_graph, &old)?,
     };
     for (kind, ids) in old_graph
         .facts
@@ -449,6 +483,11 @@ pub fn project_existing_owned_templates(
                 let body = format!("{id}.{suffix}");
                 if !old_names.contains(&body) && new_names.contains(&body) {
                     proof.new_bodies.insert(body);
+                } else if old_names.contains(&body)
+                    && new_names.contains(&body)
+                    && changed.contains(&body)
+                {
+                    proof.changed_bodies.insert(body);
                 }
                 if changed.remove(&id) {
                     proof.changed_templates.insert(id.clone());
@@ -464,8 +503,8 @@ pub fn project_existing_owned_templates(
                     _ => {}
                 }
             }
-            let old_members = direct_members(&old_graph, owner, kind, &old_tree)?;
-            let new_members = direct_members(&new_graph, owner, kind, &new_tree)?;
+            let old_members = direct_members(owner, kind, &old_tree)?;
+            let new_members = direct_members(owner, kind, &new_tree)?;
             registry =
                 si::edit_owned_leaf_headers(&registry, &old_graph.facts.uuid, owner, &headers)?;
             registry = si::transition_owned_leaves(
@@ -489,7 +528,8 @@ pub fn project_existing_owned_templates(
         !proof.owner_descriptors.is_empty()
             || !proof.added_rows.is_empty()
             || !proof.removed_rows.is_empty()
-            || !proof.changed_templates.is_empty(),
+            || !proof.changed_templates.is_empty()
+            || !proof.changed_bodies.is_empty(),
         "no owned Template lifecycle delta"
     );
     proof.registry.bytes = if registry == original_registry {

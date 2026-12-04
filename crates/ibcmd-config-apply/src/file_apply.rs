@@ -166,12 +166,14 @@ pub fn read_change_context(
         let names = DbNames::parse_row(&bytes)?;
         registration_work |= names.numbers_of("Node").next().is_some();
     }
+    let mut config_registration_absent = true;
     for logical_name in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
         let name = session
             .tables()
             .find(|table| table.name.eq_ignore_ascii_case(logical_name))
             .map(|table| table.name.clone());
         if let Some(name) = name {
+            config_registration_absent = false;
             registration_work |= !session.rows(&name)?.is_empty();
         }
     }
@@ -182,6 +184,7 @@ pub fn read_change_context(
         profile,
         registration_work,
     )?
+    .with_configuration_registration_absent(config_registration_absent)
     .with_structural_facts(&source.configuration, facts)
 }
 

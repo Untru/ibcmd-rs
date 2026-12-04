@@ -79,9 +79,7 @@ pub(super) fn decode(
             && facts.name == header.name
             && names.children.is_empty()
             && facts.sections.is_empty()
-            && object
-                .child("ChildObjects")
-                .is_some_and(|c| c.children.is_empty()),
+            && super::resources::only_template_children(object),
         "characteristic chart has unrepresented identity or own children"
     );
     for property in [

@@ -24,6 +24,7 @@ use ibcmd_metadata_model::metadata_model::{
     compile_descriptor,
     export::{ExportContext, decode_object, object_names, write_document},
     root::export::configuration_service_facts,
+    xml::Element,
 };
 use ibcmd_restructure::{
     configuration_service::{ConfigurationVersions, inflate_complete_row, parse_root_plain},
@@ -57,6 +58,23 @@ pub(super) fn owned_template_ids(kind: &str, tree: &Brace) -> Result<Vec<String>
             Ok(id.to_owned())
         })
         .collect()
+}
+
+/// Reference owners other than Report/DataProcessor, whose Template effects
+/// are already consumed by the nonpersistent owner model.
+pub(super) fn physical_template_owner(kind: &str) -> bool {
+    super::owned_template_owner_supported(kind) && !super::nonpersistent::admitted(kind)
+}
+
+/// A descriptor with no inline/other separate children. Called after the
+/// closed compiler has bound all of its declared Template members.
+pub(super) fn only_template_children(object: &Element) -> bool {
+    object.child("ChildObjects").is_some_and(|children| {
+        children
+            .children
+            .iter()
+            .all(|child| child.name == TEMPLATE_KIND)
+    })
 }
 
 pub(super) fn decode_owned_templates(
@@ -161,8 +179,12 @@ impl PhysicalTemplates {
         &self,
         item: &mut crate::restructure::create::Created,
     ) -> Result<()> {
-        let declared = owned_template_ids(&item.facts.kind, &item.row)?;
-        let actual = self.templates(&item.uuid);
+        self.account_for_members(&item.facts.kind, &item.uuid, &item.row, &mut item.members)
+    }
+
+    pub(super) fn verify_owner(&self, kind: &str, owner: &str, tree: &Brace) -> Result<usize> {
+        let declared = owned_template_ids(kind, tree)?;
+        let actual = self.templates(owner);
         ensure!(
             declared
                 .iter()
@@ -170,12 +192,23 @@ impl PhysicalTemplates {
                 .eq(actual.iter().map(|item| item.header.uuid.as_str())),
             "physical owner has unaccounted Template descriptors"
         );
-        if declared.is_empty() {
+        Ok(declared.len())
+    }
+
+    pub(super) fn account_for_members(
+        &self,
+        kind: &str,
+        owner: &str,
+        tree: &Brace,
+        members: &mut crate::restructure::caches::members::Members,
+    ) -> Result<()> {
+        let count = self.verify_owner(kind, owner, tree)?;
+        if count == 0 {
             return Ok(());
         }
         let mut matched = 0;
-        item.members.others.retain(|(class, count)| {
-            if class == TEMPLATES && *count == declared.len() {
+        members.others.retain(|(class, actual)| {
+            if class == TEMPLATES && *actual == count {
                 matched += 1;
                 false
             } else {
@@ -187,6 +220,14 @@ impl PhysicalTemplates {
             "physical owner Template collection differs from consumed service plan"
         );
         Ok(())
+    }
+
+    pub(super) fn records(
+        &self,
+        owner: &str,
+        classes: &mut Vec<String>,
+    ) -> Result<Vec<crate::si::NewRecord>> {
+        initial_template_records(owner, self.templates(owner), TEMPLATES, classes)
     }
 }
 

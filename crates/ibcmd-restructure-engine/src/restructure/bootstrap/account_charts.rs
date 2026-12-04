@@ -75,9 +75,7 @@ pub(super) fn decode(
             && names.type_definition.is_none()
             && names.children.is_empty()
             && facts.sections.is_empty()
-            && object
-                .child("ChildObjects")
-                .is_some_and(|c| c.children.is_empty()),
+            && super::resources::only_template_children(object),
         "account chart has unrepresented identity or child objects"
     );
     ensure!(

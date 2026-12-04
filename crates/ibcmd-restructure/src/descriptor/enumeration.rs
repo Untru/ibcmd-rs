@@ -12,7 +12,11 @@ use super::{
 };
 use crate::{brace::Brace, service_cache::ENUM_KIND};
 
-pub fn enumeration_values(row: &Brace, with_color: bool) -> Result<&'static str> {
+pub fn enumeration_values(
+    row: &Brace,
+    with_color: bool,
+    bound_templates: usize,
+) -> Result<&'static str> {
     const RECORD: usize = 0;
     const TAIL: usize = 1;
     const REVISION: usize = 0;
@@ -35,7 +39,11 @@ pub fn enumeration_values(row: &Brace, with_color: bool) -> Result<&'static str>
     for (class, content, values) in collections {
         if !matches!(content, Coll::EnumValues) {
             ensure!(
-                values.is_empty(),
+                if matches!(content, Coll::Templates) {
+                    values.len() == bound_templates
+                } else {
+                    values.is_empty()
+                },
                 "initial enumeration owned children are not implemented"
             );
             continue;

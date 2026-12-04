@@ -28,6 +28,7 @@ pub struct ChangeContext {
     profile: BootstrapProfile,
     name_allocation: NameAllocation,
     registration_work: bool,
+    configuration_registration_absent: Option<bool>,
     mobile_generation: Uuid,
     structural_facts: Option<super::StructuralFacts>,
 }
@@ -45,12 +46,20 @@ impl ChangeContext {
             profile,
             name_allocation: NameAllocation::default(),
             registration_work,
+            configuration_registration_absent: None,
             mobile_generation: Uuid::new_v4(),
             structural_facts: None,
         })
     }
     pub(crate) fn with_name_allocation(mut self, name_allocation: NameAllocation) -> Self {
         self.name_allocation = name_allocation;
+        self
+    }
+    /// A complete backend table inventory, established under the same
+    /// publication lock, distinguishes ordinary Node tables from the
+    /// configuration change registration relations.
+    pub(crate) fn with_configuration_registration_absent(mut self, absent: bool) -> Self {
+        self.configuration_registration_absent = Some(absent);
         self
     }
     pub(crate) fn with_structural_facts(
@@ -94,10 +103,6 @@ pub fn plan_change(
         old.stored("DynamicallyUpdated").is_none() && params.stored("DynamicallyUpdated").is_none(),
         "existing dynamic-generation transition requires its shared folding plan"
     );
-    ensure!(
-        !context.registration_work,
-        "existing application nodes require their shared change-registration transition"
-    );
     let (mut verdict, lifecycle, changed_templates) =
         check_change_with_lifecycle(source, context.profile)?;
     let mut display = super::display::admit(source, &verdict)?;
@@ -137,6 +142,21 @@ pub fn plan_change(
     if owned_templates.is_some() {
         display = None;
     }
+    let registration_free = if let Some(template) = &owned_templates {
+        context
+            .configuration_registration_absent
+            .unwrap_or(!context.registration_work)
+            && super::owned_templates::registrationless_owned_template_scope(
+                source,
+                &template.proof,
+            )?
+    } else {
+        !context.registration_work
+    };
+    ensure!(
+        registration_free,
+        "existing application nodes require their shared change-registration transition"
+    );
     if registry_leaf.is_some() || owned_templates.is_some() {
         let facts = context
             .structural_facts
@@ -233,7 +253,7 @@ pub fn plan_change(
             "metadata property changes need a complete shared transition"
         );
         ensure!(
-            !context.registration_work,
+            registration_free,
             "existing application nodes require their shared change-registration transition"
         );
     }

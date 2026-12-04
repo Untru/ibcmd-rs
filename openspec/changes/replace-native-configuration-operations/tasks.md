@@ -274,6 +274,13 @@ and `verify-change` / `review-change` to each integrated increment.
   preserve every unrelated physical table, HelpProps and inverse registry
   payload; compressed representation and same-stage native/live SQL proofs,
   as well as other owners, remain open.
+  [All reference-owner Template families](evidence/wide-owned-template-membership-20261204.md)
+  extend the existing registry proof to Enum, ExchangePlan, all three charts,
+  BusinessProcess and Task including actual first/retained File XML lifecycle
+  on both profiles. The mixed non-distributed exchange-plan route binds its
+  complete node census and physical absence of configuration registrations;
+  real distributed registrations, live SQL, independent native same-stage
+  evidence and other structural/runtime families remain open.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,

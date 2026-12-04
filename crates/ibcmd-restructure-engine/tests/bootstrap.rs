@@ -559,6 +559,9 @@ fn member_source_input(
         publication_gaps::extend_source(profile, &source, &mut configuration, &mut files, mode);
         files[0].1 = Arc::new(configuration.clone());
     }
+    if members.wide_templates != 0 {
+        attach_wide_owned_templates(&source, version, &mut files);
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -572,6 +575,18 @@ fn member_source_input(
             .clone();
         let plain = compile_descriptor(&entry.kind, &entry.path, &xml, &context).unwrap();
         staged_rows.insert(entry.uuid.clone(), deflate(&plain).unwrap());
+        if entry.kind == "Template" && entry.name == "WideOwnedProbe" && members.wide_templates >= 2
+        {
+            staged_rows.insert(
+                format!("{}.0", entry.uuid),
+                deflate(if members.wide_templates == 2 {
+                    b"\xef\xbb\xbfOwned template probe\r\n".as_slice()
+                } else {
+                    b"\xef\xbb\xbfReplacement template probe\r\n".as_slice()
+                })
+                .unwrap(),
+            );
+        }
         if entry.kind == "BusinessProcess" {
             let owner = business_task::public(profile)
                 .join("BusinessProcesses")
@@ -1968,6 +1983,7 @@ fn initial_section_line_number_length_controls_schema_and_xdto() {
 
 #[derive(Default)]
 struct MemberSource {
+    wide_templates: u8,
     extra_modules: usize,
     enumerations: bool,
     coverage_enumerations: bool,
@@ -2017,6 +2033,246 @@ struct MemberSource {
     defined_xdto: bool,
     physical_help_dependencies: bool,
     websocket_clients: bool,
+}
+
+fn attach_wide_owned_templates(
+    source: &std::path::Path,
+    version: &str,
+    files: &mut Vec<(PathBuf, Arc<Vec<u8>>)>,
+) {
+    let folders = [
+        "Enums",
+        "ExchangePlans",
+        "ChartsOfCharacteristicTypes",
+        "ChartsOfAccounts",
+        "ChartsOfCalculationTypes",
+        "BusinessProcesses",
+        "Tasks",
+    ];
+    let mut templates = Vec::new();
+    for (path, bytes) in files.iter_mut() {
+        let relative = path.strip_prefix(source).unwrap();
+        let Some(folder) = relative.parent().and_then(|p| p.to_str()) else {
+            continue;
+        };
+        if !folders.contains(&folder) {
+            continue;
+        }
+        let owner = path.file_stem().unwrap().to_str().unwrap();
+        let id =
+            Uuid::from_u128(0x8177_0000_0000_4000_8000_0000_0000_0000 + templates.len() as u128);
+        let mut xml = String::from_utf8(bytes.as_ref().clone()).unwrap();
+        let member = "<Template>WideOwnedProbe</Template>";
+        if let Some(at) = xml.rfind("</ChildObjects>") {
+            xml.insert_str(at, member);
+        } else {
+            let at = xml
+                .rfind("<ChildObjects/>")
+                .expect("owner has a child collection");
+            xml.replace_range(
+                at..at + "<ChildObjects/>".len(),
+                &format!("<ChildObjects>{member}</ChildObjects>"),
+            );
+        }
+        *bytes = Arc::new(xml.into_bytes());
+        let descriptor = format!(
+            "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"{version}\"><Template uuid=\"{id}\"><Properties><Name>WideOwnedProbe</Name><Synonym/><Comment/><TemplateType>TextDocument</TemplateType></Properties></Template></MetaDataObject>"
+        );
+        templates.push((
+            source
+                .join(folder)
+                .join(owner)
+                .join("Templates/WideOwnedProbe.xml"),
+            Arc::new(descriptor.into_bytes()),
+        ));
+    }
+    assert!(!templates.is_empty());
+    files.extend(templates);
+}
+
+#[test]
+fn wide_owned_template_lifecycle_on_all_reference_owner_families() {
+    use ibcmd_restructure::service_cache::rows::{HELP_PROPS, REGISTRY};
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        BootstrapPlan, ExistingOwnedTemplatesInput, plan_with_clock,
+        project_existing_owned_templates,
+    };
+    use std::collections::BTreeSet;
+    let mut failures = Vec::new();
+    let cache = |p: &BootstrapPlan, name: &str| {
+        p.params
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap()
+            .bytes
+            .clone()
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for family in [
+            "Enum",
+            "ExchangePlan",
+            "ChartOfCharacteristicTypes",
+            "ChartOfAccounts",
+            "ChartOfCalculationTypes",
+            "BusinessProcess/Task",
+            "BusinessProcess/Task routes",
+        ] {
+            let stage = |wide_templates| {
+                let mut members = MemberSource {
+                    wide_templates,
+                    ..Default::default()
+                };
+                let (catalog, document) = match family {
+                    "Enum" => {
+                        members.enumerations = true;
+                        (None, false)
+                    }
+                    "ExchangePlan" => {
+                        members.exchange_plans = Some(false);
+                        members.exchange_owned_fields = true;
+                        (Some(1), true)
+                    }
+                    "ChartOfCharacteristicTypes" => {
+                        members.characteristic_charts = Some(characteristic_charts::Mode::Plain);
+                        (None, false)
+                    }
+                    "ChartOfAccounts" => {
+                        members.account_charts = Some(account_charts::Mode::Plain);
+                        (None, false)
+                    }
+                    "ChartOfCalculationTypes" => {
+                        members.calculation_families = Some(calculation_families::Mode::PlainChart);
+                        (None, false)
+                    }
+                    "BusinessProcess/Task" | "BusinessProcess/Task routes" => {
+                        members.business_task = Some(if family == "BusinessProcess/Task" {
+                            business_task::Mode::Plain
+                        } else {
+                            business_task::Mode::Routes
+                        });
+                        members.own_attributes = true;
+                        members.common_attributes = Some(common_attributes::Mode::Automatic);
+                        (Some(1), true)
+                    }
+                    _ => unreachable!(),
+                };
+                member_source_input(profile, false, catalog, document, members)
+            };
+            let opts = BootstrapOptions {
+                profile,
+                ..options()
+            };
+            let stages = [stage(0), stage(1), stage(2), stage(3)];
+            let clock = Some(
+                ibcmd_restructure::initial::InitialDateTime::new([2026, 12, 4, 12, 0, 0]).unwrap(),
+            );
+            let before = plan_with_clock(&stages[0], &opts, clock)
+                .unwrap_or_else(|err| panic!("{profile:?}/{family} baseline: {err:#}"));
+            let plans = [&stages[1], &stages[2], &stages[3]]
+                .map(|stage| plan_with_clock(stage, &opts, clock));
+            let membership = project_existing_owned_templates(&ExistingOwnedTemplatesInput {
+                before: &stages[0].staged_rows,
+                effective: &stages[2].staged_rows,
+                registry: &cache(&before, REGISTRY),
+                help_props: &cache(&before, HELP_PROPS),
+                profile,
+            });
+            if let Err(error) = &membership {
+                failures.push(format!("{profile:?}/{family} existing: {error:#}"));
+            }
+            let [Ok(descriptors), Ok(bodies), Ok(replaced)] = plans else {
+                for (i, p) in plans.iter().enumerate() {
+                    if let Err(error) = p {
+                        failures.push(format!(
+                            "{profile:?}/{family} first state {}: {error:#}",
+                            i + 1
+                        ));
+                    }
+                }
+                continue;
+            };
+            let plans = [before, descriptors, bodies, replaced];
+            for i in [1, 2, 3] {
+                assert_eq!(plans[i].schema, plans[0].schema, "{profile:?}/{family}");
+                assert_eq!(plans[i].created_tables, plans[0].created_tables);
+                assert_eq!(plans[i].initial_rows, plans[0].initial_rows);
+                assert_eq!(
+                    plans[i].existing_initial_rows,
+                    plans[0].existing_initial_rows
+                );
+                for row in &plans[0].params {
+                    if row.name == REGISTRY
+                        || row.name != ibcmd_restructure::service_cache::DB_NAMES
+                            && !row.name.ends_with(".si")
+                    {
+                        continue;
+                    }
+                    assert_eq!(
+                        inflate(&cache(&plans[i], &row.name)).unwrap(),
+                        inflate(&row.bytes).unwrap(),
+                        "{profile:?}/{family}/{}",
+                        row.name
+                    );
+                }
+            }
+            for (from, to) in [
+                (0, 1),
+                (1, 0),
+                (0, 2),
+                (2, 0),
+                (1, 2),
+                (2, 1),
+                (2, 3),
+                (3, 2),
+            ] {
+                let old = &stages[from].staged_rows;
+                let new = &stages[to].staged_rows;
+                let result = project_existing_owned_templates(&ExistingOwnedTemplatesInput {
+                    before: old,
+                    effective: new,
+                    registry: &cache(&plans[from], REGISTRY),
+                    help_props: &cache(&plans[from], HELP_PROPS),
+                    profile,
+                })
+                .unwrap_or_else(|err| panic!("{profile:?}/{family}/{from}->{to}: {err:#}"));
+                assert_eq!(
+                    inflate(&result.registry.bytes).unwrap(),
+                    inflate(&cache(&plans[to], REGISTRY)).unwrap(),
+                    "{profile:?}/{family}/{from}->{to}"
+                );
+                assert_eq!(
+                    inflate(&result.help_props.bytes).unwrap(),
+                    inflate(&cache(&plans[to], HELP_PROPS)).unwrap()
+                );
+                assert_eq!(
+                    result.added_rows,
+                    new.keys()
+                        .filter(|id| !old.contains_key(*id))
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                );
+                assert_eq!(
+                    result.removed_rows,
+                    old.keys()
+                        .filter(|id| !new.contains_key(*id))
+                        .cloned()
+                        .collect::<BTreeSet<_>>()
+                );
+                if (from, to) == (2, 3) || (from, to) == (3, 2) {
+                    assert_eq!(
+                        result.changed_bodies,
+                        new.keys()
+                            .filter(|name| name.starts_with("81770000-") && name.ends_with(".0"))
+                            .cloned()
+                            .collect::<BTreeSet<_>>()
+                    );
+                } else {
+                    assert!(result.changed_bodies.is_empty());
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

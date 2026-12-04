@@ -779,7 +779,7 @@ pub(crate) fn child_object_order(kind: &str) -> Result<Vec<(&'static str, Coll)>
 }
 
 /// The XML element kind a collection holds.
-fn collection_tag(content: &Coll) -> Option<&'static str> {
+pub(crate) fn collection_tag(content: &Coll) -> Option<&'static str> {
     Some(match content {
         Coll::Templates => "Template",
         Coll::Forms => "Form",

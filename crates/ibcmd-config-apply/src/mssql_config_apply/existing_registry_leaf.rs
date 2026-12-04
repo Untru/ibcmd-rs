@@ -98,7 +98,23 @@ pub(super) fn candidate(
     let has_new_body = staged.iter().any(|row| {
         matches!(classify_name(&row.name), RowName::Body { .. }) && !active.contains_key(&row.key())
     });
-    if changed.is_empty() && !has_deleted && !has_new_body {
+    let template_suffix =
+        ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(TEMPLATE_KIND)
+            .context("owned Template body route missing")?;
+    let changed_body_owners = staged
+        .iter()
+        .filter_map(|row| {
+            let RowName::Body { owner, suffix } = classify_name(&row.name) else {
+                return None;
+            };
+            (suffix == template_suffix
+                && active
+                    .get(&row.key())
+                    .is_some_and(|old| old.sha256 != row.sha256))
+            .then(|| owner.to_ascii_lowercase())
+        })
+        .collect::<BTreeSet<_>>();
+    if changed.is_empty() && !has_deleted && !has_new_body && changed_body_owners.is_empty() {
         return Ok(false);
     }
     let packed = |name: &str| -> Result<Vec<u8>> {
@@ -216,6 +232,7 @@ pub(super) fn candidate(
     if !changed.contains(&root.configuration_uuid.to_ascii_lowercase()) {
         if !owners.is_empty() {
             let mut selected = changed.clone();
+            selected.extend(changed_body_owners);
             selected.extend(
                 staged
                     .iter()
@@ -457,11 +474,21 @@ fn bind(
         ibcmd_restructure::service_cache::DB_NAMES,
     )?
     .context("retained root leaf DBNames absent")?;
-    ensure!(
+    let registration_free = if let Some(stage) = &owned {
+        // plan() and the transactional guard independently establish
+        // absence of both physical configuration-registration relations.
+        crate::portable::owned_templates::registrationless_owned_template_scope(
+            source,
+            &stage.proof,
+        )?
+    } else {
         ibcmd_restructure::names::DbNames::parse_row(&dbnames)?
-            .numbers_of("Node")
+            .numbers_of(ibcmd_restructure::names::EXCHANGE_NODE_KIND)
             .next()
-            .is_none(),
+            .is_none()
+    };
+    ensure!(
+        registration_free,
         "retained root leaf requires no pending registration service work"
     );
     let metas = staged
@@ -1994,6 +2021,23 @@ mod tests {
     }
 
     fn physical_template_stage(profile: BootstrapProfile, state: usize) -> PhysicalTemplateStage {
+        physical_template_stage_for(profile, state, false)
+    }
+
+    fn physical_template_stage_for(
+        profile: BootstrapProfile,
+        state: usize,
+        wide: bool,
+    ) -> PhysicalTemplateStage {
+        physical_template_stage_with_distribution(profile, state, wide, false)
+    }
+
+    fn physical_template_stage_with_distribution(
+        profile: BootstrapProfile,
+        state: usize,
+        wide: bool,
+        distributed: bool,
+    ) -> PhysicalTemplateStage {
         use ibcmd_compiler::compiler::bodies::template::{
             TemplateKind, TemplateSource, compile_evidenced_template,
         };
@@ -2006,12 +2050,59 @@ mod tests {
         let scaffold = fixtures.join("file-infobase").join(empty);
         let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
         let anchor = PathBuf::from("physical-owned-template-membership");
+        let mut owners = vec![
+            (
+                "Catalogs",
+                "Catalog",
+                "CovTemplate",
+                "OwnedText",
+                TemplateKind::TextDocument,
+                b"\xef\xbb\xbfOwned text\r\n".as_slice(),
+            ),
+            (
+                "Documents",
+                "Document",
+                "CovTemplate",
+                "OwnedBinary",
+                TemplateKind::BinaryData,
+                b"\x00\xff\x01".as_slice(),
+            ),
+        ];
+        if wide {
+            for (folder, family, owner) in [
+                ("Enums", "Enum", "CovTemplate"),
+                ("ExchangePlans", "ExchangePlan", "CovTemplate"),
+                (
+                    "ChartsOfCharacteristicTypes",
+                    "ChartOfCharacteristicTypes",
+                    "CovTemplate",
+                ),
+                ("ChartsOfAccounts", "ChartOfAccounts", "CovTemplate"),
+                (
+                    "ChartsOfCalculationTypes",
+                    "ChartOfCalculationTypes",
+                    "CovCalculationTypes",
+                ),
+                ("BusinessProcesses", "BusinessProcess", "CovTemplate"),
+                ("Tasks", "Task", "CovTask"),
+            ] {
+                owners.push((
+                    folder,
+                    family,
+                    owner,
+                    "OwnedWide",
+                    TemplateKind::TextDocument,
+                    b"\xef\xbb\xbfWide owner\r\n".as_slice(),
+                ));
+            }
+        }
+        let declarations = owners
+            .iter()
+            .map(|(_, kind, name, ..)| format!("<{kind}>{name}</{kind}>"))
+            .collect::<String>();
         let config = fs::read_to_string(scaffold.join("Configuration.xml"))
             .unwrap()
-            .replace(
-                "</ChildObjects>",
-                "<Catalog>CovTemplate</Catalog><Document>CovTemplate</Document></ChildObjects>",
-            );
+            .replace("</ChildObjects>", &(declarations + "</ChildObjects>"));
         let mut files = vec![
             (
                 anchor.join("Configuration.xml"),
@@ -2031,24 +2122,19 @@ mod tests {
             ),
         ]);
         let mut members = Vec::new();
-        for (folder, name, kind, bytes) in [
-            (
-                "Catalogs",
-                "OwnedText",
-                TemplateKind::TextDocument,
-                b"\xef\xbb\xbfOwned text\r\n".as_slice(),
-            ),
-            (
-                "Documents",
-                "OwnedBinary",
-                TemplateKind::BinaryData,
-                b"\x00\xff\x01".as_slice(),
-            ),
-        ] {
-            let owner_path = format!("{folder}/CovTemplate.xml");
+        for (i, (folder, _, owner_name, name, kind, bytes)) in owners.into_iter().enumerate() {
+            let owner_path = format!("{folder}/{owner_name}.xml");
             let mut owner_xml = fs::read_to_string(public.join(&owner_path)).unwrap();
+            if distributed && folder == "ExchangePlans" {
+                let changed = owner_xml.replace(
+                    "<DistributedInfoBase>false</DistributedInfoBase>",
+                    "<DistributedInfoBase>true</DistributedInfoBase>",
+                );
+                assert_ne!(changed, owner_xml);
+                owner_xml = changed;
+            }
             let donor = format!("CovTemplateType_{}", kind.as_str());
-            let xml = fs::read_to_string(public.join(format!("CommonTemplates/{donor}.xml")))
+            let mut xml = fs::read_to_string(public.join(format!("CommonTemplates/{donor}.xml")))
                 .unwrap()
                 .replace("<CommonTemplate ", "<Template ")
                 .replace("</CommonTemplate>", "</Template>")
@@ -2056,27 +2142,47 @@ mod tests {
                     &format!("<Name>{donor}</Name>"),
                     &format!("<Name>{name}</Name>"),
                 );
-            let id = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(xml.as_bytes())
-                .unwrap()
-                .uuid;
+            let donor_id =
+                ibcmd_metadata_blob::parse_simple_metadata_xml_properties(xml.as_bytes())
+                    .unwrap()
+                    .uuid;
+            let id = uuid::Uuid::from_u128(0x8178_0000_0000_4000_8000_0000_0000_0000 + i as u128)
+                .to_string();
+            xml = xml.replace(&donor_id, &id);
             let owner =
                 ibcmd_metadata_blob::parse_simple_metadata_xml_properties(owner_xml.as_bytes())
                     .unwrap()
                     .uuid;
             if state != 0 {
-                owner_xml = owner_xml.replace(
-                    "<ChildObjects/>",
-                    &format!("<ChildObjects><Template>{name}</Template></ChildObjects>"),
-                );
+                let member = format!("<Template>{name}</Template>");
+                if let Some(at) = owner_xml.rfind("</ChildObjects>") {
+                    owner_xml.insert_str(at, &member);
+                } else {
+                    let at = owner_xml
+                        .rfind("<ChildObjects/>")
+                        .expect("complete owner collection");
+                    owner_xml.replace_range(
+                        at..at + "<ChildObjects/>".len(),
+                        &format!("<ChildObjects>{member}</ChildObjects>"),
+                    );
+                }
                 files.push((
-                    anchor.join(format!("{folder}/CovTemplate/Templates/{name}.xml")),
+                    anchor.join(format!("{folder}/{owner_name}/Templates/{name}.xml")),
                     Arc::new(xml.into_bytes()),
                 ));
             }
-            if state == 2 {
+            if state >= 2 {
+                let body = if state == 3 {
+                    match kind {
+                        TemplateKind::BinaryData => b"\xab\x00\xcd".as_slice(),
+                        _ => b"\xef\xbb\xbfReplacement template\r\n".as_slice(),
+                    }
+                } else {
+                    bytes
+                };
                 packed.insert(
                     format!("{id}.0"),
-                    compile_evidenced_template(kind, TemplateSource::Bytes(bytes)).unwrap(),
+                    compile_evidenced_template(kind, TemplateSource::Bytes(body)).unwrap(),
                 );
             }
             files.push((anchor.join(owner_path), Arc::new(owner_xml.into_bytes())));
@@ -2108,14 +2214,98 @@ mod tests {
 
     #[test]
     fn physical_owned_template_membership_binds_sql_and_portable_service_effects() {
+        exercise_physical_owned_template_membership(false);
+    }
+
+    #[test]
+    fn wide_owned_template_membership_binds_sql_and_portable_service_effects() {
+        exercise_physical_owned_template_membership(true);
+    }
+
+    #[test]
+    fn distributed_plan_owned_template_requires_registration_transition() {
         use crate::{
             portable::{ChangeContext, StructuralFacts, plan_change},
             restructure::extensions::ExtensionInputs,
         };
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-            for (from, to) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
-                let (a, _) = physical_template_stage(profile, from);
-                let (b, members) = physical_template_stage(profile, to);
+            let (before, _) = physical_template_stage_with_distribution(profile, 0, true, true);
+            let (after, _) = physical_template_stage_with_distribution(profile, 2, true, true);
+            let (mut source, _, _) = transition_packed(profile, before, after);
+            let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+            let names = staged
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let active = source
+                .active
+                .iter()
+                .filter(|row| names.contains(row.name.as_str()))
+                .map(|row| {
+                    let meta = meta(row);
+                    (meta.key(), meta)
+                })
+                .collect();
+            assert!(
+                bind(&source, profile, &staged, &active)
+                    .err()
+                    .expect("distributed metadata must be refused")
+                    .to_string()
+                    .contains("registration service work")
+            );
+            let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+            for row in source
+                .active
+                .iter_mut()
+                .chain(&mut source.staged)
+                .chain(&mut source.params)
+                .chain(&mut source.files)
+            {
+                row.creation = stamp.clone();
+                row.modified = stamp.clone();
+            }
+            let binding = "distributed plan with inconsistent absent table observation".to_owned();
+            let context = ChangeContext::verified(&source, binding.clone(), profile, true)
+                .unwrap()
+                .with_configuration_registration_absent(true);
+            let facts = StructuralFacts::verified(
+                &source,
+                binding,
+                BTreeSet::new(),
+                ExtensionInputs {
+                    adoptions_read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let context = context.with_structural_facts(&source, facts).unwrap();
+            let refusal = plan_change(&source, &context, &stamp).unwrap_err();
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("change-registration transition")
+            );
+        }
+    }
+
+    fn exercise_physical_owned_template_membership(wide: bool) {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (from, to) in [
+                (0, 1),
+                (1, 0),
+                (0, 2),
+                (2, 0),
+                (1, 2),
+                (2, 1),
+                (2, 3),
+                (3, 2),
+            ] {
+                let (a, _) = physical_template_stage_for(profile, from, wide);
+                let (b, members) = physical_template_stage_for(profile, to, wide);
                 let expectation = first_packed(profile, b.clone());
                 let (mut source, added, removed) = transition_packed(profile, a, b);
                 assert_eq!(expectation.published_schema, source.published_schema);
@@ -2200,6 +2390,28 @@ mod tests {
                 let mut drifted = staged.clone();
                 drifted[0].sha256.clear();
                 assert!(bind(&source, profile, &drifted, &active).is_err());
+                if wide && from == 0 && to == 1 {
+                    let mut stale_nodes = source.clone();
+                    let row = stale_nodes
+                        .params
+                        .iter_mut()
+                        .find(|row| {
+                            row.name
+                                .eq_ignore_ascii_case(ibcmd_restructure::service_cache::DB_NAMES)
+                        })
+                        .unwrap();
+                    let mut names =
+                        ibcmd_restructure::names::DbNames::parse_row(&row.bytes).unwrap();
+                    names
+                        .entries
+                        .iter_mut()
+                        .find(|entry| entry.kind == ibcmd_restructure::names::EXCHANGE_NODE_KIND)
+                        .unwrap()
+                        .uuid = uuid::Uuid::new_v4().to_string();
+                    row.bytes = deflate(&names.to_text()).unwrap();
+                    row.data_size = row.bytes.len() as u64;
+                    assert!(bind(&stale_nodes, profile, &staged, &active).is_err());
+                }
                 let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
                 for row in source
                     .active
@@ -2213,7 +2425,7 @@ mod tests {
                 }
                 let binding = "synthetic retained physical owned Template facts".to_owned();
                 let context =
-                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                    ChangeContext::verified(&source, binding.clone(), profile, wide).unwrap();
                 let facts = StructuralFacts::verified(
                     &source,
                     binding,
@@ -2225,6 +2437,20 @@ mod tests {
                 )
                 .unwrap();
                 let context = context.with_structural_facts(&source, facts).unwrap();
+                if wide {
+                    assert!(plan_change(&source, &context, &stamp).is_err());
+                    assert!(
+                        plan_change(
+                            &source,
+                            &context
+                                .clone()
+                                .with_configuration_registration_absent(false),
+                            &stamp
+                        )
+                        .is_err()
+                    );
+                }
+                let context = context.with_configuration_registration_absent(true);
                 let applied = plan_change(&source, &context, &stamp).unwrap();
                 assert!(applied.output().staged.is_empty() && applied.created_tables().is_empty());
                 assert_eq!(applied.output().schema_storage, source.schema_storage);

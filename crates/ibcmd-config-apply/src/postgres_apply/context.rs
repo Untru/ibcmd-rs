@@ -226,9 +226,11 @@ impl PhysicalContext {
         }
         // These are logical native table roles, explicitly lowered at the
         // backend boundary. Unrelated quoted case aliases remain distinct.
+        let mut config_registration_absent = true;
         for role in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
             let actual = role.to_ascii_lowercase();
             if self.inventory.contains(&actual) {
+                config_registration_absent = false;
                 work |= physical::row_count(connection, &actual)? != 0;
             }
         }
@@ -288,6 +290,7 @@ impl PhysicalContext {
             facts = facts.with_role_security(census);
         }
         ChangeContext::verified(source, binding, self.profile.into(), work)?
+            .with_configuration_registration_absent(config_registration_absent)
             .with_structural_facts(source, facts)
     }
 }

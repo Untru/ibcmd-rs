@@ -267,6 +267,11 @@ pub(super) fn decode(
     let mut member_names = BTreeSet::new();
     if let Some(children) = object.child("ChildObjects") {
         for child in &children.children {
+            if child.name == ibcmd_restructure::service_cache::TEMPLATE_KIND {
+                // The closed Template inventory already binds these separate
+                // resource descriptors; they do not allocate a runtime field.
+                continue;
+            }
             if child.name == l::FORM_KIND && kind == Kind::Task {
                 continue;
             }

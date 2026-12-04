@@ -40399,7 +40399,7 @@ fn extracts_task_generated_types_to_platform_proven_metadata_xml() {
         &type_index,
         &BTreeMap::new(),
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        (&BTreeMap::new(), &BTreeMap::new()),
         &mut diagnostic,
     );
     assert!(
@@ -52843,6 +52843,89 @@ fn business_process_owned_templates_resolve_like_every_other_owner_family() {
 }
 
 #[test]
+fn schema_bound_task_and_calculation_chart_templates_refuse_foreign_or_aliased_children() {
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+    use std::sync::Arc;
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let id = "81790000-0000-4000-8000-000000000001";
+    for (profile, dialect, empty) in [
+        ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+    ] {
+        let public = fixtures.join(format!("1c-fixtures/coverage/{profile}/combined/native"));
+        let scaffold = fixtures.join("file-infobase").join(empty);
+        for (kind, folder, owner) in [
+            ("Task", "Tasks", "CovTask"),
+            (
+                "ChartOfCalculationTypes",
+                "ChartsOfCalculationTypes",
+                "CovCalculationTypes",
+            ),
+        ] {
+            let root = PathBuf::from("schema-bound-reference-templates");
+            let config = fs::read_to_string(scaffold.join("Configuration.xml"))
+                .unwrap()
+                .replace(
+                    "</ChildObjects>",
+                    &format!("<{kind}>{owner}</{kind}></ChildObjects>"),
+                );
+            let owner_relative = format!("{folder}/{owner}.xml");
+            let owner_xml = fs::read_to_string(public.join(&owner_relative))
+                .unwrap()
+                .replace(
+                    "<ChildObjects/>",
+                    "<ChildObjects><Template>OwnedProbe</Template></ChildObjects>",
+                );
+            let owner_path = root.join(&owner_relative);
+            let relative = format!("{folder}/{owner}/Templates/OwnedProbe.xml");
+            let leaf = format!(
+                "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"{dialect}\"><Template uuid=\"{id}\"><Properties><Name>OwnedProbe</Name><Synonym/><Comment/><TemplateType>TextDocument</TemplateType></Properties></Template></MetaDataObject>"
+            );
+            let files = vec![
+                (
+                    root.join("Configuration.xml"),
+                    Arc::new(config.into_bytes()),
+                ),
+                (
+                    root.join("Languages/Русский.xml"),
+                    Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+                ),
+                (owner_path.clone(), Arc::new(owner_xml.as_bytes().to_vec())),
+                (root.join(&relative), Arc::new(leaf.into_bytes())),
+            ];
+            let compiler = DescriptorContext::with_files(&root, dialect, &files).unwrap();
+            let raw =
+                compile_descriptor(kind, &owner_path, owner_xml.as_bytes(), &compiler).unwrap();
+            let text = std::str::from_utf8(&raw).unwrap();
+            let reference = |path: String| TemplateSourceReference {
+                relative_path: PathBuf::from(path),
+                kind: "Template",
+                template_type: "TextDocument",
+                orphaned: false,
+            };
+            let refs = BTreeMap::from([(id.to_owned(), reference(relative))]);
+            assert_eq!(
+                strict_reference_owner_templates(kind, text, owner, &refs),
+                Some(vec!["OwnedProbe".to_owned()])
+            );
+            assert!(
+                strict_reference_owner_templates(kind, text, owner, &BTreeMap::new()).is_none()
+            );
+            let wrong = BTreeMap::from([(
+                id.to_owned(),
+                reference(format!("{folder}/OtherOwner/Templates/OwnedProbe.xml")),
+            )]);
+            assert!(strict_reference_owner_templates(kind, text, owner, &wrong).is_none());
+            let class = ibcmd_restructure::descriptor::TEMPLATES;
+            let duplicated =
+                text.replace(&format!("{class},1,{id}"), &format!("{class},2,{id},{id}"));
+            assert_ne!(duplicated, text);
+            assert!(strict_reference_owner_templates(kind, &duplicated, owner, &refs).is_none());
+        }
+    }
+}
+
+#[test]
 fn business_process_attribute_choice_parameter_links_resolve_inside_the_owning_process() {
     // `BusinessProcess.Исполнение.TabularSection.ДополнительныеРеквизиты
     // .Attribute.Значение` slot 14, verbatim. The record is the same shape the
@@ -55043,7 +55126,7 @@ fn task_standard_attribute_presence_does_not_admit_malformed_or_empty_present_ro
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
-                &BTreeMap::new(),
+                (&BTreeMap::new(), &BTreeMap::new()),
                 &mut diagnostic,
             )
             .is_none(),

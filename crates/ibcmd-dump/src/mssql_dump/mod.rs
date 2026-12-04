@@ -11231,6 +11231,7 @@ struct ChartOfCalculationTypesProperties {
     execute_after_write_data_history_version_processing: bool,
     child_objects: Vec<MetadataChildObject>,
     child_forms: Vec<String>,
+    child_templates: Vec<String>,
 }
 
 struct ChartOfCharacteristicTypesProperties {
@@ -12014,6 +12015,7 @@ struct TaskProperties {
     child_tabular_sections: Vec<MetadataChildObject>,
     child_forms: Vec<String>,
     addressing_attributes: Vec<TaskAddressingAttribute>,
+    child_templates: Vec<String>,
     child_commands: Vec<MetadataChildCommand>,
 }
 
@@ -14585,7 +14587,7 @@ fn extract_metadata_source_xml_from_text_row_with_owner_graph_diagnostic(
             type_index,
             object_refs,
             metadata_object_refs,
-            form_refs,
+            (form_refs, template_refs),
             owner_graph_diagnostic,
         )?;
         format_task_source_xml(header, &task, source_version, type_set_leaves)?.into_bytes()
@@ -14771,7 +14773,7 @@ fn extract_metadata_source_xml_from_text_row_with_owner_graph_diagnostic(
             type_index,
             object_refs,
             metadata_object_refs,
-            form_refs,
+            (form_refs, template_refs),
         ) {
             StrictMetadataRoot::Parsed(chart) => {
                 strict_chart_root_formatted = true;
@@ -26336,8 +26338,9 @@ fn parse_chart_of_calculation_types_properties_from_text(
     type_index: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
     metadata_object_refs: &BTreeMap<String, String>,
-    form_refs: &BTreeMap<String, FormSourceReference>,
+    owned_refs: OwnedResourceRefs<'_>,
 ) -> StrictMetadataRoot<ChartOfCalculationTypesProperties> {
+    let (form_refs, template_refs) = owned_refs;
     let Some(root) = split_information_register_braced_fields(text.trim_start_matches('\u{feff}'))
     else {
         return StrictMetadataRoot::Unsupported;
@@ -26381,15 +26384,45 @@ fn parse_chart_of_calculation_types_properties_from_text(
     // Collection 0 holds the chart's tabular sections and collection 1 its own
     // attributes; both used to be required empty, which sent every chart that
     // declares either to the property-less default-list-form fallback.
-    // Collections 2 and 3 (the reserved family and the templates) stay
-    // required-empty: they are empty on all three charts of the stand and no
-    // observation names them.
-    if collections[2..4]
+    // An unrepresented command collection is still refused. Template
+    // membership is bound through the same typed schema and canonical paths
+    // used for the other reference owners.
+    let Some(schema) =
+        ibcmd_restructure::descriptor::layout(OwnedFormFamily::ChartOfCalculationTypes.as_str())
+    else {
+        return StrictMetadataRoot::Invalid;
+    };
+    if expected_collections
         .iter()
-        .any(|collection| !collection.is_empty())
+        .zip(&collections)
+        .any(|(class, members)| {
+            !members.is_empty()
+                && schema.collections.iter().any(|(id, role)| {
+                    id == class && matches!(role, ibcmd_restructure::descriptor::Coll::Commands(_))
+                })
+        })
     {
         return StrictMetadataRoot::Invalid;
     }
+    let has_templates = expected_collections
+        .iter()
+        .zip(&collections)
+        .any(|(class, values)| {
+            *class == ibcmd_restructure::descriptor::TEMPLATES && !values.is_empty()
+        });
+    let child_templates = if has_templates {
+        let Some(names) = strict_reference_owner_templates(
+            OwnedFormFamily::ChartOfCalculationTypes.as_str(),
+            text,
+            &header.name,
+            template_refs,
+        ) else {
+            return StrictMetadataRoot::Invalid;
+        };
+        names
+    } else {
+        Vec::new()
+    };
 
     // A known full record requires complete properties and child ownership.
     parse_chart_of_calculation_types_properties(
@@ -26402,7 +26435,10 @@ fn parse_chart_of_calculation_types_properties_from_text(
         metadata_object_refs,
         form_refs,
     )
-    .map(StrictMetadataRoot::Parsed)
+    .map(|mut chart| {
+        chart.child_templates = child_templates;
+        StrictMetadataRoot::Parsed(chart)
+    })
     .unwrap_or(StrictMetadataRoot::Invalid)
 }
 
@@ -26686,6 +26722,7 @@ fn parse_chart_of_calculation_types_properties(
         ))?,
         child_objects,
         child_forms,
+        child_templates: Vec::new(),
     })
 }
 
@@ -32032,9 +32069,10 @@ fn parse_task_properties_from_text(
     type_index: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
     metadata_object_refs: &BTreeMap<String, String>,
-    form_refs: &BTreeMap<String, FormSourceReference>,
+    owned_refs: OwnedResourceRefs<'_>,
     owner_graph_diagnostic: &mut Option<MetadataSourceExtractionDiagnostic>,
 ) -> Option<TaskProperties> {
+    let (form_refs, template_refs) = owned_refs;
     let header = parse_metadata_header_from_text(text, uuid)?;
     let root = split_information_register_braced_fields(text.trim_start_matches('\u{feff}'))?;
     if root.len() != 9 || root.first()?.trim() != "1" || root.get(2)?.trim() != "6" {
@@ -32061,9 +32099,27 @@ fn parse_task_properties_from_text(
         .iter()
         .map(|collection| collection.marker.clone())
         .collect::<BTreeSet<_>>();
-    if collection_markers.len() != collections.len() || !collections.first()?.items.is_empty() {
+    if collection_markers.len() != collections.len() {
         return None;
     }
+    let child_templates = if collections.first()?.items.is_empty() {
+        Vec::new()
+    } else {
+        let schema = ibcmd_restructure::descriptor::layout(OwnedFormFamily::Task.as_str())?;
+        if !collections
+            .iter()
+            .map(|collection| collection.marker.as_str())
+            .eq(schema.collections.iter().map(|(class, _)| *class))
+        {
+            return None;
+        }
+        strict_reference_owner_templates(
+            OwnedFormFamily::Task.as_str(),
+            text,
+            &header.name,
+            template_refs,
+        )?
+    };
 
     let generated_types = parse_task_generated_types(&fields, &header.name)?;
     let form_uuids = parse_task_form_uuids(&collections.get(1)?.items)?;
@@ -32345,6 +32401,7 @@ fn parse_task_properties_from_text(
         child_tabular_sections,
         child_forms,
         addressing_attributes,
+        child_templates,
         child_commands,
     })
 }
@@ -39648,6 +39705,7 @@ fn format_chart_of_calculation_types_source_xml(
             escape_xml_element_text(form)
         ));
     }
+    ibcmd_xml::append_owned_template_elements(&mut children, &chart.child_templates).ok()?;
     insert_metadata_child_objects_or_empty_xml(&mut xml, "ChartOfCalculationTypes", &children);
     Some(xml)
 }
@@ -40882,6 +40940,7 @@ fn format_task_source_xml(
             && task.child_tabular_sections.is_empty()
             && task.child_forms.is_empty()
             && task.addressing_attributes.is_empty()
+            && task.child_templates.is_empty()
             && task.child_commands.is_empty()
         {
             xml.insert_str(index, "\t\t<ChildObjects/>\r\n");
@@ -40902,6 +40961,8 @@ fn format_task_source_xml(
             for attribute in &task.addressing_attributes {
                 push_task_addressing_attribute_xml(&mut child_objects, attribute, type_set_leaves);
             }
+            ibcmd_xml::append_owned_template_elements(&mut child_objects, &task.child_templates)
+                .ok()?;
             for command in &task.child_commands {
                 push_metadata_child_command_xml(&mut child_objects, command);
             }

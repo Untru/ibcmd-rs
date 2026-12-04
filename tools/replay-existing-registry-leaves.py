@@ -24,7 +24,7 @@ parser.add_argument('--binary-sha256', required=True)
 parser.add_argument('--reader', type=Path, required=True)
 parser.add_argument('--reader-sha256', required=True)
 parser.add_argument('--execute', action='store_true', help='write disposable own File copies; default validates frozen inputs only')
-parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','pictures','modules','report-schemas','physical-templates','all'), default='retained',
+parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','pictures','modules','report-schemas','physical-templates','wide-templates','all'), default='retained',
                     help='select retained descriptor edits, isolated membership cohorts, Role, Style, CommonTemplate, CommonPicture or CommonModule controls')
 parser.add_argument('--controls', type=Path, help='immutable first-state controls for the selected family')
 parser.add_argument('--role-free-from-valid', action='store_true',
@@ -355,29 +355,68 @@ def physical_template_plans(controls):
         yield profile,'add-owned-templates',folder,folder,entry,entry,None
 
 
-def prepare_physical_template_edit(profile,initial,source):
+def wide_template_plans(controls):
+    assert controls.resolve(strict=True)==lab
+    enums={
+        '8.3.27.2214':('initial-constant-enum-composition-4e90ee64dd','d543a1297f81f36bce5b56c78c1c27cd9006b7fb75e9824f7c0f4849b2dfbd32'),
+        '8.5.1.1529':('initial-constant-enum-composition-67186d8b2a','afae8a5d373da67d3fcf07088560962ef4981c7b414278fc011454803eeabefe'),
+    }
+    exchange=lab/'initial-exchange-plan-extra-b5516d089f'
+    m=exchange/'manifest.json'
+    assert native.sha(m)=='0d70da5228a1bb2b2bff5da87ac975eff3a63c9b6f47b9d1bfef6f9ea3e42194'
+    evidence=json.loads(m.read_bytes())
+    for profile in native.PROFILES:
+        folder,entry=native.control(exchange,evidence,profile,'owned-fields')
+        assert 'ExchangePlans/CovTemplate.xml' in entry['source']
+        yield profile,'add-exchange-templates',folder,folder,entry,entry,None
+        directory,digest=enums[profile]
+        root=lab/directory
+        manifest=root/'manifest.json'
+        assert native.sha(manifest)==digest
+        folder,entry=native.control(root,json.loads(manifest.read_bytes()),profile,'composition')
+        assert all(f'Enums/{name}.xml' in entry['source'] for name in ('AutonomyEmptyEnum','AutonomyValueEnum'))
+        yield profile,'add-enum-templates',folder,folder,entry,entry,None
+
+
+def prepare_physical_template_edit(profile,case,initial,source):
     shutil.copytree(initial,source)
     changes=set()
-    for kind,owner_tag,template_type,name,body_name,body in (
-        ('Catalogs','Catalog','TextDocument','OwnedText','Template.txt',b'\xef\xbb\xbfOwned catalog text\r\n'),
-        ('Documents','Document','BinaryData','OwnedBinary','Template.bin',b'\x00\xff\x01\x02'),
-    ):
-        owner=f'{kind}/CovTemplate.xml'
+    if case=='add-owned-templates':
+        owners=(
+            ('Catalogs','Catalog','CovTemplate','TextDocument','OwnedText','Template.txt',b'\xef\xbb\xbfOwned catalog text\r\n'),
+            ('Documents','Document','CovTemplate','BinaryData','OwnedBinary','Template.bin',b'\x00\xff\x01\x02'),
+        )
+    elif case=='add-exchange-templates':
+        owners=(('ExchangePlans','ExchangePlan','CovTemplate','TextDocument','OwnedText','Template.txt',b'\xef\xbb\xbfOwned exchange text\r\n'),)
+    elif case=='add-enum-templates':
+        owners=tuple(('Enums','Enum',owner,'TextDocument','OwnedText','Template.txt',b'\xef\xbb\xbfOwned enum text\r\n') for owner in ('AutonomyEmptyEnum','AutonomyValueEnum'))
+    else:
+        raise AssertionError(case)
+    for kind,owner_tag,owner_name,template_type,name,body_name,body in owners:
+        owner=f'{kind}/{owner_name}.xml'
         raw=(source/owner).read_bytes()
         old=b'\n\t\t</ChildObjects>'
-        assert raw.count(old)==1
         line_end=b'\r\n' if b'\r\n' in raw else b'\n'
-        (source/owner).write_bytes(native.replace_bytes_once(raw,old,f'\n\t\t\t<Template>{name}</Template>'.encode()+line_end+old[1:]))
+        member=f'\t\t\t<Template>{name}</Template>'.encode()
+        if raw.count(old)==1:
+            edited=native.replace_bytes_once(raw,old,b'\n'+member+line_end+old[1:])
+        else:
+            edited=native.replace_bytes_once(raw,b'\n\t\t<ChildObjects/>',b'\n\t\t<ChildObjects>'+line_end+member+line_end+b'\t\t</ChildObjects>')
+        (source/owner).write_bytes(edited)
         donor=f'CovTemplateType_{template_type}'
-        xml=(initial/f'CommonTemplates/{donor}.xml').read_bytes()
-        ident=str(uuid.uuid5(uuid.NAMESPACE_URL,f'ibcmd-rs/817/{profile}/{owner_tag}/OwnedTemplate')).encode()
+        reference=initial/f'CommonTemplates/{donor}.xml'
+        if not reference.is_file():
+            reference=repo/f'tests/fixtures/1c-fixtures/coverage/{profile}/combined/native/CommonTemplates/{donor}.xml'
+        xml=reference.read_bytes()
+        scope=owner_tag if case=='add-owned-templates' else f'{owner_tag}/{owner_name}'
+        ident=str(uuid.uuid5(uuid.NAMESPACE_URL,f'ibcmd-rs/817/{profile}/{scope}/OwnedTemplate')).encode()
         pattern=rb'<CommonTemplate uuid="[0-9a-f-]{36}">'
         xml,n=re.subn(pattern,b'<Template uuid="'+ident+b'">',xml)
         assert n==1
         xml=native.replace_bytes_once(xml,b'</CommonTemplate>',b'</Template>')
         xml=native.replace_bytes_once(xml,f'<Name>{donor}</Name>'.encode(),f'<Name>{name}</Name>'.encode())
-        descriptor=f'{kind}/CovTemplate/Templates/{name}.xml'
-        asset=f'{kind}/CovTemplate/Templates/{name}/Ext/{body_name}'
+        descriptor=f'{kind}/{owner_name}/Templates/{name}.xml'
+        asset=f'{kind}/{owner_name}/Templates/{name}/Ext/{body_name}'
         assert not (source/descriptor).exists() and not (source/asset).exists()
         (source/asset).parent.mkdir(parents=True)
         (source/descriptor).write_bytes(xml)
@@ -421,6 +460,10 @@ elif args.matrix=='physical-templates':
     if not args.controls or args.role_free_from_valid:
         parser.error('physical-templates requires --controls and does not accept --role-free-from-valid')
     plans=list(physical_template_plans(args.controls))
+elif args.matrix=='wide-templates':
+    if not args.controls or args.role_free_from_valid:
+        parser.error('wide-templates requires the frozen lab root as --controls')
+    plans=list(wide_template_plans(args.controls))
 else:
     if args.role_free_from_valid:
         parser.error('--role-free-from-valid requires --matrix roles')
@@ -507,7 +550,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             picture_case=args.matrix=='pictures'
             module_case=args.matrix=='modules'
             report_case=args.matrix=='report-schemas'
-            physical_template_case=args.matrix=='physical-templates'
+            physical_template_case=args.matrix in ('physical-templates','wide-templates')
             if report_case:
                 donor_db=root/'donor-base'
                 donor_db.mkdir()
@@ -529,7 +572,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 row['baseline_native_available']=False
                 assert native.sha(donor_db/'1Cv8.1CD')==target_entry['applied_sha256']
             elif physical_template_case:
-                expected,changed=prepare_physical_template_edit(profile,initial_source,source)
+                expected,changed=prepare_physical_template_edit(profile,case,initial_source,source)
                 row['changed_source_paths']=changed
                 row['baseline_native_available']=False
             elif module_case:

@@ -453,3 +453,28 @@ unreferenced class entries before returning a publication plan.
 - **WHEN** its first attribute is planned
 - **THEN** the writer refuses before producing mutations
 - **AND** it does not invent an order or invoke native tools
+
+### Requirement: Schema-owned Template membership for reference families
+
+The autonomous publication engine SHALL bind separately stored Template
+members for every reference owner whose declared metadata schema has a
+Template collection. Adding, removing, or changing an ordinary Template
+descriptor or optional body SHALL preserve all other owner collections,
+table definitions, application records and unrelated service rows. The
+engine SHALL preserve the exact native registry class and ordered
+direct-member identities, refusing an incomplete or unrelated change before
+publication.
+
+#### Scenario: Template membership changes on a retained reference owner
+
+- **GIVEN** an exact supported reference owner with its existing inline children and physical relations
+- **WHEN** a typed ordinary Template descriptor or optional body is added, removed or restored
+- **THEN** first publication and the retained-owner projection agree on registry membership without changing any physical schema or unrelated service facts
+- **AND** a malformed body, unbound owner identity or changed unrelated collection is refused.
+
+#### Scenario: Ordinary exchange-plan nodes are not configuration registrations
+
+- **GIVEN** the complete retained descriptor graph contains only non-distributed ExchangePlans, its Node allocations match the DBNames census, and both native configuration-registration relations are absent in the locked backend inventory
+- **WHEN** an otherwise verified ordinary Template membership or body transition is published
+- **THEN** the engine SHALL preserve the existing node data and publish the Template registry changes without synthesizing configuration registrations
+- **AND** any distributed plan, mismatched allocation or present or unverified configuration-registration relation SHALL require the separate registration transition before publication.

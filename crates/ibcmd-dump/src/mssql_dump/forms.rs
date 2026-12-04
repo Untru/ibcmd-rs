@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) type OwnedResourceRefs<'a> = (
+    &'a BTreeMap<String, FormSourceReference>,
+    &'a BTreeMap<String, TemplateSourceReference>,
+);
+
 pub(super) fn is_form_metadata_text(text: &str, uuid: &str) -> bool {
     matches!(parse_metadata_object_code(text), Some(0 | 1 | 4 | 13))
         && (contains_wrapped_metadata_object_code(text, 13, uuid)
@@ -125,6 +130,79 @@ pub(super) fn metadata_kind_uses_simple_form_template_child_objects(kind: &str) 
             | "InformationRegister"
             | "SettingsStorage"
             | "Task"
+    )
+}
+
+/// Bind the schema-declared direct Template collection to canonical owner
+/// paths. Unlike a counted-UUID scan, an arbitrary referenced identifier in
+/// the owner's properties cannot become a child Template.
+pub(super) fn strict_reference_owner_templates(
+    kind: &str,
+    text: &str,
+    owner_name: &str,
+    template_refs: &BTreeMap<String, TemplateSourceReference>,
+) -> Option<Vec<String>> {
+    use ibcmd_metadata_model::metadata_model::export::object_names;
+    use ibcmd_restructure::{
+        brace::parse_row_strict,
+        descriptor::{Coll, owner_collections, validate_complete_member_collections},
+    };
+    let tree = parse_row_strict(text.as_bytes()).ok()?;
+    validate_complete_member_collections(kind, &tree).ok()?;
+    let collections = owner_collections(kind, &tree).ok()?;
+    let names = object_names(kind, &tree).ok()?;
+    if names.full_name != format!("{kind}.{owner_name}") {
+        return None;
+    }
+    let mut reserved = BTreeSet::from([names.uuid.to_ascii_lowercase()]);
+    reserved.extend(
+        names
+            .children
+            .into_iter()
+            .map(|(_, id)| id.to_ascii_lowercase()),
+    );
+    reserved.extend(names.types.into_iter().flat_map(|item| {
+        [
+            item.type_id.to_ascii_lowercase(),
+            item.value_id.to_ascii_lowercase(),
+        ]
+    }));
+    for (_, _, values) in collections
+        .iter()
+        .filter(|(_, collection, _)| matches!(collection, Coll::Forms))
+    {
+        for value in *values {
+            reserved.insert(value.as_atom()?.to_ascii_lowercase());
+        }
+    }
+    let (_, _, values) = collections
+        .iter()
+        .find(|(_, collection, _)| matches!(collection, Coll::Templates))?;
+    let ids = values
+        .iter()
+        .map(|value| {
+            let id =
+                parse_information_register_non_zero_uuid(value.as_atom()?)?.to_ascii_lowercase();
+            reserved.insert(id.clone()).then_some(id)
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let references = template_refs
+        .iter()
+        .map(|(uuid, reference)| owner_graph::OwnedTemplateReference {
+            uuid,
+            kind: reference.kind,
+            relative_path: &reference.relative_path,
+            canonical_reference: template_source_reference_name(reference),
+        })
+        .collect::<Vec<_>>();
+    owner_graph::resolve_owned_template_names(
+        kind,
+        metadata_source_folder_for_kind(kind)?,
+        owner_name,
+        OWNER_GRAPH_TEMPLATE_FOLDER,
+        OWNER_GRAPH_TEMPLATE_KIND,
+        &ids,
+        &references,
     )
 }
 pub(super) fn owned_metadata_form_names_in_text_order(

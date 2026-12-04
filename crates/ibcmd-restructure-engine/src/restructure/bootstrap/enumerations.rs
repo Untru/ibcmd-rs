@@ -25,10 +25,15 @@ pub(super) struct Enumeration {
     class: &'static str,
 }
 
-pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<Enumeration> {
+pub(super) fn decode(
+    blob: &[u8],
+    context: &ExportContext,
+    templates: &super::resources::PhysicalTemplates,
+) -> Result<Enumeration> {
     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
-    let class = enumeration_values(&tree, context.compat.since_8_5_1())?;
     let facts = ObjectFacts::parse(ENUM_KIND, &tree)?;
+    let bound = templates.verify_owner(ENUM_KIND, &facts.uuid, &tree)?;
+    let class = enumeration_values(&tree, context.compat.since_8_5_1(), bound)?;
     enum_type_slots(&facts)?;
     let element = decode_object(ENUM_KIND, &tree, context)?;
     let document = write_document(&element, &context.version);
@@ -40,6 +45,9 @@ pub(super) fn decode(blob: &[u8], context: &ExportContext) -> Result<Enumeration
     let mut values = Vec::new();
     let mut names = BTreeSet::new();
     for value in &children.children {
+        if value.name == ibcmd_restructure::service_cache::TEMPLATE_KIND {
+            continue;
+        }
         ensure!(
             value.name == "EnumValue",
             "initial enumeration owned children are not implemented"

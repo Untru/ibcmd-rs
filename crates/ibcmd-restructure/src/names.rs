@@ -20,6 +20,10 @@ use crate::brace_list;
 
 /// DBNames kind and logical-schema prefix for an allocated attribute field.
 pub const ATTRIBUTE_FIELD_KIND: &str = "Fld";
+/// DBNames allocation for a plan's ordinary node relation.
+pub const EXCHANGE_NODE_KIND: &str = "Node";
+/// DBNames allocation that accompanies a distributed configuration plan.
+pub const CONFIG_CHANGE_REGISTER_KIND: &str = "ConfigChngR";
 
 /// One `{<uuid>,"<kind>",<number>}` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -36,6 +36,11 @@ pub fn child_object_order(kind: &str) -> Result<Vec<(&'static str, parts::Coll)>
     export::child_object_order(kind)
 }
 
+/// XML/model identity kind for a declared reference-owner collection.
+pub fn child_collection_kind(collection: &parts::Coll) -> Option<&'static str> {
+    export::collection_tag(collection)
+}
+
 pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
     let layout =
         layout(object.kind).ok_or_else(|| anyhow!("{} is not a reference object", object.kind))?;

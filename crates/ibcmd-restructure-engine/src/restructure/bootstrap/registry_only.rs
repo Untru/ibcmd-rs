@@ -288,7 +288,7 @@ pub(super) fn verify(
                 xml.clone(),
             ));
         }
-        if super::command_groups::physical_owner(kind)
+        if super::resources::physical_template_owner(kind)
             && !super::resources::owned_template_ids(kind, &tree)?.is_empty()
         {
             physical_template_candidates.push((
@@ -390,6 +390,8 @@ pub(super) fn verify(
                     || kind == super::accumulation_registers::KIND
                     || super::business_task::admitted(kind)
                     || kind == super::accounting_registers::KIND
+                    || (super::resources::physical_template_owner(kind)
+                        && super::resources::only_template_children(element))
                     || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),

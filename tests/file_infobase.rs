@@ -4636,7 +4636,7 @@ fn existing_report_main_schema_lifecycle_on_both_exact_profiles() {
     }
 }
 
-fn physical_owned_templates_cycle(first: bool) {
+fn physical_owned_templates_cycle(first: bool, wide: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::configuration_service::inflate_complete_row;
     use ibcmd_restructure::service_cache::rows::{HELP_PROPS, REGISTRY};
@@ -4679,58 +4679,115 @@ fn physical_owned_templates_cycle(first: bool) {
             .join("tests/fixtures/1c-fixtures/coverage")
             .join(profile)
             .join("combined/native");
+        let mut owners = vec![
+            (
+                "Catalogs",
+                "Catalog",
+                "CovTemplate",
+                "TextDocument",
+                "OwnedText",
+                "Template.txt",
+                b"\xef\xbb\xbfOwned catalog text\r\n".as_slice(),
+            ),
+            (
+                "Documents",
+                "Document",
+                "CovTemplate",
+                "BinaryData",
+                "OwnedBinary",
+                "Template.bin",
+                b"\x01\x02\x03\x00\xff".as_slice(),
+            ),
+        ];
+        if wide {
+            for (folder, family, owner) in [
+                ("Enums", "Enum", "CovTemplate"),
+                ("ExchangePlans", "ExchangePlan", "CovTemplate"),
+                (
+                    "ChartsOfCharacteristicTypes",
+                    "ChartOfCharacteristicTypes",
+                    "CovTemplate",
+                ),
+                ("ChartsOfAccounts", "ChartOfAccounts", "CovTemplate"),
+                (
+                    "ChartsOfCalculationTypes",
+                    "ChartOfCalculationTypes",
+                    "CovCalculationTypes",
+                ),
+                ("BusinessProcesses", "BusinessProcess", "CovTemplate"),
+                ("Tasks", "Task", "CovTask"),
+            ] {
+                owners.push((
+                    folder,
+                    family,
+                    owner,
+                    "TextDocument",
+                    "OwnedWide",
+                    "Template.txt",
+                    b"\xef\xbb\xbfWide owner text\r\n".as_slice(),
+                ));
+            }
+        }
         let mut plain = files(&fixtures().join(fixture));
         plain.remove("ConfigDumpInfo.xml");
         let config = String::from_utf8(plain["Configuration.xml"].clone()).unwrap();
-        plain.insert("Configuration.xml".into(), config.replace("\t\t</ChildObjects>", "\t\t\t<Catalog>CovTemplate</Catalog>\r\n\t\t\t<Document>CovTemplate</Document>\r\n\t\t</ChildObjects>").into_bytes());
-        for family in ["Catalogs", "Documents"] {
-            let path = format!("{family}/CovTemplate.xml");
+        let declared = owners
+            .iter()
+            .map(|(_, family, owner, ..)| format!("\t\t\t<{family}>{owner}</{family}>\r\n"))
+            .collect::<String>();
+        plain.insert(
+            "Configuration.xml".into(),
+            config
+                .replace("\t\t</ChildObjects>", &(declared + "\t\t</ChildObjects>"))
+                .into_bytes(),
+        );
+        for (folder, _, owner, ..) in &owners {
+            let path = format!("{folder}/{owner}.xml");
             plain.insert(path.clone(), fs::read(public.join(path)).unwrap());
         }
         let enabled = |plain: &BTreeMap<String, Vec<u8>>, body: bool| {
             let mut tree = plain.clone();
-            for (folder, template_type, name, body_name, bytes) in [
-                (
-                    "Catalogs",
-                    "TextDocument",
-                    "OwnedText",
-                    "Template.txt",
-                    b"\xef\xbb\xbfOwned catalog text\r\n".as_slice(),
-                ),
-                (
-                    "Documents",
-                    "BinaryData",
-                    "OwnedBinary",
-                    "Template.bin",
-                    b"\x01\x02\x03\x00\xff".as_slice(),
-                ),
-            ] {
-                let owner = format!("{folder}/CovTemplate.xml");
+            for (i, &(folder, _, owner_name, template_type, name, body_name, bytes)) in
+                owners.iter().enumerate()
+            {
+                let owner = format!("{folder}/{owner_name}.xml");
                 let descriptor = String::from_utf8(plain[&owner].clone()).unwrap();
-                let changed = descriptor.replace(
-                    "<ChildObjects/>",
-                    &format!(
-                        "<ChildObjects>\r\n\t\t\t<Template>{name}</Template>\r\n\t\t</ChildObjects>"
-                    ),
-                );
+                let mut changed = descriptor.clone();
+                if let Some(at) = changed.rfind("\n\t\t</ChildObjects>") {
+                    changed.insert_str(at + 1, &format!("\t\t\t<Template>{name}</Template>\r\n"));
+                } else {
+                    changed = changed.replace("<ChildObjects/>", &format!("<ChildObjects>\r\n\t\t\t<Template>{name}</Template>\r\n\t\t</ChildObjects>"));
+                }
                 assert_ne!(descriptor, changed);
                 tree.insert(owner, changed.into_bytes());
                 let donor = format!("CovTemplateType_{template_type}");
-                let xml = fs::read_to_string(public.join(format!("CommonTemplates/{donor}.xml")))
-                    .unwrap()
-                    .replace("<CommonTemplate ", "<Template ")
-                    .replace("</CommonTemplate>", "</Template>")
-                    .replace(
-                        &format!("<Name>{donor}</Name>"),
-                        &format!("<Name>{name}</Name>"),
-                    );
+                let mut xml =
+                    fs::read_to_string(public.join(format!("CommonTemplates/{donor}.xml")))
+                        .unwrap()
+                        .replace("<CommonTemplate ", "<Template ")
+                        .replace("</CommonTemplate>", "</Template>")
+                        .replace(
+                            &format!("<Name>{donor}</Name>"),
+                            &format!("<Name>{name}</Name>"),
+                        );
+                if wide {
+                    let donor_id =
+                        ibcmd_metadata_blob::parse_simple_metadata_xml_properties(xml.as_bytes())
+                            .unwrap()
+                            .uuid;
+                    let id = uuid::Uuid::from_u128(
+                        0x8178_0000_0000_4000_8000_0000_0000_0000 + i as u128,
+                    )
+                    .to_string();
+                    xml = xml.replace(&donor_id, &id);
+                }
                 tree.insert(
-                    format!("{folder}/CovTemplate/Templates/{name}.xml"),
+                    format!("{folder}/{owner_name}/Templates/{name}.xml"),
                     xml.into_bytes(),
                 );
                 if body {
                     tree.insert(
-                        format!("{folder}/CovTemplate/Templates/{name}/Ext/{body_name}"),
+                        format!("{folder}/{owner_name}/Templates/{name}/Ext/{body_name}"),
                         bytes.to_vec(),
                     );
                 }
@@ -4802,19 +4859,44 @@ fn physical_owned_templates_cycle(first: bool) {
             assert!(
                 active.contains_key("Documents/CovTemplate/Templates/OwnedBinary/Ext/Template.bin")
             );
-            for (folder, name) in [("Catalogs", "OwnedText"), ("Documents", "OwnedBinary")] {
-                let owner = format!("{folder}/CovTemplate.xml");
+            for (folder, _, owner_name, _, name, body_name, _) in &owners {
+                assert!(active.contains_key(&format!(
+                    "{folder}/{owner_name}/Templates/{name}/Ext/{body_name}"
+                )));
+                let owner = format!("{folder}/{owner_name}.xml");
                 let text = String::from_utf8(active[&owner].clone()).unwrap();
-                active.insert(owner,text.replace(&format!("<ChildObjects>\r\n\t\t\t<Template>{name}</Template>\r\n\t\t</ChildObjects>"),"<ChildObjects/>").into_bytes());
-                active.retain(|p, _| !p.starts_with(&format!("{folder}/CovTemplate/Templates/")));
+                let changed = text
+                    .replace(&format!("\t\t\t<Template>{name}</Template>\r\n"), "")
+                    .replace("<ChildObjects>\r\n\t\t</ChildObjects>", "<ChildObjects/>");
+                assert_ne!(text, changed);
+                active.insert(owner, changed.into_bytes());
+                active.retain(|p, _| !p.starts_with(&format!("{folder}/{owner_name}/Templates/")));
             }
         }
         let with = enabled(&active, true);
         let empty = enabled(&active, false);
+        let mut replaced = with.clone();
+        for (folder, _, owner, template_type, name, body_name, _) in &owners {
+            let path = format!("{folder}/{owner}/Templates/{name}/Ext/{body_name}");
+            let bytes = if *template_type == "TextDocument" {
+                b"\xef\xbb\xbfReplacement body\r\n".as_slice()
+            } else {
+                b"\x12\x00\xfe\x34".as_slice()
+            };
+            assert_ne!(replaced.insert(path, bytes.to_vec()).unwrap(), bytes);
+        }
         let states = if first {
-            vec![(&active, false), (&empty, true), (&with, true)]
+            vec![
+                (&replaced, true),
+                (&with, true),
+                (&active, false),
+                (&empty, true),
+                (&with, true),
+            ]
         } else {
             vec![
+                (&with, true),
+                (&replaced, true),
                 (&with, true),
                 (&empty, true),
                 (&with, true),
@@ -4858,12 +4940,22 @@ fn physical_owned_templates_cycle(first: bool) {
 
 #[test]
 fn initial_physical_owned_templates_on_both_exact_profiles() {
-    physical_owned_templates_cycle(true);
+    physical_owned_templates_cycle(true, false);
 }
 
 #[test]
 fn existing_physical_owned_templates_on_both_exact_profiles() {
-    physical_owned_templates_cycle(false);
+    physical_owned_templates_cycle(false, false);
+}
+
+#[test]
+fn initial_wide_owned_templates_on_both_exact_profiles() {
+    physical_owned_templates_cycle(true, true);
+}
+
+#[test]
+fn existing_wide_owned_templates_on_both_exact_profiles() {
+    physical_owned_templates_cycle(false, true);
 }
 
 #[test]

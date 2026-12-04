@@ -490,6 +490,22 @@ pub fn plan_with_clock(
                 "configuration lists descriptor {object} more than once"
             );
             kinds.insert(object.clone(), kind.clone());
+            for template in physical_templates.templates(&object) {
+                let id = &template.header.uuid;
+                ensure!(
+                    descriptors.insert(id.clone())
+                        && kinds
+                            .insert(
+                                id.clone(),
+                                ibcmd_restructure::service_cache::TEMPLATE_KIND.to_owned()
+                            )
+                            .is_none()
+                        && common_resources
+                            .insert(id.clone(), template.clone())
+                            .is_none(),
+                    "initial physical owned Template identity is duplicated"
+                );
+            }
             let blob = staged
                 .get(&object)
                 .with_context(|| format!("ConfigSave has no {kind} descriptor {object}"))?;
@@ -622,6 +638,7 @@ pub fn plan_with_clock(
                             "characteristic chart identity differs from staged owner"
                         );
                         records.push(chart.record(&mut classes, &uuid)?);
+                        records.extend(physical_templates.records(&object, &mut classes)?);
                         characteristic_charts.push(chart);
                         continue;
                     }
@@ -631,6 +648,7 @@ pub fn plan_with_clock(
                             "account chart identity differs from staged owner"
                         );
                         records.push(chart.record(&mut classes, &uuid)?);
+                        records.extend(physical_templates.records(&object, &mut classes)?);
                         account_charts.push(chart);
                         continue;
                     }
@@ -640,6 +658,7 @@ pub fn plan_with_clock(
                             "calculation chart identity differs from staged owner"
                         );
                         records.push(chart.record(&mut classes, &uuid)?);
+                        records.extend(physical_templates.records(&object, &mut classes)?);
                         calculation_charts.push(chart);
                         continue;
                     }
@@ -665,6 +684,7 @@ pub fn plan_with_clock(
                                 &mut classes,
                             )?);
                         }
+                        records.extend(physical_templates.records(&object, &mut classes)?);
                         business_task_owners.push(owner);
                         continue;
                     }
@@ -731,7 +751,7 @@ pub fn plan_with_clock(
                     (header, (0, 0))
                 }
                 ENUM_KIND => {
-                    let enumeration = enumerations::decode(blob, &context)?;
+                    let enumeration = enumerations::decode(blob, &context, &physical_templates)?;
                     ensure!(
                         enumeration.facts.uuid == object,
                         "Enum descriptor identity differs from staged row"
@@ -749,6 +769,7 @@ pub fn plan_with_clock(
                                 .context("root has no enum class")?,
                         )?,
                     );
+                    records.extend(physical_templates.records(&object, &mut classes)?);
                     enumerations.push(enumeration);
                     continue;
                 }
@@ -758,6 +779,7 @@ pub fn plan_with_clock(
                         blob,
                         staged.get(&content_name).map(|row| row.as_slice()),
                         &context,
+                        &physical_templates,
                     )?;
                     ensure!(
                         exchange.facts.uuid == object,
@@ -772,12 +794,20 @@ pub fn plan_with_clock(
                         "exchange plans share a ThisNode identity"
                     );
                     records.extend(
-                        crate::restructure::caches::registry::initial_object_records(
+                        crate::restructure::caches::registry::initial_object_records_with(
                             &mut classes,
                             &kind,
                             &exchange.facts,
                             &exchange.members,
                             &uuid,
+                            &mut |class, classes| {
+                                resources::initial_template_records(
+                                    &object,
+                                    physical_templates.templates(&object),
+                                    class,
+                                    classes,
+                                )
+                            },
                         )?,
                     );
                     exchange_plans.push(exchange);
@@ -795,22 +825,6 @@ pub fn plan_with_clock(
                     );
                     let members =
                         crate::restructure::caches::members::Members::parse(&kind, &tree)?;
-                    for template in physical_templates.templates(&object) {
-                        let id = &template.header.uuid;
-                        ensure!(
-                            descriptors.insert(id.clone())
-                                && kinds
-                                    .insert(
-                                        id.clone(),
-                                        ibcmd_restructure::service_cache::TEMPLATE_KIND.to_owned()
-                                    )
-                                    .is_none()
-                                && common_resources
-                                    .insert(id.clone(), template.clone())
-                                    .is_none(),
-                            "initial physical owned Template identity is duplicated"
-                        );
-                    }
                     for command in physical_commands.commands(&object) {
                         ensure!(
                             kinds

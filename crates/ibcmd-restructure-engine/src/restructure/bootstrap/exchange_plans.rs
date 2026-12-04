@@ -23,8 +23,9 @@ use crate::restructure::caches::{
 };
 
 pub(super) const KIND: &str = EXCHANGE_PLAN_KIND;
-pub(super) const NODE_KIND: &str = "Node";
-pub(super) const DISTRIBUTED_REGISTER_KIND: &str = "ConfigChngR";
+pub(super) const NODE_KIND: &str = ibcmd_restructure::names::EXCHANGE_NODE_KIND;
+pub(super) const DISTRIBUTED_REGISTER_KIND: &str =
+    ibcmd_restructure::names::CONFIG_CHANGE_REGISTER_KIND;
 /// Native ExchangePlan content row suffix (Ext/Content.xml), independent of
 /// object and manager module routes.
 pub(super) const CONTENT_SUFFIX: &str = "1";
@@ -55,16 +56,26 @@ pub(super) fn validate_wire(tree: &Brace) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn is_distributed(facts: &ObjectFacts) -> Result<bool> {
+    match facts.number("DistributedInfoBase")? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => anyhow::bail!("invalid DistributedInfoBase flag"),
+    }
+}
+
 pub(super) fn decode(
     blob: &[u8],
     content: Option<&[u8]>,
     context: &ExportContext,
+    templates: &super::resources::PhysicalTemplates,
 ) -> Result<ExchangePlan> {
     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
     validate_wire(&tree)?;
     decode_object(KIND, &tree, context)?;
     let facts = ObjectFacts::parse(KIND, &tree)?;
-    let members = Members::parse(KIND, &tree)?;
+    let mut members = Members::parse(KIND, &tree)?;
+    templates.account_for_members(KIND, &facts.uuid, &tree, &mut members)?;
     ensure!(
         members.others.is_empty(),
         "initial exchange plan owned descriptors require their service contract"
@@ -129,11 +140,7 @@ pub(super) fn decode(
             .context("missing ExchangePlan ThisNode identity")?,
     )?;
     ensure!(!this_node.is_nil(), "nil ExchangePlan ThisNode identity");
-    let distributed = match facts.number("DistributedInfoBase")? {
-        0 => false,
-        1 => true,
-        _ => anyhow::bail!("invalid DistributedInfoBase flag"),
-    };
+    let distributed = is_distributed(&facts)?;
     ensure!(
         facts.number("DataHistory")? == 0 && facts.number("IncludeConfigurationExtensions")? == 0,
         "unmeasured exchange plan history or extension service consequences"
