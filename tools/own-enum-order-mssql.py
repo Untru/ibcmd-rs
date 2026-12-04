@@ -417,7 +417,7 @@ class ReductionCase(Case):
         fresh=self.capture('reapplied');self.apply('repeat-reduction',fresh);self.exact('repeat-noop',fresh,self.capture('repeat-snapshot'))
         if changed:
             new=set(root.iterdir())-artifacts; require(len(new)==1,'reapply artifact census differs')
-            self.change_constant('later-data',tables['Union'],{control_columns['Union']:ms_bytes('01')})
+            self.change_constant('write-later-data',tables['Union'],{control_columns['Union']:ms_bytes('01')})
             drift=self.capture('later-data'); require(self.recover('refuse-later-data',next(iter(new)),None).returncode!=0,'recovery overwrote later application data')
             self.exact('later-data-preserved',drift,self.capture('later-data-refused'))
             self.artifact_script('finalize-retained',next(iter(new)),'enum-reduction-finalize.sql','finalize_sql_sha256')
