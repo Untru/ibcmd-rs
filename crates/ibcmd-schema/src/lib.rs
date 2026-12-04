@@ -2116,6 +2116,10 @@ where
             let data_path = match link.reference {
                 FormChoiceParameterLinkReference::FormAttribute {
                     attribute_id,
+                    terminal: FormChoiceParameterLinkTerminal::Absent,
+                } if attribute_id == "0" => attribute_id,
+                FormChoiceParameterLinkReference::FormAttribute {
+                    attribute_id,
                     terminal,
                 } => {
                     let attribute_name = resolve_attribute(&attribute_id).ok_or(
@@ -2196,9 +2200,13 @@ where
             else {
                 unreachable!("table links are rejected by the terminal resolver")
             };
-            let data_path = resolve(&attribute_id, &terminal).ok_or_else(|| {
-                FormChoiceParameterLinksParseError::UnresolvedAttribute(attribute_id.clone())
-            })?;
+            let data_path = if attribute_id == "0" {
+                attribute_id
+            } else {
+                resolve(&attribute_id, &terminal).ok_or(
+                    FormChoiceParameterLinksParseError::UnresolvedAttribute(attribute_id),
+                )?
+            };
             Ok(FormChoiceParameterLink::new(
                 link.name,
                 data_path,
@@ -2287,6 +2295,12 @@ where
     primary
         .into_iter()
         .map(|link| {
+            if matches!(&link.reference,
+                FormChoiceParameterLinkReference::FormAttribute { attribute_id, terminal: FormChoiceParameterLinkTerminal::Absent }
+                if attribute_id == "0")
+            {
+                return Ok(FormChoiceParameterLink::new(link.name, "0".into(), link.value_change));
+            }
             let unresolved = match &link.reference {
                 FormChoiceParameterLinkReference::FormAttribute { attribute_id, .. } => {
                     attribute_id.clone()
@@ -2346,7 +2360,13 @@ fn parse_raw_form_choice_parameter_links(
         cursor += 1;
         let reference = match (mode, owner.as_slice()) {
             ("1", [attribute_id]) => FormChoiceParameterLinkReference::FormAttribute {
-                attribute_id: canonical_positive_id(attribute_id)?,
+                // A single zero path is exported as <DataPath>0</DataPath>.
+                // Owners of two-segment paths still require a positive id.
+                attribute_id: if attribute_id.trim() == "0" {
+                    "0".into()
+                } else {
+                    canonical_positive_id(attribute_id)?
+                },
                 terminal: FormChoiceParameterLinkTerminal::Absent,
             },
             ("2", [attribute_id]) => {
@@ -3922,6 +3942,48 @@ mod form_choice_parameters_tests {
                 "99".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn form_choice_parameter_links_keep_the_stored_zero_path() {
+        let primary = r#"{5006,1,"Filter.Example",1,{0},1}"#;
+        let mirror = r#"{5007,1,"Filter.Example",1,{0},1,"",""}"#;
+        let links =
+            parse_form_choice_parameter_links_with_reference_resolver(primary, mirror, |_| None)
+                .unwrap();
+        assert_eq!(links[0].data_path(), "0");
+        assert_eq!(
+            links[0].value_change(),
+            FormChoiceParameterLinkValueChange::DontChange
+        );
+        assert_eq!(
+            parse_form_choice_parameter_links(primary, mirror, |_| None).unwrap(),
+            links
+        );
+        assert_eq!(
+            parse_form_choice_parameter_links_with_terminal_resolver(primary, mirror, |_, _| None)
+                .unwrap(),
+            links
+        );
+        assert_eq!(
+            parse_form_choice_parameter_links_with_reference_resolver(
+                primary,
+                &mirror.replace("{0}", "{2}"),
+                |_| None
+            ),
+            Err(FormChoiceParameterLinksParseError::MirrorMismatch),
+        );
+        for invalid in [
+            primary.replace("{0}", "{00}"),
+            primary.replace("1,{0}", "2,{0},{-7}"),
+        ] {
+            assert_eq!(
+                parse_form_choice_parameter_links_with_reference_resolver(&invalid, mirror, |_| {
+                    None
+                }),
+                Err(FormChoiceParameterLinksParseError::PrimaryMalformed),
+            );
+        }
     }
 }
 
