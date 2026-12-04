@@ -95,7 +95,70 @@ def owners(profile, family_scope='core'):
         ('ChartsOfAccounts', 'ChartOfAccounts', 'CovTemplate', 'OwnAccountForm', 'DefaultObjectForm', 'AuxiliaryChoiceForm'),
         ('ChartsOfCalculationTypes', 'ChartOfCalculationTypes', 'CovCalculationTypes', 'OwnCalculationForm', 'DefaultObjectForm', 'AuxiliaryChoiceForm'),
     ]
-    return total if family_scope == 'core' else reference if family_scope == 'reference' else total + reference
+    if family_scope in ('core','reference','all'):
+        return total if family_scope == 'core' else reference if family_scope == 'reference' else total + reference
+    require(family_scope in ('specialty','expanded'), 'unknown managed Form scope')
+    specialty = [
+        ('SettingsStorages', 'SettingsStorage', 'CovTemplate', 'OwnSettingsForm', 'DefaultLoadForm', 'DefaultSaveForm'),
+        ('FilterCriteria', 'FilterCriterion', 'CovTemplate', 'OwnFilterForm', 'DefaultForm', None),
+        ('InformationRegisters', 'InformationRegister', 'CovTemplate', 'OwnInformationForm', 'DefaultRecordForm', 'DefaultListForm'),
+        ('AccumulationRegisters', 'AccumulationRegister', 'CovTemplate_Acc', 'OwnBalanceForm', 'DefaultListForm', None),
+        ('AccumulationRegisters', 'AccumulationRegister', 'CovRegisterType_Turnovers_Acc', 'OwnTurnoversForm', 'DefaultListForm', None),
+        ('AccountingRegisters', 'AccountingRegister', 'CovTemplate_Bk', 'OwnAccountingForm', 'DefaultListForm', None),
+        ('AccountingRegisters', 'AccountingRegister', 'CovCorrespondence_true_Bk', 'OwnCorrespondenceForm', 'DefaultListForm', None),
+        ('CalculationRegisters', 'CalculationRegister', 'CovTemplate_Calc', 'OwnCalculationRegisterForm', 'DefaultListForm', None),
+        ('CalculationRegisters', 'CalculationRegister', 'CovBasePeriod_true_Calc', 'OwnBasePeriodForm', 'DefaultListForm', None),
+    ]
+    # The new scope exercises roles not present in the original core run.
+    total[4] = (*total[4][:4], 'DefaultObjectForm', 'AuxiliaryChoiceForm')
+    total[5] = (*total[5][:4], 'DefaultObjectForm', 'AuxiliaryChoiceForm')
+    total[6] = (*total[6][:4], 'DefaultForm', None)
+    # AccountingRegister owns the exact chart already needed by its recorder
+    # graph. Score that same chart instead of adding an unrelated second chart.
+    reference[3] = (reference[3][0], reference[3][1], 'CovAccounts', *reference[3][3:])
+    return [total[6], *specialty] if family_scope == 'specialty' else total + reference + specialty
+
+
+def companions(scope):
+    if scope not in ('specialty','expanded'):
+        return []
+    return [
+        ('Documents','Document','CovRecorder'),
+        ('Documents','Document','CovAccumulationRecorder'),
+        ('Documents','Document','CovAccountingRecorder'),
+        ('Documents','Document','CovCalculationRecorder'),
+        ('ChartsOfAccounts','ChartOfAccounts','CovAccounts'),
+        ('ChartsOfCalculationTypes','ChartOfCalculationTypes','CovCalculationTypes'),
+        ('AccumulationRegisters','AccumulationRegister','CovUseStandardCommands_false_Acc'),
+        ('AccumulationRegisters','AccumulationRegister','CovIncludeHelpInContents_true_Acc'),
+        ('AccumulationRegisters','AccumulationRegister','CovEnableTotalsSplitting_true_Acc'),
+        ('AccountingRegisters','AccountingRegister','CovDataLockControlMode_Automatic_Bk'),
+        ('AccountingRegisters','AccountingRegister','CovEnableTotalsSplitting_true_Bk'),
+        ('AccountingRegisters','AccountingRegister','CovIncludeHelpInContents_true_Bk'),
+        ('AccountingRegisters','AccountingRegister','CovUseStandardCommands_false_Bk'),
+        ('CalculationRegisters','CalculationRegister','CovIncludeHelpInContents_true_Calc'),
+        ('CalculationRegisters','CalculationRegister','CovUseStandardCommands_false_Calc'),
+    ]
+
+
+def owner_key(owner_list, kind, owner):
+    return kind if sum(item[1]==kind for item in owner_list)==1 else f'{kind}.{owner}'
+
+
+def source_property(data, property):
+    object_node=ET.fromstring(data)[0]
+    props=[node for node in object_node if node.tag.rsplit('}',1)[-1]=='Properties']
+    require(len(props)==1,'owner Properties missing or ambiguous')
+    found=[(node.text or '') for node in props[0] if node.tag.rsplit('}',1)[-1]==property]
+    require(len(found)<=1,'duplicate role property')
+    return found[0] if found else None
+
+
+def add_member(data, form, label):
+    if b'<ChildObjects/>' in data:
+        return replace(data,'<ChildObjects/>',f'<ChildObjects>\r\n\t\t\t<Form>{form}</Form>\r\n\t\t</ChildObjects>',label)
+    # The register owners retain their real inline dimensions/resources.
+    return replace(data,'\t\t</ChildObjects>',f'\t\t\t<Form>{form}</Form>\r\n\t\t</ChildObjects>',label)
 
 
 def form_identity(source):
@@ -114,9 +177,85 @@ def config_names(snapshot):
     return {str({key.lower(): value for key, value in row.items()}['filename']).lower() for row in tables[0]}
 
 
+def brace_tree(data):
+    """Read complete brace text, retaining quoted/atom distinction."""
+    s=data.decode('utf-8-sig');at=0
+    def ws():
+        nonlocal at
+        while at<len(s) and s[at].isspace():at+=1
+    def read():
+        nonlocal at
+        ws();require(at<len(s),'unexpected end of brace text')
+        if s[at]=='{':
+            at+=1;items=[];ws()
+            if at<len(s) and s[at]=='}':at+=1;return items
+            while True:
+                items.append(read());ws();require(at<len(s),'unterminated brace list')
+                mark=s[at];at+=1
+                if mark=='}':return items
+                require(mark==',','invalid brace list delimiter')
+        if s[at]=='"':
+            at+=1;items=[]
+            while at<len(s):
+                value=s[at];at+=1
+                if value=='"':
+                    if at<len(s) and s[at]=='"':at+=1;items.append('"');continue
+                    return ''.join(items)
+                items.append(value)
+            raise RuntimeError('unterminated quoted brace value')
+        start=at
+        while at<len(s) and s[at] not in ',{}':at+=1
+        value=s[start:at].strip();require(bool(value),'empty brace atom')
+        return ('atom',value)
+    result=read();ws();require(at==len(s),'trailing brace data');return result
+
+
+def help_entries(snapshot):
+    root=brace_tree(SQL.param_plain(snapshot,CACHE_NAMES[1]))
+    require(isinstance(root,list) and len(root)==2 and root[0]==('atom','0') and isinstance(root[1],list),'invalid HelpProps envelope')
+    def atom(value):
+        require(isinstance(value,tuple) and len(value)==2 and value[0]=='atom','invalid HelpProps atom')
+        return value[1]
+    fields=root[1];require(bool(fields),'empty HelpProps body');count=int(atom(fields[0]));at=1;entries={}
+    require(count>=0,'negative HelpProps count')
+    for _ in range(count):
+        require(at+2<=len(fields),'truncated HelpProps entry')
+        key=atom(fields[at]);uuid.UUID(key);n=int(atom(fields[at+1]));at+=2
+        require(n>=0 and at+2*n<=len(fields) and key not in entries,'invalid or duplicate HelpProps entry')
+        props=[(atom(fields[i]),fields[i+1]) for i in range(at,at+2*n,2)];at+=2*n
+        require(len({name for name,_ in props})==n,'duplicate HelpProps property')
+        entries[key]=props
+    require(at==len(fields),'trailing HelpProps properties');return entries
+
+
+def expected_role(kind,owner,form,data):
+    if kind in ('Report','DataProcessor'):
+        fields={'DefaultForm':8,'AuxiliaryForm':8,'DefaultSettingsForm':9,'AuxiliarySettingsForm':9,'DefaultVariantForm':12}
+    elif kind=='SettingsStorage':
+        fields={'DefaultLoadForm':10,'DefaultSaveForm':11}
+    elif kind in ('DocumentJournal','FilterCriterion'):
+        fields={'DefaultForm':4}
+    elif kind=='InformationRegister':
+        fields={'DefaultRecordForm':3,'AuxiliaryRecordForm':3,'DefaultListForm':4,'AuxiliaryListForm':4}
+    elif kind in ('AccumulationRegister','AccountingRegister','CalculationRegister'):
+        fields={'DefaultListForm':4}
+    else:
+        fields={'DefaultObjectForm':0,'AuxiliaryObjectForm':0,'DefaultListForm':4,'AuxiliaryListForm':4,'DefaultChoiceForm':5,'AuxiliaryChoiceForm':5}
+    qualified=f'{kind}.{owner}.Form.{form}'
+    codes=set()
+    for prop,code in fields.items():
+        reference=source_property(data,prop)
+        if reference:
+            require(reference==qualified,'authored Form role refers to another identity')
+            codes.add(code)
+    require(len(codes)<=1,'unmeasured authored role collision')
+    return next(iter(codes),None)
+
+
 class Case(OWN.OwnCase):
     def __init__(self, args, root, backend, profile):
         self.owner_list = owners(profile, args.families)
+        self.family_scope = args.families
         self.public = REPO/'tests/fixtures/1c-fixtures/coverage'/profile/'combined/native'
         scaffold = REPO/'tests/fixtures/file-infobase'/('empty-xml-8.3.27' if profile == PROFILES[0] else 'empty-xml-8.5.1')
         super().__init__(args, root, backend,
@@ -131,23 +270,31 @@ class Case(OWN.OwnCase):
         self.consumed[path] = hashlib.sha256(data).hexdigest()
         return data
 
-    def canonical_seed(self):
+    def authored_seed(self):
         tree = source_tree(self.scaffold)
         public_root = self.read_public('Configuration.xml')
+        declared = list(dict.fromkeys([item[:3] for item in self.owner_list]+companions(self.family_scope)))
         def rank(item):
-            key = ('<'+item[1]+'>').encode('utf8')
+            key = f'<{item[1]}>{item[2]}</{item[1]}>'.encode('utf8')
             position = public_root.find(key)
-            require(position >= 0, f'public root lacks declared owner family {item[1]}')
+            require(position >= 0 and public_root.count(key)==1, f'public root lacks exact declaration {item[1]}.{item[2]}')
             return position
-        declaration = ''.join(f'\t\t\t<{kind}>{owner}</{kind}>\r\n' for _,kind,owner,_,_,_ in sorted(self.owner_list, key=rank))
+        declaration = ''.join(f'\t\t\t<{kind}>{owner}</{kind}>\r\n' for _,kind,owner in sorted(declared, key=rank))
         tree['Configuration.xml'] = replace(tree['Configuration.xml'], '\t\t</ChildObjects>', declaration+'\t\t</ChildObjects>', 'Configuration')
-        for folder, kind, owner, form, _, _ in self.owner_list:
+        for folder, kind, owner in declared:
             path = f'{folder}/{owner}.xml'
             data = self.read_public(path)
             if kind == 'DocumentJournal' and self.profile == PROFILES[1]:
                 data = replace(data, '<ChildObjects>\r\n\t\t\t<Form>ListForm</Form>\r\n\t\t</ChildObjects>', '<ChildObjects/>', path)
-            require(b'<ChildObjects/>' in data, f'{path}: retained owner must start without child objects')
+            children = [node for node in ET.fromstring(data)[0] if node.tag.rsplit('}',1)[-1]=='ChildObjects']
+            require(len(children)==1 and not any(node.tag.rsplit('}',1)[-1]=='Form' for node in children[0]), f'{path}: retained owner must start without Forms')
+            if self.family_scope not in ('specialty','expanded'):
+                require(b'<ChildObjects/>' in data, f'{path}: original cohort must start without child objects')
             tree[path] = data
+        return tree
+
+    def canonical_seed(self):
+        tree=self.authored_seed()
         self.receipt['authored_seed_hashes'] = hashes(tree)
         source = self.run/'authored-seed'
         write_tree(source, tree)
@@ -176,8 +323,10 @@ class Case(OWN.OwnCase):
             parent = f'{folder}/{owner}.xml'
             desc = f'{folder}/{owner}/Forms/{form}.xml'
             body = f'{folder}/{owner}/Forms/{form}/Ext/Form.xml'
-            paths[kind] = (parent,desc,body)
-            added[parent] = replace(added[parent], '<ChildObjects/>', f'<ChildObjects>\r\n\t\t\t<Form>{form}</Form>\r\n\t\t</ChildObjects>', parent)
+            key=owner_key(self.owner_list,kind,owner)
+            require(key not in paths,'duplicate selected owner score')
+            paths[key] = (parent,desc,body)
+            added[parent] = add_member(added[parent],form,parent)
             if default:
                 added[parent] = replace(added[parent], f'<{default}/>', f'<{default}>{kind}.{owner}.Form.{form}</{default}>', parent)
             if kind == 'DocumentJournal' and self.profile == PROFILES[1]:
@@ -203,7 +352,8 @@ class Case(OWN.OwnCase):
         for folder,kind,owner,form,default,alternate in self.owner_list:
             if form is None:
                 continue
-            parent,desc,body = paths[kind]
+            key=owner_key(self.owner_list,kind,owner)
+            parent,desc,body = paths[key]
             if kind == 'DocumentJournal' and self.profile == PROFILES[1]:
                 body_edit[body] = replace(added[body], '<AutoRefresh>false</AutoRefresh>', '<AutoRefresh>true</AutoRefresh>', body)
             else:
@@ -214,16 +364,42 @@ class Case(OWN.OwnCase):
                 descriptor_edit[desc] = replace(descriptor_edit[desc], '<ExtendedPresentation/>', '<ExtendedPresentation>\r\n\t\t\t\t<v8:item>\r\n\t\t\t\t\t<v8:lang>ru</v8:lang>\r\n\t\t\t\t\t<v8:content>Combined form presentation</v8:content>\r\n\t\t\t\t</v8:item>\r\n\t\t\t</ExtendedPresentation>', desc)
             if default:
                 prior = f'<{default}>{kind}.{owner}.Form.{form}</{default}>'
-                target = f'<{alternate}>{kind}.{owner}.Form.{form}</{alternate}>'
                 value = replace(added[parent], prior, f'<{default}/>', parent)
-                descriptor_edit[parent] = replace(value, f'<{alternate}/>', target, parent)
+                if alternate:
+                    target = f'<{alternate}>{kind}.{owner}.Form.{form}</{alternate}>'
+                    value = replace(value, f'<{alternate}/>', target, parent)
+                descriptor_edit[parent] = value
             del bodyless[body]
-        return paths, [('add',added,True,True),('edit-body',body_edit,True,True),('edit-descriptor',descriptor_edit,True,True),('restore',added,True,True),('bodyless',bodyless,True,False),('restore-body',added,True,True),('remove',baseline,False,False)]
+        all_scores=frozenset(paths)
+        states=[('add',added,True,True,all_scores)]
+        if self.family_scope in ('specialty','expanded'):
+            # Independently exercise pure role changes, including the measured
+            # InformationRegister same-identity pair before changing the code.
+            paired=dict(added);alternate_only=dict(added);info_keys=set()
+            for folder,kind,owner,form,default,alternate in self.owner_list:
+                key=owner_key(self.owner_list,kind,owner);parent,_,_=paths[key]
+                qualified=f'{kind}.{owner}.Form.{form}'
+                require(default is not None,'expanded owner has no measured role')
+                text=replace(added[parent],f'<{default}>{qualified}</{default}>',f'<{default}/>',parent)
+                if alternate:
+                    text=replace(text,f'<{alternate}/>',f'<{alternate}>{qualified}</{alternate}>',parent)
+                if kind=='InformationRegister':
+                    info_keys.add(key)
+                    paired[parent]=replace(added[parent],'<AuxiliaryRecordForm/>',f'<AuxiliaryRecordForm>{qualified}</AuxiliaryRecordForm>',parent)
+                    text=replace(text,'<AuxiliaryListForm/>',f'<AuxiliaryListForm>{qualified}</AuxiliaryListForm>',parent)
+                alternate_only[parent]=text
+            require(len(info_keys)==1,'one measured InformationRegister alias cohort required')
+            states.extend([('pair-record-role',paired,True,True,frozenset(info_keys)),
+                           ('role-only-alternate',alternate_only,True,True,all_scores),
+                           ('restore-roles',added,True,True,all_scores)])
+        states.extend([('edit-body',body_edit,True,True,all_scores),('edit-descriptor',descriptor_edit,True,True,all_scores),('restore',added,True,True,all_scores),('bodyless',bodyless,True,False,all_scores),('restore-body',added,True,True,all_scores),('remove',baseline,False,False,all_scores)])
+        return paths,states
 
     def run_case(self):
         seed = self.canonical_seed()
         baseline_tree = source_tree(seed)
         paths, states = self.form_states(baseline_tree)
+        owners_by_key={owner_key(self.owner_list,kind,owner):(kind,owner,form) for _,kind,owner,form,_,_ in self.owner_list}
         identities = {kind: form_identity(states[0][1][descriptor]) for kind, (_, descriptor, _) in paths.items()}
         require(len(set(identities.values())) == len(paths), 'authored Form identities overlap')
         self.receipt['used_public_hashes'] = dict(sorted(self.consumed.items()))
@@ -246,11 +422,12 @@ class Case(OWN.OwnCase):
         initial_caches = {name: hashlib.sha256(SQL.param_plain(baseline,name)).hexdigest() for name in CACHE_NAMES}
         before = baseline
         prior_source = baseline_tree
-        for label, expected, member, body in states:
+        for label, expected, member, body, expected_scores in states:
             output = self.run/(label+'-source')
             write_tree(output, expected)
             changed = {name for name in prior_source.keys() | expected.keys() if prior_source.get(name) != expected.get(name)}
-            require(all(any(path in changed for path in group) for group in paths.values()), f'{label}: coalesced test lost a family edit')
+            changed_scores={kind for kind,group in paths.items() if any(path in changed for path in group)}
+            require(changed_scores==expected_scores, f'{label}: coalesced test lost or introduced an owner edit')
             self.import_source(label+'-import', output)
             staged = self.capture(label+'-staged')
             self.stage_change(label+'-stage-delta', before, staged)
@@ -265,6 +442,8 @@ class Case(OWN.OwnCase):
             source_diff = sorted(name for name in expected.keys()|actual.keys() if expected.get(name)!=actual.get(name))
             family_scores = {}
             physical_family = {}
+            role_scores={}
+            role_cache=help_entries(applied) if self.family_scope in ('specialty','expanded') else None
             active_names = config_names(applied)
             for kind,(parent,descriptor,body_path) in paths.items():
                 identity = identities[kind]
@@ -274,15 +453,23 @@ class Case(OWN.OwnCase):
                     and expected.get(body_path)==actual.get(body_path)
                     and (descriptor in actual)==member and (body_path in actual)==body
                     and physical_family[kind]['descriptor']==member and physical_family[kind]['body']==body)
+                if role_cache is not None:
+                    family,owner,form=owners_by_key[kind]
+                    code=expected_role(family,owner,form,expected[parent])
+                    wanted=None if code is None else [('1',['B',('atom','1')]),('16',['N',('atom',str(code))])]
+                    role_pass=role_cache.get(identity)==wanted
+                    role_scores[kind]={'expected':code,'exact':role_pass}
+                    family_scores[kind] &= role_pass
             current_caches = {name:hashlib.sha256(SQL.param_plain(applied,name)).hexdigest() for name in CACHE_NAMES}
             self.apply(label+'-repeat', applied)
             repeated = self.capture(label+'-repeated')
             repeat = SQL.differences(applied,repeated)
             result = {'state':label,'family_scores':family_scores,'source_diff':source_diff,'delta':delta,
                       'physical_family_presence':physical_family,
+                      'measured_role_scores':role_scores,
                       'stage_empty':SQL.stage_empty(applied),'dbnames_exact':OWN.dbnames(baseline)==OWN.dbnames(applied),
                       'cache_hashes':current_caches,'unexpected_si_payload_changes':unexpected_si,
-                      'repeat':repeat,'changed_source_paths':sorted(changed)}
+                      'repeat':repeat,'changed_source_paths':sorted(changed),'changed_owner_scores':sorted(changed_scores)}
             if label=='remove':result['inverse_caches_exact']=current_caches==initial_caches
             result['passed'] = (all(family_scores.values()) and not source_diff and result['stage_empty'] and result['dbnames_exact']
                                 and delta['catalog_equal'] and not delta['nonservice_tables_changed'] and repeat['catalog_equal']
@@ -314,6 +501,30 @@ class Case(OWN.OwnCase):
         self.record()
 
 
+def fixture_plan(profile, scope):
+    """Dry-run source generation with no SQL, executable or lab writes."""
+    case=object.__new__(Case)
+    case.profile=profile;case.family_scope=scope;case.owner_list=owners(profile,scope);case.consumed={}
+    case.public=REPO/'tests/fixtures/1c-fixtures/coverage'/profile/'combined/native'
+    case.scaffold=REPO/'tests/fixtures/file-infobase'/('empty-xml-8.3.27' if profile==PROFILES[0] else 'empty-xml-8.5.1')
+    baseline=case.authored_seed();paths,states=case.form_states(baseline)
+    require(len(paths)==len(case.owner_list),'preflight selected-owner census differs')
+    prior=baseline
+    for label,expected,member,body,selected in states:
+        changed={name for name in prior.keys()|expected.keys() if prior.get(name)!=expected.get(name)}
+        require({key for key,group in paths.items() if any(path in changed for path in group)}==selected,f'preflight {label}: owner change census differs')
+        for folder,kind,owner,form,_,_ in case.owner_list:
+            key=owner_key(case.owner_list,kind,owner);parent,descriptor,body_path=paths[key]
+            require((descriptor in expected)==member and (body_path in expected)==body,'preflight Form state differs')
+            if member:form_identity(expected[descriptor])
+            if scope in ('specialty','expanded'):expected_role(kind,owner,form,expected[parent])
+        prior=expected
+    return {'profile':profile,'seed_files':len(baseline),'source_bytes':sum(len(data) for data in baseline.values()),
+            'owner_scores':list(paths),'family_count':len({item[1] for item in case.owner_list}),
+            'states':len(states),'per_profile_owner_scores':len(paths)*len(states),
+            'fixture_hashes':dict(sorted(case.consumed.items()))}
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,required=True)
@@ -321,8 +532,8 @@ def main():
     parser.add_argument('--commit',required=True)
     parser.add_argument('--backend',choices=('postgres','mssql','all'),default='postgres')
     parser.add_argument('--profile',action='append',choices=PROFILES)
-    parser.add_argument('--families',choices=('core','reference','all'),default='core',
-                        help='core: original seven; reference: five reference-layout owners; all: all twelve')
+    parser.add_argument('--families',choices=('core','reference','all','specialty','expanded'),default='core',
+                        help='core: original seven; reference: five; all: original twelve; specialty: seven families/ten owners; expanded: eighteen families/21 owners')
     parser.add_argument('--sqlcmd',type=Path,default=shutil.which('sqlcmd'))
     parser.add_argument('--execute',action='store_true')
     parser.add_argument('--confirm-owned-targets',action='store_true')
@@ -351,12 +562,13 @@ def main():
     for profile in profiles:require((REPO/'tests/fixtures/1c-fixtures/coverage'/profile/'combined/native').is_dir(),'public fixture profile unavailable')
     peak=3*SQL.GIB
     free=shutil.disk_usage(LAB).free
-    selected=[kind for _,kind,_,form,_,_ in owners(PROFILES[0], args.families) if form]
-    print(json.dumps({'native_invocations':0,'profiles':profiles,'backends':backends,'fixture_commit':fixture_commit,'family_scope':args.families,'families':selected, 'stages_per_profile':7,'reserve_bytes':SQL.RESERVE,'peak_allowance':peak,'free_bytes':free,'eligible':free>=SQL.RESERVE+peak}),flush=True)
+    plans=[fixture_plan(profile,args.families) for profile in profiles]
+    selected=plans[0]['owner_scores']
+    print(json.dumps({'native_invocations':0,'profiles':profiles,'backends':backends,'fixture_commit':fixture_commit,'family_scope':args.families,'families':selected,'family_count':plans[0]['family_count'],'stages_per_profile':plans[0]['states'],'preflight':[dict((k,v) for k,v in plan.items() if k!='fixture_hashes') for plan in plans],'reserve_bytes':SQL.RESERVE,'peak_allowance':peak,'free_bytes':free,'eligible':free>=SQL.RESERVE+peak}),flush=True)
     if not args.execute:return 0
     require(args.confirm_owned_targets and free>=SQL.RESERVE+peak,'disposable confirmation and reserve required')
     root=LAB/('own-combined-generated-managed-forms-'+uuid.uuid4().hex[:10]);root.mkdir();print(root,flush=True)
-    index={'comparison_mode':'own_generated_source_roundtrip','native_invocations':0,'build_info':build,'binary_sha256':args.binary_sha256.lower(),'fixture_commit':fixture_commit,'runner_sha256':sha(Path(__file__)),'family_scope':args.families,'families':selected,'completed':False,'cases':[]}
+    index={'comparison_mode':'own_generated_source_roundtrip','native_invocations':0,'build_info':build,'binary_sha256':args.binary_sha256.lower(),'fixture_commit':fixture_commit,'runner_sha256':sha(Path(__file__)),'family_scope':args.families,'families':selected,'fixture_preflight':plans,'completed':False,'cases':[]}
     SQL.save(root/'manifest.json',index)
     for backend in backends:
         for profile in profiles:
