@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, anyhow, bail};
 
 use super::properties::{Meaning, meaning};
-use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED};
+use super::{AdoptedHeader, ExtensionContext, STATE_EXTENDED, STATE_NOTIFY};
 
 /// The projected text of `xml`, or `xml` itself when it holds no adopted
 /// object.
@@ -233,6 +233,16 @@ impl Projector<'_> {
                     header.uuid
                 )
             })?;
+            if *state == STATE_NOTIFY {
+                if element != "EventSubscription" || meaning != Meaning::Property("Source") {
+                    bail!(
+                        "adopted {element} {}: unexpected Notify state for {guid}",
+                        header.uuid
+                    );
+                }
+                states.push(("Source", "Notify"));
+                continue;
+            }
             match meaning {
                 Meaning::ExtendedObject => extended_object = true,
                 Meaning::Property(name) | Meaning::PropertyWithState(name) => {
@@ -774,6 +784,25 @@ mod tests {
         assert!(projected.contains("<Content/>"));
         assert!(projected.contains("<xr:Property>Content</xr:Property>"));
         assert!(!projected.contains("<xr:Property>Location</xr:Property>"));
+    }
+
+    #[test]
+    fn adopted_subscription_reports_notify_without_copying_the_source_list() {
+        const ID: &str = "81390000-0000-4000-8000-000000000003";
+        const SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
+        let fields = ["1", "1", SOURCE, "4", super::super::NIL_UUID, "0"];
+        let header = super::super::parse_adopted_tail(ID, &fields, false).unwrap();
+        let xml = |kind| {
+            format!(
+                "<MetaDataObject>\r\n\t<{kind} uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>OnWrite</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Source/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+            )
+        };
+        let projected =
+            project_object_xml(&xml("EventSubscription"), &context(header.clone())).unwrap();
+        assert!(projected.contains("<xr:Property>Source</xr:Property>"));
+        assert!(projected.contains("<xr:State>Notify</xr:State>"));
+        assert!(!projected.contains("<Source"));
+        assert!(project_object_xml(&xml("Catalog"), &context(header)).is_err());
     }
 
     #[test]

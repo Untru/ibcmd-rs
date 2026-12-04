@@ -320,6 +320,7 @@ fn collect_headers(
                     let id = state_guid(&e.name, name)?;
                     let code = match state {
                         "Extended" => 3,
+                        "Notify" if e.name == "EventSubscription" && name == "Source" => 4,
                         "MultiState" => {
                             if p.child(name).and_then(|p| p.child("CheckValue")).is_some() {
                                 2
