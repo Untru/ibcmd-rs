@@ -142,6 +142,21 @@ The new compact SQL scenario `programmatic-catalog` generates six XML
 files per profile (27,951 and 28,972 bytes), initial programmatic option,
 negative non-Boolean activation with unchanged stage and own reset, exact
 retained Catalog Boolean visibility transition, inverse and no-op repeat.
-The generator XML parse preflight passed on both profiles. Sealed SQL
-runtime acceptance and populated File regression remain required; task
-6-fo-programmatic is not yet checked.
+The generator XML parse preflight passed on both profiles.
+
+The permanent File test
+`file_infobase::functional_option_programmatic_and_catalog_location_preserve_populated_rows`
+passed **1/1** (both exact profiles, 11.48 seconds in the local debug
+integration harness). It own-creates and applies a non-Boolean string
+Constant location with empty Content, writes a real string value and two
+separate Catalog records with distinct Boolean attribute values, verifies
+every physical field/index definition and each index against all live rows,
+then refuses visibility activation against the existing string location
+without changing any staged database byte. The typed Location+Content move
+to the direct Boolean Catalog attribute succeeds, with exact source
+readback; the inverse restores the empty cache and exact previous source.
+DBNames, physical definitions and all populated rows remain unchanged;
+no-stage repeat preserves the complete File image. No platform invocation.
+
+Sealed SQL runtime acceptance remains required; task 6-fo-programmatic
+is not yet checked.
