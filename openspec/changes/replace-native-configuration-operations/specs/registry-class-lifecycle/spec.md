@@ -555,6 +555,32 @@ configuration operations.
 - **AND** it SHALL preserve the existing packed registry and representation caches, without requiring removal of settled unrelated extensions solely for the body replacement
 - **AND** a stale selected preimage SHALL refuse before a configuration mutation.
 
+### Requirement: Reconcile retained FunctionalOption Content and its inverse cache
+
+The ordinary exclusive publication engine SHALL bind a retained
+FunctionalOption's complete previous and effective descriptor to the declared
+metadata graph and physical version inventory. A Content-only transition
+SHALL preserve the option identity, Boolean Location, PrivilegedGetMode and
+every other descriptor field. The engine SHALL derive the complete previous
+and next inverse visibility cache from all declared options and the actual
+registry class/preorder identities, preserving unchanged cache payloads and
+publishing changes atomically with the service epoch.
+
+#### Scenario: Change retained option references, including removed CommonForm
+
+- **GIVEN** an applied configuration with a retained FunctionalOption and complete, bound referenced metadata and service cache
+- **WHEN** an ordinary stage replaces its Content list, including simultaneous typed CommonForm removal/addition as applicable
+- **THEN** the engine SHALL resolve every previous and effective reference to its declared identity, preserve all non-Content fields and unrelated rows, and produce the exact measured inverse cache from the active/effective registries
+- **AND** the existing CommonForm registry, presentation, HelpProps, complete backend preimage and application-data publication proofs SHALL remain mandatory
+- **AND** a no-stage repeat SHALL be unchanged on File, PostgreSQL and MSSQL for both exact supported profiles.
+
+#### Scenario: Unbound references or inconsistent previous cache
+
+- **GIVEN** an unbound or stale reference, duplicate target identity, inconsistent prior cache or another unmeasured FunctionalOption field change
+- **WHEN** the engine attempts the retained Content-only publication
+- **THEN** it SHALL refuse before mutating the active configuration, stage or service rows
+- **AND** membership, Location migration, dynamic publication and other mixed transitions SHALL require their own typed proof, not an implicit Content-only admission.
+
 ### Requirement: Reconcile existing ScheduledJob definitions and runtime instances
 
 The autonomous configuration publication engine SHALL bind the complete
