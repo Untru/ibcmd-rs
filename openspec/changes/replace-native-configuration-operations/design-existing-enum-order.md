@@ -113,3 +113,26 @@ an exact recovery preimage. File uses the complete prior generation;
 PostgreSQL and MSSQL must capture dependent records and seal their inverse
 alongside the generated-row and service-cache journal before enabling
 ordinary reduction on those backends.
+
+### PostgreSQL dependent generations
+
+The reference planner supplies a typed predicate and conversion projection
+for each candidate table. Bind its complete canonical physical definition
+under the same exclusive inventory lock. Only tables with an actual active
+matching reference are copied; an empty or unaffected table remains in place.
+Require default inactive components of every matched union and preserve all
+other values, including the stored version column. Any primary/unique-key
+collision must abort the transaction before publication.
+
+Use the existing retained PostgreSQL generation machinery for matched tables:
+compute the exact expected row multiset, create and verify the target, move
+the untouched original relation into the owned recovery namespace, and seal
+its exact identity, versions and data. The generated Enum relation itself
+uses the existing locked row executor; its definition is preserved. The
+combined recovery format binds both strategies and verifies the derived
+reference-table census and exact generated records. Recovery reverses the
+generated rows in the same transaction as the identity-preserving restoration
+of the original application relations. A reduction with no matching record
+uses the non-resident inverse and cannot downgrade to the ordinal-only
+recovery format. Finalization accepts the current generation without
+rewriting later application data, with the existing sealed namespace guard.

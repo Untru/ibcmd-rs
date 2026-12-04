@@ -27,6 +27,10 @@ ENUM = 'Enums/CovTemplate.xml'
 XDTO = 'ea13a2c9-0c2f-40fa-b855-710387e3271d.si'
 IDS = tuple(uuid.UUID(int=0xee0 + number) for number in (3, 1, 2))
 ADDED_ID = uuid.UUID(int=0xee4)
+OTHER_ENUM_ID = uuid.UUID(int=0xf100)
+OTHER_VALUE_ID = uuid.UUID(int=0xf110)
+CONSTANT_NAMES = ('Simple','Union','Multiple','Keep','OtherType','Scalar')
+CONSTANT_IDS = {name:uuid.UUID(int=0xf200+index*0x100) for index,name in enumerate(CONSTANT_NAMES)}
 
 
 def reference(identity):
@@ -43,6 +47,61 @@ def initial_source(profile):
     values = ''.join(f'<EnumValue uuid="{identity}"><Properties><Name>{name}</Name><Synonym/><Comment/>{color}</Properties></EnumValue>' for identity, name in zip(IDS, ('Third', 'First', 'Second'), strict=True))
     descriptor = HELPER.replace(donor.read_bytes(), '<ChildObjects/>', f'<ChildObjects>{values}</ChildObjects>', 'enum values')
     return {'Configuration.xml':root, ENUM:descriptor, **{name:data for name,data in base.items() if name.startswith('Languages/')}}
+
+
+def cloned_descriptor(data, kind, old, new, identity):
+    text = data.decode('utf-8-sig')
+    match = re.search(r'<'+kind+r' uuid="([0-9a-f-]{36})">',text)
+    require(match is not None,'descriptor identity absent')
+    text = text.replace(match[1],str(identity)).replace(old,new)
+    generated = re.findall(r'<xr:(?:TypeId|ValueId)>([0-9a-f-]{36})</xr:(?:TypeId|ValueId)>',text)
+    require(len(generated)==len(set(generated)) and generated,'descriptor generated identities differ')
+    for index,value in enumerate(generated):
+        text = text.replace(value,str(uuid.UUID(int=identity.int+index+1)))
+    return text.encode('utf8')
+
+
+def reduction_source(profile):
+    result = initial_source(profile)
+    fixture = REPO / f'tests/fixtures/1c-fixtures/coverage/{profile}/combined/native'
+    donor = (fixture/ENUM).read_bytes()
+    other = cloned_descriptor(donor,'Enum','CovTemplate','OtherEnum',OTHER_ENUM_ID)
+    color = '<Color>pal:Red</Color>' if profile == PROFILES[1] else ''
+    value = f'<EnumValue uuid="{OTHER_VALUE_ID}"><Properties><Name>Other</Name><Synonym/><Comment/>{color}</Properties></EnumValue>'
+    result['Enums/OtherEnum.xml'] = HELPER.replace(other,'<ChildObjects/>',f'<ChildObjects>{value}</ChildObjects>','other Enum')
+    single = '<v8:Type>cfg:EnumRef.CovTemplate</v8:Type>'
+    union = single+'<v8:Type>xs:boolean</v8:Type>'
+    multiple = single+'<v8:Type>cfg:EnumRef.OtherEnum</v8:Type>'
+    patterns = (single,union,multiple,single,multiple,union)
+    donor = (fixture/'Constants/CovFlag.xml').read_bytes()
+    for name,pattern in zip(CONSTANT_NAMES,patterns,strict=True):
+        data = cloned_descriptor(donor,'Constant','CovFlag',name,CONSTANT_IDS[name])
+        result[f'Constants/{name}.xml'] = HELPER.replace(data,'<v8:Type>xs:boolean</v8:Type>',pattern,'constant type')
+    children = '<Enum>OtherEnum</Enum>'+''.join(f'<Constant>{name}</Constant>' for name in CONSTANT_NAMES)
+    result['Configuration.xml'] = HELPER.replace(result['Configuration.xml'],'</ChildObjects>',children+'</ChildObjects>','reduction configuration')
+    return result
+
+
+def reduced(tree):
+    data = tree[ENUM]
+    blocks = list(re.finditer(rb'<EnumValue uuid="[^"]+">.*?</EnumValue>',data,re.S))
+    require(len(blocks)==3 and all(str(identity).encode() in block.group() for identity,block in zip(IDS,blocks,strict=True)),'unexpected reduction members')
+    gap = data[blocks[0].end():blocks[1].start()]
+    result = dict(tree)
+    result[ENUM] = data[:blocks[0].start()]+gap.join(blocks[i].group() for i in (2,1))+data[blocks[-1].end():]
+    return result
+
+
+def allocation(snapshot, identity, kind):
+    names = SQL.param_plain(snapshot,'dbnames').decode('utf-8-sig')
+    found = re.findall(r'\{\s*'+str(identity)+r'\s*,\s*"'+kind+r'"\s*,\s*([0-9]+)\s*\}',names,re.I)
+    require(len(found)==1,'missing or ambiguous fixture allocation')
+    return int(found[0])
+
+
+def binary(value):
+    require(re.fullmatch(r'\\x[0-9a-f]+',value) is not None,'invalid fixture binary value')
+    return "decode('"+value[2:]+"','hex')"
 
 
 def reorder(tree, addition=False):
@@ -230,13 +289,150 @@ class Case(OWN.OwnCase):
         self.record()
 
 
+class ReductionCase(Case):
+    def update_constant(self,label,table,values):
+        require(re.fullmatch(r'_const[0-9]+',table) and values,'unbound fixture constant')
+        require(all(re.fullmatch(r'_fld[0-9]+(?:_?[a-z]+)?',column) for column in values),'unbound fixture column')
+        assignments = ','.join(f'{column}={binary(value) if isinstance(value,str) else str(value).lower()}' for column,value in values.items())
+        count = self.pg(label,self.own_db.name,f'WITH changed AS (UPDATE public.{table} SET {assignments} RETURNING 1) SELECT count(*) FROM changed;')
+        require(count=='1','constant seeding did not affect exactly one row')
+
+    def physical(self,label,tables):
+        require(tables and all(re.fullmatch(r'_(?:const|enum)[0-9]+',table) for table in tables),'unbound fixture table')
+        results = {}
+        for table in sorted(tables):
+            results[table] = self.pg(label+'-'+table,self.own_db.name,f"SELECT json_build_object('oid',c.oid::text,'filenode',c.relfilenode::text,'rows',(SELECT json_agg(json_build_object('data',row_to_json(t),'xmin',t.xmin::text,'ctid',t.ctid::text)) FROM public.{table} t)) FROM pg_class c WHERE c.oid='public.{table}'::regclass;",hash_only=True)
+        return results
+
+    def run_case(self):
+        db = self.own_db
+        authored = self.run/'initial-source'
+        write_tree(authored,reduction_source(self.profile))
+        self.create(db)
+        self.config('own-create',db,'create','--create-database','--locale=en_US')
+        self.import_source('initial-import',authored)
+        self.apply('initial-apply',self.capture('initial-staged'))
+        initial = self.capture('initial-applied')
+        primary = re.search(rb'<Enum uuid="([0-9a-f-]{36})">',reduction_source(self.profile)[ENUM])[1].decode()
+        enum = allocation(initial,primary,'Enum')
+        other = allocation(initial,OTHER_ENUM_ID,'Enum')
+        enum_table = f'_enum{enum}'
+        tables = {name:f'_const{allocation(initial,identity,"Const")}' for name,identity in CONSTANT_IDS.items()}
+        expected = {}
+        control_columns = {}
+        changed = {'Simple','Union','Multiple'} if not self.args.reduction_without_matches else set()
+        for name,table in tables.items():
+            rows = initial['tables'][table]
+            require(len(rows)==1,'constant fixture must have exactly one initialized row')
+            row = dict(rows[0])
+            updates = {}
+            for column in row:
+                if column.endswith('_type'):
+                    updates[column] = '\\x02' if name=='Scalar' else '\\x07'
+                elif column.endswith('rtref'):
+                    updates[column] = '\\x'+(other if name=='OtherType' else enum).to_bytes(4,'big').hex()
+                elif column.endswith('rref'):
+                    value = OTHER_VALUE_ID if name=='OtherType' else (uuid.UUID(int=0) if name=='Scalar' else (IDS[1] if name=='Keep' or self.args.reduction_without_matches else IDS[0]))
+                    updates[column] = reference(value)
+                elif column.endswith('_l') and name=='Scalar':
+                    updates[column] = True
+                if name=='Union' and column.endswith('_l'):
+                    control_columns['Union'] = column
+            self.update_constant('seed-'+name,table,updates)
+            row.update(updates)
+            if name in changed:
+                for column in row:
+                    if column.endswith('_type'):
+                        row[column] = '\\x01'
+                    elif column.endswith('rtref'):
+                        row[column] = '\\x'+'00'*4
+                    elif column.endswith('rref'):
+                        row[column] = '\\x'+'00'*16
+            expected[table] = [row]
+        require('Union' in control_columns,'missing union scalar control')
+        before = self.capture('populated-before')
+        physical_before = self.physical('physical-before',list(tables.values()))
+        baseline = self.run/'initial-export'
+        self.export('initial-export',baseline)
+        original = source_tree(baseline)
+        old_ids,_ = OWN.dump_info((baseline/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+        updated = reduced(original)
+        target = self.run/'reduced-source'
+        write_tree(target,updated)
+        self.import_source('reduced-import',target)
+        staged = self.capture('reduced-staged')
+        self.stage_change('only-stage',before,staged)
+        root = self.run/'candidate-data/config-apply-recovery'
+        artifacts = set(root.iterdir())
+        self.apply('reduction-apply',staged)
+        new = set(root.iterdir())-artifacts
+        require(len(new)==1 and next(iter(new)).is_dir(),'missing sealed reduction recovery artifact')
+        artifact = next(iter(new))
+        after = self.capture('reduced-applied')
+        delta = SQL.differences(before,after)
+        expected_changed = {enum_table}|{tables[name] for name in changed}
+        require(delta['catalog_equal'] and set(delta['nonservice_tables_changed'])==expected_changed and SQL.stage_empty(after),'unexpected reduction table, schema or stage changes')
+        require(all(after['tables'][table]==rows for table,rows in expected.items()),'typed reference conversion differs')
+        actual_order = sorted((int(Decimal(row['_enumorder']['$exact_decimal'] if isinstance(row['_enumorder'],dict) else row['_enumorder'])),row['_idrref']) for row in after['tables'][enum_table])
+        require(actual_order==list(enumerate(map(reference,(IDS[2],IDS[1])))),'reduced generated order differs')
+        require(SQL.dbnames_payloads(before)==SQL.dbnames_payloads(after),'reduction changed DBNames')
+        require(all(SQL.param_plain(before,name)!=SQL.param_plain(after,name) for name in (SQL.REGISTRY,XDTO)),'reduction did not update Registry/XDTO')
+        physical_after = self.physical('physical-after',list(tables.values()))
+        require(all((physical_after[table]!=physical_before[table])==(name in changed) for name,table in tables.items()),'unrelated physical rows changed or affected generation unchanged')
+        output = self.run/'reduced-export'
+        self.export('reduced-export',output)
+        ids,_ = OWN.dump_info((output/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+        del old_ids['Enum.CovTemplate.EnumValue.Third']
+        require(source_tree(output)==updated and ids==old_ids,'reduced source or identity census differs')
+        # Altered recovery cannot drop the reduction proof or resident generation.
+        invalid = self.run/'invalid-recovery-artifact'
+        shutil.copytree(artifact,invalid)
+        manifest = json.loads((invalid/'manifest.json').read_text(encoding='utf8'))
+        manifest['format'] = 'ibcmd-postgres-retained-enum-order-recovery-v1'
+        manifest.pop('populated',None)
+        SQL.save(invalid/'manifest.json',manifest)
+        require(self.recover('refuse-downgrade',invalid,None).returncode!=0,'downgraded reduction recovery admitted')
+        self.exact('downgrade-unchanged',after,self.capture('downgrade-refused'))
+        self.recover('recover-reduction',artifact)
+        self.exact('complete-recovery',staged,self.capture('recovered-stage'))
+        require(self.physical('physical-recovered',list(tables.values()))==physical_before,'original dependent catalog/MVCC generation not restored')
+        if changed:
+            self.update_constant('seed-invalid-inactive-component',tables['Union'],{control_columns['Union']:True})
+            invalid_stage = self.capture('inactive-invalid-stage')
+            artifacts = set(root.iterdir())
+            failed = self.config('refuse-invalid-inactive',db,'config','apply','--dynamic=disable','--force',accepted=None)
+            require(failed.returncode!=0 and set(root.iterdir())==artifacts,'invalid reference union admitted or durable artifact created')
+            self.exact('invalid-inactive-unchanged',invalid_stage,self.capture('inactive-refused'))
+            self.update_constant('restore-inactive-component',tables['Union'],{control_columns['Union']:False})
+            self.exact('preimage-values-restored',staged,self.capture('clean-restored-stage'))
+        artifacts = set(root.iterdir())
+        self.apply('reapply-reduction',staged)
+        fresh = self.capture('reapplied')
+        self.apply('repeat-reduction',fresh)
+        self.exact('repeat-noop',fresh,self.capture('repeat-snapshot'))
+        if changed:
+            new = set(root.iterdir())-artifacts
+            require(len(new)==1,'unexpected reapply artifact census')
+            self.update_constant('later-data-write',tables['Union'],{control_columns['Union']:True})
+            drift=self.capture('later-data')
+            require(self.recover('refuse-later-data',next(iter(new)),None).returncode!=0,'recovery overwrote later dependent data')
+            self.exact('later-data-preserved',drift,self.capture('later-data-refused'))
+            self.call('finalize-retained-generation',[self.args.binary,'postgres-config-finalize',next(iter(new)),'--db-server=127.0.0.1:'+SQL.PG_PORT,'--db-name='+db.name,'--db-user=postgres'],own=True)
+            self.exact('finalization-preserves-current',drift,self.capture('finalized'))
+        self.receipt.update(success=True,scenario='reduction-without-matches' if not changed else 'reduction',converted_tables=len(changed),publication=delta,native_invocations=0)
+        self.record()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile',action='append',choices=PROFILES)
     parser.add_argument('--binary',type=Path,required=True)
     parser.add_argument('--binary-sha256',required=True)
     parser.add_argument('--commit',required=True)
-    parser.add_argument('--addition',action='store_true')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--addition',action='store_true')
+    mode.add_argument('--reduction',action='store_true')
+    mode.add_argument('--reduction-without-matches',action='store_true')
     parser.add_argument('--execute',action='store_true')
     parser.add_argument('--confirm-owned-targets',action='store_true')
     args = parser.parse_args()
@@ -255,7 +451,8 @@ def main():
     args.native27=args.native85=args.binary
     args.sqlcmd=None
     require(SQL.PG.is_file() and SQL.PG_ROOT.resolve(strict=True).is_relative_to(LAB.resolve()),'owned PostgreSQL unavailable')
-    plans={profile:HELPER.hashes(initial_source(profile)) for profile in profiles}
+    reduction = args.reduction or args.reduction_without_matches
+    plans={profile:HELPER.hashes((reduction_source if reduction else initial_source)(profile)) for profile in profiles}
     eligible=shutil.disk_usage(LAB).free>=SQL.RESERVE+3*SQL.GIB
     print(json.dumps({'native_invocations':0,'profiles':profiles,'fixture_commit':pin[2],'eligible':eligible,'execute':args.execute}),flush=True)
     if not args.execute:
@@ -263,11 +460,12 @@ def main():
     require(args.confirm_owned_targets and eligible,'owned target confirmation and disk reserve required')
     root=LAB/('own-enum-order-sql-'+uuid.uuid4().hex)
     root.mkdir()
-    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'fixture_commit':pin[2],'native_invocations':0,'scenario':'addition' if args.addition else 'permutation','complete':False,'cases':[]}
+    scenario='reduction-without-matches' if args.reduction_without_matches else ('reduction' if args.reduction else ('addition' if args.addition else 'permutation'))
+    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'fixture_commit':pin[2],'native_invocations':0,'scenario':scenario,'complete':False,'cases':[]}
     SQL.save(root/'manifest.json',manifest)
     print(root,flush=True)
     for profile in profiles:
-        case=Case(args,root,'postgres',(profile,'enum-order',REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
+        case=(ReductionCase if reduction else Case)(args,root,'postgres',(profile,scenario,REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
         try:
             case.run_case()
         except Exception as error:
