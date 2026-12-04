@@ -2089,6 +2089,7 @@ mod tests {
                     bound.optional_leaf_bodies.len(),
                     usize::from(!matches!(after, JobEdit::None))
                 );
+                assert_job_render_removal_scope(&bound);
                 let facts = StructuralFacts::verified(
                     &source,
                     "job-body".into(),
@@ -2112,6 +2113,30 @@ mod tests {
                 assert!(plan.output().staged.is_empty());
                 assert_eq!(plan.output().published_schema, source.published_schema);
             }
+        }
+    }
+
+    fn assert_job_render_removal_scope(bound: &super::BoundRegistryEdit) {
+        use super::super::sqlgen::{ScriptInputs, render_apply_script};
+        let mut input = ScriptInputs {
+            database: "lab".into(),
+            help_services_guard_sql: bound.guard.clone(),
+            scheduled_jobs: bound.scheduled_jobs.clone(),
+            removed_rows: bound.removed_rows.clone(),
+            ..Default::default()
+        };
+        let script = render_apply_script(&input).unwrap();
+        assert!(script.contains("ScheduledJob table census drifted"));
+        input
+            .removed_rows
+            .push("aa000000-0000-4000-8000-000000000817".into());
+        assert!(render_apply_script(&input).is_err());
+        input.removed_rows.pop();
+        if let Some(row) = input.removed_rows.pop() {
+            assert!(render_apply_script(&input).is_err());
+            input.removed_rows.push(row.clone());
+            input.removed_rows.push(row);
+            assert!(render_apply_script(&input).is_err());
         }
     }
 
@@ -2368,6 +2393,7 @@ mod tests {
                     bound.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
                     removed
                 );
+                assert_job_render_removal_scope(&bound);
                 let facts = StructuralFacts::verified(
                     &source,
                     "job-membership".into(),

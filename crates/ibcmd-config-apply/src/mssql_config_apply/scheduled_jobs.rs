@@ -1,7 +1,12 @@
 //! SQL Server adapter for the shared retained runtime row transition. SQL
 //! expressions derive solely from schema-owned names and typed row values.
 
-use std::{collections::BTreeMap, fmt::Write as _, io::Write as _, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    io::Write as _,
+    path::Path,
+};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
@@ -127,9 +132,21 @@ pub(crate) struct BoundRuntime {
     changed: bool,
     journal: Vec<Journal>,
     reasons: Option<super::check_gate::RegistryReasonProof>,
+    removed_config_rows: BTreeSet<String>,
 }
 
 impl BoundRuntime {
+    pub(super) fn require_removed_rows(&self, names: &[String]) -> Result<()> {
+        let actual = names
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            actual.len() == names.len() && actual == self.removed_config_rows,
+            "ScheduledJob Config removal inventory differs from the bound lifecycle"
+        );
+        Ok(())
+    }
     pub(super) fn gate_reasons(&self) -> Option<&super::check_gate::RegistryReasonProof> {
         self.reasons.as_ref()
     }
@@ -273,6 +290,10 @@ pub(super) fn bind(
     offset: Option<i64>,
     mut reasons: Vec<crate::apply_check::Reason>,
 ) -> Result<BoundRuntime> {
+    let removed_config_rows = transitions
+        .iter()
+        .flat_map(|transition| transition.table.removed_config_rows())
+        .collect::<BTreeSet<_>>();
     if transitions
         .iter()
         .any(|transition| transition.table.dropped() || transition.table.schedule_removed())
@@ -428,5 +449,6 @@ pub(super) fn bind(
         changed,
         journal,
         reasons,
+        removed_config_rows,
     })
 }

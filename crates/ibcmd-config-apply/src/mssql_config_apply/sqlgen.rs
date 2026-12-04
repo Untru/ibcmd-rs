@@ -446,11 +446,13 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
                 && input.generations.is_empty()
                 && !input.reset_change_registrations
                 && input.structure_sql.is_none()
-                && input.removed_rows.is_empty()
                 && input.dropped_rows.is_empty()
                 && !input.help_services_guard_sql.is_empty()),
         "retained ScheduledJob runtime SQL requires the complete ordinary exclusive publication scope"
     );
+    if let Some(jobs) = &input.scheduled_jobs {
+        jobs.require_removed_rows(&input.removed_rows)?;
+    }
     if let Some(proof) = &input.identical_generation {
         proof.require_script(input)?;
     }

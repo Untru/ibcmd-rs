@@ -167,6 +167,22 @@ impl Table {
                 .as_ref()
                 .is_some_and(ScheduledJobDefaults::has_schedule)
     }
+    /// Exact retiring Config rows of this already bound definition. The body
+    /// can retire independently of the descriptor; no other suffix is owned.
+    pub(crate) fn removed_config_rows(&self) -> Vec<String> {
+        let Some(before) = &self.before else {
+            return Vec::new();
+        };
+        let owner = before.uuid.to_ascii_lowercase();
+        let mut rows = Vec::new();
+        if self.dropped() {
+            rows.push(owner.clone());
+        }
+        if self.schedule_removed() {
+            rows.push(format!("{owner}{}", JobLayout::SCHEDULE_STORAGE_SUFFIX));
+        }
+        rows
+    }
     fn new(
         number: u64,
         before: Option<ScheduledJobDefaults>,
