@@ -642,6 +642,28 @@ def case_type(own, definition_membership=False, schedule_body=False):
             self.update('negative-retained-owner-restore', identity, '_metadataid', self.literal(binary(row['_metadataid'])))
             self.equivalent(staged, self.capture('negative-retained-owner-restored'), 'negative-retained-owner-restored-exact')
 
+        def reject_unrepresented_pg_catalog(self, staged, dropped):
+            table = self.relation_name(staged, dropped)
+            require(table is not None and re.fullmatch(r'_scheduledjobs[0-9]+', table, re.I), 'unbound negative catalog relation')
+            db = self.own_db
+            relation = 'public."' + table + '"'
+            def comment(label, value):
+                self.custody(label+'-custody', db)
+                self.pg(label, db.name, f'COMMENT ON TABLE {relation} IS {value};')
+            def read_comment(label):
+                self.custody(label+'-custody', db)
+                return self.pg(label, db.name, f"SELECT coalesce(obj_description('{relation}'::regclass),'')")
+            require(not read_comment('negative-catalog-original'), 'generated catalog comment already present')
+            comment('negative-catalog-customize', "'Synthetic retained job DDL proof'")
+            before = self.capture('negative-catalog-before')
+            result = self.config('negative-catalog-apply', db, 'config', 'apply', '--dynamic=disable', '--force', accepted=None)
+            require(result.returncode != 0 and 'unrepresented PostgreSQL physical properties' in result.stderr.decode('utf8','replace'), 'unrepresented dropped relation catalog was not explicitly refused')
+            require(read_comment('negative-catalog-readback') == 'Synthetic retained job DDL proof', 'catalog refusal lost the old comment')
+            self.equivalent(before, self.capture('negative-catalog-refused'), 'negative-catalog-exact')
+            comment('negative-catalog-restore', 'NULL')
+            require(not read_comment('negative-catalog-restored-readback'), 'catalog test setup not restored')
+            self.equivalent(staged, self.capture('negative-catalog-restored'), 'negative-catalog-restored-exact')
+
         def run_case(self):
             db = self.own_db
             donor = self.seed()
@@ -679,6 +701,8 @@ def case_type(own, definition_membership=False, schedule_body=False):
                 self.stage_change(label + '-source-stage', current, staged)
                 if label == 'populated-drop':
                     self.reject_wrong_retained_owner(staged, ordinary)
+                    if self.backend == 'postgres':
+                        self.reject_unrepresented_pg_catalog(staged, first)
                 applied = self.apply_stage(label, staged, membership=True)
                 relation, delta = self.verify_membership(current, applied, owner=owner, added=body is not None, seeded=seed_row, allocation_new=new)
                 source = self.run / (label + '-export')
