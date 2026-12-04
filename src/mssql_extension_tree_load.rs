@@ -1007,14 +1007,21 @@ fn patch_root_detailed_information(
         let quoted = |field: &std::ops::Range<usize>| {
             crate::mssql_dump::parse_1c_quoted_string(&text[field.clone()])
         };
+        let previous = quoted(&stored[1]).context("extension root description is not text")?;
         if language != new_language
             || quoted(&stored[0]).as_ref() != Some(language)
-            || quoted(&stored[1]).as_ref() != Some(old)
+            || previous.replace("\r\n", "\n") != *old
         {
             bail!("extension root DetailedInformation differs from the active source");
         }
         if old != new {
-            changes.push((stored[1].clone(), serialize(&Brace::str(new.clone()))));
+            // The source exporter writes CRLF in localized values as LF.
+            let value = if previous.contains("\r\n") && !new.contains('\r') {
+                new.replace('\n', "\r\n")
+            } else {
+                new.clone()
+            };
+            changes.push((stored[1].clone(), serialize(&Brace::str(value))));
         }
     }
     for (span, new) in changes.into_iter().rev() {
@@ -1147,22 +1154,25 @@ mod tests {
             ExtensionRootVersionLayout::DETAILED_INFORMATION,
         )
         .unwrap();
-        text.replace_range(span, "{2,\n\"en\",\"before\",\n\"ro\",\" keep \"}");
+        text.replace_range(
+            span,
+            "{2,\n\"en\",\"before\r\ntext\",\n\"ro\",\" keep\r\n \"}",
+        );
         let packed = deflate_raw(text.as_bytes()).unwrap();
         let edit = DetailedInformationEdit {
             before: vec![
-                ("en".into(), "before".into()),
-                ("ro".into(), " keep ".into()),
+                ("en".into(), "before\ntext".into()),
+                ("ro".into(), " keep\n ".into()),
             ],
             after: vec![
-                ("en".into(), "after \"text\"".into()),
-                ("ro".into(), " keep ".into()),
+                ("en".into(), "after\n\"text\"".into()),
+                ("ro".into(), " keep\n ".into()),
             ],
         };
         let patched = patch_root_detailed_information(&packed, key, &edit).unwrap();
         assert_eq!(
             inflate_raw(&patched).unwrap(),
-            text.replace("\"before\"", "\"after \"\"text\"\"\"")
+            text.replace("\"before\r\ntext\"", "\"after\r\n\"\"text\"\"\"")
                 .as_bytes()
         );
         assert!(patch_root_detailed_information(&patched, key, &edit).is_err());
