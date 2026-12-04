@@ -604,13 +604,18 @@ fn generated_legacy_enum_descriptors_keep_their_revision_on_the_85_reader() {
 }
 
 #[test]
-fn initial_enum_refuses_unrepresented_owned_form_references() {
+fn initial_enum_binds_owned_managed_form_and_refuses_missing_descriptor_or_bundle() {
     use ibcmd_restructure::{
         brace::{Brace, parse_row_strict, serialize_row},
         descriptor::{Coll, layout},
     };
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let mut input = generated(profile, false);
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let baseline = plan(&input, &opts).unwrap();
         let id = Uuid::from_u128(0xa001).to_string();
         let class = layout("Enum")
             .unwrap()
@@ -638,7 +643,7 @@ fn initial_enum_refuses_unrepresented_owned_form_references() {
         fields.push(Brace::uuid(&Uuid::from_u128(0xd000).to_string()));
         input
             .staged_rows
-            .insert(id, deflate(&serialize_row(&tree)).unwrap());
+            .insert(id.clone(), deflate(&serialize_row(&tree)).unwrap());
         let error = plan(
             &input,
             &BootstrapOptions {
@@ -648,8 +653,8 @@ fn initial_enum_refuses_unrepresented_owned_form_references() {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("lists missing Form descriptor"));
-        // A real named descriptor passes the universal ownership graph but
-        // does not silently make this enum's unimplemented form service legal.
+        // A real managed descriptor is now supported by the generic owned
+        // Form route, but an absent declared bundle must still refuse.
         let form = Uuid::from_u128(900000).to_string();
         let child = Uuid::from_u128(0xd000).to_string();
         let fixture = generated(profile, true);
@@ -668,6 +673,32 @@ fn initial_enum_refuses_unrepresented_owned_form_references() {
             },
         )
         .unwrap_err();
-        assert!(format!("{error:#}").contains("enumeration owned children"));
+        assert!(
+            format!("{error:#}").contains(&format!("owned Form {child} has no declared bundle")),
+            "{profile:?}: {error:#}"
+        );
+
+        // The generated managed body has no Catalog-specific references;
+        // bind that exact bundle to the declared Enum Form's identity.
+        let body = format!("{child}.0");
+        input.staged_rows.insert(
+            body.clone(),
+            fixture.staged_rows[&format!("{form}.0")].clone(),
+        );
+        regenerate_versions(&mut input);
+        let applied = plan(&input, &opts).unwrap_or_else(|error| panic!("{profile:?}: {error:#}"));
+        assert!(applied.asset_rows.contains(&body));
+        assert_eq!(applied.created_tables, baseline.created_tables);
+        let registry = applied
+            .params
+            .iter()
+            .find(|row| row.name == ibcmd_restructure::service_cache::rows::REGISTRY)
+            .unwrap();
+        let registry =
+            ibcmd_restructure_engine::si::parse(&inflate(&registry.bytes).unwrap()).unwrap();
+        let record = &registry.records[registry.index_of(&child).unwrap()];
+        assert_eq!(record.parent, id);
+        assert_eq!(record.name, "OwnedManaged");
+        assert_eq!(registry.classes[record.kind], class);
     }
 }
