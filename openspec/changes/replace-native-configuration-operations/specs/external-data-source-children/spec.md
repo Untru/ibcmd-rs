@@ -27,3 +27,33 @@ their semantic properties, ordering, identities and resolved references.
 - **THEN** it refuses before database mutation and identifies the unrepresented
   input; it does not omit fields, substitute unrelated identities, or create an
   empty child collection for a nonempty source
+
+### Requirement: Canonical source inventory binds external-source descriptor ownership
+
+The source-to-EDT canonical inventory SHALL preserve separately stored
+ExternalDataSource Table/Cube and Cube DimensionTable objects as metadata
+with the exact owner UUID from the declaring descriptor. Inline members
+SHALL remain owned by their containing object. It SHALL require the exact
+schema-defined descriptor path, kind and declared local name for each
+member and reject a missing, duplicate, misplaced or undeclared external
+descriptor before any converter output is published. A generic XML asset
+or coincidentally named directory SHALL NOT become an external descriptor.
+
+#### Scenario: A Cube owns a separate DimensionTable
+
+- **GIVEN** an ExternalDataSource with a standalone Table and Cube, a
+  standalone DimensionTable declared by that Cube, and inline members
+- **WHEN** the canonical source inventory is constructed
+- **THEN** each standalone object's owner SHALL be its exact declaring
+  object, and inline members SHALL retain their metadata identities and owner
+- **AND** the dimension-table XML SHALL be accounted as metadata rather than
+  an opaque asset of the source or cube
+
+#### Scenario: The external descriptor's declaration is inconsistent
+
+- **GIVEN** an external member with a missing descriptor, wrong kind,
+  wrong local name, duplicate declaration or a descriptor without its
+  schema-owned parent declaration
+- **WHEN** the canonical inventory is built
+- **THEN** it SHALL refuse instead of silently publishing an incomplete or
+  incorrect metadata ownership graph

@@ -202,6 +202,10 @@ and `verify-change` / `review-change` to each integrated increment.
   Typed EDT remains RED on both exact profiles at nested Cube membership;
   the installed model and writer rules and exact pending vendor adaptation
   scope are recorded in [nested EDT writer evidence](evidence/nested-eds-edt-writer-scope-20261203.md).
+  [Host canonical EDS inventory](evidence/nested-eds-canonical-inventory-20261204.md)
+  now resolves the complete standalone Table/Cube/DimensionTable graph on
+  both native Coverage profiles and rejects inconsistent ownership. This
+  does not substitute for the pending independently witnessed vendor codec.
   Existing Role Rights now have closed descriptor/target graph validation,
   native dependent field denial projection and guarded source readback.
   [Planner evidence](evidence/existing-role-rights-20261203.md),

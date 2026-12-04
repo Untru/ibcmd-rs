@@ -12,6 +12,7 @@ mod defined_type;
 mod external_data_source;
 mod external_named;
 mod external_objects;
+mod external_source_graph;
 mod fallback;
 mod functional_option;
 mod functional_options_parameter;
@@ -55,6 +56,9 @@ pub use external_data_source::{
 pub use external_objects::{
     decode_external_root, encode_external_root, register_external_data_processor_codec,
     register_external_report_codec,
+};
+pub use external_source_graph::{
+    ExternalSourceDescriptor, external_source_descriptor_graph, external_source_descriptor_kind,
 };
 pub use functional_option::register_functional_option_codec;
 pub use functional_options_parameter::register_functional_options_parameter_codec;

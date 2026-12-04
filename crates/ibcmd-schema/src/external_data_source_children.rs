@@ -13,6 +13,23 @@ pub const TABLE_COLLECTION: &str = "Tables";
 pub const DIMENSION_TABLE_KIND: &str = "DimensionTable";
 pub const DIMENSION_TABLE_COLLECTION: &str = "DimensionTables";
 
+/// Schema-owned standalone child roles in the Designer external-source
+/// graph. Field/Dimension/Resource/Function are inline, not file-owned.
+pub fn standalone_child_kinds(parent: &str) -> &'static [&'static str] {
+    match parent {
+        crate::external_data_source::KIND => &[TABLE_KIND, CUBE_KIND],
+        CUBE_KIND => &[DIMENSION_TABLE_KIND],
+        _ => &[],
+    }
+}
+
+/// Exact collection name for a declared file-owned child of this kind.
+pub fn standalone_child_collection(parent: &str, kind: &str) -> Option<&'static str> {
+    standalone_child_kinds(parent)
+        .contains(&kind)
+        .then_some(collection(kind))
+}
+
 /// Separate descriptor XMLs owned by the external-source graph. A generic
 /// `Tables` folder elsewhere is not an external source's Table, and an XML
 /// asset under Ext is never the owner's descriptor.
@@ -57,6 +74,20 @@ mod source_path_tests {
 
     #[test]
     fn external_descriptor_paths_follow_the_declared_owner_chain() {
+        assert_eq!(
+            standalone_child_kinds(crate::external_data_source::KIND),
+            &[TABLE_KIND, CUBE_KIND]
+        );
+        assert_eq!(standalone_child_kinds(CUBE_KIND), &[DIMENSION_TABLE_KIND]);
+        assert_eq!(
+            standalone_child_collection(CUBE_KIND, DIMENSION_TABLE_KIND),
+            Some(DIMENSION_TABLE_COLLECTION)
+        );
+        assert_eq!(
+            standalone_child_collection(TABLE_KIND, DIMENSION_TABLE_KIND),
+            None
+        );
+        assert!(standalone_child_kinds(DIMENSION_TABLE_KIND).is_empty());
         for (path, kind) in [
             (
                 "ExternalDataSources/S.xml",

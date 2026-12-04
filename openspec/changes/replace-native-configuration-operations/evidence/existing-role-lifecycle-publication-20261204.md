@@ -59,6 +59,8 @@ specific root, not a general exception for Configuration changes.
   --all-targets -- -D warnings`: passed.
 - Physical-adapter policy guard passed with its unchanged baseline;
   strict OpenSpec validation passed.
+- The complete local `cargo xtask check --keep-going` on the Role
+  implementation checkpoint `e30677b22` completed all 36 steps.
 - The immutable Role controls (30 isolated authored transitions, both
   exact profiles) were checked by the replay driver in read-only mode.
 
