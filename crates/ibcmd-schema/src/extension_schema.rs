@@ -1,6 +1,17 @@
 //! Native extension schema facts measured on 8.3.27.2214 and 8.5.1.1150.
 //! The synthetic one/two-job Coverage transitions are tracked by issue #582.
 
+/// Adoption header property identifiers, measured by the `combined-real-world`
+/// fixtures on 8.3.27.2214, 8.5.1.1150 and 8.5.1.1529 (#577). The ordinary
+/// descriptor codecs store the referenced form; the adoption header records
+/// whether the extension controls that property.
+pub struct ExtensionControlledFormPropertyIds;
+
+impl ExtensionControlledFormPropertyIds {
+    pub const CONSTANT_DEFAULT_FORM: &str = "3e8c558e-64b4-405d-8ad3-7faf63b866ba";
+    pub const INFORMATION_REGISTER_DEFAULT_LIST_FORM: &str = "b69601f5-4cf6-11d4-9415-008048da11f9";
+}
+
 /// The scheduled-job service record and the table definition it names.
 pub struct ExtensionScheduledJobsLayout;
 
