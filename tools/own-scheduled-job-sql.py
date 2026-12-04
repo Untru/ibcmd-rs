@@ -18,20 +18,22 @@ import shutil
 import subprocess
 import sys
 import uuid
+import zlib
 
 sys.dont_write_bytecode = True
 LAB = Path('F:/ibcmd-autonomy-817')
 FROZEN = LAB / 'native-existing-scheduledjob-2c906c4f78b8475f9cb1257766687f7a'
 FROZEN_HASH = '27cb23fc61f506340d81b507c3046d271edb9f008228a28fdb9aed244c8c190e'
 HELPERS = {
-    'own-retained-registry-sql.py': '7f012989b62338598a200b1f2a70e121dae66df271cf08769bfe6ef7d42adb5e',
+    'own-retained-registry-sql.py': 'c6aeb7d2f2fb1b4be6df08def7285da0955dfa77ffba1375ce5b2d68d1f25b92',
     'native-retained-registry-sql.py': '0f7ed4f6b52a2f517bd15776986a0a336e227653c2bc68fb562b4b015f854503',
     'native-role-lifecycle.py': '0efea399f10b246a8d1b06bcdb614331c9bc505f2c75aa3309235c202fa3d9ad',
-    'native-common-form-lifecycle.py': 'bc87443178814ccfbd011d848c933207971b1fb9bf6ea914132ff541c9d18476',
+    'native-common-form-lifecycle.py': '5373157176703a1721de1debc2c89b1a714ed170341f976f0e128e28512292a5',
 }
 PROFILES = ('8.3.27.2214', '8.5.1.1529')
 DONOR = 'description-key-multiline'
 JOB = 'ScheduledJobs/CovPredefined_true.xml'
+SCHEDULE_BODY = 'ScheduledJobs/CovPredefined_true/Ext/Schedule.xml'
 FIELDS = ('_id', '_description', '_jobkey', '_metadataid', '_predefined', '_parameters',
           '_username', '_activationcondition', '_use', '_restartcount', '_restartperiod',
           '_restartattemptnumber', '_state', '_starttime', '_finishtime', '_version')
@@ -192,6 +194,31 @@ def schema_generation(snapshot):
     return named, current
 
 
+def stored_schedule(snapshot, owner):
+    config = [rows for key, rows in snapshot['tables'].items() if key.lower() == 'config']
+    require(len(config) == 1, 'ambiguous active Config')
+    parts = []
+    for row in config[0]:
+        values = {key.lower(): value for key,value in row.items()}
+        if values['filename'].lower() == owner.lower() + '.0':
+            parts.append((values['partno'], binary(values['binarydata'])))
+    if not parts:
+        return None
+    parts.sort()
+    require([index for index,_ in parts] == list(range(len(parts))), 'incomplete Schedule body parts')
+    decoder = zlib.decompressobj(-15)
+    plain = decoder.decompress(b''.join(part for _,part in parts)) + decoder.flush()
+    require(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail and plain.startswith(b'\xef\xbb\xbf{'), 'invalid complete Schedule body')
+    return plain
+
+
+def require_activation_matches_body(row, body):
+    require(body is not None, 'expected Schedule body missing')
+    activation = binary(fields(row)['_activationcondition'])
+    payload = b'\xef\xbb\xbf{"#",28193e3e-c6a3-4d30-b4e7-9f8ff23b3931,\r\n' + body[3:] + b'\r\n}'
+    require(activation.count(payload) == 1 and activation.endswith(payload + b'\x00'*(len(activation)-activation.index(payload)-len(payload))), 'predefined activation schedule differs from effective body')
+
+
 def unique(values, want):
     found = [row for row in values if predefined(row) is want]
     require(len(found) == 1, 'unexpected predefined/ordinary runtime cardinality')
@@ -208,7 +235,7 @@ def field_replace(xml, name, value):
     return changed
 
 
-def case_type(own, definition_membership=False):
+def case_type(own, definition_membership=False, schedule_body=False):
     sql = own.SQL
 
     class Case(own.OwnCase):
@@ -657,7 +684,95 @@ def case_type(own, definition_membership=False):
             self.receipt['success'] = True
             self.record()
 
-    return Membership if definition_membership else Case
+    class Schedule(Membership):
+        def body_xml(self, period):
+            return f'''<?xml version="1.0" encoding="UTF-8"?>
+<JobSchedule xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" version="2.20">
+  <Schedule BeginDate="0001-01-01" EndDate="0001-01-01" BeginTime="08:00:00" EndTime="17:00:00" CompletionTime="00:00:00" CompletionInterval="0" RepeatPeriodInDay="{period}" RepeatPause="0" WeekDayInMonth="0" DayInMonth="-1" WeeksPeriod="1" DaysRepeatPeriod="0">
+    <ent:WeekDays>6 7</ent:WeekDays><ent:Months>1 12</ent:Months>
+    <ent:DetailedDailySchedules BeginDate="0001-01-01" EndDate="0001-01-01" BeginTime="10:00:00" EndTime="12:00:00" CompletionTime="00:00:00" CompletionInterval="0" RepeatPeriodInDay="30" RepeatPause="0" WeekDayInMonth="0" DayInMonth="0" WeeksPeriod="1" DaysRepeatPeriod="0"/>
+  </Schedule>
+</JobSchedule>'''.encode()
+
+        def run_case(self):
+            db = self.own_db
+            donor = self.seed()
+            owner = metadata_identity(donor/JOB)
+            seed = self.run/'body-initial-source'
+            shutil.copytree(donor, seed)
+            (seed/'ConfigDumpInfo.xml').unlink(missing_ok=True)
+            path = seed/SCHEDULE_BODY
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(self.body_xml(60))
+            seed = self.canonical('body-initial', seed)
+            self.create(db)
+            self.config('own-create', db, 'create', '--locale=en_US')
+            self.import_source('baseline-import', seed)
+            self.apply('baseline-apply', self.capture('baseline-staged'))
+            baseline = self.capture('baseline')
+            require_activation_matches_body(unique(rows(baseline)[1], True), stored_schedule(baseline, owner))
+            source = self.run/'baseline-export'
+            self.export('baseline-export', source)
+            require(self.tree(source) == self.tree(seed), 'initial Schedule source export differs')
+            current = self.customize(baseline)
+            original_rows = sorted(map(sql.canonical, rows(current)[1]))
+            self.receipt['lifecycle'] = []
+            for label, period, toggle in [('replace-body',120,None),('remove-body',None,None),('readd-body',180,None),('off',180,False),('on',180,True)]:
+                target = self.run/(label+'-source')
+                shutil.copytree(source,target)
+                (target/'ConfigDumpInfo.xml').unlink(missing_ok=True)
+                path = target/SCHEDULE_BODY
+                if period is None:
+                    path.unlink()
+                else:
+                    path.parent.mkdir(parents=True,exist_ok=True)
+                    path.write_bytes(self.body_xml(period))
+                if toggle is not None:
+                    descriptor=target/JOB
+                    descriptor.write_bytes(field_replace(descriptor.read_bytes(),'Predefined','true' if toggle else 'false'))
+                target=self.canonical(label,target)
+                self.import_source(label+'-import',target)
+                staged=self.capture(label+'-staged')
+                self.stage_change(label+'-source-stage',current,staged)
+                if label=='replace-body':
+                    bad=self.literal(b'\x01\x02\x03')
+                    good=self.literal(binary(fields(self.custom)['_activationcondition']))
+                    self.update('negative-activation-corrupt',self.original_id,'_activationcondition',bad)
+                    before=self.capture('negative-activation-before')
+                    result=self.config('negative-activation-apply',db,'config','apply','--dynamic=disable','--force',accepted=None)
+                    require(result.returncode != 0 and 'container is too short' in result.stderr.decode('utf8','replace'),'malformed activation refusal missing')
+                    self.equivalent(before,self.capture('negative-activation-refused'),'negative-activation-exact')
+                    self.update('negative-activation-restore',self.original_id,'_activationcondition',good)
+                    self.equivalent(staged,self.capture('negative-activation-restored'),'negative-activation-restored-exact')
+                applied=self.apply_stage(label,staged,membership=toggle is not None)
+                table,instance_rows=rows(applied)
+                delta=sql.differences(current,applied)
+                require(delta['catalog_equal'] and delta['nonservice_tables_changed']==([table] if toggle is not None else []) and own.dbnames(applied)==own.dbnames(baseline) and sql.registry_plain(applied)==sql.registry_plain(baseline),'Schedule publication changed unrelated schema/data/allocation')
+                body=stored_schedule(applied,owner)
+                require((body is not None)==(period is not None),'Schedule body physical membership differs')
+                if toggle is None:
+                    require(sorted(map(sql.canonical,instance_rows))==original_rows,'retained Schedule rewrote independent runtime state')
+                elif toggle is False:
+                    require(instance_rows==[self.ordinary],'predefined-off changed ordinary instance')
+                else:
+                    require(len(instance_rows)==2 and self.ordinary in instance_rows,'predefined-on changed unrelated runtime state')
+                    inserted=unique(instance_rows,True)
+                    require(binary(fields(inserted)['_id'])!=self.original_id,'new predefined reused retired instance')
+                    require_activation_matches_body(inserted,body)
+                source=self.run/(label+'-export')
+                self.export(label+'-export',source)
+                require(self.tree(source)==self.tree(target),'Schedule body own source roundtrip differs')
+                self.apply(label+'-repeat',applied)
+                repeat=self.capture(label+'-repeated')
+                self.equivalent(applied,repeat,label+'-repeat-exact')
+                self.receipt['lifecycle'].append({'stage':label,'source_exact':True,'repeat_exact':True,'delta':delta,'body_sha256':None if body is None else hashlib.sha256(body).hexdigest()})
+                self.record()
+                current=repeat
+            frozen(self.profile)
+            self.receipt['success']=True
+            self.record()
+
+    return Membership if definition_membership else Schedule if schedule_body else Case
 
 
 def main():
@@ -670,11 +785,12 @@ def main():
     parser.add_argument('--profile', required=True, choices=PROFILES)
     parser.add_argument('--combined-disable', action='store_true', help='test measured Use true->false with Predefined false->true; inverse only metadata defaults')
     parser.add_argument('--definition-membership', action='store_true', help='test physical definition add/drop and retained allocation')
+    parser.add_argument('--schedule-body', action='store_true', help='test retained Schedule add/replace/remove and effective seed')
     parser.add_argument('--sqlcmd', type=Path, default=shutil.which('sqlcmd'))
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
     args = parser.parse_args()
-    require(not (args.combined_disable and args.definition_membership), 'choose a single lifecycle')
+    require(sum((args.combined_disable,args.definition_membership,args.schedule_body)) <= 1, 'choose a single lifecycle')
     own = helper(args.custody_dir)
     sql = own.SQL
     require(os.name == 'nt' and LAB.resolve(strict=True).drive.upper() == 'F:', 'owned F lab required')
@@ -708,9 +824,9 @@ def main():
     print(root, flush=True)
     index = {'native_invocations': 0, 'build_info': build, 'binary_sha256': args.binary_sha256.lower(),
              'script_sha256': sha(Path(__file__)), 'backend': args.backend, 'profile': args.profile, 'combined_disable': args.combined_disable,
-             'definition_membership': args.definition_membership, 'complete': False}
+             'definition_membership': args.definition_membership, 'schedule_body': args.schedule_body, 'complete': False}
     sql.save(root / 'manifest.json', index)
-    case = case_type(own, args.definition_membership)(args, root, args.backend, args.profile)
+    case = case_type(own, args.definition_membership, args.schedule_body)(args, root, args.backend, args.profile)
     try:
         case.run_case()
     except Exception as error:
