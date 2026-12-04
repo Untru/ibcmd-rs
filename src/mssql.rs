@@ -9842,6 +9842,7 @@ fn build_bulk_stage_apply_body(
     } else {
         ""
     };
+    let timestamps = crate::mssql_config_apply::sqlgen::timestamp_declarations();
     let sql = format!(
         "SET NOCOUNT ON;\n\
          SET XACT_ABORT ON;\n\
@@ -9854,14 +9855,14 @@ fn build_bulk_stage_apply_body(
                     (SELECT 1 FROM dbo.Config c WHERE c.FileName = s.FileName AND c.PartNo = 0))\n\
              THROW 55001, 'A staged metadata row has no Config row to take its attributes from', 1;\n\
          BEGIN TRAN;\n\
-         {empty_stage_guard}DELETE FROM dbo.ConfigSave;\n\
+         {timestamps}{empty_stage_guard}DELETE FROM dbo.ConfigSave;\n\
          INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
-         SELECT FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, DataSize, BinaryData, PartNo\n\
+         SELECT FileName, @now, @now, Attributes, DataSize, BinaryData, PartNo\n\
          FROM dbo.Config\n\
          WHERE FileName IN (N'root', N'version') AND PartNo = 0;\n\
          IF @@ROWCOUNT <> 2 THROW 55000, 'Unexpected number of stable Config rows copied into ConfigSave', 1;\n\
          INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
-         SELECT s.FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), ISNULL(c.Attributes, 0), s.DataSize, s.BinaryData, s.PartNo\n\
+         SELECT s.FileName, @now, @now, ISNULL(c.Attributes, 0), s.DataSize, s.BinaryData, s.PartNo\n\
          FROM {stage} s\n\
          LEFT JOIN dbo.Config c ON c.FileName = s.FileName AND c.PartNo = 0;\n\
          IF (SELECT COUNT_BIG(*) FROM dbo.ConfigSave) <> {expected_total_rows}\n\
@@ -11888,6 +11889,11 @@ mod tests {
     fn bulk_stage_apply_sql_keeps_the_per_row_guards() {
         let sql = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, false);
         assert!(sql.contains("USE [Db];"));
+        assert!(sql.contains(&crate::mssql_config_apply::sqlgen::timestamp_declarations()));
+        assert!(
+            sql.contains("SELECT FileName, @now, @now, Attributes, DataSize, BinaryData, PartNo")
+        );
+        assert!(sql.contains("SELECT s.FileName, @now, @now, ISNULL(c.Attributes, 0)"));
         assert!(sql.contains("FROM tempdb.dbo.[ibcmd_rs_stage_Db_1]) <> 10"));
         assert!(sql.contains("WHERE FileName IN (N'root', N'version') AND PartNo = 0;"));
         assert!(sql.contains("ISNULL(c.Attributes, 0)"));
