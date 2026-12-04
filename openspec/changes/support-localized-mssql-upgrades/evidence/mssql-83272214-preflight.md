@@ -60,6 +60,8 @@ An interface preview with the actual dictionary projects passed the earlier inve
 
 A scoped preview using one real module, the matching slices of both dictionary projects, and the actual base and extension language descriptors then accepted both target languages. It reports translated and unresolved values separately. The check uses the normal CLI and publishes no translated tree.
 
+Inspection of the installed 2026.1 Language Tool's `ProjectTranslationProvider.getStoredTranslation` separates dictionary lookup from raw source fallback. When an interface translation is empty, the provider follows any configured alternative-language chain. With `fillEmptyInterfaceTranslationFromSource` enabled, it can then look up the same key in the default language's storage. Substitution of the raw `ContextTranslationKey` value in that path depends on `isChangeDefaultLanguage`. An implementation that copies the source text for every missing target would not reproduce this control flow.
+
 Read-only SQL checks confirmed that both existing enumeration tables contain the exact ordered prefix of their requested values and that the stored orders are contiguous from zero. Each requested tail value is absent. The tables store the binary value identity and numeric order used by the existing extension enum append writer. This proves the data shape for the two additions. Main-configuration apply still needs to use that shape under its own transactional checks.
 
 The existing register that gains four resources contains rows on the restored copy. Its new resource types are date and time, decimal with zero fractional digits, variable-length string, and Boolean. The new plan must initialize those fields on the existing rows and preserve every retained field and key.
