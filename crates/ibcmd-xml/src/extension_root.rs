@@ -117,7 +117,7 @@ fn placeholder(name: &str) -> XmlNode {
     ))
 }
 fn mask_properties(properties: &XmlElement) -> XmlElement {
-    let children = properties
+    let mut children = properties
         .children()
         .iter()
         .map(|node| match node {
@@ -126,7 +126,29 @@ fn mask_properties(properties: &XmlElement) -> XmlElement {
             }
             _ => node.clone(),
         })
-        .collect();
+        .collect::<Vec<_>>();
+
+    // The native export puts ObjectBelonging first. EDT places it immediately
+    // after ConfigurationExtensionPurpose. Keep the node and its value intact.
+    let edt_position = children
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| match node {
+            XmlNode::Element(element) => Some((index, element)),
+            _ => None,
+        })
+        .skip_while(|(_, element)| element.name().raw() != "ConfigurationExtensionPurpose")
+        .nth(1)
+        .filter(|(_, element)| {
+            element.name().raw() == "ObjectBelonging"
+                && element.attributes().is_empty()
+                && matches!(element.children(), [XmlNode::Text(_)])
+        })
+        .map(|(index, _)| index);
+    if let Some(index) = edt_position {
+        let belonging = children.remove(index);
+        children.insert(0, belonging);
+    }
     properties.with_children(children)
 }
 fn mask_collections(collections: &XmlElement, allowed: &impl Fn(&str) -> bool) -> XmlElement {
@@ -263,9 +285,75 @@ pub fn extension_root_edit(
     }
     Err(changed)
 }
+/// Compare complete extension roots with unchanged Version and child order,
+/// accepting the native and EDT placements of ObjectBelonging.
+pub fn equivalent_extension_root_layout(active: &[u8], edited: &[u8]) -> bool {
+    extension_root_edit(active, edited, |_| false).is_ok_and(|edit| edit.version.is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn edt_object_belonging_layout_allows_version_and_common_module_additions() {
+        let active = br#"<MetaDataObject version="2.20"><Configuration uuid="root"><Properties>
+            <ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name>
+            <ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose><Version>1.2.0.4</Version>
+            </Properties><ChildObjects><CommonModule>Existing</CommonModule></ChildObjects>
+            </Configuration></MetaDataObject>"#;
+        let edt = r#"<MetaDataObject version="2.20"><Configuration uuid="root"><Properties>
+            <Name>Example</Name><ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>
+            <ObjectBelonging>Adopted</ObjectBelonging><Version>1.2.0.5</Version>
+            </Properties><ChildObjects><CommonModule>Existing</CommonModule><CommonModule>Added</CommonModule></ChildObjects>
+            </Configuration></MetaDataObject>"#;
+
+        let edit = extension_root_edit(active, edt.as_bytes(), |kind| kind == "CommonModule")
+            .expect("EDT writes ObjectBelonging after ConfigurationExtensionPurpose");
+        assert_eq!(edit.version, Some(("1.2.0.4".into(), "1.2.0.5".into())));
+        assert_eq!(
+            edit.added_children,
+            vec![RootChildReference {
+                kind: "CommonModule".into(),
+                name: "Added".into()
+            }]
+        );
+        assert!(edit.removed_children.is_empty());
+
+        let matching = edt
+            .replace("1.2.0.5", "1.2.0.4")
+            .replace("<CommonModule>Added</CommonModule>", "");
+        assert!(equivalent_extension_root_layout(
+            active,
+            matching.as_bytes()
+        ));
+        assert!(!equivalent_extension_root_layout(active, edt.as_bytes()));
+        let reversed = edt.replace(
+            "<CommonModule>Existing</CommonModule><CommonModule>Added</CommonModule>",
+            "<CommonModule>Added</CommonModule><CommonModule>Existing</CommonModule>",
+        );
+        assert!(!equivalent_extension_root_layout(
+            edt.as_bytes(),
+            reversed.as_bytes()
+        ));
+        assert!(!equivalent_extension_root_layout(
+            active,
+            matching
+                .replace("uuid=\"root\"", "uuid=\"other\"")
+                .as_bytes()
+        ));
+
+        let changed_owner = edt.replace(">Adopted<", ">Own<");
+        assert_eq!(
+            extension_root_edit(active, changed_owner.as_bytes(), |_| true).unwrap_err(),
+            vec!["Properties/ObjectBelonging"]
+        );
+        let changed_purpose = edt.replace(">Customization<", ">AddOn<");
+        assert_eq!(
+            extension_root_edit(active, changed_purpose.as_bytes(), |_| true).unwrap_err(),
+            vec!["Properties/ConfigurationExtensionPurpose"]
+        );
+    }
+
     #[test]
     fn formatted_version_and_child_collection_compose_without_masking_properties() {
         let a = "<Configuration uuid='root'><Properties><Comment> keep </Comment><Version>1.2.0.4</Version></Properties><ChildObjects/></Configuration>";

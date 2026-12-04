@@ -554,7 +554,9 @@ pub(crate) fn stage_image(
 fn same_content(path: &str, left: &[u8], right: &[u8]) -> bool {
     left == right
         || (path.ends_with(".bsl") && module_text_normalized(left) == module_text_normalized(right))
-        || (path == "Configuration.xml" && ibcmd_xml::equal_ignoring_source_formatting(left, right))
+        || (path == "Configuration.xml"
+            && (ibcmd_xml::equal_ignoring_source_formatting(left, right)
+                || ibcmd_xml::extension_root::equivalent_extension_root_layout(left, right)))
         || (path.ends_with("/Ext/Form.xml")
             && ibcmd_xml::source_defaults::form_source_input_equal(left, right))
         || (metadata_descriptor(path, left)
@@ -1382,6 +1384,23 @@ mod tests {
                 .into_bytes()
         ));
         assert!(!same_content("Other.xml", before, formatted));
+    }
+
+    #[test]
+    fn extension_roundtrip_accepts_edt_root_order_and_checks_ownership() {
+        let native = br#"<Configuration uuid="root"><Properties><ObjectBelonging>Adopted</ObjectBelonging>
+            <ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose><Version>1.2.0.4</Version>
+            </Properties><ChildObjects><CommonModule>Example</CommonModule></ChildObjects></Configuration>"#;
+        let edt = r#"<Configuration uuid="root"><Properties>
+            <ConfigurationExtensionPurpose>Customization</ConfigurationExtensionPurpose>
+            <ObjectBelonging>Adopted</ObjectBelonging><Version>1.2.0.4</Version>
+            </Properties><ChildObjects><CommonModule>Example</CommonModule></ChildObjects></Configuration>"#;
+        assert!(same_content("Configuration.xml", native, edt.as_bytes()));
+        assert!(!same_content(
+            "Configuration.xml",
+            native,
+            edt.replace(">Adopted<", ">Own<").as_bytes()
+        ));
     }
 
     #[test]
