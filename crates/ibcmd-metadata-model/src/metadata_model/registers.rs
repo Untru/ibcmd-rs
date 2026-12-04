@@ -13,7 +13,7 @@
 //! 8.3.24 the child wrappers are one version older and carry no storage
 //! tail, and a standard attribute's bag has no TypeReductionMode.
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 
 #[path = "registers_export.rs"]
 pub(crate) mod export;
@@ -114,6 +114,88 @@ const RECALCULATION_DIMENSIONS: &str = "3c456b74-4ea5-4b22-a957-e9fad9133b54";
 const JOURNAL_COLUMNS: &str = "5aee69df-0513-4c6c-9815-103102471712";
 const JOURNAL_COMMANDS: &str = "a49a35ce-120a-4c80-8eea-b0618479cd70";
 const JOURNAL_FORMS: &str = "ec81ad10-ca07-11d5-b9a5-0050bae0a95d";
+
+/// The complete journal's top-level collection order belongs to its own
+/// descriptor schema (not the generic reference-owner layout). Return
+/// only its separately stored Form identities after binding every class.
+pub fn journal_owned_forms(row: &Brace) -> Result<ibcmd_restructure::descriptor::OwnedForms> {
+    let [version, owner, count, groups @ ..] =
+        row.as_list().context("journal descriptor envelope")?
+    else {
+        anyhow::bail!("journal descriptor envelope differs");
+    };
+    let classes = [TEMPLATES, JOURNAL_COLUMNS, JOURNAL_COMMANDS, JOURNAL_FORMS];
+    ensure!(
+        version.as_atom() == Some("1")
+            && owner.as_list().is_some()
+            && count
+                .as_atom()
+                .and_then(|value| value.parse::<usize>().ok())
+                == Some(classes.len())
+            && groups.len() == classes.len(),
+        "journal collection census differs"
+    );
+    let mut identities = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (group, expected) in groups.iter().zip(classes) {
+        let [class, count, members @ ..] =
+            group.as_list().context("journal collection envelope")?
+        else {
+            anyhow::bail!("journal collection envelope differs");
+        };
+        ensure!(
+            class.as_atom() == Some(expected)
+                && count
+                    .as_atom()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    == Some(members.len()),
+            "journal declaring class/count differs"
+        );
+        if expected == JOURNAL_FORMS {
+            for member in members {
+                let id = member
+                    .as_atom()
+                    .context("journal Form identity is not an atom")?;
+                let parsed = uuid::Uuid::parse_str(id)?;
+                ensure!(
+                    !parsed.is_nil() && parsed.to_string() == id && seen.insert(id),
+                    "invalid or duplicate journal Form identity"
+                );
+                identities.push(id.to_owned());
+            }
+        }
+    }
+    Ok(ibcmd_restructure::descriptor::OwnedForms {
+        class: JOURNAL_FORMS,
+        identities,
+    })
+}
+
+/// Preserve the complete owner and non-Form groups exactly when comparing a
+/// retained journal membership edit. No property-slot guesses are needed.
+pub fn journal_without_owned_forms(row: &Brace) -> Result<Brace> {
+    journal_owned_forms(row)?;
+    let mut projected = row.clone();
+    let [_, _, _, groups @ ..] = projected
+        .as_list_mut()
+        .context("journal descriptor envelope")?
+        .as_mut_slice()
+    else {
+        anyhow::bail!("journal descriptor envelope differs");
+    };
+    let forms = groups
+        .iter_mut()
+        .find(|group| {
+            group
+                .as_list()
+                .and_then(|group| group.first())
+                .and_then(Brace::as_atom)
+                == Some(JOURNAL_FORMS)
+        })
+        .context("journal Form group missing")?;
+    *forms = collection(JOURNAL_FORMS, Vec::new());
+    Ok(projected)
+}
 
 const SEQUENCE_DIMENSIONS: &str = "437488c0-35e2-11d6-a3c7-0050bae0a776";
 

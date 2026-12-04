@@ -5229,6 +5229,245 @@ fn existing_file_owned_unreferenced_task_form_preserves_reserved_uuids() {
     }
 }
 
+#[test]
+fn existing_file_owned_unreferenced_journal_managed_forms_on_both_exact_profiles() {
+    use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row,
+        service_cache::{
+            DB_NAMES,
+            rows::{HELP_PROPS, REGISTRY, SYNONYMS},
+        },
+    };
+    let physical = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let defs = db
+            .tables()
+            .map(|t| TableDefinition {
+                name: t.name.clone(),
+                fields: t.fields.clone(),
+                indexes: t.indexes.clone(),
+            })
+            .collect::<Vec<_>>();
+        let rows = defs
+            .iter()
+            .filter(|d| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&d.name.as_str()))
+            .map(|d| (d.name.clone(), db.rows(&d.name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        (defs, rows)
+    };
+    let cache = |base: &Path, name: &str| {
+        let mut db = FileDb::open(base).unwrap();
+        let mut rows = db
+            .config_rows("PARAMS")
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.file_name.eq_ignore_ascii_case(name))
+            .collect::<Vec<_>>();
+        assert!(!rows.is_empty());
+        rows.sort_by_key(|row| row.part_no);
+        rows.into_iter()
+            .flat_map(|row| row.binary)
+            .collect::<Vec<_>>()
+    };
+    let write = |root: &Path, tree: &BTreeMap<String, Vec<u8>>| {
+        for (name, bytes) in tree {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+    };
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (profile, fixture, owner, form, navigation) in [
+        (
+            "8.3.27.2214",
+            "empty-xml-8.3.27",
+            "CovTemplate",
+            "OwnJournalForm",
+            false,
+        ),
+        (
+            "8.5.1.1529",
+            "empty-xml-8.5.1",
+            "CovNavigationJournal",
+            "ListForm",
+            true,
+        ),
+    ] {
+        let dir = scratch("existing-owned-journal-form");
+        let base = dir.join("base");
+        let public = repo
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(profile)
+            .join("combined/native");
+        let owner_path = format!("DocumentJournals/{owner}.xml");
+        let descriptor = format!("DocumentJournals/{owner}/Forms/{form}.xml");
+        let body = format!("DocumentJournals/{owner}/Forms/{form}/Ext/Form.xml");
+        let mut plain = files(&fixtures().join(fixture));
+        plain.remove("ConfigDumpInfo.xml");
+        let root=String::from_utf8(plain["Configuration.xml"].clone()).unwrap().replace("\t\t</ChildObjects>",&format!("\t\t\t<Document>CovRecorder</Document>\r\n\t\t\t<DocumentJournal>{owner}</DocumentJournal>\r\n\t\t</ChildObjects>"));
+        plain.insert("Configuration.xml".into(), root.into_bytes());
+        plain.insert(
+            "Documents/CovRecorder.xml".into(),
+            fs::read(public.join("Documents/CovRecorder.xml")).unwrap(),
+        );
+        let mut owner_xml = fs::read_to_string(public.join(&owner_path)).unwrap();
+        if navigation {
+            owner_xml = owner_xml.replace(
+                "<ChildObjects>\r\n\t\t\t<Form>ListForm</Form>\r\n\t\t</ChildObjects>",
+                "<ChildObjects/>",
+            );
+        }
+        assert!(owner_xml.contains("<ChildObjects/>"));
+        plain.insert(owner_path.clone(), owner_xml.into_bytes());
+        let platform: std::ffi::OsString = format!("--platform={profile}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let run = |command: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                command.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if command == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.as_os_str().to_owned());
+            }
+            run_without_platform(&args)
+        };
+        let start = dir.join("start");
+        write(&start, &plain);
+        ok(&run("import", Some(&start)));
+        ok(&run("apply", None));
+        let baseline = dir.join("baseline");
+        ok(&run("export", Some(&baseline)));
+        plain = files(&baseline);
+        plain.remove("ConfigDumpInfo.xml");
+        let before_physical = physical(&base);
+        let before_names = cache(&base, DB_NAMES);
+        let before_registry = inflate_complete_row(&cache(&base, REGISTRY)).unwrap();
+        let before_help = cache(&base, HELP_PROPS);
+        let before_synonyms = cache(&base, SYNONYMS);
+        let mut added = plain.clone();
+        added.insert(
+            owner_path.clone(),
+            String::from_utf8(plain[&owner_path].clone())
+                .unwrap()
+                .replace(
+                    "<ChildObjects/>",
+                    &format!("<ChildObjects>\r\n\t\t\t<Form>{form}</Form>\r\n\t\t</ChildObjects>"),
+                )
+                .into_bytes(),
+        );
+        if navigation {
+            added.insert(
+                descriptor.clone(),
+                fs::read(public.join(&descriptor)).unwrap(),
+            );
+            added.insert(body.clone(), fs::read(public.join(&body)).unwrap());
+        } else {
+            let donor = fs::read_to_string(
+                public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
+            )
+            .unwrap()
+            .replace(
+                "0bea80ba-0214-5714-8e41-451e8bbd69ea",
+                "817af401-0000-4000-8000-000000000001",
+            )
+            .replace("CovOwnedScalarButtonCheck_true", form);
+            added.insert(descriptor.clone(), donor.into_bytes());
+            added.insert(
+                body.clone(),
+                fs::read(public.join("CommonForms/CovBoundButtonCheck_true/Ext/Form.xml")).unwrap(),
+            );
+        }
+        let mut edited = added.clone();
+        let xml = String::from_utf8(added[&body].clone()).unwrap();
+        let changed = if navigation {
+            xml.replace(
+                "<AutoRefresh>false</AutoRefresh>",
+                "<AutoRefresh>true</AutoRefresh>",
+            )
+        } else {
+            xml.replace("\t\t\t<Check>true</Check>\r\n", "")
+        };
+        assert_ne!(changed.as_bytes(), added[&body]);
+        edited.insert(body.clone(), changed.into_bytes());
+        let mut flags = edited.clone();
+        flags.insert(
+            descriptor.clone(),
+            String::from_utf8(added[&descriptor].clone())
+                .unwrap()
+                .replace(
+                    "<IncludeHelpInContents>false",
+                    "<IncludeHelpInContents>true",
+                )
+                .into_bytes(),
+        );
+        let mut bodyless = added.clone();
+        assert!(bodyless.remove(&body).is_some());
+        for (index, expected) in [&added, &edited, &flags, &added, &bodyless, &added, &plain]
+            .into_iter()
+            .enumerate()
+        {
+            let source = dir.join(format!("edit-{index}"));
+            write(&source, expected);
+            let imported = run("import", Some(&source));
+            assert!(
+                imported.status.success(),
+                "{profile}/{index} import: {}",
+                String::from_utf8_lossy(&imported.stderr)
+            );
+            let staged = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let applied = run("apply", None);
+            if !applied.status.success() {
+                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), staged);
+                panic!(
+                    "{profile}/{index}: {}",
+                    String::from_utf8_lossy(&applied.stderr)
+                );
+            }
+            assert_eq!(physical(&base), before_physical);
+            assert_eq!(cache(&base, DB_NAMES), before_names);
+            assert_eq!(cache(&base, HELP_PROPS), before_help);
+            assert_eq!(cache(&base, SYNONYMS), before_synonyms);
+            assert_eq!(
+                inflate_complete_row(&cache(&base, REGISTRY)).unwrap() == before_registry,
+                !expected.contains_key(&descriptor)
+            );
+            assert!(
+                FileDb::open(&base)
+                    .unwrap()
+                    .config_rows("CONFIGSAVE")
+                    .unwrap()
+                    .is_empty()
+            );
+            let out = dir.join(format!("out-{index}"));
+            ok(&run("export", Some(&out)));
+            let mut actual = files(&out);
+            actual.remove("ConfigDumpInfo.xml");
+            let delta = expected
+                .keys()
+                .chain(actual.keys())
+                .filter(|key| expected.get(*key) != actual.get(*key))
+                .collect::<BTreeSet<_>>();
+            assert!(delta.is_empty(), "{profile}/{index} {delta:?}");
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&run("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+}
+
 fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{

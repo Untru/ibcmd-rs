@@ -251,7 +251,11 @@ fn compile_source_rows_offline_inner(
             && ibcmd_restructure::brace::parse_row_strict(row.as_bytes())
                 .ok()
                 .and_then(|tree| {
-                    ibcmd_restructure::descriptor::owned_forms(&properties.kind, &tree).ok()
+                    ibcmd_restructure_engine::restructure::bootstrap::owned_form_members(
+                        &properties.kind,
+                        &tree,
+                    )
+                    .ok()
                 })
                 .is_some_and(|forms| !forms.identities.is_empty());
         // ScheduledJob defaults have a complete typed descriptor writer,

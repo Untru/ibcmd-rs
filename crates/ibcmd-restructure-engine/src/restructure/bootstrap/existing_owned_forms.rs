@@ -6,20 +6,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
-    common::{FormServiceFacts, owned_form_envelope_for_owner, owned_form_service_facts_for},
+    common::{
+        FormServiceFacts, Header, owned_form_envelope_for_owner, owned_form_service_facts_for,
+    },
     export::object_names,
     objects::{matches_native_task_projection, task_reserved_uuids},
+    registers::{journal_owned_forms, journal_without_owned_forms},
     root::export::{
         UnsignedConfigurationFooter, configuration_descriptor_footer, unsigned_configuration_footer,
     },
+    xml::MetadataXml,
 };
 use ibcmd_restructure::{
     brace::{Brace, parse_row_strict},
     configuration_service::{ConfigurationVersions, inflate_complete_row},
     descriptor::{
-        Coll, layout, owned_forms, owner_collections, validate_complete_member_collections,
+        Coll, OwnedForms, layout, owned_forms, owner_collections,
+        validate_complete_member_collections,
     },
     schema::business_task_layout::TASK,
+    schema::document_journal_layout::{COLUMN_CLASS as JOURNAL_COLUMN_CLASS, KIND as JOURNAL},
     service_cache::{
         CATALOG_KIND, DOCUMENT_KIND, FORM_KIND, NONPERSISTENT_FORM_REFERENCES,
         OWNED_FORM_REFERENCES, OwnedFormRole, REPORT_AUXILIARY_VARIANT_PROPERTY, REPORT_KIND,
@@ -107,13 +113,25 @@ impl ExistingOwnedFormsProjection {
 /// Measured native layouts. The collection class is always derived from the
 /// actual schema and raw parent, not the display family name of a Form.
 pub fn owned_form_owner_supported(kind: &str) -> bool {
-    (matches!(kind, CATALOG_KIND | DOCUMENT_KIND | TASK) || super::nonpersistent::admitted(kind))
-        && layout(kind).is_some_and(|schema| {
-            schema
-                .collections
-                .iter()
-                .any(|(_, collection)| matches!(collection, Coll::Forms))
-        })
+    kind == JOURNAL
+        || ((matches!(kind, CATALOG_KIND | DOCUMENT_KIND | TASK)
+            || super::nonpersistent::admitted(kind))
+            && layout(kind).is_some_and(|schema| {
+                schema
+                    .collections
+                    .iter()
+                    .any(|(_, collection)| matches!(collection, Coll::Forms))
+            }))
+}
+
+/// Exact declaring parent collection of the supported owner families; the
+/// Journal's specialized row is not a generic reference descriptor.
+pub fn owned_form_members(kind: &str, row: &Brace) -> Result<OwnedForms> {
+    if kind == JOURNAL {
+        journal_owned_forms(row)
+    } else {
+        owned_forms(kind, row)
+    }
 }
 
 fn form_references(kind: &str) -> &'static [(&'static str, OwnedFormRole)] {
@@ -127,7 +145,7 @@ fn form_references(kind: &str) -> &'static [(&'static str, OwnedFormRole)] {
 /// Only schema-owned properties of the exact declaring family may select
 /// the retained Form route; the planner still binds their UUID values.
 pub fn owned_form_reference_property(kind: &str, property: &str) -> bool {
-    kind != TASK
+    !matches!(kind, TASK | JOURNAL)
         && (form_references(kind)
             .iter()
             .any(|(name, _)| *name == property)
@@ -146,6 +164,13 @@ pub fn owned_form_body_suffix() -> Result<&'static str> {
 type Stored<'a> = BTreeMap<String, &'a Vec<u8>>;
 
 fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
+    if kind == JOURNAL {
+        ensure!(
+            journal_without_owned_forms(before)? == journal_without_owned_forms(after)?,
+            "owned Journal Form transition changes an unrelated owner property or collection"
+        );
+        return Ok(());
+    }
     for tree in [before, after] {
         validate_complete_member_collections(kind, tree)?;
     }
@@ -188,6 +213,9 @@ fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
 /// in two complete typed descriptor records. Publication still proves the
 /// whole owner, membership, body and service preimages independently.
 pub fn owned_form_reference_changed(kind: &str, before: &Brace, after: &Brace) -> Result<bool> {
+    if matches!(kind, TASK | JOURNAL) {
+        return Ok(false);
+    }
     let (old, old_tag) = owner_record(before)?;
     let (new, new_tag) = owner_record(after)?;
     if old_tag != new_tag || old.len() != new.len() {
@@ -300,6 +328,47 @@ fn exact_owner(graph: &Graph, stored: &Stored<'_>, kind: &str, owner: &str) -> R
     } else {
         graph.exact_descriptor(stored, kind, owner)
     }
+}
+
+fn parent_members(
+    graph: &Graph,
+    kind: &str,
+    owner: &str,
+    tree: &Brace,
+    forms: &OwnedForms,
+) -> Result<Vec<RootMember>> {
+    if kind != JOURNAL {
+        return direct_members(owner, kind, tree);
+    }
+    let (_, xml) = graph.descriptor(owner)?;
+    let document = MetadataXml::parse(xml)?;
+    let properties = document
+        .object()?
+        .child("Properties")
+        .context("journal owner properties missing")?;
+    let names = object_names(kind, tree)?;
+    // Bind exactly the initial journal's registered document/column and
+    // empty Form reference contract. Initial registry order is columns,
+    // then separately bound Forms. No unmeasured child class is assigned
+    // an invented position by looking only at the UUID suffix.
+    let journal = super::document_journals::decode(
+        xml,
+        Header::from_properties(owner, properties),
+        names,
+        &graph.compiler,
+    )?;
+    let mut members = journal
+        .column_ids()
+        .map(|uuid| RootMember {
+            uuid: uuid.to_owned(),
+            class: JOURNAL_COLUMN_CLASS.to_owned(),
+        })
+        .collect::<Vec<_>>();
+    members.extend(forms.identities.iter().map(|uuid| RootMember {
+        uuid: uuid.clone(),
+        class: forms.class.to_owned(),
+    }));
+    Ok(members)
 }
 
 /// Reserved Task IDs are not carried by XML. Prove their complete closed
@@ -590,8 +659,8 @@ pub fn project_existing_owned_forms(
                 new.get(owner)
                     .context("effective retained Form owner missing")?,
             )?)?;
-            let old_forms = owned_forms(kind, &old_tree)?;
-            let new_forms = owned_forms(kind, &new_tree)?;
+            let old_forms = owned_form_members(kind, &old_tree)?;
+            let new_forms = owned_form_members(kind, &new_tree)?;
             ensure!(
                 old_forms.class == new_forms.class,
                 "owned Form declaring class changed"
@@ -658,49 +727,54 @@ pub fn project_existing_owned_forms(
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            let old_facts = ObjectFacts::parse(kind, &old_tree)?;
-            let new_facts = ObjectFacts::parse(kind, &new_tree)?;
-            let old_roles = roles(&old_facts, &prior)?;
-            let new_roles = roles(&new_facts, &next)?;
-            if super::nonpersistent::admitted(kind) {
-                if defined_types.is_none() {
-                    defined_types = Some(defined_type_ids(&old_graph, &old)?);
-                }
-                let declared = defined_types
-                    .as_ref()
-                    .context("missing declared types")?
-                    .iter()
-                    .map(|(id, name)| (*id, name.as_str()))
-                    .collect();
-                // Both source owner records have identical non-Form member
-                // collections and type layouts. Derive their retained type
-                // property from that exact raw graph, not the cache itself.
-                let dependency = super::type_dependencies::member_owner_property(
-                    &old_facts,
-                    &Members::parse(kind, &old_tree)?,
-                    &declared,
-                )?;
-                let owner_help = |facts: &ObjectFacts| -> Result<Entry> {
-                    let mut entry = HelpProps::nonpersistent_entry(facts)?;
-                    if let Some(value) = &dependency {
-                        entry
-                            .props
-                            .push((TYPE_DEPENDENCIES_PROPERTY.to_owned(), value.clone()));
+            let (old_roles, new_roles) = if kind == JOURNAL {
+                (BTreeMap::new(), BTreeMap::new())
+            } else {
+                let old_facts = ObjectFacts::parse(kind, &old_tree)?;
+                let new_facts = ObjectFacts::parse(kind, &new_tree)?;
+                let old_roles = roles(&old_facts, &prior)?;
+                let new_roles = roles(&new_facts, &next)?;
+                if super::nonpersistent::admitted(kind) {
+                    if defined_types.is_none() {
+                        defined_types = Some(defined_type_ids(&old_graph, &old)?);
                     }
-                    Ok(entry)
-                };
-                ensure!(
-                    old_cache
-                        .nonpersistent_owners
-                        .insert(owner.clone(), owner_help(&old_facts)?)
-                        .is_none()
-                        && new_cache
+                    let declared = defined_types
+                        .as_ref()
+                        .context("missing declared types")?
+                        .iter()
+                        .map(|(id, name)| (*id, name.as_str()))
+                        .collect();
+                    // Both source owner records have identical non-Form member
+                    // collections and type layouts. Derive their retained type
+                    // property from that exact raw graph, not the cache itself.
+                    let dependency = super::type_dependencies::member_owner_property(
+                        &old_facts,
+                        &Members::parse(kind, &old_tree)?,
+                        &declared,
+                    )?;
+                    let owner_help = |facts: &ObjectFacts| -> Result<Entry> {
+                        let mut entry = HelpProps::nonpersistent_entry(facts)?;
+                        if let Some(value) = &dependency {
+                            entry
+                                .props
+                                .push((TYPE_DEPENDENCIES_PROPERTY.to_owned(), value.clone()));
+                        }
+                        Ok(entry)
+                    };
+                    ensure!(
+                        old_cache
                             .nonpersistent_owners
-                            .insert(owner.clone(), owner_help(&new_facts)?)
-                            .is_none(),
-                    "duplicate retained nonpersistent Form owner"
-                );
-            }
+                            .insert(owner.clone(), owner_help(&old_facts)?)
+                            .is_none()
+                            && new_cache
+                                .nonpersistent_owners
+                                .insert(owner.clone(), owner_help(&new_facts)?)
+                                .is_none(),
+                        "duplicate retained nonpersistent Form owner"
+                    );
+                }
+                (old_roles, new_roles)
+            };
             old_cache.forms.extend(cache_values(&prior, &old_roles));
             new_cache.forms.extend(cache_values(&next, &new_roles));
             let mut additions = Vec::new();
@@ -768,8 +842,8 @@ pub fn project_existing_owned_forms(
                 &registry,
                 &old_graph.facts.uuid,
                 owner,
-                &direct_members(owner, kind, &old_tree)?,
-                &direct_members(owner, kind, &new_tree)?,
+                &parent_members(&old_graph, kind, owner, &old_tree, &old_forms)?,
+                &parent_members(&new_graph, kind, owner, &new_tree, &new_forms)?,
                 &additions,
             )?;
         }

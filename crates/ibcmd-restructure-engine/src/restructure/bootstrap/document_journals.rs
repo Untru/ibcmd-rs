@@ -224,6 +224,11 @@ pub(super) fn decode(
 }
 
 impl Journal {
+    pub(super) fn column_ids(&self) -> impl Iterator<Item = &str> {
+        self.columns
+            .iter()
+            .map(|column| column.header.uuid.as_str())
+    }
     pub(super) fn records(
         &self,
         classes: &mut Vec<String>,

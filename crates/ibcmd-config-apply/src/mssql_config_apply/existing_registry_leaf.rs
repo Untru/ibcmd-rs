@@ -250,7 +250,12 @@ pub(super) fn candidate(
                     .context("owned Form routing parent missing")?;
                 let tree =
                     ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(&bytes)?)?;
-                Ok(ibcmd_restructure::descriptor::owned_forms(kind, &tree)?.identities)
+                Ok(
+                    ibcmd_restructure_engine::restructure::bootstrap::owned_form_members(
+                        kind, &tree,
+                    )?
+                    .identities,
+                )
             };
             let prior = members("Config", &before)?;
             if parent_changes.contains(&parent) {
@@ -3728,17 +3733,207 @@ mod tests {
 
     #[test]
     fn owned_managed_form_binds_sql_and_portable_service_effects() {
-        exercise_owned_managed_form(false, false);
+        exercise_owned_managed_form(|profile, state| {
+            owned_form_stage_for_cohort(profile, state, false, false)
+        });
     }
 
     #[test]
     fn owned_nonpersistent_managed_form_binds_sql_and_portable_service_effects() {
-        exercise_owned_managed_form(true, false);
+        exercise_owned_managed_form(|profile, state| {
+            owned_form_stage_for_cohort(profile, state, true, false)
+        });
     }
 
     #[test]
     fn owned_process_task_managed_form_binds_sql_and_portable_service_effects() {
-        exercise_owned_managed_form(false, true);
+        exercise_owned_managed_form(|profile, state| {
+            owned_form_stage_for_cohort(profile, state, false, true)
+        });
+    }
+
+    fn journal_form_stage(profile: BootstrapProfile, state: usize) -> BTreeMap<String, Vec<u8>> {
+        use ibcmd_metadata_model::metadata_model::root;
+        let (runtime, dialect, empty) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        };
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let scaffold = fixtures.join("file-infobase").join(empty);
+        let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
+        let anchor = PathBuf::from("journal-owned-form");
+        let document=fs::read_to_string(public.join("Documents/CovRecorder.xml")).unwrap().replace("<ChildObjects/>",r#"<ChildObjects><Attribute uuid="817af400-0000-4000-8000-000000000003"><Properties><Name>OwnText</Name><Synonym/><Comment/><Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>12</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type><PasswordMode>false</PasswordMode><Format/><EditFormat/><ToolTip/><MarkNegatives>false</MarkNegatives><Mask/><MultiLine>false</MultiLine><ExtendedEdit>false</ExtendedEdit><MinValue xsi:nil="true"/><MaxValue xsi:nil="true"/><FillFromFillingValue>false</FillFromFillingValue><FillValue xsi:type="xs:string"/><FillChecking>DontCheck</FillChecking><ChoiceFoldersAndItems>Items</ChoiceFoldersAndItems><ChoiceParameterLinks/><ChoiceParameters/><QuickChoice>Auto</QuickChoice><CreateOnInput>Auto</CreateOnInput><ChoiceForm/><LinkByType/><ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput><Indexing>DontIndex</Indexing><FullTextSearch>Use</FullTextSearch><DataHistory>Use</DataHistory></Properties></Attribute></ChildObjects>"#);
+        let configuration=fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace("</ChildObjects>","<Document>CovRecorder</Document><DocumentJournal>CovTemplate</DocumentJournal></ChildObjects>");
+        let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
+        let mut packed = BTreeMap::from([
+            ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
+            (
+                "version".into(),
+                deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            ),
+        ]);
+        let mut files = vec![
+            (
+                anchor.join("Configuration.xml"),
+                Arc::new(configuration.into_bytes()),
+            ),
+            (
+                anchor.join("Languages/Русский.xml"),
+                Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+            ),
+            (
+                anchor.join("Documents/CovRecorder.xml"),
+                Arc::new(document.into_bytes()),
+            ),
+        ];
+        let mut journal =
+            fs::read_to_string(public.join("DocumentJournals/CovTemplate.xml")).unwrap();
+        // A retained inline Column references the registered document's
+        // retained attribute. Its complete registry member precedes Forms.
+        let column = "<Column uuid=\"817af400-0000-4000-8000-000000000002\"><Properties><Name>OwnColumn</Name><Synonym/><Comment/><Indexing>DontIndex</Indexing><References><xr:Item xsi:type=\"xr:MDObjectRef\">Document.CovRecorder.Attribute.OwnText</xr:Item></References></Properties></Column>";
+        let form = if state == 0 {
+            String::new()
+        } else {
+            "<Form>OwnedJournalForm</Form>".into()
+        };
+        journal = journal.replace(
+            "<ChildObjects/>",
+            &format!("<ChildObjects>{column}{form}</ChildObjects>"),
+        );
+        if state == 5 {
+            journal = journal.replace(
+                "<DefaultForm/>",
+                "<DefaultForm>DocumentJournal.CovTemplate.Form.OwnedJournalForm</DefaultForm>",
+            );
+        }
+        if state == 6 {
+            journal = journal.replace(
+                "<UseStandardCommands>true</UseStandardCommands>",
+                "<UseStandardCommands>false</UseStandardCommands>",
+            );
+        }
+        files.push((
+            anchor.join("DocumentJournals/CovTemplate.xml"),
+            Arc::new(journal.into_bytes()),
+        ));
+        if state != 0 {
+            let id = "817af400-0000-4000-8000-000000000001";
+            let mut descriptor = fs::read_to_string(
+                public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
+            )
+            .unwrap()
+            .replace("0bea80ba-0214-5714-8e41-451e8bbd69ea", id)
+            .replace("CovOwnedScalarButtonCheck_true", "OwnedJournalForm");
+            if state == 2 {
+                descriptor = descriptor
+                    .replace(
+                        "<IncludeHelpInContents>false",
+                        "<IncludeHelpInContents>true",
+                    )
+                    .replace(
+                        "<v8:content>DeepForm</v8:content>",
+                        "<v8:content>Edited journal form</v8:content>",
+                    );
+            }
+            files.push((
+                anchor.join("DocumentJournals/CovTemplate/Forms/OwnedJournalForm.xml"),
+                Arc::new(descriptor.into_bytes()),
+            ));
+            if state != 4 {
+                let form = format!(
+                    r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}"/>"#
+                );
+                let module = (state == 3).then_some(
+                    b"\xef\xbb\xbfProcedure JournalFormChange()\r\nEndProcedure\r\n".as_slice(),
+                );
+                let body = ibcmd_metadata_blob::pack_form_body_blob_from_form_xml_base_free(
+                    form.as_bytes(),
+                    module,
+                    None,
+                )
+                .unwrap()
+                .blob;
+                packed.insert(format!("{id}.0"), body);
+            }
+        }
+        let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+        for entry in compiler.index.objects.values() {
+            let xml = &files
+                .iter()
+                .find(|(path, _)| path == &entry.path)
+                .unwrap()
+                .1;
+            packed.insert(
+                entry.uuid.clone(),
+                deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap())
+                    .unwrap(),
+            );
+        }
+        let names = packed.keys().cloned().collect::<Vec<_>>();
+        packed.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || {
+                uuid::Uuid::new_v4().to_string()
+            }))
+            .unwrap(),
+        );
+        packed
+    }
+
+    #[test]
+    fn owned_journal_managed_form_binds_sql_and_portable_service_effects() {
+        exercise_owned_managed_form(journal_form_stage);
+    }
+
+    #[test]
+    fn owned_journal_managed_form_refuses_unmeasured_reference_or_owner_property() {
+        use ibcmd_restructure::service_cache::rows::SYNONYMS;
+        use ibcmd_restructure_engine::restructure::bootstrap::{
+            ExistingOwnedFormsInput, project_existing_owned_forms,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = journal_form_stage(profile, 1);
+            let source = first_packed(profile, before.clone());
+            let service = |name| {
+                logical_stored_row("Params", &source.params, name)
+                    .unwrap()
+                    .unwrap()
+            };
+            let (registry, help, synonyms) =
+                (service(REGISTRY), service(HELP_PROPS), service(SYNONYMS));
+            for state in [5, 6] {
+                let after = journal_form_stage(profile, state);
+                assert!(
+                    project_existing_owned_forms(&ExistingOwnedFormsInput {
+                        before: &before,
+                        effective: &after,
+                        registry: &registry,
+                        help_props: &help,
+                        synonyms: &synonyms,
+                        profile
+                    })
+                    .is_err()
+                );
+            }
+            // Even an unchanged nonnil owner ref cannot be silently assigned
+            // a role during a later managed body edit.
+            let pre = journal_form_stage(profile, 5);
+            let mut after = pre.clone();
+            let donor = journal_form_stage(profile, 3);
+            let body = "817af400-0000-4000-8000-000000000001.0";
+            after.insert(body.into(), donor[body].clone());
+            assert!(
+                project_existing_owned_forms(&ExistingOwnedFormsInput {
+                    before: &pre,
+                    effective: &after,
+                    registry: &registry,
+                    help_props: &help,
+                    synonyms: &synonyms,
+                    profile
+                })
+                .is_err()
+            );
+        }
     }
 
     #[test]
@@ -3816,7 +4011,9 @@ mod tests {
         }
     }
 
-    fn exercise_owned_managed_form(nonpersistent: bool, process_task: bool) {
+    fn exercise_owned_managed_form(
+        stage: impl Fn(BootstrapProfile, usize) -> BTreeMap<String, Vec<u8>>,
+    ) {
         use crate::{
             portable::{ChangeContext, StructuralFacts, plan_change},
             restructure::extensions::ExtensionInputs,
@@ -3824,12 +4021,12 @@ mod tests {
         use ibcmd_restructure::service_cache::{DB_NAMES, rows::SYNONYMS};
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
             for (from, to) in [(0, 1), (1, 0), (1, 2), (2, 1), (1, 3), (3, 1), (1, 4)] {
-                let a = owned_form_stage_for_cohort(profile, from, nonpersistent, process_task);
-                let b = owned_form_stage_for_cohort(profile, to, nonpersistent, process_task);
+                let a = stage(profile, from);
+                let b = stage(profile, to);
                 let expectation = first_packed(
                     profile,
                     if to == 4 {
-                        owned_form_stage_for_cohort(profile, 1, nonpersistent, process_task)
+                        stage(profile, 1)
                     } else {
                         b.clone()
                     },

@@ -63,3 +63,15 @@ effective raw descriptors and collision-free. XML cannot express those two
 fields; a reconstructing source overlay must carry them from the existing
 complete Task rather than manufacture/reset them. Nonnil owner Form refs
 remain a distinct unmeasured service capability, not a guessed role.
+
+### Existing unreferenced DocumentJournal form cohort
+
+The journal descriptor has its own encoded Form collection and inline
+Column class/order, rather than the generic reference-owner layout. Bind
+that exact class and complete parent reconstruction, preserve the complete
+remaining descriptor AST including registered documents and columns, and
+reuse the initial journal registry order (Columns followed by Forms).
+Require the measured empty DefaultForm/AuxiliaryForm reference contract;
+no new owner role is inferred. The first-publication 8.5 managed navigation
+form is an existing immutable envelope/registry witness. Small generated
+same-owner lifecycle controls exercise both profiles.

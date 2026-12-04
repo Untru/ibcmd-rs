@@ -8,13 +8,12 @@ use ibcmd_module_blob::DeletedEntryKind;
 use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::{inflate_complete_row, parse_root_plain},
-    descriptor::owned_forms,
     service_cache::{FORM_KIND, configuration_rows, rows},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ExistingOwnedFormsInput, ExistingOwnedFormsProjection,
-    owned_form_body_suffix, owned_form_owner_supported, owned_form_reference_property,
-    owned_form_root_footer_refresh, project_existing_owned_forms,
+    owned_form_body_suffix, owned_form_members, owned_form_owner_supported,
+    owned_form_reference_property, owned_form_root_footer_refresh, project_existing_owned_forms,
 };
 
 use super::{check::Rows, root_registry::ordinary_stage_inventory};
@@ -54,7 +53,7 @@ fn managed_family_body_names(packed: &BTreeMap<String, Vec<u8>>) -> Result<BTree
             let tree = parse_row_strict(&inflate_complete_row(
                 packed.get(id).context("owned Form parent missing")?,
             )?)?;
-            for form in owned_forms(kind, &tree)?.identities {
+            for form in owned_form_members(kind, &tree)?.identities {
                 ensure!(
                     result.insert(format!("{form}.{suffix}")),
                     "duplicate owned Form body hint"
