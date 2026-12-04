@@ -7,6 +7,7 @@ pub(super) enum Mode {
     All,
     EmptyOptions,
     CatalogContent,
+    QualifiedRootContent,
     MultiContent,
     ScalarDefaults,
     ReferenceDefaults,
@@ -152,6 +153,18 @@ pub(super) fn extend_source(
         ));
         children.push_str(&format!("<Constant>{name}</Constant>"));
     }
+    let root_xml =
+        ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(configuration).unwrap();
+    let root_name = root_xml
+        .object()
+        .unwrap()
+        .child("Properties")
+        .unwrap()
+        .child_text("Name")
+        .unwrap();
+    let qualified_root_content = format!(
+        "<xr:Object>Configuration.{root_name}</xr:Object><xr:Object>Catalog.CovTemplate</xr:Object>"
+    );
     let options: &[(&str, &str)] = match mode {
         Mode::EmptyOptions | Mode::DefinedBool => &[
             ("CovTemplate_FO", ""),
@@ -161,6 +174,7 @@ pub(super) fn extend_source(
             "CovTemplate_FO",
             "<xr:Object>Catalog.CovTemplate</xr:Object>",
         )],
+        Mode::QualifiedRootContent => &[("CovTemplate_FO", &qualified_root_content)],
         Mode::MultiContent => &[
             (
                 "CovTemplate_FO",
@@ -710,6 +724,7 @@ fn functional_option_initial_content_is_bound_to_registered_metadata() {
         for (mode, mixed, expected_count) in [
             (Mode::EmptyOptions, false, 0),
             (Mode::CatalogContent, true, 1),
+            (Mode::QualifiedRootContent, true, 1),
             (Mode::MultiContent, true, 3),
         ] {
             let input = member_source_input(

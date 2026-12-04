@@ -31,7 +31,7 @@ pub(super) fn decode(
     let resolve = |name: &str| -> Result<String> {
         let id = compiler
             .index
-            .uuid_of(name)
+            .metadata_reference_uuid_of(name)?
             .context("unbound functional option metadata target")?;
         ensure!(
             crate::text::is_uuid_text(id) && !Uuid::parse_str(id)?.is_nil(),

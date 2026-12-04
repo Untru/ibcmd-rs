@@ -32,8 +32,9 @@ const FAMILY: &str = "FunctionalOption";
 
 /// The declared configuration identity bound by the source verifier's
 /// captured Configuration.xml. This is not a guessed global root name.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigurationReferenceContext {
+    uuid: ibcmd_core::identity::ObjectUuid,
     qualified: String,
     version: String,
 }
@@ -109,8 +110,7 @@ pub fn configuration_reference_context(source: &[u8]) -> Option<ConfigurationRef
                 }
                 _ => None,
             });
-    let uuid = ids.next()?;
-    ibcmd_core::identity::ObjectUuid::parse(&uuid.to_ascii_lowercase()).ok()?;
+    let uuid = ibcmd_core::identity::ObjectUuid::parse(&ids.next()?.to_ascii_lowercase()).ok()?;
     if ids.next().is_some() {
         return None;
     }
@@ -120,6 +120,7 @@ pub fn configuration_reference_context(source: &[u8]) -> Option<ConfigurationRef
         return None;
     }
     Some(ConfigurationReferenceContext {
+        uuid,
         qualified: format!("{}{name}", ConfigurationLayout::READABLE_REFERENCE_PREFIX),
         version: version.into(),
     })

@@ -308,7 +308,7 @@ impl ConfigIndex {
     /// Readable metadata-object references write the declared root name as
     /// `Configuration.<Name>`. Do not rename the internal `Configuration`
     /// key or accept an arbitrary alias for it.
-    pub(crate) fn metadata_reference_uuid_of(&self, full_name: &str) -> Result<Option<&str>> {
+    pub fn metadata_reference_uuid_of(&self, full_name: &str) -> Result<Option<&str>> {
         let ordinary = self.uuid_of(full_name);
         if let Some(root) = self.configuration_entry()
             && full_name.strip_prefix(ConfigurationLayout::READABLE_REFERENCE_PREFIX)

@@ -1489,15 +1489,15 @@ pub(super) fn build_functional_option_reference_index_from_texts(
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
 ) -> BTreeMap<String, String> {
     // FunctionalOption content uses the same owner-qualified resource names
-    // as help references. The configuration root itself has no name suffix
-    // in this reference context.
+    // as help references. Native FunctionalOption Content writes the actual
+    // declared configuration name, not the internal bare root index key.
     let mut refs =
         build_help_reference_index(object_refs, form_refs, template_refs, subsystem_refs);
     for row in rows {
-        if parse_configuration_reference_text_for_row(&row.text, &row.file_name).is_some() {
+        if let Some(name) = parse_configuration_reference_text_for_row(&row.text, &row.file_name) {
             refs.insert(
                 row.file_name.clone(),
-                ibcmd_schema::metadata_kind::CONFIGURATION_KIND.to_owned(),
+                format!("{}{name}", ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout::READABLE_REFERENCE_PREFIX),
             );
         }
     }

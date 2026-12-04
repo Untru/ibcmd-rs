@@ -493,6 +493,25 @@ fn native_dcs_import_matches_export(
         .is_ok_and(|expected| edited_source_matches_export(path, &expected, exported))
 }
 
+fn matching_fo_configuration_context(
+    source_root: &[u8],
+    exported_root: &[u8],
+) -> Option<ibcmd_xml::metadata::ConfigurationReferenceContext> {
+    use ibcmd_xml::metadata::configuration_reference_context;
+    let source = configuration_reference_context(source_root)?;
+    (configuration_reference_context(exported_root).as_ref() == Some(&source)).then_some(source)
+}
+
+fn native_fo_import_matches_export(
+    path: &str,
+    edited: &[u8],
+    exported: &[u8],
+    context: &ibcmd_xml::metadata::ConfigurationReferenceContext,
+) -> bool {
+    ibcmd_xml::metadata::normalize_functional_option_root_reference(path, edited, context)
+        .is_some_and(|expected| edited_source_matches_export(path, &expected, exported))
+}
+
 /// The loaded file exported back: the files of every object the load
 /// compiled (all of them for an external object) must be the tree's.
 fn verify_loaded(
@@ -545,6 +564,7 @@ fn verify_loaded(
         }
     };
     let dcs_context = std::sync::OnceLock::new();
+    let fo_context = std::sync::OnceLock::new();
     let mut differ = Vec::new();
     for path in tree.union(&back).filter(|path| in_scope(path)) {
         let same = match (tree.contains(path), back.contains(path)) {
@@ -568,6 +588,18 @@ fn verify_loaded(
                             .is_some_and(|context| {
                                 native_dcs_import_matches_export(path, &mine, &theirs, context)
                             }))
+                    || (path.split('/').next().is_some_and(|collection| {
+                        collection.eq_ignore_ascii_case("FunctionalOptions")
+                    }) && fo_context
+                        .get_or_init(|| {
+                            let source_root = read(&edited.join("Configuration.xml")).ok()?;
+                            let exported_root = read(&scratch.0.join("Configuration.xml")).ok()?;
+                            matching_fo_configuration_context(&source_root, &exported_root)
+                        })
+                        .as_ref()
+                        .is_some_and(|context| {
+                            native_fo_import_matches_export(path, &mine, &theirs, context)
+                        }))
                     || matches!(path.split('/').collect::<Vec<_>>().as_slice(), ["Roles", owner, "Ext", "Rights.xml"] if !owner.is_empty())
                         && ibcmd_metadata_blob::role_rights_writer::role_source_matches_export(
                             &mine,
@@ -1334,6 +1366,62 @@ mod tests {
             native.replace(">Заголовок<", ">Custom<").as_bytes(),
             context
         ));
+    }
+
+    #[test]
+    fn filesystem_fo_verification_binds_the_same_declared_root_identity() {
+        const PATH: &str = "FunctionalOptions/CovTemplate_FO.xml";
+        let source = std::str::from_utf8(include_bytes!(
+            "../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/combined/native/FunctionalOptions/CovTemplate_FO.xml"
+        )).unwrap().replace("<Content/>", "<Content><xr:Object>Configuration</xr:Object></Content>");
+        let root = std::str::from_utf8(include_bytes!(
+            "../tests/fixtures/file-infobase/empty-xml-8.3.27/Configuration.xml"
+        ))
+        .unwrap();
+        let ctx =
+            super::matching_fo_configuration_context(root.as_bytes(), root.as_bytes()).unwrap();
+        let expected = source.replace(
+            "<xr:Object>Configuration</xr:Object>",
+            "<xr:Object>Configuration.Конфигурация</xr:Object>",
+        );
+        assert!(super::native_fo_import_matches_export(
+            PATH,
+            source.as_bytes(),
+            expected.as_bytes(),
+            &ctx
+        ));
+        assert!(!super::native_fo_import_matches_export(
+            "CommonForms/CovTemplate_FO.xml",
+            source.as_bytes(),
+            expected.as_bytes(),
+            &ctx
+        ));
+        assert!(!super::native_fo_import_matches_export(
+            PATH,
+            source.as_bytes(),
+            expected.replace(".Конфигурация", ".Other").as_bytes(),
+            &ctx
+        ));
+        assert!(!super::native_fo_import_matches_export(
+            PATH,
+            expected.replace(".Конфигурация", ".Other").as_bytes(),
+            expected.as_bytes(),
+            &ctx
+        ));
+        let different_name = root.replace("<Name>Конфигурация</Name>", "<Name>Other</Name>");
+        assert!(
+            super::matching_fo_configuration_context(root.as_bytes(), different_name.as_bytes())
+                .is_none()
+        );
+        let uuid = ibcmd_metadata_model::metadata_model::root::configuration_facts(root.as_bytes())
+            .unwrap()
+            .uuid;
+        let different_uuid = root.replace(&uuid, "b472c1e8-4aab-4ce5-89cf-5b8d15b73dfa");
+        assert_ne!(root, different_uuid);
+        assert!(
+            super::matching_fo_configuration_context(root.as_bytes(), different_uuid.as_bytes())
+                .is_none()
+        );
     }
 
     use super::*;

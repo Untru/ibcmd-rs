@@ -33454,16 +33454,29 @@ fn functional_option_refs_prefer_nested_subsystem_reference() {
 
 #[test]
 fn functional_option_refs_use_canonical_configuration_and_owned_resource_names() {
+    for (fixture, dialect, name) in [
+        ("empty-xml-8.3.27", "2.20", "Конфигурация"),
+        ("empty-xml-8.5.1", "2.21", "Configuration"),
+    ] {
+        assert_functional_option_reference_names(fixture, dialect, name);
+    }
+}
+
+fn assert_functional_option_reference_names(fixture: &str, dialect: &str, name: &str) {
     use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
     use std::sync::Arc;
     let scaffold = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/file-infobase/empty-xml-8.3.27");
+        .join("../../tests/fixtures/file-infobase")
+        .join(fixture);
     let path = scaffold.join("Configuration.xml");
-    let xml = fs::read(&path).unwrap();
+    let xml = fs::read_to_string(&path)
+        .unwrap()
+        .replace("<Name>Конфигурация</Name>", &format!("<Name>{name}</Name>"))
+        .into_bytes();
     let facts = root::configuration_facts(&xml).unwrap();
     let compiler = DescriptorContext::with_files(
         &scaffold,
-        "2.20",
+        dialect,
         &[
             (path.clone(), Arc::new(xml.clone())),
             (
@@ -33485,7 +33498,10 @@ fn functional_option_refs_use_canonical_configuration_and_owned_resource_names()
         metadata_text_row_from_text(&root_id, root_row.trim_start_matches('\u{feff}').to_owned())
             .unwrap(),
     ];
-    assert!(parse_configuration_reference_text_for_row(&rows[0].text, &root_id).is_some());
+    let declared_name =
+        parse_configuration_reference_text_for_row(&rows[0].text, &root_id).unwrap();
+    assert_eq!(declared_name, name);
+    let expected_root = format!("Configuration.{declared_name}");
     let forms = BTreeMap::from([
         (
             form_catalog.to_owned(),
@@ -33532,7 +33548,7 @@ fn functional_option_refs_use_canonical_configuration_and_owned_resource_names()
             index[template].as_str()
         ],
         [
-            "Configuration",
+            expected_root.as_str(),
             "Catalog.Probe.Form.OwnedManaged",
             "Document.Probe.Form.OwnedManaged",
             "Catalog.Probe.Template.OwnedTemplate"

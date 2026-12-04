@@ -58,3 +58,50 @@ is included for the integrated command gate. No new platform executable
 was invoked. The next integrated sealed binary must still demonstrate the
 actual CLI own import/export of these generated profiles; the model tests
 alone are not a new full-database native parity result.
+
+## Remaining legacy CF read-back and first-apply paths
+
+The exact sealed own-only candidate `c05708d6714bbc826a99cc52fc42188c53a69921`,
+SHA-256 `4adf5ac096b5fd4d0136d32d68b79a0cebf69f3efab863a3470e9256d440fff4`,
+exported both frozen File compositions with FO XML byte-identical to the
+native digests above; the original images were unchanged. It refused an
+incorrect root alias without mutation. However the base-aware CF load's
+legacy read-back still used a separate index builder that overwrote the
+qualified root name with the bare internal key. Immutable own-only receipt
+`own-fo-root-reference-0fb424ad8ffb45b49f74786e60f3656b/manifest.json`,
+SHA-256 `349658e9e966a104a5f39af428a21a53d87f373bbe47bb016b39c5305e7ea76c`.
+
+An independent compact no-ExchangePlan source with a valid Boolean Constant,
+Catalog and FunctionalOption root reference reproduced a second remaining
+route: initial own import succeeds, but own apply refused `unbound functional
+option metadata target` in the bootstrap cache planner, on both profiles.
+Immutable own-only receipt `own-fo-minimal-file-9b8016ec668b455d99782cf9e61cc25a/manifest.json`,
+SHA-256 `ff83a3e2d7c40b2bf944ca4af4e4562fefaa2bb0c0e2f19a2e0878a38abcb141`.
+The exact legacy dump unit regression also failed: only `Configuration`
+was returned rather than `Configuration.Конфигурация`; unrelated owned
+Form/Template reference spelling was already correct.
+
+The remaining CF export index now derives the root alias from the actual
+stored Configuration envelope and declared name. The first publication
+planner calls the shared typed metadata-reference lookup, so the qualified
+root resolves to the same UUID as its historical bare spelling; the root
+remains the measured invisible target in the functional option inverse
+cache. The CF import read-back normalizes only the expected bare Content
+token, and only after both authored/exported `Configuration.xml` resolve
+to the same root UUID, declared name and XML dialect. It does not normalize
+the actual export or admit another root identity.
+
+- `cargo test --locked -p ibcmd-restructure-engine --test bootstrap functional_option_initial_content_is_bound_to_registered_metadata --no-default-features`:
+  pass on both profile branches, with new qualified root + Catalog Content
+  check and exact cache count (only Catalog visible).
+- `cargo test --locked -p ibcmd-dump --lib functional_option_refs_use_canonical_configuration_and_owned_resource_names --no-default-features`:
+  pass on the generated 2.20 Cyrillic- and 2.21 English-named roots, preserving
+  unrelated resource names.
+- The permanent root load test
+  `filesystem_fo_verification_binds_the_same_declared_root_identity` checks
+  no alias drift, unrelated path, changed output and changed root UUID/name.
+- Physical-adapter policy passed with unchanged baseline.
+
+The corrected compact actual File legacy/canonical/inverse controls still
+need the corresponding sealed integrated candidate. No native source I/O
+occurred in these follow-up tests.
