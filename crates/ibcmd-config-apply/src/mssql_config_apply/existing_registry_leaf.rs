@@ -5644,7 +5644,7 @@ mod tests {
                         } else {
                             "DefaultRecordForm"
                         }
-                    } else if kind == "AccumulationRegister" {
+                    } else if matches!(kind, "AccumulationRegister" | "AccountingRegister") {
                         if state == 2 {
                             "AuxiliaryListForm"
                         } else {
@@ -5818,6 +5818,65 @@ mod tests {
                 ACCUMULATION_FORM_COMPANIONS,
             )
         });
+    }
+
+    const ACCOUNTING_FORM_OWNERS: &[(&str, &str, &str)] = &[
+        (
+            "AccountingRegisters",
+            "AccountingRegister",
+            "CovTemplate_Bk",
+        ),
+        (
+            "AccountingRegisters",
+            "AccountingRegister",
+            "CovCorrespondence_true_Bk",
+        ),
+    ];
+    const ACCOUNTING_FORM_COMPANIONS: &[(&str, &str, &str)] = &[
+        ("ChartsOfAccounts", "ChartOfAccounts", "CovAccounts"),
+        ("Documents", "Document", "CovAccountingRecorder"),
+        (
+            "AccountingRegisters",
+            "AccountingRegister",
+            "CovDataLockControlMode_Automatic_Bk",
+        ),
+        (
+            "AccountingRegisters",
+            "AccountingRegister",
+            "CovEnableTotalsSplitting_true_Bk",
+        ),
+        (
+            "AccountingRegisters",
+            "AccountingRegister",
+            "CovIncludeHelpInContents_true_Bk",
+        ),
+        (
+            "AccountingRegisters",
+            "AccountingRegister",
+            "CovUseStandardCommands_false_Bk",
+        ),
+    ];
+
+    #[test]
+    fn owned_accounting_register_managed_forms_bind_initial_and_existing_sql_plans() {
+        exercise_owned_managed_form(|profile, state| {
+            reference_form_stage_with_companions(
+                profile,
+                state,
+                false,
+                ACCOUNTING_FORM_OWNERS,
+                ACCOUNTING_FORM_COMPANIONS,
+            )
+        });
+    }
+
+    #[test]
+    fn owned_accounting_register_managed_forms_refuse_roles_and_unrelated_member_groups() {
+        exercise_register_form_refusals(
+            ACCOUNTING_FORM_OWNERS,
+            ACCOUNTING_FORM_COMPANIONS,
+            "Resource",
+        );
     }
 
     #[test]

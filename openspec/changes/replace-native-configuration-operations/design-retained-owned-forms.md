@@ -152,3 +152,13 @@ stored positions). Its existing typed recorder/member/totals relations
 and balance/turnover service ownership stay unchanged. The compact source
 keeps the public recorder's complete declared five-register scope; only
 the target register's Form group and Form body/descriptor may change.
+
+### Specialized AccountingRegister owner
+
+Bind the accounting register's own six stored classes and semantic
+Dimension/Resource/Attribute/Form/Template/Command order. Its existing
+typed one-balance-resource, recorder and chart planner remains unchanged;
+the separate Form cohort must not masquerade as an inline resource.
+Prove both correspondence variants in the public recorder's complete
+declared scope without altering accounting movements, indexes or type
+services. No unmeasured list-role is synthesized.

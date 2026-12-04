@@ -4,8 +4,9 @@
 
 use super::super::{DescriptorContext, types::object_uuid, xml::Element};
 use super::{
-    ACCUM_ATTRIBUTES, ACCUM_COMMANDS, ACCUM_DIMENSIONS, ACCUM_FORMS, ACCUM_RESOURCES,
-    IR_ATTRIBUTES, IR_COMMANDS, IR_DIMENSIONS, IR_FORMS, IR_RESOURCES, TEMPLATES,
+    ACCOUNTING_ATTRIBUTES, ACCOUNTING_COMMANDS, ACCOUNTING_DIMENSIONS, ACCOUNTING_FORMS,
+    ACCOUNTING_RESOURCES, ACCUM_ATTRIBUTES, ACCUM_COMMANDS, ACCUM_DIMENSIONS, ACCUM_FORMS,
+    ACCUM_RESOURCES, IR_ATTRIBUTES, IR_COMMANDS, IR_DIMENSIONS, IR_FORMS, IR_RESOURCES, TEMPLATES,
     parts::collection,
 };
 use anyhow::{Context, Result, ensure};
@@ -18,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const INFORMATION: &str = ibcmd_schema::metadata_storage_facts::INFORMATION_REGISTER_KIND;
 const ACCUMULATION: &str = ibcmd_schema::accumulation_register::KIND;
+const ACCOUNTING: &str = ibcmd_schema::accounting_register::KIND;
 #[derive(Clone, Copy)]
 struct GroupSpec {
     class: &'static str,
@@ -90,10 +92,31 @@ const ACCUMULATION_LAYOUT: Layout = Layout {
     form_class: ACCUM_FORMS,
     references: &["DefaultListForm", "AuxiliaryListForm"],
 };
+const ACCOUNTING_LAYOUT: Layout = Layout {
+    stored: &[
+        inline(ACCOUNTING_DIMENSIONS, "Dimension"),
+        separate(TEMPLATES, TEMPLATE_KIND),
+        inline(ACCOUNTING_RESOURCES, "Resource"),
+        inline(ACCOUNTING_COMMANDS, "Command"),
+        inline(ACCOUNTING_ATTRIBUTES, "Attribute"),
+        separate(ACCOUNTING_FORMS, FORM_KIND),
+    ],
+    registry: &[
+        ACCOUNTING_DIMENSIONS,
+        ACCOUNTING_RESOURCES,
+        ACCOUNTING_ATTRIBUTES,
+        ACCOUNTING_FORMS,
+        TEMPLATES,
+        ACCOUNTING_COMMANDS,
+    ],
+    form_class: ACCOUNTING_FORMS,
+    references: &["DefaultListForm", "AuxiliaryListForm"],
+};
 fn layout(kind: &str) -> Option<&'static Layout> {
     match kind {
         INFORMATION => Some(&INFORMATION_LAYOUT),
         ACCUMULATION => Some(&ACCUMULATION_LAYOUT),
+        ACCOUNTING => Some(&ACCOUNTING_LAYOUT),
         _ => None,
     }
 }

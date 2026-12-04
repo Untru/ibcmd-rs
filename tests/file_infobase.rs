@@ -6331,6 +6331,48 @@ fn existing_file_owned_accumulation_register_managed_forms_on_both_exact_profile
     );
 }
 
+#[test]
+fn existing_file_owned_accounting_register_managed_forms_on_both_exact_profiles() {
+    existing_file_specialty_nil_form_owners(
+        &[
+            (
+                "AccountingRegisters",
+                "AccountingRegister",
+                "CovTemplate_Bk",
+            ),
+            (
+                "AccountingRegisters",
+                "AccountingRegister",
+                "CovCorrespondence_true_Bk",
+            ),
+        ],
+        &[
+            ("ChartsOfAccounts", "ChartOfAccounts", "CovAccounts"),
+            ("Documents", "Document", "CovAccountingRecorder"),
+            (
+                "AccountingRegisters",
+                "AccountingRegister",
+                "CovDataLockControlMode_Automatic_Bk",
+            ),
+            (
+                "AccountingRegisters",
+                "AccountingRegister",
+                "CovEnableTotalsSplitting_true_Bk",
+            ),
+            (
+                "AccountingRegisters",
+                "AccountingRegister",
+                "CovIncludeHelpInContents_true_Bk",
+            ),
+            (
+                "AccountingRegisters",
+                "AccountingRegister",
+                "CovUseStandardCommands_false_Bk",
+            ),
+        ],
+    );
+}
+
 fn existing_file_specialty_nil_form_owners(
     families: &[(&str, &str, &str)],
     companions: &[(&str, &str, &str)],

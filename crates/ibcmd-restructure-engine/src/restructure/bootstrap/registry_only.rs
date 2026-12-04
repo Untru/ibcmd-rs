@@ -674,11 +674,14 @@ pub(super) fn verify(
             .transpose()?;
         let accounting_register = (candidate.kind == super::accounting_registers::KIND)
             .then(|| {
+                let forms =
+                    bound_register_forms(&candidate.kind, &header.uuid, &candidate.tree, owned)?;
                 super::accounting_registers::decode(
                     &candidate.xml,
                     header.clone(),
                     object_names(&candidate.kind, &candidate.tree)?,
                     &compiler,
+                    &forms.identities,
                 )
             })
             .transpose()?;

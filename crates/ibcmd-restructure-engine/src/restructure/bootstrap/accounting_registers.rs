@@ -72,6 +72,7 @@ pub(super) fn decode(
     mut header: Header,
     names: ObjectNames,
     compiler: &DescriptorContext,
+    form_ids: &[String],
 ) -> Result<AccountingRegister> {
     ensure!(
         names.uuid == header.uuid && names.type_definition.is_none(),
@@ -103,12 +104,12 @@ pub(super) fn decode(
             && props.child_text("FullTextSearch") == Some(l::NO_FULL_TEXT),
         "unmeasured accounting register adjustment or full-text service"
     );
-    for property in ["DefaultListForm", "AuxiliaryListForm"] {
-        ensure!(
-            props.child_text(property).is_some_and(str::is_empty),
-            "unmeasured accounting register form consequence"
-        );
-    }
+    use ibcmd_metadata_model::metadata_model::registers::owned_forms as register_forms;
+    use ibcmd_restructure::service_cache::FORM_KIND;
+    ensure!(
+        register_forms::references_empty(KIND, props)?,
+        "unmeasured accounting register form consequence"
+    );
     let account_chart = compiler
         .index
         .uuid_of(
@@ -162,7 +163,25 @@ pub(super) fn decode(
     let children = owner
         .child("ChildObjects")
         .context("missing accounting register children")?;
-    let [child] = children.children.as_slice() else {
+    let mut forms = Vec::new();
+    let mut inline = Vec::new();
+    for child in &children.children {
+        if child.name == FORM_KIND {
+            forms.push(register_forms::source_member_identity(
+                KIND,
+                &header.name,
+                child,
+                compiler,
+            )?);
+        } else {
+            inline.push(child);
+        }
+    }
+    ensure!(
+        forms == form_ids,
+        "accounting register Form declarations differ from the separately bound cohort"
+    );
+    let [child] = inline.as_slice() else {
         anyhow::bail!("unmeasured accounting register member inventory")
     };
     ensure!(
@@ -323,8 +342,9 @@ impl AccountingRegister {
         &self,
         classes: &mut Vec<String>,
         configuration: &str,
+        owned: &super::owned_forms::InitialOwnedForms,
     ) -> Result<Vec<NewRecord>> {
-        Ok(vec![
+        let mut records = vec![
             NewRecord {
                 uuid: self.header.uuid.clone(),
                 parent: configuration.into(),
@@ -344,7 +364,9 @@ impl AccountingRegister {
                 synonyms: super::escaped_synonyms(self.resource.synonym.clone()),
                 flags: (0, 0),
             },
-        ])
+        ];
+        records.extend(owned.records_for_parent(&self.header.uuid, classes)?);
+        Ok(records)
     }
     pub(super) fn allocate(&self, running: &mut Running, common: &CommonAttributes) -> Result<()> {
         for field in common.applying(&self.header.uuid) {
