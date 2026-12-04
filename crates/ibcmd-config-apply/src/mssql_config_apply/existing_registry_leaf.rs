@@ -1594,6 +1594,7 @@ mod tests {
         profile: BootstrapProfile,
         predefined: bool,
         edited: bool,
+        enabled: bool,
     ) -> BTreeMap<String, Vec<u8>> {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
@@ -1612,6 +1613,9 @@ mod tests {
                 "<Predefined>true</Predefined>",
                 "<Predefined>false</Predefined>",
             );
+        }
+        if !enabled {
+            xml = xml.replace("<Use>true</Use>", "<Use>false</Use>");
         }
         if edited {
             xml = xml
@@ -1673,11 +1677,17 @@ mod tests {
         use crate::restructure::extensions::ExtensionInputs;
         use ibcmd_restructure::{initial::InitialValue as V, scheduled_jobs::JobLayout};
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-            for (before, after) in [(true, true), (true, false), (false, true), (false, false)] {
+            for (before, after, disabled_seed) in [
+                (true, true, false),
+                (true, false, false),
+                (false, true, false),
+                (false, false, false),
+                (false, true, true),
+            ] {
                 let (source, added, removed) = transition_packed(
                     profile,
-                    scheduled_job_stage(profile, before, false),
-                    scheduled_job_stage(profile, after, true),
+                    scheduled_job_stage(profile, before, false, true),
+                    scheduled_job_stage(profile, after, true, !disabled_seed),
                 );
                 assert!(added.is_empty() && removed.is_empty());
                 let verdict = check_change(&source, profile).unwrap();
@@ -1714,8 +1724,8 @@ mod tests {
                 } else {
                     let (other, _, _) = transition_packed(
                         profile,
-                        scheduled_job_stage(profile, true, false),
-                        scheduled_job_stage(profile, true, true),
+                        scheduled_job_stage(profile, true, false, true),
+                        scheduled_job_stage(profile, true, true, true),
                     );
                     generated_defaults =
                         jobs::prove(&other, profile, &check_change(&other, profile).unwrap())
@@ -1740,6 +1750,7 @@ mod tests {
                 let mut ordinary = custom.clone();
                 ordinary[table.column(JobLayout::PREDEFINED).unwrap()] = V::Boolean(false);
                 ordinary[table.column(JobLayout::ID).unwrap()] = V::Binary16([0x55; 16]);
+                ordinary[table.column("Use").unwrap()] = V::Boolean(true);
                 let mut rows = vec![ordinary.clone()];
                 if before {
                     rows.push(custom.clone());
@@ -1793,6 +1804,12 @@ mod tests {
                 assert_eq!(transition.changed(), before != after);
                 assert!(transition.after.contains(&ordinary));
                 assert_eq!(transition.after.len(), 1 + usize::from(after));
+                if disabled_seed {
+                    let use_column = table.column("Use").unwrap();
+                    let seed = transition.seed.as_ref().unwrap();
+                    assert_eq!(seed.rows()[0][use_column], V::Boolean(false));
+                    assert_eq!(ordinary[use_column], V::Boolean(true));
+                }
                 if before && after {
                     assert!(transition.after.contains(&custom));
                 }

@@ -4948,26 +4948,42 @@ fn retained_scheduled_job_lifecycle(xml_overlay: bool) {
         write_stage(&off);
         ok(&cli("apply", None));
         same_rows(std::slice::from_ref(&ordinary));
-        write_stage(&changed);
-        ok(&cli("apply", None));
-        let actual = read_rows();
-        assert_eq!(actual.len(), 2);
-        assert!(actual.contains(&ordinary));
-        let seeded = actual
-            .iter()
-            .find(|row| row[column(JobLayout::PREDEFINED)] == Cell::Bool(true))
-            .unwrap();
-        assert_ne!(seeded[column(JobLayout::ID)], custom[column(JobLayout::ID)]);
-        assert_eq!(
-            seeded[column("Description")],
-            Cell::String("Metadata description".into())
-        );
-        assert_eq!(
-            seeded[column("JobKey")],
-            Cell::String("metadata-key".into())
-        );
-        assert_eq!(seeded[column("RestartCount")], Cell::Number("9".into()));
-        assert_eq!(seeded[column("RestartPeriod")], Cell::Number("50".into()));
+        let disabled = changed.replace("<Use>true</Use>", "<Use>false</Use>");
+        assert_ne!(disabled, changed);
+        assert_eq!(ordinary[column("Use")], Cell::Bool(true));
+        for (stage, enabled) in [(&changed, true), (&disabled, false)] {
+            write_stage(stage);
+            ok(&cli("apply", None));
+            let actual = read_rows();
+            assert_eq!(actual.len(), 2);
+            assert!(actual.contains(&ordinary));
+            let seeded = actual
+                .iter()
+                .find(|row| row[column(JobLayout::PREDEFINED)] == Cell::Bool(true))
+                .unwrap();
+            assert_ne!(seeded[column(JobLayout::ID)], custom[column(JobLayout::ID)]);
+            assert_eq!(
+                seeded[column("Description")],
+                Cell::String("Metadata description".into())
+            );
+            assert_eq!(
+                seeded[column("JobKey")],
+                Cell::String("metadata-key".into())
+            );
+            assert_eq!(seeded[column("RestartCount")], Cell::Number("9".into()));
+            assert_eq!(seeded[column("RestartPeriod")], Cell::Number("50".into()));
+            assert_eq!(seeded[column("Use")], Cell::Bool(enabled));
+            if enabled {
+                write_stage(&off);
+                ok(&cli("apply", None));
+                same_rows(std::slice::from_ref(&ordinary));
+                let unmeasured = off.replace("<Use>true</Use>", "<Use>false</Use>");
+                write_stage(&unmeasured);
+                let physical = fs::read(base.join("1Cv8.1CD")).unwrap();
+                assert!(!cli("apply", None).status.success());
+                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), physical);
+            }
+        }
         let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
         ok(&cli("apply", None));
         assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
@@ -4977,6 +4993,7 @@ fn retained_scheduled_job_lifecycle(xml_overlay: bool) {
         assert!(
             final_xml.contains("<Description>Metadata description</Description>")
                 && final_xml.contains("<Predefined>true</Predefined>")
+                && final_xml.contains("<Use>false</Use>")
         );
     }
     assert_eq!(Sha256::digest(fs::read(binary).unwrap()), binary_hash);

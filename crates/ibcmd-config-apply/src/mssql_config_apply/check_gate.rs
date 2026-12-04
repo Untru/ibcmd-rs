@@ -407,6 +407,21 @@ mod tests {
         assert!(
             RegistryReasonProof::from_fingerprint([1; 32], vec![unknown], runtime_reason).is_err()
         );
+        let mut disable = make(&first, "Use", "false");
+        disable.op = Some(ChangeOp::Modified {
+            old: "true".into(),
+            new: "false".into(),
+        });
+        let mut activate = make(&first, "Predefined", "true");
+        activate.op = Some(ChangeOp::Modified {
+            old: "false".into(),
+            new: "true".into(),
+        });
+        use crate::portable::scheduled_jobs::runtime_reasons;
+        assert!(!runtime_reasons(std::slice::from_ref(&disable)));
+        assert!(runtime_reasons(&[disable.clone(), activate.clone()]));
+        activate.file_name = second.clone();
+        assert!(!runtime_reasons(&[disable, activate]));
         let mut typed = make(&first, "Type", "new");
         typed.kind = "SessionParameter".into();
         typed.rule = RuleId::PropertyNotCovered;

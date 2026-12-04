@@ -159,6 +159,102 @@ fn retained_scheduled_job_descriptor_projection_binds_existing_registry() {
 }
 
 #[test]
+fn retained_scheduled_job_ordinary_to_disabled_predefined_binds_measured_pair() {
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict, serialize_row},
+        initial::InitialValue,
+        scheduled_jobs::JobLayout,
+        service_cache::rows,
+    };
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        ExistingRootRegistryInput, RootLeafService, project_existing_root_registry,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let before = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                scheduled_jobs: Some(Mode::Ordinary),
+                ..Default::default()
+            },
+        );
+        let old = plan(
+            &before,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        let owner = descriptor_names(&before, "ScheduledJob").remove(0);
+        let registry = &old
+            .params
+            .iter()
+            .find(|row| row.name == rows::REGISTRY)
+            .unwrap()
+            .bytes;
+        let mut tree = parse_row_strict(&inflate(&before.staged_rows[&owner]).unwrap()).unwrap();
+        let fields = tree.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        assert_eq!(
+            (fields[4].as_atom(), fields[5].as_atom()),
+            (Some("1"), Some("0"))
+        );
+        fields[4] = Brace::num(0);
+        let mut unmeasured = before.clone();
+        unmeasured
+            .staged_rows
+            .insert(owner.clone(), deflate(&serialize_row(&tree)).unwrap());
+        regenerate_versions(&mut unmeasured);
+        assert!(
+            project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &before.staged_rows,
+                effective: &unmeasured.staged_rows,
+                registry,
+                profile
+            })
+            .is_err()
+        );
+        tree.as_list_mut().unwrap()[1].as_list_mut().unwrap()[5] = Brace::num(1);
+        let mut after = before.clone();
+        after
+            .staged_rows
+            .insert(owner.clone(), deflate(&serialize_row(&tree)).unwrap());
+        regenerate_versions(&mut after);
+        let projection = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &before.staged_rows,
+            effective: &after.staged_rows,
+            registry,
+            profile,
+        })
+        .unwrap();
+        let [change] = projection.modified.as_slice() else {
+            panic!("one retained job")
+        };
+        let RootLeafService::ScheduledJobRuntime { defaults } = &change.after.service else {
+            panic!("typed retained job")
+        };
+        let number = old.names.number_of(&owner, JobLayout::TABLE_KIND).unwrap();
+        let definition = old
+            .created_tables
+            .iter()
+            .find(|table| table.name == format!("_{}{number}", JobLayout::TABLE_KIND))
+            .unwrap();
+        let seed = defaults
+            .records(definition, Uuid::new_v4())
+            .unwrap()
+            .unwrap();
+        let use_column = seed
+            .columns()
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case("_Use"))
+            .unwrap();
+        assert_eq!(seed.rows()[0][use_column], InitialValue::Boolean(false));
+    }
+}
+
+#[test]
 fn scheduled_job_initial_publication_allocates_tables_and_predefined_seeds() {
     use ibcmd_restructure::{brace::NIL_UUID, scheduled_jobs::table_entry};
     let mut failures = Vec::new();

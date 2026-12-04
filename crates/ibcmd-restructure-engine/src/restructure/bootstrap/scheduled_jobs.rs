@@ -164,6 +164,23 @@ pub(super) fn require_retained_defaults_only(before: &Brace, after: &Brace) -> R
         .and_then(|items| items.get_mut(L::PAYLOAD))
         .and_then(Brace::as_list_mut)
         .context("effective ScheduledJob payload absent")?;
+    // Both exact historical profiles instantiate the new disabled
+    // predefined job while changing Use true→false and Predefined
+    // false→true together. No retained existing instance's Use may be
+    // rewritten on the strength of this seed-only observation.
+    let measured_disable = old_fields.get(L::PREDEFINED).and_then(Brace::as_atom)
+        == Some(L::STORED_FALSE)
+        && new_fields.get(L::PREDEFINED).and_then(Brace::as_atom) == Some(L::STORED_TRUE)
+        && old_fields.get(L::USE).and_then(Brace::as_atom) == Some(L::STORED_TRUE)
+        && new_fields.get(L::USE).and_then(Brace::as_atom) == Some(L::STORED_FALSE);
+    if measured_disable {
+        *new_fields
+            .get_mut(L::USE)
+            .context("effective ScheduledJob Use absent")? = old_fields
+            .get(L::USE)
+            .context("active ScheduledJob Use absent")?
+            .clone();
+    }
     for slot in L::MUTABLE_DEFAULTS {
         *new_fields
             .get_mut(*slot)

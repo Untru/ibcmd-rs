@@ -269,6 +269,10 @@ pub(super) fn bind(
     offset: Option<i64>,
     reasons: Vec<crate::apply_check::Reason>,
 ) -> Result<BoundRuntime> {
+    ensure!(
+        jobs::runtime_reasons(&reasons),
+        "ScheduledJob Use change lacks its measured paired Predefined transition"
+    );
     let reasons = super::check_gate::RegistryReasonProof::verified(
         source,
         proof_source,

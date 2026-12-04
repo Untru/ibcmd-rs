@@ -11,7 +11,7 @@ use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     initial::{InitialDateTime, InitialTableRows, InitialValue, reference_storage_bytes},
     names::DbNames,
-    scheduled_jobs::{JobLayout, default_activation_payload, table_entry},
+    scheduled_jobs::{DescriptorLayout, JobLayout, default_activation_payload, table_entry},
     schema::{DbSchema, PhysicalTable, TableView, physical_tables},
     service_cache::{DB_NAMES, DB_NAMES_EXTENSION_PREFIX, SCHEDULED_JOB_KIND, configuration_rows},
 };
@@ -26,8 +26,7 @@ use crate::snapshot::ConfigurationSnapshot;
 pub(crate) fn candidate(verdict: &Verdict) -> bool {
     !verdict.incomplete
         && verdict.needs_restructuring
-        && !verdict.reasons.is_empty()
-        && verdict.reasons.iter().all(runtime_reason)
+        && runtime_reasons(&verdict.reasons)
         && verdict.stats.unreadable == 0
         && verdict.stats.format_upgrades == 0
         && verdict.stats.eds_service_changes == 0
@@ -43,14 +42,47 @@ pub(crate) fn candidate(verdict: &Verdict) -> bool {
 /// Only the measured typed property path, not a generic data-class reason.
 /// The raw descriptor and complete runtime proof remain a separate obligation.
 pub(crate) fn runtime_reason(reason: &Reason) -> bool {
-    use ibcmd_restructure::scheduled_jobs::DescriptorLayout;
     let path = reason.path_names();
     reason.class == ReasonClass::Data
         && reason.rule == RuleId::ScheduledJobStored
         && reason.kind == SCHEDULED_JOB_KIND
         && matches!(reason.op, Some(ChangeOp::Modified { .. }))
         && reason.path.iter().all(|segment| segment.label.is_none())
-        && matches!(path.as_slice(),[DescriptorLayout::PROPERTY_ROOT,property] if DescriptorLayout::MUTABLE_PROPERTY_NAMES.contains(property))
+        && (matches!(path.as_slice(),[DescriptorLayout::PROPERTY_ROOT,property] if DescriptorLayout::MUTABLE_PROPERTY_NAMES.contains(property))
+            || disabled_use_reason(reason))
+}
+
+fn property_transition(reason: &Reason, property: &str, old: &str, new: &str) -> bool {
+    reason.path_names() == [DescriptorLayout::PROPERTY_ROOT, property]
+        && matches!(&reason.op,Some(ChangeOp::Modified{old:before,new:after}) if before==old && after==new)
+}
+
+fn disabled_use_reason(reason: &Reason) -> bool {
+    property_transition(
+        reason,
+        DescriptorLayout::USE_PROPERTY,
+        DescriptorLayout::XML_TRUE,
+        DescriptorLayout::XML_FALSE,
+    )
+}
+
+pub(crate) fn runtime_reasons(reasons: &[Reason]) -> bool {
+    !reasons.is_empty()
+        && reasons.iter().all(runtime_reason)
+        && reasons
+            .iter()
+            .filter(|reason| disabled_use_reason(reason))
+            .all(|use_reason| {
+                reasons.iter().any(|reason| {
+                    reason.file_name.eq_ignore_ascii_case(&use_reason.file_name)
+                        && property_transition(
+                            reason,
+                            DescriptorLayout::PREDEFINED_PROPERTY,
+                            DescriptorLayout::XML_FALSE,
+                            DescriptorLayout::XML_TRUE,
+                        )
+                })
+            })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

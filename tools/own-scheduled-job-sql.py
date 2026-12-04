@@ -86,8 +86,15 @@ def binary(value):
 
 
 def predefined(row):
-    flag = fields(row)['_predefined']
-    return flag is True if isinstance(flag, bool) else binary(flag) == b'\x01'
+    return bool_value(fields(row)['_predefined'])
+
+
+def bool_value(flag):
+    if isinstance(flag, bool):
+        return flag
+    value = binary(flag)
+    require(value in (b'\x00', b'\x01'), 'unexpected SQL binary boolean')
+    return value == b'\x01'
 
 
 def numeric(value):
@@ -146,6 +153,13 @@ def case_type(own):
                       '--db-path=' + str(folder), '--platform=' + self.profile,
                       '--data=' + str(self.run / 'seed-export-data'), target], own=True)
             require(sha(copy) == sha(original) == identity and (target / JOB).is_file(), 'seed export changed donor or lost job')
+            if self.args.combined_disable:
+                # First publication seeds an enabled instance. The later
+                # ordinary→disabled-predefined source pair is independent;
+                # the frozen donor and all other source files stay immutable.
+                descriptor=target/JOB
+                descriptor.write_bytes(field_replace(descriptor.read_bytes(),'Use','true'))
+                (target/'ConfigDumpInfo.xml').unlink(missing_ok=True)
             return target
 
         def tree(self, folder):
@@ -221,7 +235,7 @@ def case_type(own):
             require(delta['catalog_equal'] and delta['tables_changed'] == [table], 'runtime setup changed unrelated state')
             return prepared
 
-        def make_source(self, baseline, label, edited, on):
+        def make_source(self, baseline, label, edited, on, enabled=None):
             target = self.run / (label + '-source')
             shutil.copytree(baseline, target)
             index = target / 'ConfigDumpInfo.xml'
@@ -234,6 +248,8 @@ def case_type(own):
                                     ('RestartCountOnFailure', '9'), ('RestartIntervalOnFailure', '50')]:
                     xml = field_replace(xml, name, value)
             xml = field_replace(xml, 'Predefined', 'true' if on else 'false')
+            if enabled is not None:
+                xml=field_replace(xml,'Use','true' if enabled else 'false')
             path.write_bytes(xml)
             return target
 
@@ -311,7 +327,10 @@ def case_type(own):
             db = self.own_db
             seed = self.seed()
             self.create(db)
-            self.config('own-create', db, 'create', '--create-database', '--locale=en_US')
+            # Custody pre-creates the transport database, with explicit F
+            # files for MSSQL. Do not permit the initializer to silently
+            # fall back to the server-default data/log volume if it vanishes.
+            self.config('own-create', db, 'create', '--locale=en_US')
             self.import_source('baseline-import', seed)
             self.apply('baseline-apply', self.capture('baseline-staged'))
             baseline = self.capture('baseline')
@@ -322,8 +341,10 @@ def case_type(own):
             current = self.customize(baseline)
             custom_rows = sorted(map(sql.canonical, rows(current)[1]))
             self.receipt['lifecycle'] = []
+            self.receipt['combined_disable'] = self.args.combined_disable
             for label, edit, on in [('defaults', True, True), ('off', True, False), ('on', True, True), ('inverse-defaults', False, True)]:
-                target = self.make_source(source, label, edit, on)
+                enabled = label not in ('on','inverse-defaults') if self.args.combined_disable else None
+                target = self.make_source(source, label, edit, on, enabled)
                 expected = self.tree(target)
                 require({name for name in original.keys() | expected.keys() if original.get(name) != expected.get(name)} <= {JOB}, 'source edit changed unrelated paths')
                 self.import_source(label + '-import', target)
@@ -352,6 +373,8 @@ def case_type(own):
                             binary(value['_metadataid']) == binary(fields(self.initial)['_metadataid']) and
                             binary(value['_activationcondition']) == binary(fields(self.initial)['_activationcondition']),
                             'predefined seed does not bind the exact effective defaults')
+                    if self.args.combined_disable:
+                        require(not bool_value(value['_use']) and bool_value(fields(self.ordinary)['_use']), 'combined disable changed existing ordinary Use or seeded enabled instance')
                     self.new_runtime = sorted(map(sql.canonical, actual))
                 else:
                     require(sorted(map(sql.canonical, actual)) == self.new_runtime, 'inverse metadata defaults changed runtime values')
@@ -365,7 +388,10 @@ def case_type(own):
                 self.receipt['lifecycle'].append({'stage': label, 'delta': delta, 'runtime_rows': len(actual), 'source_exact': True, 'repeat_exact': True})
                 self.record()
                 current = repeat
-            require(self.tree(self.run / 'inverse-defaults-export') == original, 'inverse source differs')
+            expected_inverse=dict(original)
+            if self.args.combined_disable:
+                expected_inverse[JOB]=hashlib.sha256(field_replace((source/JOB).read_bytes(),'Use','false')).hexdigest()
+            require(self.tree(self.run / 'inverse-defaults-export') == expected_inverse, 'inverse source differs')
             frozen(self.profile)
             self.receipt['success'] = True
             self.record()
@@ -381,6 +407,7 @@ def main():
     parser.add_argument('--commit', required=True)
     parser.add_argument('--backend', required=True, choices=('mssql', 'postgres'))
     parser.add_argument('--profile', required=True, choices=PROFILES)
+    parser.add_argument('--combined-disable', action='store_true', help='test measured Use true->false with Predefined false->true; inverse only metadata defaults')
     parser.add_argument('--sqlcmd', type=Path, default=shutil.which('sqlcmd'))
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
@@ -417,7 +444,7 @@ def main():
     root.mkdir()
     print(root, flush=True)
     index = {'native_invocations': 0, 'build_info': build, 'binary_sha256': args.binary_sha256.lower(),
-             'script_sha256': sha(Path(__file__)), 'backend': args.backend, 'profile': args.profile, 'complete': False}
+             'script_sha256': sha(Path(__file__)), 'backend': args.backend, 'profile': args.profile, 'combined_disable': args.combined_disable, 'complete': False}
     sql.save(root / 'manifest.json', index)
     case = case_type(own)(args, root, args.backend, args.profile)
     try:

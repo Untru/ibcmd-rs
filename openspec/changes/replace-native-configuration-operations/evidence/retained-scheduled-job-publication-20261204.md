@@ -16,7 +16,7 @@ their artifacts are not modified or regenerated.
 * Closed active/effective root descriptor graph, exact AST recompile, exact
   registered header of every retained ScheduledJob owner, and the exact five
   mutable metadata-default slots (Description, Key, Predefined, restart count
-  and interval). MethodName, Use, job membership and mixed lifecycles remain
+  and interval). MethodName, isolated Use, job membership and mixed lifecycles remain
   separate, unadmitted transitions.
 * Active DBNames owner allocation, exact declared DBSchema relation definition,
   complete physical numbered job-table census, exact typed complete runtime
@@ -153,6 +153,18 @@ unknown reasons cannot be granted even by a caller predicate. Scoped
 `cargo clippy --locked -p ibcmd-config-apply --all-targets -- -D warnings`
 passed.
 
+The sealed `a8adb72ca6ef13794003417597cfbf2a21abb905` candidate
+(`dirty=false`, SHA-256
+`cbe9d7c67d688a921e4ee25f036c2ea973a6e6bd8d3fe1627f2e95f1a4004d52`)
+advanced the real MSSQL27 valid rehearsal past the metadata/runtime gate.
+It then hit the separately known duplicated selected-guard temp relation
+`#ibcmd817_snapshot_Config` (SQL Server 2714) on this isolated worktree,
+which predates the integrated guard namespace correction. This failed
+rehearsal preserved the entire staged database and catalog exactly. The
+three malformed preimages again refused distinctly, and the owned DB was
+dropped, absence verified. Matrix receipt SHA-256:
+`caac2e341006e13a5156a267b42554cb6629165d46bd22cf30fc3de3f8177db4`.
+
 ## Real PostgreSQL exact recovery (both exact profiles)
 
 The sealed `63f646e` own binary and the own-only SQL custody runner completed
@@ -180,3 +192,50 @@ with 2/1/2/2 runtime rows and three directed negative controls per profile.
 
 These are own-runtime and own-source SQL proofs on generated fixtures,
 not additional native observations on customized 8.5 SQL runtime data.
+
+## Measured ordinary to disabled predefined pair
+
+Read-only audit of `ordinary-to-disabled-predefined` in the immutable native
+ScheduledJob matrix (`27cb23fc61f506340d81b507c3046d271edb9f008228a28fdb9aed244c8c190e`)
+reveals exactly the same pair in both profile source transitions: `Use`
+true→false and `Predefined` false→true together. The existing first-instance
+writer binds the new disabled row to the effective descriptor. The raw AST
+projection admits only this paired Use direction, and the typed checker must
+find the companion Predefined reason on **the same owner UUID** with the
+exact direction. Existing ordinary runtime rows, including their Use flags,
+are not rewritten; only the new instance is seeded disabled.
+
+The frozen physical before/postimage row census confirms, independently of
+the XML, `_ScheduledJobs53` **0→1** on each profile; that one native instance
+has `Predefined=true` and `Use=false`. There was no pre-existing ordinary row
+in these two native controls; the own generated runtime-row test additionally
+challenges preservation of an existing enabled ordinary instance.
+
+| Profile | Frozen before-row census SHA-256 | Frozen applied-row census SHA-256 |
+| --- | --- | --- |
+| 8.3.27.2214 | `41bb69aed0830e975863ba0a7f50059d72e7ea5b4f9557b331d57a0e300e99e1` | `bb9f8059bc2c2d795a809a677b82d10fee364d32f1114060d7a450fdc59b8acc` |
+| 8.5.1.1529 | `379c88ddea6dfd09e0dcf132633225b144c232cd259b402514ca1e3a63011aff` | `f194d5ccd935e1044893d3ea71b33069127aec15218ece42098573078afdd12b` |
+
+RED on `a8adb72ca` with the new engine regression:
+`retained_scheduled_job_ordinary_to_disabled_predefined_binds_measured_pair`
+failed exactly with `retained ScheduledJob changes a field outside the measured
+defaults`. An isolated Use true→false edit remains refused. The historical
+`docs/apply/evidence/restructuring-check/validation.md` records an actual native
+Use false→true metadata change in the old BSP batch, but no complete before/
+after ScheduledJob runtime-row census. The old lab artifact path documented by
+its script is unavailable. The immutable customized File27 runtime control
+contains description/key, retry and predefined-off transitions, not isolated
+Use. An isolated Use transition with existing runtime instances therefore
+still needs its actual semantic evidence; the paired seed case is not a
+claim about whether native would modify existing instance Use.
+
+After the correction the narrow bootstrap suite passes 6/6, and the
+config-apply ScheduledJob suite passes 2/2 (ten runtime cases across the
+two exact profiles, including the disabled seed and unchanged ordinary Use;
+the gate refuses a missing or different-owner companion reason). Scoped
+Clippy for both crates and all targets passes. The own SQL custody runner
+has a separate opt-in combined case and an explicit no-fallback initializer:
+it initializes the pre-created transport database without permitting default
+server data/log placement. Reviewed custody creates and inspects both MSSQL
+files under the exact owned F-volume directory. This is required when the
+instance's default D-volume is below the reserve.

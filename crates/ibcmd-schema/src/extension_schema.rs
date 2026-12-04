@@ -6,13 +6,15 @@ pub struct ExtensionScheduledJobsLayout;
 
 /// Stored ScheduledJob descriptor's version-2 payload. These slots are the
 /// independently measured defaults that are mutable without changing the
-/// retained job identity or the unmeasured MethodName/Use transition.
+/// retained job identity. The measured ordinary→disabled-predefined pair
+/// additionally changes Use in one direction, not an isolated Use edit.
 pub struct RetainedScheduledJobDescriptorLayout;
 
 impl RetainedScheduledJobDescriptorLayout {
     pub const PAYLOAD: usize = 1;
     pub const KEY: usize = 2;
     pub const DESCRIPTION: usize = 3;
+    pub const USE: usize = 4;
     pub const PREDEFINED: usize = 5;
     pub const RESTART_COUNT: usize = 8;
     pub const RESTART_PERIOD: usize = 9;
@@ -26,11 +28,17 @@ impl RetainedScheduledJobDescriptorLayout {
     pub const MUTABLE_PROPERTY_NAMES: &[&str] = &[
         "Key",
         "Description",
-        "Predefined",
+        Self::PREDEFINED_PROPERTY,
         "RestartCountOnFailure",
         "RestartIntervalOnFailure",
     ];
     pub const PROPERTY_ROOT: &str = "Properties";
+    pub const USE_PROPERTY: &str = "Use";
+    pub const PREDEFINED_PROPERTY: &str = "Predefined";
+    pub const STORED_TRUE: &str = "1";
+    pub const STORED_FALSE: &str = "0";
+    pub const XML_TRUE: &str = "true";
+    pub const XML_FALSE: &str = "false";
 }
 
 impl ExtensionScheduledJobsLayout {
