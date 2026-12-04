@@ -1871,12 +1871,20 @@ esac
         initial.require_existing_catalog_apply_supported().unwrap();
         initial.require_existing_help_apply_supported().unwrap();
         initial.require_dynamic_help_apply_supported().unwrap();
-        assert!(
-            initial
-                .require_existing_registry_leaf_apply_supported()
-                .is_err(),
-            "File-only evidence must not declare a new exact SQL capability"
-        );
+        initial
+            .require_existing_registry_leaf_apply_supported()
+            .unwrap();
+        for other in [
+            MssqlNativePlatformProfile::Platform8_3_27_1989,
+            MssqlNativePlatformProfile::Platform8_3_27_2214,
+            MssqlNativePlatformProfile::Platform8_5_1_1150,
+        ] {
+            assert!(
+                other
+                    .require_existing_registry_leaf_apply_supported()
+                    .is_err()
+            );
+        }
         assert!(
             initial.require_identical_stage_apply_supported().is_err(),
             "the native File identical-stage oracle must not declare a SQL capability"

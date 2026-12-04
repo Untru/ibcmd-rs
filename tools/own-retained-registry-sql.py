@@ -180,6 +180,49 @@ class OwnCase(SQL.Case):
         self.record()
         SQL.require(delta['catalog_equal'] and {n.lower() for n in delta['tables_changed']} == {'configsave'}, f'{label}: source import changed more than ConfigSave')
 
+    def verify_stale_plan(self, before, staged, edit):
+        """Exercise the real captured SQL guard against a different valid
+        own-prepared stage, then restore the intended edit via ibcmd-rs.
+        No source operation uses a native tool or unverified import.
+        """
+        db = self.own_db
+        SQL.require(self.backend == 'mssql' and self.profile == '8.5.1.1529' and self.case == 'add-rights', 'stale-plan control is confined to the exact owned 1529 Role case')
+        script = self.run / 'captured-stale-plan.sql'
+        SQL.require(not script.exists(), 'captured SQL script already exists')
+        self.custody('stale-plan-custody', db)
+        self.call('own-capture-stale-plan', [self.args.binary, 'mssql-config-apply', '--platform-profile=platform-8.5.1.1529', '--server=localhost', '--database=' + db.name, '--dry-run', '--script-output=' + str(script)], own=True)
+        planned = self.capture('stale-plan-readback')
+        unchanged = SQL.differences(staged, planned)
+        SQL.require(unchanged['catalog_equal'] and not unchanged['tables_changed'], 'dry plan mutated the prepared source')
+        text = script.read_text(encoding='utf-8-sig')
+        target = re.findall(r'(?im)^\s*USE\s+([^;\r\n]+);', text)
+        SQL.require(target == [f'[{db.name}]'] and 'BEGIN TRANSACTION;' in text and 'ConfigSave changed since the plan was made' in text and not re.search(r'(?m)^\s*(?::|!!)', text), 'captured plan is not exclusively bound to the owned staged DB')
+        digest = SQL.fixture.sha(script)
+
+        alternate = self.run / 'alternate-stale-source'
+        shutil.copytree(edit, alternate)
+        role_path = f'Roles/{SQL.fixture.ROLE}.xml'
+        descriptor = alternate / role_path
+        descriptor.write_bytes(SQL.fixture.replace_bytes_once(descriptor.read_bytes(), b'<Comment/>', b'<Comment>StalePlanWitness</Comment>'))
+        changed = SQL.fixture.source_delta(SQL.fixture.canonical_role_tree(edit), SQL.fixture.canonical_role_tree(alternate))
+        SQL.require(changed == [role_path], 'alternate stale control changed unrelated source')
+        self.import_source('own-import-alternate-stale-stage', alternate)
+        drifted = self.capture('stale-alternate-stage')
+        self.stage_change('stale_alternate_delta', staged, drifted)
+        SQL.require(SQL.fixture.sha(script) == digest, 'captured plan changed')
+        self.custody('stale-execution-custody', db)
+        response = self.call('execute-captured-stale-guard', [self.args.sqlcmd, '-S', 'localhost', '-E', '-C', '-b', '-f', '65001', '-d', db.name, '-i', script], accepted=None)
+        after = self.capture('stale-refused-readback')
+        delta = SQL.differences(drifted, after)
+        output = response.stdout + response.stderr
+        self.receipt['stale_plan_control'] = {'script_sha256': digest, 'dry_run_unchanged': True, 'controlled_source_paths': changed, 'exit': response.returncode, 'refusal_precise': response.returncode != 0 and b'57303' in output and b'ConfigSave changed since the plan was made' in output, 'unchanged': delta['catalog_equal'] and not delta['tables_changed'], 'delta': delta}
+        self.record()
+        SQL.require(self.receipt['stale_plan_control']['refusal_precise'] and self.receipt['stale_plan_control']['unchanged'], 'stale guard did not precisely refuse before publication')
+        self.import_source('own-restore-intended-stage', edit)
+        restored = self.capture('stale-restored-stage')
+        self.stage_change('stale_restored_delta', before, restored)
+        return restored
+
     def run_case(self):
         db = self.own_db
         role = self.case in ROLE_CASES
@@ -237,6 +280,8 @@ class OwnCase(SQL.Case):
         self.import_source('own-import-edit', edit)
         staged = self.capture('staged')
         self.stage_change('stage_delta', before, staged)
+        if getattr(self.args, 'verify_stale_plan', False) and self.case == 'add-rights':
+            staged = self.verify_stale_plan(before, staged, edit)
         self.apply('own-apply-edit', staged)
         applied = self.capture('applied')
         self.receipt['applied_delta'] = SQL.differences(before, applied)
@@ -293,8 +338,12 @@ def main():
     parser.add_argument('--sqlcmd', type=Path, default=shutil.which('sqlcmd'))
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
+    parser.add_argument('--verify-stale-plan', action='store_true', help='execute a captured dry-run guard only against a changed owned MSSQL 1529 add-rights stage')
     args = parser.parse_args()
+    SQL.require(__debug__, 'the frozen fixture guards require Python assertions enabled (do not use -O)')
     SQL.require(os.name == 'nt' and LAB.resolve(strict=True).drive.upper() == 'F:', 'expected owned F SQL laboratory')
+    if args.verify_stale_plan:
+        SQL.require(args.matrix == 'roles' and args.backend == 'mssql' and args.profile == ['8.5.1.1529'] and args.case and 'add-rights' in args.case, 'stale-plan control requires explicit MSSQL 1529 Role add-rights selection')
     args.binary = args.binary.resolve(strict=True)
     SQL.require(args.binary.name.lower().startswith('ibcmd-rs') and args.binary.suffix.lower() == '.exe' and SQL.fixture.sha(args.binary) == args.binary_sha256.lower(), 'sealed candidate executable hash required')
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('IBCMD_', 'V8', 'ONEC', 'JAVA_', 'JDK_', 'EDT_'))}

@@ -41,11 +41,15 @@ guess, joins the existing logical service epoch and postimage checks.
 
 The admitted 8.3.27.2214 exclusive route uses its existing SQL apply
 capability. The 8.5.1.1529 exact-build route has the independent
-`mssql.config.apply.existing-registry-leaf` capability hook; this capability
-is **not declared supported** until a native SQL same-stage comparison
-provides the corresponding evidence. The File result alone must not
-change this profile declaration. Other released profile routes are
-unchanged.
+`mssql.config.apply.existing-registry-leaf` capability hook; at this
+historical checkpoint it was **not declared supported**. New native SQL
+same-stage comparison was then the planned acceptance. The later own-only
+source-I/O contract is specified separately in
+`enable-existing-registry-leaf-851529`; it requires actual guarded 1529 own
+SQL lifecycle evidence together with frozen independent references, and
+does not claim a new native SQL comparison. The File result alone is still
+not sufficient to change this profile declaration. Other released profile
+routes are unchanged.
 
 ## Shared PostgreSQL planning
 

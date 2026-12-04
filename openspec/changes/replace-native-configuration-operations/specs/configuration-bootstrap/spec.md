@@ -76,8 +76,9 @@ platform executable. An empty stage SHALL return success without mutation.
 ### Requirement: Exact MSSQL first-publication profile
 
 The SQL-only apply SHALL admit the evidenced exact 8.5.1.1529 storage profile
-for first publication, a subsequent empty-stage no-op and the evidenced
-existing plain Catalog transition, after verifying the live layout and identity
+for first publication, a subsequent empty-stage no-op and the independently
+evidenced exact-build existing-publication scopes (including the ordinary
+registry-leaf scope), after verifying the live layout and identity
 fingerprints. It SHALL NOT treat that build as 8.5.1.1150 or enable unmeasured
 activation, dynamic apply, extension writes or other unmeasured nonempty
 incremental publication.
@@ -92,7 +93,7 @@ incremental publication.
 #### Scenario: An unmeasured subsequent update
 
 - **GIVEN** a nonempty active configuration and nonempty stage on 8.5.1.1529
-- **WHEN** exclusive apply is requested for a transition outside the evidenced existing Catalog scope
+- **WHEN** exclusive apply is requested for a transition outside the separately evidenced exact-build existing-publication scopes
 - **THEN** it refuses before writing an incremental plan
 
 #### Scenario: Existing plain Catalog on the exact build
