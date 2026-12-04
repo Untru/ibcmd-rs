@@ -106,3 +106,13 @@ Interface translation of EDT projects SHALL recognize a typed `V8TranslateLangua
 - **WHEN** the interface translation validates the target language
 - **THEN** the target language is available to the extension.
 - **AND** a malformed descriptor or a file naming a different language does not register the requested language.
+
+### Requirement: Preserve the recorded ChangeAndValidate form interceptor
+
+The adopted-form reader and writer SHALL round-trip native code 3 with a nonempty first event handler and the witnessed single `After` continuation when present. Unsupported handler combinations SHALL still be refused.
+
+#### Scenario: A form has ChangeAndValidate followed by After
+
+- **GIVEN** a form event with a `ChangeAndValidate` handler followed by an `After` handler
+- **WHEN** the source is compiled and the resulting form is exported
+- **THEN** both handlers retain their call types and their order.

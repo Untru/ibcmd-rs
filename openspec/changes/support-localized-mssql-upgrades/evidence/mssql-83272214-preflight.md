@@ -36,6 +36,8 @@ The next full dry run passed that module and exposed a batch of remaining body c
 
 A repeat dry run after normalizing only those byte differences excludes all four unchanged data composition schemas from the edited files. One still appears in the compiler's list of skipped dependencies alongside the remaining changed schema. The source comparison regression checks the schema root and keeps edits to the query text as differences.
 
+The CAS reader found a form whose first event handler is stored with code 3 and whose next handler is stored with code 1. The corresponding EDT events name `ChangeAndValidate` and `After`. Further stored blocks use code 3 both alone and before one `After` handler. The current reader dropped the call type and subsequent handler in this case, making an existing form appear edited. The clean-room test reproduces that failure and checks both decoded handlers. The writer checks the same bounded arrangements and the test verifies the resulting native event block.
+
 A `Configuration.xml`-only control used the active extension tree and changed the version and description to the requested values. The first dry run found a mismatch because the stored text uses CRLF and the exporter renders it with LF. The correction compares the exact text in the exporter's newline form and preserves the stored line endings of the changed entry and the bytes of the untouched language entries. The repeat dry run compiled one target, re-exported the proposed image and reported `executed: false`. A separate repeat dry run of the test extension compiled 26 targets and reported `executed: false`. The copy's two staging tables were empty after both runs.
 
 ## Main configuration and localization
