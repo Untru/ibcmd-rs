@@ -534,7 +534,8 @@ publication.
 - **GIVEN** a complete ordinary staged metadata display edit whose changed descriptor bytes are proved to contain only the admitted presentation fields, with unchanged physical schema, registry membership, optional bodies and security semantics
 - **WHEN** a distributed ExchangePlan exists, including a base with populated application or user tables
 - **THEN** the engine SHALL compose the same descriptor and synonym decision with the separately bound empty or live configuration-registration decision, without modifying user assignments, rights bodies, application rows or Node rows
-- **AND** File, PostgreSQL and SQL Server SHALL refuse any unproved storage change, changed body, deletion, stale physical census or unsupported registration eligibility before publishing this composition.
+- **AND** the complete active mandatory Registry identity, parent, class, name and old synonyms SHALL match the schema-owned descriptor graph; missing, duplicate or stale mandatory entries SHALL refuse, rather than silently omitting a required synonym rewrite
+- **AND** File, PostgreSQL and SQL Server SHALL refuse any unproved storage change, changed body, deletion, stale physical census, incomplete configuration-registration relation pair or unsupported registration eligibility before publishing this composition.
 
 ### Requirement: Reconcile retained CommonForm generations
 

@@ -303,6 +303,8 @@ pub struct ScriptInputs {
     pub(crate) help_fold_aliases: Vec<String>,
     /// Dynamic generations to fold into the ordinary rows, oldest first.
     pub generations: Vec<Uuid>,
+    /// Exact pair-presence census established by the backend before planning.
+    pub(crate) registration_pair_present: Option<bool>,
     /// `_ConfigChngR` exists: reset the change registrations of the staged
     /// descriptors.
     pub reset_change_registrations: bool,
@@ -526,10 +528,18 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
     if let Some(original) = &input.source_preimages {
         sql.push_str(&original.precondition_sql(&input.database)?);
     }
+    if let Some(present) = input.registration_pair_present {
+        sql.push_str(super::empty_registration::pair_guard(present));
+    }
     if input.reset_change_registrations {
         writeln!(
             sql,
             "SELECT TOP (1) @touch = NULL FROM dbo._ConfigChngR WITH (TABLOCKX, HOLDLOCK);"
+        )
+        .unwrap();
+        writeln!(
+            sql,
+            "SELECT TOP (1) @touch = NULL FROM dbo._ConfigChngR_ExtProps WITH (TABLOCKX, HOLDLOCK);"
         )
         .unwrap();
     }
@@ -1447,6 +1457,7 @@ mod tests {
             help_service_rewrites: Vec::new(),
             help_fold_aliases: Vec::new(),
             generations: Vec::new(),
+            registration_pair_present: None,
             reset_change_registrations: true,
             files_rewrites: Vec::new(),
             params_rewrites: Vec::new(),
@@ -1466,6 +1477,30 @@ mod tests {
             removed_rows: Vec::new(),
             removed: Fingerprint::default(),
             structure_sql: None,
+        }
+    }
+
+    #[test]
+    fn registration_pair_preimage_is_rechecked_before_publication() {
+        for present in [false, true] {
+            let mut input = inputs();
+            input.registration_pair_present = Some(present);
+            input.reset_change_registrations = present;
+            let sql = render_apply_script(&input).unwrap();
+            let locks = sql
+                .find("FROM dbo.Files WITH (TABLOCKX, HOLDLOCK)")
+                .unwrap();
+            let guard = sql
+                .find(super::super::empty_registration::pair_guard(present))
+                .unwrap();
+            let publication = sql.find("INSERT dbo.Config").unwrap();
+            assert!(locks < guard && guard < publication);
+            if present {
+                let files = sql
+                    .find("FROM dbo._ConfigChngR_ExtProps WITH (TABLOCKX, HOLDLOCK)")
+                    .unwrap();
+                assert!(guard < files && files < publication);
+            }
         }
     }
 

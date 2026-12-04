@@ -17,6 +17,50 @@ use ibcmd_restructure::schema::{PhysicalTable, SqlType};
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
 use std::{collections::BTreeMap, fmt::Write as _, io::Write as _, path::Path};
 
+fn pair_presence(count: i64) -> Result<bool> {
+    match count {
+        0 => Ok(false),
+        2 => Ok(true),
+        _ => anyhow::bail!("incomplete or ambiguous configuration-registration relation pair"),
+    }
+}
+
+/// An incomplete physical pair must never be interpreted as an absent
+/// registration service by either ordinary or dynamic publication.
+pub(super) fn read_presence(client: &dyn SqlClient, database: &str) -> Result<bool> {
+    let db = quote_ident(database)?;
+    pair_presence(super::scalar_i64(
+        client,
+        &format!(
+            "SELECT (CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL THEN 1 ELSE 0 END) + (CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL THEN 1 ELSE 0 END)"
+        ),
+    )?)
+}
+
+/// Revalidate the complete pair after acquiring the publication lock.
+pub(super) fn pair_guard(present: bool) -> &'static str {
+    if present {
+        "IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NULL THROW 57316,'configuration registration pair changed',1;\n"
+    } else {
+        "IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL THROW 57316,'configuration registration pair changed',1;\n"
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn registration_pair_census_never_collapses_partial_to_absent() {
+    assert!(!pair_presence(0).unwrap());
+    assert!(pair_presence(2).unwrap());
+    for invalid in [-1, 1, 3] {
+        assert!(pair_presence(invalid).is_err());
+    }
+    for present in [false, true] {
+        let guard = pair_guard(present);
+        assert!(guard.contains("_ConfigChngR'") && guard.contains("_ConfigChngR_ExtProps'"));
+        assert!(guard.contains(" OR ") && guard.contains("THROW 57316"));
+    }
+}
+
 pub(super) struct BoundScope {
     pub scope: ObservedScope,
     pub guard: String,

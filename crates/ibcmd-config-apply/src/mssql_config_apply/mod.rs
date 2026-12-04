@@ -1110,12 +1110,7 @@ pub fn plan_with_gate(
     )?;
     require_no_unfinished_operation(client, &db)?;
     // The change registrations exist with their file lists or not at all.
-    let has_change_registrations = scalar_i64(
-        client,
-        &format!(
-            "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR', N'U') IS NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps', N'U') IS NULL THEN 0 ELSE 1 END"
-        ),
-    )? == 1;
+    let has_change_registrations = empty_registration::read_presence(client, database)?;
 
     let active: HashMap<(String, i32), RowMeta> = replaced
         .iter()
@@ -2364,6 +2359,7 @@ pub fn plan_with_gate(
         help_service_rewrites: help.rewrites,
         help_fold_aliases: help.fold_aliases,
         generations: history.generations.clone(),
+        registration_pair_present: Some(has_change_registrations),
         reset_change_registrations: registration_transition,
         files_rewrites,
         params_rewrites,

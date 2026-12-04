@@ -777,12 +777,7 @@ pub(super) fn plan(
         return Ok(None);
     }
     let node_relations = read_node_relations(client, database)?;
-    let registration_present = super::scalar_i64(
-        client,
-        &format!(
-            "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL THEN 1 ELSE 0 END"
-        ),
-    )? == 1;
+    let registration_present = super::empty_registration::read_presence(client, database)?;
     let distributed_empty = if registration_present {
         let Some(scope) = super::empty_registration::read(client, database, &source, profile)?
         else {
@@ -5213,6 +5208,41 @@ mod tests {
                     crate::portable::display::admit_registered_descriptor(&source, &verdict)
                         .unwrap()
                         .unwrap();
+                let registry = logical_stored_row("Params", &source.params, REGISTRY)
+                    .unwrap()
+                    .unwrap();
+                let (stale_registry, count) = crate::portable::display::registry_projection(
+                    &registry,
+                    &[super::super::synonyms::SynonymChange {
+                        uuid: catalog.clone(),
+                        synonyms: vec![("ru".into(), "Stale registry".into())],
+                    }],
+                )
+                .unwrap();
+                assert_eq!(count, 1);
+                let mut absent_plain = inflate_complete_row(&registry).unwrap();
+                let main = ibcmd_restructure_engine::si::parse(&absent_plain).unwrap();
+                let record = &main.records[main.index_of(&catalog).unwrap()];
+                let start = record.start;
+                let foreign = uuid::Uuid::new_v4().to_string();
+                absent_plain[start..start + foreign.len()].copy_from_slice(foreign.as_bytes());
+                let absent_registry = ibcmd_restructure::names::deflate(&absent_plain).unwrap();
+                for changed in [stale_registry, absent_registry] {
+                    let mut bad = source.clone();
+                    let row = bad
+                        .params
+                        .iter_mut()
+                        .find(|row| row.name == REGISTRY)
+                        .unwrap();
+                    assert_eq!(row.part, 0);
+                    row.data_size = changed.len() as u64;
+                    row.bytes = changed;
+                    assert!(
+                        !crate::portable::display::admit_registered_descriptor(&bad, &verdict)
+                            .is_ok_and(|proof| proof.is_some()),
+                        "stale or missing mandatory Registry record was admitted"
+                    );
+                }
                 let mut unbound = source.clone();
                 let mut version = source
                     .active

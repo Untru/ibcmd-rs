@@ -1766,12 +1766,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     } else {
         plan_mobile_versions(client, database, &mut report)?
     };
-    let has_change_registrations = scalar_i64(
-        client,
-        &format!(
-            "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR', N'U') IS NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps', N'U') IS NULL THEN 0 ELSE 1 END"
-        ),
-    )? == 1;
+    let has_change_registrations = super::empty_registration::read_presence(client, database)?;
     if first_help {
         let empty_registration_and_extensions = scalar_i64(
             client,
@@ -1873,6 +1868,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         .unwrap_or_default();
     let parity = ScriptInputs {
         database: database.to_owned(),
+        registration_pair_present: Some(has_change_registrations),
         reset_change_registrations: has_change_registrations,
         files_rewrites,
         help_services_guard_sql,
@@ -1893,6 +1889,9 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     // Core activation binds stage names and bytes; dynamic publication also copies row
     // headers, so bind the entire judged stage before either publication or no-op cleanup.
     let mut precondition = dynamic_overlay::guard("ConfigSave", "1=1", &staged);
+    precondition.push_str(super::empty_registration::pair_guard(
+        has_change_registrations,
+    ));
     precondition.push_str(&dynamic_overlay::guard(
         "Config",
         dynamic_overlay::CONFIG_FILTER,

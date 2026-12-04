@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict},
     common::validate_registry_identity,
+    export::names::{owned_objects_with_classes_strict, root_class_kinds},
     root::export::{
         ConfigurationTextPropertiesLayout as TextLayout, configuration_descriptor_footer,
         configuration_service_facts, unsigned_configuration_footer,
@@ -12,10 +13,10 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::{
     brace::validate_counted_localized_strings,
-    configuration_service::inflate_complete_row,
+    configuration_service::{inflate_complete_row, parse_root_plain},
     descriptor::{HeaderSpelling, MetadataHeaderLayout as Layout},
     names::deflate,
-    service_cache::{CONFIGURATION_KIND, SI_VERSIONS, configuration_rows},
+    service_cache::{CONFIGURATION_CLASS, CONFIGURATION_KIND, SI_VERSIONS, configuration_rows},
 };
 use uuid::Uuid;
 
@@ -35,7 +36,7 @@ type Pairs = Vec<(String, String)>;
 /// An independently checked metadata header. All fields except the two
 /// display fields must remain exactly equal; no unexplained raw changes
 /// are admitted on the basis of decoded XML alone.
-fn header(items: &[Brace]) -> Result<Option<(&str, Pairs)>> {
+fn header(items: &[Brace]) -> Result<Option<(&str, &str, Pairs)>> {
     let Some(version) = items.get(Layout::VERSION).and_then(Brace::as_atom) else {
         return Ok(None);
     };
@@ -71,7 +72,7 @@ fn header(items: &[Brace]) -> Result<Option<(&str, Pairs)>> {
     }
     let peers = localized_pairs(&items[Layout::SYNONYM])?;
     validate_registry_identity(name, &peers)?;
-    Ok(Some((owner, peers)))
+    Ok(Some((owner, name, peers)))
 }
 
 pub(super) fn compare(
@@ -89,7 +90,7 @@ pub(super) fn compare(
         return Ok(false);
     }
     match (header(before)?, header(after)?) {
-        (Some((previous, old)), Some((owner, new))) => {
+        (Some((previous, _, old)), Some((owner, _, new))) => {
             if previous != owner
                 || !before
                     .iter()
@@ -284,6 +285,183 @@ impl RegisteredDisplay {
     }
 }
 
+fn collect_headers(node: &Brace, headers: &mut BTreeMap<String, (String, Pairs)>) -> Result<()> {
+    let Some(items) = node.as_list() else {
+        return Ok(());
+    };
+    if let Some((uuid, name, pairs)) = header(items)? {
+        let key = uuid.to_ascii_lowercase();
+        let facts = (name.to_owned(), pairs);
+        if let Some(previous) = headers.get(&key) {
+            ensure!(
+                previous == &facts,
+                "conflicting retained descriptor headers"
+            );
+        } else {
+            headers.insert(key, facts);
+        }
+        return Ok(());
+    }
+    for member in items {
+        collect_headers(member, headers)?;
+    }
+    Ok(())
+}
+
+/// Every changed standalone metadata descriptor has a schema-owned registry
+/// identity. Inline headers are different: some have no SI record. Bind all
+/// represented inline headers to the active name and synonym, and require
+/// the complete independently declared parent/class for standalone owners.
+fn require_registry_preimage(
+    source: &ConfigurationSnapshot,
+    descriptors: &BTreeSet<String>,
+    changes: &[SynonymChange],
+) -> Result<()> {
+    let active = Rows::new(&source.active);
+    let root_id = parse_root_plain(
+        &active
+            .complete_content(configuration_rows::ROOT)?
+            .context("registered display configuration root missing")?,
+    )?
+    .configuration_uuid
+    .to_ascii_lowercase();
+    let tree = parse_row_strict(
+        &active
+            .complete_content(&root_id)?
+            .context("registered display root descriptor missing")?,
+    )?;
+    let root = configuration_service_facts(&tree)?;
+    ensure!(
+        root.uuid.eq_ignore_ascii_case(&root_id),
+        "registered display root identity differs"
+    );
+    let mut parents = BTreeMap::<String, (String, &'static str)>::new();
+    if descriptors.contains(&root_id) {
+        parents.insert(
+            root_id.clone(),
+            (Uuid::nil().to_string(), CONFIGURATION_CLASS),
+        );
+    }
+    for (kind, ids) in &root.children {
+        for id in ids
+            .iter()
+            .map(|id| id.to_ascii_lowercase())
+            .filter(|id| descriptors.contains(id))
+        {
+            let class = root_class_kinds()
+                .iter()
+                .find_map(|(class, candidate)| (*candidate == kind.as_str()).then_some(*class))
+                .context("registered display root class is not schema-owned")?;
+            ensure!(
+                parents.insert(id, (root_id.clone(), class)).is_none(),
+                "duplicate registered display root member"
+            );
+        }
+    }
+    let owners = parents.keys().cloned().collect::<BTreeSet<_>>();
+    let missing = descriptors
+        .difference(&owners)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if !missing.is_empty() {
+        // Separately stored owned descriptors retain their parent-specific
+        // class. Only search the complete owned graph for the unresolved
+        // changed identities; ordinary top-level edits need no such scan.
+        for owner in active
+            .names()
+            .filter(|name| name.as_str() != root_id.as_str() && Uuid::parse_str(name).is_ok())
+        {
+            let descriptor = parse_row_strict(
+                &active
+                    .complete_content(owner)?
+                    .context("registered display owner descriptor missing")?,
+            )?;
+            for (class, _, id) in owned_objects_with_classes_strict(&descriptor)? {
+                let id = id.to_ascii_lowercase();
+                if missing.contains(&id) {
+                    ensure!(
+                        parents.insert(id, (owner.clone(), class)).is_none(),
+                        "duplicate registered display owned member"
+                    );
+                }
+            }
+        }
+    }
+    ensure!(
+        parents.len() == descriptors.len(),
+        "registered display descriptor has no schema-owned registry parent"
+    );
+    let mut headers = BTreeMap::new();
+    for id in descriptors {
+        let row = parse_row_strict(
+            &active
+                .complete_content(id)?
+                .context("registered display active descriptor missing")?,
+        )?;
+        collect_headers(&row, &mut headers)?;
+    }
+    if descriptors.contains(&root_id) {
+        let facts = (root.name, localized_pairs(&root.synonym)?);
+        if let Some(header) = headers.remove(&root.module_group_uuid) {
+            ensure!(
+                header == facts,
+                "registered display root header differs from its service facts"
+            );
+        }
+        ensure!(
+            headers.insert(root_id.clone(), facts).is_none(),
+            "registered display root header identity is ambiguous"
+        );
+    }
+    ensure!(
+        changes
+            .iter()
+            .all(|change| headers.contains_key(&change.uuid)),
+        "registered display synonym change lacks its old header"
+    );
+    let registry = Rows::new(&source.params)
+        .complete_content(REGISTRY_ROW)?
+        .context("registered display active Registry missing")?;
+    let main = ibcmd_restructure_engine::si::parse(&registry)?;
+    let mut records = BTreeMap::new();
+    for record in &main.records {
+        if headers.contains_key(&record.uuid) {
+            ensure!(
+                records.insert(record.uuid.as_str(), record).is_none(),
+                "duplicate registered display Registry identity"
+            );
+        }
+    }
+    for (id, (parent, class)) in &parents {
+        let record = records
+            .get(id.as_str())
+            .context("mandatory registered display Registry record missing")?;
+        ensure!(
+            record.parent == *parent
+                && main.classes.get(record.kind).map(String::as_str) == Some(*class),
+            "registered display Registry parent or class differs from active descriptor"
+        );
+    }
+    let mut old_changes = Vec::new();
+    for (id, record) in records {
+        let (name, pairs) = &headers[id];
+        ensure!(
+            &record.name == name,
+            "registered display Registry name differs from active descriptor"
+        );
+        old_changes.push(SynonymChange {
+            uuid: id.to_owned(),
+            synonyms: pairs.clone(),
+        });
+    }
+    let (_, old_rewrites) = rewrite_registry(&registry, &old_changes)?;
+    ensure!(
+        old_rewrites == 0,
+        "registered display Registry synonyms differ from active descriptors"
+    );
+    Ok(())
+}
+
 pub(crate) fn admit_registered_descriptor(
     source: &ConfigurationSnapshot,
     verdict: &Verdict,
@@ -335,6 +513,7 @@ pub(crate) fn admit_registered_descriptor(
             .all(|name| active.contains(name) && staged.contains(name)),
         "registered display descriptor census differs"
     );
+    require_registry_preimage(source, &descriptors, &changes)?;
     Ok(Some(RegisteredDisplay {
         descriptors,
         changes,

@@ -63,3 +63,31 @@ This closes the measured populated File descriptor-only composition on
 both profiles, not actual live remote registration with a display edit
 or the SQL backend/profile lifecycle. Those live tests and structural
 assigned-user Role transitions remain open.
+
+## Independent review: mandatory registry and complete SQL pair
+
+An independent review found two preimage omissions after the first
+integrated replay. The generated positive control with a precise staged
+Catalog Comment/Synonym edit also accepted a stale or missing mandatory
+Registry record. The new regression first failed at
+`stale or missing mandatory Registry record was admitted`.
+
+The corrected shared display proof binds the changed standalone descriptor
+to its schema-declared root or owned parent and class, requires its unique
+active Registry record and exact old name/synonyms, and validates every
+represented inline header against the same active Registry. Inline headers
+with no registered service record are not manufactured into members.
+The new refusal checks and both-profile empty/live forward/inverse controls
+pass the full `distributed_` filter (7/7).
+
+SQL Server ordinary and dynamic routes now count the two configuration
+registration relations independently. A partial pair is rejected before
+planning, not treated as absence. The transaction rechecks its pair census
+before publication and the legacy registered route holds both relations.
+The 2 pair-census/script guard tests, 25 original SQL generator tests,
+3 display tests and 40 dynamic tests passed. The static policy and strict
+OpenSpec checks remain unchanged. Scoped Clippy (`-D warnings`, all
+targets) passed with an independent fresh target directory; an earlier
+check against a cache shared between different worktree paths had loaded
+older dependency metadata and was not accepted as evidence. The repaired integrated binary still
+needs its own populated File replay and live SQL acceptance.
