@@ -584,6 +584,8 @@ fn same_content(path: &str, left: &[u8], right: &[u8]) -> bool {
         || (path.ends_with("/Ext/Template.xml")
             && source_text_normalized(left) == source_text_normalized(right)
             && is_dcs_schema(left))
+        || (path.ends_with("/Ext/Template.xml")
+            && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(left, right))
         || (path == "Configuration.xml"
             && (ibcmd_xml::equal_ignoring_source_formatting(left, right)
                 || ibcmd_xml::extension_root::equivalent_extension_root_layout(left, right)))

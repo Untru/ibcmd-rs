@@ -276,6 +276,48 @@ pub fn metadata_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, false)
 }
 
+/// EDT can omit the zero index of a picture placeholder. All other drawing
+/// fields and the actual picture references remain part of the comparison.
+pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
+    fn without_zero_picture_indexes(root: &XmlElement) -> Option<XmlElement> {
+        if root.name().raw() != "document"
+            || namespace(root) != Some("http://v8.1c.ru/8.2/data/spreadsheet")
+            || attr(root, "xml:space").is_some()
+        {
+            return None;
+        }
+        let children = root.children().iter().map(|child| {
+            if let XmlNode::Element(drawing) = child
+                && drawing.name().raw() == "drawing"
+                && drawing.attributes().is_empty()
+                && scalar(drawing, "drawingType") == Some("Picture")
+                && scalar(drawing, "pictureIndex") == Some("0")
+            {
+                return XmlNode::Element(drawing.with_children(drawing.children().iter()
+                    .filter(|node| !matches!(node, XmlNode::Element(index) if index.name().raw() == "pictureIndex"))
+                    .cloned()
+                    .collect()));
+            }
+            child.clone()
+        }).collect();
+        Some(root.with_children(children))
+    }
+
+    let (Ok(expected), Ok(actual)) = (
+        XmlReader::from_slice(expected),
+        XmlReader::from_slice(actual),
+    ) else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (
+        without_zero_picture_indexes(expected.root()),
+        without_zero_picture_indexes(actual.root()),
+    ) else {
+        return false;
+    };
+    documents_equal(&expected.with_root(a), &actual.with_root(b))
+}
+
 /// Compare a retained adopted common module when the caller has already
 /// established that its nonempty source body is unchanged. EDT can omit the
 /// body state that the active image stores and exports as Extended.
@@ -361,6 +403,34 @@ pub fn adopted_module_with_retained_body_equal(native: &[u8], edt: &[u8]) -> boo
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spreadsheet_omits_only_the_zero_default_for_picture_placeholders() {
+        let xml = |kind, indexes: &str| {
+            format!(
+                "<document xmlns='http://v8.1c.ru/8.2/data/spreadsheet'><drawing><drawingType>{kind}</drawingType><id>1</id>{indexes}</drawing></document>"
+            )
+        };
+        let empty = xml("Picture", "");
+        let equivalent = super::spreadsheet_source_input_equal;
+        assert!(equivalent(
+            empty.as_bytes(),
+            xml("Picture", "<pictureIndex>0</pictureIndex>").as_bytes()
+        ));
+        for indexes in [
+            "<pictureIndex>1</pictureIndex>",
+            "<pictureIndex/>",
+            "<pictureIndex>0</pictureIndex><pictureIndex>0</pictureIndex>",
+        ] {
+            assert!(!equivalent(
+                empty.as_bytes(),
+                xml("Picture", indexes).as_bytes()
+            ));
+        }
+        assert!(!equivalent(
+            xml("Chart", "").as_bytes(),
+            xml("Chart", "<pictureIndex>0</pictureIndex>").as_bytes()
+        ));
+    }
     use super::*;
 
     #[test]
