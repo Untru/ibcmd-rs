@@ -95,7 +95,8 @@ pub(crate) mod mxl_native {
     #[cfg(test)]
     pub(crate) use ibcmd_compiler::compiler::bodies::mxl_native::write_native_moxel_body;
     pub(crate) use ibcmd_compiler::compiler::bodies::mxl_native::{
-        inflate_template_patch, preserve_identical_template_blob, preserve_spreadsheet_language,
+        compile_spreadsheet_template_with_policy, inflate_template_patch_with_policy,
+        preserve_identical_template_blob_with_policy, preserve_spreadsheet_language_with_policy,
     };
 }
 /// Profile-gated codec for predefined-data bodies:

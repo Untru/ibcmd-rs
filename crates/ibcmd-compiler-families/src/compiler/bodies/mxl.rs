@@ -85,6 +85,25 @@ pub fn decode_inflated_compatible_mxl(plain: &[u8]) -> Result<MxlBody, MxlCodecE
     decode_plain(plain.to_vec(), false, true)
 }
 
+/// The exact same retained framing/shape check, without duplicating the
+/// already validated complete plaintext for an owner that only needs proof.
+pub fn verify_compatible_mxl_plain(plain: &[u8]) -> Result<(), MxlCodecError> {
+    verify_plain(plain, false)
+}
+
+/// Strict fresh-writer readback, reusing the ordinary body grammar. The
+/// caller owns the independent complete raw-DEFLATE validation.
+pub fn verify_evidenced_mxl_plain(plain: &[u8]) -> Result<(), MxlCodecError> {
+    verify_plain(plain, true)
+}
+
+fn verify_plain(plain: &[u8], strict: bool) -> Result<(), MxlCodecError> {
+    validate_plain(plain, strict, true)?;
+    std::str::from_utf8(plain)
+        .map_err(|_| MxlCodecError::InvalidShape("MOXCEL body is not UTF-8".to_string()))?;
+    Ok(())
+}
+
 fn decode_strict(blob: &[u8]) -> Result<MxlBody, MxlCodecError> {
     decode(blob, true)
 }
@@ -104,6 +123,23 @@ fn decode_plain(
     strict: bool,
     exact_inflated_framing: bool,
 ) -> Result<MxlBody, MxlCodecError> {
+    let (body_start, declared_columns, native_fields) =
+        validate_plain(&plain, strict, exact_inflated_framing)?;
+    let plain = String::from_utf8(plain)
+        .map_err(|_| MxlCodecError::InvalidShape("MOXCEL body is not UTF-8".to_string()))?;
+    Ok(MxlBody {
+        plain,
+        body_start,
+        declared_columns,
+        native_fields,
+    })
+}
+
+fn validate_plain(
+    plain: &[u8],
+    strict: bool,
+    exact_inflated_framing: bool,
+) -> Result<(usize, usize, usize), MxlCodecError> {
     if !plain.starts_with(b"MOXCEL") {
         return Err(MxlCodecError::UnsupportedLayout(
             "missing MOXCEL signature".to_string(),
@@ -124,7 +160,7 @@ fn decode_plain(
         }
         bom_start + UTF8_BOM.len()
     } else {
-        find_bytes(&plain, ROOT_PREFIX).ok_or_else(|| {
+        find_bytes(plain, ROOT_PREFIX).ok_or_else(|| {
             MxlCodecError::UnsupportedLayout("MOXCEL marker-8 root is absent".to_string())
         })?
     };
@@ -204,14 +240,7 @@ fn decode_plain(
         }
     }
 
-    let plain = String::from_utf8(plain)
-        .map_err(|_| MxlCodecError::InvalidShape("MOXCEL body is not UTF-8".to_string()))?;
-    Ok(MxlBody {
-        plain,
-        body_start,
-        declared_columns,
-        native_fields: field_count,
-    })
+    Ok((body_start, declared_columns, field_count))
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {

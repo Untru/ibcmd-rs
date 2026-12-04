@@ -70,6 +70,32 @@ pub fn decode_text(blob: &[u8]) -> Result<Vec<u8>, TemplatePayloadError> {
     inflate(blob).map_err(Into::into)
 }
 
+/// Retained raw template rows are complete streams, not a standalone
+/// compatibility decode. Keep the typed cancellation/allocation cause.
+pub fn decode_text_source(
+    blob: &[u8],
+    check: &mut dyn FnMut() -> Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> Result<Vec<u8>, ibcmd_cf::payload::PayloadDecodeError> {
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{limits::ResourceLimits, source_policy::SourceOperationPolicy};
+    PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source)
+        .decode_with_check(PayloadEncoding::RawDeflate, blob, check)
+        .map(|payload| payload.into_bytes())
+}
+
+/// A caller using the historical native raw-DEFLATE writer can verify its
+/// exact output without a second decoded allocation or a compatibility quota.
+pub fn verify_exact_text_source(
+    blob: &[u8],
+    expected: &[u8],
+    check: &mut dyn FnMut() -> Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> Result<(), ibcmd_cf::payload::PayloadDecodeError> {
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{limits::ResourceLimits, source_policy::SourceOperationPolicy};
+    PayloadDecoder::with_policy(ResourceLimits::default(), SourceOperationPolicy::Source)
+        .verify_exact_with_check(PayloadEncoding::RawDeflate, blob, expected, check)
+}
+
 /// A database publication only needs to prove the entire existing raw text
 /// stream before retaining its packed bytes. Reuse the same complete codec
 /// without allocating decoded text or selecting a standalone quota.

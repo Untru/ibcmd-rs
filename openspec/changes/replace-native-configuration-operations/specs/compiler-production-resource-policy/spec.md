@@ -85,6 +85,20 @@ contracts SHALL remain separate and retain their declared behavior.
   unchanged, while an explicitly bounded compatibility call still refuses
   its declared quota.
 
+#### Scenario: Retained spreadsheet template crosses the compatibility patch quota
+
+- **GIVEN** a valid supported SpreadsheetDocument with ordinary rows whose
+  complete packed or decoded body exceeds the standalone template patch
+  quota, and a positively identified ordinary main source operation
+- **WHEN** the source is read, compiled, and compared with the retained body
+- **THEN** the shared Source payload decoder SHALL verify complete streams
+  without the standalone byte/ratio quota, retaining the existing MOXCEL
+  layout and language-setting admission, the exact packed unchanged metadata
+  and the old unpublished language flags only for equal settings
+- **AND** the source SHALL propagate cancellation and allocation failures
+  rather than falling back to a bounded or different writer; malformed
+  bodies and deliberately selected bounded calls retain their prior refusal.
+
 #### Scenario: Corrupt or cancelled public load preserves the previous stage
 
 - **GIVEN** an existing target and previous stage or output

@@ -5368,15 +5368,21 @@ fn prepare_metadata_object_stage_with_resources(
     let base_metadata_blob = fetch_config_blob(sql, database, required.as_str())?;
     let template = matches!(properties.kind.as_str(), "Template" | "CommonTemplate");
     if template {
-        crate::compiler::bodies::mxl_native::inflate_template_patch(&base_metadata_blob)?;
+        crate::compiler::bodies::mxl_native::inflate_template_patch_with_policy(
+            &base_metadata_blob,
+            resources.policy,
+            &mut || resources.check(),
+        )?;
     }
     let mut packed_metadata =
         pack_simple_metadata_blob_from_xml_with_source(&base_metadata_blob, &xml, source)?;
     if template {
         packed_metadata.blob =
-            crate::compiler::bodies::mxl_native::preserve_identical_template_blob(
+            crate::compiler::bodies::mxl_native::preserve_identical_template_blob_with_policy(
                 &base_metadata_blob,
                 &packed_metadata.blob,
+                resources.policy,
+                &mut || resources.check(),
             )?;
         packed_metadata.output_sha256 = hex_sha256(&packed_metadata.blob);
     }
@@ -6062,9 +6068,9 @@ fn prepare_template_body_row_with_resources(
         {
             Ok(Vec::new())
         }
-        TemplateKind::SpreadsheetDocument => {
-            prepare_spreadsheet_template_body_row(sql, database, xml_path, properties, source, axes)
-        }
+        TemplateKind::SpreadsheetDocument => prepare_spreadsheet_template_body_row_with_resources(
+            sql, database, xml_path, properties, source, axes, resources,
+        ),
         TemplateKind::AddIn | TemplateKind::BinaryData => {
             prepare_binary_template_body_row(sql, database, xml_path, properties, kind, axes)
         }
@@ -6162,6 +6168,7 @@ fn prepare_raw_template_body_row_with_resources(
     }])
 }
 
+#[cfg(test)]
 fn prepare_spreadsheet_template_body_row(
     sql: &SqlExec,
     database: &str,
@@ -6170,25 +6177,44 @@ fn prepare_spreadsheet_template_body_row(
     source: Option<&MetadataSourceContext>,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
+    prepare_spreadsheet_template_body_row_with_resources(
+        sql,
+        database,
+        xml_path,
+        properties,
+        source,
+        axes,
+        StageResources::bounded(),
+    )
+}
+
+fn prepare_spreadsheet_template_body_row_with_resources(
+    sql: &SqlExec,
+    database: &str,
+    xml_path: &Path,
+    properties: &SimpleMetadataXmlProperties,
+    source: Option<&MetadataSourceContext>,
+    axes: &CompileAxes,
+    resources: StageResources<'_>,
+) -> Result<Vec<PreparedMetadataBodyStage>> {
     ensure_template_axes(axes)?;
     let body_path = infer_spreadsheet_template_body_path(xml_path);
     if !source_listing::exists(&body_path) {
         return Ok(Vec::new());
     }
     let body_id = format!("{}.0", properties.uuid);
-    let xml = read_stage_source(source, &body_path).with_context(|| {
-        format!(
-            "failed to read SpreadsheetDocument Template body {}",
-            body_path.display()
-        )
-    })?;
-    let packed = compile_evidenced_template(
-        TemplateKind::SpreadsheetDocument,
-        TemplateSource::Spreadsheet {
-            xml: &xml,
-            source,
-            number_format_hint: None,
-        },
+    let xml =
+        read_stage_source_with_resources(source, &body_path, resources).with_context(|| {
+            format!(
+                "failed to read SpreadsheetDocument Template body {}",
+                body_path.display()
+            )
+        })?;
+    let packed = crate::compiler::bodies::mxl_native::compile_spreadsheet_template_with_policy(
+        &xml,
+        source,
+        resources.policy,
+        &mut || resources.check(),
     )
     .with_context(|| {
         format!(
@@ -6196,12 +6222,22 @@ fn prepare_spreadsheet_template_body_row(
             body_path.display()
         )
     })?;
-    let packed = spreadsheet_template_for_platform(&xml, packed)?;
+    let packed = spreadsheet_template_for_platform(
+        &xml,
+        packed,
+        crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed),
+        resources,
+    )?;
     let packed = if base_free(sql) {
         packed
     } else {
         let base = fetch_config_blob(sql, database, &body_id)?;
-        crate::compiler::bodies::mxl_native::preserve_spreadsheet_language(&base, &packed)?
+        crate::compiler::bodies::mxl_native::preserve_spreadsheet_language_with_policy(
+            &base,
+            &packed,
+            resources.policy,
+            &mut || resources.check(),
+        )?
     };
     Ok(vec![PreparedMetadataBodyStage {
         body_id,
@@ -6234,7 +6270,12 @@ fn palette_namespace_dropped(bytes: Vec<u8>) -> Vec<u8> {
 /// A spreadsheet written in dialect 2.21 (its root declares the palette
 /// namespace, as every 8.5 spreadsheet template does) is a platform 8.5 one:
 /// 8.5 stores its colours and fonts in its own spelling.
-fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<u8>> {
+fn spreadsheet_template_for_platform(
+    xml: &[u8],
+    packed: Vec<u8>,
+    layout_8_3: bool,
+    resources: StageResources<'_>,
+) -> Result<Vec<u8>> {
     let head = &xml[..xml.len().min(4096)];
     let root_declares_palette = String::from_utf8_lossy(head)
         .split_once("<document")
@@ -6242,14 +6283,19 @@ fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<
         .is_some_and(|(open, _)| {
             open.contains("xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"")
         });
-    if !root_declares_palette
-        || crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3
-            .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if !root_declares_palette || layout_8_3 {
         return Ok(packed);
     }
-    let plain = crate::module_blob::inflate_raw(&packed)
-        .context("failed to inflate a compiled spreadsheet template")?;
+    let plain = if resources.is_source() {
+        crate::compiler::bodies::mxl_native::inflate_template_patch_with_policy(
+            &packed,
+            resources.policy,
+            &mut || resources.check(),
+        )
+    } else {
+        crate::module_blob::inflate_raw(&packed)
+    }
+    .context("failed to inflate a compiled spreadsheet template")?;
     let Some(text_start) = plain
         .windows(3)
         .position(|window| window == b"\xef\xbb\xbf")
@@ -6258,11 +6304,24 @@ fn spreadsheet_template_for_platform(xml: &[u8], packed: Vec<u8>) -> Result<Vec<
     };
     let text = std::str::from_utf8(&plain[text_start + 3..])
         .context("a compiled spreadsheet template is not UTF-8 text")?;
-    let mut converted = plain[..text_start + 3].to_vec();
     let text = crate::mssql_dump::up_convert_primitives_8_5_1_in_place(text);
     let text = crate::mssql_dump::up_convert_chart_records_8_5_1(&text)?;
+    let mut converted = Vec::new();
+    let size = (text_start + 3)
+        .checked_add(text.len())
+        .ok_or(ibcmd_core::storage::StorageBuildError::RetainedByteCountOverflow)?;
+    resources.reserve(&mut converted, size, "converted spreadsheet template bytes")?;
+    converted.extend_from_slice(&plain[..text_start + 3]);
     converted.extend_from_slice(text.as_bytes());
-    crate::module_blob::deflate_raw(&converted)
+    let packed = resources.deflate(&converted)?;
+    if resources.is_source() {
+        ibcmd_compiler_families::compiler::families::template_payload::verify_exact_text_source(
+            &packed,
+            &converted,
+            &mut || resources.check(),
+        )?;
+    }
+    Ok(packed)
 }
 
 fn prepare_html_template_body_row(
@@ -16437,6 +16496,61 @@ mod tests {
         assert_eq!(row.generation, "requires_base_blob");
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("FutureTemplate"));
+    }
+
+    #[test]
+    fn source_spreadsheet_stage_converts_both_storage_layouts_without_native_runtime() {
+        use super::stage_resources::StageResources;
+        use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
+
+        // A retained clean-room Coverage fixture with a measured AutoFont
+        // tuple. Read only; the test neither starts the platform nor opens a DB.
+        let xml = include_bytes!(
+            "../tests/fixtures/1c-fixtures/coverage/8.5.1.1150/corpus-spreadsheet-facets/native/CommonTemplates/CovSheetAutoFontHeight/Ext/Template.xml"
+        );
+        let source = StageResources::source(&|| Ok(()));
+        let bounded = StageResources::bounded();
+        let compile = |resources: StageResources<'_>| {
+            crate::compiler::bodies::mxl_native::compile_spreadsheet_template_with_policy(
+                xml,
+                None,
+                resources.policy,
+                &mut || resources.check(),
+            )
+            .unwrap()
+        };
+        let fresh = compile(source);
+        let legacy = compile(bounded);
+        assert_eq!(fresh, legacy);
+        let kept =
+            super::spreadsheet_template_for_platform(xml, fresh.clone(), true, source).unwrap();
+        assert_eq!(kept, fresh);
+        let converted =
+            super::spreadsheet_template_for_platform(xml, fresh, false, source).unwrap();
+        assert_eq!(
+            converted,
+            super::spreadsheet_template_for_platform(xml, legacy, false, bounded).unwrap()
+        );
+        let decode = |blob: &[u8]| {
+            String::from_utf8(
+                crate::compiler::bodies::mxl_native::inflate_template_patch_with_policy(
+                    blob,
+                    SourceOperationPolicy::Source,
+                    &mut || Ok(()),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .replace(['\r', '\n'], "")
+        };
+        assert!(decode(&kept).contains("{7,3,2,90,1,100}"));
+        assert!(decode(&converted).contains("{8,3,2,90,1,100}"));
+        let cancelled = StageResources::source(&|| {
+            Err(StorageBuildError::Interrupted("test interrupted".into()))
+        });
+        let refusal =
+            super::spreadsheet_template_for_platform(xml, kept, false, cancelled).unwrap_err();
+        assert!(refusal.chain().any(|cause| matches!(cause.downcast_ref::<StorageBuildError>(), Some(StorageBuildError::Interrupted(message)) if message == "test interrupted")));
     }
 
     #[test]

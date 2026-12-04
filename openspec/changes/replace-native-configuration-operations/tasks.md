@@ -476,6 +476,15 @@ and `verify-change` / `review-change` to each integrated increment.
   and [File evidence](evidence/configuration-root-information-20261203.md)
   pass both exact runtime profiles; live SQL and independent native
   existing-stage measurement remain open.
+- [ ] 6d-B2.8. Propagate explicit Source policy through the existing
+  SpreadsheetDocument template stage, including complete retained metadata
+  and MOXCEL body decode, source compile/readback and unchanged-language
+  patch. Remove the inherited eight-MiB patch and compatibility expansion
+  quotas only from this Source route. Validate exact old flag retention,
+  changed settings, complete malformed-stream and cancellation refusals;
+  keep explicit bounded template APIs and the separate MOXCEL grammar
+  resource/representation frontiers. Actual public File/PG/MSSQL cycles
+  remain part of acceptance. [Local source/stage evidence](evidence/spreadsheet-source-policy-b28-20261204.md).
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and
