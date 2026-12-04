@@ -6646,31 +6646,57 @@ fn existing_file_owned_reference_layout_managed_forms_on_both_exact_profiles() {
 
 #[test]
 fn existing_file_owned_settings_storage_managed_forms_on_both_exact_profiles() {
-    existing_file_specialty_nil_form_owners(
+    use ibcmd_restructure::service_cache::OwnedFormRole::{SettingsLoad, SettingsSave};
+    existing_file_specialty_form_owners(
         &[("SettingsStorages", "SettingsStorage", "CovTemplate")],
         &[],
+        &[
+            ("DefaultLoadForm", SettingsLoad),
+            ("DefaultSaveForm", SettingsSave),
+        ],
     );
 }
 
 #[test]
 fn existing_file_owned_filter_criterion_managed_forms_on_both_exact_profiles() {
-    existing_file_specialty_nil_form_owners(
+    existing_file_specialty_form_owners(
         &[("FilterCriteria", "FilterCriterion", "CovTemplate")],
         &[("Documents", "Document", "CovRecorder")],
+        &[(
+            "DefaultForm",
+            ibcmd_restructure::service_cache::OwnedFormRole::List,
+        )],
     );
 }
 
 #[test]
 fn existing_file_owned_information_register_managed_forms_on_both_exact_profiles() {
-    existing_file_specialty_nil_form_owners(
+    use ibcmd_restructure::service_cache::OwnedFormRole::{List, RegisterRecord};
+    existing_file_specialty_form_owners(
         &[("InformationRegisters", "InformationRegister", "CovTemplate")],
         &[],
+        &[
+            ("DefaultRecordForm", RegisterRecord),
+            ("DefaultListForm", List),
+        ],
+    );
+}
+
+#[test]
+fn existing_file_owned_journal_managed_forms_measured_default_role() {
+    existing_file_specialty_form_owners(
+        &[("DocumentJournals", "DocumentJournal", "CovTemplate")],
+        &[("Documents", "Document", "CovRecorder")],
+        &[(
+            "DefaultForm",
+            ibcmd_restructure::service_cache::OwnedFormRole::List,
+        )],
     );
 }
 
 #[test]
 fn existing_file_owned_accumulation_register_managed_forms_on_both_exact_profiles() {
-    existing_file_specialty_nil_form_owners(
+    existing_file_specialty_form_owners(
         &[
             (
                 "AccumulationRegisters",
@@ -6701,12 +6727,16 @@ fn existing_file_owned_accumulation_register_managed_forms_on_both_exact_profile
                 "CovEnableTotalsSplitting_true_Acc",
             ),
         ],
+        &[(
+            "DefaultListForm",
+            ibcmd_restructure::service_cache::OwnedFormRole::List,
+        )],
     );
 }
 
 #[test]
 fn existing_file_owned_accounting_register_managed_forms_on_both_exact_profiles() {
-    existing_file_specialty_nil_form_owners(
+    existing_file_specialty_form_owners(
         &[
             (
                 "AccountingRegisters",
@@ -6743,12 +6773,16 @@ fn existing_file_owned_accounting_register_managed_forms_on_both_exact_profiles(
                 "CovUseStandardCommands_false_Bk",
             ),
         ],
+        &[(
+            "DefaultListForm",
+            ibcmd_restructure::service_cache::OwnedFormRole::List,
+        )],
     );
 }
 
 #[test]
 fn existing_file_owned_calculation_register_managed_forms_on_both_exact_profiles() {
-    existing_file_specialty_nil_form_owners(
+    existing_file_specialty_form_owners(
         &[
             (
                 "CalculationRegisters",
@@ -6779,14 +6813,22 @@ fn existing_file_owned_calculation_register_managed_forms_on_both_exact_profiles
                 "CovUseStandardCommands_false_Calc",
             ),
         ],
+        &[(
+            "DefaultListForm",
+            ibcmd_restructure::service_cache::OwnedFormRole::List,
+        )],
     );
 }
 
-fn existing_file_specialty_nil_form_owners(
+fn existing_file_specialty_form_owners(
     families: &[(&str, &str, &str)],
     companions: &[(&str, &str, &str)],
+    roles: &[(&str, ibcmd_restructure::service_cache::OwnedFormRole)],
 ) {
     use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_restructure::service_cache::OwnedFormRole::{
+        List, RegisterRecord, SettingsLoad, SettingsSave,
+    };
     use ibcmd_restructure::{
         configuration_service::inflate_complete_row,
         service_cache::{
@@ -6794,6 +6836,16 @@ fn existing_file_specialty_nil_form_owners(
             rows::{HELP_PROPS, REGISTRY, SYNONYMS},
         },
     };
+    use ibcmd_restructure_engine::restructure::caches::help_props::HelpProps;
+    assert_eq!(
+        [
+            RegisterRecord.wire_code(),
+            List.wire_code(),
+            SettingsLoad.wire_code(),
+            SettingsSave.wire_code()
+        ],
+        [3, 4, 10, 11]
+    );
     let physical = |base: &Path| {
         let mut db = FileDb::open(base).unwrap();
         let defs = db
@@ -6970,6 +7022,38 @@ fn existing_file_specialty_nil_form_owners(
             added.insert(form_body.clone(), body.as_bytes().to_vec());
             paths.push((descriptor, form_body));
         }
+        let role_source = |source: &BTreeMap<String, Vec<u8>>, properties: &[&str]| {
+            let mut result = source.clone();
+            for &(folder, kind, owner) in families {
+                let parent = format!("{folder}/{owner}.xml");
+                let qualified = format!("{kind}.{owner}.Form.{form}");
+                let mut xml = String::from_utf8(source[&parent].clone()).unwrap();
+                for (name, _) in roles {
+                    xml = xml.replace(
+                        &format!("<{name}>{qualified}</{name}>"),
+                        &format!("<{name}/>"),
+                    );
+                }
+                if kind == "InformationRegister" {
+                    for name in ["AuxiliaryRecordForm", "AuxiliaryListForm"] {
+                        xml = xml.replace(
+                            &format!("<{name}>{qualified}</{name}>"),
+                            &format!("<{name}/>"),
+                        );
+                    }
+                }
+                for property in properties {
+                    let empty = format!("<{property}/>");
+                    assert!(xml.contains(&empty));
+                    xml = xml.replace(&empty, &format!("<{property}>{qualified}</{property}>"));
+                }
+                result.insert(parent, xml.into_bytes());
+            }
+            result
+        };
+        if let Some((property, _)) = roles.first() {
+            added = role_source(&added, &[property]);
+        }
         let mut edited = added.clone();
         let mut flags = added.clone();
         let mut bodyless = added.clone();
@@ -6988,19 +7072,38 @@ fn existing_file_specialty_nil_form_owners(
             flags.insert(descriptor.clone(), xml.into_bytes());
             bodyless.remove(form_body).unwrap();
         }
+        let mut role_states = roles
+            .iter()
+            .skip(1)
+            .map(|(property, _)| role_source(&added, &[property]))
+            .collect::<Vec<_>>();
+        if families
+            .iter()
+            .any(|(_, kind, _)| *kind == "InformationRegister")
+        {
+            role_states.extend([
+                role_source(&added, &["DefaultRecordForm", "AuxiliaryRecordForm"]),
+                role_source(&added, &["DefaultListForm", "AuxiliaryListForm"]),
+            ]);
+        }
+        if !roles.is_empty() {
+            role_states.push(role_source(&added, &[]));
+        }
         let mut registry = None;
-        for (i, (expected, member, present, flags_changed)) in [
+        let mut states = vec![
             (&added, true, true, false),
             (&edited, true, true, false),
             (&flags, true, true, true),
             (&added, true, true, false),
             (&bodyless, true, false, false),
             (&added, true, true, false),
-            (&plain, false, false, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        states.extend(role_states.iter().map(|tree| (tree, true, true, false)));
+        if !roles.is_empty() {
+            states.push((&added, true, true, false));
+        }
+        states.push((&plain, false, false, false));
+        for (i, (expected, member, present, flags_changed)) in states.into_iter().enumerate() {
             let source = dir.join(format!("edit-{i}"));
             write(&source, expected);
             let imported = run("import", Some(&source));
@@ -7031,7 +7134,43 @@ fn existing_file_specialty_nil_form_owners(
             assert_eq!(physical(&base), nonservice);
             assert_eq!(cache(&base, DB_NAMES), names);
             let current = services(&base);
-            assert_eq!(&current[1..], &before[1..]);
+            if roles.is_empty() || !member {
+                assert_eq!(current[1], before[1]);
+            } else {
+                let mut help = HelpProps::parse(&current[1]).unwrap();
+                let mut assigned = 0;
+                for ((folder, kind, owner), id) in families.iter().zip(&ids) {
+                    let owner_source =
+                        std::str::from_utf8(&expected[&format!("{folder}/{owner}.xml")]).unwrap();
+                    let qualified = format!("{kind}.{owner}.Form.{form}");
+                    let role = roles.iter().find_map(|(property, role)| {
+                        owner_source
+                            .contains(&format!("<{property}>{qualified}</{property}>"))
+                            .then_some(*role)
+                    });
+                    let entries = help
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.key == *id)
+                        .collect::<Vec<_>>();
+                    if let Some(role) = role {
+                        let expected_entry = HelpProps::owned_form_entry(id, role);
+                        assert_eq!(entries, vec![&expected_entry]);
+                        assigned += 1;
+                    } else {
+                        assert!(entries.is_empty());
+                    }
+                }
+                if assigned == 0 {
+                    assert_eq!(current[1], before[1]);
+                }
+                help.entries.retain(|entry| !ids.contains(&entry.key));
+                let mut old = HelpProps::parse(&before[1]).unwrap();
+                help.entries.sort_by(|a, b| a.key.cmp(&b.key));
+                old.entries.sort_by(|a, b| a.key.cmp(&b.key));
+                assert_eq!(help, old);
+            }
+            assert_eq!(current[2], before[2]);
             if !member {
                 assert_eq!(current, before);
             } else if let Some(first) = &registry {

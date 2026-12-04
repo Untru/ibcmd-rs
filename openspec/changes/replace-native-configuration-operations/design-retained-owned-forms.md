@@ -48,21 +48,18 @@ unmeasured native existing-owner execution claim.
 
 ### Existing unreferenced Task form cohort
 
-The existing initial BusinessProcess/Task contract admits the measured
-declared Task managed forms but deliberately does not assign a nonnil
-default/auxiliary owner Form reference. Apply can therefore extend only the same unreferenced
-managed membership and body/descriptor lifecycle, preserving every other
+The original Task tranche admitted the measured unreferenced managed
+membership and body/descriptor lifecycle, preserving every other
 owner field, generated route/point/addressing identity, relation and cache.
 Task uses the direct Form envelope selected by the same schema-owned
 family rule as source compilation and initial publication. BusinessProcess
-uses that envelope in source compilation too, but its current initial
-child-class admission has no independent managed-form service witness.
-It remains outside this retained Form route.
+uses that envelope in source compilation too; its direct managed Form
+admission and the shared owner reference scope are described below.
 The schema-owned dormant Task UUID pair must remain identical in the old and
 effective raw descriptors and collision-free. XML cannot express those two
 fields; a reconstructing source overlay must carry them from the existing
-complete Task rather than manufacture/reset them. Nonnil owner Form refs
-remain a distinct unmeasured service capability, not a guessed role.
+complete Task rather than manufacture/reset them. The standard role
+extension below retains the same exact dormant pair proof.
 
 ### Existing unreferenced DocumentJournal form cohort
 
@@ -71,8 +68,8 @@ Column class/order, rather than the generic reference-owner layout. Bind
 that exact class and complete parent reconstruction, preserve the complete
 remaining descriptor AST including registered documents and columns, and
 reuse the initial journal registry order (Columns followed by Forms).
-Require the measured empty DefaultForm/AuxiliaryForm reference contract;
-no new owner role is inferred. The first-publication 8.5 managed navigation
+The original cohort measured the empty DefaultForm/AuxiliaryForm state;
+the measured default List role extension is described below. The first-publication 8.5 managed navigation
 form is an existing immutable envelope/registry witness. Small generated
 same-owner lifecycle controls exercise both profiles.
 
@@ -83,8 +80,8 @@ compiler's existing direct-envelope and declaring collection rule, together
 with the exact closed owner/census validation used by other managed forms.
 The first registry transition inserts that known Form class in the same
 parent-member order as the typed owner model; no runtime relation or
-unmeasured property/role is synthesized. The current initial BusinessProcess
-and Task nil Form-reference contract remains strict. Generated small own
+unmeasured property/role is synthesized. The initial unreferenced contract
+is subsequently extended by the shared standard reference proof. Generated small own
 first-publication and retained lifecycle controls on both profiles provide
 explicit implementation evidence; this is not a fresh independent native
 BusinessProcess Form oracle.
@@ -117,8 +114,8 @@ order, while the stored collection order remains unchanged. The initial
 generated Manager/type services and all unrelated physical/service facts
 must stay intact during retained Form changes. Start with independently
 bound unreferenced managed Form add/body/descriptor/remove/inverse
-controls on both profiles. Load/save Form role assignments require their
-own measured service-cache vocabulary; do not assign an unrelated role
+controls on both profiles. Load/save Form role assignments use their own
+measured service-cache vocabulary described below; do not assign an unrelated role
 code merely because a source reference can be resolved.
 
 ### Specialized FilterCriterion owner
@@ -128,9 +125,9 @@ collections in a separate two-group envelope. Validate both groups,
 including the inline command identity census and exact order, and preserve
 the complete owner outside its Form collection. Initial FilterCriterion
 type/pattern/content caches, virtual allocation and retained physical
-relations are unaffected by unreferenced Form lifecycle. Its DefaultForm
-and AuxiliaryForm role wire values must be established independently;
-the initial filter service's existing nil-reference contract remains.
+relations are unaffected by the Form lifecycle. The measured DefaultForm
+List role extends the original nil-only scope below. AuxiliaryForm remains
+unmeasured.
 
 ### Specialized InformationRegister owner
 
@@ -142,7 +139,8 @@ separately and admitted at the semantic position between inline members
 and later Template/Command children. Retained Form-only edits project out
 only the exact declared Form group; bind every unchanged inline sibling
 identity and count before touching registry entries. Unmeasured record/
-list Form role wire facts remain the explicit prior nil-reference scope.
+list Form role facts extend the former nil-only scope in the measured
+specialized reference section below.
 
 ### Specialized AccumulationRegister owner
 
@@ -185,3 +183,23 @@ owner facts rather than maintaining a separate nil-reference restriction.
 Retained role-only edits still require equal unrelated descriptor slots,
 closed graph and exact active cache preimages; the Task's dormant UUID pair
 remains independently bound. No specialized owner role codes are inferred.
+
+### Measured specialized Form references
+
+The existing specialized descriptor inverse and writer share one schema
+table for the exact role-bearing fields, revision and owner width. Historical
+settled native BSP/ERP postimages on both supported profiles independently
+establish the DocumentJournal/FilterCriterion List role, InformationRegister
+Record/List, AccumulationRegister/AccountingRegister List and SettingsStorage
+Load/Save codes. CalculationRegister has the same typed List role layout;
+its own dual-profile planner/File evidence is separate from native proof.
+
+Initial and retained publication bind every nonnil reference to the exact
+declaring Form inventory. Retained comparison projects only the schema's
+admitted reference fields and Form collection; no unrelated owner payload
+or member census is relaxed. InformationRegister's measured same-identity
+default/auxiliary record or list pair is accepted only when both fields name
+that same Form; isolated or different-identity auxiliary and distinct
+specialty-role collisions remain unmeasured. Other auxiliary roles remain
+nil-only until proven. The restructuring checker selects the exact typed
+route for measured fields, not a generic no-storage/presentation exception.

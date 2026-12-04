@@ -202,9 +202,7 @@ pub(super) fn decode(
         "unrepresented filter content item"
     );
     ensure!(
-        ["DefaultForm", "AuxiliaryForm"].iter().all(|property| props
-            .child_text(property)
-            .is_some_and(|text| text.is_empty())),
+        props.child_text("AuxiliaryForm").is_some_and(str::is_empty),
         "filter criterion has an unrepresented form reference"
     );
     let use_standard_commands = match props.child_text("UseStandardCommands") {

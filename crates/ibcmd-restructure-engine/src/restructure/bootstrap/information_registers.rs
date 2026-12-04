@@ -119,7 +119,7 @@ pub(super) fn decode(
         "unmeasured periodical recorder register"
     );
     ensure!(
-        register_forms::references_empty(KIND, props)?,
+        register_forms::unmeasured_references_empty(KIND, props)?,
         "information register form references require their own service contract"
     );
     ensure!(

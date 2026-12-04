@@ -270,12 +270,15 @@ pub const OWNED_FORM_ROLE_PROPERTY: &str = "16";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnedFormRole {
     Object,
+    RegisterRecord,
     List,
     Choice,
     Folder,
     FolderChoice,
     Report,
     ReportSettings,
+    SettingsLoad,
+    SettingsSave,
     ReportVariant,
 }
 impl OwnedFormRole {
@@ -283,11 +286,14 @@ impl OwnedFormRole {
         match self {
             Self::Object => 0,
             Self::Folder => 1,
+            Self::RegisterRecord => 3,
             Self::List => 4,
             Self::Choice => 5,
             Self::FolderChoice => 6,
             Self::Report => 8,
             Self::ReportSettings => 9,
+            Self::SettingsLoad => 10,
+            Self::SettingsSave => 11,
             Self::ReportVariant => 12,
         }
     }

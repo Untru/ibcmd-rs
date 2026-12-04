@@ -75,8 +75,7 @@ pub(super) fn decode(
         .child("Properties")
         .context("DocumentJournal properties")?;
     ensure!(
-        props.child_text("DefaultForm").is_some_and(str::is_empty)
-            && props.child_text("AuxiliaryForm").is_some_and(str::is_empty),
+        props.child_text("AuxiliaryForm").is_some_and(str::is_empty),
         "unmeasured DocumentJournal form reference"
     );
     let mut seen = BTreeSet::new();

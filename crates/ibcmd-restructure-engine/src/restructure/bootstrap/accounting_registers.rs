@@ -107,7 +107,7 @@ pub(super) fn decode(
     use ibcmd_metadata_model::metadata_model::registers::owned_forms as register_forms;
     use ibcmd_restructure::service_cache::FORM_KIND;
     ensure!(
-        register_forms::references_empty(KIND, props)?,
+        register_forms::unmeasured_references_empty(KIND, props)?,
         "unmeasured accounting register form consequence"
     );
     let account_chart = compiler

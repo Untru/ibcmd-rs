@@ -38,6 +38,7 @@ pub mod integration_service;
 pub mod interface;
 pub mod metadata_attribute_body;
 pub mod metadata_source_defaults;
+pub mod owned_form_references;
 pub mod role_rights;
 pub mod sequence;
 pub mod spreadsheet_language;

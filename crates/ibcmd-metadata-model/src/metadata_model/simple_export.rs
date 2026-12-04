@@ -7,6 +7,7 @@
 
 use anyhow::{Result, anyhow, bail};
 use ibcmd_schema::defined_type::DefinedTypeLayout;
+use ibcmd_schema::owned_form_references as form_refs;
 
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
@@ -545,10 +546,34 @@ fn settings_storage(root: &[Brace], context: &ExportContext) -> Result<Element> 
         .child(name)
         .child(synonym)
         .child(comment)
-        .child(leaf("DefaultSaveForm", named(item(fields, 5)?, context)?))
-        .child(leaf("DefaultLoadForm", named(item(fields, 4)?, context)?))
-        .child(leaf("AuxiliarySaveForm", named(item(fields, 7)?, context)?))
-        .child(leaf("AuxiliaryLoadForm", named(item(fields, 6)?, context)?));
+        .child(leaf(
+            form_refs::SETTINGS_DEFAULT_SAVE.property,
+            named(
+                item(fields, form_refs::SETTINGS_DEFAULT_SAVE.slot)?,
+                context,
+            )?,
+        ))
+        .child(leaf(
+            form_refs::SETTINGS_DEFAULT_LOAD.property,
+            named(
+                item(fields, form_refs::SETTINGS_DEFAULT_LOAD.slot)?,
+                context,
+            )?,
+        ))
+        .child(leaf(
+            form_refs::SETTINGS_AUXILIARY_SAVE.property,
+            named(
+                item(fields, form_refs::SETTINGS_AUXILIARY_SAVE.slot)?,
+                context,
+            )?,
+        ))
+        .child(leaf(
+            form_refs::SETTINGS_AUXILIARY_LOAD.property,
+            named(
+                item(fields, form_refs::SETTINGS_AUXILIARY_LOAD.slot)?,
+                context,
+            )?,
+        ));
     let children = el("ChildObjects")
         .children(owned(
             "Form",
@@ -606,8 +631,14 @@ fn filter_criterion(root: &[Brace], context: &ExportContext) -> Result<Element> 
         .child(type_)
         .child(leaf("UseStandardCommands", bool_text(item(fields, 7)?)?))
         .child(content)
-        .child(leaf("DefaultForm", named(item(fields, 8)?, context)?))
-        .child(leaf("AuxiliaryForm", named(item(fields, 9)?, context)?))
+        .child(leaf(
+            form_refs::FILTER_DEFAULT.property,
+            named(item(fields, form_refs::FILTER_DEFAULT.slot)?, context)?,
+        ))
+        .child(leaf(
+            form_refs::FILTER_AUXILIARY.property,
+            named(item(fields, form_refs::FILTER_AUXILIARY.slot)?, context)?,
+        ))
         .child(localized_element("ListPresentation", item(fields, 10)?)?)
         .child(localized_element(
             "ExtendedListPresentation",

@@ -6182,6 +6182,17 @@ mod tests {
         owners: &[(&str, &str, &str)],
         companions: &[(&str, &str, &str)],
     ) -> BTreeMap<String, Vec<u8>> {
+        reference_form_stage_with_measured_role(profile, state, with_refs, owners, companions, &[])
+    }
+
+    fn reference_form_stage_with_measured_role(
+        profile: BootstrapProfile,
+        state: usize,
+        with_refs: bool,
+        owners: &[(&str, &str, &str)],
+        companions: &[(&str, &str, &str)],
+        measured_roles: &[&str],
+    ) -> BTreeMap<String, Vec<u8>> {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -6245,35 +6256,39 @@ mod tests {
                         &format!("<ChildObjects>{member}</ChildObjects>"),
                     );
                 }
-                if with_refs {
-                    let reference = if kind == "InformationRegister" {
+                if with_refs || !measured_roles.is_empty() {
+                    let references = if !measured_roles.is_empty() {
+                        measured_roles.to_vec()
+                    } else if kind == "InformationRegister" {
                         if state == 2 {
-                            "AuxiliaryRecordForm"
+                            vec!["AuxiliaryRecordForm"]
                         } else {
-                            "DefaultRecordForm"
+                            vec!["DefaultRecordForm"]
                         }
                     } else if matches!(
                         kind,
                         "AccumulationRegister" | "AccountingRegister" | "CalculationRegister"
                     ) {
                         if state == 2 {
-                            "AuxiliaryListForm"
+                            vec!["AuxiliaryListForm"]
                         } else {
-                            "DefaultListForm"
+                            vec!["DefaultListForm"]
                         }
                     } else if state == 2 {
-                        "AuxiliaryChoiceForm"
+                        vec!["AuxiliaryChoiceForm"]
                     } else if kind == "Enum" {
-                        "DefaultListForm"
+                        vec!["DefaultListForm"]
                     } else {
-                        "DefaultObjectForm"
+                        vec!["DefaultObjectForm"]
                     };
-                    let old = format!("<{reference}/>");
-                    assert!(xml.contains(&old));
-                    xml = xml.replace(
-                        &old,
-                        &format!("<{reference}>{kind}.{owner}.Form.{name}</{reference}>"),
-                    );
+                    for reference in references {
+                        let old = format!("<{reference}/>");
+                        assert!(xml.contains(&old));
+                        xml = xml.replace(
+                            &old,
+                            &format!("<{reference}>{kind}.{owner}.Form.{name}</{reference}>"),
+                        );
+                    }
                 }
                 let mut descriptor = donor
                     .replace("0bea80ba-0214-5714-8e41-451e8bbd69ea", &id)
@@ -6541,6 +6556,85 @@ mod tests {
     }
 
     #[test]
+    fn owned_specialty_register_and_settings_bind_measured_default_roles() {
+        type Owner = (&'static str, &'static str, &'static str);
+        type Cohort<'a> = (&'a [Owner], &'a [Owner], &'static str, Option<&'static str>);
+        let cohorts: &[Cohort<'_>] = &[
+            (
+                &[("FilterCriteria", "FilterCriterion", "CovTemplate")],
+                &[("Documents", "Document", "CovRecorder")],
+                "DefaultForm",
+                None,
+            ),
+            (
+                &[("SettingsStorages", "SettingsStorage", "CovTemplate")],
+                &[],
+                "DefaultLoadForm",
+                Some("DefaultSaveForm"),
+            ),
+            (
+                &[("InformationRegisters", "InformationRegister", "CovTemplate")],
+                &[],
+                "DefaultRecordForm",
+                Some("DefaultListForm"),
+            ),
+            (
+                ACCUMULATION_FORM_OWNERS,
+                ACCUMULATION_FORM_COMPANIONS,
+                "DefaultListForm",
+                None,
+            ),
+            (
+                ACCOUNTING_FORM_OWNERS,
+                ACCOUNTING_FORM_COMPANIONS,
+                "DefaultListForm",
+                None,
+            ),
+            (
+                CALCULATION_FORM_OWNERS,
+                CALCULATION_FORM_COMPANIONS,
+                "DefaultListForm",
+                None,
+            ),
+        ];
+        for &(owners, companions, primary, secondary) in cohorts {
+            eprintln!("specialized Form cohort {}", owners[0].1);
+            let mut transitions = vec![
+                (0, 1),
+                (1, 0),
+                (1, 2),
+                (2, 1),
+                (1, 3),
+                (3, 1),
+                (1, 4),
+                (1, 5),
+                (5, 1),
+            ];
+            if secondary.is_some() {
+                transitions.extend([(5, 6), (6, 5)]);
+            }
+            if owners[0].1 == "InformationRegister" {
+                transitions.extend([(1, 7), (7, 1), (5, 8), (8, 5), (7, 8), (8, 7)]);
+            }
+            exercise_owned_managed_form_transitions(
+                |profile, state| {
+                    let roles = match state {
+                        5 => secondary.into_iter().collect::<Vec<_>>(),
+                        6 => Vec::new(),
+                        7 => vec!["DefaultRecordForm", "AuxiliaryRecordForm"],
+                        8 => vec!["DefaultListForm", "AuxiliaryListForm"],
+                        _ => vec![primary],
+                    };
+                    reference_form_stage_with_measured_role(
+                        profile, state, false, owners, companions, &roles,
+                    )
+                },
+                &transitions,
+            );
+        }
+    }
+
+    #[test]
     fn owned_information_register_managed_forms_refuse_roles_and_unrelated_member_groups() {
         exercise_register_form_refusals(
             &[("InformationRegisters", "InformationRegister", "CovTemplate")],
@@ -6632,6 +6726,34 @@ mod tests {
                 let mut changed = after.clone();
                 changed.insert(owner.clone(), with_role[owner].clone());
                 assert!(project(&changed).is_err());
+                if kind == "InformationRegister" {
+                    use ibcmd_metadata_model::metadata_model::specialized_owned_form_references as role_values;
+                    use ibcmd_restructure::schema::owned_form_references as field;
+                    let id = declared.forms.identities[0].clone();
+                    let other =
+                        uuid::Uuid::from_u128(0x817af600_0000_4000_8000_000000000099).to_string();
+                    let mut assigned = tree.clone();
+                    let [_, record, ..] = assigned.as_list_mut().unwrap().as_mut_slice() else {
+                        panic!("owner")
+                    };
+                    let record = record.as_list_mut().unwrap();
+                    record[field::INFORMATION_DEFAULT_RECORD.slot] = Brace::atom(id.clone());
+                    record[field::INFORMATION_AUXILIARY_RECORD.slot] = Brace::atom(other.clone());
+                    assert!(
+                        role_values::roles(kind, &assigned, &[id.clone(), other]).is_err(),
+                        "different declared Form alias must refuse"
+                    );
+                    let [_, record, ..] = assigned.as_list_mut().unwrap().as_mut_slice() else {
+                        panic!("owner")
+                    };
+                    let record = record.as_list_mut().unwrap();
+                    record[field::INFORMATION_AUXILIARY_RECORD.slot] = Brace::atom(id.clone());
+                    record[field::INFORMATION_DEFAULT_LIST.slot] = Brace::atom(id.clone());
+                    assert!(
+                        role_values::roles(kind, &assigned, &[id]).is_err(),
+                        "different role collision must refuse"
+                    );
+                }
                 let mut swapped = tree.clone();
                 let [_, _, _, groups @ ..] = swapped.as_list_mut().unwrap().as_mut_slice() else {
                     panic!("groups")
@@ -6744,8 +6866,17 @@ mod tests {
             else {
                 panic!("reference")
             };
-            *default = Brace::atom(form);
+            *default = Brace::atom(form.clone());
             assert!(!filter_criterion_form_references_empty(&nonnil).unwrap());
+            let mut changed = after.clone();
+            changed.insert(owner.clone(), deflate(&serialize_row(&nonnil)).unwrap());
+            assert!(project(&changed).is_ok());
+            let [_, record, ..] = nonnil.as_list_mut().unwrap().as_mut_slice() else {
+                panic!("owner")
+            };
+            record.as_list_mut().unwrap()
+                [ibcmd_restructure::schema::owned_form_references::FILTER_AUXILIARY.slot] =
+                Brace::atom(form);
             let mut changed = after.clone();
             changed.insert(owner.clone(), deflate(&serialize_row(&nonnil)).unwrap());
             assert!(project(&changed).is_err());
@@ -6840,10 +6971,37 @@ mod tests {
             let [_, _, _, _, load, ..] = record.as_list_mut().unwrap().as_mut_slice() else {
                 panic!("load form")
             };
-            *load = Brace::atom(form);
+            *load = Brace::atom(form.clone());
             assert!(!settings_storage_form_references_empty(&nonnil).unwrap());
             let mut changed = after.clone();
             changed.insert(owner.clone(), deflate(&serialize_row(&nonnil)).unwrap());
+            assert!(project(&changed).is_ok());
+            let mutate = |field: usize, value: Brace| {
+                let mut changed = nonnil.clone();
+                let [_, record, ..] = changed.as_list_mut().unwrap().as_mut_slice() else {
+                    panic!("owner")
+                };
+                record.as_list_mut().unwrap()[field] = value;
+                let mut source = after.clone();
+                source.insert(owner.clone(), deflate(&serialize_row(&changed)).unwrap());
+                source
+            };
+            use ibcmd_restructure::schema::owned_form_references as roles;
+            assert!(
+                project(&mutate(
+                    roles::SETTINGS_DEFAULT_SAVE.slot,
+                    Brace::atom(form.clone())
+                ))
+                .is_err()
+            );
+            assert!(
+                project(&mutate(
+                    roles::SETTINGS_DEFAULT_LOAD.slot,
+                    Brace::atom(owner.clone())
+                ))
+                .is_err()
+            );
+            let changed = mutate(roles::SETTINGS_AUXILIARY_LOAD.slot, Brace::atom(form));
             assert!(project(&changed).is_err());
             let mut bad_group = tree.clone();
             let [_, _, _, templates, forms] = bad_group.as_list_mut().unwrap().as_mut_slice()
@@ -7091,6 +7249,12 @@ mod tests {
                 "<DefaultForm>DocumentJournal.CovTemplate.Form.OwnedJournalForm</DefaultForm>",
             );
         }
+        if state == 7 {
+            journal = journal.replace(
+                "<AuxiliaryForm/>",
+                "<AuxiliaryForm>DocumentJournal.CovTemplate.Form.OwnedJournalForm</AuxiliaryForm>",
+            );
+        }
         if state == 6 {
             journal = journal.replace(
                 "<UseStandardCommands>true</UseStandardCommands>",
@@ -7171,6 +7335,14 @@ mod tests {
     }
 
     #[test]
+    fn owned_specialty_journal_binds_measured_default_list_role() {
+        exercise_owned_managed_form_transitions(
+            journal_form_stage,
+            &[(0, 5), (5, 1), (1, 5), (5, 0)],
+        );
+    }
+
+    #[test]
     fn owned_journal_managed_form_refuses_unmeasured_reference_or_owner_property() {
         use ibcmd_restructure::service_cache::rows::SYNONYMS;
         use ibcmd_restructure_engine::restructure::bootstrap::{
@@ -7186,7 +7358,7 @@ mod tests {
             };
             let (registry, help, synonyms) =
                 (service(REGISTRY), service(HELP_PROPS), service(SYNONYMS));
-            for state in [5, 6] {
+            for state in [7, 6] {
                 let after = journal_form_stage(profile, state);
                 assert!(
                     project_existing_owned_forms(&ExistingOwnedFormsInput {
@@ -7202,7 +7374,7 @@ mod tests {
             }
             // Even an unchanged nonnil owner ref cannot be silently assigned
             // a role during a later managed body edit.
-            let pre = journal_form_stage(profile, 5);
+            let pre = journal_form_stage(profile, 7);
             let mut after = pre.clone();
             let donor = journal_form_stage(profile, 3);
             let body = "817af400-0000-4000-8000-000000000001.0";
@@ -7360,7 +7532,7 @@ mod tests {
                 );
                 let proof = bind(&source, profile, &staged, &active)
                     .unwrap_or_else(|err| panic!("{profile:?}/{from}->{to} SQL bind {err:#}"))
-                    .expect("owned Form SQL proof");
+                    .unwrap_or_else(|| panic!("{profile:?}/{from}->{to} no owned Form SQL proof"));
                 assert!(proof.scheduled_jobs.is_none());
                 assert_eq!(proof.added_rows, added);
                 assert_eq!(

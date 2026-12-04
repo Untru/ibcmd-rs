@@ -43,7 +43,6 @@ pub const REGISTER_EMPTY_PROPERTIES: &[&str] = &[
     "Schedule",
     "ScheduleValue",
     "ScheduleDate",
-    "DefaultListForm",
     "AuxiliaryListForm",
 ];
 pub const CHART_PRESENTATIONS: &[&str] = &[

@@ -39,6 +39,7 @@ use crate::metadata_model::objects::parts::Compat;
 use crate::metadata_model::standard_pictures::standard_picture_name;
 use crate::metadata_model::xml::Element;
 use ibcmd_schema::information_register_policy as ir_policy;
+use ibcmd_schema::owned_form_references as form_refs;
 
 /// Rows up to compatibility 8.3.24 keep the older child wrappers (see
 /// `registers_parts::Generation`).
@@ -636,10 +637,26 @@ fn information_register(row: &Brace, context: &ExportContext) -> Result<Element>
         .child(comment)
         .child(flag("UseStandardCommands", row.slot(21)?)?)
         .child(code("EditType", row.slot(20)?, EDIT_TYPE)?)
-        .child(reference("DefaultRecordForm", row.slot(16)?, context)?)
-        .child(reference("DefaultListForm", row.slot(17)?, context)?)
-        .child(reference("AuxiliaryRecordForm", row.slot(27)?, context)?)
-        .child(reference("AuxiliaryListForm", row.slot(28)?, context)?);
+        .child(reference(
+            form_refs::INFORMATION_DEFAULT_RECORD.property,
+            row.slot(form_refs::INFORMATION_DEFAULT_RECORD.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::INFORMATION_DEFAULT_LIST.property,
+            row.slot(form_refs::INFORMATION_DEFAULT_LIST.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::INFORMATION_AUXILIARY_RECORD.property,
+            row.slot(form_refs::INFORMATION_AUXILIARY_RECORD.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::INFORMATION_AUXILIARY_LIST.property,
+            row.slot(form_refs::INFORMATION_AUXILIARY_LIST.slot)?,
+            context,
+        )?);
     if let Some(block) = standard_attributes(row.slot(26)?, owner, context)? {
         properties.children.push(block);
     }
@@ -771,8 +788,16 @@ fn accumulation_register(row: &Brace, context: &ExportContext) -> Result<Element
         .child(synonym)
         .child(comment)
         .child(flag("UseStandardCommands", row.slot(16)?)?)
-        .child(reference("DefaultListForm", row.slot(14)?, context)?)
-        .child(reference("AuxiliaryListForm", row.slot(22)?, context)?)
+        .child(reference(
+            form_refs::ACCUMULATION_DEFAULT_LIST.property,
+            row.slot(form_refs::ACCUMULATION_DEFAULT_LIST.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::ACCUMULATION_AUXILIARY_LIST.property,
+            row.slot(form_refs::ACCUMULATION_AUXILIARY_LIST.slot)?,
+            context,
+        )?)
         .child(code("RegisterType", row.slot(15)?, REGISTER_TYPE)?)
         .child(flag("IncludeHelpInContents", row.slot(17)?)?);
     if let Some(block) = standard_attributes(row.slot(21)?, owner, context)? {
@@ -877,8 +902,16 @@ fn accounting_register(row: &Brace, context: &ExportContext) -> Result<Element> 
         .child(reference("ChartOfAccounts", at(18)?, context)?)
         .child(flag("Correspondence", at(20)?)?)
         .child(leaf("PeriodAdjustmentLength", atom(at(29)?)?))
-        .child(reference("DefaultListForm", at(19)?, context)?)
-        .child(reference("AuxiliaryListForm", at(25)?, context)?);
+        .child(reference(
+            form_refs::ACCOUNTING_DEFAULT_LIST.property,
+            at(form_refs::ACCOUNTING_DEFAULT_LIST.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::ACCOUNTING_AUXILIARY_LIST.property,
+            at(form_refs::ACCOUNTING_AUXILIARY_LIST.slot)?,
+            context,
+        )?);
     if let Some(block) = standard_attributes(at(24)?, owner, context)? {
         properties.children.push(block);
     }
@@ -982,8 +1015,16 @@ fn calculation_register(row: &Brace, context: &ExportContext) -> Result<Element>
         .child(synonym)
         .child(comment)
         .child(flag("UseStandardCommands", row.slot(24)?)?)
-        .child(reference("DefaultListForm", row.slot(23)?, context)?)
-        .child(reference("AuxiliaryListForm", row.slot(29)?, context)?)
+        .child(reference(
+            form_refs::CALCULATION_DEFAULT_LIST.property,
+            row.slot(form_refs::CALCULATION_DEFAULT_LIST.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::CALCULATION_AUXILIARY_LIST.property,
+            row.slot(form_refs::CALCULATION_AUXILIARY_LIST.slot)?,
+            context,
+        )?)
         .child(code(
             "Periodicity",
             row.slot(16)?,
@@ -1144,8 +1185,16 @@ fn document_journal(row: &Brace, context: &ExportContext) -> Result<Element> {
         .child(name)
         .child(synonym)
         .child(comment)
-        .child(reference("DefaultForm", row.slot(4)?, context)?)
-        .child(reference("AuxiliaryForm", row.slot(13)?, context)?)
+        .child(reference(
+            form_refs::JOURNAL_DEFAULT.property,
+            row.slot(form_refs::JOURNAL_DEFAULT.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::JOURNAL_AUXILIARY.property,
+            row.slot(form_refs::JOURNAL_AUXILIARY.slot)?,
+            context,
+        )?)
         .child(flag("UseStandardCommands", row.slot(5)?)?)
         .child(references("RegisteredDocuments", row.slot(6)?, context)?)
         .child(flag("IncludeHelpInContents", row.slot(7)?)?);

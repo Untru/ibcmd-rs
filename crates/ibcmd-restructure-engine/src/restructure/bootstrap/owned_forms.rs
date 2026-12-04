@@ -8,10 +8,12 @@ use ibcmd_metadata_model::metadata_model::{
     brace::parse_row_strict as parse_row,
     common::{FormServiceFacts, owned_form_envelope_for_owner, owned_form_service_facts_for},
     export::{ExportContext, owned_object_names},
+    specialized_owned_form_references as specialty_roles,
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     descriptor::{OwnedFormEnvelope, OwnedForms},
+    service_cache::OwnedFormRole,
 };
 
 use crate::{
@@ -37,6 +39,7 @@ struct FormFamily {
 pub(super) struct InitialOwnedForms {
     pub forms: Vec<OwnedForm>,
     names: BTreeSet<String>,
+    specialty_roles: BTreeMap<String, OwnedFormRole>,
 }
 
 impl InitialOwnedForms {
@@ -50,10 +53,8 @@ impl InitialOwnedForms {
         declared: &mut BTreeSet<String>,
     ) -> Result<()> {
         let collection = super::existing_owned_forms::owned_form_members(kind, tree)?;
-        if kind == ibcmd_metadata_model::metadata_model::simple::SETTINGS_STORAGE_KIND {
-            ensure!(ibcmd_metadata_model::metadata_model::simple::settings_storage_form_references_empty(tree)?, "unmeasured SettingsStorage Form roles");
-        } else if kind == ibcmd_metadata_model::metadata_model::simple::FILTER_CRITERION_KIND {
-            ensure!(ibcmd_metadata_model::metadata_model::simple::filter_criterion_form_references_empty(tree)?, "unmeasured FilterCriterion Form roles");
+        if ibcmd_restructure::schema::owned_form_references::supported(kind) {
+            self.bind_specialty_roles(kind, tree, &collection.identities)?;
         } else if !ibcmd_metadata_model::metadata_model::registers::owned_forms::supported(kind)
             && !collection.identities.is_empty()
             && !super::existing_owned_forms::form_reference_roles_supported(kind)
@@ -96,7 +97,12 @@ impl InitialOwnedForms {
                 (kind == ibcmd_restructure::schema::document_journal_layout::FORM_KIND)
                     .then_some(id)
             })
-            .collect();
+            .collect::<Vec<_>>();
+        self.bind_specialty_roles(
+            ibcmd_restructure::schema::document_journal_layout::KIND,
+            tree,
+            &ids,
+        )?;
         self.bind_identities(
             owner,
             FormFamily {
@@ -108,6 +114,21 @@ impl InitialOwnedForms {
             context,
             declared,
         )
+    }
+
+    fn bind_specialty_roles(
+        &mut self,
+        kind: &str,
+        tree: &ibcmd_metadata_model::metadata_model::brace::Brace,
+        identities: &[String],
+    ) -> Result<()> {
+        for (id, role) in specialty_roles::roles(kind, tree, identities)? {
+            ensure!(
+                self.specialty_roles.insert(id, role).is_none(),
+                "duplicate specialized Form role owner"
+            );
+        }
+        Ok(())
     }
 
     fn bind_identities(
@@ -264,7 +285,7 @@ impl InitialOwnedForms {
     ) -> Result<()> {
         use crate::restructure::caches::help_props::HelpProps;
         use ibcmd_restructure::service_cache::{OWNED_FORM_REFERENCES, rows};
-        let mut roles = BTreeMap::new();
+        let mut roles = self.specialty_roles.clone();
         for owner in owners {
             let properties = owner.names().collect::<BTreeSet<_>>();
             for (property, role) in OWNED_FORM_REFERENCES {

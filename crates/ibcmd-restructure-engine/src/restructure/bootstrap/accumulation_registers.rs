@@ -104,7 +104,7 @@ pub(super) fn decode(
         "accumulation register full-text search has no measured service contract"
     );
     ensure!(
-        register_forms::references_empty(KIND, props)?,
+        register_forms::unmeasured_references_empty(KIND, props)?,
         "accumulation register form references require a separate service contract"
     );
     let mut slots = Vec::new();

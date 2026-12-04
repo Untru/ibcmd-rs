@@ -17,11 +17,11 @@ use ibcmd_metadata_model::metadata_model::{
     },
     simple::{
         FILTER_CRITERION_COMMAND_CLASS, FILTER_CRITERION_KIND, SETTINGS_STORAGE_KIND,
-        filter_criterion_form_references_empty, filter_criterion_owned_members,
-        filter_criterion_without_owned_forms, settings_storage_form_references_empty,
+        filter_criterion_owned_members, filter_criterion_without_owned_forms,
         settings_storage_owned_members, settings_storage_without_owned_forms,
         specialized_form_owner,
     },
+    specialized_owned_form_references as specialty_roles,
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
@@ -165,11 +165,12 @@ fn form_references(kind: &str) -> &'static [(&'static str, OwnedFormRole)] {
 /// Only schema-owned properties of the exact declaring family may select
 /// the retained Form route; the planner still binds their UUID values.
 pub fn owned_form_reference_property(kind: &str, property: &str) -> bool {
-    form_reference_roles_supported(kind)
-        && (form_references(kind)
-            .iter()
-            .any(|(name, _)| *name == property)
-            || (kind == REPORT_KIND && property == REPORT_AUXILIARY_VARIANT_PROPERTY))
+    ibcmd_restructure::schema::owned_form_references::measured_property(kind, property)
+        || form_reference_roles_supported(kind)
+            && (form_references(kind)
+                .iter()
+                .any(|(name, _)| *name == property)
+                || (kind == REPORT_KIND && property == REPORT_AUXILIARY_VARIANT_PROPERTY))
 }
 
 pub fn owned_form_body_suffix() -> Result<&'static str> {
@@ -186,41 +187,47 @@ type Stored<'a> = BTreeMap<String, &'a Vec<u8>>;
 fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
     if kind == JOURNAL {
         ensure!(
-            journal_without_owned_forms(before)? == journal_without_owned_forms(after)?,
+            specialty_roles::without_references(kind, &journal_without_owned_forms(before)?)?
+                == specialty_roles::without_references(kind, &journal_without_owned_forms(after)?)?,
             "owned Journal Form transition changes an unrelated owner property or collection"
         );
         return Ok(());
     }
     if kind == SETTINGS_STORAGE_KIND {
         ensure!(
-            settings_storage_form_references_empty(before)?
-                && settings_storage_form_references_empty(after)?,
-            "unmeasured SettingsStorage Form roles"
-        );
-        ensure!(
-            settings_storage_without_owned_forms(before)?
-                == settings_storage_without_owned_forms(after)?,
+            specialty_roles::without_references(
+                kind,
+                &settings_storage_without_owned_forms(before)?
+            )? == specialty_roles::without_references(
+                kind,
+                &settings_storage_without_owned_forms(after)?
+            )?,
             "owned SettingsStorage Form transition changes an unrelated owner property or collection"
         );
         return Ok(());
     }
     if kind == FILTER_CRITERION_KIND {
         ensure!(
-            filter_criterion_form_references_empty(before)?
-                && filter_criterion_form_references_empty(after)?,
-            "unmeasured FilterCriterion Form roles"
-        );
-        ensure!(
-            filter_criterion_without_owned_forms(before)?
-                == filter_criterion_without_owned_forms(after)?,
+            specialty_roles::without_references(
+                kind,
+                &filter_criterion_without_owned_forms(before)?
+            )? == specialty_roles::without_references(
+                kind,
+                &filter_criterion_without_owned_forms(after)?
+            )?,
             "owned FilterCriterion Form transition changes an unrelated owner property or collection"
         );
         return Ok(());
     }
     if register_forms::supported(kind) {
         ensure!(
-            register_forms::without_forms(kind, before)?
-                == register_forms::without_forms(kind, after)?,
+            specialty_roles::without_references(
+                kind,
+                &register_forms::without_forms(kind, before)?
+            )? == specialty_roles::without_references(
+                kind,
+                &register_forms::without_forms(kind, after)?
+            )?,
             "owned register Form transition changes an unrelated owner property or collection"
         );
         return Ok(());
@@ -267,6 +274,9 @@ fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
 /// in two complete typed descriptor records. Publication still proves the
 /// whole owner, membership, body and service preimages independently.
 pub fn owned_form_reference_changed(kind: &str, before: &Brace, after: &Brace) -> Result<bool> {
+    if ibcmd_restructure::schema::owned_form_references::supported(kind) {
+        return specialty_roles::references_changed(kind, before, after);
+    }
     if !form_reference_roles_supported(kind) {
         return Ok(false);
     }
@@ -897,68 +907,60 @@ pub fn project_existing_owned_forms(
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            let (old_roles, new_roles) = if register_forms::supported(kind) {
-                for graph in [&old_graph, &new_graph] {
-                    let (_, xml) = graph.descriptor(owner)?;
-                    let document = MetadataXml::parse(xml)?;
-                    let props = document
-                        .object()?
-                        .child("Properties")
-                        .context("register Form owner properties missing")?;
-                    ensure!(
-                        register_forms::references_empty(kind, props)?,
-                        "unmeasured register Form roles"
-                    );
-                }
-                (BTreeMap::new(), BTreeMap::new())
-            } else if kind == JOURNAL || specialized_form_owner(kind) {
-                (BTreeMap::new(), BTreeMap::new())
-            } else {
-                let old_facts = ObjectFacts::parse(kind, &old_tree)?;
-                let new_facts = ObjectFacts::parse(kind, &new_tree)?;
-                let old_roles = roles(&old_facts, &prior)?;
-                let new_roles = roles(&new_facts, &next)?;
-                if super::nonpersistent::admitted(kind) {
-                    if defined_types.is_none() {
-                        defined_types = Some(defined_type_ids(&old_graph, &old)?);
-                    }
-                    let declared = defined_types
-                        .as_ref()
-                        .context("missing declared types")?
-                        .iter()
-                        .map(|(id, name)| (*id, name.as_str()))
-                        .collect();
-                    // Both source owner records have identical non-Form member
-                    // collections and type layouts. Derive their retained type
-                    // property from that exact raw graph, not the cache itself.
-                    let dependency = super::type_dependencies::member_owner_property(
-                        &old_facts,
-                        &Members::parse(kind, &old_tree)?,
-                        &declared,
-                    )?;
-                    let owner_help = |facts: &ObjectFacts| -> Result<Entry> {
-                        let mut entry = HelpProps::nonpersistent_entry(facts)?;
-                        if let Some(value) = &dependency {
-                            entry
-                                .props
-                                .push((TYPE_DEPENDENCIES_PROPERTY.to_owned(), value.clone()));
+            let (old_roles, new_roles) =
+                if ibcmd_restructure::schema::owned_form_references::supported(kind) {
+                    (
+                        specialty_roles::roles(kind, &old_tree, &old_forms.identities)?,
+                        specialty_roles::roles(kind, &new_tree, &new_forms.identities)?,
+                    )
+                } else if specialized_form_owner(kind) {
+                    (BTreeMap::new(), BTreeMap::new())
+                } else {
+                    let old_facts = ObjectFacts::parse(kind, &old_tree)?;
+                    let new_facts = ObjectFacts::parse(kind, &new_tree)?;
+                    let old_roles = roles(&old_facts, &prior)?;
+                    let new_roles = roles(&new_facts, &next)?;
+                    if super::nonpersistent::admitted(kind) {
+                        if defined_types.is_none() {
+                            defined_types = Some(defined_type_ids(&old_graph, &old)?);
                         }
-                        Ok(entry)
-                    };
-                    ensure!(
-                        old_cache
-                            .nonpersistent_owners
-                            .insert(owner.clone(), owner_help(&old_facts)?)
-                            .is_none()
-                            && new_cache
+                        let declared = defined_types
+                            .as_ref()
+                            .context("missing declared types")?
+                            .iter()
+                            .map(|(id, name)| (*id, name.as_str()))
+                            .collect();
+                        // Both source owner records have identical non-Form member
+                        // collections and type layouts. Derive their retained type
+                        // property from that exact raw graph, not the cache itself.
+                        let dependency = super::type_dependencies::member_owner_property(
+                            &old_facts,
+                            &Members::parse(kind, &old_tree)?,
+                            &declared,
+                        )?;
+                        let owner_help = |facts: &ObjectFacts| -> Result<Entry> {
+                            let mut entry = HelpProps::nonpersistent_entry(facts)?;
+                            if let Some(value) = &dependency {
+                                entry
+                                    .props
+                                    .push((TYPE_DEPENDENCIES_PROPERTY.to_owned(), value.clone()));
+                            }
+                            Ok(entry)
+                        };
+                        ensure!(
+                            old_cache
                                 .nonpersistent_owners
-                                .insert(owner.clone(), owner_help(&new_facts)?)
-                                .is_none(),
-                        "duplicate retained nonpersistent Form owner"
-                    );
-                }
-                (old_roles, new_roles)
-            };
+                                .insert(owner.clone(), owner_help(&old_facts)?)
+                                .is_none()
+                                && new_cache
+                                    .nonpersistent_owners
+                                    .insert(owner.clone(), owner_help(&new_facts)?)
+                                    .is_none(),
+                            "duplicate retained nonpersistent Form owner"
+                        );
+                    }
+                    (old_roles, new_roles)
+                };
             old_cache.forms.extend(cache_values(&prior, &old_roles));
             new_cache.forms.extend(cache_values(&next, &new_roles));
             let mut additions = Vec::new();

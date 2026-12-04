@@ -278,13 +278,14 @@ pub fn without_forms(kind: &str, row: &Brace) -> Result<Brace> {
     Ok(projected)
 }
 
-/// The service's existing unreferenced-form scope, in XML property names.
-/// This does not infer wire roles for an unmeasured referent.
-pub fn references_empty(kind: &str, properties: &Element) -> Result<bool> {
+/// Refuse any nonnil source field without a measured role. The raw graph
+/// independently binds the admitted fields to the declared Form identities.
+pub fn unmeasured_references_empty(kind: &str, properties: &Element) -> Result<bool> {
     Ok(layout(kind)
         .context("unknown specialized register Form schema")?
         .references
         .iter()
+        .filter(|property| !ibcmd_schema::owned_form_references::measured_property(kind, property))
         .all(|property| properties.child_text(property).is_some_and(str::is_empty)))
 }
 

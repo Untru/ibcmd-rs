@@ -842,6 +842,7 @@ pub use ibcmd_schema::initial_cache_phases;
 pub use ibcmd_schema::integration_service as integration_service_layout;
 pub use ibcmd_schema::metadata_child_storage_facts;
 pub use ibcmd_schema::mssql_publication;
+pub use ibcmd_schema::owned_form_references;
 pub use ibcmd_schema::sequence as sequence_layout;
 mod accumulation;
 pub use accumulation::*;
