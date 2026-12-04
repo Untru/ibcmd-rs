@@ -149,9 +149,10 @@ impl Job {
 }
 
 /// The caller has independently reconstructed both complete descriptors.
-/// Match every remaining stored field exactly after projecting only the
-/// measured mutable defaults; decoded XML equality alone is insufficient.
-pub(super) fn require_retained_defaults_only(before: &Brace, after: &Brace) -> Result<()> {
+/// The closed compiler verifies the same header UUID and both complete
+/// typed descriptors. Match everything outside the known version-2 fields
+/// exactly; decoded XML equality by itself is insufficient.
+pub(super) fn require_retained_fields_only(before: &Brace, after: &Brace) -> Result<()> {
     use ibcmd_restructure::scheduled_jobs::DescriptorLayout as L;
     let mut effective = after.clone();
     let old_fields = before
@@ -164,34 +165,17 @@ pub(super) fn require_retained_defaults_only(before: &Brace, after: &Brace) -> R
         .and_then(|items| items.get_mut(L::PAYLOAD))
         .and_then(Brace::as_list_mut)
         .context("effective ScheduledJob payload absent")?;
-    // Both exact historical profiles instantiate the new disabled
-    // predefined job while changing Use true→false and Predefined
-    // false→true together. No retained existing instance's Use may be
-    // rewritten on the strength of this seed-only observation.
-    let measured_disable = old_fields.get(L::PREDEFINED).and_then(Brace::as_atom)
-        == Some(L::STORED_FALSE)
-        && new_fields.get(L::PREDEFINED).and_then(Brace::as_atom) == Some(L::STORED_TRUE)
-        && old_fields.get(L::USE).and_then(Brace::as_atom) == Some(L::STORED_TRUE)
-        && new_fields.get(L::USE).and_then(Brace::as_atom) == Some(L::STORED_FALSE);
-    if measured_disable {
-        *new_fields
-            .get_mut(L::USE)
-            .context("effective ScheduledJob Use absent")? = old_fields
-            .get(L::USE)
-            .context("active ScheduledJob Use absent")?
-            .clone();
-    }
-    for slot in L::MUTABLE_DEFAULTS {
+    for slot in L::RETAINED_FIELDS {
         *new_fields
             .get_mut(*slot)
-            .context("effective ScheduledJob default absent")? = old_fields
+            .context("effective ScheduledJob typed field absent")? = old_fields
             .get(*slot)
-            .context("active ScheduledJob default absent")?
+            .context("active ScheduledJob typed field absent")?
             .clone();
     }
     ensure!(
         &effective == before,
-        "retained ScheduledJob changes a field outside the measured defaults"
+        "retained ScheduledJob changes a field outside the closed descriptor"
     );
     Ok(())
 }

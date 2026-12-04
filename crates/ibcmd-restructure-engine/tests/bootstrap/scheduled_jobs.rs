@@ -139,22 +139,58 @@ fn retained_scheduled_job_descriptor_projection_binds_existing_registry() {
             inflate(&projection.registry.bytes).unwrap(),
             inflate(registry).unwrap()
         );
-        let mut unmeasured = after.clone();
-        // Use/MethodName are deliberately not in the measured transition.
+        let mut retained = after.clone();
+        // Use belongs to the descriptor and new-instance defaults, while
+        // existing instance flags are independently bound by the executor.
         tree.as_list_mut().unwrap()[1].as_list_mut().unwrap()[4] = Brace::num(1);
-        unmeasured
+        tree.as_list_mut().unwrap()[1].as_list_mut().unwrap()[7] = Brace::str("ChangedHandler");
+        retained
             .staged_rows
             .insert(owner.clone(), deflate(&serialize_row(&tree)).unwrap());
-        regenerate_versions(&mut unmeasured);
-        assert!(
-            project_existing_root_registry(&ExistingRootRegistryInput {
-                before: &before.staged_rows,
-                effective: &unmeasured.staged_rows,
-                registry,
-                profile
-            })
-            .is_err()
-        );
+        regenerate_versions(&mut retained);
+        let retained_projection = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &before.staged_rows,
+            effective: &retained.staged_rows,
+            registry,
+            profile,
+        })
+        .unwrap();
+        assert!(!retained_projection.modified[0].registry_header_changed);
+        let renamed = String::from_utf8(serialize_row(&tree))
+            .unwrap()
+            .replace("\"CovPredefined_true\"", "\"RenamedJob\"");
+        retained
+            .staged_rows
+            .insert(owner.clone(), deflate(renamed.as_bytes()).unwrap());
+        regenerate_versions(&mut retained);
+        let renamed_projection = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &before.staged_rows,
+            effective: &retained.staged_rows,
+            registry,
+            profile,
+        })
+        .unwrap();
+        assert!(renamed_projection.modified[0].registry_header_changed);
+        assert_eq!(renamed_projection.modified[0].after_name, "RenamedJob");
+        assert_eq!(renamed_projection.modified[0].after.uuid, owner);
+        for invalid in [
+            renamed.replace("\"ChangedHandler\"", "\"Invalid Handler\""),
+            renamed.replace("\"RenamedJob\"", "\"Invalid/Job\""),
+        ] {
+            retained
+                .staged_rows
+                .insert(owner.clone(), deflate(invalid.as_bytes()).unwrap());
+            regenerate_versions(&mut retained);
+            assert!(
+                project_existing_root_registry(&ExistingRootRegistryInput {
+                    before: &before.staged_rows,
+                    effective: &retained.staged_rows,
+                    registry,
+                    profile,
+                })
+                .is_err()
+            );
+        }
     }
 }
 
@@ -202,20 +238,20 @@ fn retained_scheduled_job_ordinary_to_disabled_predefined_binds_measured_pair() 
             (Some("1"), Some("0"))
         );
         fields[4] = Brace::num(0);
-        let mut unmeasured = before.clone();
-        unmeasured
+        let mut use_only = before.clone();
+        use_only
             .staged_rows
             .insert(owner.clone(), deflate(&serialize_row(&tree)).unwrap());
-        regenerate_versions(&mut unmeasured);
-        assert!(
-            project_existing_root_registry(&ExistingRootRegistryInput {
-                before: &before.staged_rows,
-                effective: &unmeasured.staged_rows,
-                registry,
-                profile
-            })
-            .is_err()
-        );
+        regenerate_versions(&mut use_only);
+        let isolated = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &before.staged_rows,
+            effective: &use_only.staged_rows,
+            registry,
+            profile,
+        })
+        .unwrap();
+        assert_eq!(isolated.modified.len(), 1);
+        assert!(!isolated.modified[0].registry_header_changed);
         tree.as_list_mut().unwrap()[1].as_list_mut().unwrap()[5] = Brace::num(1);
         let mut after = before.clone();
         after

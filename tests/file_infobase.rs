@@ -4883,27 +4883,40 @@ fn retained_scheduled_job_lifecycle(xml_overlay: bool) {
                 "<RestartIntervalOnFailure>50</RestartIntervalOnFailure>",
             );
         assert_ne!(changed, before);
-        let stage_root = dir.join("stage");
         let sequence = std::cell::Cell::new(0usize);
-        let write_stage = |descriptor_xml: &str| {
+        let renamed_descriptor = "ScheduledJobs/RenamedJob.xml";
+        let write_stage_named = |descriptor_xml: &str, rename: bool| {
+            let number = sequence.get();
+            sequence.set(number + 1);
+            let stage_root = dir.join(format!("stage-{number}"));
             for (relative, bytes) in &stage {
-                let path = stage_root.join(relative);
+                let path = stage_root.join(if rename && relative == descriptor {
+                    renamed_descriptor
+                } else {
+                    relative
+                });
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(
-                    path,
-                    if relative == descriptor {
-                        descriptor_xml.as_bytes()
-                    } else {
-                        bytes
-                    },
-                )
-                .unwrap();
+                if rename && relative == "Configuration.xml" {
+                    let updated = String::from_utf8(bytes.clone()).unwrap().replace(
+                        "<ScheduledJob>CovPredefined_true</ScheduledJob>",
+                        "<ScheduledJob>RenamedJob</ScheduledJob>",
+                    );
+                    fs::write(path, updated).unwrap();
+                } else {
+                    fs::write(
+                        path,
+                        if relative == descriptor {
+                            descriptor_xml.as_bytes()
+                        } else {
+                            bytes
+                        },
+                    )
+                    .unwrap();
+                }
             }
             // Exercise the exact retained publication over a complete CF
             // produced by this same own compiler. The raw source overlay's
             // separate XML roundtrip gate is not bypassed or weakened.
-            let number = sequence.get();
-            sequence.set(number + 1);
             if xml_overlay {
                 eprintln!("{version}: import own retained ScheduledJob XML stage {number}");
                 ok(&cli("import", Some(&stage_root)));
@@ -4921,6 +4934,7 @@ fn retained_scheduled_job_lifecycle(xml_overlay: bool) {
             eprintln!("{version}: load own retained ScheduledJob CF stage {number}");
             ok(&cli("load", Some(&stage_cf)));
         };
+        let write_stage = |descriptor_xml: &str| write_stage_named(descriptor_xml, false);
         write_stage(&changed);
         // Stale metadata, missing designated instance, and malformed
         // activation all refuse the same stage without changing a byte.
@@ -4982,23 +4996,43 @@ fn retained_scheduled_job_lifecycle(xml_overlay: bool) {
                 write_stage(&off);
                 ok(&cli("apply", None));
                 same_rows(std::slice::from_ref(&ordinary));
-                let unmeasured = off.replace("<Use>true</Use>", "<Use>false</Use>");
-                write_stage(&unmeasured);
-                let physical = fs::read(base.join("1Cv8.1CD")).unwrap();
-                assert!(!cli("apply", None).status.success());
-                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), physical);
+                let ordinary_disabled = off.replace("<Use>true</Use>", "<Use>false</Use>");
+                write_stage(&ordinary_disabled);
+                ok(&cli("apply", None));
+                same_rows(std::slice::from_ref(&ordinary));
+                write_stage(&off);
+                ok(&cli("apply", None));
+                same_rows(std::slice::from_ref(&ordinary));
             }
         }
+        let retained_rows = read_rows();
+        write_stage(&changed);
+        ok(&cli("apply", None));
+        same_rows(&retained_rows);
+        let renamed = disabled
+            .replace("<Name>CovPredefined_true</Name>", "<Name>RenamedJob</Name>")
+            .replace(
+                "CommonModule.CovHandlers.CovJob",
+                "CommonModule.CovHandlers.ChangedHandler",
+            );
+        assert_ne!(renamed, disabled);
+        write_stage_named(&renamed, true);
+        ok(&cli("apply", None));
+        same_rows(&retained_rows);
         let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
         ok(&cli("apply", None));
         assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
         let exported = dir.join("final");
         ok(&cli("export", Some(&exported)));
-        let final_xml = fs::read_to_string(exported.join(descriptor)).unwrap();
+        assert!(!exported.join(descriptor).exists());
+        let final_xml = fs::read_to_string(exported.join(renamed_descriptor)).unwrap();
         assert!(
             final_xml.contains("<Description>Metadata description</Description>")
                 && final_xml.contains("<Predefined>true</Predefined>")
                 && final_xml.contains("<Use>false</Use>")
+                && final_xml.contains("<Name>RenamedJob</Name>")
+                && final_xml
+                    .contains("<MethodName>CommonModule.CovHandlers.ChangedHandler</MethodName>")
         );
     }
     assert_eq!(Sha256::digest(fs::read(binary).unwrap()), binary_hash);

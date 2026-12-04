@@ -250,3 +250,33 @@ the enabled ordinary instance remained byte-identical throughout. Three
 malformed runtime preimages and the then-unadmitted isolated Use edit were
 refused with an unchanged complete staged 1CD. Own export reported the
 effective disabled definition and no-stage repeat was byte-identical.
+
+## Complete retained version-2 descriptor (header, method and Use)
+
+RED on `5dfef372` (tests-only follow-up): the two retained engine controls
+failed at the previous `outside the measured defaults` guard on a
+standalone Use toggle and MethodName change. The typed descriptor proof now
+admits every field of the closed version-2 payload after verifying both
+complete AST roundtrips in their respective closed graphs, including the
+same owner UUID and a declared CommonModule/valid handler. The header is not
+an opaque exception: the source path/name and registry header transition
+are independently verified by the root registry projector. Invalid method
+and name controls still refuse. The runtime relation is keyed by `_MetadataID`,
+not the mutable job name or handler; its rows have independent instance
+Use/default fields. The complete cohort therefore preserves every existing
+row across standalone Use, rename and method changes. A new predefined seed
+uses the effective Use, and a designated removal remains exactly one row.
+The admission covers both boolean directions (including an exactly empty
+ordinary cohort) with no artificial paired-property dependency. Unknown
+boolean lexemes and unproved owner/path/old-new gate reasons still refuse;
+presentation-only changes use the same held runtime proof without inventing
+a blocking reason.
+
+The narrow bootstrap tests pass 6/6; the config-apply tests pass 2/2 with
+eleven cases per profile, now including standalone Use in each direction,
+ordinary-only Use with populated and empty cohorts, handler, rename and
+Synonym. In each case the full bound row preimage, exact SQL guards, shared
+plan and recovery roundtrip are checked. These are own-runtime controls,
+not new native observations of populated standalone Use or rename.
+The separate optional `Ext/Schedule.xml` body (`.0`) and physical definition
+membership still require their own source/runtime/schema transitions.

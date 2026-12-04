@@ -897,7 +897,7 @@ pub fn project_existing_root_registry(
             let stored_tree = |inventory: &BTreeMap<String, &Vec<u8>>| -> Result<_> {
                 parse_row_strict(&inflate_complete_row(inventory[&member.uuid])?)
             };
-            super::scheduled_jobs::require_retained_defaults_only(
+            super::scheduled_jobs::require_retained_fields_only(
                 &stored_tree(&old_stored)?,
                 &stored_tree(&new_stored)?,
             )?;

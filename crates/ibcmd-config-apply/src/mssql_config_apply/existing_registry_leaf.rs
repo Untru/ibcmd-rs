@@ -59,7 +59,7 @@ impl BoundRegistryEdit {
     pub(super) fn gate_reasons(&self) -> Option<&super::check_gate::RegistryReasonProof> {
         self.scheduled_jobs
             .as_ref()
-            .map(super::scheduled_jobs::BoundRuntime::gate_reasons)
+            .and_then(super::scheduled_jobs::BoundRuntime::gate_reasons)
             .or(self.property_gate_reasons.as_ref())
     }
     /// The ordinary cache reader runs after the full proof. Bind its exact
@@ -1765,6 +1765,24 @@ mod tests {
         edited: bool,
         enabled: bool,
     ) -> BTreeMap<String, Vec<u8>> {
+        scheduled_job_stage_variant(profile, predefined, edited, enabled, JobEdit::None)
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum JobEdit {
+        None,
+        Rename,
+        Handler,
+        Synonym,
+    }
+
+    fn scheduled_job_stage_variant(
+        profile: BootstrapProfile,
+        predefined: bool,
+        edited: bool,
+        enabled: bool,
+        variant: JobEdit,
+    ) -> BTreeMap<String, Vec<u8>> {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -1774,7 +1792,7 @@ mod tests {
         let scaffold = repo.join("file-infobase").join(empty);
         let public = repo.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
         let anchor = PathBuf::from("existing-scheduled-job");
-        let configuration = fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace("</ChildObjects>","<CommonModule>CovHandlers</CommonModule><ScheduledJob>CovPredefined_true</ScheduledJob></ChildObjects>");
+        let mut configuration = fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace("</ChildObjects>","<CommonModule>CovHandlers</CommonModule><ScheduledJob>CovPredefined_true</ScheduledJob></ChildObjects>");
         let descriptor = "ScheduledJobs/CovPredefined_true.xml";
         let mut xml = fs::read_to_string(public.join(descriptor)).unwrap();
         if !predefined {
@@ -1791,6 +1809,17 @@ mod tests {
                 .replace("<Description/>", "<Description>New defaults</Description>")
                 .replace("<Key/>", "<Key>new-key</Key>");
         }
+        let mut target = descriptor.to_owned();
+        match variant {
+            JobEdit::None => {}
+            JobEdit::Rename => {
+                configuration = configuration.replace("<ScheduledJob>CovPredefined_true</ScheduledJob>", "<ScheduledJob>RenamedJob</ScheduledJob>");
+                xml = xml.replace("<Name>CovPredefined_true</Name>", "<Name>RenamedJob</Name>");
+                target = "ScheduledJobs/RenamedJob.xml".into();
+            }
+            JobEdit::Handler => xml = xml.replace("CommonModule.CovHandlers.CovJob", "CommonModule.CovHandlers.ChangedHandler"),
+            JobEdit::Synonym => xml = xml.replace("<Synonym/>", "<Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>New synonym</v8:content></v8:item></Synonym>"),
+        }
         let files = [
             (
                 anchor.join("Configuration.xml"),
@@ -1804,7 +1833,7 @@ mod tests {
                 anchor.join("CommonModules/CovHandlers.xml"),
                 Arc::new(fs::read(public.join("CommonModules/CovHandlers.xml")).unwrap()),
             ),
-            (anchor.join(descriptor), Arc::new(xml.into_bytes())),
+            (anchor.join(target), Arc::new(xml.into_bytes())),
         ];
         let context = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
         let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
@@ -1846,17 +1875,23 @@ mod tests {
         use crate::restructure::extensions::ExtensionInputs;
         use ibcmd_restructure::{initial::InitialValue as V, scheduled_jobs::JobLayout};
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-            for (before, after, disabled_seed) in [
-                (true, true, false),
-                (true, false, false),
-                (false, true, false),
-                (false, false, false),
-                (false, true, true),
+            for (before, after, before_enabled, after_enabled, edited, variant) in [
+                (true, true, true, true, true, JobEdit::None),
+                (true, false, true, true, true, JobEdit::None),
+                (false, true, true, true, true, JobEdit::None),
+                (false, false, true, true, true, JobEdit::None),
+                (false, true, true, false, true, JobEdit::None),
+                (true, true, true, false, false, JobEdit::None),
+                (true, true, false, true, false, JobEdit::None),
+                (false, false, true, false, false, JobEdit::None),
+                (true, true, true, true, false, JobEdit::Handler),
+                (true, true, true, true, false, JobEdit::Rename),
+                (true, true, true, true, false, JobEdit::Synonym),
             ] {
                 let (source, added, removed) = transition_packed(
                     profile,
-                    scheduled_job_stage(profile, before, false, true),
-                    scheduled_job_stage(profile, after, true, !disabled_seed),
+                    scheduled_job_stage(profile, before, false, before_enabled),
+                    scheduled_job_stage_variant(profile, after, edited, after_enabled, variant),
                 );
                 assert!(added.is_empty() && removed.is_empty());
                 let verdict = check_change(&source, profile).unwrap();
@@ -1916,6 +1951,7 @@ mod tests {
                 }
                 let description = table.column("Description").unwrap();
                 custom[description] = V::Text("user override  ".into());
+                custom[table.column("Use").unwrap()] = V::Boolean(!before_enabled);
                 let mut ordinary = custom.clone();
                 ordinary[table.column(JobLayout::PREDEFINED).unwrap()] = V::Boolean(false);
                 ordinary[table.column(JobLayout::ID).unwrap()] = V::Binary16([0x55; 16]);
@@ -1973,11 +2009,22 @@ mod tests {
                 assert_eq!(transition.changed(), before != after);
                 assert!(transition.after.contains(&ordinary));
                 assert_eq!(transition.after.len(), 1 + usize::from(after));
-                if disabled_seed {
+                if !before && after {
                     let use_column = table.column("Use").unwrap();
                     let seed = transition.seed.as_ref().unwrap();
-                    assert_eq!(seed.rows()[0][use_column], V::Boolean(false));
+                    assert_eq!(seed.rows()[0][use_column], V::Boolean(after_enabled));
                     assert_eq!(ordinary[use_column], V::Boolean(true));
+                }
+                if !before && !after && before_enabled != after_enabled {
+                    let empty = populate(Vec::new())
+                        .unwrap()
+                        .plan(&source, &proof, generation)
+                        .unwrap();
+                    assert!(
+                        empty[0].before.is_empty()
+                            && empty[0].after.is_empty()
+                            && !empty[0].changed()
+                    );
                 }
                 if before && after {
                     assert!(transition.after.contains(&custom));

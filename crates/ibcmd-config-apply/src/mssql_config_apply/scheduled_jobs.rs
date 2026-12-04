@@ -124,12 +124,12 @@ pub(crate) struct BoundRuntime {
     pub(super) publish: String,
     changed: bool,
     journal: Vec<Journal>,
-    reasons: super::check_gate::RegistryReasonProof,
+    reasons: Option<super::check_gate::RegistryReasonProof>,
 }
 
 impl BoundRuntime {
-    pub(super) fn gate_reasons(&self) -> &super::check_gate::RegistryReasonProof {
-        &self.reasons
+    pub(super) fn gate_reasons(&self) -> Option<&super::check_gate::RegistryReasonProof> {
+        self.reasons.as_ref()
     }
     pub(super) fn changed(&self) -> bool {
         self.changed
@@ -139,7 +139,9 @@ impl BoundRuntime {
             source.fingerprint()? == self.source,
             "SQL Server ScheduledJob runtime proof is stale"
         );
-        self.reasons.require_source(source)?;
+        if let Some(reasons) = &self.reasons {
+            reasons.require_source(source)?;
+        }
         Ok(())
     }
     pub(super) fn write_journal(&self, dir: &Path) -> Result<()> {
@@ -271,14 +273,22 @@ pub(super) fn bind(
 ) -> Result<BoundRuntime> {
     ensure!(
         jobs::runtime_reasons(&reasons),
-        "ScheduledJob Use change lacks its measured paired Predefined transition"
+        "ScheduledJob checker names a field outside the closed descriptor"
     );
-    let reasons = super::check_gate::RegistryReasonProof::verified(
-        source,
-        proof_source,
-        reasons,
-        jobs::runtime_reason,
-    )?;
+    let reasons = if reasons.is_empty() {
+        ensure!(
+            source.fingerprint()? == proof_source,
+            "ScheduledJob registry proof is stale"
+        );
+        None
+    } else {
+        Some(super::check_gate::RegistryReasonProof::verified(
+            source,
+            proof_source,
+            reasons,
+            jobs::runtime_reason,
+        )?)
+    };
     let year_offset = offset.unwrap_or(0);
     let mut guard = scope_guard(names, offset)?;
     let mut publish = String::new();

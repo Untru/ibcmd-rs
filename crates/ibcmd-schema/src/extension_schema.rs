@@ -4,39 +4,44 @@
 /// The scheduled-job service record and the table definition it names.
 pub struct ExtensionScheduledJobsLayout;
 
-/// Stored ScheduledJob descriptor's version-2 payload. These slots are the
-/// independently measured defaults that are mutable without changing the
-/// retained job identity. The measured ordinary→disabled-predefined pair
-/// additionally changes Use in one direction, not an isolated Use edit.
+/// Stored ScheduledJob descriptor's closed version-2 payload. The complete
+/// descriptor roundtrip binds the header UUID and typed method reference;
+/// the retained runtime plan treats instance values separately.
 pub struct RetainedScheduledJobDescriptorLayout;
 
 impl RetainedScheduledJobDescriptorLayout {
     pub const PAYLOAD: usize = 1;
+    pub const HEADER: usize = 1;
     pub const KEY: usize = 2;
     pub const DESCRIPTION: usize = 3;
     pub const USE: usize = 4;
     pub const PREDEFINED: usize = 5;
+    pub const METHOD_MODULE: usize = 6;
+    pub const METHOD_HANDLER: usize = 7;
     pub const RESTART_COUNT: usize = 8;
     pub const RESTART_PERIOD: usize = 9;
-    pub const MUTABLE_DEFAULTS: &[usize] = &[
+    pub const RETAINED_FIELDS: &[usize] = &[
+        Self::HEADER,
         Self::KEY,
         Self::DESCRIPTION,
+        Self::USE,
         Self::PREDEFINED,
+        Self::METHOD_MODULE,
+        Self::METHOD_HANDLER,
         Self::RESTART_COUNT,
         Self::RESTART_PERIOD,
     ];
     pub const MUTABLE_PROPERTY_NAMES: &[&str] = &[
+        "Name",
+        "MethodName",
         "Key",
         "Description",
-        Self::PREDEFINED_PROPERTY,
         "RestartCountOnFailure",
         "RestartIntervalOnFailure",
     ];
     pub const PROPERTY_ROOT: &str = "Properties";
     pub const USE_PROPERTY: &str = "Use";
     pub const PREDEFINED_PROPERTY: &str = "Predefined";
-    pub const STORED_TRUE: &str = "1";
-    pub const STORED_FALSE: &str = "0";
     pub const XML_TRUE: &str = "true";
     pub const XML_FALSE: &str = "false";
 }

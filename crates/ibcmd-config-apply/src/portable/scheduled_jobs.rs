@@ -24,22 +24,20 @@ use super::{RootRegistryStageProjection, check::Rows, project_root_registry_stag
 use crate::snapshot::ConfigurationSnapshot;
 
 pub(crate) fn candidate(verdict: &Verdict) -> bool {
+    let changed = || verdict.objects.iter().filter(|o| o.changes != 0);
     !verdict.incomplete
-        && verdict.needs_restructuring
+        && verdict.needs_restructuring != verdict.reasons.is_empty()
         && runtime_reasons(&verdict.reasons)
         && verdict.stats.unreadable == 0
         && verdict.stats.format_upgrades == 0
         && verdict.stats.eds_service_changes == 0
         && verdict.stats.added_files == 0
         && verdict.stats.removed_files == 0
-        && verdict
-            .objects
-            .iter()
-            .filter(|o| o.changes != 0)
-            .all(|o| o.op == ObjectOp::Changed && o.kind == SCHEDULED_JOB_KIND)
+        && changed().next().is_some()
+        && changed().all(|o| o.op == ObjectOp::Changed && o.kind == SCHEDULED_JOB_KIND)
 }
 
-/// Only the measured typed property path, not a generic data-class reason.
+/// Only a typed closed descriptor property path, not a generic data-class reason.
 /// The raw descriptor and complete runtime proof remain a separate obligation.
 pub(crate) fn runtime_reason(reason: &Reason) -> bool {
     let path = reason.path_names();
@@ -49,7 +47,24 @@ pub(crate) fn runtime_reason(reason: &Reason) -> bool {
         && matches!(reason.op, Some(ChangeOp::Modified { .. }))
         && reason.path.iter().all(|segment| segment.label.is_none())
         && (matches!(path.as_slice(),[DescriptorLayout::PROPERTY_ROOT,property] if DescriptorLayout::MUTABLE_PROPERTY_NAMES.contains(property))
-            || disabled_use_reason(reason))
+            || [
+                DescriptorLayout::USE_PROPERTY,
+                DescriptorLayout::PREDEFINED_PROPERTY,
+            ]
+            .into_iter()
+            .any(|property| {
+                property_transition(
+                    reason,
+                    property,
+                    DescriptorLayout::XML_TRUE,
+                    DescriptorLayout::XML_FALSE,
+                ) || property_transition(
+                    reason,
+                    property,
+                    DescriptorLayout::XML_FALSE,
+                    DescriptorLayout::XML_TRUE,
+                )
+            }))
 }
 
 fn property_transition(reason: &Reason, property: &str, old: &str, new: &str) -> bool {
@@ -57,32 +72,8 @@ fn property_transition(reason: &Reason, property: &str, old: &str, new: &str) ->
         && matches!(&reason.op,Some(ChangeOp::Modified{old:before,new:after}) if before==old && after==new)
 }
 
-fn disabled_use_reason(reason: &Reason) -> bool {
-    property_transition(
-        reason,
-        DescriptorLayout::USE_PROPERTY,
-        DescriptorLayout::XML_TRUE,
-        DescriptorLayout::XML_FALSE,
-    )
-}
-
 pub(crate) fn runtime_reasons(reasons: &[Reason]) -> bool {
-    !reasons.is_empty()
-        && reasons.iter().all(runtime_reason)
-        && reasons
-            .iter()
-            .filter(|reason| disabled_use_reason(reason))
-            .all(|use_reason| {
-                reasons.iter().any(|reason| {
-                    reason.file_name.eq_ignore_ascii_case(&use_reason.file_name)
-                        && property_transition(
-                            reason,
-                            DescriptorLayout::PREDEFINED_PROPERTY,
-                            DescriptorLayout::XML_FALSE,
-                            DescriptorLayout::XML_TRUE,
-                        )
-                })
-            })
+    reasons.iter().all(runtime_reason)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,7 +355,6 @@ pub(crate) fn prove(
                     && change.before.uuid == change.after.uuid
                     && change.descriptor_changed
                     && !change.body_changed
-                    && !change.registry_header_changed
                     && matches!(
                         change.before.service,
                         RootLeafService::ScheduledJobRuntime { .. }

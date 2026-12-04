@@ -133,6 +133,9 @@ pub fn plan_change(
     let mut display = super::display::admit(source, &verdict)?;
     let job_proof = super::scheduled_jobs::prove(source, context.profile, &verdict)?;
     let retained_jobs = job_proof.is_some();
+    if retained_jobs {
+        display = None;
+    }
     ensure!(
         !retained_jobs || (lifecycle.is_none() && !changed_templates),
         "ScheduledJob transition mixes an independent lifecycle"

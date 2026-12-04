@@ -418,10 +418,18 @@ mod tests {
             new: "true".into(),
         });
         use crate::portable::scheduled_jobs::runtime_reasons;
-        assert!(!runtime_reasons(std::slice::from_ref(&disable)));
+        assert!(runtime_reasons(std::slice::from_ref(&disable)));
         assert!(runtime_reasons(&[disable.clone(), activate.clone()]));
         activate.file_name = second.clone();
-        assert!(!runtime_reasons(&[disable, activate]));
+        let mut two_owners = Verdict::new("rows");
+        two_owners.push_reason(disable.clone());
+        two_owners.push_reason(activate.clone());
+        // Once both directional booleans are supported, a different owner
+        // is still not covered by an exact proof of the first owner.
+        let only_first =
+            RegistryReasonProof::from_fingerprint([1; 32], vec![disable], runtime_reason).unwrap();
+        resolve_registry_reasons(&mut two_owners, Some(&only_first)).unwrap();
+        assert_eq!(two_owners.reasons, vec![activate]);
         let mut typed = make(&first, "Type", "new");
         typed.kind = "SessionParameter".into();
         typed.rule = RuleId::PropertyNotCovered;
