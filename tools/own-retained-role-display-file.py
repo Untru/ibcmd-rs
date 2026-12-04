@@ -1,4 +1,4 @@
-"""Own-only descriptive Role replay on frozen disposable assigned-user controls.
+"""Own-only Role replay on frozen disposable assigned-user controls.
 
 The verification helper compares nonservice rows and indexes in memory and
 emits counts only. No user-security data is exported, written or hashed
@@ -12,9 +12,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import uuid
+import xml.etree.ElementTree as ET
 
 HELPER = Path(__file__).with_name('own-retained-registry-sql.py')
 spec = importlib.util.spec_from_file_location('own_registry', HELPER)
@@ -29,6 +31,7 @@ CONTROLS = (
     ('8.5.1.1529', 'distributed', 'role-runtime-oracle-20261204-v2/8.5.1.1529/base-v4', 'e56f4bff7c6e9baa75e1ae4ed8d98efba23f0d9112961f1c246ee40c31a35373'),
 )
 ROLE = 'Roles/ProbeViewer.xml'
+RIGHTS = 'Roles/ProbeViewer/Ext/Rights.xml'
 PEAK = 100 * SQL.MIB
 
 
@@ -36,13 +39,52 @@ def source(folder):
     return {name: digest for name, digest in SQL.fixture.tree(folder).items() if name != 'ConfigDumpInfo.xml'}
 
 
-def metadata_replay(before, after, profile):
+def metadata_replay(before, after, profile, expected='Role.ProbeViewer'):
     original, old_versions = OWN.dump_info((before / 'ConfigDumpInfo.xml').read_bytes(), profile)
     observed, new_versions = OWN.dump_info((after / 'ConfigDumpInfo.xml').read_bytes(), profile)
     SQL.require(original == observed, 'ConfigDumpInfo identity census differs')
     changed = sorted(name for name in old_versions if old_versions[name] != new_versions[name])
-    SQL.require(changed == ['Role.ProbeViewer'], 'unexpected ConfigDumpInfo generation delta')
+    SQL.require(changed == [expected], 'unexpected ConfigDumpInfo generation delta')
     return {'identities': len(original), 'identity_sha256': OWN.identity_digest(original), 'changed_generations': changed}
+
+
+def revoke_synthetic_catalog_rights(data):
+    """Change only the two explicit grants of the disposable viewer fixture."""
+    ns = '{http://v8.1c.ru/8.2/roles}'
+    root = ET.fromstring(data)
+    SQL.require(root.tag == ns + 'Rights', 'unexpected synthetic Rights root')
+    catalog = [node for node in root.findall(ns + 'object')
+               if node.findtext(ns + 'name') == 'Catalog.CovTemplate']
+    SQL.require(len(catalog) == 1, 'missing synthetic Catalog rights')
+    grants = [(node.findtext(ns + 'name'), node.findtext(ns + 'value'))
+              for node in catalog[0].findall(ns + 'right')]
+    SQL.require(sorted(grants) == [('Read', 'true'), ('View', 'true')],
+                'unexpected synthetic Catalog grants')
+    for name in (b'Read', b'View'):
+        pattern = rb'(<name>' + name + rb'</name>\s*<value>)true(</value>)'
+        SQL.require(len(re.findall(pattern, data)) == 1, 'ambiguous synthetic grant')
+        data = re.sub(pattern, rb'\g<1>false\g<2>', data, count=1)
+    return data
+
+
+def expected_canonical_revocation(data):
+    """Native presentation omits the whole object when its only two rights
+    equal setForNewObjects=false. Keep every other source byte unchanged.
+    """
+    revoke_synthetic_catalog_rights(data)  # validate the exact authored target
+    ns = '{http://v8.1c.ru/8.2/roles}'
+    root = ET.fromstring(data)
+    SQL.require(root.findtext(ns + 'setForNewObjects') == 'false', 'wrong synthetic default')
+    blocks = [match for match in re.finditer(rb'(?m)^[ \t]*<object>[\s\S]*?^[ \t]*</object>\r?\n?', data)
+              if b'<name>Catalog.CovTemplate</name>' in match.group()]
+    SQL.require(len(blocks) == 1, 'ambiguous canonical Catalog object block')
+    block = blocks[0]
+    result = data[:block.start()] + data[block.end():]
+    expected = ET.fromstring(result)
+    SQL.require(len(root.findall(ns + 'object')) == len(expected.findall(ns + 'object')) + 1 and
+                not any(node.findtext(ns + 'name') == 'Catalog.CovTemplate' for node in expected.findall(ns + 'object')),
+                'canonical projection did not remove exactly the synthetic Catalog')
+    return result
 
 
 def run_case(args, parent, plan):
@@ -53,13 +95,13 @@ def run_case(args, parent, plan):
     scratch = folder / 'scratch'
     scratch.mkdir()
     scratch_identity = OWN.path_identity(scratch)
-    receipt = {'profile': profile, 'mode': mode, 'original_sha256': original_sha,
+    receipt = {'profile': profile, 'mode': mode, 'edit_kind': args.edit_kind, 'original_sha256': original_sha,
                'steps': [], 'stages': [], 'native_invocations': 0, 'success': False}
     record = lambda: SQL.save(folder / 'manifest.json', receipt)
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('IBCMD_', 'V8', 'ONEC', 'JAVA_', 'JDK_', 'EDT_'))}
     env.update(PATH='', TEMP=str(scratch), TMP=str(scratch))
 
-    def call(label, executable, arguments):
+    def call(label, executable, arguments, allow_refusal=False):
         SQL.require(executable in (args.binary, args.compare), 'unexpected executable')
         SQL.reserve()
         argv = [str(executable), *map(str, arguments)]
@@ -69,6 +111,8 @@ def run_case(args, parent, plan):
         receipt['steps'].append({'label': label, 'argv': argv, 'exit': proc.returncode,
             'stdout_sha256': SQL.fixture.sha(folder / (label + '.stdout')), 'stderr_sha256': SQL.fixture.sha(folder / (label + '.stderr'))})
         record()
+        if allow_refusal:
+            return proc
         SQL.require(proc.returncode == 0, label + ' refused; see retained receipt/log')
         return proc.stdout.decode('utf-8', 'replace').strip()
 
@@ -79,8 +123,8 @@ def run_case(args, parent, plan):
         image = db / '1Cv8.1CD'
         shutil.copyfile(original, image)
         SQL.require(SQL.fixture.sha(image) == original_sha, 'disposable copy differs')
-        def config(label, action, *extra):
-            return call(label, args.binary, ['infobase', 'config', action, '--db-path=' + str(db), '--platform=' + profile, '--data=' + str(scratch / 'candidate-data'), *extra])
+        def config(label, action, *extra, allow_refusal=False):
+            return call(label, args.binary, ['infobase', 'config', action, '--db-path=' + str(db), '--platform=' + profile, '--data=' + str(scratch / 'candidate-data'), *extra], allow_refusal)
         baseline = scratch / 'baseline'
         config('baseline-export', 'export', baseline)
         SQL.require(SQL.fixture.sha(image) == original_sha, 'read-only export changed File seed')
@@ -88,20 +132,32 @@ def run_case(args, parent, plan):
         receipt['baseline_source_hashes'] = before
         edited = scratch / 'edited'
         shutil.copytree(baseline, edited)
-        role = edited / ROLE
+        changed_file = ROLE if args.edit_kind == 'description' else RIGHTS
+        changed_metadata = 'Role.ProbeViewer' if args.edit_kind == 'description' else 'Role.ProbeViewer.Rights'
+        role = edited / changed_file
         data = role.read_bytes()
-        role.write_bytes(SQL.fixture.replace_bytes_once(data, b'<Comment/>', b'<Comment>Retained role metadata control</Comment>'))
+        if args.edit_kind == 'description':
+            role.write_bytes(SQL.fixture.replace_bytes_once(data, b'<Comment/>', b'<Comment>Retained role metadata control</Comment>'))
+        else:
+            role.write_bytes(revoke_synthetic_catalog_rights(data))
         desired = source(edited)
-        SQL.require([name for name in before.keys() | desired.keys() if before.get(name) != desired.get(name)] == [ROLE], 'edit changed unrelated files')
+        SQL.require([name for name in before.keys() | desired.keys() if before.get(name) != desired.get(name)] == [changed_file], 'edit changed unrelated files')
         for direction, selected in (('forward', edited), ('inverse', baseline)):
             config(direction + '-import', 'import', selected)
-            config(direction + '-apply', 'apply', '--dynamic=disable', '--force')
+            staged = SQL.fixture.sha(image)
+            apply = config(direction + '-apply', 'apply', '--dynamic=disable', '--force', allow_refusal=True)
+            if apply.returncode:
+                unchanged = SQL.fixture.sha(image) == staged and SQL.fixture.sha(original) == original_sha
+                receipt['refusal'] = {'direction': direction, 'exit': apply.returncode, 'unchanged': unchanged}
+                record()
+                SQL.require(unchanged, 'refused role publication changed the owned preimage')
+                raise RuntimeError(direction + '-apply refused; see retained receipt/log')
             counts = call(direction + '-preserved-data', args.compare, [original, image, '--require-assigned-users'])
             output = scratch / direction
             config(direction + '-export', 'export', output)
             expected, actual = source(selected), source(output)
             SQL.require(expected == actual, 'source files differ')
-            metadata = metadata_replay(baseline, output, profile)
+            metadata = metadata_replay(baseline, output, profile, changed_metadata)
             published = SQL.fixture.sha(image)
             config(direction + '-repeat', 'apply', '--dynamic=disable', '--force')
             SQL.require(SQL.fixture.sha(image) == published and SQL.fixture.sha(original) == original_sha, 'repeat or frozen original changed')
@@ -141,6 +197,7 @@ def main():
     parser.add_argument('--compare-sha256', required=True)
     parser.add_argument('--profile', action='append', choices=SQL.fixture.PROFILES)
     parser.add_argument('--mode', action='append', choices=('isolated', 'distributed'))
+    parser.add_argument('--edit-kind', choices=('description', 'rights-revoke'), default='description')
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
     args = parser.parse_args()
@@ -162,7 +219,7 @@ def main():
         plans.append((profile, mode, original, sha))
     SQL.require(plans, 'no selected controls')
     free = shutil.disk_usage(LAB).free
-    print(json.dumps({'mode': 'own_role_display_file', 'cases': len(plans), 'directions': len(plans)*2, 'native_invocations': 0, 'eligible': free >= SQL.RESERVE + PEAK}, indent=2), flush=True)
+    print(json.dumps({'mode': 'own_role_display_file', 'edit_kind': args.edit_kind, 'cases': len(plans), 'directions': len(plans)*2, 'native_invocations': 0, 'eligible': free >= SQL.RESERVE + PEAK}, indent=2), flush=True)
     if not args.execute:
         return 0
     SQL.require(args.confirm_owned_targets and free >= SQL.RESERVE + PEAK, 'explicit owned target confirmation/reserve required')
@@ -170,13 +227,19 @@ def main():
     parent.mkdir()
     index = {'build_info': build, 'candidate_sha256': args.binary_sha256, 'comparator_sha256': args.compare_sha256,
              'runner_sha256': SQL.fixture.sha(Path(__file__)), 'helper_sha256': SQL.fixture.sha(HELPER),
-             'native_invocations': 0, 'cases': [], 'complete': False}
+             'native_invocations': 0, 'edit_kind': args.edit_kind, 'cases': [], 'complete': False}
     SQL.save(parent / 'manifest.json', index)
     for plan in plans:
+        SQL.reserve()
         entry = run_case(args, parent, plan)
         index['cases'].append(entry)
         SQL.save(parent / 'manifest.json', index)
         print(entry['profile'], entry['mode'], entry['success'], flush=True)
+        if not (entry.get('cleanup') or {}).get('removed'):
+            index['stopped_reason'] = 'previous owned cleanup not confirmed; no further cases started'
+            SQL.save(parent / 'manifest.json', index)
+            print('manifest', parent / 'manifest.json', SQL.fixture.sha(parent / 'manifest.json'), flush=True)
+            return 1
     index['complete'] = True
     SQL.save(parent / 'manifest.json', index)
     print('manifest', parent / 'manifest.json', SQL.fixture.sha(parent / 'manifest.json'), flush=True)

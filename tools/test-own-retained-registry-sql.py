@@ -17,6 +17,9 @@ spec.loader.exec_module(own)
 role_spec = importlib.util.spec_from_file_location('own_role_display', Path(__file__).with_name('own-retained-role-display-file.py'))
 role_display = importlib.util.module_from_spec(role_spec)
 role_spec.loader.exec_module(role_display)
+check_spec = importlib.util.spec_from_file_location('own_config_check', Path(__file__).with_name('own-config-check-sql.py'))
+config_check = importlib.util.module_from_spec(check_spec)
+check_spec.loader.exec_module(config_check)
 
 
 def digest(value):
@@ -45,6 +48,21 @@ EVENT = '<Metadata name="EventSubscription.CovEvent_OnWrite" id="00000000-0000-0
 
 
 class RegistryPlanTests(unittest.TestCase):
+    def test_check_negative_control_requires_exact_single_synthetic_row(self):
+        descriptor = '00000000-0000-4000-8000-000000000003'
+        row = {'FileName': descriptor, 'PartNo': 0, 'Data': 'fixture'}
+        other = {'FileName': 'versions', 'PartNo': 0, 'Data': 'version'}
+        before = {'tables': {'Config': [row, other], 'ConfigSave': [row], 'Application': [{'id': 1}]},
+                  'catalog': {'definition': 'fixture'}}
+        expected = config_check.remove_expected_descriptor(before, 'config', descriptor)
+        self.assertEqual(expected['tables']['Config'], [other])
+        self.assertEqual(expected['tables']['ConfigSave'], [row])
+        self.assertEqual(expected['tables']['Application'], before['tables']['Application'])
+        self.assertEqual(before['tables']['Config'], [row, other])
+        before['tables']['Config'].append(dict(row, PartNo=1))
+        with self.assertRaises(RuntimeError):
+            config_check.remove_expected_descriptor(before, 'config', descriptor)
+
     def test_custody_consumers_pin_the_exact_reviewed_helper(self):
         tools = Path(__file__).parent
         expected = digest((tools / 'own-retained-registry-sql.py').read_bytes().replace(b'\r\n', b'\n'))
@@ -267,6 +285,31 @@ class ScratchCleanupTests(unittest.TestCase):
 
 
 class RoleDisplayReceiptTests(unittest.TestCase):
+    def test_synthetic_rights_revoke_isolated_to_one_catalog(self):
+        source = (b'<Rights xmlns="http://v8.1c.ru/8.2/roles">'
+                  b'<object><name>Configuration.Probe</name><right><name>ThinClient</name><value>true</value></right></object>'
+                  b'<object><name>Catalog.CovTemplate</name>'
+                  b'<right><name>Read</name>\n<value>true</value></right>'
+                  b'<right><name>View</name>\n<value>true</value></right></object></Rights>')
+        expected = source.replace(b'<name>Read</name>\n<value>true', b'<name>Read</name>\n<value>false').replace(
+            b'<name>View</name>\n<value>true', b'<name>View</name>\n<value>false')
+        self.assertEqual(role_display.revoke_synthetic_catalog_rights(source), expected)
+        with self.assertRaises(RuntimeError):
+            role_display.revoke_synthetic_catalog_rights(source.replace(b'Catalog.CovTemplate', b'Catalog.Other'))
+
+    def test_expected_canonical_revocation_keeps_other_object_bytes(self):
+        root = (b'<Rights xmlns="http://v8.1c.ru/8.2/roles">\r\n'
+                b'\t<setForNewObjects>false</setForNewObjects>\r\n')
+        unrelated = (b'\t<object>\r\n\t\t<name>Configuration.Probe</name>\r\n'
+                     b'\t\t<right><name>ThinClient</name><value>true</value></right>\r\n\t</object>\r\n')
+        target = (b'\t<object>\r\n\t\t<name>Catalog.CovTemplate</name>\r\n'
+                  b'\t\t<right><name>Read</name><value>true</value></right>\r\n'
+                  b'\t\t<right><name>View</name><value>true</value></right>\r\n\t</object>\r\n')
+        source = root + unrelated + target + b'</Rights>'
+        self.assertEqual(role_display.expected_canonical_revocation(source), root + unrelated + b'</Rights>')
+        with self.assertRaises(RuntimeError):
+            role_display.expected_canonical_revocation(source.replace(b'<setForNewObjects>false', b'<setForNewObjects>true'))
+
     def test_role_display_proves_only_role_generation_changed(self):
         with tempfile.TemporaryDirectory(prefix='own-role-display-metadata-') as directory:
             root = Path(directory)

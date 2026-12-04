@@ -373,15 +373,48 @@ pub fn role_source_matches_export(
     else {
         return false;
     };
-    let Ok(mut expected) = native_source_document(&original, source).map(Cow::into_owned) else {
+    let Ok(mut expected) = expected_readback_document(&original, source, true) else {
         return false;
     };
-    if !project_unrestricted_top_level_defaults(&mut expected, source) {
-        return false;
-    }
     expected.objects.sort_by(|a, b| a.name.cmp(&b.name));
     exported.objects.sort_by(|a, b| a.name.cmp(&b.name));
     expected == exported
+}
+
+/// Expected typed document when the base-free writer reads back its own
+/// stored row through the exporter. The exporter supplies its internal XML
+/// dialect, so this checks the model rather than the serialized envelope.
+/// Only a source in the complete measured native envelope may use the
+/// equal-default top-level projection; other accepted typed inputs retain
+/// their previous exact readback contract.
+pub fn native_readback_document(
+    xml: &[u8],
+    source: &dyn RoleRightsSource,
+) -> Result<RightsDocument, RoleRightsRefusal> {
+    let document = parse_rights_xml(xml)?;
+    let needs_projection = document.objects.iter().any(|object| {
+        unrestricted_top_level_default_candidate(document.set_for_new_objects, object)
+    });
+    expected_readback_document(
+        &document,
+        source,
+        needs_projection && native_rights_envelope(xml).is_some(),
+    )
+}
+
+fn expected_readback_document(
+    document: &RightsDocument,
+    source: &dyn RoleRightsSource,
+    project_defaults: bool,
+) -> Result<RightsDocument, RoleRightsRefusal> {
+    let mut expected = native_source_document(document, source)?.into_owned();
+    if project_defaults && !project_unrestricted_top_level_defaults(&mut expected, source) {
+        return Err(RoleRightsRefusal::new(
+            "unproved default right projection",
+            "unresolved or duplicate metadata/right identity".to_owned(),
+        ));
+    }
+    Ok(expected)
 }
 
 /// The measured ordinary XML exporter hides equal-default top-level rights

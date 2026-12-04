@@ -1,9 +1,14 @@
 # Tasks — #817
 
-- [ ] 1-check. Implement the read-only main `config check` route on all three
+- [x] 1-check. Implement the read-only main `config check` route on all three
   backends, with native empty/prepared/applied and corrupt-descriptor controls,
   immutable metadata integrity validation and exact nonmutation proofs.
   Distinguish it from BSL compilation and from repair of interrupted operations.
+  [Complete own-only matrix](evidence/native-config-check-controls-20261203.md):
+  152/152 normal/force checks on the same sealed candidate, 104 successful
+  healthy results and 48 expected integrity refusals, all unchanged and
+  no export, on both profiles and all three backends. Historical native
+  File controls and exact synthetic SQL negative setup are bound separately.
 - [ ] 1-repair. Implement native-free main `config repair` and safe continuation
   of an interrupted publication, with exact native stage/marker semantics,
   physical generation recovery on File/PostgreSQL/MSSQL and both builds.

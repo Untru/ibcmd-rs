@@ -43,3 +43,56 @@ deletions, exact success messages, no export and byte-exact nonmutation.
 Library tests verify complete multipart census and refusal of nonempty
 incomplete preparation. The independent cross-backend candidate matrix is
 recorded separately from the native controls.
+
+## Complete main-configuration read-only acceptance (2026-12-04)
+
+One clean own executable, commit `3be9c81357aa04ab6f1b30f3e50cefb0db41ff50`,
+SHA256 `14fbbcaea5e4572f26ae5c6a8a7c088d6e6b46c485fc700e09da2ed9ac8fe4e6`,
+was used throughout. No platform executable was invoked. The frozen
+48-case historical File index is bound by its recorded SHA256
+`46fd275d09bb6906070003ba8040ea432e0632f81a1a182ae99856c45717399e`.
+`tools/own-config-check-file.py` runs each case on a distinct disposable
+copy, with and without `--force`, and proves byte-exact preservation of
+both the copy and original. The two combined Coverage cases are included.
+
+`tools/own-config-check-sql.py` exports immutable compact File seeds via
+the same candidate and creates unique synthetic SQL databases. It checks
+empty, prepared and applied states with and without `--force`. For the
+negative controls it removes exactly one bound synthetic CommonModule
+descriptor from Config or ConfigSave, independently verifies that no other
+row or catalog definition changed in the setup, and invokes both check
+modes. Each invocation compares the complete held row and catalog census
+before and after. A failure must be the integrity diagnostic, not an
+unrelated connection refusal. Every case also verifies no export was
+created, then drops its database and confirms absence before the next case.
+
+| Backend | Cases | Successful healthy checks | Expected integrity refusals | Unchanged / no export |
+| --- | ---: | ---: | ---: | ---: |
+| File, both profiles | 48/48 | 64/64 | 32/32 | 96/96 |
+| PostgreSQL, both profiles | 4/4 | 20/20 | 8/8 | 28/28 |
+| MSSQL, both profiles | 4/4 | 20/20 | 8/8 | 28/28 |
+| **Total** | **56/56** | **104/104** | **48/48** | **152/152** |
+
+The first MSSQL negative-control setup had correctly removed a row but
+the lab SQLCMD count reader also saw the `USE` informational line and
+stopped before checking. All four such targets were dropped and their
+absence verified. The corrected runner uses the exact fully qualified
+owned relation, verifies the scalar count and the independent census,
+then passes all four MSSQL cases. No candidate code or expectations were
+changed to turn that harness error green.
+
+| Run | Manifest SHA256 |
+| --- | --- |
+| `own-config-check-file-22bdf3a6bc86484190cd32d6d3cc3376` | `583d125f3bedbd3e07360dc56cf73ff81c9c8aa38ed1e74adf0a82e42b3abaae` |
+| `own-config-check-sql-f3a4a5f5f23e4f94ba78e408994ba090` (PG successful subset; MSSQL harness error) | `ff12e4d18b3a5cab0252b9225879823555ee5a093ca07fc88d5ad42f3b579c6b` |
+| `own-config-check-sql-2a0da0751fda49498539951c836d1ece` (MSSQL corrected) | `0dcf9b44d61efb177b6f177c1af18901b8aa4e3b608dd7e593f5ef03babca9b1` |
+
+All 12 attempted SQL targets and 48 File copies were removed with verified
+absence; 312,240,107 bytes of inventoried scratch removed. Only synthetic
+comparison receipts and compact logs are retained. This is the specified
+main metadata integrity operation, not BSL compilation, extension check,
+or interruption recovery. No claim of newly measured native SQL parity.
+The exact standalone `native_export_status` regression
+`config_check_is_read_only_and_rejects_missing_effective_descriptor` and
+root `config_check_never_ignores_another_target_or_unverified_output`
+both passed (1 test each, zero failures).

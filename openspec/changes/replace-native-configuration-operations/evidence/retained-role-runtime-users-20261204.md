@@ -211,3 +211,67 @@ profiles without changing the Rights body or Registry bytes. This is a
 unit result, not successful live assigned-user SQL acceptance. The live
 matrix, including actual Roles/Rights/membership and nonempty security
 relations, remains open.
+
+## Assigned Rights body and fresh runtime permission controls
+
+Using the same clean `3be9c8135` candidate from the completed resource
+matrix, SHA256 `14fbbcaea5e4572f26ae5c6a8a7c088d6e6b46c485fc700e09da2ed9ac8fe4e6`,
+the File driver `--edit-kind rights-revoke` changes only the synthetic
+viewer Catalog's Read and View grants to explicit false values. All four
+immutable assigned-user File controls (isolated/distributed, both exact
+profiles) imported the staged body, then refused apply with
+`Role lifecycle requires the separate assigned-user security transition`.
+Every stage and frozen original stayed byte-identical on refusal. All
+four disposable trees were removed (30,250,770 inventoried bytes).
+Run `own-role-display-clean-672312add2b2400db9dadadcba11cb2c`,
+manifest SHA256 `787966f5066f6a42fc6e113076065aa88e669f245908b536dc6198e70181ebc1`.
+This is a genuine retained assigned-user failure, not an authorization
+transition proof. The separate guard is not removed to make the test pass.
+
+`tools/own-role-runtime-permissions-file.py` generates a fresh own-only
+File configuration for each initial grant/revocation condition. It uses
+only the exact Enterprise application runtime's ordinary user provisioning
+API and authenticated synthetic viewer sessions to independently observe
+the actual effective Read/View decision (`ПравоДоступа`, with a role
+membership check), not a comparison of purported permissions inside SQL.
+See the platform's [access-rights verification guidance](https://its.1c.ru/db/content/v8std/src/700/i8100737.htm).
+No native source operation, pre-existing user login or user/security row
+extraction is performed. The disposable password remains in process memory.
+
+Both initial granted conditions provisioned the synthetic users and the
+normally authenticated viewer reported `RoleProbeRightsAllowed`, using
+the exact 8.3.27.2214 and 8.5.1.1529 runtimes. Both initial revoked
+conditions failed at the own XML import, before runtime provisioning:
+`Role rights writer: the written row reads back into a different Rights.xml`.
+This isolates a separate base-free source writer/readback defect even in
+the absence of any users. All four fresh disposable File trees were
+removed. Run `own-role-runtime-permissions-8fbc82de4c4840d99b61b20177b7b61a`,
+manifest SHA256 `c1611a46186afdcb6d6e01449bf276a35ba5c2324b8dc27e79996c8de6963fae`.
+
+The root regression
+`base_free_role_readback_accepts_only_measured_equal_default_projection`
+first failed with the same readback error. The writer had already stored
+the authored false values correctly. It was the internal readback check
+that compared them to the native exporter's presentation (which omits
+unrestricted top-level rights equal to `setForNewObjects`, then omits an
+empty object). An independently measured presentation rule already existed
+in `role_source_matches_export`; the internal row-readback now shares
+that exact typed projection. New default projection is allowed only in
+the measured complete native XML envelope with bound metadata and right
+identities. No stored right is removed, reordered or changed, and the
+assigned-user security gate is unchanged. Both dialects test both default
+values and non-default values; unknown metadata, rights and XML envelope
+attributes still refuse. The regression checks the actual compiled plain
+row is identical to the typed writer's row.
+
+Verification: three root role-writer tests passed, 239 metadata-blob tests
+passed, the config-check target/parser refusal test passed, and all four
+`cargo xtask check --base a1d35c3dd8a14e632507f93e08284e258dbb96f4` steps
+passed. Strict OpenSpec and physical-adapter policy passed. The offline
+cleanup and check/Role receipt test suite ran 17 tests (16 passed, one
+platform-specific skip). The existing integration test
+`file_infobase::own_file_role_rights_change_preserves_native_dependency_and_unrelated_state`
+also passed (1 test, no failures). The fresh sealed runtime permission matrix is
+still required to prove the initially revoked case's actual application
+behavior; passing a compiler test is not a runtime or assigned-user
+transition acceptance claim.
