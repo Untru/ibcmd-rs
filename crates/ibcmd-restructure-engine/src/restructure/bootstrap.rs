@@ -52,7 +52,8 @@ mod type_dependencies;
 mod websocket_clients;
 
 pub use existing_owned_templates::{
-    ExistingOwnedTemplatesInput, ExistingOwnedTemplatesProjection, project_existing_owned_templates,
+    ExistingOwnedTemplatesInput, ExistingOwnedTemplatesProjection, owned_template_owner_supported,
+    project_existing_owned_templates,
 };
 pub use existing_root_registry::{
     ExistingRootRegistryInput, ExistingRootRegistryProjection, RootDefaultRoleChange,
@@ -432,7 +433,7 @@ pub fn plan_with_clock(
     let mut enumeration_names = BTreeSet::new();
     let mut common_resources = BTreeMap::new();
     let mut common_resource_names = BTreeSet::new();
-    let (mut registry_only_headers, physical_commands) = registry_only::verify(
+    let (mut registry_only_headers, physical_commands, physical_templates) = registry_only::verify(
         &root,
         &root_facts.children,
         &staged,
@@ -794,6 +795,22 @@ pub fn plan_with_clock(
                     );
                     let members =
                         crate::restructure::caches::members::Members::parse(&kind, &tree)?;
+                    for template in physical_templates.templates(&object) {
+                        let id = &template.header.uuid;
+                        ensure!(
+                            descriptors.insert(id.clone())
+                                && kinds
+                                    .insert(
+                                        id.clone(),
+                                        ibcmd_restructure::service_cache::TEMPLATE_KIND.to_owned()
+                                    )
+                                    .is_none()
+                                && common_resources
+                                    .insert(id.clone(), template.clone())
+                                    .is_none(),
+                            "initial physical owned Template identity is duplicated"
+                        );
+                    }
                     for command in physical_commands.commands(&object) {
                         ensure!(
                             kinds
@@ -816,6 +833,12 @@ pub fn plan_with_clock(
                             &mut |class, classes| {
                                 let mut result = owned.records(&object, class, classes)?;
                                 result.extend(physical_commands.records(&object, class, classes)?);
+                                result.extend(resources::initial_template_records(
+                                    &object,
+                                    physical_templates.templates(&object),
+                                    class,
+                                    classes,
+                                )?);
                                 Ok(result)
                             },
                         )?,
@@ -1372,6 +1395,7 @@ pub fn plan_with_clock(
         &mut service,
         &consumed,
         &physical_commands,
+        &physical_templates,
     )?;
     nested_external_sources::apply_owner_states(
         &mut external_source_files,

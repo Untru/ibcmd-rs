@@ -14,8 +14,8 @@ use ibcmd_restructure::{
     configuration_service::{ConfigurationVersions, inflate_complete_row},
     descriptor::{Coll, TEMPLATES, owner_collections, validate_complete_member_collections},
     service_cache::{
-        DATA_PROCESSOR_KIND, REPORT_COMPOSITION_PROPERTY, REPORT_KIND, TEMPLATE_KIND,
-        configuration_rows, rows,
+        CATALOG_KIND, DATA_PROCESSOR_KIND, DOCUMENT_KIND, REPORT_COMPOSITION_PROPERTY, REPORT_KIND,
+        TEMPLATE_KIND, configuration_rows, rows,
     },
 };
 
@@ -74,26 +74,14 @@ fn descriptor(graph: &Graph, stored: &Stored<'_>, kind: &str, id: &str) -> Resul
     Ok(tree)
 }
 
-fn template_ids(kind: &str, tree: &Brace) -> Result<Vec<String>> {
-    let (_, collection, values) = owner_collections(kind, tree)?
-        .into_iter()
-        .find(|(class, _, _)| *class == TEMPLATES)
-        .context("owner has no Template collection")?;
-    let Coll::Templates = collection else {
-        anyhow::bail!("declared Template collection has a different schema role");
-    };
-    values
-        .iter()
-        .map(|id| {
-            Ok(id
-                .as_atom()
-                .context("Template member is not an identity")?
-                .to_owned())
-        })
-        .collect()
+pub fn owned_template_owner_supported(kind: &str) -> bool {
+    matches!(
+        kind,
+        CATALOG_KIND | DOCUMENT_KIND | REPORT_KIND | DATA_PROCESSOR_KIND
+    )
 }
 
-fn direct_members(kind: &str, tree: &Brace) -> Result<Vec<RootMember>> {
+fn direct_members(graph: &Graph, owner: &str, kind: &str, tree: &Brace) -> Result<Vec<RootMember>> {
     let raw = owner_collections(kind, tree)?;
     let members = Members::parse(kind, tree)?;
     let mut result = Vec::new();
@@ -124,6 +112,15 @@ fn direct_members(kind: &str, tree: &Brace) -> Result<Vec<RootMember>> {
                         .to_owned())
                 })
                 .collect::<Result<Vec<_>>>()?
+        } else if matches!(collection, Coll::Commands(_)) && !values.is_empty() {
+            let (path, xml) = graph.descriptor(owner)?;
+            let mut commands = super::command_groups::PhysicalCommands::default();
+            commands.bind(kind, owner, tree, xml, path, &graph.compiler)?;
+            commands
+                .commands(owner)
+                .iter()
+                .map(|command| command.header.uuid.clone())
+                .collect()
         } else {
             ensure!(
                 values.is_empty(),
@@ -370,7 +367,7 @@ pub fn project_existing_owned_templates(
         .facts
         .children
         .iter()
-        .filter(|(kind, _)| matches!(kind.as_str(), REPORT_KIND | DATA_PROCESSOR_KIND))
+        .filter(|(kind, _)| owned_template_owner_supported(kind))
     {
         for owner in ids {
             let old_tree = parse_row_strict(&inflate_complete_row(
@@ -380,8 +377,8 @@ pub fn project_existing_owned_templates(
                 new.get(owner)
                     .context("retained Template owner missing from stage")?,
             )?)?;
-            let old_ids = template_ids(kind, &old_tree)?;
-            let new_ids = template_ids(kind, &new_tree)?;
+            let old_ids = super::resources::owned_template_ids(kind, &old_tree)?;
+            let new_ids = super::resources::owned_template_ids(kind, &new_tree)?;
             let templates = old_ids
                 .iter()
                 .chain(&new_ids)
@@ -467,8 +464,8 @@ pub fn project_existing_owned_templates(
                     _ => {}
                 }
             }
-            let old_members = direct_members(kind, &old_tree)?;
-            let new_members = direct_members(kind, &new_tree)?;
+            let old_members = direct_members(&old_graph, owner, kind, &old_tree)?;
+            let new_members = direct_members(&new_graph, owner, kind, &new_tree)?;
             registry =
                 si::edit_owned_leaf_headers(&registry, &old_graph.facts.uuid, owner, &headers)?;
             registry = si::transition_owned_leaves(

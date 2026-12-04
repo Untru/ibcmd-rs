@@ -4636,6 +4636,236 @@ fn existing_report_main_schema_lifecycle_on_both_exact_profiles() {
     }
 }
 
+fn physical_owned_templates_cycle(first: bool) {
+    use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_restructure::configuration_service::inflate_complete_row;
+    use ibcmd_restructure::service_cache::rows::{HELP_PROPS, REGISTRY};
+    let physical = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let definitions = db
+            .tables()
+            .map(|table| TableDefinition {
+                name: table.name.clone(),
+                fields: table.fields.clone(),
+                indexes: table.indexes.clone(),
+            })
+            .collect::<Vec<_>>();
+        let rows = definitions
+            .iter()
+            .filter(|d| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&d.name.as_str()))
+            .map(|d| (d.name.clone(), db.rows(&d.name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        (definitions, rows)
+    };
+    let service = |base: &Path, name: &str| {
+        let mut db = FileDb::open(base).unwrap();
+        let mut rows = db
+            .config_rows("PARAMS")
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.file_name.eq_ignore_ascii_case(name))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|r| r.part_no);
+        inflate_complete_row(&rows.into_iter().flat_map(|r| r.binary).collect::<Vec<_>>()).unwrap()
+    };
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (profile, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("physical-owned-templates");
+        let base = dir.join("base");
+        let public = repo
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(profile)
+            .join("combined/native");
+        let mut plain = files(&fixtures().join(fixture));
+        plain.remove("ConfigDumpInfo.xml");
+        let config = String::from_utf8(plain["Configuration.xml"].clone()).unwrap();
+        plain.insert("Configuration.xml".into(), config.replace("\t\t</ChildObjects>", "\t\t\t<Catalog>CovTemplate</Catalog>\r\n\t\t\t<Document>CovTemplate</Document>\r\n\t\t</ChildObjects>").into_bytes());
+        for family in ["Catalogs", "Documents"] {
+            let path = format!("{family}/CovTemplate.xml");
+            plain.insert(path.clone(), fs::read(public.join(path)).unwrap());
+        }
+        let enabled = |plain: &BTreeMap<String, Vec<u8>>, body: bool| {
+            let mut tree = plain.clone();
+            for (folder, template_type, name, body_name, bytes) in [
+                (
+                    "Catalogs",
+                    "TextDocument",
+                    "OwnedText",
+                    "Template.txt",
+                    b"\xef\xbb\xbfOwned catalog text\r\n".as_slice(),
+                ),
+                (
+                    "Documents",
+                    "BinaryData",
+                    "OwnedBinary",
+                    "Template.bin",
+                    b"\x01\x02\x03\x00\xff".as_slice(),
+                ),
+            ] {
+                let owner = format!("{folder}/CovTemplate.xml");
+                let descriptor = String::from_utf8(plain[&owner].clone()).unwrap();
+                let changed = descriptor.replace(
+                    "<ChildObjects/>",
+                    &format!(
+                        "<ChildObjects>\r\n\t\t\t<Template>{name}</Template>\r\n\t\t</ChildObjects>"
+                    ),
+                );
+                assert_ne!(descriptor, changed);
+                tree.insert(owner, changed.into_bytes());
+                let donor = format!("CovTemplateType_{template_type}");
+                let xml = fs::read_to_string(public.join(format!("CommonTemplates/{donor}.xml")))
+                    .unwrap()
+                    .replace("<CommonTemplate ", "<Template ")
+                    .replace("</CommonTemplate>", "</Template>")
+                    .replace(
+                        &format!("<Name>{donor}</Name>"),
+                        &format!("<Name>{name}</Name>"),
+                    );
+                tree.insert(
+                    format!("{folder}/CovTemplate/Templates/{name}.xml"),
+                    xml.into_bytes(),
+                );
+                if body {
+                    tree.insert(
+                        format!("{folder}/CovTemplate/Templates/{name}/Ext/{body_name}"),
+                        bytes.to_vec(),
+                    );
+                }
+            }
+            tree
+        };
+        let write = |path: &Path, values: &BTreeMap<String, Vec<u8>>| {
+            for (relative, bytes) in values {
+                let p = path.join(relative);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, bytes).unwrap();
+            }
+        };
+        let platform: std::ffi::OsString = format!("--platform={profile}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let run = |command: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                command.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if command == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.to_owned().into_os_string());
+            }
+            run_without_platform(&args)
+        };
+        let apply = |label: &str| {
+            let staged = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let result = run("apply", None);
+            if !result.status.success() {
+                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), staged);
+                panic!(
+                    "{profile}/{label}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+        };
+        let initial = if first {
+            enabled(&plain, true)
+        } else {
+            plain.clone()
+        };
+        let start = dir.join("start");
+        write(&start, &initial);
+        ok(&run("import", Some(&start)));
+        apply("first publication");
+        let baseline = dir.join("baseline");
+        ok(&run("export", Some(&baseline)));
+        let mut active = files(&baseline);
+        active.remove("ConfigDumpInfo.xml");
+        let initial_physical = physical(&base);
+        let initial_help = service(&base, HELP_PROPS);
+        let initial_registry = service(&base, REGISTRY);
+        if first {
+            assert!(
+                active.contains_key("Catalogs/CovTemplate/Templates/OwnedText/Ext/Template.txt")
+            );
+            assert!(
+                active.contains_key("Documents/CovTemplate/Templates/OwnedBinary/Ext/Template.bin")
+            );
+            for (folder, name) in [("Catalogs", "OwnedText"), ("Documents", "OwnedBinary")] {
+                let owner = format!("{folder}/CovTemplate.xml");
+                let text = String::from_utf8(active[&owner].clone()).unwrap();
+                active.insert(owner,text.replace(&format!("<ChildObjects>\r\n\t\t\t<Template>{name}</Template>\r\n\t\t</ChildObjects>"),"<ChildObjects/>").into_bytes());
+                active.retain(|p, _| !p.starts_with(&format!("{folder}/CovTemplate/Templates/")));
+            }
+        }
+        let with = enabled(&active, true);
+        let empty = enabled(&active, false);
+        let states = if first {
+            vec![(&active, false), (&empty, true), (&with, true)]
+        } else {
+            vec![
+                (&with, true),
+                (&empty, true),
+                (&with, true),
+                (&active, false),
+            ]
+        };
+        for (i, (source, member)) in states.into_iter().enumerate() {
+            let path = dir.join(format!("edit-{i}"));
+            write(&path, source);
+            ok(&run("import", Some(&path)));
+            apply("template lifecycle");
+            let out = dir.join(format!("out-{i}"));
+            ok(&run("export", Some(&out)));
+            let mut actual = files(&out);
+            actual.remove("ConfigDumpInfo.xml");
+            let delta = source
+                .keys()
+                .chain(actual.keys())
+                .filter(|p| source.get(*p) != actual.get(*p))
+                .collect::<std::collections::BTreeSet<_>>();
+            assert!(delta.is_empty(), "{profile}/{i}: {delta:?}");
+            assert_eq!(physical(&base), initial_physical);
+            assert_eq!(service(&base, HELP_PROPS), initial_help);
+            assert_eq!(
+                service(&base, REGISTRY) == initial_registry,
+                member == first
+            );
+            assert!(
+                FileDb::open(&base)
+                    .unwrap()
+                    .config_rows("CONFIGSAVE")
+                    .unwrap()
+                    .is_empty()
+            );
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&run("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+}
+
+#[test]
+fn initial_physical_owned_templates_on_both_exact_profiles() {
+    physical_owned_templates_cycle(true);
+}
+
+#[test]
+fn existing_physical_owned_templates_on_both_exact_profiles() {
+    physical_owned_templates_cycle(false);
+}
+
 #[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");

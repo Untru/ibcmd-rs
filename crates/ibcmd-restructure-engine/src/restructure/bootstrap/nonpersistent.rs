@@ -8,19 +8,15 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::bodies::template_kind::TemplateKind;
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
-    common::{CommonResourceServiceFacts, owned_template_service_facts},
-    compile_descriptor,
-    export::{
-        ExportContext, ObjectNames, decode_object, names::owned_objects_strict, write_document,
-    },
+    common::CommonResourceServiceFacts,
+    export::{ExportContext, ObjectNames},
 };
 use ibcmd_restructure::{
-    brace::{Brace, NIL_UUID, parse_row_strict},
-    configuration_service::inflate_complete_row,
+    brace::{Brace, NIL_UUID},
     descriptor::{Coll, TEMPLATES, layout},
     service_cache::{
         DATA_PROCESSOR_KIND, NONPERSISTENT_FORM_REFERENCES, REPORT_AUXILIARY_VARIANT_PROPERTY,
-        REPORT_KIND, TEMPLATE_KIND, TYPE_SET_ORDER, rows,
+        REPORT_KIND, TYPE_SET_ORDER, rows,
     },
 };
 use uuid::Uuid;
@@ -79,43 +75,15 @@ pub(super) fn decode(
             .all(|(class, _)| class == form_class || class == TEMPLATES),
         "initial {kind} has an unmeasured owned collection"
     );
-    let mut templates = Vec::new();
-    for (kind, id) in owned_objects_strict(tree)? {
-        if kind != TEMPLATE_KIND {
-            continue;
-        }
-        let descriptor = owned
-            .iter()
-            .find(|node| node.id == id && node.kind == kind)
-            .context("missing declared nonpersistent template")?;
-        let row = parse_row_strict(&inflate_complete_row(
-            staged
-                .get(&id)
-                .context("missing nonpersistent template row")?,
-        )?)?;
-        let xml = write_document(&decode_object(kind, &row, context)?, &context.version);
-        let reconstructed = compile_descriptor(
-            kind,
-            &compiler.root.join(&descriptor.path),
-            xml.as_bytes(),
-            compiler,
-        )?;
-        ensure!(
-            parse_row_strict(&reconstructed)? == row,
-            "owned Template descriptor has an unrepresented stored field"
-        );
-        let template = owned_template_service_facts(&row)?;
-        ensure!(
-            template.header.uuid == id,
-            "owned Template identity differs"
-        );
-        TemplateKind::parse(
-            template
-                .template_type
-                .context("missing owned Template kind")?,
-        )?;
-        templates.push(template);
-    }
+    let templates = super::resources::decode_owned_templates(
+        kind,
+        &facts.uuid,
+        tree,
+        compiler,
+        staged,
+        context,
+        owned,
+    )?;
     if kind == REPORT_KIND
         && let Some(id) = super::owned_forms::referenced_role(&facts, "MainDataCompositionSchema")?
     {
@@ -207,22 +175,12 @@ impl Nonpersistent {
         class: &str,
         classes: &mut Vec<String>,
     ) -> Result<Vec<crate::si::NewRecord>> {
-        if class != TEMPLATES {
-            return Ok(Vec::new());
-        }
-        self.templates
-            .iter()
-            .map(|template| {
-                Ok(crate::si::NewRecord {
-                    uuid: template.header.uuid.clone(),
-                    parent: self.facts.uuid.clone(),
-                    kind: crate::restructure::caches::registry::initial_class(classes, class)?,
-                    name: template.header.name.clone(),
-                    synonyms: super::escaped_synonyms(template.header.synonym.clone()),
-                    flags: (0, 0),
-                })
-            })
-            .collect()
+        super::resources::initial_template_records(
+            &self.facts.uuid,
+            &self.templates,
+            class,
+            classes,
+        )
     }
 }
 

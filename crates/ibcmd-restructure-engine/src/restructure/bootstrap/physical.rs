@@ -182,6 +182,7 @@ pub(super) fn build(
     service: &mut BTreeMap<&'static str, Vec<u8>>,
     consumed: &super::owned_forms::ConsumedForms<'_>,
     commands: &super::command_groups::PhysicalCommands,
+    templates: &super::resources::PhysicalTemplates,
 ) -> Result<PhysicalBootstrap> {
     let PhysicalInput {
         staged,
@@ -437,6 +438,7 @@ pub(super) fn build(
     for mut item in created {
         consumed.account_for_physical(&mut item)?;
         commands.account_for_physical(&mut item)?;
+        templates.account_for_physical(&mut item)?;
         let class = class_of_kind(&item.facts.kind).context("unknown initial physical kind")?;
         let collection = all
             .iter()

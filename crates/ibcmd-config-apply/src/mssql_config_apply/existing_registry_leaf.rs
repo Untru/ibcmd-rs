@@ -15,6 +15,7 @@ use ibcmd_restructure::{
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ServiceRow, is_registry_only_root_leaf_kind, optional_root_leaf_body_suffix,
+    owned_template_owner_supported,
 };
 use sha2::{Digest, Sha256};
 
@@ -123,16 +124,51 @@ pub(super) fn candidate(
     {
         return Ok(true);
     }
-    // A retained Report or DataProcessor owns a separately stored Template.
+    // A retained physical or nonpersistent owner can have a separate Template.
     // This is just a routing hint; the full proof must still bind the owner
     // and every affected descriptor/body/service row under the SQL lock.
     let owners = kinds
         .iter()
-        .filter(|(_, kind)| matches!(**kind, REPORT_KIND | DATA_PROCESSOR_KIND))
+        .filter(|(_, kind)| owned_template_owner_supported(kind))
         .map(|(id, _)| id.clone())
         .collect::<BTreeSet<_>>();
-    if changed.iter().any(|id| owners.contains(id)) {
+    if changed.iter().any(|id| {
+        kinds
+            .get(id)
+            .is_some_and(|kind| matches!(*kind, REPORT_KIND | DATA_PROCESSOR_KIND))
+    }) {
         return Ok(true);
+    }
+    let physical_changed = changed
+        .intersection(&owners)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    if !physical_changed.is_empty() {
+        let before =
+            mssql::read_named_rows(client, database, SelectedTable::Config, &physical_changed)?;
+        let after = mssql::read_named_rows(
+            client,
+            database,
+            SelectedTable::ConfigSave,
+            &physical_changed,
+        )?;
+        let members = |table, rows: &[StoredRow], owner: &str| -> Result<Vec<String>> {
+            let bytes = logical_stored_row(table, rows, owner)?
+                .context("owned Template routing descriptor missing")?;
+            let tree = ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(&bytes)?)?;
+            Ok(
+                crate::metadata_model::export::names::owned_objects_strict(&tree)?
+                    .into_iter()
+                    .filter(|(kind, _)| *kind == TEMPLATE_KIND)
+                    .map(|(_, id)| id)
+                    .collect(),
+            )
+        };
+        for owner in physical_changed {
+            if members("Config", &before, &owner)? != members("ConfigSave", &after, &owner)? {
+                return Ok(true);
+            }
+        }
     }
     if has_new_body
         && staged.iter().any(|row| {
@@ -210,6 +246,7 @@ pub(super) fn candidate(
                     }
                 }
             }
+            selected.retain(|id| !kinds.contains_key(id));
             if !selected.is_empty() {
                 let descriptors =
                     mssql::read_named_rows(client, database, SelectedTable::Config, &owners)?;
@@ -1885,6 +1922,360 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    type PhysicalTemplateStage = (BTreeMap<String, Vec<u8>>, Vec<(String, String)>);
+
+    struct SelectedSnapshot<'a>(&'a ConfigurationSnapshot);
+
+    impl SqlClient for SelectedSnapshot<'_> {
+        fn dbms(&self) -> crate::sql::Dbms {
+            crate::sql::Dbms::SqlServer
+        }
+        fn max_connections(&self) -> usize {
+            1
+        }
+        fn run_script(&self, _: &str, _: crate::sql::ScriptVariables) -> Result<()> {
+            unreachable!("routing only reads")
+        }
+        fn execute(&self, _: &str, _: &[crate::sql::SqlParam<'_>]) -> Result<u64> {
+            unreachable!("routing only reads")
+        }
+        fn read_rows(
+            &self,
+            query: &str,
+            _: &[crate::sql::SqlParam<'_>],
+            each: &mut dyn FnMut(crate::sql::SqlRow) -> Result<()>,
+        ) -> Result<()> {
+            use crate::sql::{SqlRow, SqlValue};
+            let rows = if query.contains(".dbo.ConfigSave WHERE ") {
+                &self.0.staged
+            } else if query.contains(".dbo.Config WHERE ") {
+                &self.0.active
+            } else {
+                panic!("unexpected routing query: {query}")
+            };
+            for row in rows
+                .iter()
+                .filter(|row| query.contains(&format!("N'{}'", row.name)))
+            {
+                let stamp = |value: &StoredTimestamp| match value {
+                    StoredTimestamp::SqlServer(s) => SqlValue::Text(s.clone()),
+                    _ => unreachable!("SQL Server fixture clock"),
+                };
+                each(SqlRow {
+                    result_set: 0,
+                    values: vec![
+                        SqlValue::Text(row.name.clone()),
+                        SqlValue::Int(i64::from(row.part)),
+                        stamp(&row.creation),
+                        stamp(&row.modified),
+                        SqlValue::Int(i64::from(row.attributes)),
+                        SqlValue::Int(row.data_size.try_into().unwrap()),
+                        SqlValue::Binary(row.bytes.clone()),
+                        SqlValue::Int(row.bytes.len().try_into().unwrap()),
+                    ],
+                })?;
+            }
+            Ok(())
+        }
+        fn query_json(&self, _: &str) -> Result<Option<String>> {
+            unreachable!("named row reads only")
+        }
+        fn write_rows(
+            &self,
+            _: &str,
+            _: &[&str],
+            _: &[Vec<crate::sql::SqlParam<'_>>],
+        ) -> Result<u64> {
+            unreachable!("routing only reads")
+        }
+    }
+
+    fn physical_template_stage(profile: BootstrapProfile, state: usize) -> PhysicalTemplateStage {
+        use ibcmd_compiler::compiler::bodies::template::{
+            TemplateKind, TemplateSource, compile_evidenced_template,
+        };
+        use ibcmd_metadata_model::metadata_model::root;
+        let (runtime, dialect, empty) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        };
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let scaffold = fixtures.join("file-infobase").join(empty);
+        let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
+        let anchor = PathBuf::from("physical-owned-template-membership");
+        let config = fs::read_to_string(scaffold.join("Configuration.xml"))
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<Catalog>CovTemplate</Catalog><Document>CovTemplate</Document></ChildObjects>",
+            );
+        let mut files = vec![
+            (
+                anchor.join("Configuration.xml"),
+                Arc::new(config.as_bytes().to_vec()),
+            ),
+            (
+                anchor.join("Languages/Русский.xml"),
+                Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+            ),
+        ];
+        let facts = root::configuration_facts(config.as_bytes()).unwrap();
+        let mut packed = BTreeMap::from([
+            ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
+            (
+                "version".into(),
+                deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            ),
+        ]);
+        let mut members = Vec::new();
+        for (folder, name, kind, bytes) in [
+            (
+                "Catalogs",
+                "OwnedText",
+                TemplateKind::TextDocument,
+                b"\xef\xbb\xbfOwned text\r\n".as_slice(),
+            ),
+            (
+                "Documents",
+                "OwnedBinary",
+                TemplateKind::BinaryData,
+                b"\x00\xff\x01".as_slice(),
+            ),
+        ] {
+            let owner_path = format!("{folder}/CovTemplate.xml");
+            let mut owner_xml = fs::read_to_string(public.join(&owner_path)).unwrap();
+            let donor = format!("CovTemplateType_{}", kind.as_str());
+            let xml = fs::read_to_string(public.join(format!("CommonTemplates/{donor}.xml")))
+                .unwrap()
+                .replace("<CommonTemplate ", "<Template ")
+                .replace("</CommonTemplate>", "</Template>")
+                .replace(
+                    &format!("<Name>{donor}</Name>"),
+                    &format!("<Name>{name}</Name>"),
+                );
+            let id = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(xml.as_bytes())
+                .unwrap()
+                .uuid;
+            let owner =
+                ibcmd_metadata_blob::parse_simple_metadata_xml_properties(owner_xml.as_bytes())
+                    .unwrap()
+                    .uuid;
+            if state != 0 {
+                owner_xml = owner_xml.replace(
+                    "<ChildObjects/>",
+                    &format!("<ChildObjects><Template>{name}</Template></ChildObjects>"),
+                );
+                files.push((
+                    anchor.join(format!("{folder}/CovTemplate/Templates/{name}.xml")),
+                    Arc::new(xml.into_bytes()),
+                ));
+            }
+            if state == 2 {
+                packed.insert(
+                    format!("{id}.0"),
+                    compile_evidenced_template(kind, TemplateSource::Bytes(bytes)).unwrap(),
+                );
+            }
+            files.push((anchor.join(owner_path), Arc::new(owner_xml.into_bytes())));
+            members.push((owner, id));
+        }
+        let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+        for entry in compiler.index.objects.values() {
+            let xml = &files
+                .iter()
+                .find(|(path, _)| path == &entry.path)
+                .unwrap()
+                .1;
+            packed.insert(
+                entry.uuid.clone(),
+                deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap())
+                    .unwrap(),
+            );
+        }
+        let names = packed.keys().cloned().collect::<Vec<_>>();
+        packed.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || {
+                uuid::Uuid::new_v4().to_string()
+            }))
+            .unwrap(),
+        );
+        (packed, members)
+    }
+
+    #[test]
+    fn physical_owned_template_membership_binds_sql_and_portable_service_effects() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (from, to) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
+                let (a, _) = physical_template_stage(profile, from);
+                let (b, members) = physical_template_stage(profile, to);
+                let expectation = first_packed(profile, b.clone());
+                let (mut source, added, removed) = transition_packed(profile, a, b);
+                assert_eq!(expectation.published_schema, source.published_schema);
+                assert_eq!(expectation.schema_storage, source.schema_storage);
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let meta = meta(row);
+                        (meta.key(), meta)
+                    })
+                    .collect();
+                assert!(
+                    candidate(&SelectedSnapshot(&source), "synthetic", &staged, &active)
+                        .unwrap_or_else(|err| panic!(
+                            "SQL routing {profile:?}/{from}->{to}: {err:#}"
+                        ))
+                );
+                let proof = bind(&source, profile, &staged, &active)
+                    .unwrap_or_else(|err| panic!("{profile:?}/{from}->{to}: {err:#}"))
+                    .expect("physical owned Template plan");
+                assert!(proof.resource_lifecycle && !proof.role_lifecycle);
+                assert_eq!(proof.added_rows, added);
+                assert_eq!(
+                    proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
+                    removed
+                );
+                for (owner, id) in members {
+                    assert_eq!(proof.descriptors.contains(&owner), (from == 0) != (to == 0));
+                    assert_eq!(
+                        proof.new_leaf_kinds.get(&id).copied(),
+                        (from == 0).then_some("Template")
+                    );
+                    let body = format!("{id}.0");
+                    assert_eq!(
+                        proof.optional_leaf_bodies.contains(&body),
+                        added.contains(&body)
+                    );
+                }
+                let expected = |name| {
+                    inflate_complete_row(
+                        &logical_stored_row("Params", &expectation.params, name)
+                            .unwrap()
+                            .unwrap(),
+                    )
+                    .unwrap()
+                };
+                assert_eq!(
+                    inflate_complete_row(&proof.registry.bytes).unwrap(),
+                    expected(REGISTRY)
+                );
+                // Ordinary physical-owned Templates do not publish a Report
+                // schema reference, so HelpProps must not be rewritten.
+                assert!(
+                    proof
+                        .owned_help_for_epoch(&source.params)
+                        .unwrap()
+                        .is_none()
+                );
+                let mut stale = source.params.clone();
+                stale
+                    .iter_mut()
+                    .find(|row| row.name.eq_ignore_ascii_case(HELP_PROPS))
+                    .unwrap()
+                    .bytes[0] ^= 1;
+                assert!(proof.owned_help_for_epoch(&stale).is_err());
+                assert_eq!(
+                    inflate_complete_row(
+                        &logical_stored_row("Params", &source.params, HELP_PROPS)
+                            .unwrap()
+                            .unwrap()
+                    )
+                    .unwrap(),
+                    expected(HELP_PROPS)
+                );
+                let mut drifted = staged.clone();
+                drifted[0].sha256.clear();
+                assert!(bind(&source, profile, &drifted, &active).is_err());
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic retained physical owned Template facts".to_owned();
+                let context =
+                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                let facts = StructuralFacts::verified(
+                    &source,
+                    binding,
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context = context.with_structural_facts(&source, facts).unwrap();
+                let applied = plan_change(&source, &context, &stamp).unwrap();
+                assert!(applied.output().staged.is_empty() && applied.created_tables().is_empty());
+                assert_eq!(applied.output().schema_storage, source.schema_storage);
+                assert_eq!(applied.output().published_schema, source.published_schema);
+                for name in [REGISTRY, HELP_PROPS] {
+                    assert_eq!(
+                        inflate_complete_row(
+                            &logical_stored_row("Params", &applied.output().params, name)
+                                .unwrap()
+                                .unwrap()
+                        )
+                        .unwrap(),
+                        expected(name)
+                    );
+                }
+                for name in &added {
+                    assert!(applied.output().active.iter().any(|row| &row.name == name));
+                }
+                for name in &removed {
+                    assert!(!applied.output().active.iter().any(|row| &row.name == name));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn physical_owned_template_membership_refuses_incomplete_body() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (before, _) = physical_template_stage(profile, 0);
+            let (mut after, members) = physical_template_stage(profile, 2);
+            let body = format!("{}.0", members[0].1);
+            after.get_mut(&body).unwrap().pop();
+            let (source, _, _) = transition_packed(profile, before, after);
+            let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+            let names = staged
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let active = source
+                .active
+                .iter()
+                .filter(|row| names.contains(row.name.as_str()))
+                .map(|row| {
+                    let meta = meta(row);
+                    (meta.key(), meta)
+                })
+                .collect();
+            assert!(matches!(
+                bind(&source, profile, &staged, &active),
+                Ok(None) | Err(_)
+            ));
         }
     }
 

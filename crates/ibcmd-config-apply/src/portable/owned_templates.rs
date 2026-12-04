@@ -2,12 +2,10 @@
 use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::{ObjectOp, RuleId, Verdict};
 use ibcmd_module_blob::DeletedEntryKind;
-use ibcmd_restructure::service_cache::{
-    DATA_PROCESSOR_KIND, REPORT_KIND, TEMPLATE_KIND, configuration_rows, rows,
-};
+use ibcmd_restructure::service_cache::{REPORT_KIND, TEMPLATE_KIND, configuration_rows, rows};
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ExistingOwnedTemplatesInput, ExistingOwnedTemplatesProjection,
-    ExistingResourceInventory, project_existing_owned_templates,
+    ExistingResourceInventory, owned_template_owner_supported, project_existing_owned_templates,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,10 +51,7 @@ pub(crate) fn admit_owned_templates(
         .collect::<Vec<_>>();
     if changed.iter().any(|object| {
         object.class.is_some()
-            || !matches!(
-                object.kind.as_str(),
-                REPORT_KIND | DATA_PROCESSOR_KIND | TEMPLATE_KIND
-            )
+            || !(owned_template_owner_supported(&object.kind) || object.kind == TEMPLATE_KIND)
     }) {
         return Ok(None);
     }
@@ -138,8 +133,7 @@ pub(crate) fn admit_owned_templates(
         let expected_kind = if proof.changed_templates.contains(&id) {
             object.kind == TEMPLATE_KIND
         } else {
-            matches!(object.kind.as_str(), REPORT_KIND | DATA_PROCESSOR_KIND)
-                && seen_owners.insert(id.clone())
+            owned_template_owner_supported(&object.kind) && seen_owners.insert(id.clone())
         };
         ensure!(
             expected_kind && descriptors.remove(&id) == Some(object.op),

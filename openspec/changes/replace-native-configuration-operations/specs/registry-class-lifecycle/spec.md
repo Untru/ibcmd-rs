@@ -396,6 +396,31 @@ registry or property reference SHALL refuse before publication.
 - **WHEN** the ordinary publication is planned
 - **THEN** it SHALL refuse without changing the active generation
 
+### Requirement: Publish Catalog and Document owned Template generations
+
+Initial and ordinary publication SHALL bind a Catalog or Document's
+complete declared Template inventory, optional typed resource bodies and
+ordered registry records through the shared owned-Template mechanism.
+Applying only those members SHALL keep the owner's physical schema,
+application records, generated identity and unrelated member collections
+unchanged. The same source-bound proof SHALL support File, PostgreSQL and
+MSSQL. Unknown ownership, invalid bodies, or unrelated owner changes SHALL
+be refused before publication.
+
+#### Scenario: A physical owner includes a Template at first publication
+
+- **GIVEN** a valid first stage with Catalog and Document Template descriptors
+- **WHEN** configuration is applied without the native platform
+- **THEN** the owner tables, complete registry, template descriptors and bodies SHALL publish together
+
+#### Scenario: Retained physical owners add or remove Templates
+
+- **GIVEN** existing applied Catalog and Document objects
+- **WHEN** an ordinary stage adds or removes declared templates or their optional bodies
+- **THEN** the registry and physical version census SHALL match the new source
+- **AND** all application data and unrelated service payloads SHALL be preserved
+- **AND** a reverse publication and repeat apply SHALL remain valid
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

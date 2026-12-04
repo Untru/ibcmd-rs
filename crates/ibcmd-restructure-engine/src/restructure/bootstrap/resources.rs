@@ -13,18 +13,21 @@ use ibcmd_compiler_families::compiler::families::{
     template_payload,
 };
 use ibcmd_metadata_model::metadata_model::{
+    DescriptorContext,
     bodies_flowchart::validate_graphical_template,
     bodies_rows::body_row_suffix,
-    brace::{NIL_UUID, parse_row_strict},
+    brace::{Brace, NIL_UUID, parse_row_strict},
     common::{
         CommonResourceServiceFacts, common_resource_service_facts, exact_template_service_facts,
-        validate_registry_identity,
+        owned_template_service_facts, validate_registry_identity,
     },
-    export::{ExportContext, object_names},
+    compile_descriptor,
+    export::{ExportContext, decode_object, object_names, write_document},
     root::export::configuration_service_facts,
 };
 use ibcmd_restructure::{
     configuration_service::{ConfigurationVersions, inflate_complete_row, parse_root_plain},
+    descriptor::{Coll, TEMPLATES, owner_collections},
     help_search::{self, HelpDocument},
     service_cache::{
         self as protocol, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, TEMPLATE_KIND,
@@ -35,6 +38,157 @@ use uuid::Uuid;
 
 use super::ServiceRow;
 use crate::restructure::{caches::facts::ObjectFacts, names::deflate};
+
+/// Complete direct Template membership from the owner's declared collection.
+pub(super) fn owned_template_ids(kind: &str, tree: &Brace) -> Result<Vec<String>> {
+    let (_, collection, values) = owner_collections(kind, tree)?
+        .into_iter()
+        .find(|(class, _, _)| *class == TEMPLATES)
+        .context("owner has no Template collection")?;
+    let Coll::Templates = collection else {
+        anyhow::bail!("declared Template collection has a different schema role");
+    };
+    let mut seen = BTreeSet::new();
+    values
+        .iter()
+        .map(|id| {
+            let id = id.as_atom().context("Template member is not an identity")?;
+            ensure!(seen.insert(id), "duplicate Template collection identity");
+            Ok(id.to_owned())
+        })
+        .collect()
+}
+
+pub(super) fn decode_owned_templates(
+    kind: &str,
+    owner: &str,
+    tree: &Brace,
+    compiler: &DescriptorContext,
+    staged: &BTreeMap<String, &Vec<u8>>,
+    context: &ExportContext,
+    owned: &[super::owned_descriptors::OwnedDescriptor],
+) -> Result<Vec<CommonResourceServiceFacts>> {
+    let mut templates = Vec::new();
+    for id in owned_template_ids(kind, tree)? {
+        let descriptor = owned
+            .iter()
+            .find(|node| node.id == id && node.kind == TEMPLATE_KIND && node.owner == owner)
+            .context("missing declared owned Template")?;
+        let row = parse_row_strict(&inflate_complete_row(
+            staged
+                .get(&id)
+                .context("missing owned Template descriptor row")?,
+        )?)?;
+        let xml = write_document(
+            &decode_object(TEMPLATE_KIND, &row, context)?,
+            &context.version,
+        );
+        let reconstructed = compile_descriptor(
+            TEMPLATE_KIND,
+            &compiler.root.join(&descriptor.path),
+            xml.as_bytes(),
+            compiler,
+        )?;
+        ensure!(
+            parse_row_strict(&reconstructed)? == row,
+            "owned Template descriptor has an unrepresented stored field"
+        );
+        let template = owned_template_service_facts(&row)?;
+        ensure!(
+            template.header.uuid == id,
+            "owned Template identity differs"
+        );
+        TemplateKind::parse(
+            template
+                .template_type
+                .context("missing owned Template kind")?,
+        )?;
+        templates.push(template);
+    }
+    Ok(templates)
+}
+
+pub(super) fn initial_template_records(
+    owner: &str,
+    templates: &[CommonResourceServiceFacts],
+    class: &str,
+    classes: &mut Vec<String>,
+) -> Result<Vec<crate::si::NewRecord>> {
+    if class != TEMPLATES {
+        return Ok(Vec::new());
+    }
+    templates
+        .iter()
+        .map(|template| {
+            Ok(crate::si::NewRecord {
+                uuid: template.header.uuid.clone(),
+                parent: owner.to_owned(),
+                kind: crate::restructure::caches::registry::initial_class(classes, class)?,
+                name: template.header.name.clone(),
+                synonyms: super::escaped_synonyms(template.header.synonym.clone()),
+                flags: (0, 0),
+            })
+        })
+        .collect()
+}
+
+/// Physical owner collections can be consumed by the table creator only
+/// after their exact ordered descriptor records have been independently
+/// bound to the same closed first-publication graph.
+#[derive(Default)]
+pub(super) struct PhysicalTemplates {
+    owners: BTreeMap<String, Vec<CommonResourceServiceFacts>>,
+}
+
+impl PhysicalTemplates {
+    pub(super) fn bind(
+        &mut self,
+        owner: &str,
+        templates: Vec<CommonResourceServiceFacts>,
+    ) -> Result<()> {
+        ensure!(
+            !templates.is_empty() && self.owners.insert(owner.to_owned(), templates).is_none(),
+            "physical Template inventory empty or duplicated"
+        );
+        Ok(())
+    }
+
+    pub(super) fn templates(&self, owner: &str) -> &[CommonResourceServiceFacts] {
+        self.owners.get(owner).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn account_for_physical(
+        &self,
+        item: &mut crate::restructure::create::Created,
+    ) -> Result<()> {
+        let declared = owned_template_ids(&item.facts.kind, &item.row)?;
+        let actual = self.templates(&item.uuid);
+        ensure!(
+            declared
+                .iter()
+                .map(String::as_str)
+                .eq(actual.iter().map(|item| item.header.uuid.as_str())),
+            "physical owner has unaccounted Template descriptors"
+        );
+        if declared.is_empty() {
+            return Ok(());
+        }
+        let mut matched = 0;
+        item.members.others.retain(|(class, count)| {
+            if class == TEMPLATES && *count == declared.len() {
+                matched += 1;
+                false
+            } else {
+                true
+            }
+        });
+        ensure!(
+            matched == 1,
+            "physical owner Template collection differs from consumed service plan"
+        );
+        Ok(())
+    }
+}
 
 pub(super) fn decode(
     kind: &str,

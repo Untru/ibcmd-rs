@@ -24,7 +24,7 @@ parser.add_argument('--binary-sha256', required=True)
 parser.add_argument('--reader', type=Path, required=True)
 parser.add_argument('--reader-sha256', required=True)
 parser.add_argument('--execute', action='store_true', help='write disposable own File copies; default validates frozen inputs only')
-parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','pictures','modules','report-schemas','all'), default='retained',
+parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','pictures','modules','report-schemas','physical-templates','all'), default='retained',
                     help='select retained descriptor edits, isolated membership cohorts, Role, Style, CommonTemplate, CommonPicture or CommonModule controls')
 parser.add_argument('--controls', type=Path, help='immutable first-state controls for the selected family')
 parser.add_argument('--role-free-from-valid', action='store_true',
@@ -340,6 +340,54 @@ def prepare_report_schema_edit(initial,donor,source):
     return expected,sorted(report_paths)
 
 
+def physical_template_plans(controls):
+    controls=controls.resolve(strict=True)
+    assert controls.is_relative_to(lab)
+    manifest=controls/'manifest.json'
+    assert native.sha(manifest)=='764e79c0a5b7daaa586c42e1965ef4b6db53f60ed2a49d3c882f5b34a1da13c1'
+    evidence=json.loads(manifest.read_bytes())
+    for profile in native.PROFILES:
+        folder,entry=native.control(controls,evidence,profile,'templates-body')
+        # The native preimage already contains attributes, tabular sections,
+        # managed forms, and independent root Template resources.
+        for kind in ('Catalogs','Documents'):
+            assert f'{kind}/CovTemplate/Forms/OwnedManaged.xml' in entry['source']
+        yield profile,'add-owned-templates',folder,folder,entry,entry,None
+
+
+def prepare_physical_template_edit(profile,initial,source):
+    shutil.copytree(initial,source)
+    changes=set()
+    for kind,owner_tag,template_type,name,body_name,body in (
+        ('Catalogs','Catalog','TextDocument','OwnedText','Template.txt',b'\xef\xbb\xbfOwned catalog text\r\n'),
+        ('Documents','Document','BinaryData','OwnedBinary','Template.bin',b'\x00\xff\x01\x02'),
+    ):
+        owner=f'{kind}/CovTemplate.xml'
+        raw=(source/owner).read_bytes()
+        old=b'\t\t</ChildObjects>'
+        assert raw.count(old)==1
+        line_end=b'\r\n' if b'\r\n' in raw else b'\n'
+        (source/owner).write_bytes(native.replace_bytes_once(raw,old,f'\t\t\t<Template>{name}</Template>'.encode()+line_end+old))
+        donor=f'CovTemplateType_{template_type}'
+        xml=(initial/f'CommonTemplates/{donor}.xml').read_bytes()
+        ident=str(uuid.uuid5(uuid.NAMESPACE_URL,f'ibcmd-rs/817/{profile}/{owner_tag}/OwnedTemplate')).encode()
+        pattern=rb'<CommonTemplate uuid="[0-9a-f-]{36}">'
+        xml,n=re.subn(pattern,b'<Template uuid="'+ident+b'">',xml)
+        assert n==1
+        xml=native.replace_bytes_once(xml,b'</CommonTemplate>',b'</Template>')
+        xml=native.replace_bytes_once(xml,f'<Name>{donor}</Name>'.encode(),f'<Name>{name}</Name>'.encode())
+        descriptor=f'{kind}/CovTemplate/Templates/{name}.xml'
+        asset=f'{kind}/CovTemplate/Templates/{name}/Ext/{body_name}'
+        assert not (source/descriptor).exists() and not (source/asset).exists()
+        (source/asset).parent.mkdir(parents=True)
+        (source/descriptor).write_bytes(xml)
+        (source/asset).write_bytes(body)
+        changes.update((owner,descriptor,asset))
+    expected=tree(source)
+    assert changed_paths(tree(initial),expected)==changes
+    return expected,sorted(changes)
+
+
 if args.matrix=='roles':
     if not args.controls:
         parser.error('--controls is required for the Role matrix')
@@ -369,6 +417,10 @@ elif args.matrix=='report-schemas':
     if not args.controls or args.role_free_from_valid:
         parser.error('report-schemas requires the frozen lab root as --controls')
     plans=list(report_schema_plans(args.controls))
+elif args.matrix=='physical-templates':
+    if not args.controls or args.role_free_from_valid:
+        parser.error('physical-templates requires --controls and does not accept --role-free-from-valid')
+    plans=list(physical_template_plans(args.controls))
 else:
     if args.role_free_from_valid:
         parser.error('--role-free-from-valid requires --matrix roles')
@@ -455,6 +507,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             picture_case=args.matrix=='pictures'
             module_case=args.matrix=='modules'
             report_case=args.matrix=='report-schemas'
+            physical_template_case=args.matrix=='physical-templates'
             if report_case:
                 donor_db=root/'donor-base'
                 donor_db.mkdir()
@@ -475,6 +528,10 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 row['donor_export_sha256']=hashlib.sha256(json.dumps(tree(donor_source),sort_keys=True).encode()).hexdigest()
                 row['baseline_native_available']=False
                 assert native.sha(donor_db/'1Cv8.1CD')==target_entry['applied_sha256']
+            elif physical_template_case:
+                expected,changed=prepare_physical_template_edit(profile,initial_source,source)
+                row['changed_source_paths']=changed
+                row['baseline_native_available']=False
             elif module_case:
                 expected,changed=prepare_module_edit(case,initial_source,source)
                 row['changed_source_paths']=changed
@@ -534,7 +591,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 raise
             after=snapshot('after')
             row['data_and_schema_exact']=tables(before)==tables(after)
-            changed_membership=membership or report_case or ((style_case or picture_case or module_case) and 'Configuration.xml' in changed)
+            changed_membership=membership or report_case or physical_template_case or ((style_case or picture_case or module_case) and 'Configuration.xml' in changed)
             registry_check='registry_transition' if changed_membership else 'registry_exact'
             row[registry_check]=registry_plain(before)!=registry_plain(after) if changed_membership else registry_bytes(before)==registry_bytes(after)
             row['stage_empty']=not after['services']['CONFIGSAVE']
@@ -545,6 +602,8 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 # Frozen snapshots from earlier readers retain their original
                 # representation; compare their two measured cache rows too.
                 row['native_forward_data_schema_exact']=tables(after)==tables(oracle_current)
+            if physical_template_case:
+                row['forward_help_plain_exact']=help_props_plain(after)==help_props_plain(before)
             config('export',root/'readback')
             actual=tree(root/'readback')
             row['xml_exact']=actual==expected
@@ -561,13 +620,15 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             required=['data_and_schema_exact',registry_check,'stage_empty','xml_exact','repeat_exact']
             if report_case:
                 required.extend(['frozen_oracle_cache_exact','native_forward_registry_plain_exact','native_forward_help_plain_exact','native_forward_data_schema_exact'])
+            if physical_template_case:
+                required.append('forward_help_plain_exact')
             if role_case:
                 # The authored controls are not canonical native exports.
                 # Record byte differences and separately compare semantics.
                 required=['data_and_schema_exact','semantic_export_equal','stage_empty','repeat_exact']
             elif style_case:
                 required=['data_and_schema_exact',registry_check,'semantic_export_equal','stage_empty','repeat_exact']
-            if membership or role_case or style_case or template_case or picture_case or module_case or report_case:
+            if membership or role_case or style_case or template_case or picture_case or module_case or report_case or physical_template_case:
                 config('import',initial_source)
                 config('apply','--force','--dynamic=disable')
                 reverse=snapshot('reverse')
@@ -589,11 +650,11 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 config('apply','--force','--dynamic=disable')
                 row['reverse_repeat_exact']=native.sha(db)==reverse_image
                 required.extend(['reverse_data_schema_exact','reverse_registry_exact','reverse_stage_empty','reverse_xml_exact','reverse_repeat_exact'])
-                if report_case:
+                if report_case or physical_template_case:
                     row['reverse_help_plain_exact']=help_props_plain(reverse)==help_props_plain(before)
                     required.append('reverse_help_plain_exact')
             row['strict_pass']=all(row[name] for name in required)
-            if membership or role_case or style_case or template_case or picture_case or module_case or report_case:
+            if membership or role_case or style_case or template_case or picture_case or module_case or report_case or physical_template_case:
                 row['logical_pass']=all(row[name] for name in required if name!='reverse_registry_exact') and row['reverse_registry_plain_exact']
                 row['native_source_complete']=row['strict_pass'] and row.get('baseline_native_equal',False)
         except Exception as e:

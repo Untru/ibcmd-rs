@@ -205,7 +205,7 @@ fn bind_graphs(
         bound.identities.insert(id);
     }
     context.names.validate_unique_logical_names()?;
-    let (mut verified, _) = registry_only::verify(
+    let (mut verified, _, _) = registry_only::verify(
         &configuration_tree,
         &selected_children,
         &stored,

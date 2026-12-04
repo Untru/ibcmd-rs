@@ -130,6 +130,7 @@ pub(super) fn verify(
 ) -> Result<(
     HashMap<String, VerifiedDescriptor>,
     super::command_groups::PhysicalCommands,
+    super::resources::PhysicalTemplates,
 )> {
     let mut total = subsystems
         .len()
@@ -173,10 +174,15 @@ pub(super) fn verify(
                         .is_empty();
             }
         }
-        if !needs_commands {
+        if !needs_commands
+            && !owned
+                .iter()
+                .any(|child| child.kind == ibcmd_restructure::service_cache::TEMPLATE_KIND)
+        {
             return Ok((
                 HashMap::new(),
                 super::command_groups::PhysicalCommands::default(),
+                super::resources::PhysicalTemplates::default(),
             ));
         }
     }
@@ -196,6 +202,7 @@ pub(super) fn verify(
     files.push((anchor.join("Configuration.xml"), Arc::new(xml.into_bytes())));
     let mut candidates = Vec::new();
     let mut physical_command_candidates = Vec::new();
+    let mut physical_template_candidates = Vec::new();
     candidates.try_reserve_exact(candidate_count)?;
     let mut names = HashSet::new();
     names.try_reserve(total)?;
@@ -274,6 +281,17 @@ pub(super) fn verify(
                 .is_empty()
         {
             physical_command_candidates.push((
+                kind.to_owned(),
+                header.uuid.clone(),
+                tree.clone(),
+                path.clone(),
+                xml.clone(),
+            ));
+        }
+        if super::command_groups::physical_owner(kind)
+            && !super::resources::owned_template_ids(kind, &tree)?.is_empty()
+        {
+            physical_template_candidates.push((
                 kind.to_owned(),
                 header.uuid.clone(),
                 tree.clone(),
@@ -393,6 +411,19 @@ pub(super) fn verify(
     let mut physical_commands = super::command_groups::PhysicalCommands::default();
     for (kind, owner, tree, path, xml) in physical_command_candidates {
         physical_commands.bind(&kind, &owner, &tree, &xml, &path, &compiler)?;
+    }
+    let mut physical_templates = super::resources::PhysicalTemplates::default();
+    for (kind, owner, tree, path, xml) in physical_template_candidates {
+        let rebuilt = parse_row_strict(&compile_descriptor(&kind, &path, &xml, &compiler)?)?;
+        ensure!(
+            super::resources::owned_template_ids(&kind, &tree)?
+                == super::resources::owned_template_ids(&kind, &rebuilt)?,
+            "physical owner Template collection has an unrepresented member"
+        );
+        let templates = super::resources::decode_owned_templates(
+            &kind, &owner, &tree, &compiler, staged, context, owned,
+        )?;
+        physical_templates.bind(&owner, templates)?;
     }
     let role_inventory = candidates
         .iter()
@@ -712,5 +743,5 @@ pub(super) fn verify(
             );
         }
     }
-    Ok((headers, physical_commands))
+    Ok((headers, physical_commands, physical_templates))
 }
