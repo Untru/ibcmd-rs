@@ -242,7 +242,12 @@ and `verify-change` / `review-change` to each integrated increment.
   stages through the actual locked File path and both SQL planners; 16
   backend-plan transitions across the two profiles and the real File
   removal/restoration regression pass. Live same-stage SQL and a measured
-  assigned-user security transition remain open.
+  assigned-user security transition remain open. The [own-only role SQL
+  replay](evidence/existing-role-assigned-user-20261204.md) now verifies the
+  complete add-rights and inverse cycle on PostgreSQL on both exact builds;
+  MSSQL27 exposed a duplicate temporary-guard namespace, fixed test-first.
+  Live MSSQL replay, assigned-user lifecycle and the complete family matrix
+  remain open.
   [Existing Style membership and body lifecycle](evidence/existing-style-membership-20261204.md)
   now binds typed Style additions/removals through the shared root leaf
   transaction, with both exact File profile cycles, sixteen SQL plan
@@ -290,6 +295,12 @@ and `verify-change` / `review-change` to each integrated increment.
   to the portable and SQL Server plans on both profiles. The real File
   cycles and offline SQL plans pass; live same-stage SQL/native, ordinary
   body/help assets and general owned Form transitions remain open.
+  The [Catalog/Document managed Form lifecycle](evidence/existing-owned-managed-form-lifecycle-20261204.md)
+  passed all twelve frozen File stage comparisons and fourteen own-only live
+  PostgreSQL states across both profiles; the complete integrated SQL binder
+  suite passed 24/24, including [held Node relation census](evidence/retained-node-relation-preimage-20261204.md).
+  Remaining form owners, live MSSQL, distributed registration and mixed
+  stages still require acceptance evidence.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,
