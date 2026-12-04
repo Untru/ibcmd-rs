@@ -218,7 +218,11 @@ pub(crate) fn compile_source_rows_offline_with_body_sources(
             Ok((id, xml))
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
-    let borrowed_context = if !borrowed_members.is_empty() {
+    let descriptor_context = if !borrowed_members.is_empty()
+        || metadata_objects
+            .iter()
+            .any(|object| object.kind == "EventSubscription")
+    {
         let root_xml = fs::read(source_root.join("Configuration.xml"))?;
         let root = crate::metadata_model::xml::MetadataXml::parse(&root_xml)?;
         Some(crate::metadata_model::DescriptorContext::new(
@@ -234,7 +238,7 @@ pub(crate) fn compile_source_rows_offline_with_body_sources(
         let patched =
             patch_child_headers(child_xmls.get(&object.object_id), &object.metadata_blob)?;
         let descriptor = if let Some((members, xml)) = borrowed_members.get(&object.object_id) {
-            let context = borrowed_context
+            let context = descriptor_context
                 .as_ref()
                 .context("borrowed members have no source context")?;
             members
@@ -245,6 +249,21 @@ pub(crate) fn compile_source_rows_offline_with_body_sources(
                         relative(&object.xml)
                     )
                 })?
+        } else if object.kind == "EventSubscription" {
+            let document = child_xmls
+                .get(&object.object_id)
+                .context("event subscription has no source descriptor")?;
+            let context = descriptor_context
+                .as_ref()
+                .context("event subscription has no source context")?;
+            if let Some(source) = document.object()?.path(&["Properties", "Source"]) {
+                let pattern = crate::metadata_model::types::type_pattern(Some(source), context)?;
+                patch_event_subscription_source(&patched, pattern).with_context(|| {
+                    format!("failed to merge source types in {}", relative(&object.xml))
+                })?
+            } else {
+                patched
+            }
         } else {
             patched
         };
@@ -305,6 +324,40 @@ fn child_identities(bytes: &[u8], marker: &str) -> std::collections::BTreeSet<St
 /// The staging patch preserves child collections, including their headers.
 /// Apply edits to child names, synonyms and comments without rebuilding the
 /// collection's unexported fields.
+/// Only the typed Source slot is replaced. The native header, event name,
+/// handler and wrapper are retained by the offline descriptor edit.
+fn patch_event_subscription_source(
+    packed: &[u8],
+    replacement: crate::metadata_model::brace::Brace,
+) -> Result<Vec<u8>> {
+    use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
+
+    let mut row = parse_row(&crate::module_blob::inflate_raw(packed)?)?;
+    let Some([version, payload, terminator]) = row.as_list_mut().map(Vec::as_mut_slice) else {
+        bail!("unsupported EventSubscription wrapper");
+    };
+    if version.as_atom() != Some("1") || terminator.as_atom() != Some("0") {
+        bail!("unsupported EventSubscription wrapper");
+    }
+    let Some([kind, _, source, _, _, _]) = payload.as_list_mut().map(Vec::as_mut_slice) else {
+        bail!("unsupported EventSubscription payload");
+    };
+    if kind.as_atom() != Some("1")
+        || source
+            .as_list()
+            .and_then(|parts| parts.first())
+            .and_then(Brace::as_str)
+            != Some("Pattern")
+    {
+        bail!("EventSubscription has no measured Source pattern slot");
+    }
+    if *source == replacement {
+        return Ok(packed.to_vec());
+    }
+    *source = replacement;
+    crate::module_blob::deflate_raw(&serialize_row(&row))
+}
+
 fn patch_child_headers(
     xml: Option<&crate::metadata_model::xml::MetadataXml>,
     packed: &[u8],
@@ -614,6 +667,26 @@ use ibcmd_form_writer::adopted_form;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_subscription_source_edit_keeps_the_event_and_handler() -> anyhow::Result<()> {
+        use crate::metadata_model::brace::{Brace, parse_row};
+        use crate::module_blob::{deflate_raw, inflate_raw};
+
+        let old = br#"{1,{1,{0},{"Pattern",{"B"}},"BeforeWrite",00000000-0000-4000-8000-000000000002,"Handler"},0}"#;
+        let new = br#"{1,{1,{0},{"Pattern",{"S"}},"BeforeWrite",00000000-0000-4000-8000-000000000002,"Handler"},0}"#;
+        let source = Brace::List(vec![
+            Brace::str("Pattern"),
+            Brace::List(vec![Brace::str("S")]),
+        ]);
+        let result = super::patch_event_subscription_source(&deflate_raw(old)?, source.clone())?;
+        assert_eq!(parse_row(&inflate_raw(&result)?)?, parse_row(new)?);
+        let invalid = deflate_raw(
+            br#"{1,{1,{0},{0},"BeforeWrite",00000000-0000-4000-8000-000000000002,"Handler"},0}"#,
+        )?;
+        assert!(super::patch_event_subscription_source(&invalid, source).is_err());
+        Ok(())
+    }
+
     #[test]
     fn noncanonical_events_containers_cannot_silently_compile_before() {
         let metadata =
