@@ -202,8 +202,13 @@ and `verify-change` / `review-change` to each integrated increment.
   match in the permanent initial planner test and all four live File XML/CF
   cycles. [Existing File source and stage lifecycle](evidence/nested-eds-existing-change-red-20261203.md)
   passes eight exact retained-stage controls plus both previously refused
-  original XML appended-field cycles. Expanded SQL replay and other existing
-  metadata mutations remain open.
+  original XML appended-field cycles. [Own SQL appended-field replay](evidence/retained-eds-field-sql-20261204.md)
+  now passes PostgreSQL on both exact profiles and MSSQL 8.3.27.2214, with
+  exact XML and changed EDB payload, preserved nonservice data/definitions,
+  retained source identities and repeat. MSSQL 8.5.1.1529 still refuses at
+  the undeclared exact-profile capability, with unchanged staged preimage.
+  Other existing metadata mutations and independent exact-build MSSQL
+  qualification remain open.
   Typed EDT remains RED on both exact profiles at nested Cube membership;
   the installed model and writer rules and exact pending vendor adaptation
   scope are recorded in [nested EDT writer evidence](evidence/nested-eds-edt-writer-scope-20261203.md).

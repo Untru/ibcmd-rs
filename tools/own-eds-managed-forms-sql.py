@@ -6,6 +6,7 @@ Each SQL database, source tree and CF is disposable; exact receipts survive.
 """
 
 import argparse
+import base64
 import hashlib
 import importlib.util
 import json
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
+import zlib
 
 sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location('managed_forms_custody', Path(__file__).with_name('own-generated-managed-form-sql.py'))
@@ -29,6 +31,57 @@ PROBES = (
     ('Table', 'Tables/CovTable', 'ProbeTableForm', 'e16a0000-0000-4000-8000-000000000011', '17816ebc-4068-496e-adc4-8879945a832f'),
     ('Cube', 'Cubes/CovCube', 'ProbeCubeForm', 'e16a0000-0000-4000-8000-000000000012', '3448e506-5add-4fce-a604-7305466b2d8e'),
 )
+
+# Frozen, generated Coverage control; no application data or source connection.
+APPEND_RECEIPT = '51beaa26903d91b4fe1b0d2ca4a3eb4edda9d8a74c6782fbf700579a7925034e'
+APPEND_PATH = 'ExternalDataSources/CovNestedEDS_Full/Tables/CovTable.xml'
+APPEND_REFERENCE = 'ExternalDataSource.CovNestedEDS_Full.Table.CovTable.Field.CovExtraField'
+XDTO = 'ea13a2c9-0c2f-40fa-b855-710387e3271d.si'
+
+
+def append_control(profile):
+    replay = LAB/'existing-eds-append-source-91fd16f26-7d3e2398'
+    original = LAB/'native-original-nested-eds-coverage-oracle-20261203'/profile
+    oracle = LAB/'existing-nested-eds-update-fc6b93b1a-663290ae'/profile/'extra-field'
+    require(HELPER.sha(replay/'manifest.json') == APPEND_RECEIPT, 'appended field replay receipt differs')
+    case, = [item for item in json.loads((replay/'manifest.json').read_text(encoding='utf8'))['cases'] if item['profile'] == profile]
+    require(case['strict_pass'] and HELPER.sha(original/'applied.1CD') == case['frozen_sha256'], 'frozen initial File control differs')
+    require(HELPER.sha(oracle/'manifest.json') == case['oracle_receipt_sha256'], 'native append receipt differs')
+    native = json.loads((oracle/'manifest.json').read_text(encoding='utf8'))
+    snapshot = oracle/'native-applied.json'
+    require(HELPER.sha(snapshot) == native['snapshots']['native-applied']['raw_snapshot_sha256'], 'native applied snapshot differs')
+    target = source_tree(replay/profile/'source')
+    require(HELPER.hashes(target) == {k:v for k,v in case['source_census'].items() if k != 'ConfigDumpInfo.xml'}, 'frozen append XML differs')
+    original_manifest = json.loads((original/'receipt.json').read_text(encoding='utf8'))
+    baseline = {k:v for k,v in original_manifest['native_expected_tree'].items() if k != 'ConfigDumpInfo.xml'}
+    require(set(baseline) == set(target) and [k for k,v in HELPER.hashes(target).items() if v != baseline[k]] == [APPEND_PATH], 'not the measured single-field append')
+    name, = case['changed_owner_names']
+    rows = [row for row in json.loads(snapshot.read_text(encoding='utf8'))['services']['FILES'] if row['name'].lower() == name]
+    require(len(rows) == 1 and rows[0]['part'] == 0, 'native EDB owner is not unique')
+    expected_edb = inflate(bytes.fromhex(rows[0]['hex']))
+    return original/'applied.1CD', baseline, target, name, expected_edb
+
+
+def inflate(packed):
+    decoder = zlib.decompressobj(-15)
+    plain = decoder.decompress(packed) + decoder.flush()
+    require(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail, 'invalid complete compressed EDB stream')
+    return plain
+
+
+def edb_rows(snapshot):
+    files, = [rows for name,rows in snapshot['tables'].items() if name.lower() == 'files']
+    result = {}
+    for row in files:
+        fields = {k.lower():v for k,v in row.items()}
+        name = fields['filename'].lower()
+        if not name.startswith('edb_'):
+            continue
+        require(fields['partno'] == 0 and name not in result, 'unexpected EDB owner parts')
+        value = fields['binarydata']
+        packed = base64.b64decode(value['binary'], validate=True) if isinstance(value, dict) else bytes.fromhex(value[2:])
+        result[name] = (fields['datasize'],fields['attributes'],packed)
+    return result
 
 
 def descriptor_uuid(data):
@@ -205,9 +258,88 @@ class Case(OWN.OwnCase):
         self.record()
 
 
+class AppendFieldCase(OWN.OwnCase):
+    """A real existing-source transition, not an initial-only planner test."""
+
+    def run_case(self):
+        frozen, baseline, target, owner, expected_edb = append_control(self.profile)
+        frozen_hash = HELPER.sha(frozen)
+        seed = self.run/'seed-file'
+        seed.mkdir()
+        copy = seed/'1Cv8.1CD'
+        shutil.copyfile(frozen, copy)
+        require(HELPER.sha(copy) == frozen_hash, 'disposable File seed differs')
+        initial = self.run/'canonical-seed'
+        self.call('own-export-file-seed', [self.args.binary, 'infobase', 'config', 'export', '--db-path='+str(seed), '--platform='+self.profile, '--data='+str(self.run/'seed-export-data'), initial], own=True)
+        require(HELPER.sha(copy) == HELPER.sha(frozen) == frozen_hash and HELPER.hashes(source_tree(initial)) == baseline, 'frozen File seed or canonical source differs')
+        self.receipt['frozen_file_sha256'] = frozen_hash
+        self.receipt['target_source_hashes'] = HELPER.hashes(target)
+        self.record()
+        db = self.own_db
+        self.create(db)
+        self.config('own-create', db, 'create', '--create-database', '--locale=en_US')
+        self.import_source('initial-import', initial)
+        self.apply('initial-apply', self.capture('initial-staged'))
+        before = self.capture('initial-applied')
+        require(SQL.stage_empty(before), 'initial publication left a stage')
+        initial_export = self.run/'initial-export'
+        self.export('initial-export', initial_export)
+        require(HELPER.hashes(source_tree(initial_export)) == baseline, 'initial SQL source differs from frozen File')
+        before_ids, before_versions = OWN.dump_info((initial_export/'ConfigDumpInfo.xml').read_bytes(), self.profile)
+        old_edbs = edb_rows(before)
+        require(len(old_edbs) == 12 and owner in old_edbs, 'initial EDB owner census differs')
+        self.receipt['before_identity_sha256'] = OWN.identity_digest(before_ids)
+        self.record()
+        changed = self.run/'append-source'
+        write_tree(changed, target)
+        self.import_source('append-import', changed)
+        staged = self.capture('append-staged')
+        self.stage_change('append-stage-delta', before, staged)
+        self.apply('append-apply', staged)
+        after = self.capture('append-applied')
+        delta = SQL.differences(before, after)
+        self.receipt['append_publication'] = delta
+        require(delta['catalog_equal'] and not delta['nonservice_tables_changed'], 'append changed schema or nonservice rows')
+        require(SQL.stage_empty(after) and SQL.dbnames_payloads(after) == SQL.dbnames_payloads(before), 'append stage or DBNames differs')
+        edbs = edb_rows(after)
+        require(edbs.keys() == old_edbs.keys(), 'append changed EDB owner census')
+        changed_edbs = sorted(name for name in edbs if edbs[name] != old_edbs[name])
+        expected_hash = hashlib.sha256(expected_edb).hexdigest()
+        actual_hash = hashlib.sha256(inflate(edbs[owner][2])).hexdigest()
+        self.receipt['edb_proof'] = {'changed':changed_edbs,'retained':len(edbs)-len(changed_edbs),
+                                     'native_plain_sha256':expected_hash,'candidate_plain_sha256':actual_hash}
+        cache_delta = {name: SQL.param_plain(before, name) != SQL.param_plain(after, name) for name in (SQL.REGISTRY,XDTO)}
+        self.receipt['cache_delta'] = cache_delta
+        self.record()
+        require(changed_edbs == [owner] and actual_hash == expected_hash, 'append EDB change or native payload differs')
+        require(all(cache_delta.values()), 'Registry/XDTO were not both refreshed')
+        actual = self.run/'appended-export'
+        self.export('append-export', actual)
+        actual_tree = source_tree(actual)
+        source_diff = sorted(k for k in target.keys() | actual_tree.keys() if target.get(k) != actual_tree.get(k))
+        after_ids, after_versions = OWN.dump_info((actual/'ConfigDumpInfo.xml').read_bytes(), self.profile)
+        expected_new_id = next(node.attrib['uuid'] for node in ET.fromstring(target[APPEND_PATH]).iter() if node.tag.endswith('}Field') and any(child.text == 'CovExtraField' for child in node.iter() if child.tag.endswith('}Name')))
+        added = after_ids.keys() - before_ids.keys()
+        retained_ids = all(after_ids.get(k) == v for k,v in before_ids.items())
+        version_changes = sorted(k for k,v in before_versions.items() if after_versions.get(k) != v)
+        self.receipt.update(source_differences=source_diff, retained_ids_exact=retained_ids,
+                            added_identities=sorted(added), after_identity_sha256=OWN.identity_digest(after_ids),
+                            generation_changes=version_changes)
+        self.record()
+        require(not source_diff and added == {APPEND_REFERENCE} and retained_ids and after_ids[APPEND_REFERENCE][0] == expected_new_id, 'append XML/ConfigDumpInfo identities differ')
+        self.apply('append-repeat', after)
+        repeated = self.capture('append-repeated')
+        repeat = SQL.differences(after, repeated)
+        require(repeat['catalog_equal'] and not repeat['tables_changed'], 'repeat changed published database')
+        require(HELPER.sha(frozen) == frozen_hash and append_control(self.profile)[1:] == (baseline,target,owner,expected_edb), 'immutable append control changed')
+        self.receipt.update(success=True, repeat_exact=True, stage_empty=True, repeat=repeat)
+        self.record()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=('mssql','postgres','all'), default='all')
+    parser.add_argument('--scenario', choices=('forms','append-field'), default='forms')
     parser.add_argument('--ingress', choices=('xml','cf','all'), default='all')
     parser.add_argument('--profile', action='append', choices=PROFILES)
     parser.add_argument('--binary', type=Path, required=True)
@@ -231,6 +363,9 @@ def main():
     profiles = args.profile or PROFILES
     backends = ('mssql','postgres') if args.backend == 'all' else (args.backend,)
     ingress = ('xml','cf') if args.ingress == 'all' else (args.ingress,)
+    if args.scenario == 'append-field':
+        require(args.ingress in ('all','xml'), 'appended-field control uses the measured XML ingress')
+        ingress = ('xml',)
     require(len(set(profiles)) == len(profiles), 'duplicate profile')
     if 'mssql' in backends:
         require(args.sqlcmd and args.sqlcmd.is_file() and SQL.PS.is_file(), 'MSSQL custody tools unavailable')
@@ -241,26 +376,27 @@ def main():
         args.sqlcmd = None
     if 'postgres' in backends:
         require(SQL.PG.is_file() and SQL.PG_ROOT.resolve(strict=True).is_relative_to(LAB.resolve()), 'owned PostgreSQL unavailable')
-    plans = {profile: HELPER.hashes(source(profile)[1]) for profile in profiles}
+    plans = {profile: (append_control(profile)[1] if args.scenario == 'append-field' else HELPER.hashes(source(profile)[1])) for profile in profiles}
     free = shutil.disk_usage(LAB).free
     eligible = free >= SQL.RESERVE + 3*SQL.GIB
     print(json.dumps({'native_invocations':0,'profiles':profiles,'backend':backends,'fixture_commit':pin[2],
-                      'ingress':ingress,'cases':len(profiles)*len(backends)*len(ingress),
+                      'scenario':args.scenario,'ingress':ingress,'cases':len(profiles)*len(backends)*len(ingress),
                       'source_files':{profile:len(files) for profile,files in plans.items()},
                       'free_bytes':free,'eligible':eligible}, indent=2), flush=True)
     if not args.execute:
         return 0
     require(args.confirm_owned_targets and eligible, 'owned target confirmation and disk reserve required')
-    root = LAB/('own-eds-managed-forms-sql-'+uuid.uuid4().hex)
+    root = LAB/('own-eds-'+args.scenario+'-sql-'+uuid.uuid4().hex)
     root.mkdir()
     print(root, flush=True)
     manifest = {'build_info':build,'binary_sha256':args.binary_sha256.lower(),'fixture_commit':pin[2],
-                'runner_sha256':HELPER.sha(Path(__file__)),'native_invocations':0,'complete':False,'cases':[]}
+                'runner_sha256':HELPER.sha(Path(__file__)),'scenario':args.scenario,'native_invocations':0,'complete':False,'cases':[]}
     SQL.save(root/'manifest.json',manifest)
     for profile in profiles:
         for backend in backends:
             for route in ingress:
-                case = Case(args,root,backend,(profile,'eds-managed-lifecycle-'+route,REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
+                case_type = AppendFieldCase if args.scenario == 'append-field' else Case
+                case = case_type(args,root,backend,(profile,'eds-'+args.scenario+'-lifecycle-'+route,REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
                 try:
                     case.run_case()
                 except Exception as error:
@@ -271,6 +407,9 @@ def main():
                                           'error':case.receipt.get('error'),'cleanup':case.receipt['cleanup'],
                                           'receipt_sha256':HELPER.sha(case.run/'manifest.json')})
                 SQL.save(root/'manifest.json',manifest)
+                if not OWN.cleanup_complete(case.receipt):
+                    print('cleanup not verified; stopping further cases', root/'manifest.json', flush=True)
+                    return 1
     manifest['complete'] = True
     SQL.save(root/'manifest.json',manifest)
     print('manifest', root/'manifest.json', HELPER.sha(root/'manifest.json'), flush=True)
