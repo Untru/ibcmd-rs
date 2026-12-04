@@ -66,7 +66,16 @@ pub(crate) fn require_separate_destination(root: &Path, destination: &Path) -> R
     let mut ancestor = output.as_path();
     let resolved = loop {
         match std::fs::canonicalize(ancestor) {
-            Ok(path) => break path.join(output.strip_prefix(ancestor)?),
+            Ok(path) => {
+                let relative = output.strip_prefix(ancestor)?;
+                if relative
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                {
+                    bail!("cannot resolve parent traversal in a not-yet-created output path");
+                }
+                break path.join(relative);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 ancestor = ancestor.parent().context("cannot resolve output path")?;
             }

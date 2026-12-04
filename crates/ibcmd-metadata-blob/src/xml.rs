@@ -24,7 +24,7 @@ pub struct Element {
     /// Resolved namespace URI of the text QName in a `Type` or `TypeSet`
     /// element. This is separate from the lexical declarations: ancestor
     /// namespace bindings must not be copied into the serialized XML.
-    pub type_qname_namespace: Option<String>,
+    pub type_name_namespace: Option<String>,
 }
 
 impl Element {
@@ -143,7 +143,7 @@ fn element_from_start(start: &BytesStart<'_>) -> Result<Element> {
         children: Vec::new(),
         text: String::new(),
         namespaces,
-        type_qname_namespace: None,
+        type_name_namespace: None,
     })
 }
 
@@ -230,10 +230,10 @@ fn parse_element_forest_with(
             }
             Ok(Event::End(_)) => {
                 let mut element = stack.pop().ok_or_else(|| anyhow!("unbalanced XML"))?;
-                if matches!(element.name.as_str(), "Type" | "TypeSet")
+                if ibcmd_schema::metadata_storage_facts::type_description_name_member(&element.name)
                     && let Some((prefix, _)) = element.text.trim().split_once(':')
                 {
-                    element.type_qname_namespace = element
+                    element.type_name_namespace = element
                         .namespaces
                         .iter()
                         .chain(

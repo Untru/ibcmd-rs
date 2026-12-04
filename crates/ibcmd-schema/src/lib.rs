@@ -18716,6 +18716,49 @@ pub mod metadata_storage_facts {
             })
     }
 
+    /// QName-valued members of a source type description. These tags are
+    /// schema vocabulary, not metadata object-name exceptions.
+    pub fn type_description_name_member(local_name: &str) -> bool {
+        matches!(local_name, "Type" | "TypeSet")
+    }
+
+    /// Canonical lexical prefix used by the storage type vocabulary when an
+    /// XML QName binds its prefix to this namespace. A generated-depth
+    /// spelling is canonicalized to d0p1, with the schema-known local name
+    /// and URI required together.
+    pub fn canonical_type_qname_prefix(namespace: &str, local: &str) -> Option<&'static str> {
+        Some(match namespace {
+            "http://v8.1c.ru/8.1/data/enterprise/current-config" => "cfg",
+            "http://www.w3.org/2001/XMLSchema" => "xs",
+            "http://v8.1c.ru/8.1/data/core" => "v8",
+            "http://v8.1c.ru/8.1/data/ui" => "v8ui",
+            "http://v8.1c.ru/8.1/data/enterprise" => "ent",
+            "http://v8.1c.ru/8.1/data-composition-system/core" => "dcscor",
+            "http://v8.1c.ru/8.1/data-composition-system/settings" => "dcsset",
+            "http://v8.1c.ru/8.2/data/spreadsheet" => "mxl",
+            "http://v8.1c.ru/8.2/data/formatted-document" => "fd",
+            "http://v8.1c.ru/8.3/data/pdf" => "pdfdoc",
+            "http://v8.1c.ru/8.3/data/planner" => "pl",
+            "http://v8.1c.ru/8.3/data/entext" if local == "ConditionalAppearance" => "d0p1",
+            other
+                if data_processor_builtin_type_namespace_uri_ignoring_prefix(&format!(
+                    "d0p1:{local}"
+                )) == Some(other) =>
+            {
+                "d0p1"
+            }
+            _ => return None,
+        })
+    }
+
+    /// Apply the schema's namespace policy to an XML type name. The caller
+    /// supplies the in-scope binding; unknown bindings cannot be guessed.
+    pub fn canonical_type_name_in_namespace(raw: &str, namespace: &str) -> Option<String> {
+        let (_, local) = raw.trim().split_once(':')?;
+        let prefix = canonical_type_qname_prefix(namespace, local)?;
+        Some(format!("{prefix}:{local}"))
+    }
+
     /// Whether a namespace prefix is one the platform generates as
     /// `d<N>p1`, N being the depth of the element that declares it.
     pub fn generated_type_prefix(prefix: &str) -> bool {

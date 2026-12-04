@@ -109,11 +109,12 @@ pub fn type_pattern_items(
     let mut keyed: Vec<(String, Brace)> = Vec::new();
     for child in &type_el.children {
         let raw = child.text.trim();
-        let canonical = if matches!(child.name.as_str(), "Type" | "TypeSet") {
-            canonical_type_qname(child, type_el)?
-        } else {
-            None
-        };
+        let canonical =
+            if ibcmd_schema::metadata_storage_facts::type_description_name_member(&child.name) {
+                canonical_type_name(child, type_el)?
+            } else {
+                None
+            };
         let name = canonical.as_deref().unwrap_or(raw);
         match child.name.as_str() {
             "Type" => keyed.push(match name {
@@ -141,12 +142,12 @@ pub fn type_pattern_items(
 /// retains its in-scope URI, including inherited declarations. Existing
 /// compiler-generated Elements and standalone test fragments without a
 /// declaration may still use the canonical spellings directly.
-fn canonical_type_qname(child: &Element, parent: &Element) -> Result<Option<String>> {
+fn canonical_type_name(child: &Element, parent: &Element) -> Result<Option<String>> {
     let raw = child.text.trim();
-    let Some((prefix, local)) = raw.split_once(':') else {
+    let Some((prefix, _)) = raw.split_once(':') else {
         return Ok(None);
     };
-    let namespace = child.type_qname_namespace.as_deref().or_else(|| {
+    let namespace = child.type_name_namespace.as_deref().or_else(|| {
         child
             .namespaces
             .iter()
@@ -157,26 +158,9 @@ fn canonical_type_qname(child: &Element, parent: &Element) -> Result<Option<Stri
     let Some(namespace) = namespace else {
         return Ok(None);
     };
-    let canonical = match namespace {
-        "http://v8.1c.ru/8.1/data/enterprise/current-config" => "cfg",
-        "http://www.w3.org/2001/XMLSchema" => "xs",
-        "http://v8.1c.ru/8.1/data/core" => "v8",
-        "http://v8.1c.ru/8.1/data/ui" => "v8ui",
-        "http://v8.1c.ru/8.1/data/enterprise" => "ent",
-        "http://v8.1c.ru/8.1/data-composition-system/core" => "dcscor",
-        "http://v8.1c.ru/8.1/data-composition-system/settings" => "dcsset",
-        "http://v8.1c.ru/8.2/data/spreadsheet" => "mxl",
-        "http://v8.1c.ru/8.2/data/formatted-document" => "fd",
-        "http://v8.1c.ru/8.3/data/pdf" => "pdfdoc",
-        "http://v8.1c.ru/8.3/data/planner" => "pl",
-        "http://v8.1c.ru/8.3/data/entext" if local == "ConditionalAppearance" => "d0p1",
-        // The chart, graph, geographic, and data-analysis namespaces use
-        // the platform's generated prefix. Its depth is lexical; consult
-        // the schema-owned type/namespace association for the local name.
-        other if ibcmd_schema::metadata_storage_facts::data_processor_builtin_type_namespace_uri_ignoring_prefix(&format!("d0p1:{local}")) == Some(other) => "d0p1",
-        _ => bail!("unknown type namespace {namespace} for {raw}"),
-    };
-    Ok(Some(format!("{canonical}:{local}")))
+    ibcmd_schema::metadata_storage_facts::canonical_type_name_in_namespace(raw, namespace)
+        .map(Some)
+        .ok_or_else(|| anyhow!("unknown type namespace {namespace} for {raw}"))
 }
 
 fn type_id_item(id: String) -> (String, Brace) {
