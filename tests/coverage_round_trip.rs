@@ -46,7 +46,7 @@ use serde_json::Value;
 mod coverage_compare;
 
 use coverage_compare::{
-    TempDirectory, Verdict, cf_export_with_base, compare, coverage_sets, decode_base64,
+    TempDirectory, Verdict, cf_export, cf_export_with_base, compare, coverage_sets, decode_base64,
     extension_base_source, read_tree, sha256_hex,
 };
 
@@ -357,7 +357,12 @@ fn through_cf(
         return Err(refused_files(&built));
     }
     let tree = output.with_extension("export");
-    match cf_export_with_base(output, &tree, source_version, base_source) {
+    let exported = if base_source.is_some() {
+        cf_export_with_base(output, &tree, source_version, base_source)
+    } else {
+        cf_export(output, &tree, source_version)
+    };
+    match exported {
         Ok(exported) if exported.refusal.is_none() => Ok(exported.files),
         Ok(exported) => Err(BTreeMap::from([(
             "*".to_owned(),
@@ -930,8 +935,9 @@ fn real_world_extension_reports_all_regressions() {
         ]);
         if !result.status.success() {
             failures.push(format!(
-                "{build}/{label}: strict export refused: {}",
-                String::from_utf8_lossy(&result.stdout)
+                "{build}/{label}: strict export refused: {}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
             ));
         }
         let actual = read_tree(out);
@@ -1067,8 +1073,9 @@ fn real_world_extension_reports_all_regressions() {
                     "{build}/{label}: refusal published a CFE"
                 );
                 failures.push(format!(
-                    "{build}/{label}: {}",
-                    String::from_utf8_lossy(&result.stdout)
+                    "{build}/{label}: {}{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
                 ));
                 continue;
             }
