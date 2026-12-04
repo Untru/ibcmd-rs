@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ibcmd_core::storage::StorageImage;
 use ibcmd_restructure::extension::{
     NameRequest, NameStep, SchemaPlan, TableChange, allocate_extension_names,
@@ -47,6 +47,7 @@ const TABLELESS: &[&str] = &[
     "CommonTemplates",
     "Roles",
     "HTTPServices",
+    "EventSubscriptions",
     "Subsystems",
 ];
 const DATA: &[&str] = &[
@@ -126,7 +127,7 @@ impl Object {
             .collect()
     }
     fn field_ids(&self) -> Result<Vec<String>> {
-        self.fields().into_iter().map(|e| id(e)).collect()
+        self.fields().into_iter().map(id).collect()
     }
     fn adopted(&self) -> Result<bool> {
         Ok(self.properties()?.child_text("ObjectBelonging") == Some("Adopted"))
@@ -215,21 +216,163 @@ fn objects(root: &Path, image: &StorageImage) -> Result<Vec<Object>> {
     Ok(out)
 }
 
-fn validate_identities(old: &[Object], new: &[Object]) -> Result<()> {
+/// A data-bearing object's extension descriptor may be detached only when it
+/// was an empty adoption. The schema proof below checks that the extension had
+/// no physical allocation and that the register still belongs to the base.
+fn detached_registers<'a>(
+    old: &'a [Object],
+    new: &[Object],
+    has_body: impl Fn(&str) -> bool,
+) -> Result<Vec<&'a Object>> {
+    let mut result = Vec::new();
     for before in old {
-        if !new.iter().any(|after| {
+        if new.iter().any(|after| {
             after.uuid == before.uuid
                 && after.kind == before.kind
                 && after.family == before.family
                 && after.name == before.name
         }) {
+            continue;
+        }
+        if !is_empty_register_adoption(before)?
+            || new.iter().any(|after| {
+                after.uuid == before.uuid
+                    || (after.kind == before.kind && after.name == before.name)
+            })
+            || has_body(&before.uuid)
+        {
             bail!(
                 "extension update removes, renames or replaces the identity of {}",
                 before.label()
             );
         }
+        result.push(before);
     }
-    Ok(())
+    Ok(result)
+}
+
+fn adoption_has_body(active: &StorageImage, uuid: &str) -> bool {
+    active.entries().iter().any(|entry| {
+        entry
+            .logical_key()
+            .as_str()
+            .split_once('.')
+            .is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(uuid))
+    })
+}
+
+fn is_empty_register_adoption(object: &Object) -> Result<bool> {
+    let properties = object.properties()?;
+    Ok(object.kind == "InformationRegister"
+        && object.adopted()?
+        && object.children().is_empty()
+        && object.element.child("InternalInfo").is_none_or(|info| {
+            info.children
+                .iter()
+                .all(|child| child.name == "GeneratedType")
+        })
+        && properties.children.iter().all(|child| {
+            matches!(
+                child.name.as_str(),
+                "ObjectBelonging"
+                    | "Name"
+                    | "ExtendedConfigurationObject"
+                    | "InformationRegisterPeriodicity"
+                    | "WriteMode"
+            ) || (child.name == "Comment"
+                && child.text.trim().is_empty()
+                && child.children.is_empty())
+        }))
+}
+
+fn inherited_id(record: &Element) -> Result<String> {
+    let properties = record
+        .child("Properties")
+        .context("adoption has no Properties")?;
+    ensure!(
+        properties.child_text("ObjectBelonging") == Some("Adopted"),
+        "metadata owns its storage"
+    );
+    let key = properties
+        .child_text("ExtendedConfigurationObject")
+        .context("adoption has no base identity")?;
+    let key = uuid::Uuid::parse_str(key)?;
+    ensure!(!key.is_nil(), "adoption has an empty base identity");
+    Ok(key.to_string())
+}
+
+fn declared_extension_properties(record: &Element) -> impl Iterator<Item = &Element> {
+    record
+        .child("InternalInfo")
+        .into_iter()
+        .flat_map(|info| info.children_named("PropertyState"))
+}
+
+/// Match the new adoption records without allowing storage overrides or changing
+/// any of the extension's existing slots. The live main image verifies the
+/// corresponding object and member identities before publication.
+fn adopted_members<'a>(before: Option<&Object>, next: &'a Object) -> Result<Vec<&'a Element>> {
+    inherited_id(&next.element)?;
+    if let Some(before) = before {
+        ensure!(
+            equal(
+                &without(&before.element, &["ChildObjects"]),
+                &without(&next.element, &["ChildObjects"])
+            ),
+            "{} changes its adoption properties",
+            next.label()
+        );
+        ensure!(
+            before
+                .children()
+                .iter()
+                .all(|item| next.children().iter().any(|after| equal(item, after))),
+            "{} changes or removes a previously adopted member",
+            next.label()
+        );
+    } else {
+        ensure!(
+            next.kind == "InformationRegister",
+            "new adopted {} is not a measured register",
+            next.label()
+        );
+        for state in declared_extension_properties(&next.element) {
+            ensure!(
+                matches!(
+                    state.child_text("Property"),
+                    Some(
+                        "ManagerModule"
+                            | "RecordSetModule"
+                            | "DefaultListForm"
+                            | "DefaultRecordForm"
+                    )
+                ),
+                "{} extends an unmodeled property of the register",
+                next.label()
+            );
+        }
+    }
+    let mut members = Vec::new();
+    for child in next.children() {
+        if before.is_some_and(|b| b.children().iter().any(|item| equal(item, child))) {
+            continue;
+        }
+        match (next.kind.as_str(), child.name.as_str()) {
+            (_, "Form" | "Template" | "Command") => continue,
+            ("Document", "Attribute")
+            | ("InformationRegister", "Resource" | "Dimension" | "Attribute")
+            | ("Enum", "EnumValue") => {}
+            _ => bail!("{} adds an unmodeled adopted {}", next.label(), child.name),
+        }
+        inherited_id(child)?;
+        ensure!(
+            declared_extension_properties(child).next().is_none(),
+            "{} overrides an adopted data member",
+            next.label()
+        );
+        members.push(child);
+    }
+    Ok(members)
 }
 
 // The schema planner proves data descriptors. Every skipped source asset still
@@ -260,8 +403,13 @@ fn require_source_asset_transition(path: &str, added: bool, removed: bool) -> Re
 
 /// Inspect every changed path: a schema planner never turns ignored families
 /// into an accidental permission to publish an unmodeled metadata change.
-fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<Vec<String>> {
-    validate_identities(old, new)?;
+fn classify(
+    base: &Path,
+    next: &Path,
+    old: &[Object],
+    new: &[Object],
+    detached: &[&Object],
+) -> Result<Vec<String>> {
     let a = crate::load::relative_files(base)?;
     let b = crate::load::relative_files(next)?;
     let mut changed = Vec::new();
@@ -293,7 +441,11 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
             let xp = x.child("ChildObjects").context("root child list missing")?;
             let yp = y.child("ChildObjects").context("root child list missing")?;
             for c in &xp.children {
-                if !yp.children.iter().any(|n| equal(c, n)) {
+                if !yp.children.iter().any(|n| equal(c, n))
+                    && !detached
+                        .iter()
+                        .any(|o| o.kind == c.name && o.name == c.text.trim())
+                {
                     bail!(
                         "extension update removes a root child {} {}",
                         c.name,
@@ -308,7 +460,28 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
         if path.contains("/Ext/Predefined") {
             bail!("predefined-data edits require a separate data migration: {path}");
         }
+        // Existing exchange-plan code and templates do not change plan nodes,
+        // membership, or the registration tables. Descriptor edits still go
+        // through the explicit schema gate.
+        if left.is_some()
+            && right.is_some()
+            && matches!(
+                parts.as_slice(),
+                ["ExchangePlans", _, "Ext", "ManagerModule.bsl"]
+                    | ["ExchangePlans", _, "Forms", _, "Ext", "Form", "Module.bsl"]
+                    | ["ExchangePlans", _, "Templates", _, "Ext", "Template.txt"]
+            )
+        {
+            continue;
+        }
         if DATA.contains(&family) {
+            if right.is_none()
+                && detached
+                    .iter()
+                    .any(|o| format!("{}/{}.xml", o.family, o.name) == *path)
+            {
+                continue;
+            }
             // A separate schema delta does not prove the lifecycle of a
             // retained object's assets. Reuse the source gate, including its
             // explicit form-module exception, rather than another path policy.
@@ -333,14 +506,18 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                     .find(|o| format!("{}/{}.xml", o.family, o.name) == *path)
                     .with_context(|| format!("extension update removes data object {path}"))?;
                 if let Some(o) = old.iter().find(|o| o.uuid == n.uuid) {
-                    validate_object_update(o, n)?;
+                    if n.adopted()? {
+                        adopted_members(Some(o), n)?;
+                    } else {
+                        validate_object_update(o, n)?;
+                    }
+                } else if n.adopted()? {
+                    adopted_members(None, n)?;
                 } else {
-                    if n.adopted()?
-                        || !matches!(
-                            n.kind.as_str(),
-                            "Catalog" | "InformationRegister" | "ScheduledJob"
-                        )
-                    {
+                    if !matches!(
+                        n.kind.as_str(),
+                        "Catalog" | "InformationRegister" | "ScheduledJob"
+                    ) {
                         bail!("new {} is not a measured own data object", n.label());
                     }
                     validate_new(n)?;
@@ -493,6 +670,51 @@ pub struct ExtensionRestructureState {
     pub params: Vec<Param>,
     pub schemas: Vec<Schema>,
     pub services: Vec<(Vec<u8>, Vec<u8>, i64, i64)>,
+}
+
+struct MainAdoptionImage {
+    references: BTreeMap<String, String>,
+    versions_sha: String,
+}
+
+impl MainAdoptionImage {
+    fn read(
+        sql: &SqlExec,
+        database: &str,
+        version: crate::cli::InfobaseConfigSourceVersion,
+    ) -> Result<Self> {
+        let db = quote_ident(database)?;
+        let client = sql
+            .client()
+            .context("adoption verification requires the built-in SQL client")?;
+        let generation = || -> Result<String> {
+            let rows = client.query_rows(&format!("SELECT CONVERT(varchar(64), HASHBYTES('SHA2_256', BinaryData), 2) FROM {db}.dbo.Config WHERE FileName=N'versions' AND PartNo=0 AND NOT EXISTS (SELECT 1 FROM {db}.dbo.Config WHERE FileName=N'DynamicallyUpdated' OR FileName LIKE N'%!_dynupdate!_%' ESCAPE N'!')"), &[])?;
+            let [row] = rows.as_slice() else {
+                bail!("adoptions require one settled active main configuration");
+            };
+            Ok(row.text(0)?.to_owned())
+        };
+        let versions_sha = generation()?;
+        let references =
+            crate::mssql_dump::extension::base_index_provider(sql, database, version)()
+                .context("failed to resolve the active main configuration's metadata")?
+                .object_refs;
+        ensure!(
+            versions_sha == generation()?,
+            "the main configuration changed while resolving adoptions"
+        );
+        Ok(Self {
+            references,
+            versions_sha,
+        })
+    }
+
+    fn guard(&self) -> String {
+        format!(
+            "IF (SELECT COUNT_BIG(*) FROM dbo.Config WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'versions' AND PartNo=0 AND CONVERT(varchar(64),HASHBYTES('SHA2_256',BinaryData),2)=N'{}')<>1 OR EXISTS (SELECT 1 FROM dbo.Config WITH (UPDLOCK,HOLDLOCK) WHERE FileName=N'DynamicallyUpdated' OR FileName LIKE N'%!_dynupdate!_%' ESCAPE N'!') THROW 57500,N'The base metadata of the adopted objects changed',1;\n",
+            quote_string(&self.versions_sha)
+        )
+    }
 }
 /// The native global service context is copied from the selected registry
 /// row. Nullable separator values are not replaced with guessed defaults.
@@ -648,6 +870,144 @@ fn param<'a>(s: &'a ExtensionRestructureState, name: &str) -> Result<&'a Param> 
     }
     Ok(v[0])
 }
+
+fn verify_detached_registers(
+    state: &ExtensionRestructureState,
+    proposed: &Path,
+    detached: &[&Object],
+) -> Result<()> {
+    if detached.is_empty() {
+        return Ok(());
+    }
+    let base_names = DbNames::parse_row(&param(state, "DBNames")?.data)?;
+    let main_schema = state
+        .schemas
+        .iter()
+        .find(|schema| schema.id == 0)
+        .context("main schema row is absent")?;
+    let base_schema = DbSchema::parse(&main_schema.current)?;
+    let extension_names = state
+        .params
+        .iter()
+        .filter(|entry| entry.name.starts_with("DBNames-Ext-"))
+        .map(|entry| DbNames::parse_row(&param(state, &entry.name)?.data))
+        .collect::<Result<Vec<_>>>()?;
+    let mut aliases = BTreeSet::new();
+    for object in detached {
+        let base = object
+            .properties()?
+            .child_text("ExtendedConfigurationObject")
+            .context("the detached register has no base identity")?;
+        let base = uuid::Uuid::parse_str(base)?.to_string();
+        let number = base_names
+            .number_of(&base, "InfoRg")
+            .with_context(|| format!("{} no longer has a base register", object.label()))?;
+        ensure!(
+            base_schema.position(&format!("InfoRg{number}")).is_some(),
+            "{} has no base table",
+            object.label()
+        );
+        ensure!(
+            extension_names
+                .iter()
+                .all(|names| names.entries_of(&object.uuid).next().is_none()),
+            "{} has an extension storage allocation",
+            object.label()
+        );
+        aliases.insert(object.uuid.as_str());
+        if let Some(info) = object.element.child("InternalInfo") {
+            for generated in &info.children {
+                aliases.extend(
+                    generated
+                        .children
+                        .iter()
+                        .filter(|entry| matches!(entry.name.as_str(), "TypeId" | "ValueId"))
+                        .map(|entry| entry.text.trim())
+                        .filter(|value| {
+                            !value.is_empty() && *value != "00000000-0000-0000-0000-000000000000"
+                        }),
+                );
+            }
+        }
+    }
+    for path in crate::load::relative_files(proposed)? {
+        if path.ends_with(".xml") || path.ends_with(".bsl") {
+            let text = std::fs::read_to_string(proposed.join(&path))?.to_ascii_lowercase();
+            ensure!(
+                aliases
+                    .iter()
+                    .all(|uuid| !text.contains(&uuid.to_ascii_lowercase())),
+                "{path} still references an identity of the detached register"
+            );
+        }
+    }
+    Ok(())
+}
+fn verify_adopted_members(
+    image: &MainAdoptionImage,
+    state: &ExtensionRestructureState,
+    object: &Object,
+    before: Option<&Object>,
+) -> Result<()> {
+    let owner_uuid = inherited_id(&object.element)?;
+    let label = object.label();
+    ensure!(
+        image.references.get(&owner_uuid) == Some(&label),
+        "the base of {label} is unavailable"
+    );
+    let base_names = DbNames::parse_row(&param(state, "DBNames")?.data)?;
+    let schema = state
+        .schemas
+        .iter()
+        .find(|row| row.id == 0)
+        .context("main schema is absent")?;
+    let schema = DbSchema::parse(&schema.current)?;
+    let kind = object.table_kind();
+    let number = base_names
+        .number_of(&owner_uuid, kind)
+        .with_context(|| format!("{label} has no base table"))?;
+    ensure!(
+        schema.position(&format!("{kind}{number}")).is_some(),
+        "{label} has no active base table"
+    );
+    let mut aliases = BTreeSet::new();
+    if before.is_none() {
+        aliases.insert(object.uuid.clone());
+    }
+    for member in adopted_members(before, object)? {
+        let base_uuid = inherited_id(member)?;
+        let properties = member
+            .child("Properties")
+            .context("adopted member has no properties")?;
+        let name = properties
+            .child_text("Name")
+            .context("adopted member has no name")?;
+        let reference = format!("{label}.{}.{name}", member.name);
+        ensure!(
+            image.references.get(&base_uuid) == Some(&reference),
+            "the base member {reference} is unavailable"
+        );
+        ensure!(
+            aliases.insert(id(member)?),
+            "duplicated adopted identity for {reference}"
+        );
+    }
+    for entry in state
+        .params
+        .iter()
+        .filter(|entry| entry.name.starts_with("DBNames-Ext-"))
+    {
+        let extension_names = DbNames::parse_row(&param(state, &entry.name)?.data)?;
+        ensure!(
+            aliases
+                .iter()
+                .all(|id| extension_names.entries_of(id).next().is_none()),
+            "an inherited member of {label} owns extension storage"
+        );
+    }
+    Ok(())
+}
+
 fn digest(b: &[u8]) -> String {
     hex_upper(&Sha256::digest(b))
 }
@@ -848,7 +1208,7 @@ fn allocation_steps(
     let old_ids: BTreeSet<_> = old.iter().map(|o| o.uuid.as_str()).collect();
     let created: Vec<_> = new
         .iter()
-        .filter(|o| !old_ids.contains(o.uuid.as_str()))
+        .filter(|o| changed.contains(&o.uuid) && !old_ids.contains(o.uuid.as_str()))
         .collect();
     let mut steps = Vec::new();
     let alloc = |o: &Object, kind: &str| {
@@ -1008,8 +1368,9 @@ pub(crate) fn prepare(
     crate::mssql_extension_tree_load::require_structural_root_correspondence(&base, &next)?;
     let old = objects(&base, active)?;
     let new = objects(&next, &proposed)?;
-    let changed: BTreeSet<_> = classify(&base, &next, &old, &new)?.into_iter().collect();
-    if changed.is_empty() {
+    let detached = detached_registers(&old, &new, |uuid| adoption_has_body(active, uuid))?;
+    let changed = classify(&base, &next, &old, &new, &detached)?;
+    if changed.is_empty() && detached.is_empty() {
         return Ok(None);
     }
     with_structural_sql_capability(
@@ -1021,7 +1382,24 @@ pub(crate) fn prepare(
         },
         || {
             let s = state(sql, database, extension_id)?;
-            plan_from_source_trees(&base, &next, active, &proposed, extension_id, &s)
+            let adopted = new
+                .iter()
+                .filter(|object| changed.contains(&object.uuid))
+                .map(Object::adopted)
+                .collect::<Result<Vec<_>>>()?;
+            let needs_main = !detached.is_empty() || adopted.contains(&true);
+            let main = needs_main
+                .then(|| MainAdoptionImage::read(sql, database, version))
+                .transpose()?;
+            plan_with_adoptions(
+                &base,
+                &next,
+                active,
+                &proposed,
+                extension_id,
+                &s,
+                main.as_ref(),
+            )
         },
     )
 }
@@ -1036,11 +1414,26 @@ pub fn plan_from_source_trees(
     extension_id: [u8; 16],
     s: &ExtensionRestructureState,
 ) -> Result<Option<ExtensionRestructurePlan>> {
+    plan_with_adoptions(base, next, active, proposed, extension_id, s, None)
+}
+
+fn plan_with_adoptions(
+    base: &Path,
+    next: &Path,
+    active: &StorageImage,
+    proposed: &StorageImage,
+    extension_id: [u8; 16],
+    s: &ExtensionRestructureState,
+    main: Option<&MainAdoptionImage>,
+) -> Result<Option<ExtensionRestructurePlan>> {
     crate::mssql_extension_tree_load::require_structural_root_correspondence(base, next)?;
     let old = objects(base, active)?;
     let new = objects(next, proposed)?;
-    let changed: BTreeSet<_> = classify(base, next, &old, &new)?.into_iter().collect();
-    if changed.is_empty() {
+    let detached = detached_registers(&old, &new, |uuid| adoption_has_body(active, uuid))?;
+    let mut changed: BTreeSet<_> = classify(base, next, &old, &new, &detached)?
+        .into_iter()
+        .collect();
+    if changed.is_empty() && detached.is_empty() {
         return Ok(None);
     }
     if s.schemas
@@ -1057,10 +1450,51 @@ pub fn plan_from_source_trees(
     let before_schema = DbSchema::parse(&schema.current)?;
     let target_name = format!("DBNames-Ext-{}", extension_namespace_prefix(extension_id));
     let system_name = "DBNames-Ext-1";
-    let target = param(&s, &target_name)?;
-    let system = param(&s, system_name)?;
+    let target = param(s, &target_name)?;
+    let system = param(s, system_name)?;
     let names = DbNames::parse_row(&target.data)?;
     let system_names = DbNames::parse_row(&system.data)?;
+    let mut labels = Vec::new();
+    for object in &detached {
+        let known = main.context("a detached adoption needs the active main metadata")?;
+        ensure!(
+            known.references.get(&inherited_id(&object.element)?) == Some(&object.label()),
+            "the base of {} is unavailable",
+            object.label()
+        );
+        labels.push(format!("Detached empty adoption of {}", object.label()));
+    }
+    verify_detached_registers(s, next, &detached)?;
+    for object in &new {
+        if changed.contains(&object.uuid) && object.adopted()? {
+            let known = main.context("an adoption transition needs the active main metadata")?;
+            verify_adopted_members(
+                known,
+                s,
+                object,
+                old.iter().find(|before| before.uuid == object.uuid),
+            )?;
+            changed.remove(&object.uuid);
+            labels.push(format!(
+                "Verified inherited data members of {}",
+                object.label()
+            ));
+        }
+    }
+    let base_guard = main.map(MainAdoptionImage::guard).unwrap_or_default();
+    if changed.is_empty() {
+        let scope = ServiceScope::from_schemas(&s.schemas, extension_id)?;
+        let sql = base_guard + &guard_state(s, &scope);
+        return Ok(Some(ExtensionRestructurePlan {
+            sql,
+            objects: labels,
+            tables: Vec::new(),
+            after_schema: schema.current.clone(),
+            after_names: target.data.clone(),
+            after_system_names: system.data.clone(),
+            after_scheduled_jobs: None,
+        }));
+    }
     let all = s
         .params
         .iter()
@@ -1069,7 +1503,7 @@ pub fn plan_from_source_trees(
         .collect::<Result<Vec<_>>>()?;
     let steps = allocation_steps(&old, &new, &changed)?;
     let (new_names, new_system) = allocate_extension_names(&names, &system_names, &all, &steps)?;
-    let refs = reference_tables(&s, &new, &new_names)?;
+    let refs = reference_tables(s, &new, &new_names)?;
     let old_context = DescriptorContext::new(
         base,
         MetadataXml::parse(&std::fs::read(base.join("Configuration.xml"))?)?
@@ -1087,7 +1521,6 @@ pub fn plan_from_source_trees(
     let mut deferred = Vec::new();
     let mut job_changes = Vec::new();
     let mut enums = Vec::new();
-    let mut labels = Vec::new();
     for n in new.iter().filter(|n| changed.contains(&n.uuid)) {
         labels.push(n.label());
         let o = old.iter().find(|o| o.uuid == n.uuid);
@@ -1164,7 +1597,7 @@ pub fn plan_from_source_trees(
     }
     let plan = SchemaPlan::build(&schema.current, &changes)?;
     let scope = ServiceScope::from_schemas(&s.schemas, extension_id)?;
-    let mut phase = guard_state(&s, &scope);
+    let mut phase = base_guard + &guard_state(s, &scope);
     for (_, n) in &enums {
         let logical = format!(
             "Enum{}",
@@ -1298,7 +1731,7 @@ pub fn plan_from_source_trees(
     replace_param(&mut phase, target, &after_names);
     replace_param(&mut phase, system, &after_system_names);
     for name in [&target_name, system_name] {
-        let old = param(&s, &format!("DBNamesVersion-{name}"))?;
+        let old = param(s, &format!("DBNamesVersion-{name}"))?;
         let changed = if name == system_name {
             new_system != system_names
         } else {
@@ -1339,6 +1772,39 @@ pub fn plan_from_source_trees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detachment_is_limited_to_an_empty_borrowed_register() {
+        let fixture = |belonging: &str, child: &str, property: &str| {
+            let xml = format!(
+                r#"<MetaDataObject><InformationRegister uuid="aaaaaaaa-0000-4000-8000-000000000001"><Properties><Name>Mirror</Name><ObjectBelonging>{belonging}</ObjectBelonging><ExtendedConfigurationObject>aaaaaaaa-0000-4000-8000-000000000002</ExtendedConfigurationObject><WriteMode>Independent</WriteMode><Comment/>{property}</Properties><ChildObjects>{child}</ChildObjects></InformationRegister></MetaDataObject>"#
+            );
+            let parsed = MetadataXml::parse(xml.as_bytes()).unwrap();
+            Object {
+                family: "InformationRegisters".into(),
+                kind: "InformationRegister".into(),
+                uuid: "aaaaaaaa-0000-4000-8000-000000000001".into(),
+                name: "Mirror".into(),
+                element: parsed.object().unwrap().clone(),
+                row: Brace::list(Vec::new()),
+            }
+        };
+        assert!(is_empty_register_adoption(&fixture("Adopted", "", "")).unwrap());
+        assert!(!is_empty_register_adoption(&fixture("Own", "", "")).unwrap());
+        assert!(!is_empty_register_adoption(&fixture("Adopted", "<Resource/>", "")).unwrap());
+        assert!(
+            !is_empty_register_adoption(&fixture("Adopted", "", "<DataHistory>Use</DataHistory>"))
+                .unwrap()
+        );
+        let member = r#"<Resource uuid="aaaaaaaa-0000-4000-8000-000000000003"><Properties><Name>InheritedField</Name><ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>aaaaaaaa-0000-4000-8000-000000000004</ExtendedConfigurationObject></Properties></Resource>"#;
+        let before = fixture("Adopted", "", "");
+        let after = fixture("Adopted", member, "");
+        assert_eq!(adopted_members(Some(&before), &after).unwrap().len(), 1);
+        assert!(adopted_members(Some(&after), &before).is_err());
+        let own = fixture("Adopted", &member.replace(">Adopted<", ">Own<"), "");
+        assert!(adopted_members(Some(&before), &own).is_err());
+    }
+
     fn enumeration(values: &[&str]) -> Object {
         let mut xml = String::from(
             r#"<MetaDataObject><Enum uuid="aaaaaaaa-0000-4000-8000-000000000001"><Properties><Name>E</Name><DataHistory>DontUse</DataHistory></Properties><ChildObjects>"#,
@@ -1594,7 +2060,7 @@ mod tests {
         let proposed = decode("CovRestructureUpdate");
         let old = objects(&base, active.image()).unwrap();
         let new = objects(&next, proposed.image()).unwrap();
-        let changed = classify(&base, &next, &old, &new).unwrap();
+        let changed = classify(&base, &next, &old, &new, &[]).unwrap();
         assert!(new.iter().any(|o| o.kind == "Catalog"
             && !old.iter().any(|before| before.uuid == o.uuid)
             && changed.contains(&o.uuid)));
@@ -1678,7 +2144,7 @@ mod tests {
                 std::fs::create_dir_all(target.parent().unwrap()).unwrap();
                 std::fs::write(target, b"source asset").unwrap();
                 assert_eq!(
-                    classify(&base.0, &next.0, &[], &[]).is_ok(),
+                    classify(&base.0, &next.0, &[], &[], &[]).is_ok(),
                     admitted,
                     "{path}, added={added}"
                 );
@@ -1766,11 +2232,19 @@ mod tests {
         let before = enumeration(&["A"]);
         let mut after = before.clone();
         after.uuid = "aaaaaaaa-0000-4000-8000-000000000099".into();
-        assert!(validate_identities(&[before.clone()], &[after]).is_err());
+        assert!(detached_registers(std::slice::from_ref(&before), &[after], |_| false).is_err());
         let mut renamed = before.clone();
         renamed.name = "Renamed".into();
-        assert!(validate_identities(&[before.clone()], &[renamed]).is_err());
-        assert!(validate_identities(&[before.clone()], &[before]).is_ok());
+        assert!(detached_registers(std::slice::from_ref(&before), &[renamed], |_| false).is_err());
+        assert!(
+            detached_registers(
+                std::slice::from_ref(&before),
+                std::slice::from_ref(&before),
+                |_| false
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1804,9 +2278,13 @@ mod tests {
             b"form body",
         )
         .unwrap();
-        assert!(classify(&base.0, &next.0, &[], &[]).unwrap().is_empty());
+        assert!(
+            classify(&base.0, &next.0, &[], &[], &[])
+                .unwrap()
+                .is_empty()
+        );
         std::fs::create_dir_all(next.0.join("Unmodeled")).unwrap();
         std::fs::write(next.0.join("Unmodeled/Object.xml"), b"unknown").unwrap();
-        assert!(classify(&base.0, &next.0, &[], &[]).is_err());
+        assert!(classify(&base.0, &next.0, &[], &[], &[]).is_err());
     }
 }

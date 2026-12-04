@@ -46,6 +46,7 @@ const TABLELESS_FAMILIES: &[(&str, &str)] = &[
     ("CommonModules", "CommonModule"),
     ("CommonPictures", "CommonPicture"),
     ("CommonTemplates", "CommonTemplate"),
+    ("EventSubscriptions", "EventSubscription"),
     ("Roles", "Role"),
 ];
 
@@ -2190,10 +2191,10 @@ mod tests {
         require_nonstructural_source_transition(&old.0, &next.0).unwrap();
     }
     #[test]
-    fn root_review_keeps_http_and_nested_subsystems_tableless() {
+    fn root_review_keeps_event_subscriptions_http_and_nested_subsystems_tableless() {
         let old = root_review_tree("", &[]);
         let next = root_review_tree(
-            "<HTTPService>H</HTTPService><Subsystem>S</Subsystem>",
+            "<HTTPService>H</HTTPService><Subsystem>S</Subsystem><EventSubscription>E</EventSubscription>",
             &[
                 (
                     "HTTPServices/H.xml",
@@ -2212,6 +2213,12 @@ mod tests {
                     "Subsystem",
                     "Child",
                     "aaaaaaaa-0000-4000-8000-000000000003",
+                ),
+                (
+                    "EventSubscriptions/E.xml",
+                    "EventSubscription",
+                    "E",
+                    "aaaaaaaa-0000-4000-8000-000000000004",
                 ),
             ],
         );
