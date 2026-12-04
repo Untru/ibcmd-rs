@@ -4281,6 +4281,243 @@ mod tests {
         });
     }
 
+    fn wide_reference_form_stage(
+        profile: BootstrapProfile,
+        state: usize,
+        with_refs: bool,
+    ) -> BTreeMap<String, Vec<u8>> {
+        use ibcmd_metadata_model::metadata_model::root;
+        let (runtime, dialect, empty) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        };
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let scaffold = fixtures.join("file-infobase").join(empty);
+        let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
+        let anchor = PathBuf::from("wide-reference-owned-forms");
+        let owners = [
+            ("Enums", "Enum", "CovTemplate"),
+            ("ExchangePlans", "ExchangePlan", "CovTemplate"),
+            (
+                "ChartsOfCharacteristicTypes",
+                "ChartOfCharacteristicTypes",
+                "CovTemplate",
+            ),
+            ("ChartsOfAccounts", "ChartOfAccounts", "CovTemplate"),
+            (
+                "ChartsOfCalculationTypes",
+                "ChartOfCalculationTypes",
+                "CovCalculationTypes",
+            ),
+        ];
+        let declarations = owners
+            .iter()
+            .map(|(_, kind, owner)| format!("<{kind}>{owner}</{kind}>"))
+            .collect::<String>();
+        let configuration = fs::read_to_string(scaffold.join("Configuration.xml"))
+            .unwrap()
+            .replace("</ChildObjects>", &(declarations + "</ChildObjects>"));
+        let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
+        let mut packed = BTreeMap::from([
+            ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
+            (
+                "version".into(),
+                deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            ),
+        ]);
+        let mut files = vec![
+            (
+                anchor.join("Configuration.xml"),
+                Arc::new(configuration.into_bytes()),
+            ),
+            (
+                anchor.join("Languages/Русский.xml"),
+                Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+            ),
+        ];
+        let donor = fs::read_to_string(
+            public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
+        )
+        .unwrap();
+        for (i, (folder, kind, owner)) in owners.into_iter().enumerate() {
+            let owner_path = format!("{folder}/{owner}.xml");
+            let mut xml = fs::read_to_string(public.join(&owner_path)).unwrap();
+            if state != 0 {
+                let name = "OwnedWideForm";
+                let id = uuid::Uuid::from_u128(0x817af600_0000_4000_8000_000000000000 + i as u128)
+                    .to_string();
+                let member = format!("<Form>{name}</Form>");
+                if let Some(at) = xml.rfind("</ChildObjects>") {
+                    xml.insert_str(at, &member);
+                } else {
+                    assert!(xml.contains("<ChildObjects/>"));
+                    xml = xml.replace(
+                        "<ChildObjects/>",
+                        &format!("<ChildObjects>{member}</ChildObjects>"),
+                    );
+                }
+                if with_refs {
+                    let reference = if state == 2 {
+                        "AuxiliaryChoiceForm"
+                    } else if kind == "Enum" {
+                        "DefaultListForm"
+                    } else {
+                        "DefaultObjectForm"
+                    };
+                    let old = format!("<{reference}/>");
+                    assert!(xml.contains(&old));
+                    xml = xml.replace(
+                        &old,
+                        &format!("<{reference}>{kind}.{owner}.Form.{name}</{reference}>"),
+                    );
+                }
+                let mut descriptor = donor
+                    .replace("0bea80ba-0214-5714-8e41-451e8bbd69ea", &id)
+                    .replace("CovOwnedScalarButtonCheck_true", name);
+                if state == 2 {
+                    descriptor = descriptor
+                        .replace(
+                            "<IncludeHelpInContents>false",
+                            "<IncludeHelpInContents>true",
+                        )
+                        .replace(
+                            "<v8:content>DeepForm</v8:content>",
+                            "<v8:content>Edited wide form</v8:content>",
+                        );
+                }
+                files.push((
+                    anchor.join(format!("{folder}/{owner}/Forms/{name}.xml")),
+                    Arc::new(descriptor.into_bytes()),
+                ));
+                if state != 4 {
+                    let form = format!(
+                        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}"/>"#
+                    );
+                    let module = (state == 3).then_some(
+                        b"\xef\xbb\xbfProcedure WideFormChange()\r\nEndProcedure\r\n".as_slice(),
+                    );
+                    let body = ibcmd_metadata_blob::pack_form_body_blob_from_form_xml_base_free(
+                        form.as_bytes(),
+                        module,
+                        None,
+                    )
+                    .unwrap()
+                    .blob;
+                    packed.insert(format!("{id}.0"), body);
+                }
+            }
+            files.push((anchor.join(owner_path), Arc::new(xml.into_bytes())));
+        }
+        let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+        for entry in compiler.index.objects.values() {
+            let xml = &files
+                .iter()
+                .find(|(path, _)| path == &entry.path)
+                .unwrap()
+                .1;
+            packed.insert(
+                entry.uuid.clone(),
+                deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap())
+                    .unwrap(),
+            );
+        }
+        let names = packed.keys().cloned().collect::<Vec<_>>();
+        packed.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || {
+                uuid::Uuid::new_v4().to_string()
+            }))
+            .unwrap(),
+        );
+        packed
+    }
+
+    #[test]
+    fn owned_wide_reference_managed_forms_bind_initial_and_existing_sql_plans() {
+        exercise_owned_managed_form(|profile, state| {
+            wide_reference_form_stage(profile, state, false)
+        });
+    }
+
+    #[test]
+    fn owned_wide_reference_managed_forms_bind_default_and_auxiliary_roles() {
+        exercise_owned_managed_form(|profile, state| {
+            wide_reference_form_stage(profile, state, true)
+        });
+    }
+
+    #[test]
+    fn owned_wide_reference_managed_forms_refuse_cross_owner_references() {
+        use ibcmd_restructure::{
+            brace::{Brace, parse_row_strict, serialize_row},
+            service_cache::rows::SYNONYMS,
+        };
+        use ibcmd_restructure_engine::restructure::{
+            bootstrap::{ExistingOwnedFormsInput, project_existing_owned_forms},
+            caches::slots::{RecordMap, owner_record},
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = wide_reference_form_stage(profile, 1, true);
+            let after = wide_reference_form_stage(profile, 2, true);
+            let source = first_packed(profile, before.clone());
+            let service = |name| {
+                logical_stored_row("Params", &source.params, name)
+                    .unwrap()
+                    .unwrap()
+            };
+            let registry = service(REGISTRY);
+            let help_props = service(HELP_PROPS);
+            let synonyms = service(SYNONYMS);
+            let configuration = parse_root_plain(&inflate_complete_row(&after["root"]).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let facts = crate::metadata_model::root::export::configuration_service_facts(
+                &parse_row_strict(&inflate_complete_row(&after[&configuration]).unwrap()).unwrap(),
+            )
+            .unwrap();
+            for (i, kind) in [
+                "Enum",
+                "ExchangePlan",
+                "ChartOfCharacteristicTypes",
+                "ChartOfAccounts",
+                "ChartOfCalculationTypes",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let owner = &facts
+                    .children
+                    .iter()
+                    .find(|(name, _)| name == kind)
+                    .unwrap()
+                    .1[0];
+                let foreign = uuid::Uuid::from_u128(
+                    0x817af600_0000_4000_8000_000000000000 + ((i + 1) % 5) as u128,
+                )
+                .to_string();
+                let mut changed = after.clone();
+                let mut tree =
+                    parse_row_strict(&inflate_complete_row(&changed[owner]).unwrap()).unwrap();
+                let (_, tag) = owner_record(&tree).unwrap();
+                let slot = RecordMap::new(kind, tag).unwrap().names["AuxiliaryChoiceForm"];
+                tree.as_list_mut().unwrap()[1].as_list_mut().unwrap()[slot] = Brace::atom(foreign);
+                changed.insert(owner.clone(), deflate(&serialize_row(&tree)).unwrap());
+                let result = project_existing_owned_forms(&ExistingOwnedFormsInput {
+                    before: &before,
+                    effective: &changed,
+                    registry: &registry,
+                    help_props: &help_props,
+                    synonyms: &synonyms,
+                    profile,
+                });
+                assert!(
+                    result.is_err(),
+                    "{profile:?}/{kind} cross-owner Form reference admitted"
+                );
+            }
+        }
+    }
+
     #[test]
     fn owned_businessprocess_managed_form_refuses_unmeasured_roles_and_task_identity_alias() {
         use ibcmd_restructure::{

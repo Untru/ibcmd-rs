@@ -79,7 +79,7 @@ pub(super) fn decode(
             && facts.name == header.name
             && names.children.is_empty()
             && facts.sections.is_empty()
-            && super::resources::only_template_children(object),
+            && super::resources::only_template_or_form_children(object),
         "characteristic chart has unrepresented identity or own children"
     );
     for property in [
@@ -87,16 +87,6 @@ pub(super) fn decode(
         "Characteristics",
         "BasedOn",
         "DataLockFields",
-        "DefaultObjectForm",
-        "DefaultFolderForm",
-        "DefaultListForm",
-        "DefaultChoiceForm",
-        "DefaultFolderChoiceForm",
-        "AuxiliaryObjectForm",
-        "AuxiliaryFolderForm",
-        "AuxiliaryListForm",
-        "AuxiliaryChoiceForm",
-        "AuxiliaryFolderChoiceForm",
     ] {
         ensure!(
             props

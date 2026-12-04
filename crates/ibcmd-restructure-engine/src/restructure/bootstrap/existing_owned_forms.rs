@@ -27,9 +27,9 @@ use ibcmd_restructure::{
     schema::business_task_layout::{BUSINESS_PROCESS, TASK},
     schema::document_journal_layout::{COLUMN_CLASS as JOURNAL_COLUMN_CLASS, KIND as JOURNAL},
     service_cache::{
-        CATALOG_KIND, DOCUMENT_KIND, FORM_KIND, NONPERSISTENT_FORM_REFERENCES,
-        OWNED_FORM_REFERENCES, OwnedFormRole, REPORT_AUXILIARY_VARIANT_PROPERTY, REPORT_KIND,
-        TYPE_DEPENDENCIES_PROPERTY, configuration_rows, rows,
+        FORM_KIND, NONPERSISTENT_FORM_REFERENCES, OWNED_FORM_REFERENCES, OwnedFormRole,
+        REPORT_AUXILIARY_VARIANT_PROPERTY, REPORT_KIND, TYPE_DEPENDENCIES_PROPERTY,
+        configuration_rows, rows,
     },
 };
 
@@ -110,18 +110,20 @@ impl ExistingOwnedFormsProjection {
     }
 }
 
-/// Measured native layouts. The collection class is always derived from the
+/// Typed owner layouts. The collection class is always derived from the
 /// actual schema and raw parent, not the display family name of a Form.
 pub fn owned_form_owner_supported(kind: &str) -> bool {
     kind == JOURNAL
-        || ((matches!(kind, CATALOG_KIND | DOCUMENT_KIND | TASK | BUSINESS_PROCESS)
-            || super::nonpersistent::admitted(kind))
-            && layout(kind).is_some_and(|schema| {
-                schema
-                    .collections
-                    .iter()
-                    .any(|(_, collection)| matches!(collection, Coll::Forms))
-            }))
+        || layout(kind).is_some_and(|schema| {
+            schema
+                .collections
+                .iter()
+                .any(|(_, collection)| matches!(collection, Coll::Forms))
+        })
+}
+
+pub(super) fn form_reference_roles_supported(kind: &str) -> bool {
+    owned_form_owner_supported(kind) && !matches!(kind, BUSINESS_PROCESS | TASK | JOURNAL)
 }
 
 /// Exact declaring parent collection of the supported owner families; the
@@ -145,7 +147,7 @@ fn form_references(kind: &str) -> &'static [(&'static str, OwnedFormRole)] {
 /// Only schema-owned properties of the exact declaring family may select
 /// the retained Form route; the planner still binds their UUID values.
 pub fn owned_form_reference_property(kind: &str, property: &str) -> bool {
-    !matches!(kind, TASK | BUSINESS_PROCESS | JOURNAL)
+    form_reference_roles_supported(kind)
         && (form_references(kind)
             .iter()
             .any(|(name, _)| *name == property)
@@ -213,7 +215,7 @@ fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
 /// in two complete typed descriptor records. Publication still proves the
 /// whole owner, membership, body and service preimages independently.
 pub fn owned_form_reference_changed(kind: &str, before: &Brace, after: &Brace) -> Result<bool> {
-    if matches!(kind, TASK | BUSINESS_PROCESS | JOURNAL) {
+    if !form_reference_roles_supported(kind) {
         return Ok(false);
     }
     let (old, old_tag) = owner_record(before)?;
@@ -302,8 +304,8 @@ fn roles(
             && let Some(id) = super::owned_forms::referenced_role(facts, property)?
         {
             ensure!(
-                facts.kind != TASK && facts.kind != BUSINESS_PROCESS,
-                "unmeasured nonnil process/task form reference"
+                form_reference_roles_supported(&facts.kind),
+                "unmeasured nonnil owner form reference"
             );
             ensure!(
                 leaves.contains_key(id),

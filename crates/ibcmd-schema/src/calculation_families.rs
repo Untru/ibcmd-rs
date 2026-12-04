@@ -38,12 +38,6 @@ pub const CHART_EMPTY_PROPERTIES: &[&str] = &[
     "BaseCalculationTypes",
     "Characteristics",
     "DataLockFields",
-    "DefaultObjectForm",
-    "DefaultListForm",
-    "DefaultChoiceForm",
-    "AuxiliaryObjectForm",
-    "AuxiliaryListForm",
-    "AuxiliaryChoiceForm",
 ];
 pub const REGISTER_EMPTY_PROPERTIES: &[&str] = &[
     "Schedule",

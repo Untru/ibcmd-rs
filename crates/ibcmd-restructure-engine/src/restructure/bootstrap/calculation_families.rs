@@ -206,7 +206,7 @@ pub(super) fn decode_chart(
             && facts.uuid == names.uuid
             && facts.name == header.name
             && facts.sections.is_empty()
-            && super::resources::only_template_children(object),
+            && super::resources::only_template_or_form_children(object),
         "calculation chart identity or own children are unrepresented"
     );
     validate_empty(props, l::CHART_EMPTY_PROPERTIES)?;

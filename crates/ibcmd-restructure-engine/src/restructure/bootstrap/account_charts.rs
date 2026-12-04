@@ -75,7 +75,7 @@ pub(super) fn decode(
             && names.type_definition.is_none()
             && names.children.is_empty()
             && facts.sections.is_empty()
-            && super::resources::only_template_children(object),
+            && super::resources::only_template_or_form_children(object),
         "account chart has unrepresented identity or child objects"
     );
     ensure!(
@@ -88,12 +88,6 @@ pub(super) fn decode(
         "Characteristics",
         "DataLockFields",
         "CodeMask",
-        "DefaultObjectForm",
-        "DefaultListForm",
-        "DefaultChoiceForm",
-        "AuxiliaryObjectForm",
-        "AuxiliaryListForm",
-        "AuxiliaryChoiceForm",
     ] {
         ensure!(
             props

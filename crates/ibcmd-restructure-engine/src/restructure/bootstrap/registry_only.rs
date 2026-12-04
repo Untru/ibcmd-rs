@@ -391,7 +391,9 @@ pub(super) fn verify(
                     || super::business_task::admitted(kind)
                     || kind == super::accounting_registers::KIND
                     || (super::resources::physical_template_owner(kind)
-                        && super::resources::only_template_children(element))
+                        && (super::resources::only_template_children(element)
+                            || (super::owned_form_owner_supported(kind)
+                                && super::resources::only_template_or_form_children(element))))
                     || element
                         .child("ChildObjects")
                         .is_none_or(|node| node.children.is_empty()),

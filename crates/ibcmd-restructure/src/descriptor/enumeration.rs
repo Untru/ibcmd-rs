@@ -16,6 +16,7 @@ pub fn enumeration_values(
     row: &Brace,
     with_color: bool,
     bound_templates: usize,
+    bound_forms: usize,
 ) -> Result<&'static str> {
     const RECORD: usize = 0;
     const TAIL: usize = 1;
@@ -39,10 +40,10 @@ pub fn enumeration_values(
     for (class, content, values) in collections {
         if !matches!(content, Coll::EnumValues) {
             ensure!(
-                if matches!(content, Coll::Templates) {
-                    values.len() == bound_templates
-                } else {
-                    values.is_empty()
+                match content {
+                    Coll::Templates => values.len() == bound_templates,
+                    Coll::Forms => values.len() == bound_forms,
+                    _ => values.is_empty(),
                 },
                 "initial enumeration owned children are not implemented"
             );

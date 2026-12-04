@@ -5295,6 +5295,309 @@ fn existing_file_owned_unreferenced_businessprocess_managed_forms_on_both_exact_
     existing_file_owned_unreferenced_parent_forms(false);
 }
 
+#[test]
+fn existing_file_owned_reference_layout_managed_forms_on_both_exact_profiles() {
+    use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row,
+        service_cache::{
+            DB_NAMES,
+            OwnedFormRole::{Choice, List, Object},
+            rows::{HELP_PROPS, REGISTRY, SYNONYMS},
+        },
+    };
+    use ibcmd_restructure_engine::restructure::caches::help_props::HelpProps;
+    let families = [
+        ("Enums", "Enum", "CovTemplate", "DefaultListForm", List),
+        (
+            "ExchangePlans",
+            "ExchangePlan",
+            "CovTemplate",
+            "DefaultObjectForm",
+            Object,
+        ),
+        (
+            "ChartsOfCharacteristicTypes",
+            "ChartOfCharacteristicTypes",
+            "CovTemplate",
+            "DefaultObjectForm",
+            Object,
+        ),
+        (
+            "ChartsOfAccounts",
+            "ChartOfAccounts",
+            "CovTemplate",
+            "DefaultObjectForm",
+            Object,
+        ),
+        (
+            "ChartsOfCalculationTypes",
+            "ChartOfCalculationTypes",
+            "CovCalculationTypes",
+            "DefaultObjectForm",
+            Object,
+        ),
+    ];
+    let physical = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let defs = db
+            .tables()
+            .map(|t| TableDefinition {
+                name: t.name.clone(),
+                fields: t.fields.clone(),
+                indexes: t.indexes.clone(),
+            })
+            .collect::<Vec<_>>();
+        let rows = defs
+            .iter()
+            .filter(|d| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&d.name.as_str()))
+            .map(|d| (d.name.clone(), db.rows(&d.name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        (defs, rows)
+    };
+    let cache = |base: &Path, name: &str| {
+        let mut db = FileDb::open(base).unwrap();
+        let mut rows = db
+            .config_rows("PARAMS")
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.file_name.eq_ignore_ascii_case(name))
+            .collect::<Vec<_>>();
+        assert!(!rows.is_empty());
+        rows.sort_by_key(|row| row.part_no);
+        rows.into_iter()
+            .flat_map(|row| row.binary)
+            .collect::<Vec<_>>()
+    };
+    let write = |root: &Path, tree: &BTreeMap<String, Vec<u8>>| {
+        for (name, bytes) in tree {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+    };
+    for (profile, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("existing-wide-owned-managed-forms");
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(profile)
+            .join("combined/native");
+        let mut plain = files(&fixtures().join(fixture));
+        plain.remove("ConfigDumpInfo.xml");
+        let declarations = families
+            .iter()
+            .map(|(_, kind, owner, _, _)| format!("<{kind}>{owner}</{kind}>"))
+            .collect::<String>();
+        let root = String::from_utf8(plain["Configuration.xml"].clone())
+            .unwrap()
+            .replace("</ChildObjects>", &(declarations + "</ChildObjects>"));
+        plain.insert("Configuration.xml".into(), root.into_bytes());
+        for (folder, _, owner, _, _) in families {
+            let path = format!("{folder}/{owner}.xml");
+            plain.insert(path.clone(), fs::read(public.join(path)).unwrap());
+        }
+        let base = dir.join("base");
+        let platform: std::ffi::OsString = format!("--platform={profile}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let run = |command: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                command.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if command == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.as_os_str().to_owned());
+            }
+            run_without_platform(&args)
+        };
+        let start = dir.join("start");
+        write(&start, &plain);
+        ok(&run("import", Some(&start)));
+        ok(&run("apply", None));
+        let before = dir.join("before");
+        ok(&run("export", Some(&before)));
+        plain = files(&before);
+        plain.remove("ConfigDumpInfo.xml");
+        let before_physical = physical(&base);
+        let before_names = cache(&base, DB_NAMES);
+        let services = |base: &Path| {
+            [REGISTRY, HELP_PROPS, SYNONYMS]
+                .map(|name| inflate_complete_row(&cache(base, name)).unwrap())
+        };
+        let before_services = services(&base);
+        let donor = fs::read_to_string(
+            public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
+        )
+        .unwrap();
+        let donor_body =
+            fs::read(public.join("CommonForms/CovBoundButtonCheck_true/Ext/Form.xml")).unwrap();
+        let mut added = plain.clone();
+        let mut reference_only = plain.clone();
+        let form = "OwnedWideForm";
+        let mut identities = Vec::new();
+        for (i, (folder, kind, owner, default, primary_role)) in families.into_iter().enumerate() {
+            let id = uuid::Uuid::from_u128(0x817af700_0000_4000_8000_000000000000 + i as u128)
+                .to_string();
+            identities.push((id.clone(), primary_role));
+            let owner_path = format!("{folder}/{owner}.xml");
+            let descriptor = format!("{folder}/{owner}/Forms/{form}.xml");
+            let body = format!("{folder}/{owner}/Forms/{form}/Ext/Form.xml");
+            let owner_xml = String::from_utf8(plain[&owner_path].clone()).unwrap();
+            assert!(
+                owner_xml.contains("<ChildObjects/>")
+                    && owner_xml.contains(&format!("<{default}/>"))
+            );
+            let xml = owner_xml.replace(
+                "<ChildObjects/>",
+                &format!("<ChildObjects>\r\n\t\t\t<Form>{form}</Form>\r\n\t\t</ChildObjects>"),
+            );
+            let reference = format!("{kind}.{owner}.Form.{form}");
+            added.insert(
+                owner_path.clone(),
+                xml.replace(
+                    &format!("<{default}/>"),
+                    &format!("<{default}>{reference}</{default}>"),
+                )
+                .into_bytes(),
+            );
+            reference_only.insert(
+                owner_path,
+                xml.replace(
+                    "<AuxiliaryChoiceForm/>",
+                    &format!("<AuxiliaryChoiceForm>{reference}</AuxiliaryChoiceForm>"),
+                )
+                .into_bytes(),
+            );
+            let xml = donor
+                .replace("0bea80ba-0214-5714-8e41-451e8bbd69ea", &id)
+                .replace("CovOwnedScalarButtonCheck_true", form);
+            for tree in [&mut added, &mut reference_only] {
+                tree.insert(descriptor.clone(), xml.as_bytes().to_vec());
+                tree.insert(body.clone(), donor_body.clone());
+            }
+        }
+        let mut body_only = added.clone();
+        let mut edited = reference_only.clone();
+        let mut bodyless = added.clone();
+        for (folder, _, owner, _, _) in families {
+            let descriptor = format!("{folder}/{owner}/Forms/{form}.xml");
+            let body = format!("{folder}/{owner}/Forms/{form}/Ext/Form.xml");
+            let changed = String::from_utf8(donor_body.clone())
+                .unwrap()
+                .replace("\t\t\t<Check>true</Check>\r\n", "");
+            assert_ne!(changed.as_bytes(), donor_body);
+            for tree in [&mut body_only, &mut edited] {
+                tree.insert(body.clone(), changed.as_bytes().to_vec());
+            }
+            let xml = String::from_utf8(added[&descriptor].clone())
+                .unwrap()
+                .replace(
+                    "<IncludeHelpInContents>false",
+                    "<IncludeHelpInContents>true",
+                );
+            assert_ne!(xml.as_bytes(), added[&descriptor]);
+            edited.insert(descriptor, xml.into_bytes());
+            bodyless.remove(&body).unwrap();
+        }
+        let mut added_services = None;
+        for (i, (expected, member, body, alternate, registry_changed)) in [
+            (&added, true, true, false, false),
+            (&body_only, true, true, false, false),
+            (&added, true, true, false, false),
+            (&reference_only, true, true, true, false),
+            (&edited, true, true, true, true),
+            (&added, true, true, false, false),
+            (&bodyless, true, false, false, false),
+            (&added, true, true, false, false),
+            (&plain, false, false, false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let source = dir.join(format!("edit-{i}"));
+            write(&source, expected);
+            let imported = run("import", Some(&source));
+            assert!(
+                imported.status.success(),
+                "{profile}/{i} import: {}",
+                String::from_utf8_lossy(&imported.stderr)
+            );
+            let stage = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let applied = run("apply", None);
+            if !applied.status.success() {
+                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), stage);
+                panic!(
+                    "{profile}/{i} apply: {}",
+                    String::from_utf8_lossy(&applied.stderr)
+                );
+            }
+            let out = dir.join(format!("out-{i}"));
+            ok(&run("export", Some(&out)));
+            let mut actual = files(&out);
+            actual.remove("ConfigDumpInfo.xml");
+            let delta = expected
+                .keys()
+                .chain(actual.keys())
+                .filter(|key| expected.get(*key) != actual.get(*key))
+                .collect::<BTreeSet<_>>();
+            assert!(delta.is_empty(), "{profile}/{i}: {delta:?}");
+            assert_eq!(physical(&base), before_physical);
+            assert_eq!(cache(&base, DB_NAMES), before_names);
+            let mut db = FileDb::open(&base).unwrap();
+            assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+            let rows = db.config_rows("CONFIG").unwrap();
+            let current = services(&base);
+            let help = HelpProps::parse(&current[1]).unwrap();
+            for (id, primary) in &identities {
+                assert_eq!(
+                    rows.iter().any(|r| r.file_name.eq_ignore_ascii_case(id)),
+                    member
+                );
+                assert_eq!(
+                    rows.iter()
+                        .any(|r| r.file_name.eq_ignore_ascii_case(&format!("{id}.0"))),
+                    body
+                );
+                let expected = member.then(|| {
+                    HelpProps::owned_form_entry(id, if alternate { Choice } else { *primary })
+                });
+                assert_eq!(
+                    help.entries.iter().find(|entry| entry.key == *id),
+                    expected.as_ref()
+                );
+            }
+            if !member {
+                assert_eq!(current, before_services);
+            } else if let Some(first) = &added_services {
+                let first: &[Vec<u8>; 3] = first;
+                assert_eq!(current[0] == first[0], !registry_changed);
+                assert_eq!(current[1] == first[1], !alternate);
+                assert_eq!(current[2], first[2]);
+            } else {
+                added_services = Some(current);
+            }
+            drop(db);
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&run("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+}
+
 fn existing_file_owned_unreferenced_parent_forms(journal: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{

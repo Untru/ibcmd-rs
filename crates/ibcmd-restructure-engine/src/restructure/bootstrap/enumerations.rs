@@ -29,11 +29,16 @@ pub(super) fn decode(
     blob: &[u8],
     context: &ExportContext,
     templates: &super::resources::PhysicalTemplates,
+    owned: &super::owned_forms::InitialOwnedForms,
 ) -> Result<Enumeration> {
     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
     let facts = ObjectFacts::parse(ENUM_KIND, &tree)?;
     let bound = templates.verify_owner(ENUM_KIND, &facts.uuid, &tree)?;
-    let class = enumeration_values(&tree, context.compat.since_8_5_1(), bound)?;
+    let bound_forms = owned
+        .verify_owner(ENUM_KIND, &facts.uuid, &tree)?
+        .identities
+        .len();
+    let class = enumeration_values(&tree, context.compat.since_8_5_1(), bound, bound_forms)?;
     enum_type_slots(&facts)?;
     let element = decode_object(ENUM_KIND, &tree, context)?;
     let document = write_document(&element, &context.version);
@@ -45,7 +50,11 @@ pub(super) fn decode(
     let mut values = Vec::new();
     let mut names = BTreeSet::new();
     for value in &children.children {
-        if value.name == ibcmd_restructure::service_cache::TEMPLATE_KIND {
+        if matches!(
+            value.name.as_str(),
+            ibcmd_restructure::service_cache::TEMPLATE_KIND
+                | ibcmd_restructure::service_cache::FORM_KIND
+        ) {
             continue;
         }
         ensure!(

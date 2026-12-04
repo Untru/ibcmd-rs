@@ -88,3 +88,21 @@ and Task nil Form-reference contract remains strict. Generated small own
 first-publication and retained lifecycle controls on both profiles provide
 explicit implementation evidence; this is not a fresh independent native
 BusinessProcess Form oracle.
+
+### Other typed reference-owner Form families
+
+Enum, ExchangePlan and the three Chart families already have closed
+reference-owner descriptor layouts, physical initial models, direct
+registry order and compiler-selected Form envelopes. Initial and retained
+Form work should consume the exact separately bound Form collection in
+these existing models rather than introduce new sibling decoders. The
+initial and retained controls admit both unreferenced managed Forms and
+reference-bearing forms using the typed named default/auxiliary reference
+priority. They preserve the complete owner, generated types, other
+members, nodes, and physical relations. Reference values must resolve to
+the exact owner's separately bound Form; initial and retained cache paths
+independently account for every declared member. No owner-specific name
+routing or nil reference restriction is introduced for these families.
+The measured existing registrationless Node contract remains unchanged;
+distributed configuration-change registration needs its own proof before
+that scope can be published.

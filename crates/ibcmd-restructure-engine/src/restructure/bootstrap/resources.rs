@@ -77,6 +77,17 @@ pub(super) fn only_template_children(object: &Element) -> bool {
     })
 }
 
+/// Known typed reference owners whose only separately stored children are
+/// already bound Template/Form cohorts. Their real member identities and
+/// classes are verified by the corresponding closed initial planners.
+pub(super) fn only_template_or_form_children(object: &Element) -> bool {
+    object.child("ChildObjects").is_some_and(|children| {
+        children.children.iter().all(|child| {
+            child.name == TEMPLATE_KIND || child.name == ibcmd_restructure::service_cache::FORM_KIND
+        })
+    })
+}
+
 pub(super) fn decode_owned_templates(
     kind: &str,
     owner: &str,

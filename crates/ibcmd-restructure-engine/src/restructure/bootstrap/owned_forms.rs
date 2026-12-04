@@ -11,12 +11,12 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    descriptor::{OwnedFormEnvelope, owned_forms},
+    descriptor::{OwnedFormEnvelope, OwnedForms, owned_forms},
 };
 
 use crate::{
     restructure::{
-        caches::{facts::ObjectFacts, registry::initial_class},
+        caches::{facts::ObjectFacts, members::Members, registry::initial_class},
         create::Created,
     },
     si::NewRecord,
@@ -50,6 +50,20 @@ impl InitialOwnedForms {
         declared: &mut BTreeSet<String>,
     ) -> Result<()> {
         let collection = owned_forms(kind, tree)?;
+        if !collection.identities.is_empty()
+            && !super::existing_owned_forms::form_reference_roles_supported(kind)
+        {
+            let facts = ObjectFacts::parse(kind, tree)?;
+            let properties = facts.names().collect::<BTreeSet<_>>();
+            for (property, _) in ibcmd_restructure::service_cache::OWNED_FORM_REFERENCES {
+                if properties.contains(property) {
+                    ensure!(
+                        referenced_role(&facts, property)?.is_none(),
+                        "unmeasured nonnil initial owner form reference"
+                    );
+                }
+            }
+        }
         self.bind_identities(
             owner,
             FormFamily {
@@ -182,6 +196,62 @@ impl InitialOwnedForms {
         self.records(owner, first.class, classes)
     }
 
+    /// The declaring class and ordered member IDs must be precisely the
+    /// separately bound descriptor cohort. A family-specific initial owner
+    /// may then consume this collection without hiding another raw member.
+    pub fn verify_owner(
+        &self,
+        kind: &str,
+        owner: &str,
+        tree: &ibcmd_restructure::brace::Brace,
+    ) -> Result<OwnedForms> {
+        let declared = owned_forms(kind, tree)?;
+        let accounted = self
+            .forms
+            .iter()
+            .filter(|form| form.owner == owner)
+            .map(|form| {
+                ensure!(
+                    form.class == declared.class,
+                    "bound owner Form class differs"
+                );
+                Ok(form.facts.header.uuid.as_str())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            declared.identities.iter().map(String::as_str).eq(accounted),
+            "owner has unaccounted Form descriptors"
+        );
+        Ok(declared)
+    }
+
+    pub fn account_for_members(
+        &self,
+        kind: &str,
+        owner: &str,
+        tree: &ibcmd_restructure::brace::Brace,
+        members: &mut Members,
+    ) -> Result<()> {
+        let declared = self.verify_owner(kind, owner, tree)?;
+        if declared.identities.is_empty() {
+            return Ok(());
+        }
+        let mut matched = 0;
+        members.others.retain(|(class, count)| {
+            if class == declared.class && *count == declared.identities.len() {
+                matched += 1;
+                false
+            } else {
+                true
+            }
+        });
+        ensure!(
+            matched == 1,
+            "owner Form collection differs from bound descriptor census"
+        );
+        Ok(())
+    }
+
     pub fn add_service<'a>(
         &self,
         service: &mut BTreeMap<&'static str, Vec<u8>>,
@@ -279,35 +349,8 @@ impl InitialOwnedForms {
 pub(super) struct ConsumedForms<'a>(&'a InitialOwnedForms);
 impl ConsumedForms<'_> {
     pub fn account_for_physical(&self, item: &mut Created) -> Result<()> {
-        let declared = owned_forms(&item.facts.kind, &item.row)?;
-        let accounted = self
-            .0
-            .forms
-            .iter()
-            .filter(|form| form.owner == item.uuid)
-            .map(|form| form.facts.header.uuid.clone())
-            .collect::<Vec<_>>();
-        ensure!(
-            declared.identities == accounted,
-            "physical owner has unaccounted Form descriptors"
-        );
-        if declared.identities.is_empty() {
-            return Ok(());
-        }
-        let mut matched = 0;
-        item.members.others.retain(|(class, count)| {
-            if class == declared.class && *count == declared.identities.len() {
-                matched += 1;
-                false
-            } else {
-                true
-            }
-        });
-        ensure!(
-            matched == 1,
-            "physical owner Forms collection differs from consumed service plan"
-        );
-        Ok(())
+        self.0
+            .account_for_members(&item.facts.kind, &item.uuid, &item.row, &mut item.members)
     }
 }
 

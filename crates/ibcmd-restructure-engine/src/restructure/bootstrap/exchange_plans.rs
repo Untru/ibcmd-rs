@@ -151,6 +151,7 @@ pub(super) fn decode(
     content: Option<&[u8]>,
     context: &ExportContext,
     templates: &super::resources::PhysicalTemplates,
+    owned: &super::owned_forms::InitialOwnedForms,
 ) -> Result<ExchangePlan> {
     let tree = parse_row_strict(&inflate_complete_row(blob)?)?;
     validate_wire(&tree)?;
@@ -158,6 +159,7 @@ pub(super) fn decode(
     let facts = ObjectFacts::parse(KIND, &tree)?;
     let mut members = Members::parse(KIND, &tree)?;
     templates.account_for_members(KIND, &facts.uuid, &tree, &mut members)?;
+    owned.account_for_members(KIND, &facts.uuid, &tree, &mut members)?;
     ensure!(
         members.others.is_empty(),
         "initial exchange plan owned descriptors require their service contract"

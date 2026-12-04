@@ -341,11 +341,7 @@ pub fn plan_with_clock(
         }
     }
     for (kind, objects) in &root_facts.children {
-        if !matches!(kind.as_str(), CATALOG_KIND | DOCUMENT_KIND)
-            && kind != document_journals::KIND
-            && !nonpersistent::admitted(kind)
-            && !business_task::admitted(kind)
-        {
+        if !owned_form_owner_supported(kind) {
             continue;
         }
         for object in objects {
@@ -646,6 +642,7 @@ pub fn plan_with_clock(
                             "characteristic chart identity differs from staged owner"
                         );
                         records.push(chart.record(&mut classes, &uuid)?);
+                        records.extend(owned.records_for_parent(&object, &mut classes)?);
                         records.extend(physical_templates.records(&object, &mut classes)?);
                         characteristic_charts.push(chart);
                         continue;
@@ -656,6 +653,7 @@ pub fn plan_with_clock(
                             "account chart identity differs from staged owner"
                         );
                         records.push(chart.record(&mut classes, &uuid)?);
+                        records.extend(owned.records_for_parent(&object, &mut classes)?);
                         records.extend(physical_templates.records(&object, &mut classes)?);
                         account_charts.push(chart);
                         continue;
@@ -666,6 +664,7 @@ pub fn plan_with_clock(
                             "calculation chart identity differs from staged owner"
                         );
                         records.push(chart.record(&mut classes, &uuid)?);
+                        records.extend(owned.records_for_parent(&object, &mut classes)?);
                         records.extend(physical_templates.records(&object, &mut classes)?);
                         calculation_charts.push(chart);
                         continue;
@@ -750,7 +749,8 @@ pub fn plan_with_clock(
                     (header, (0, 0))
                 }
                 ENUM_KIND => {
-                    let enumeration = enumerations::decode(blob, &context, &physical_templates)?;
+                    let enumeration =
+                        enumerations::decode(blob, &context, &physical_templates, &owned)?;
                     ensure!(
                         enumeration.facts.uuid == object,
                         "Enum descriptor identity differs from staged row"
@@ -768,6 +768,7 @@ pub fn plan_with_clock(
                                 .context("root has no enum class")?,
                         )?,
                     );
+                    records.extend(owned.records_for_parent(&object, &mut classes)?);
                     records.extend(physical_templates.records(&object, &mut classes)?);
                     enumerations.push(enumeration);
                     continue;
@@ -779,6 +780,7 @@ pub fn plan_with_clock(
                         staged.get(&content_name).map(|row| row.as_slice()),
                         &context,
                         &physical_templates,
+                        &owned,
                     )?;
                     ensure!(
                         exchange.facts.uuid == object,
@@ -800,12 +802,14 @@ pub fn plan_with_clock(
                             &exchange.members,
                             &uuid,
                             &mut |class, classes| {
-                                resources::initial_template_records(
+                                let mut records = owned.records(&object, class, classes)?;
+                                records.extend(resources::initial_template_records(
                                     &object,
                                     physical_templates.templates(&object),
                                     class,
                                     classes,
-                                )
+                                )?);
+                                Ok(records)
                             },
                         )?,
                     );
@@ -1361,7 +1365,14 @@ pub fn plan_with_clock(
     )?;
     owned.add_service(
         &mut service,
-        physical_objects.iter().map(|(_, facts, _)| facts),
+        physical_objects
+            .iter()
+            .map(|(_, facts, _)| facts)
+            .chain(enumerations.iter().map(|item| &item.facts))
+            .chain(exchange_plans.iter().map(|item| &item.facts))
+            .chain(characteristic_charts.iter().map(|item| &item.facts))
+            .chain(account_charts.iter().map(|item| &item.facts))
+            .chain(calculation_charts.iter().map(|item| &item.facts)),
     )?;
     nonpersistent::add_services(&nonpersistent, &owned, &root_collections, &mut service)?;
     let consumed = owned.complete(&staged, &context)?;
