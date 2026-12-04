@@ -59,3 +59,13 @@ The extension compiler SHALL preserve the stored parent and retained members whe
 - **GIVEN** an adopted enumeration that retains all existing values in their original order and adds a value with a declared base identity
 - **WHEN** the compiler builds the proposed extension image
 - **THEN** it preserves the existing value records and places the new adopted value in source order.
+
+### Requirement: Compare adopted metadata across the two source layouts
+
+The source comparison SHALL accept the measured EDT 2.20 placement of ObjectBelonging in the witnessed adopted descriptor families and the measured indentation of an empty InternalInfo. It SHALL compare the object identity and the full remaining descriptor, including any nonempty InternalInfo.
+
+#### Scenario: EDT moves the ownership property and writes indentation
+
+- **GIVEN** two descriptors for the same adopted command or constant with the same settings
+- **WHEN** the XML differs only in the measured ownership placement or whitespace in its empty InternalInfo
+- **THEN** the loader regards the descriptors as equivalent.

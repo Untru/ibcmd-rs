@@ -171,13 +171,17 @@ pub fn compile_source_rows_offline(
             .par_iter()
             .map(|xml| {
                 prepare_metadata_object_stage(sql, OFFLINE_DATABASE, xml.clone(), Some(&source))
+                    .with_context(|| format!("failed to compile {}", relative(xml)))
             })
             .collect::<Result<Vec<_>>>()
     })??;
     let common_modules = parallel::install(|| {
         common_module_xmls
             .par_iter()
-            .map(|xml| prepare_common_module_object_stage(sql, OFFLINE_DATABASE, xml.clone(), None))
+            .map(|xml| {
+                prepare_common_module_object_stage(sql, OFFLINE_DATABASE, xml.clone(), None)
+                    .with_context(|| format!("failed to compile {}", relative(xml)))
+            })
             .collect::<Result<Vec<_>>>()
     })??;
     ensure_unique_source_stage_ids(&metadata_objects, &common_modules)?;

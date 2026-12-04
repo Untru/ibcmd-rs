@@ -1,5 +1,5 @@
-//! Source-input equivalence for measured Designer form defaults. Only the
-//! expected input is completed; a writer's missing or incorrect value fails.
+//! Source-input equivalence for measured form defaults and adopted metadata
+//! layout differences. Form defaults are completed only on the expected side.
 use crate::source_comparison::documents_equal;
 use crate::{AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 
@@ -132,7 +132,36 @@ fn namespace(e: &XmlElement) -> Option<&str> {
 fn normalize_adopted_descriptor(root: &XmlElement) -> Option<XmlElement> {
     let mut objects = elements(root);
     let object = objects.next()?;
-    if objects.next().is_some() || !matches!(object.name().raw(), "CommonModule" | "Language") {
+    let kind = object.name().raw();
+    if objects.next().is_some()
+        || !matches!(
+            kind,
+            "AccumulationRegister"
+                | "Catalog"
+                | "ChartOfCharacteristicTypes"
+                | "CommandGroup"
+                | "CommonAttribute"
+                | "CommonCommand"
+                | "CommonForm"
+                | "CommonModule"
+                | "CommonPicture"
+                | "Constant"
+                | "DataProcessor"
+                | "DefinedType"
+                | "Document"
+                | "DocumentJournal"
+                | "Enum"
+                | "EventSubscription"
+                | "ExchangePlan"
+                | "FunctionalOption"
+                | "InformationRegister"
+                | "Language"
+                | "Report"
+                | "Role"
+                | "StyleItem"
+                | "Subsystem"
+        )
+    {
         return None;
     }
     let mut properties = elements(object).filter(|element| element.name().raw() == "Properties");
@@ -159,8 +188,8 @@ fn normalize_adopted_descriptor(root: &XmlElement) -> Option<XmlElement> {
                 changed = true;
                 return XmlNode::Element(element.with_children(children));
             }
-            // EDT emits the empty language InternalInfo with indentation.
-            if object.name().raw() == "Language"
+            // EDT emits these empty InternalInfo elements with indentation.
+            if matches!(kind, "CommandGroup" | "CommonAttribute" | "CommonCommand" | "CommonPicture" | "FunctionalOption" | "Language" | "StyleItem")
                 && element.name().raw() == "InternalInfo"
                 && element.attributes().is_empty()
                 && attr(root, "xml:space").is_none() && attr(object, "xml:space").is_none()
@@ -235,8 +264,8 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
 pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, true)
 }
-/// Metadata descriptor equivalence for the measured Form compatibility
-/// default and the adopted module/language ownership position.
+/// Metadata descriptor equivalence for the measured Form compatibility default
+/// and native/EDT layouts of adopted metadata descriptors.
 pub fn metadata_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, false)
 }
@@ -245,21 +274,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adopted_module_and_language_accept_the_edt_ownership_position() {
+    fn adopted_descriptors_accept_the_edt_ownership_position() {
         let owner = "<ObjectBelonging>Adopted</ObjectBelonging>";
         let identity = "<Name>Example</Name><Comment/>";
         for (kind, setting) in [
             ("Language", "<LanguageCode>en</LanguageCode>"),
             ("CommonModule", "<Server>true</Server>"),
+            (
+                "CommonCommand",
+                "<ExtendedConfigurationObject>a1000000-0000-4000-8000-000000000001</ExtendedConfigurationObject>",
+            ),
+            ("Constant", "<Type><v8:Type>xs:boolean</v8:Type></Type>"),
+            ("CommandGroup", "<Category>Actions</Category>"),
         ] {
             let document = |properties: &str| {
                 format!(
-                    "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='2.20'><{kind}><InternalInfo/><Properties>{properties}</Properties></{kind}></MetaDataObject>"
+                    "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'><{kind}><InternalInfo/><Properties>{properties}</Properties></{kind}></MetaDataObject>"
                 )
             };
             let native = document(&format!("{owner}{identity}{setting}"));
             let mut edt = document(&format!("{identity}{owner}{setting}"));
-            if kind == "Language" {
+            if matches!(kind, "Language" | "CommonCommand" | "CommandGroup") {
                 edt = edt.replace("<InternalInfo/>", "<InternalInfo>\n\t</InternalInfo>");
                 assert!(!metadata_source_input_equal(
                     edt.replace("\n\t</InternalInfo>", "<Unknown/></InternalInfo>")
@@ -280,6 +315,7 @@ mod tests {
                 document(&format!("{identity}{owner}{owner}{setting}")),
                 edt.replace(">Adopted<", ">Own<"),
                 edt.replace(">Example<", ">Different<"),
+                edt.replace(setting, "<Different/>"),
             ] {
                 assert!(
                     !metadata_source_input_equal(changed.as_bytes(), native.as_bytes()),

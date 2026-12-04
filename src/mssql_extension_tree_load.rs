@@ -130,7 +130,7 @@ pub(crate) fn compile_tree_edit_for_restructure(
             report.storage.opaque
         );
     }
-    compile_tree_edit_from_export(
+    let compiled = compile_tree_edit_from_export(
         input_dir,
         active,
         prefixes,
@@ -148,7 +148,16 @@ pub(crate) fn compile_tree_edit_for_restructure(
                 )),
             )
         },
-    )
+    );
+    if compiled.is_err() && base_export.keep_if_asked() {
+        return compiled.with_context(|| {
+            format!(
+                "active comparison source kept in {}",
+                base_export.0.display()
+            )
+        });
+    }
+    compiled
 }
 
 fn compile_tree_edit_from_export(
