@@ -742,6 +742,7 @@ mod tests {
             consumed_row_count: 1,
             identical_generation: Some(proof),
             help_services_guard_sql: "-- exact service preimages\n".into(),
+            role_security_post_guard: String::new(),
             help_service_rewrites: caches,
             ..Default::default()
         }

@@ -45,6 +45,8 @@ pub(super) struct BoundRegistryEdit {
     pub(super) removed_parts: usize,
     pub(super) palette_version_changed: bool,
     pub(super) role_lifecycle: bool,
+    pub(super) preserves_role_assignments: bool,
+    pub(super) role_security_post_guard: String,
     pub(super) resource_lifecycle: bool,
     pub(super) role_default_root: Option<String>,
     pub(super) optional_leaf_bodies: BTreeSet<String>,
@@ -737,7 +739,7 @@ fn append_retained_scope_guard(
     }
 }
 
-fn role_definition_mismatch(scope: &str, name: &str, columns: &[&str]) -> String {
+pub(super) fn role_definition_mismatch(scope: &str, name: &str, columns: &[&str]) -> String {
     let object = format!("OBJECT_ID(N'{scope}dbo.{name}',N'U')");
     let column_table = format!("{scope}sys.columns");
     let mut check = format!(
@@ -898,6 +900,8 @@ pub(super) fn plan(
             removed_parts: 0,
             palette_version_changed: false,
             role_lifecycle: false,
+            preserves_role_assignments: false,
+            role_security_post_guard: String::new(),
             resource_lifecycle: false,
             role_default_root: None,
             optional_leaf_bodies: BTreeSet::new(),
@@ -936,7 +940,7 @@ pub(super) fn plan(
     )?;
     if let Some(proof) = bound.as_mut().filter(|proof| proof.role_lifecycle) {
         let scope = format!("{db}.");
-        RoleSecurityCensus::read(|name, columns| {
+        let census = RoleSecurityCensus::read(|name, columns| {
             let mismatch = role_definition_mismatch(&scope, name, columns);
             ensure!(
                 super::scalar_i64(
@@ -950,9 +954,15 @@ pub(super) fn plan(
                 &format!("SELECT COUNT_BIG(*) FROM {scope}dbo.{name}"),
             )?)
             .map_err(Into::into)
-        })?
-        .require_empty()?;
-        append_role_security_guard(&mut proof.guard);
+        })?;
+        if proof.preserves_role_assignments {
+            let preservation = super::role_security::bind(client, database)?;
+            proof.guard.push_str(&preservation.before);
+            proof.role_security_post_guard = preservation.after;
+        } else {
+            census.require_empty()?;
+            append_role_security_guard(&mut proof.guard);
+        }
     }
     if let Some(proof) = bound
         .as_ref()
@@ -1140,6 +1150,9 @@ fn bind_with_registration(
     let role_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.role_lifecycle);
+    let preserves_role_assignments = optional_leaf
+        .as_ref()
+        .is_some_and(|leaf| leaf.role_lifecycle && leaf.proof.preserves_role_assignments());
     let resource_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.resource_lifecycle);
@@ -1312,6 +1325,8 @@ fn bind_with_registration(
             removed_parts: 0,
             palette_version_changed: false,
             role_lifecycle: false,
+            preserves_role_assignments: false,
+            role_security_post_guard: String::new(),
             resource_lifecycle: false,
             role_default_root: None,
             optional_leaf_bodies: BTreeSet::new(),
@@ -1390,6 +1405,8 @@ fn bind_with_registration(
             removed_parts,
             palette_version_changed: false,
             role_lifecycle: false,
+            preserves_role_assignments: false,
+            role_security_post_guard: String::new(),
             resource_lifecycle: !retained_owned_form_body,
             role_default_root: None,
             optional_leaf_bodies: proof
@@ -1463,6 +1480,8 @@ fn bind_with_registration(
             removed_parts,
             palette_version_changed: false,
             role_lifecycle: false,
+            preserves_role_assignments: false,
+            role_security_post_guard: String::new(),
             resource_lifecycle: true,
             role_default_root: None,
             optional_leaf_bodies: proof.new_bodies,
@@ -1626,6 +1645,8 @@ fn bind_with_registration(
         removed_parts,
         palette_version_changed: proof.palette_version_changed,
         role_lifecycle,
+        preserves_role_assignments,
+        role_security_post_guard: String::new(),
         resource_lifecycle,
         role_default_root,
         optional_leaf_bodies,
@@ -2131,6 +2152,7 @@ mod tests {
                 .unwrap()
                 .expect("retained Role Rights publication proof");
             assert!(proof.role_lifecycle && !proof.resource_lifecycle);
+            assert!(proof.preserves_role_assignments);
             assert!(proof.optional_leaf_bodies.contains(&body));
             assert!(proof.added_rows.is_empty() && proof.removed_rows.is_empty());
             assert!(proof.role_default_root.is_none());
@@ -2174,7 +2196,10 @@ mod tests {
                 .clone()
                 .with_structural_facts(&source, facts.clone().with_role_security(occupied))
                 .unwrap();
-            assert!(plan_change(&source, &occupied, &stamp).is_err());
+            let assigned = plan_change(&source, &occupied, &stamp).unwrap();
+            assert!(assigned.output().staged.is_empty() && assigned.created_tables().is_empty());
+            assert_eq!(assigned.output().published_schema, source.published_schema);
+            assert_eq!(assigned.output().schema_storage, source.schema_storage);
             let empty = RoleSecurityCensus::read(|_, _| Ok(0)).unwrap();
             let context = context
                 .with_structural_facts(&source, facts.with_role_security(empty))
@@ -3237,6 +3262,7 @@ mod tests {
                     .unwrap_or_else(|err| panic!("{profile:?} {from}->{to}: {err:#}"))
                     .expect("role projection");
                 assert!(proof.role_lifecycle);
+                assert!(!proof.preserves_role_assignments);
                 assert_eq!(proof.added_rows, added);
                 assert_eq!(
                     proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),

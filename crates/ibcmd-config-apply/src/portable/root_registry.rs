@@ -34,6 +34,34 @@ pub struct RootRegistryStageProjection {
     pub deleted_entries: Vec<(String, DeletedEntryKind)>,
 }
 
+impl RootRegistryStageProjection {
+    /// A retained Rights edit changes effective permissions but neither
+    /// Role identities nor stored user assignments. Other security
+    /// transitions retain their separate admission and recovery contract.
+    pub(crate) fn preserves_role_assignments(&self) -> bool {
+        let registry = &self.registry;
+        self.added_rows.is_empty()
+            && self.removed_rows.is_empty()
+            && !self.palette_version_changed
+            && registry.added.is_empty()
+            && registry.removed.is_empty()
+            && registry.default_roles.is_none()
+            && !registry.root_nonmembership_changed
+            && !registry.functional_option_order_changed
+            && !registry.modified.is_empty()
+            && registry.modified.iter().all(|change| {
+                matches!(
+                    change.before.service,
+                    RootLeafService::RoleSecurity { has_body: true }
+                ) && change.before == change.after
+                    && change.before_name == change.after_name
+                    && !change.descriptor_changed
+                    && !change.registry_header_changed
+                    && change.body_changed
+            })
+    }
+}
+
 /// Held backend verification of exact existing visibility/programmatic store definitions.
 /// The complete source fingerprint prevents using a census of another
 /// staged configuration or published allocation.

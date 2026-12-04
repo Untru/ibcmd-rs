@@ -1,4 +1,4 @@
-"""Own-only descriptive Role publication with real synthetic assigned users.
+"""Own-only Role publication with real synthetic assigned users.
 
 Use the exact installed Enterprise runtime only to provision users through
 the ordinary application API in a fresh, owned SQL database. Configuration
@@ -23,6 +23,9 @@ import uuid
 SPEC = importlib.util.spec_from_file_location('role_file', Path(__file__).with_name('own-retained-role-display-file.py'))
 FILE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(FILE)
+RUNTIME_SPEC = importlib.util.spec_from_file_location('role_runtime', Path(__file__).with_name('own-role-runtime-permissions-file.py'))
+RUNTIME = importlib.util.module_from_spec(RUNTIME_SPEC)
+RUNTIME_SPEC.loader.exec_module(RUNTIME)
 OWN, SQL, LAB = FILE.OWN, FILE.SQL, FILE.LAB
 require = SQL.require
 CLUSTERS = {'8.3.27.2214': (2545, 2541), '8.5.1.1529': (4545, 4541)}
@@ -54,6 +57,7 @@ class Case(OWN.OwnCase):
         # Created only for this synthetic infobase. Never recorded in a
         # receipt, source tree, environment variable or subprocess output.
         self.admin_secret = secrets.token_hex(24) + 'Az9!'
+        self.viewer_secret = secrets.token_hex(24) + 'Az9!'
         self.runtime_attempted = False
         self.salt = uuid.uuid4().hex
         self.rac = Path(f'C:/Program Files/1cv8/{profile}/bin/rac.exe').resolve(strict=True)
@@ -63,7 +67,8 @@ class Case(OWN.OwnCase):
         super().__init__(args, root, backend, (profile, 'assigned-role-' + mode, self.frozen.parent,
                                                self.frozen.parent, {'source': {}}, {'source': {}}, None))
         self.receipt.update(runtime_invocations=0, native_source_invocations=0,
-                            frozen_file_sha256=digest)
+                            frozen_file_sha256=digest, edit_kind=args.edit_kind,
+                            runtime_observations=[])
         self.record()
 
     def rac_call(self, label, *args, accepted=(0,)):
@@ -107,7 +112,7 @@ class Case(OWN.OwnCase):
         require(len(entries) == 1, 'exact configured runtime cluster unavailable')
         self.cluster = str(uuid.UUID(entries[0]['cluster']))
 
-    def provision(self):
+    def register_owned(self):
         self.bind_cluster()
         require(self.locate('registration-absent') is None, 'owned runtime name already registered')
         db = self.own_db
@@ -130,12 +135,18 @@ class Case(OWN.OwnCase):
         require(len(matches) == 1, 'runtime registration target differs')
         self.receipt['verified_registration'] = True
         self.record()
+
+    def provision(self):
+        self.register_owned()
+        db = self.own_db
         log = self.temp / 'assigned-role-runtime.log'
         self.runtime_attempted = True
+        parameter = ('Provision:' + self.admin_secret + ':' + self.viewer_secret
+                     if self.args.edit_kind == 'rights-revoke' else self.admin_secret)
         try:
             result = subprocess.run([str(self.runtime), 'ENTERPRISE', '/S',
                                      f'localhost:{self.agent_port}\\{db.name}', '/DisableStartupMessages',
-                                     '/DisableStartupDialogs', '/Out', str(log), '/C', self.admin_secret],
+                                     '/DisableStartupDialogs', '/Out', str(log), '/C', parameter],
                                     env=self.env, cwd=self.temp, capture_output=True, timeout=150,
                                     startupinfo=startup(), creationflags=subprocess.CREATE_NO_WINDOW)
         except (subprocess.TimeoutExpired, OSError):
@@ -147,6 +158,31 @@ class Case(OWN.OwnCase):
         self.record()
         require(ok, 'synthetic runtime user provisioning refused')
         self.unregister()
+
+    def verify_viewer(self, label, expected):
+        self.register_owned()
+        db = self.own_db
+        log = self.temp / (label + '-runtime.log')
+        try:
+            try:
+                result = subprocess.run([str(self.runtime), 'ENTERPRISE', '/S',
+                                         f'localhost:{self.agent_port}\\{db.name}', '/DisableStartupMessages',
+                                         '/DisableStartupDialogs', '/Out', str(log), '/C', 'VerifyViewerRights',
+                                         '/N', 'ProbeReader', '/P', self.viewer_secret], env=self.env, cwd=self.temp,
+                                        capture_output=True, timeout=150, startupinfo=startup(),
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+            except (subprocess.TimeoutExpired, OSError):
+                raise RuntimeError(label + ' synthetic viewer did not complete') from None
+            self.receipt['runtime_invocations'] += 1
+            observed = log.read_bytes().decode('utf-8-sig', 'replace').strip() if log.is_file() else ''
+            marker = observed if observed in (RUNTIME.ALLOW_MARKER, RUNTIME.DENY_MARKER) else 'unexpected-or-missing'
+            self.receipt['runtime_observations'].append({'label': label, 'exit': result.returncode,
+                                                        'marker': marker, 'expected': expected,
+                                                        'matches': result.returncode == 0 and marker == expected})
+            self.record()
+            require(marker == expected and result.returncode == 0, label + ' effective permission differs')
+        finally:
+            self.unregister()
 
     def unregister(self):
         if not self.registration_attempted:
@@ -260,9 +296,26 @@ class Case(OWN.OwnCase):
             for old, new in replacements:
                 data = SQL.fixture.replace_bytes_once(data, old.encode('utf-8'), new.encode('utf-8'))
             path.write_bytes(data)
-        change(app, [('CovHandlers.ПроверитьНазначенияРолей()',
-                      'CovHandlers.ПроверитьНазначенияРолей(ПараметрЗапуска)')])
-        change(module, [
+        rights = self.args.edit_kind == 'rights-revoke'
+        if rights:
+            RUNTIME.write_generated_module(app, RUNTIME.APP)
+            combined = RUNTIME.MODULE.replace(
+                'Функция ПроверитьНазначенияРолей(ПарольЧитателя) Экспорт',
+                'Функция ПроверитьНазначенияРолей(ПараметрПаролей) Экспорт\n'
+                '\tПароли = СтрРазделить(ПараметрПаролей, ":");\n'
+                '\tЕсли Пароли.Количество() <> 2 Тогда\n'
+                '\t\tВызватьИсключение "Unexpected fixture setup";\n'
+                '\tКонецЕсли;\n\n'
+                '\tПарольАдминистратора = Пароли[0];\n'
+                '\tПарольЧитателя = Пароли[1];\n')
+            combined = combined.replace('\tПарольАдминистратора = Строка(Новый УникальныйИдентификатор()) + "Az9!";\n', '')
+            require('ПараметрПаролей' in combined and 'ПарольАдминистратора = Пароли[0]' in combined,
+                    'synthetic runtime module shape differs')
+            RUNTIME.write_generated_module(module, combined)
+        else:
+            change(app, [('CovHandlers.ПроверитьНазначенияРолей()',
+                          'CovHandlers.ПроверитьНазначенияРолей(ПараметрЗапуска)')])
+            change(module, [
             ('Функция ПроверитьНазначенияРолей() Экспорт',
              'Функция ПроверитьНазначенияРолей(ПарольАдминистратора) Экспорт'),
             ('СоздатьТестовогоПользователя("ProbeAdministrator", Метаданные.Роли.ProbeOperator);',
@@ -273,22 +326,30 @@ class Case(OWN.OwnCase):
              'Процедура СоздатьТестовогоПользователя(Имя, Роль, Пароль)'),
             ('Пользователь.Пароль = Строка(Новый УникальныйИдентификатор()) + "Az9!";',
              'Пользователь.Пароль = Пароль;'),
-        ])
+            ])
         db = self.own_db
         self.create(db)
         self.config('sql-create', db, 'create', '--create-database', '--locale=en_US')
         self.import_source('initial-import', baseline)
         self.config('initial-apply', db, 'config', 'apply', '--dynamic=disable', '--force')
         self.provision()
+        if rights:
+            self.verify_viewer('initial', RUNTIME.ALLOW_MARKER)
         original = self.run / 'original-export'; self.export('own-baseline-export', original)
         require(FILE.source(original) == FILE.source(baseline), 'own SQL baseline source differs')
         before = self.private_capture('assigned-baseline')
         require(before[1]['v8users'][0] >= 2, 'runtime did not create assigned users')
         edit = self.run / 'edited'; shutil.copytree(original, edit)
-        role = edit / FILE.ROLE
-        role.write_bytes(SQL.fixture.replace_bytes_once(role.read_bytes(), b'<Comment/>', b'<Comment>Retained role metadata control</Comment>'))
+        role = edit / (FILE.RIGHTS if rights else FILE.ROLE)
+        allowed = role.read_bytes()
+        if rights:
+            role.write_bytes(FILE.revoke_synthetic_catalog_rights(allowed))
+        else:
+            role.write_bytes(SQL.fixture.replace_bytes_once(allowed, b'<Comment/>', b'<Comment>Retained role metadata control</Comment>'))
         self.receipt['directions'] = []
+        prior = original
         for direction, selected in (('forward', edit), ('inverse', original)):
+            before = self.private_capture(direction + '-before') if rights else before
             self.import_source(direction + '-import', selected)
             staged = self.private_capture(direction + '-staged')
             require(self.unchanged_nonservice(before, staged), 'source staging changed user/application state')
@@ -300,13 +361,24 @@ class Case(OWN.OwnCase):
             require(self.unchanged_nonservice(before, applied) and applied[1]['configsave'][0] == 0,
                     'Role apply changed user/application data or retained stage')
             output = self.run / (direction + '-export'); self.export(direction + '-export', output)
-            require(FILE.source(selected) == FILE.source(output), 'Role source roundtrip differs')
-            metadata = FILE.metadata_replay(original, output, self.profile)
+            expected, actual = FILE.source(selected), FILE.source(output)
+            if rights and direction == 'forward':
+                canonical = FILE.expected_canonical_revocation(allowed)
+                require((output / FILE.RIGHTS).read_bytes() == canonical and
+                        {k: v for k, v in expected.items() if k != FILE.RIGHTS} ==
+                        {k: v for k, v in actual.items() if k != FILE.RIGHTS}, 'canonical retained Rights differs')
+            else:
+                require(expected == actual, 'Role source roundtrip differs')
+            metadata = FILE.metadata_replay(prior, output, self.profile,
+                                            'Role.ProbeViewer.Rights' if rights else 'Role.ProbeViewer')
             self.config(direction + '-repeat', db, 'config', 'apply', '--dynamic=disable', '--force')
             require(applied == self.private_capture(direction + '-repeated'), 'no-stage repeat changed database')
+            if rights:
+                self.verify_viewer(direction, RUNTIME.DENY_MARKER if direction == 'forward' else RUNTIME.ALLOW_MARKER)
             self.receipt['directions'].append({'direction': direction, 'source_exact': True,
                 'metadata': metadata, 'nonservice_exact': True, 'repeat_exact': True})
             self.record()
+            prior = output
         require(SQL.fixture.sha(self.frozen) == self.frozen_sha, 'immutable File control changed')
         self.receipt['success'] = True
         self.record()
@@ -320,6 +392,7 @@ def main():
     parser.add_argument('--backend', choices=('mssql', 'postgres', 'all'), default='all')
     parser.add_argument('--profile', action='append', choices=tuple(CLUSTERS))
     parser.add_argument('--mode', action='append', choices=('isolated', 'distributed'))
+    parser.add_argument('--edit-kind', choices=('description', 'rights-revoke'), default='description')
     parser.add_argument('--sqlcmd', type=Path, default=shutil.which('sqlcmd'))
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
@@ -362,7 +435,7 @@ def main():
             try:
                 case.run_case()
             except Exception as error:
-                case.receipt.update(success=False, error=str(error).replace(case.admin_secret, '<redacted>')); case.record()
+                case.receipt.update(success=False, error=str(error).replace(case.admin_secret, '<redacted>').replace(case.viewer_secret, '<redacted>')); case.record()
             finally:
                 case.cleanup()
             entry = {'profile': control[0], 'mode': control[1], 'backend': backend,

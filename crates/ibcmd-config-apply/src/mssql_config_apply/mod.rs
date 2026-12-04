@@ -44,6 +44,7 @@ pub mod recovery;
 pub mod registrations;
 pub mod removals;
 pub mod repair;
+mod role_security;
 mod same_generation;
 mod scheduled_jobs;
 pub mod si;
@@ -2355,6 +2356,10 @@ pub fn plan_with_gate(
         clear_params_marker: marker_decision.clear,
         params_marker_guard_sql: marker_decision.guard_sql,
         help_services_guard_sql: help.guard,
+        role_security_post_guard: registry_leaf
+            .as_ref()
+            .map(|proof| proof.role_security_post_guard.clone())
+            .unwrap_or_default(),
         scheduled_jobs: registry_leaf
             .as_ref()
             .and_then(|proof| proof.scheduled_jobs.clone()),

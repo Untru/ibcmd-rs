@@ -202,6 +202,9 @@ pub fn plan_change(
     let role_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.role_lifecycle);
+    let preserves_role_assignments = optional_leaf
+        .as_ref()
+        .is_some_and(|leaf| leaf.role_lifecycle && leaf.proof.preserves_role_assignments());
     if let Some(leaf) = &optional_leaf
         && !leaf.proof.registry.functional_option_stores.is_empty()
     {
@@ -361,7 +364,11 @@ pub fn plan_change(
             .as_ref()
             .context("root leaf needs genuine locked backend facts")?;
         if role_lifecycle {
-            facts.require_role_lifecycle_scope(source, &context.publication_binding)?;
+            facts.require_role_lifecycle_scope(
+                source,
+                &context.publication_binding,
+                preserves_role_assignments,
+            )?;
         } else {
             facts.require_retained_root_leaf_scope(source, &context.publication_binding)?;
         }

@@ -102,12 +102,19 @@ impl StructuralFacts {
         &self,
         source: &ConfigurationSnapshot,
         binding: &str,
+        preserves_assignments: bool,
     ) -> Result<()> {
         self.require_empty_extension_scope(source, binding, "existing Role lifecycle")?;
-        self.role_security
+        let security = self
+            .role_security
             .as_ref()
-            .context("Role lifecycle lacks a locked complete user-security census")?
-            .require_empty()
+            .context("Role lifecycle lacks a locked complete user-security census")?;
+        // The File writer's held full-generation snapshot and the PostgreSQL
+        // preservation inventory independently keep these relations intact.
+        if !preserves_assignments {
+            security.require_empty()?;
+        }
+        Ok(())
     }
     pub(super) fn require_source(
         &self,

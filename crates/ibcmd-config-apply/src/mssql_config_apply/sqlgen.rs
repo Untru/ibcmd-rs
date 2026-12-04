@@ -296,6 +296,7 @@ pub struct ScriptInputs {
     /// the bound descriptor planner, under the transaction's table locks.
     pub params_marker_guard_sql: String,
     pub(crate) help_services_guard_sql: String,
+    pub(crate) role_security_post_guard: String,
     pub(crate) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
     pub(crate) enum_order: Option<super::enum_order::BoundRuntime>,
     pub(crate) retained_registration: Option<super::empty_registration::BoundTransition>,
@@ -911,6 +912,7 @@ fn render_apply_script_mode(input: &ScriptInputs, leave_open: bool) -> Result<St
     if let Some(proof) = &input.identical_generation {
         sql.push_str(&proof.postcondition_sql());
     }
+    sql.push_str(&input.role_security_post_guard);
 
     if input.rehearse {
         writeln!(sql, "ROLLBACK TRANSACTION;").unwrap();
@@ -1480,6 +1482,7 @@ mod tests {
             clear_params_marker: true,
             params_marker_guard_sql: String::new(),
             help_services_guard_sql: String::new(),
+            role_security_post_guard: String::new(),
             scheduled_jobs: None,
             enum_order: None,
             retained_registration: None,
@@ -1507,6 +1510,27 @@ mod tests {
             removed: Fingerprint::default(),
             structure_sql: None,
         }
+    }
+
+    #[test]
+    fn role_preservation_checks_surround_publication_in_one_transaction() {
+        let mut input = inputs();
+        input.help_services_guard_sql = "-- held Role security preimage\n".into();
+        input.role_security_post_guard = "-- held Role security postimage\n".into();
+        let sql = render_apply_script(&input).unwrap();
+        let begin = sql.find("BEGIN TRANSACTION;").unwrap();
+        let before = sql.find("-- held Role security preimage").unwrap();
+        let publication = sql.find("INSERT dbo.Config").unwrap();
+        let cleanup = sql.find("DELETE FROM dbo.ConfigSave;").unwrap();
+        let after = sql.find("-- held Role security postimage").unwrap();
+        let commit = sql.find("COMMIT TRANSACTION;").unwrap();
+        assert!(
+            begin < before
+                && before < publication
+                && publication < cleanup
+                && cleanup < after
+                && after < commit
+        );
     }
 
     #[test]
