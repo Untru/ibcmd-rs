@@ -590,6 +590,30 @@ publishing changes atomically with the service epoch.
 - **THEN** it SHALL refuse before mutating the active configuration, stage or service rows
 - **AND** membership, Location migration, dynamic publication and other mixed transitions SHALL require their own typed proof, not an implicit Content-only admission.
 
+### Requirement: Reconcile FunctionalOption membership and unchanged Boolean stores
+
+The ordinary exclusive publication engine SHALL prove every affected option's
+prior and effective Location against the closed metadata graph, existing
+DBNames allocation, published schema and locked physical Boolean store
+definition when admitting added/removed options or changed Location slots.
+The transition SHALL preserve every other retained field except an exactly
+admitted Content change, all existing application relations and values, and
+all unrelated service rows. It SHALL NOT copy, reset or migrate the Boolean
+store data merely because an option changes Location.
+
+#### Scenario: Add/remove options or change their Location
+
+- **GIVEN** applied metadata with exact existing Boolean Constant or InformationRegister resource definitions and complete physical and service preimages
+- **WHEN** a closed stage changes option membership or a retained option's Location, optionally with an admitted Content change
+- **THEN** the engine SHALL verify old/effective store identities and exact physical definitions, publish the option descriptor, SI and complete inverse cache atomically, and preserve every existing application value and unrelated record
+- **AND** inverse and no-stage repeat SHALL be proved on all three backends and both exact platform profiles.
+
+#### Scenario: A store or removed option is not completely bound
+
+- **GIVEN** a stale removed-option reference, changed/non-Boolean store, inconsistent allocation, absent/wrong physical table, cache drift or an unrelated unclassified property change
+- **WHEN** membership or Location publication is attempted
+- **THEN** the engine SHALL refuse before mutation and SHALL NOT relax the Content-only, registration, extension or transaction guards.
+
 ### Requirement: Reconcile existing ScheduledJob definitions and runtime instances
 
 The autonomous configuration publication engine SHALL bind the complete

@@ -511,6 +511,12 @@ and `verify-change` / `review-change` to each integrated increment.
   backend routes and both exact platform profiles. Preserve all other
   fields/data/services and prove drift/stale/unbound refusal, inverse and
   repeat. [Design](design-retained-functional-option-content.md).
+- [ ] 6-fo-store. Existing FunctionalOption membership and Location changes
+  with held, exact Boolean Constant/InformationRegister-resource location
+  proof; preserve all store rows and physical definitions, reconcile first/
+  last inverse-cache membership, reject stale references and unsafe drift;
+  prove own-only lifecycle across File/PostgreSQL/MSSQL on both profiles.
+  [Design](design-functional-option-membership-location.md).
 - [ ] 9a. Run affected tests, staged corpus/policy guards and required CI;
   obtain independent review and audit the full objective against the
   manifests from 8a before closing any parent task or #817.
