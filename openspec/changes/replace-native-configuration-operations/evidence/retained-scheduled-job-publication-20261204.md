@@ -239,3 +239,14 @@ it initializes the pre-created transport database without permitting default
 server data/log placement. Reviewed custody creates and inspects both MSSQL
 files under the exact owned F-volume directory. This is required when the
 instance's default D-volume is below the reserve.
+
+The clean sealed `5dfef3723549f0d1cbda7c52d69c1f40a5907917`
+candidate (binary SHA-256
+`70c8219e0ad992806d6fca4245e77937747ee6d5bc9b4f925220b8be2c933491`)
+passed both own File regressions in 106.11 seconds (CF and XML, each on
+8.3.27.2214 and 8.5.1.1529). Each route executed the original enabled
+predefined seed lifecycle and the new measured disabled paired seed;
+the enabled ordinary instance remained byte-identical throughout. Three
+malformed runtime preimages and the then-unadmitted isolated Use edit were
+refused with an unchanged complete staged 1CD. Own export reported the
+effective disabled definition and no-stage repeat was byte-identical.
