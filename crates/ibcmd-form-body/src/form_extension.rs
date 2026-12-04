@@ -191,11 +191,8 @@ pub fn form_event_call_types(text: &str) -> EventCallTypes {
 pub struct FormAdoption {
     /// The call type of every event handler of the form.
     pub call_types: EventCallTypes,
-    /// The call type of every command handler: `Before` on the adopted form
-    /// (the six commands of an extension's common form in the БСП 8.3.27
-    /// ServiceDesk all say so; where the command record keeps a code for an
-    /// interceptor that would say otherwise is not on record), none on its
-    /// base form, whose commands are not on record either way.
+    /// Default for command handlers on the adopted form. A primary action's
+    /// stored `ChangeAndValidate` binding takes precedence over `Before`.
     pub command_call_type: Option<&'static str>,
     /// The base form the extension adopted, written.
     pub base_form: Option<FormBaseForm>,
@@ -222,7 +219,13 @@ impl FormAdoption {
         }
         self.mark_items(child_items);
         for command in commands {
-            command.call_type = self.command_call_type;
+            command.call_type = self.command_call_type.map(|default| {
+                if command.primary_action_change_and_validate {
+                    CALL_TYPES[usize::from(CHANGE_AND_VALIDATE)]
+                } else {
+                    default
+                }
+            });
         }
     }
 
