@@ -24,7 +24,7 @@ parser.add_argument('--binary-sha256', required=True)
 parser.add_argument('--reader', type=Path, required=True)
 parser.add_argument('--reader-sha256', required=True)
 parser.add_argument('--execute', action='store_true', help='write disposable own File copies; default validates frozen inputs only')
-parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','pictures','modules','all'), default='retained',
+parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','pictures','modules','report-schemas','all'), default='retained',
                     help='select retained descriptor edits, isolated membership cohorts, Role, Style, CommonTemplate, CommonPicture or CommonModule controls')
 parser.add_argument('--controls', type=Path, help='immutable first-state controls for the selected family')
 parser.add_argument('--role-free-from-valid', action='store_true',
@@ -56,6 +56,11 @@ picture_assets = frozenset(f'CommonPictures/{name}/Ext/{asset}' for name in pict
 module_name='CovHandlers'
 module_descriptor=f'CommonModules/{module_name}.xml'
 module_body=f'CommonModules/{module_name}/Ext/Module.bsl'
+report_paths=frozenset(('Reports/CovTemplate.xml','Reports/CovTemplate/Templates/MainSchema.xml','Reports/CovTemplate/Templates/MainSchema/Ext/Template.xml'))
+report_controls={
+    '8.3.27.2214':(('initial-nonpersistent-plain-8b5ab8d921','f0dcf99cc833aae45978f73838d261b0446a8d20d0807ba17c35d7499aac2a97'),('initial-nonpersistent-composition-schema-b03ecbcf12','87fc3011a883eca4cd87a32b4923fbc6a2461c3e4043b8b20dfdc55348461a82')),
+    '8.5.1.1529':(('initial-nonpersistent-plain-95d1003404','86fb8392a9bc406863675d7660075f80d785f3cb8d938d3c28ca8329161baff8'),('initial-nonpersistent-composition-schema-db6dfcd12d','7a1252d99fbfc62e3a85b34140811a9c39176a0f16c900cfd12d40c417df8951')),
+}
 env = dict(os.environ, PATH='')
 for key in list(env):
     if key.upper().startswith(('IBCMD_', 'V8', 'ONEC', 'JAVA_', 'JDK_', 'EDT_')):
@@ -78,6 +83,14 @@ def registry_plain(snapshot):
     decoder=zlib.decompressobj(-15)
     plain=decoder.decompress(encoded)+decoder.flush()
     assert decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail, 'registry does not contain exactly one complete raw-DEFLATE stream'
+    return plain
+
+def help_props_plain(snapshot):
+    parts=sorted((r for r in snapshot['services']['PARAMS'] if r['name'].lower()=='c4629235-4823-4320-b8b5-1d08f4c6d612.si'),key=lambda row:row['part'])
+    assert parts
+    decoder=zlib.decompressobj(-15)
+    plain=decoder.decompress(bytes.fromhex(''.join(p['hex'] for p in parts)))+decoder.flush()
+    assert decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail
     return plain
 
 def tree(root):
@@ -295,6 +308,38 @@ def prepare_module_edit(case,initial,source):
     return expected,sorted(changed)
 
 
+def report_schema_plans(controls):
+    assert controls.resolve(strict=True)==lab
+    for profile, entries in report_controls.items():
+        pair=[]
+        for (folder,digest), mode in zip(entries,('plain','composition-schema')):
+            path=lab/folder
+            manifest=path/'manifest.json'
+            assert native.sha(manifest)==digest
+            pair.append(native.control(path,json.loads(manifest.read_bytes()),profile,mode))
+        (plain,a),(composed,b)=pair
+        assert changed_paths(a['source'],b['source'])==report_paths
+        yield profile,'add-report-schema',plain,composed,a,b,None
+        yield profile,'remove-report-schema',composed,plain,b,a,None
+
+
+def prepare_report_schema_edit(initial,donor,source):
+    shutil.copytree(initial,source)
+    baseline=tree(initial)
+    for relative in sorted(report_paths):
+        edit,reference=source/relative,donor/relative
+        assert edit.resolve().is_relative_to(source.resolve())
+        if reference.is_file():
+            edit.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(reference,edit)
+        else:
+            assert edit.is_file()
+            edit.unlink()
+    expected=tree(source)
+    assert changed_paths(baseline,expected)==report_paths
+    return expected,sorted(report_paths)
+
+
 if args.matrix=='roles':
     if not args.controls:
         parser.error('--controls is required for the Role matrix')
@@ -320,6 +365,10 @@ elif args.matrix=='modules':
     if not args.controls or args.role_free_from_valid:
         parser.error('modules requires --controls and does not accept --role-free-from-valid')
     plans=list(module_plans(args.controls))
+elif args.matrix=='report-schemas':
+    if not args.controls or args.role_free_from_valid:
+        parser.error('report-schemas requires the frozen lab root as --controls')
+    plans=list(report_schema_plans(args.controls))
 else:
     if args.role_free_from_valid:
         parser.error('--role-free-from-valid requires --matrix roles')
@@ -405,7 +454,20 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             template_case=args.matrix=='templates'
             picture_case=args.matrix=='pictures'
             module_case=args.matrix=='modules'
-            if module_case:
+            report_case=args.matrix=='report-schemas'
+            if report_case:
+                donor_db=root/'donor-base'
+                donor_db.mkdir()
+                shutil.copyfile(target/'applied.1CD',donor_db/'1Cv8.1CD')
+                assert native.sha(donor_db/'1Cv8.1CD')==target_entry['applied_sha256']
+                donor_source=root/'donor-source'
+                call('export-donor',[binary,'infobase','config','export',f'--platform={profile}',f'--db-path={donor_db}',f'--data={root/"donor-data"}',donor_source])
+                expected,changed=prepare_report_schema_edit(initial_source,donor_source,source)
+                row['changed_source_paths']=changed
+                row['donor_export_sha256']=hashlib.sha256(json.dumps(tree(donor_source),sort_keys=True).encode()).hexdigest()
+                row['baseline_native_available']=False
+                assert native.sha(donor_db/'1Cv8.1CD')==target_entry['applied_sha256']
+            elif module_case:
                 expected,changed=prepare_module_edit(case,initial_source,source)
                 row['changed_source_paths']=changed
                 native_export=old/'native-export'
@@ -464,10 +526,15 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 raise
             after=snapshot('after')
             row['data_and_schema_exact']=tables(before)==tables(after)
-            changed_membership=membership or ((style_case or picture_case or module_case) and 'Configuration.xml' in changed)
+            changed_membership=membership or report_case or ((style_case or picture_case or module_case) and 'Configuration.xml' in changed)
             registry_check='registry_transition' if changed_membership else 'registry_exact'
             row[registry_check]=registry_plain(before)!=registry_plain(after) if changed_membership else registry_bytes(before)==registry_bytes(after)
             row['stage_empty']=not after['services']['CONFIGSAVE']
+            if report_case:
+                oracle=json.loads((target/'applied-rows.json').read_bytes())
+                row['native_forward_registry_plain_exact']=registry_plain(after)==registry_plain(oracle)
+                row['native_forward_help_plain_exact']=help_props_plain(after)==help_props_plain(oracle)
+                row['native_forward_data_schema_exact']=tables(after)==tables(oracle)
             config('export',root/'readback')
             actual=tree(root/'readback')
             row['xml_exact']=actual==expected
@@ -482,13 +549,15 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             config('apply','--force','--dynamic=disable')
             row['repeat_exact']=native.sha(db)==applied_image
             required=['data_and_schema_exact',registry_check,'stage_empty','xml_exact','repeat_exact']
+            if report_case:
+                required.extend(['native_forward_registry_plain_exact','native_forward_help_plain_exact','native_forward_data_schema_exact'])
             if role_case:
                 # The authored controls are not canonical native exports.
                 # Record byte differences and separately compare semantics.
                 required=['data_and_schema_exact','semantic_export_equal','stage_empty','repeat_exact']
             elif style_case:
                 required=['data_and_schema_exact',registry_check,'semantic_export_equal','stage_empty','repeat_exact']
-            if membership or role_case or style_case or template_case or picture_case or module_case:
+            if membership or role_case or style_case or template_case or picture_case or module_case or report_case:
                 config('import',initial_source)
                 config('apply','--force','--dynamic=disable')
                 reverse=snapshot('reverse')
@@ -510,8 +579,11 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 config('apply','--force','--dynamic=disable')
                 row['reverse_repeat_exact']=native.sha(db)==reverse_image
                 required.extend(['reverse_data_schema_exact','reverse_registry_exact','reverse_stage_empty','reverse_xml_exact','reverse_repeat_exact'])
+                if report_case:
+                    row['reverse_help_plain_exact']=help_props_plain(reverse)==help_props_plain(before)
+                    required.append('reverse_help_plain_exact')
             row['strict_pass']=all(row[name] for name in required)
-            if membership or role_case or style_case or template_case or picture_case or module_case:
+            if membership or role_case or style_case or template_case or picture_case or module_case or report_case:
                 row['logical_pass']=all(row[name] for name in required if name!='reverse_registry_exact') and row['reverse_registry_plain_exact']
                 row['native_source_complete']=row['strict_pass'] and row.get('baseline_native_equal',False)
         except Exception as e:
@@ -519,6 +591,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             row['error']=str(e)
         finally:
             assert native.sha(old/'applied.1CD')==old_entry['applied_sha256']
+            assert native.sha(target/'applied.1CD')==target_entry['applied_sha256']
             assert native.tree(old/'source')==old_entry['source'] and native.tree(target/'source')==target_entry['source']
             if donor is not None:
                 folder,entry=donor
