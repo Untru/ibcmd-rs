@@ -52,12 +52,13 @@ use ibcmd_form_schema::{
     FormControlBorderSchema, FormControlBorderStyle, FormFieldGroupHorizontalAlign,
     FormFieldSchema, FormFieldVerticalAlign, FormFixingInTable,
     FormInputFieldExtendedOptionSlot as InputFieldSlot, FormPictureDecorationSchema,
-    FormRootVerticalAlign, FormRootVerticalAlignSchema, FormTableCurrentRowUse,
-    FormTableHorizontalScrollBar, FormTableInitialListView, FormTablePropertyBagKey as TableBagKey,
-    FormTableSchema, FormTableSearchOnInput, FormTooltipRepresentation,
-    FormWarningOnEditRepresentation, encode_form_table_command_bar_location,
-    form_text_document_context_menu_child_is_valid, form_tooltip_representation_schema,
-    form_tooltip_representation_supports_xml_tag, normalize_form_table_command_bar_location_xml,
+    FormRootItemReferenceSchema, FormRootPropertyBagSchema, FormRootVerticalAlign,
+    FormRootVerticalAlignSchema, FormTableCurrentRowUse, FormTableHorizontalScrollBar,
+    FormTableInitialListView, FormTablePropertyBagKey as TableBagKey, FormTableSchema,
+    FormTableSearchOnInput, FormTooltipRepresentation, FormWarningOnEditRepresentation,
+    encode_form_table_command_bar_location, form_text_document_context_menu_child_is_valid,
+    form_tooltip_representation_schema, form_tooltip_representation_supports_xml_tag,
+    normalize_form_table_command_bar_location_xml,
 };
 use ibcmd_schema::form_source_defaults::{FormBinaryDataQualifier, FormBinaryDataType};
 use ibcmd_schema::{
@@ -1464,34 +1465,41 @@ fn native_dynamic_list_references(
     }
     // (is a <UseAlways> field, the path)
     let mut out = Vec::new();
-    let mut push = |text: &str, use_always: bool, tables: &[String]| {
+    let mut current_row = Vec::new();
+    let mut push = |text: &str, tables: &[String]| {
         if let Some(path) = parse_list_path(text, list, tables) {
-            out.push((use_always, path));
+            // A control's CurrentData reads a row through its table. The
+            // native writer enumerates the list's own bindings first.
+            if document_order && path.via_current_row {
+                current_row.push((false, path));
+            } else {
+                out.push((false, path));
+            }
         }
     };
     for item in &all {
         if let Some(path) = item.data_path.as_deref() {
-            push(path, false, &tables);
+            push(path, &tables);
         }
         if let Some(path) = item.title_data_path.as_deref() {
-            push(path, false, &tables);
+            push(path, &tables);
         }
         for name in ["FooterDataPath", "HeaderDataPath"] {
             if let Some(path) = item.scalars.get(name) {
-                push(path, false, &tables);
+                push(path, &tables);
             }
         }
         if item.tag == "Table"
             && item.data_path.as_deref() == Some(list)
             && let Some(path) = item.scalars.get("RowPictureDataPath")
         {
-            push(path, false, &tables);
+            push(path, &tables);
         }
         for link in &item.choice_parameter_links {
-            push(&link.data_path, false, &tables);
+            push(&link.data_path, &tables);
         }
         if let Some((path, _)) = &item.type_link {
-            push(path, false, &tables);
+            push(path, &tables);
         }
     }
     // The form's conditional appearance: every leaf text that is a path.
@@ -1507,19 +1515,19 @@ fn native_dynamic_list_references(
             };
             let text = after[..end].trim();
             if !text.is_empty() && after[end..].starts_with("</") {
-                push(text, false, &tables);
+                push(text, &tables);
             }
             rest = &after[end..];
         }
     }
     for item in &properties.command_interface_items {
         if let Some(path) = item.attribute.as_deref() {
-            push(path, false, &tables);
+            push(path, &tables);
         }
     }
     for attribute in &properties.attributes {
         for block in &attribute.additional_columns {
-            push(&block.table, false, &tables);
+            push(&block.table, &tables);
         }
     }
     if let Some(attribute) = properties
@@ -1547,6 +1555,7 @@ fn native_dynamic_list_references(
             out.push((true, path));
         }
     }
+    out.extend(current_row);
     out
 }
 
@@ -3094,10 +3103,59 @@ fn format_native_table_record(
 /// Keys 25 and 26 are constants that only 829 of 2 207 object forms carry,
 /// and no property says which. They are omitted, which is what the majority
 /// of the corpus does and what the export reads back either way.
+#[derive(Clone, Copy, Default)]
+struct RootPatchDefaults {
+    empty_group_list: bool,
+    catalog_storage_defaults: bool,
+}
+
+impl RootPatchDefaults {
+    fn from_base(blob: &[u8]) -> Option<Self> {
+        let body = parse_form_body_blob(blob).ok()?;
+        let fields = scan_braced_fields(&body.layout, 0).ok()?;
+        let at = |index: usize| {
+            fields
+                .get(index)
+                .map(|range| body.layout[range.clone()].trim())
+        };
+        let discriminator = fields
+            .first()
+            .map(|range| body.layout[range.clone()].trim());
+        let group = FormRootItemReferenceSchema::from_raw_layout(
+            discriminator,
+            FormRootItemReferenceSchema::GROUP_LIST_KEY,
+        )?;
+        let bag = FormRootPropertyBagSchema::from_raw_layout(
+            at(FormRootPropertyBagSchema::COUNT_SLOT),
+            fields.len(),
+        )?;
+        let mut values = BTreeMap::new();
+        for index in 0..bag.entry_count() {
+            let slot = bag.key_slot(index);
+            let key = at(slot)?;
+            key.parse::<usize>().ok()?;
+            if values.insert(key, at(slot + 1)?).is_some() {
+                return None;
+            }
+        }
+        Some(Self {
+            empty_group_list: values.get(group.property_bag_key()) == Some(&EMPTY_GROUP_LIST),
+            catalog_storage_defaults: CATALOG_STORAGE_DEFAULTS
+                .iter()
+                .all(|(key, value)| values.get(key) == Some(value)),
+        })
+    }
+}
+
+const EMPTY_GROUP_LIST: &str = "{\"N\",0}";
+const CATALOG_STORAGE_DEFAULTS: &[(&str, &str)] =
+    &[("24", "{\"B\",0}"), ("25", "{\"U\"}"), ("26", "{\"B\",1}")];
+
 fn native_root_property_bag(
     properties: &FormXmlBodyProperties,
     items: &BTreeMap<String, NativeItemTarget>,
     main_attribute_class: &str,
+    defaults: RootPatchDefaults,
 ) -> Result<Vec<(&'static str, String)>> {
     // The id of the item a property names, 0 when it names none -- the same
     // shape the table bag's `<UserSettingsGroup>` carries.
@@ -3141,6 +3199,11 @@ fn native_root_property_bag(
         "cfg:DynamicList" => {
             if let Some(group) = properties.group_list.as_deref() {
                 bag.push(("1", format!("{{\"N\",{}}}", item_id(Some(group))?)));
+            } else if defaults.empty_group_list {
+                bag.push((
+                    FormRootItemReferenceSchema::GROUP_LIST_KEY,
+                    EMPTY_GROUP_LIST.to_owned(),
+                ));
             }
         }
         "cfg:DocumentObject" => {
@@ -3186,10 +3249,14 @@ fn native_root_property_bag(
                     format!("{{\"#\",{FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID},{code}}}"),
                 ));
             }
-            if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT {
-                bag.push(("24", "{\"B\",0}".to_string()));
-                bag.push(("25", "{\"U\"}".to_string()));
-                bag.push(("26", "{\"B\",1}".to_string()));
+            if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT
+                || defaults.catalog_storage_defaults
+            {
+                bag.extend(
+                    CATALOG_STORAGE_DEFAULTS
+                        .iter()
+                        .map(|(key, value)| (*key, (*value).to_owned())),
+                );
             }
         }
         "cfg:TaskObject"
@@ -6437,6 +6504,7 @@ fn format_native_form_body(
     module_text: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
+    defaults: RootPatchDefaults,
 ) -> Result<String> {
     let blockers = native_form_body_blockers(properties);
     if !blockers.is_empty() {
@@ -6703,7 +6771,7 @@ fn format_native_form_body(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
-    let root_bag = native_root_property_bag(properties, &items, &main_attribute_class)?;
+    let root_bag = native_root_property_bag(properties, &items, &main_attribute_class, defaults)?;
     let root = ibcmd_form_native::format_root_layout(&ibcmd_form_native::NativeRootLayout {
         head: &root_head,
         properties: &root_bag
@@ -7048,6 +7116,22 @@ pub fn compile_native_form_body_8_3(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    compile_native_form_body_8_3_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        RootPatchDefaults::default(),
+    )
+}
+
+fn compile_native_form_body_8_3_with_defaults(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    defaults: RootPatchDefaults,
+) -> Result<String> {
     validate_form_xml_document(form_xml)?;
     let properties = parse_form_xml_body_properties(form_xml)?;
     let module = match module_text {
@@ -7063,6 +7147,7 @@ pub fn compile_native_form_body_8_3(
         &module,
         source,
         items_root,
+        defaults,
     )
 }
 
@@ -24074,6 +24159,22 @@ pub fn compile_native_form_body_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    compile_native_form_body_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        RootPatchDefaults::default(),
+    )
+}
+
+fn compile_native_form_body_with_defaults(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    defaults: RootPatchDefaults,
+) -> Result<String> {
     // BaseForm is a separate inherited document, never ordinary root items.
     // Keep the usual no-BaseForm path unchanged and decide with the XML parser
     // after this cheap token prefilter (comments cannot activate the adapter).
@@ -24111,7 +24212,7 @@ pub fn compile_native_form_body_through(
             items_root,
         );
     }
-    compile_native_form_body_8_3(form_xml, module_text, source, items_root)
+    compile_native_form_body_8_3_with_defaults(form_xml, module_text, source, items_root, defaults)
 }
 
 /// The root's `pack_native_form_body_blob`, the source read through
@@ -24122,7 +24223,28 @@ pub fn pack_native_form_body_blob_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
-    let body = compile_native_form_body_through(form_xml, module_text, source, items_root)?;
+    pack_native_form_body_blob_for_patch(form_xml, module_text, source, items_root, None)
+}
+
+/// Keeps measured source-invisible defaults from the target's previous
+/// form body when the native writer recompiles that form for a patch.
+pub fn pack_native_form_body_blob_for_patch(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    base: Option<&[u8]>,
+) -> Result<PackedRawDeflatedBlob> {
+    let defaults = base
+        .and_then(RootPatchDefaults::from_base)
+        .unwrap_or_default();
+    let body = compile_native_form_body_with_defaults(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        defaults,
+    )?;
     let body = if form::load_8_5_1::is_xml_2_21_form(form_xml) {
         body
     } else {
@@ -24636,7 +24758,8 @@ mod tests {
             "{FORM_XML_HEAD}<VerticalScroll>use</VerticalScroll><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
         );
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
-        let plain = super::format_native_form_body(None, &properties, "", None, None)?;
+        let plain =
+            super::format_native_form_body(None, &properties, "", None, None, Default::default())?;
         let body = super::parse_form_body_plain(&plain)?;
         let fields = super::scan_braced_fields(&body.layout, 0)?;
         let start = super::form_layout_child_items_tail_start(&body.layout, &fields).unwrap();
@@ -24657,7 +24780,8 @@ mod tests {
             "{FORM_XML_HEAD}<VerticalScroll>{value}</VerticalScroll><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
         );
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
-        let plain = super::format_native_form_body(None, &properties, "", None, None)?;
+        let plain =
+            super::format_native_form_body(None, &properties, "", None, None, Default::default())?;
         Ok(super::parse_form_body_plain(&plain)?.layout)
     }
 
@@ -25064,10 +25188,22 @@ mod tests {
         let items = std::collections::BTreeMap::new();
         let mut properties = FormXmlBodyProperties::default();
         assert!(
-            super::native_root_property_bag(&properties, &items, "cfg:CatalogObject")?.is_empty()
+            super::native_root_property_bag(
+                &properties,
+                &items,
+                "cfg:CatalogObject",
+                Default::default()
+            )?
+            .is_empty()
         );
         assert!(
-            super::native_root_property_bag(&properties, &items, "cfg:DynamicList")?.is_empty()
+            super::native_root_property_bag(
+                &properties,
+                &items,
+                "cfg:DynamicList",
+                Default::default()
+            )?
+            .is_empty()
         );
         for (folders, code) in [
             (FormXmlUseForFoldersAndItems::Items, "0"),
@@ -25076,7 +25212,12 @@ mod tests {
         ] {
             properties.use_for_folders_and_items = Some(folders);
             assert_eq!(
-                super::native_root_property_bag(&properties, &items, "cfg:CatalogObject")?,
+                super::native_root_property_bag(
+                    &properties,
+                    &items,
+                    "cfg:CatalogObject",
+                    Default::default()
+                )?,
                 [(
                     "0",
                     format!(
@@ -25088,16 +25229,48 @@ mod tests {
         }
         properties.group_list = Some("17:02023637-7868-4a5f-8576-835a76e0c9ba".to_owned());
         assert_eq!(
-            super::native_root_property_bag(&properties, &items, "cfg:DynamicList")?,
+            super::native_root_property_bag(
+                &properties,
+                &items,
+                "cfg:DynamicList",
+                Default::default()
+            )?,
             [("1", "{\"N\",17}".to_owned())]
         );
         Ok(())
     }
 
     #[test]
+    fn reads_source_invisible_catalog_defaults_for_a_form_patch() -> anyhow::Result<()> {
+        use super::RootPatchDefaults;
+
+        let xml = format!(
+            "{FORM_XML_HEAD}<UseForFoldersAndItems>Items</UseForFoldersAndItems><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let base = super::format_native_form_body(
+            None,
+            &properties,
+            "",
+            None,
+            None,
+            RootPatchDefaults {
+                catalog_storage_defaults: true,
+                ..Default::default()
+            },
+        )?;
+        let base = super::deflate_raw(base.as_bytes())?;
+        let defaults = RootPatchDefaults::from_base(&base).unwrap();
+        assert!(defaults.catalog_storage_defaults);
+        assert!(!defaults.empty_group_list);
+        Ok(())
+    }
+
+    #[test]
     fn allocates_manual_list_ids_from_the_sorted_query_fields() -> anyhow::Result<()> {
         let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
-    <ChildItems><Table name="RowsView" id="1"><DataPath>Rows</DataPath><ChildItems>
+    <ChildItems><LabelField name="Current" id="6"><DataPath>Items.RowsView.CurrentData.Ref</DataPath></LabelField>
+    <Table name="RowsView" id="1"><DataPath>Rows</DataPath><ChildItems>
         <LabelField name="Files" id="2"><DataPath>Rows.HasFiles</DataPath></LabelField>
         <LabelField name="Code" id="3"><DataPath>Rows.Code</DataPath></LabelField>
         <LabelField name="Description" id="4"><DataPath>Rows.Description</DataPath></LabelField>

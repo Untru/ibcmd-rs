@@ -6824,11 +6824,17 @@ fn prepare_form_body_row(
     let native = || {
         (!form_xml.is_empty())
             .then(|| {
-                pack_native_form_body_blob(
+                let base = if base_free(sql) {
+                    None
+                } else {
+                    fetch_config_blob(sql, database, &body_id).ok()
+                };
+                ibcmd_form_writer::pack_native_form_body_blob_for_patch(
                     &form_xml,
                     module_text.as_deref(),
-                    source,
+                    source.map(|source| source as &dyn MetadataSource),
                     Some(native_items_root.as_path()),
+                    base.as_deref(),
                 )
                 .inspect_err(|error| {
                     if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {

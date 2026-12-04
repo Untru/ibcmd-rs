@@ -81,6 +81,7 @@ pub(crate) struct ListPath {
     pub(crate) marker: bool,
     pub(crate) rest: String,
     pub(crate) twin: Option<String>,
+    pub(crate) via_current_row: bool,
 }
 
 pub(crate) fn parse_list_path(text: &str, list: &str, tables: &[String]) -> Option<ListPath> {
@@ -98,12 +99,15 @@ pub(crate) fn parse_list_path(text: &str, list: &str, tables: &[String]) -> Opti
         }
     }
     let head = format!("{list}.");
-    let rest = match body.strip_prefix(&head) {
-        Some(rest) => rest.to_string(),
-        None => tables.iter().find_map(|table| {
-            body.strip_prefix(&format!("Items.{table}.CurrentData."))
-                .map(str::to_string)
-        })?,
+    let (rest, via_current_row) = match body.strip_prefix(&head) {
+        Some(rest) => (rest.to_string(), false),
+        None => (
+            tables.iter().find_map(|table| {
+                body.strip_prefix(&format!("Items.{table}.CurrentData."))
+                    .map(str::to_string)
+            })?,
+            true,
+        ),
     };
     if rest.is_empty() {
         return None;
@@ -112,7 +116,12 @@ pub(crate) fn parse_list_path(text: &str, list: &str, tables: &[String]) -> Opti
         Some(rest) => rest.to_string(),
         None => twin,
     });
-    Some(ListPath { marker, rest, twin })
+    Some(ListPath {
+        marker,
+        rest,
+        twin,
+        via_current_row,
+    })
 }
 
 fn prefixes(rest: &str) -> Vec<String> {
@@ -463,9 +472,7 @@ fn deindent(text: &str, shift: usize) -> Result<String> {
                 if count < shift {
                     return Err(anyhow!("a settings block is not indented as measured"));
                 }
-                for (_, whitespace) in &chars[index..newline_end] {
-                    out.push(*whitespace);
-                }
+                out.push_str("\r\n");
                 out.push_str(&"\t".repeat(count - shift));
                 index = tabs;
             }
