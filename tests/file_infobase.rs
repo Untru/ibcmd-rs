@@ -4866,13 +4866,23 @@ fn scheduled_job_definition_file_lifecycle_on_both_exact_profiles_and_sources() 
                 .unwrap()
             };
             let relation = |names: &DbNames, id: uuid::Uuid| {
-                format!(
+                let logical = format!(
                     "_{}{}",
-                    JobLayout::TABLE_KIND.to_ascii_uppercase(),
+                    JobLayout::TABLE_KIND,
                     names
                         .number_of(&id.to_string(), JobLayout::TABLE_KIND)
                         .unwrap()
-                )
+                );
+                let db = FileDb::open(&base).unwrap();
+                let matching = db
+                    .tables()
+                    .filter(|table| table.name.eq_ignore_ascii_case(&logical))
+                    .map(|table| table.name.clone())
+                    .collect::<Vec<_>>();
+                let [actual] = matching.as_slice() else {
+                    panic!("{version}: missing/ambiguous physical job {logical}")
+                };
+                actual.clone()
             };
             let read = |relation: &str| {
                 let mut db = FileDb::open(&base).unwrap();
