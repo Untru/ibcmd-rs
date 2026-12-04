@@ -163,6 +163,15 @@ def common_form_caches(snapshot):
     return {kind: hashlib.sha256(param_plain(snapshot, name)).hexdigest() for kind, name in common_form.CACHES.items()}
 
 
+def dbnames_payloads(snapshot):
+    names = {key: value for key, value in service_payloads(snapshot)['params'].items() if key[0] in common_form.NAME_ROWS}
+    require({key[0] for key in names} == common_form.NAME_ROWS, 'missing DBNames generation rows')
+    for name in common_form.NAME_ROWS:
+        parts = sorted(part for key, part in names if key == name)
+        require(parts == list(range(len(parts))), 'incomplete DBNames parts')
+    return names
+
+
 def no_assigned_users(snapshot):
     counts={}
     for table in ('v8users','v8userpwdplcs','v8usersmatkeys','_usersworkhistory'):
@@ -457,7 +466,8 @@ class Case:
             restored=differences(before,reverted)
             self.receipt['reverse_form_caches_plain_equal']=common_form_caches(before)==common_form_caches(reverted)
             self.receipt['reverse_registry_equal']=REGISTRY not in {name for name,_ in restored['service_payload_changes']['params']}
-            self.receipt['form_logical_pass']=(self.receipt['source_equal'] and self.receipt['own_source_roundtrip'] and self.receipt['native_stage_empty'] and self.receipt['candidate_stage_empty'] and self.receipt['form_caches_plain_equal'] and self.receipt['reverse_form_caches_plain_equal'] and self.receipt['native_transition']['catalog_equal'] and not self.receipt['native_transition']['nonservice_tables_changed'] and compare['catalog_equal'] and not compare['nonservice_tables_changed'] and not restored['nonservice_tables_changed'] and restored['catalog_equal'] and not self.receipt['candidate_repeat']['tables_changed'] and self.receipt['candidate_repeat']['catalog_equal'])
+            self.receipt['form_dbnames_unchanged']=dbnames_payloads(before)==dbnames_payloads(native)==dbnames_payloads(candidate)==dbnames_payloads(reverted)
+            self.receipt['form_logical_pass']=(self.receipt['source_equal'] and self.receipt['own_source_roundtrip'] and self.receipt['native_stage_empty'] and self.receipt['candidate_stage_empty'] and self.receipt['form_caches_plain_equal'] and self.receipt['reverse_form_caches_plain_equal'] and self.receipt['form_dbnames_unchanged'] and self.receipt['native_transition']['catalog_equal'] and not self.receipt['native_transition']['nonservice_tables_changed'] and compare['catalog_equal'] and not compare['nonservice_tables_changed'] and not restored['nonservice_tables_changed'] and restored['catalog_equal'] and not self.receipt['candidate_repeat']['tables_changed'] and self.receipt['candidate_repeat']['catalog_equal'])
         params_changed={name for name,_ in compare['service_payload_changes']['params']}
         self.receipt['registry_equal']=REGISTRY not in params_changed
         self.receipt['dbnames_equal']=not params_changed.intersection({'dbnames','dbnamesversion-dbnames'})

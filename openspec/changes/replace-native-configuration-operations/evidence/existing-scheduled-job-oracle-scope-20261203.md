@@ -108,3 +108,32 @@ This is a driver for the uncustomized first phase only. Runtime-overridden
 instances, schedule body changes, additions/removals/rename, unrelated
 populated relations, malformed stage refusal and SQL are still separate
 required evidence.
+
+## Native first-phase existing-state observations (2026-12-04)
+
+After space was restored, the exact previously prepared driver ran all ten
+controls on disposable File copies with separate native caches. The completed
+manifest is `native-existing-scheduledjob-2c906c4f78b8475f9cb1257766687f7a`,
+SHA-256 `27cb23fc61f506340d81b507c3046d271edb9f008228a28fdb9aed244c8c190e`.
+All ten native import/apply/export/repeat sequences completed; each staged
+import changed only CONFIGSAVE. The native repeat had no table differences
+in all ten cases. The complete raw row deltas show the same behavior on both
+8.3.27.2214 and 8.5.1.1529:
+
+| Edited descriptor | Added instance | Removed instance | Retained-instance changed cells |
+| --- | ---: | ---: | --- |
+| Multiline description/key | 0 | 0 | `_ACTIVATIONCONDITION` only |
+| Description textshape | 0 | 0 | `_ACTIVATIONCONDITION` only |
+| Retry defaults | 0 | 0 | `_ACTIVATIONCONDITION` only |
+| Predefined true → false | 0 | 1 | None |
+| Ordinary → disabled predefined | 1 | 0 | None |
+
+In particular the runtime description, key, retry settings, identity and
+other instance cells are **not** overwritten by the retained descriptor
+changes in these measured uncustomized cases. No other non-configuration
+table changed. The activation condition raw blob must still be parsed and
+compared at its logical stream level before deciding which differences are
+only allocator/timestamp representation. The native result is not an
+implementation: the typed existing job plan, actual candidate File/SQL
+publication, customized/user-created instances and membership changes remain
+open, including failure atomicity and populated unrelated data witnesses.

@@ -91,6 +91,17 @@ class CensusTests(unittest.TestCase):
         source['tables']['Params'].pop()
         with self.assertRaises(RuntimeError): oracle.common_form_caches(source)
 
+    def test_dbnames_census_requires_complete_identity_and_generation(self):
+        source = snapshot()
+        for name in oracle.common_form.NAME_ROWS:
+            source['tables']['Params'].append(row(name))
+        original = oracle.dbnames_payloads(source)
+        self.assertEqual(len(original), 2)
+        source['tables']['Params'][-1]['BinaryData'] = {'binary': 'AQ=='}
+        self.assertNotEqual(oracle.dbnames_payloads(source), original)
+        source['tables']['Params'].pop()
+        with self.assertRaises(RuntimeError): oracle.dbnames_payloads(source)
+
 
 if __name__=='__main__':
     unittest.main()

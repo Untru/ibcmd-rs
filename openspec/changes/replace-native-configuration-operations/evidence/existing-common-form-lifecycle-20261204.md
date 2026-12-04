@@ -149,5 +149,12 @@ now plans 24 compact same-stage native/candidate SQL controls (three directed
 edits, two compositions, two profiles, two backends). The unchanged strict
 raw comparison remains distinct from the explicit logical Form checks. Six
 offline census tests, including exact unpacking and required presence of all
-three Form-derived service streams, pass; the dry-run verified frozen inputs
-and F reserve. Live executions are still required.
+three Form-derived service streams, pass. The independent harness review
+then added a seventh DBNames completeness test, full physical definitions and
+raw service-row comparisons (separate logical/strict scores), explicit
+DBNames/DBNamesVersion payload equality, failure preimage hashes, and a
+conservative retained-file/cache allowance. The dry-run verifies frozen inputs
+and F reserve. The two composition controls contain a real distributed
+ExchangePlan; they deliberately remain open registration-work cases rather
+than being treated as ordinary Node controls. Live execution and registered
+changes still require evidence.
