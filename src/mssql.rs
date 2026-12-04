@@ -4306,6 +4306,7 @@ fn stage_source_objects_patch(
                 !plan.removed_form_bodies.contains_key(&key)
                     && !plan.removed_schedule_bodies.contains_key(&key)
                     && !plan.removed_role_bodies.contains_key(&key)
+                    && !plan.removed_resource_bodies.contains_key(&key)
             }),
             "an omitted retained body cannot also be staged"
         );
@@ -6023,6 +6024,9 @@ fn prepare_template_body_row_with_resources(
             else {
                 return Ok(Vec::new());
             };
+            if !source_listing::exists(&body_path) {
+                return Ok(Vec::new());
+            }
             let body_id = format!("{}.0", properties.uuid);
             let base = fetch_config_blob(sql, database, &body_id).ok();
             let brace_base = base.filter(|blob| {

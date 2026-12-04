@@ -236,6 +236,12 @@ pub(super) fn plan(
                 &comparison.target_descriptors,
                 &mut read_source,
             )?;
+            overrides.removed_resource_bodies = omitted_forms.removed_resource_rows(
+                &args.source_root,
+                &comparison.differences,
+                &comparison.target_descriptors,
+                &mut read_source,
+            )?;
         }
     }
     if std::env::var(ALL_ROWS_ENV).is_ok_and(|value| value.trim() == "1") {

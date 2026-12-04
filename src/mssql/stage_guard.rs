@@ -1738,6 +1738,215 @@ mod tests {
     }
 
     #[test]
+    fn retained_resource_omission_requires_actual_body_and_exact_descriptor() {
+        use super::super::retained_form_omission::{Census, ResourceFamily};
+        let id = "817af800-0000-4000-8000-000000000091";
+        for (folder, kind, family, property, body, companion) in [
+            (
+                "Styles",
+                "Style",
+                ResourceFamily::Style,
+                "",
+                "Style.xml",
+                "Style.bin",
+            ),
+            (
+                "CommonPictures",
+                "CommonPicture",
+                ResourceFamily::Picture,
+                "",
+                "Picture.xml",
+                "Picture/Picture.png",
+            ),
+            (
+                "CommonModules",
+                "CommonModule",
+                ResourceFamily::Module,
+                "",
+                "Module.bsl",
+                "Module.bin",
+            ),
+            (
+                "CommonModules",
+                "CommonModule",
+                ResourceFamily::Module,
+                "",
+                "Module.bin",
+                "Module.bsl",
+            ),
+            (
+                "CommonTemplates",
+                "CommonTemplate",
+                ResourceFamily::CommonTemplate,
+                "<TemplateType>GraphicalSchema</TemplateType>",
+                "Template.xml",
+                "Template/Items/asset.bin",
+            ),
+            (
+                "CommonTemplates",
+                "CommonTemplate",
+                ResourceFamily::CommonTemplate,
+                "<TemplateType>TextDocument</TemplateType>",
+                "Template.txt",
+                "Template.bin",
+            ),
+        ] {
+            let path = format!("{folder}/Retained.xml");
+            let asset = format!("{folder}/Retained/Ext/{body}");
+            let alternative = format!("{folder}/Retained/Ext/{companion}");
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind} uuid="{id}"><Properties><Name>Retained</Name>{property}</Properties></{kind}></MetaDataObject>"#
+            );
+            for (actual, allowed) in [
+                (xml.clone(), true),
+                (
+                    xml.replace(id, "817af800-0000-4000-8000-000000000092"),
+                    false,
+                ),
+            ] {
+                let (mut comparer, root) = comparer(&[(&path, xml.as_bytes())], &[]);
+                let manifest = crate::source::scan_sources(&root).unwrap();
+                let census = Census::new(&root, &[&root.join(&path)], &manifest).unwrap();
+                comparer.capture_descriptors = census.target_paths();
+                produce(&comparer, &path, actual.as_bytes());
+                produce(&comparer, &asset, b"retained body");
+                let compared = comparer.finish().unwrap();
+                let removed = census
+                    .removed_resource_rows(
+                        &root,
+                        &compared.differences,
+                        &compared.target_descriptors,
+                        |path| Ok(fs::read(path)?),
+                    )
+                    .unwrap();
+                if allowed {
+                    let body = format!("{id}.{}", family.body_suffix().unwrap());
+                    assert_eq!(removed.len(), 1);
+                    let row = &removed[&body];
+                    assert_eq!(row.family, family);
+                    assert_eq!(row.descriptor, id);
+                    assert_eq!(row.owner, id);
+                    let plan = super::super::override_stage::Plan {
+                        removed_resource_bodies: removed,
+                        ..Default::default()
+                    };
+                    let versions = vec![id.to_owned(), body.clone(), "unrelated.0".into()];
+                    let removal =
+                        super::super::override_stage::removal(&versions, &plan, Vec::new())
+                            .unwrap();
+                    assert_eq!(removal.object_rows, [body.clone()]);
+                    assert_eq!(removal.deleted, [body]);
+                    assert!(
+                        super::super::override_stage::removal(&versions[1..], &plan, Vec::new())
+                            .is_err()
+                    );
+                } else {
+                    assert!(removed.is_empty());
+                }
+            }
+            let (mut comparer, root) = comparer(
+                &[(&path, xml.as_bytes()), (&alternative, b"remaining asset")],
+                &[],
+            );
+            let manifest = crate::source::scan_sources(&root).unwrap();
+            let census = Census::new(&root, &[&root.join(&path)], &manifest).unwrap();
+            comparer.capture_descriptors = census.target_paths();
+            assert!(
+                comparer.capture_descriptors.is_empty(),
+                "incomplete or replacement asset cannot authorize omission"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_owned_template_omission_binds_declared_owner_and_template_kind() {
+        use super::super::retained_form_omission::{Census, ResourceFamily};
+        let owner_id = "817af800-0000-4000-8000-000000000093";
+        let id = "817af800-0000-4000-8000-000000000094";
+        let owner_path = "Catalogs/Retained.xml";
+        let path = "Catalogs/Retained/Templates/Owned.xml";
+        let body = "Catalogs/Retained/Templates/Owned/Ext/Template.txt";
+        let owner = format!(
+            r#"<MetaDataObject version="2.20"><Catalog uuid="{owner_id}"><Properties><Name>Retained</Name></Properties><ChildObjects><Template>Owned</Template></ChildObjects></Catalog></MetaDataObject>"#
+        );
+        let template = format!(
+            r#"<MetaDataObject version="2.20"><Template uuid="{id}"><Properties><Name>Owned</Name><TemplateType>TextDocument</TemplateType></Properties></Template></MetaDataObject>"#
+        );
+        for (old_owner, old_template, allowed) in [
+            (owner.clone(), template.clone(), true),
+            (
+                owner.replace("<Template>Owned</Template>", "<Template>Other</Template>"),
+                template.clone(),
+                false,
+            ),
+            (
+                owner.replace(owner_id, "817af800-0000-4000-8000-000000000095"),
+                template.clone(),
+                false,
+            ),
+            (
+                owner.clone(),
+                template.replace("TextDocument", "BinaryData"),
+                false,
+            ),
+            (
+                owner.clone(),
+                template.replace(id, "817af800-0000-4000-8000-000000000096"),
+                false,
+            ),
+        ] {
+            let (mut comparer, root) = comparer(
+                &[(owner_path, owner.as_bytes()), (path, template.as_bytes())],
+                &[],
+            );
+            let manifest = crate::source::scan_sources(&root).unwrap();
+            let census = Census::new(
+                &root,
+                &[&root.join(owner_path), &root.join(path)],
+                &manifest,
+            )
+            .unwrap();
+            comparer.capture_descriptors = census.target_paths();
+            produce(&comparer, owner_path, old_owner.as_bytes());
+            produce(&comparer, path, old_template.as_bytes());
+            produce(&comparer, body, b"template text");
+            let compared = comparer.finish().unwrap();
+            let removed = census
+                .removed_resource_rows(
+                    &root,
+                    &compared.differences,
+                    &compared.target_descriptors,
+                    |path| Ok(fs::read(path)?),
+                )
+                .unwrap();
+            if allowed {
+                assert_eq!(removed.len(), 1);
+                let row = &removed[&format!("{id}.0")];
+                assert_eq!(row.family, ResourceFamily::OwnedTemplate);
+                assert_eq!(row.descriptor, id);
+                assert_eq!(row.owner, owner_id);
+                let plan = super::super::override_stage::Plan {
+                    removed_resource_bodies: removed,
+                    ..Default::default()
+                };
+                let versions = vec![owner_id.to_owned(), id.to_owned(), format!("{id}.0")];
+                assert_eq!(
+                    super::super::override_stage::removal(&versions, &plan, Vec::new())
+                        .unwrap()
+                        .object_rows,
+                    [format!("{id}.0")]
+                );
+                assert!(
+                    super::super::override_stage::removal(&versions[1..], &plan, Vec::new())
+                        .is_err()
+                );
+            } else {
+                assert!(removed.is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn retained_rights_omission_captures_actual_prior_role_descriptor() {
         const ROLE: &str = "Roles/Retained.xml";
         const BODY: &str = "Roles/Retained/Ext/Rights.xml";

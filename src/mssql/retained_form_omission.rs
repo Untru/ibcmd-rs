@@ -1,5 +1,5 @@
-//! Source-side admission of an omitted managed Form, ScheduledJob Schedule
-//! or Role Rights body in a whole configuration import. The actual exported
+//! Source-side admission of omitted retained bodies in a whole configuration
+//! import (managed Form, Schedule, Rights, resource and Template). The exported
 //! prior descriptors establish retained identities; path resemblance alone
 //! cannot authorize deletion of a Config row.
 
@@ -7,18 +7,25 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_compiler_families::compiler::families::assets::{
-    SourceAssetRegistry, SourceAssetRole, SourceAssetRoute,
+use ibcmd_compiler_families::compiler::{
+    bodies::template_kind::TemplateKind,
+    families::assets::{SourceAssetRegistry, SourceAssetRole, SourceAssetRoute},
 };
 use ibcmd_metadata_model::metadata_model::{
+    bodies_rows::body_row_suffix,
     external_data_source_children as eds,
     index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
     xml::MetadataXml,
 };
-use ibcmd_restructure::service_cache::{FORM_KIND, SCHEDULED_JOB_KIND};
-use ibcmd_restructure_engine::restructure::bootstrap::{
-    owned_form_body_suffix, owned_form_owner_supported,
+use ibcmd_restructure::service_cache::{
+    COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, FORM_KIND, SCHEDULED_JOB_KIND,
+    TEMPLATE_KIND,
 };
+use ibcmd_restructure_engine::restructure::bootstrap::{
+    optional_root_leaf_body_suffix, owned_form_body_suffix, owned_form_owner_supported,
+    owned_template_owner_supported,
+};
+use ibcmd_schema::metadata_storage_facts::StyleBodyLayout as Style;
 use ibcmd_schema::role_rights::RoleRightsLayout;
 
 use super::stage_guard::{Difference, FileDifference};
@@ -38,6 +45,8 @@ pub(super) struct DescriptorIdentity {
     managed: bool,
     forms: Vec<String>,
     eds_members: Vec<(String, String)>,
+    templates: Vec<String>,
+    template_type: Option<TemplateKind>,
 }
 
 impl DescriptorIdentity {
@@ -63,6 +72,17 @@ impl DescriptorIdentity {
             .flat_map(|children| children.children_named(FORM_KIND))
             .map(|child| child.text.clone())
             .collect();
+        let templates = object
+            .child("ChildObjects")
+            .into_iter()
+            .flat_map(|children| children.children_named(TEMPLATE_KIND))
+            .map(|child| child.text.clone())
+            .collect();
+        let mut template_types = properties.children_named("TemplateType");
+        let template_type = template_types
+            .next()
+            .and_then(|value| TemplateKind::parse(&value.text).ok())
+            .filter(|_| template_types.next().is_none());
         let eds_members = if object.name == eds::ROOT_KIND {
             object
                 .child("ChildObjects")
@@ -82,6 +102,8 @@ impl DescriptorIdentity {
                 && properties.child_text("FormType") == Some("Managed"),
             forms,
             eds_members,
+            templates,
+            template_type,
         })
     }
 
@@ -97,6 +119,14 @@ impl DescriptorIdentity {
                 .filter(|(kind, name)| kind == &owner.kind && name == &owner.name)
                 .count()
                 == 1
+    }
+
+    fn declares_template(&self, template: &Self) -> bool {
+        self.templates
+            .iter()
+            .filter(|name| *name == &template.name)
+            .count()
+            == 1
     }
 }
 
@@ -154,6 +184,121 @@ struct RootBodyCandidate {
     name: String,
 }
 
+/// A separate optional physical body. Root and owned Template paths share
+/// the same body codec but have different declaring descriptor identities.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ResourceFamily {
+    Style,
+    Picture,
+    Module,
+    CommonTemplate,
+    OwnedTemplate,
+}
+
+impl ResourceFamily {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Style => Style::KIND,
+            Self::Picture => COMMON_PICTURE_KIND,
+            Self::Module => COMMON_MODULE_KIND,
+            Self::CommonTemplate => COMMON_TEMPLATE_KIND,
+            Self::OwnedTemplate => TEMPLATE_KIND,
+        }
+    }
+
+    fn for_root(folder: &str) -> Option<Self> {
+        [
+            Self::Style,
+            Self::Picture,
+            Self::Module,
+            Self::CommonTemplate,
+        ]
+        .into_iter()
+        .find(|family| {
+            ROOT_COLLECTIONS.iter().any(|(collection, kind)| {
+                *kind == family.kind() && collection.eq_ignore_ascii_case(folder)
+            })
+        })
+    }
+
+    fn asset_stem(self) -> &'static str {
+        match self {
+            Self::Style => "Style",
+            Self::Picture => "Picture",
+            Self::Module => "Module",
+            Self::CommonTemplate | Self::OwnedTemplate => "Template",
+        }
+    }
+
+    fn is_template(self) -> bool {
+        matches!(self, Self::CommonTemplate | Self::OwnedTemplate)
+    }
+
+    fn prior_source_files(self, template: Option<TemplateKind>) -> Option<Vec<&'static str>> {
+        Some(match self {
+            Self::Style => vec!["Style.xml"],
+            Self::Picture => vec!["Picture.xml"],
+            Self::Module => vec!["Module.bsl", "Module.bin"],
+            Self::CommonTemplate | Self::OwnedTemplate => vec![template?.source_file()],
+        })
+    }
+
+    pub(super) fn body_suffix(self) -> Result<&'static str> {
+        if self == Self::OwnedTemplate {
+            body_row_suffix(self.kind())
+        } else {
+            optional_root_leaf_body_suffix(self.kind())
+        }
+        .context("retained resource body route missing")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ResourceRemoval {
+    pub(super) family: ResourceFamily,
+    pub(super) descriptor: String,
+    pub(super) owner: String,
+}
+
+impl ResourceRemoval {
+    pub(super) fn body_name(&self) -> Result<String> {
+        ensure!(
+            (self.family == ResourceFamily::OwnedTemplate) == (self.descriptor != self.owner),
+            "retained resource declaring identity differs from its family"
+        );
+        Ok(format!(
+            "{}.{}",
+            self.descriptor,
+            self.family.body_suffix()?
+        ))
+    }
+}
+
+struct ResourceCandidate {
+    family: ResourceFamily,
+    descriptor: String,
+    name: String,
+    ext: String,
+    // Descriptor of the actual top-level declaring owner for a Template.
+    owner: Option<(String, &'static str, String)>,
+}
+
+fn no_resource_asset(
+    files: &BTreeMap<String, &crate::source::SourceFile>,
+    ext: &str,
+    family: ResourceFamily,
+) -> bool {
+    let stem = key(&format!("{ext}/{}", family.asset_stem()));
+    [format!("{stem}."), format!("{stem}/")]
+        .into_iter()
+        .all(|prefix| {
+            !files
+                .range(prefix.clone()..)
+                .next()
+                .is_some_and(|(name, _)| name.starts_with(&prefix))
+        })
+}
+
 /// Paths are discovered only among already retained, stage-prepared
 /// descriptors. The source manifest binds absence of a typed optional root
 /// asset or every companion of a single managed Form's physical body.
@@ -161,6 +306,7 @@ pub(super) struct Census<'a> {
     files: BTreeMap<String, &'a crate::source::SourceFile>,
     candidates: Vec<Candidate>,
     root_bodies: Vec<RootBodyCandidate>,
+    resources: Vec<ResourceCandidate>,
 }
 
 impl<'a> Census<'a> {
@@ -175,6 +321,7 @@ impl<'a> Census<'a> {
         }
         let mut candidates = Vec::new();
         let mut root_bodies = Vec::new();
+        let mut resources = Vec::new();
         for xml in xmls {
             let relative = xml
                 .strip_prefix(root)
@@ -184,6 +331,28 @@ impl<'a> Census<'a> {
                 .to_string_lossy()
                 .replace('\\', "/");
             let parts = relative.split('/').collect::<Vec<_>>();
+            if let [folder, descriptor_file] = parts.as_slice()
+                && let Some(family) = ResourceFamily::for_root(folder)
+                && let Some(name) = Path::new(descriptor_file)
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+            {
+                let descriptor = key(&relative);
+                let ext = key(&format!("{folder}/{name}/Ext"));
+                if files.contains_key(&descriptor)
+                    && !ambiguous.contains(&descriptor)
+                    && no_resource_asset(&files, &ext, family)
+                {
+                    resources.push(ResourceCandidate {
+                        family,
+                        descriptor,
+                        name: name.to_owned(),
+                        ext,
+                        owner: None,
+                    });
+                }
+                continue;
+            }
             if let [folder, descriptor_file] = parts.as_slice()
                 && let Some(family) = RootBody::for_folder(folder)
                 && let Some(name) = Path::new(descriptor_file)
@@ -257,6 +426,36 @@ impl<'a> Census<'a> {
                     }
                     _ => continue,
                 };
+            if collection.eq_ignore_ascii_case("Templates")
+                && eds_root.is_none()
+                && owned_template_owner_supported(owner_kind)
+            {
+                let Some(name) = Path::new(form_file)
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                else {
+                    continue;
+                };
+                let descriptor = key(&relative);
+                let owner = key(&format!("{owner_base}.xml"));
+                let ext = key(&format!("{owner_base}/{collection}/{name}/Ext"));
+                let family = ResourceFamily::OwnedTemplate;
+                if files.contains_key(&descriptor)
+                    && files.contains_key(&owner)
+                    && !ambiguous.contains(&descriptor)
+                    && !ambiguous.contains(&owner)
+                    && no_resource_asset(&files, &ext, family)
+                {
+                    resources.push(ResourceCandidate {
+                        family,
+                        descriptor,
+                        name: name.to_owned(),
+                        ext,
+                        owner: Some((owner, owner_kind, owner_name.to_owned())),
+                    });
+                }
+                continue;
+            }
             if !collection.eq_ignore_ascii_case("Forms") {
                 continue;
             }
@@ -307,6 +506,7 @@ impl<'a> Census<'a> {
             files,
             candidates,
             root_bodies,
+            resources,
         })
     }
 
@@ -323,6 +523,10 @@ impl<'a> Census<'a> {
                     .iter()
                     .map(|candidate| candidate.descriptor.clone()),
             )
+            .chain(self.resources.iter().flat_map(|candidate| {
+                std::iter::once(candidate.descriptor.clone())
+                    .chain(candidate.owner.iter().map(|(path, _, _)| path.clone()))
+            }))
             .collect()
     }
 
@@ -444,6 +648,83 @@ impl<'a> Census<'a> {
         read: impl FnMut(&Path) -> Result<B>,
     ) -> Result<BTreeMap<String, String>> {
         self.removed_root_rows(RootBody::RoleRights, root, differences, before, read)
+    }
+
+    /// Bind an omitted resource to its prior exported descriptor (and, for
+    /// a separate Template, to the exact declaring owner) before removing
+    /// the one physical body. Missing files within a partially supplied or
+    /// differently typed body never qualify as an omission.
+    pub(super) fn removed_resource_rows<B: std::ops::Deref<Target = [u8]>>(
+        &self,
+        root: &Path,
+        differences: &[FileDifference],
+        before: &BTreeMap<String, DescriptorIdentity>,
+        mut read: impl FnMut(&Path) -> Result<B>,
+    ) -> Result<BTreeMap<String, ResourceRemoval>> {
+        let missing = differences
+            .iter()
+            .filter(|entry| entry.difference == Difference::OnlyInState)
+            .map(|entry| key(&entry.path))
+            .collect::<HashSet<_>>();
+        let mut result = BTreeMap::new();
+        for candidate in &self.resources {
+            let Some(old) = before.get(&candidate.descriptor) else {
+                continue;
+            };
+            let new = self.source_identity(root, &candidate.descriptor, &mut read)?;
+            let family = candidate.family;
+            if old.kind != family.kind()
+                || old.kind != new.kind
+                || old.uuid != new.uuid
+                || old.name != new.name
+                || new.name != candidate.name
+                || (family.is_template()
+                    && (new.template_type.is_none() || new.template_type != old.template_type))
+            {
+                continue;
+            }
+            let Some(prior_files) = family.prior_source_files(new.template_type) else {
+                continue;
+            };
+            if prior_files
+                .iter()
+                .filter(|file| missing.contains(&key(&format!("{}/{file}", candidate.ext))))
+                .count()
+                != 1
+            {
+                continue;
+            }
+            let owner = if let Some((path, kind, name)) = &candidate.owner {
+                let Some(old_owner) = before.get(path) else {
+                    continue;
+                };
+                let owner = self.source_identity(root, path, &mut read)?;
+                if owner.kind != *kind
+                    || old_owner.kind != owner.kind
+                    || old_owner.uuid != owner.uuid
+                    || old_owner.name != owner.name
+                    || owner.name != *name
+                    || owner.uuid == new.uuid
+                    || !owner.declares_template(&new)
+                    || !old_owner.declares_template(old)
+                {
+                    continue;
+                }
+                owner.uuid
+            } else {
+                new.uuid.clone()
+            };
+            let removal = ResourceRemoval {
+                family,
+                descriptor: new.uuid,
+                owner,
+            };
+            ensure!(
+                result.insert(removal.body_name()?, removal).is_none(),
+                "duplicate omitted resource body identity"
+            );
+        }
+        Ok(result)
     }
 
     /// Bind the retained root descriptor to both the pinned source and

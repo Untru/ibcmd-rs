@@ -342,6 +342,13 @@ the registry. The same proof SHALL be used for File, PostgreSQL and MSSQL.
 - **WHEN** the complete lifecycle projection is requested
 - **THEN** publication SHALL refuse before any active data is modified
 
+#### Scenario: Whole source import omits retained resource bodies
+
+- **GIVEN** a whole XML source tree retains a Style, CommonTemplate, CommonPicture, CommonModule or separately owned Template descriptor but omits its entire optional asset
+- **WHEN** the import binds the old exported descriptor, its exact identity, declared Template type and (for an owned Template) declaring owner, and proves the absence of replacement files or residual body companions
+- **THEN** staging SHALL remove only the corresponding physical body and version entry, preserve the descriptor and owner, and pass the complete source readback guard
+- **AND** an unbound identity, a differently typed or partially supplied asset, or a conflicting version removal SHALL NOT authorize body deletion.
+
 ### Requirement: Publish existing CommonPicture optional-body and membership changes
 
 The ordinary main publication SHALL bind a CommonPicture descriptor,

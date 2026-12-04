@@ -92,6 +92,8 @@ pub(super) struct Plan {
     pub removed_schedule_bodies: BTreeMap<String, String>,
     /// Exact retained Rights body -> Role descriptor UUID.
     pub removed_role_bodies: BTreeMap<String, String>,
+    /// Exact optional resource body and its retained descriptor/owner proof.
+    pub removed_resource_bodies: BTreeMap<String, super::retained_form_omission::ResourceRemoval>,
 }
 
 impl Plan {
@@ -103,6 +105,7 @@ impl Plan {
             && self.removed_form_bodies.is_empty()
             && self.removed_schedule_bodies.is_empty()
             && self.removed_role_bodies.is_empty()
+            && self.removed_resource_bodies.is_empty()
     }
 
     /// Whether the patch loop must leave this tree file to the build: the
@@ -569,6 +572,7 @@ pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) ->
     if !plan.removed_form_bodies.is_empty()
         || !plan.removed_schedule_bodies.is_empty()
         || !plan.removed_role_bodies.is_empty()
+        || !plan.removed_resource_bodies.is_empty()
     {
         let mut by_name = HashMap::<String, Vec<&String>>::new();
         for name in versions {
@@ -619,6 +623,25 @@ pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) ->
                 object_rows.push(by_name[body][0].clone());
                 removed.insert(body.clone());
             }
+        }
+        for (body, resource) in &plan.removed_resource_bodies {
+            anyhow::ensure!(
+                [resource.descriptor.as_str(), resource.owner.as_str()]
+                    .into_iter()
+                    .all(|id| uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil()))
+                    && *body == resource.body_name()?
+                    && [
+                        body.as_str(),
+                        resource.descriptor.as_str(),
+                        resource.owner.as_str()
+                    ]
+                    .into_iter()
+                    .all(|id| by_name.get(id).is_some_and(|names| names.len() == 1)
+                        && !removed.contains(id)),
+                "omitted resource body, descriptor and owner must have exact retained versions entries"
+            );
+            object_rows.push(by_name[body][0].clone());
+            removed.insert(body.clone());
         }
     }
     let mut deleted = object_rows.clone();
