@@ -11,12 +11,14 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 import uuid
 import xml.etree.ElementTree as ET
+import zlib
 
 
 PROFILES = ('8.3.27.2214', '8.5.1.1529')
@@ -88,7 +90,7 @@ def reserve(root, backend='file'):
         raise RuntimeError(f'{backend}: free lab reserve below {minimum} GiB')
 
 
-def estimated_peak(root, plans):
+def estimated_peak(root, plans, candidate=False):
     """Conservative preflight, not a product size or actual peak ceiling."""
     retained = 0
     transient = 0
@@ -102,6 +104,8 @@ def estimated_peak(root, plans):
         # Base, four retained database snapshots, possible native backup,
         # source/before/after exports, snapshot JSON and log allowance.
         retained += 8 * db + 4 * rows + 3 * sources + 8 * MIB
+        if candidate:
+            retained += 6 * db + 4 * rows + 3 * sources + 2 * MIB
         transient = max(transient, 4 * db + 2 * rows + 2 * sources)
     # Only one fresh native cache is live at a time. Keep an allowance above
     # the observed previous sub-GiB native rebuild caches, and recheck the
@@ -125,7 +129,7 @@ def control(root, manifest, profile, mode):
     return folder, entry
 
 
-def role_cohort_plans(lab, controls):
+def role_cohort_plans(lab, controls, valid_first=False):
     controls = controls.resolve(strict=True)
     assert controls.is_relative_to(lab)
     manifest_path = controls / 'manifest.json'
@@ -145,10 +149,17 @@ def role_cohort_plans(lab, controls):
         assert sha(first_manifest) == first_manifest_sha
         old, old_entry = control(first_root, json.loads(first_manifest.read_bytes()), profile, 'roles-all')
         donor = control(controls, manifest, profile, 'rights-role')
+        # The historical roles-all preimages have a malformed ordinary
+        # versions count. For a positive first-Role oracle, initialize from
+        # this valid seed and derive the role-free image by remove-last-role.
+        seed, seed_entry = control(controls, manifest, profile, 'empty-role')
         for case in FIRST_CASES:
             changed = source_delta(old_entry['source'], planned_source(case, old, old_entry, donor))
             print(profile, case, len(changed), 'controlled source paths')
-            yield profile, case, old, old, old_entry, old_entry, donor
+            if valid_first:
+                yield profile, case, seed, seed, seed_entry, seed_entry, donor
+            else:
+                yield profile, case, old, old, old_entry, old_entry, donor
         old, old_entry = control(controls, manifest, profile, 'empty-role')
         changed = source_delta(old_entry['source'], planned_source(RETAINED_BODY_CASE, old, old_entry, donor))
         print(profile, RETAINED_BODY_CASE, len(changed), 'controlled source paths')
@@ -477,6 +488,127 @@ def prepare_source(case, target, source, role_donor=None):
         path.write_bytes(data)
 
 
+MD = '{http://v8.1c.ru/8.3/MDClasses}'
+
+
+def role_root(folder):
+    root = ET.parse(folder/'Configuration.xml').getroot()
+    config = root.find(MD+'Configuration')
+    assert config is not None
+    members = config.find(MD+'ChildObjects')
+    defaults = config.find(MD+'Properties').find(MD+'DefaultRoles')
+    assert members is not None and defaults is not None
+    return root, members, defaults
+
+
+def semantic_xml(node):
+    text=node.text or ''
+    tail=node.tail or ''
+    return (node.tag,sorted(node.attrib.items()),text if text.strip() else '',
+            tail if tail.strip() else '',[semantic_xml(child) for child in node])
+
+
+def role_root_signature(folder):
+    root,members,defaults=role_root(folder)
+    roles=[node.text for node in members if node.tag==MD+'Role']
+    assert len(roles)==len(set(roles))
+    refs=[semantic_xml(node) for node in defaults]
+    for node in list(members):
+        if node.tag==MD+'Role':
+            members.remove(node)
+    for node in list(defaults):
+        defaults.remove(node)
+    return sorted(roles),refs,semantic_xml(root)
+
+
+def canonical_role_tree(root):
+    return {p:h for p,h in tree(root).items() if p!='ConfigDumpInfo.xml'}
+
+
+def prepare_role_edit(case, old, old_entry, target, target_entry, donor, initial, source, scratch):
+    """Overlay only the authored Role edits onto an actual canonical export."""
+    desired=scratch/'authored'
+    prepare_source(case,target,desired,donor)
+    expected=planned_source(case,target,target_entry,donor)
+    assert tree(desired)==expected
+    changed=source_delta(old_entry['source'],expected)
+    shutil.copytree(initial,source)
+    baseline=role_root_signature(initial)
+    authored_before=role_root_signature(old/'source')
+    authored_after=role_root_signature(desired)
+    assert baseline[:2]==authored_before[:2], 'baseline Role membership/default references differ'
+    root=source/'Configuration.xml'
+    data=root.read_bytes()
+    if authored_before[0]!=authored_after[0] or authored_before[1]!=authored_after[1]:
+        _,desired_members,_=role_root(desired)
+        ordered=[node.text for node in desired_members if node.tag==MD+'Role']
+        m=re.search(rb'<ChildObjects>(.*?)</ChildObjects>',data,re.S)
+        assert m is not None
+        children=m.group(1)
+        if authored_before[0]!=authored_after[0]:
+            # Canonical XML emitter: one member per line. Group order comes
+            # from the configuration schema, not the authored whitespace.
+            lines=list(re.finditer(rb'(?m)^\t\t\t<Role>[^<]*</Role>\r?\n',children))
+            assert len(lines)==len(baseline[0])
+            insert=b''.join(f'\t\t\t<Role>{name}</Role>\r\n'.encode() for name in ordered)
+            if lines:
+                assert all(a.end()==b.start() for a,b in zip(lines,lines[1:]))
+                children=children[:lines[0].start()]+insert+children[lines[-1].end():]
+            else:
+                earlier={b'Language',b'Subsystem',b'StyleItem',b'Style',b'CommonPicture',b'Interface',b'SessionParameter'}
+                following=next((line for line in re.finditer(rb'(?m)^\t\t\t<(\w+)>[^<]*</\1>\r?\n',children) if line.group(1) not in earlier),None)
+                assert following is not None, 'first Role fixture lacks a following root member'
+                children=children[:following.start()]+insert+children[following.start():]
+            data=data[:m.start(1)]+children+data[m.end(1):]
+        if authored_before[1]!=authored_after[1]:
+            pattern=rb'<DefaultRoles(?:\s*/>|>.*?</DefaultRoles>)'
+            _,_,desired_defaults=role_root(desired)
+            refs=[node.text for node in desired_defaults]
+            if refs:
+                assert all(ref and ref.startswith('Role.') for ref in refs)
+                content=b''.join(f'\t\t\t\t<xr:Item xsi:type="xr:MDObjectRef">{ref}</xr:Item>\r\n'.encode() for ref in refs)
+                desired_default=b'<DefaultRoles>\r\n'+content+b'\t\t\t</DefaultRoles>'
+            else:
+                desired_default=b'<DefaultRoles/>'
+            data,count=re.subn(pattern,lambda _:desired_default,data,flags=re.S)
+            assert count==1
+        root.write_bytes(data)
+    for relative in changed:
+        if relative=='Configuration.xml':
+            continue
+        assert Path(relative).parts[0]=='Roles'
+        edit=source/relative
+        assert edit.resolve().is_relative_to(source.resolve())
+        if relative not in expected:
+            assert edit.is_file()
+            edit.unlink()
+        else:
+            edit.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(desired/relative,edit)
+    after=role_root_signature(source)
+    assert after[:2]==authored_after[:2]
+    assert after[2]==baseline[2], 'unrelated root properties or objects changed'
+    return canonical_role_tree(source),changed
+
+
+def role_export_differences(source,readback,expected,actual,changed):
+    differences=[]
+    for relative in sorted(expected.keys()|actual.keys()):
+        if expected.get(relative)==actual.get(relative):
+            continue
+        if relative not in expected or relative not in actual:
+            differences.append(relative)
+        elif relative=='Configuration.xml' and relative in changed:
+            if role_root_signature(source)!=role_root_signature(readback):
+                differences.append(relative)
+        elif relative in changed and relative.startswith('Roles/'):
+            if semantic_xml(ET.parse(source/relative).getroot())!=semantic_xml(ET.parse(readback/relative).getroot()):
+                differences.append(relative)
+        else:
+            differences.append(relative)
+    return differences
+
+
 def security_census(snapshot):
     """Record all tables that the reader exposes; do not infer empty user
     state from absent rows or a failed table decode."""
@@ -491,7 +623,41 @@ def security_census(snapshot):
     return result
 
 
-def run_case(root, cache, native, reader, profile, case, before, target, before_entry, target_entry, donor, record, save):
+def file_snapshot_delta(left,right):
+    """Complete reader census; report every raw service/header difference."""
+    a={table['name']:table for table in left['tables']}
+    b={table['name']:table for table in right['tables']}
+    assert len(a)==len(left['tables']) and len(b)==len(right['tables'])
+    nonservice=set(a)|set(b)
+    nonservice.difference_update(('CONFIG','CONFIGSAVE','PARAMS','FILES'))
+    schema=lambda table:{key:value for key,value in table.items() if key!='data'}
+    def service_map(snapshot,table):
+        rows=snapshot['services'][table]
+        mapped={(row['name'].lower(),row['part']):row for row in rows}
+        assert len(mapped)==len(rows), 'duplicate physical service identity'
+        return mapped
+    return {
+        'nonservice_tables_changed':sorted(name for name in nonservice if a.get(name)!=b.get(name)),
+        'table_definitions_equal':a.keys()==b.keys() and all(schema(a[name])==schema(b[name]) for name in a),
+        'service_raw_differences':{
+            table:sorted(key for key in x.keys()|y.keys() if x.get(key)!=y.get(key))
+            for table in ('CONFIG','CONFIGSAVE','PARAMS','FILES')
+            for x,y in [(service_map(left,table),service_map(right,table))]
+        },
+    }
+
+
+def file_registry_plain(snapshot):
+    identity='1a621f0f-5568-4183-bd9f-f6ef670e7090.si'
+    parts=sorted((row['part'],row['hex']) for row in snapshot['services']['PARAMS'] if row['name'].lower()==identity)
+    assert parts and [part for part,_ in parts]==list(range(len(parts)))
+    decoder=zlib.decompressobj(-15)
+    plain=decoder.decompress(bytes.fromhex(''.join(data for _,data in parts)))+decoder.flush()
+    assert decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail
+    return plain
+
+
+def run_case(root, cache, native, reader, profile, case, before, target, before_entry, target_entry, donor, record, save, candidate=None):
     reserve(root)
     work = root / profile / case
     work.mkdir(parents=True)
@@ -501,8 +667,11 @@ def run_case(root, cache, native, reader, profile, case, before, target, before_
     shutil.copyfile(before / 'applied.1CD', db)
     assert sha(db) == before_entry['applied_sha256']
     source = work / 'source'
+    role_case = case in {c for c,*_ in CASES}|set(FIRST_CASES)|{RETAINED_BODY_CASE}
     if case in REGISTRY_ONLY_CASES:
         _,source_hashes,_,_,changed=planned_membership_export(case,before,before_entry,target,target_entry)
+    elif role_case:
+        source_hashes,changed=None,None
     else:
         prepare_source(case, target, source, donor)
         source_hashes = tree(source)
@@ -517,42 +686,130 @@ def run_case(root, cache, native, reader, profile, case, before, target, before_
     env = dict(os.environ, TEMP=str(tmp), TMP=str(tmp), LANG='en_US.UTF-8')
     common = ['--db-path=' + str(base), '--data=' + str(cache)]
 
-    def invoke(label, argv):
+    def invoke(label, argv, own=False, accepted=(0,)):
         reserve(root)
         start = time.monotonic()
-        proc = subprocess.run([str(a) for a in argv], cwd=work, env=env, capture_output=True, timeout=900, creationflags=subprocess.CREATE_NO_WINDOW)
+        run_env=env.copy()
+        if own:
+            run_env['PATH']=''
+            for key in list(run_env):
+                if key.upper().startswith(('IBCMD_','V8','ONEC','JAVA_','JDK_','EDT_')):
+                    del run_env[key]
+        proc = subprocess.run([str(a) for a in argv], cwd=work, env=run_env, capture_output=True, timeout=900, creationflags=subprocess.CREATE_NO_WINDOW)
         (work / f'{label}.stdout').write_bytes(proc.stdout)
         (work / f'{label}.stderr').write_bytes(proc.stderr)
         record['steps'].append({'name': label, 'exit': proc.returncode, 'seconds': round(time.monotonic() - start, 3)})
         save()
-        if proc.returncode:
+        if accepted is not None and proc.returncode not in accepted:
             raise RuntimeError(f'{profile}/{case}/{label} refused; preserve evidence')
+        return proc.returncode
 
-    def snapshot(label):
+    def snapshot(label,image=None):
         copy = work / f'{label}.1CD'
-        shutil.copyfile(db, copy)
+        shutil.copyfile(db if image is None else image, copy)
         rows = work / f'{label}-rows.json'
         invoke('read-' + label, [reader, copy, rows])
         record[label] = {'file_sha256': sha(copy), 'rows_sha256': sha(rows), 'table_census': security_census(rows)}
         save()
+        return json.loads(rows.read_bytes())
 
-    snapshot('before')
+    role_source,role_entry,role_target,role_target_entry=before,before_entry,target,target_entry
+    before_export=work/'before-export'
+    empty_security = ('V8USERPWDPLCS', 'V8USERS', 'V8USERSMATKEYS', '_USERSWORKHISTORY', '_EXTENSIONSINFO', '_EXTENSIONSINFONGS', '_EXTENSIONSRESTRUCT', '_EXTENSIONSRESTRUCTNGS')
+    if case in FIRST_CASES:
+        snapshot('seed')
+        assert all(record['seed']['table_census'].get(name,{}).get('rows')==0 for name in empty_security)
+        setup=work/'first-role-setup'
+        setup.mkdir()
+        seed_export=setup/'seed-export'
+        invoke('export-seed',[native,'infobase','config','export',*common,seed_export])
+        removal=setup/'remove-last'
+        expected_setup,changed_setup=prepare_role_edit('remove-last-role',before,before_entry,before,before_entry,None,seed_export,removal,setup)
+        invoke('import-remove-last',[native,'infobase','config','import',*common,removal])
+        invoke('apply-remove-last',[native,'infobase','config','apply',*common,'--dynamic=disable','--force'])
+        role_source=work/'role-free'
+        role_source.mkdir()
+        before_export=role_source/'source'
+    before_rows=snapshot('before')
     # The first structural scope is deliberately without assigned users or
     # extension registrations. Missing/failed table reads are not zero.
-    empty_security = ('V8USERPWDPLCS', 'V8USERS', 'V8USERSMATKEYS', '_USERSWORKHISTORY', '_EXTENSIONSINFO', '_EXTENSIONSINFONGS', '_EXTENSIONSRESTRUCT', '_EXTENSIONSRESTRUCTNGS')
     assert all(record['before']['table_census'].get(name, {}).get('rows') == 0 for name in empty_security)
-    invoke('export-before', [native, 'infobase', 'config', 'export', *common, work / 'before-export'])
+    invoke('export-before', [native, 'infobase', 'config', 'export', *common, before_export])
+    if case in FIRST_CASES:
+        assert role_root_signature(before_export)[:2]==([],[])
+        assert not role_export_differences(removal,before_export,expected_setup,canonical_role_tree(before_export),changed_setup)
+        nonservice=lambda label:{name:value for name,value in record[label]['table_census'].items() if name not in ('CONFIG','CONFIGSAVE','PARAMS','FILES')}
+        assert nonservice('seed')==nonservice('before'), 'native last Role removal changed retained data'
+        role_entry={'source':tree(before_export)}
+        role_target,role_target_entry=role_source,role_entry
+        record['role_free_setup']=True
+    if role_case:
+        expected,changed=prepare_role_edit(case,role_source,role_entry,role_target,role_target_entry,donor,before_export,source,work)
+        source_hashes=tree(source)
+        actual_changed=source_delta(canonical_role_tree(before_export),expected)
+        assert actual_changed==changed, 'canonical Role edit changed a different path census'
+        record.update({'source_hashes':source_hashes,'changed_source_paths':changed})
+        save()
     if case in REGISTRY_ONLY_CASES:
         actual_hashes,actual_changed,_=prepare_membership_export(case,before,before_entry,target,target_entry,source,work/'before-export')
         assert actual_hashes==source_hashes and actual_changed==changed
     invoke('import', [native, 'infobase', 'config', 'import', *common, source])
-    snapshot('staged')
+    staged_rows=snapshot('staged')
     invoke('apply', [native, 'infobase', 'config', 'apply', *common, '--dynamic=disable', '--force'])
-    snapshot('applied')
+    native_rows=snapshot('applied')
     invoke('export-after', [native, 'infobase', 'config', 'export', *common, work / 'applied-export'])
     record['native_export'] = tree(work / 'applied-export')
+    if role_case:
+        record['native_role_semantic_differences']=role_export_differences(source,work/'applied-export',expected,canonical_role_tree(work/'applied-export'),changed)
     invoke('repeat', [native, 'infobase', 'config', 'apply', *common, '--dynamic=disable', '--force'])
-    snapshot('repeat')
+    native_repeat=snapshot('repeat')
+    record['native_repeat_delta']=file_snapshot_delta(native_rows,native_repeat)
+    record['native_reference_complete']=True
+    save()
+    if candidate is not None:
+        candidate_base=work/'candidate-base'
+        candidate_base.mkdir()
+        candidate_db=candidate_base/'1Cv8.1CD'
+        shutil.copyfile(work/'staged.1CD',candidate_db)
+        assert sha(candidate_db)==record['staged']['file_sha256']
+        own_common=['--db-path='+str(candidate_base),'--data='+str(work/'candidate-data'),'--platform='+profile]
+        def own(label,command,*args,accepted=(0,)):
+            return invoke(label,[candidate,'infobase','config',command,*own_common,*args],own=True,accepted=accepted)
+        result=own('candidate-apply','apply','--dynamic=disable','--force',accepted=None)
+        record['candidate_apply_exit']=result
+        candidate_rows=snapshot('candidate-applied',candidate_db)
+        if result:
+            record['candidate_refusal_preserved_stage']=sha(candidate_db)==record['staged']['file_sha256']
+            record['candidate_refusal_delta']=file_snapshot_delta(staged_rows,candidate_rows)
+            record['candidate_strict_pass']=False
+        else:
+            own('candidate-export','export',work/'candidate-export')
+            own_image=sha(candidate_db)
+            own('candidate-repeat','apply','--dynamic=disable','--force')
+            record['candidate_repeat_file_exact']=sha(candidate_db)==own_image
+            repeated=snapshot('candidate-repeat',candidate_db)
+            comparison=file_snapshot_delta(native_rows,candidate_rows)
+            record['candidate_vs_native']=comparison
+            record['candidate_repeat_delta']=file_snapshot_delta(candidate_rows,repeated)
+            native_tree=record['native_export']
+            own_tree=tree(work/'candidate-export')
+            record['candidate_export_diff_paths']=sorted(path for path in native_tree.keys()|own_tree.keys() if native_tree.get(path)!=own_tree.get(path))
+            record['candidate_registry_plain_equal']=file_registry_plain(native_rows)==file_registry_plain(candidate_rows)
+            record['candidate_stage_empty']=not candidate_rows['services']['CONFIGSAVE']
+            own('candidate-reverse-import','import',before_export)
+            own('candidate-reverse-apply','apply','--dynamic=disable','--force')
+            reverted=snapshot('candidate-reverted',candidate_db)
+            own('candidate-reverse-export','export',work/'candidate-reverse-export')
+            record['candidate_reverse_delta']=file_snapshot_delta(before_rows,reverted)
+            record['candidate_reverse_registry_plain_equal']=file_registry_plain(before_rows)==file_registry_plain(reverted)
+            record['candidate_reverse_source_equal']=canonical_role_tree(before_export)==canonical_role_tree(work/'candidate-reverse-export')
+            record['candidate_strict_pass']=(not record['candidate_export_diff_paths'] and not comparison['nonservice_tables_changed'] and comparison['table_definitions_equal']
+                and not any(comparison['service_raw_differences'].values()) and record['candidate_registry_plain_equal']
+                and record['candidate_stage_empty'] and record['candidate_repeat_file_exact']
+                and record['candidate_reverse_source_equal'] and record['candidate_reverse_registry_plain_equal']
+                and not record['candidate_reverse_delta']['nonservice_tables_changed'] and record['candidate_reverse_delta']['table_definitions_equal']
+                and not reverted['services']['CONFIGSAVE'])
+        save()
     assert sha(before / 'applied.1CD') == before_entry['applied_sha256']
     assert tree(before / 'source') == before_entry['source'] and tree(target / 'source') == target_entry['source']
     if donor is not None:
@@ -571,6 +828,8 @@ def main():
     parser.add_argument('--reader-sha256', required=True)
     parser.add_argument('--native27', type=Path, required=True)
     parser.add_argument('--native85', type=Path, required=True)
+    parser.add_argument('--candidate',type=Path,help='also replay the own binary on a byte-exact clone of each actual native stage')
+    parser.add_argument('--candidate-sha256')
     parser.add_argument('--execute', action='store_true', help='run native references; default is read-only plan')
     parser.add_argument('--matrix', choices=('roles', 'registry', 'all'), default='roles', help='choose Role, descriptor-only registry cohort, or both')
     parser.add_argument('--case', action='append', choices=sorted({case for case, *_ in CASES} | set(FIRST_CASES) | {RETAINED_BODY_CASE} | set(REGISTRY_CASES) | set(REGISTRY_ONLY_CASES) | set(RETAINED_DESCRIPTORS)), help='run only these isolated cases (repeatable); default is the complete selected matrix')
@@ -582,13 +841,17 @@ def main():
     assert controls.is_relative_to(lab)
     manifest_path = controls / 'manifest.json'
     assert sha(manifest_path) == CONTROL_MANIFEST
-    manifest = json.loads(manifest_path.read_bytes())
     reader = args.reader.resolve(strict=True)
     assert sha(reader) == args.reader_sha256
     executables = {PROFILES[0]: args.native27.resolve(strict=True), PROFILES[1]: args.native85.resolve(strict=True)}
+    for profile,exe in executables.items():
+        assert exe.name.lower()=='ibcmd.exe' and exe.parent.parent.name==profile
+    if args.candidate:
+        args.candidate=args.candidate.resolve(strict=True)
+        assert args.candidate_sha256 and sha(args.candidate)==args.candidate_sha256.lower()
     plans = []
     if args.matrix != 'registry':
-        plans.extend(role_cohort_plans(lab, controls))
+        plans.extend(role_cohort_plans(lab, controls, valid_first=True))
     if args.matrix != 'roles':
         plans.extend(registry_cohort_plans(lab))
     if args.profile:
@@ -601,7 +864,7 @@ def main():
     if not plans:
         parser.error('selection leaves no native cases')
     print('Validated controls; planned native existing stages:', len(plans), 'File reserve 15 GiB; SQL follow-up reserve 20 GiB')
-    disk = estimated_peak(lab, plans)
+    disk = estimated_peak(lab, plans,candidate=args.candidate is not None)
     print(json.dumps(disk, indent=2))
     if not args.execute:
         return
@@ -612,6 +875,11 @@ def main():
     root = lab / ('native-existing-' + lane + '-lifecycle-' + uuid.uuid4().hex)
     root.mkdir()
     receipt = {'control_manifest_sha256': CONTROL_MANIFEST, 'first_role_control_manifests': {p: pair[1] for p, pair in FIRST_ROLE_CONTROLS.items()}, 'reader_sha256': sha(reader), 'native_sha256': {p: sha(exe) for p, exe in executables.items()}, 'preflight': disk, 'planned_cases': [{'profile': p, 'case': case} for p, case, *_ in plans], 'cases': []}
+    if args.candidate:
+        info=json.loads(subprocess.check_output([str(args.candidate),'build-info'],timeout=30))
+        assert info.get('commit') and info.get('dirty') is False
+        receipt['candidate_build']=info
+        receipt['candidate_sha256']=sha(args.candidate)
     if args.matrix != 'roles':
         receipt['registry_control_manifests'] = [REGISTRY_COHORT[1], REGISTRY_AUX27[1]]
 
@@ -629,11 +897,24 @@ def main():
                     continue
                 record = {}
                 receipt['cases'].append(record)
-                run_case(root, Path(cache), executables[p], reader, p, case, old, new, old_entry, new_entry, donor, record, save)
+                reserve(lab)
+                try:
+                    run_case(root, Path(cache), executables[p], reader, p, case, old, new, old_entry, new_entry, donor, record, save,args.candidate)
+                except Exception as error:
+                    record.update({'profile':p,'case':case,'error':str(error),'success':False})
+                    save()
+                    reserve(lab)
+                finally:
+                    assert sha(old/'applied.1CD')==old_entry['applied_sha256']
+                    assert tree(old/'source')==old_entry['source'] and tree(new/'source')==new_entry['source']
+                    if donor is not None:
+                        folder,entry=donor
+                        assert sha(folder/'applied.1CD')==entry['applied_sha256'] and tree(folder/'source')==entry['source']
     receipt['complete'] = True
     save()
     print('Manifest', root / 'manifest.json', sha(root / 'manifest.json'))
+    return 0 if all(c.get('success') and (args.candidate is None or c.get('candidate_strict_pass')) for c in receipt['cases']) else 1
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

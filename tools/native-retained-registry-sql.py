@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zlib
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('file_lifecycle', Path(__file__).with_name('native-role-lifecycle.py'))
@@ -39,6 +40,7 @@ SQL_HELPERS = {
 }
 SERVICE_TABLES = frozenset(('config', 'configsave', 'params', 'files'))
 REGISTRY = '1a621f0f-5568-4183-bd9f-f6ef670e7090.si'
+ROLE_CASES = frozenset({case for case,*_ in fixture.CASES}|set(fixture.FIRST_CASES)|{fixture.RETAINED_BODY_CASE})
 PG_CENSUS = r"""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SELECT format('SELECT json_build_object(''kind'',''table'',''name'',%L,''rows'',coalesce(json_agg(row_to_json(r)),''[]''::json)) FROM ONLY public.%I r;',relname,relname) FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind='r' ORDER BY relname
 \gexec
@@ -126,6 +128,39 @@ def differences(left, right):
     }
 
 
+def registry_plain(snapshot):
+    params=[rows for name,rows in snapshot['tables'].items() if name.lower()=='params']
+    require(len(params)==1,'missing or ambiguous Params table')
+    parts=[]
+    for row in params[0]:
+        fields={k.lower():v for k,v in row.items()}
+        if fields['filename'].lower()!=REGISTRY:
+            continue
+        binary=fields['binarydata']
+        if isinstance(binary,dict):
+            packed=base64.b64decode(binary['binary'],validate=True)
+        else:
+            require(isinstance(binary,str) and binary.startswith('\\x'),'unknown registry bytea')
+            packed=bytes.fromhex(binary[2:])
+        parts.append((fields['partno'],packed))
+    parts.sort()
+    require(parts and [part for part,_ in parts]==list(range(len(parts))), 'incomplete registry parts')
+    decoder=zlib.decompressobj(-15)
+    plain=decoder.decompress(b''.join(data for _,data in parts))+decoder.flush()
+    require(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail,'invalid complete registry stream')
+    return plain
+
+
+def no_assigned_users(snapshot):
+    counts={}
+    for table in ('v8users','v8userpwdplcs','v8usersmatkeys','_usersworkhistory'):
+        rows=[rows for name,rows in snapshot['tables'].items() if name.lower()==table]
+        require(len(rows)==1, f'absent or ambiguous Role security relation: {table}')
+        counts[table]=len(rows[0])
+    require(not any(counts.values()), 'Role oracle seed is not an empty-user control')
+    return counts
+
+
 class Owned:
     def __init__(self, backend):
         self.id = uuid.uuid4().hex[:8]
@@ -135,7 +170,7 @@ class Owned:
 
 
 class Case:
-    def __init__(self, args, root, cache, backend, profile, case, source, entry, target, target_entry):
+    def __init__(self, args, root, cache, backend, profile, case, source, entry, target, target_entry, donor):
         reserve()
         self.args, self.backend, self.profile = args, backend, profile
         self.run = root / f'{backend}-{profile}-{case}'
@@ -146,6 +181,7 @@ class Case:
         self.native = args.native27 if profile == fixture.PROFILES[0] else args.native85
         self.source, self.entry, self.case = source, entry, case
         self.target, self.target_entry = target, target_entry
+        self.donor=donor
         self.native_db, self.own_db = Owned(backend), Owned(backend)
         self.env = dict(os.environ, TEMP=str(self.temp), TMP=str(self.temp), LANG='en_US.UTF-8', PGPORT=PG_PORT, PGCONNECTTIMEOUT='5', PGCLIENTENCODING='UTF8')
         self.receipt = {'backend': backend, 'profile': profile, 'case': case, 'source_identities': entry['source'], 'native_sha256': fixture.sha(self.native), 'steps': [], 'snapshots': {}, 'cleanup': {}, 'owned_targets': {label:{'database':db.name,'directory':str(db.directory) if backend=='mssql' else None} for label,db in [('native',self.native_db),('candidate',self.own_db)]}}
@@ -271,9 +307,39 @@ class Case:
         original_source=self.run/'native-before-export'
         self.config('native-export-before',src,'config','export',original_source)
         source_tree=lambda path:{n:h for n,h in fixture.tree(path).items() if n!='ConfigDumpInfo.xml'}
+        role=self.case in ROLE_CASES
+        role_source,role_entry,role_target,role_target_entry=self.source,self.entry,self.target,self.target_entry
+        if role:
+            self.receipt['empty_security_seed']=no_assigned_users(before)
+        if self.case in fixture.FIRST_CASES:
+            # Derive the genuine native role-free preimage within this
+            # database timeline, rather than using malformed historical
+            # roles-all Config.versions captures as an ordinary stage.
+            setup=self.run/'first-role-setup'
+            setup.mkdir()
+            removal=setup/'remove-last'
+            expected_setup,changed_setup=fixture.prepare_role_edit('remove-last-role',self.source,self.entry,self.source,self.entry,None,original_source,removal,setup)
+            self.config('native-remove-last-import',src,'config','import',removal)
+            self.config('native-remove-last-apply',src,'config','apply','--dynamic=disable','--force')
+            role_free=self.snapshot('native-role-free',src)
+            setup_changes=differences(before,role_free)
+            require(stage_empty(role_free) and setup_changes['catalog_equal'] and not setup_changes['nonservice_tables_changed'],'native role-free setup changed unrelated data or schema')
+            no_assigned_users(role_free)
+            role_source=self.run/'role-free'
+            role_source.mkdir()
+            original_source=role_source/'source'
+            self.config('native-role-free-export',src,'config','export',original_source)
+            require(fixture.role_root_signature(original_source)[:2]==([],[]),'native setup still has Role/default references')
+            require(not fixture.role_export_differences(removal,original_source,expected_setup,source_tree(original_source),changed_setup),'native role-free setup differs from controlled source')
+            before=role_free
+            role_entry={'source':fixture.tree(original_source)}
+            role_target,role_target_entry=role_source,role_entry
+            self.receipt['role_free_setup']=setup_changes
         original=source_tree(original_source)
         membership=self.case in fixture.REGISTRY_ONLY_CASES
-        if membership:
+        if role:
+            expected,changed=fixture.prepare_role_edit(self.case,role_source,role_entry,role_target,role_target_entry,self.donor,original_source,edit,self.run)
+        elif membership:
             fixture.prepare_membership_export(self.case,self.source,self.entry,self.target,self.target_entry,edit,original_source)
         else:
             shutil.copytree(original_source,edit)
@@ -281,8 +347,11 @@ class Case:
             p=edit/relative
             p.write_bytes(fixture.replace_bytes_once(p.read_bytes(),old,new))
         edited=fixture.tree(edit)
-        changed=fixture.verified_delta(self.case,original,source_tree(edit))
-        if not membership:
+        actual_changed=fixture.verified_delta(self.case,original,source_tree(edit))
+        if role:
+            require(changed==actual_changed, 'canonical Role edit changed a different path census')
+        changed=actual_changed
+        if not membership and not role:
             require(changed==[relative], 'unexpected source delta')
         self.receipt['changed_source_paths']=changed
         self.receipt['edited_source']=edited
@@ -305,6 +374,8 @@ class Case:
         self.receipt['native_transition']=differences(before,native)
         self.receipt['native_repeat']=differences(native,repeated)
         self.receipt['native_stage_empty']=stage_empty(native)
+        if role:
+            self.receipt['native_role_semantic_differences']=fixture.role_export_differences(edit,self.run/'native-export',expected,source_tree(self.run/'native-export'),changed)
         self.receipt['native_reference_complete']=True
         self.record()
         own=self.config('candidate-apply-edit',dst,'config','apply','--dynamic=disable','--force',own=True,accepted=None)
@@ -324,11 +395,15 @@ class Case:
         self.receipt['candidate_repeat']=differences(candidate,second)
         self.receipt['candidate_stage_empty']=stage_empty(candidate)
         self.receipt['source_equal']=source_tree(self.run/'native-export')==source_tree(self.run/'candidate-export')=={n:h for n,h in edited.items() if n!='ConfigDumpInfo.xml'}
+        if role:
+            self.receipt['native_candidate_source_equal']=source_tree(self.run/'native-export')==source_tree(self.run/'candidate-export')
+            self.receipt['candidate_role_semantic_differences']=fixture.role_export_differences(edit,self.run/'candidate-export',expected,source_tree(self.run/'candidate-export'),changed)
+            self.receipt['registry_plain_equal']=registry_plain(native)==registry_plain(candidate)
         # Standalone own-source preparation as well as the cloned native
         # stage: reverse precisely the same property from the candidate's
         # canonical export and verify the complete initial source tree.
         reverse=self.run/'candidate-reverse-source'
-        if membership:
+        if membership or role:
             shutil.copytree(original_source,reverse)
         else:
             shutil.copytree(self.run/'candidate-export',reverse)
@@ -344,9 +419,11 @@ class Case:
         self.config('candidate-reverse-export',dst,'config','export',self.run/'candidate-reverse-export',own=True)
         self.receipt['reverse_application']=differences(second,reverted)
         self.receipt['own_source_roundtrip']=source_tree(self.run/'candidate-reverse-export')==source_tree(reverse) and self.receipt['reverse_preparation_only_stage'] and not self.receipt['reverse_application']['nonservice_tables_changed'] and self.receipt['reverse_application']['catalog_equal'] and stage_empty(reverted)
-        if membership:
+        if membership or role:
             restored=differences(before,reverted)
             self.receipt['reverse_registry_equal']=REGISTRY not in {name for name,_ in restored['service_payload_changes']['params']}
+            if role:
+                self.receipt['reverse_registry_plain_equal']=registry_plain(before)==registry_plain(reverted)
             self.receipt['own_source_roundtrip'] &= self.receipt['reverse_registry_equal'] and not restored['nonservice_tables_changed'] and restored['catalog_equal']
         params_changed={name for name,_ in compare['service_payload_changes']['params']}
         self.receipt['registry_equal']=REGISTRY not in params_changed
@@ -357,6 +434,9 @@ class Case:
         self.receipt['strict_pass']=self.receipt['stable_roundtrip'] and not compare['tables_changed'] and not self.receipt['native_repeat']['tables_changed'] and self.receipt['native_repeat']['catalog_equal'] and self.receipt['candidate_repeat']['catalog_equal']
         require(fixture.tree(self.source/'source')==self.entry['source'], 'frozen source changed')
         require(fixture.tree(self.target/'source')==self.target_entry['source'], 'frozen target changed')
+        if self.donor is not None:
+            folder,entry=self.donor
+            require(fixture.tree(folder/'source')==entry['source'], 'frozen Role donor changed')
         self.record()
 
     def cleanup(self):
@@ -380,8 +460,9 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend',choices=('mssql','postgres','all'),default='all')
     parser.add_argument('--profile',action='append',choices=fixture.PROFILES)
-    parser.add_argument('--matrix',choices=('retained','membership','all'),default='retained')
-    parser.add_argument('--case',action='append',choices=sorted(set(fixture.RETAINED_DESCRIPTORS)|set(fixture.REGISTRY_ONLY_CASES)))
+    parser.add_argument('--matrix',choices=('retained','membership','roles','all'),default='retained')
+    parser.add_argument('--controls',type=Path,help='immutable Role controls, required for roles')
+    parser.add_argument('--case',action='append',choices=sorted(set(fixture.RETAINED_DESCRIPTORS)|set(fixture.REGISTRY_ONLY_CASES)|ROLE_CASES))
     parser.add_argument('--binary',type=Path)
     parser.add_argument('--binary-sha256')
     parser.add_argument('--native27',type=Path,required=True)
@@ -407,9 +488,15 @@ def main():
     if 'mssql' in backends:
         require(args.sqlcmd is not None and Path(args.sqlcmd).is_file() and PS.is_file() and (ROOT/'sql').resolve(strict=True).is_relative_to(ROOT.resolve()), 'MSSQL administrative tools or owned F directory absent')
         args.sqlcmd=Path(args.sqlcmd).resolve(strict=True)
-    selected=set(fixture.RETAINED_DESCRIPTORS if args.matrix!='membership' else ())
-    if args.matrix!='retained': selected.update(fixture.REGISTRY_ONLY_CASES)
-    plans=[p for p in fixture.registry_cohort_plans(ROOT) if p[1] in selected and (not args.profile or p[0] in args.profile) and (not args.case or p[1] in args.case)]
+    if args.matrix=='roles':
+        require(args.controls is not None,'Role matrix requires --controls')
+        cohort=fixture.role_cohort_plans(ROOT,args.controls,valid_first=True)
+        selected=ROLE_CASES
+    else:
+        selected=set(fixture.RETAINED_DESCRIPTORS if args.matrix!='membership' else ())
+        if args.matrix!='retained': selected.update(fixture.REGISTRY_ONLY_CASES)
+        cohort=fixture.registry_cohort_plans(ROOT)
+    plans=[p for p in cohort if p[1] in selected and (not args.profile or p[0] in args.profile) and (not args.case or p[1] in args.case)]
     require(plans and (not args.case or set(args.case)<={p[1] for p in plans}), 'no matching frozen cases')
     count=len(plans)*len(backends)
     kept=count*24*MIB+(len(plans)*64*MIB if args.keep_stage_backup and 'mssql' in backends else 0)
@@ -431,9 +518,9 @@ def main():
         if not any(p[0]==profile for p in plans): continue
         with tempfile.TemporaryDirectory(prefix='native-cache-',dir=root) as cache:
             for backend in backends:
-                for p,case,source,target,entry,target_entry,_ in plans:
+                for p,case,source,target,entry,target_entry,donor in plans:
                     if p!=profile: continue
-                    job=Case(args,root,Path(cache),backend,profile,case,source,entry,target,target_entry)
+                    job=Case(args,root,Path(cache),backend,profile,case,source,entry,target,target_entry,donor)
                     try:
                         job.run_case()
                     except Exception as error:

@@ -6,14 +6,12 @@ import hashlib
 import importlib.util
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
-import xml.etree.ElementTree as ET
 import zlib
 
 sys.dont_write_bytecode = True
@@ -70,136 +68,15 @@ def registry_plain(snapshot):
 def tree(root):
     return {p: h for p, h in native.tree(root).items() if p != 'ConfigDumpInfo.xml'}
 
-MD = '{http://v8.1c.ru/8.3/MDClasses}'
-
-
-def role_root(folder):
-    root = ET.parse(folder/'Configuration.xml').getroot()
-    config = root.find(MD+'Configuration')
-    assert config is not None
-    members = config.find(MD+'ChildObjects')
-    defaults = config.find(MD+'Properties').find(MD+'DefaultRoles')
-    assert members is not None and defaults is not None
-    return root, members, defaults
-
-
-def semantic_xml(node):
-    text=node.text or ''
-    tail=node.tail or ''
-    return (node.tag,sorted(node.attrib.items()),text if text.strip() else '',
-            tail if tail.strip() else '',[semantic_xml(child) for child in node])
-
-
-def role_root_signature(folder):
-    root,members,defaults=role_root(folder)
-    roles=[node.text for node in members if node.tag==MD+'Role']
-    assert len(roles)==len(set(roles))
-    refs=[semantic_xml(node) for node in defaults]
-    for node in list(members):
-        if node.tag==MD+'Role':
-            members.remove(node)
-    for node in list(defaults):
-        defaults.remove(node)
-    return sorted(roles),refs,semantic_xml(root)
-
-
-def prepare_role_edit(case, old, old_entry, target, target_entry, donor, initial, source, scratch):
-    desired=scratch/'authored'
-    native.prepare_source(case,target,desired,donor)
-    expected=native.planned_source(case,target,target_entry,donor)
-    assert native.tree(desired)==expected
-    changed=native.source_delta(old_entry['source'],expected)
-    shutil.copytree(initial,source)
-    own_before=role_root_signature(initial)
-    authored_before=role_root_signature(old/'source')
-    authored_after=role_root_signature(desired)
-    assert own_before[:2]==authored_before[:2], 'own baseline Role membership/default references differ'
-    root=source/'Configuration.xml'
-    data=root.read_bytes()
-    if authored_before[0]!=authored_after[0] or authored_before[1]!=authored_after[1]:
-        _,desired_members,_=role_root(desired)
-        ordered=[node.text for node in desired_members if node.tag==MD+'Role']
-        m=re.search(rb'<ChildObjects>(.*?)</ChildObjects>',data,re.S)
-        assert m is not None
-        children=m.group(1)
-        if authored_before[0]!=authored_after[0]:
-            # Match the canonical XML emitter's one-member-per-line format.
-            # Inserting raw adjacent tags creates invalid source names for
-            # the line-oriented configuration inventory reader.
-            lines=list(re.finditer(rb'(?m)^\t\t\t<Role>[^<]*</Role>\r?\n',children))
-            assert len(lines)==len(own_before[0])
-            insert=b''.join(f'\t\t\t<Role>{name}</Role>\r\n'.encode() for name in ordered)
-            if lines:
-                assert all(a.end()==b.start() for a,b in zip(lines,lines[1:]))
-                children=children[:lines[0].start()]+insert+children[lines[-1].end():]
-            else:
-                # The measured Role group follows SessionParameter and
-                # precedes CommonTemplate in the schema's child XML order.
-                earlier={b'Language',b'Subsystem',b'StyleItem',b'Style',b'CommonPicture',b'Interface',b'SessionParameter'}
-                following=next((line for line in re.finditer(rb'(?m)^\t\t\t<(\w+)>[^<]*</\1>\r?\n',children) if line.group(1) not in earlier),None)
-                assert following is not None, 'first Role fixture lacks a following root member'
-                children=children[:following.start()]+insert+children[following.start():]
-            data=data[:m.start(1)]+children+data[m.end(1):]
-        if authored_before[1]!=authored_after[1]:
-            pattern=rb'<DefaultRoles(?:\s*/>|>.*?</DefaultRoles>)'
-            _,_,desired_defaults=role_root(desired)
-            refs=[node.text for node in desired_defaults]
-            if refs:
-                assert all(ref and ref.startswith('Role.') for ref in refs)
-                content=b''.join(f'\t\t\t\t<xr:Item xsi:type="xr:MDObjectRef">{ref}</xr:Item>\r\n'.encode() for ref in refs)
-                desired_default=b'<DefaultRoles>\r\n'+content+b'\t\t\t</DefaultRoles>'
-            else:
-                desired_default=b'<DefaultRoles/>'
-            data,count=re.subn(pattern,lambda _:desired_default,data,flags=re.S)
-            assert count==1
-        root.write_bytes(data)
-    for relative in changed:
-        if relative=='Configuration.xml':
-            continue
-        assert Path(relative).parts[0]=='Roles'
-        edit=source/relative
-        assert edit.resolve().is_relative_to(source.resolve())
-        if relative not in expected:
-            assert edit.is_file()
-            edit.unlink()
-        else:
-            edit.parent.mkdir(parents=True,exist_ok=True)
-            shutil.copyfile(desired/relative,edit)
-    own_after=role_root_signature(source)
-    assert own_after[:2]==authored_after[:2]
-    assert own_after[2]==own_before[2], 'unrelated root properties or objects changed'
-    return tree(source),changed
-
-
-def role_export_differences(source,readback,expected,actual,changed):
-    differences=[]
-    for relative in sorted(expected.keys()|actual.keys()):
-        if expected.get(relative)==actual.get(relative):
-            continue
-        if relative not in expected or relative not in actual:
-            differences.append(relative)
-        elif relative=='Configuration.xml' and relative in changed:
-            if role_root_signature(source)!=role_root_signature(readback):
-                differences.append(relative)
-        elif relative in changed and relative.startswith('Roles/'):
-            if semantic_xml(ET.parse(source/relative).getroot())!=semantic_xml(ET.parse(readback/relative).getroot()):
-                differences.append(relative)
-        else:
-            differences.append(relative)
-    return differences
-
-
 if args.matrix=='roles':
     if not args.controls:
         parser.error('--controls is required for the Role matrix')
-    plans=list(native.role_cohort_plans(lab,args.controls))
+    plans=list(native.role_cohort_plans(lab,args.controls,valid_first=args.role_free_from_valid))
     if args.role_free_from_valid:
         # The independent historical roles-all preimages have a malformed
         # ordinary versions count. Keep their strict refusal as separate
         # evidence; obtain a role-free image by a real reversible removal.
-        valid={p: (old,old_entry) for p,case,old,_,old_entry,_,_ in plans if case=='remove-last-role'}
-        plans=[(p,case,*([valid[p][0]]*2),*([valid[p][1]]*2),donor)
-               for p,case,_,_,_,_,donor in plans if case in native.FIRST_CASES]
+        plans=[plan for plan in plans if plan[1] in native.FIRST_CASES]
 else:
     if args.role_free_from_valid:
         parser.error('--role-free-from-valid requires --matrix roles')
@@ -262,7 +139,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 setup=root/'setup'
                 setup.mkdir()
                 setup_edit=root/'setup-edit'
-                expected_setup,changed_setup=prepare_role_edit('remove-last-role',old,old_entry,old,old_entry,None,initial_source,setup_edit,setup)
+                expected_setup,changed_setup=native.prepare_role_edit('remove-last-role',old,old_entry,old,old_entry,None,initial_source,setup_edit,setup)
                 config('import',setup_edit)
                 config('apply','--force','--dynamic=disable')
                 role_free=snapshot('role-free')
@@ -271,8 +148,8 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 role_source.mkdir()
                 initial_source=role_source/'source'
                 config('export',initial_source)
-                assert not role_root_signature(initial_source)[0] and not role_root_signature(initial_source)[1]
-                assert not role_export_differences(setup_edit,initial_source,expected_setup,tree(initial_source),changed_setup)
+                assert not native.role_root_signature(initial_source)[0] and not native.role_root_signature(initial_source)[1]
+                assert not native.role_export_differences(setup_edit,initial_source,expected_setup,tree(initial_source),changed_setup)
                 before=role_free
                 role_entry={'source':native.tree(initial_source)}
                 role_target,role_target_entry=role_source,role_entry
@@ -286,7 +163,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 counts={name:len(tables(before)[name]['data']['rows']) for name in security}
                 assert all(count==0 for count in counts.values())
                 row['security_counts']=counts
-                expected,changed=prepare_role_edit(case,role_source,role_entry,role_target,role_target_entry,donor,initial_source,source,root)
+                expected,changed=native.prepare_role_edit(case,role_source,role_entry,role_target,role_target_entry,donor,initial_source,source,root)
                 row['changed_source_paths']=changed
                 row['before_source_sha256']=hashlib.sha256(json.dumps(initial,sort_keys=True).encode()).hexdigest()
             elif membership:
@@ -326,7 +203,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             row['xml_exact']=actual==expected
             row['xml_diff_paths']=sorted(k for k in actual.keys()|expected.keys() if actual.get(k)!=expected.get(k))
             if role_case:
-                row['semantic_diff_paths']=role_export_differences(source,root/'readback',expected,actual,changed)
+                row['semantic_diff_paths']=native.role_export_differences(source,root/'readback',expected,actual,changed)
                 row['semantic_export_equal']=not row['semantic_diff_paths']
             applied_image=native.sha(db)
             config('apply','--force','--dynamic=disable')

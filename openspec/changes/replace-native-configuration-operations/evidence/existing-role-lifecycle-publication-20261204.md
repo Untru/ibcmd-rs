@@ -107,6 +107,38 @@ native first-state controls or valid role-free images derived from them,
 not same-stage native export comparisons. The malformed-count guard and
 native-source parity baselines have not been relaxed.
 
+## Same-stage File and SQL oracle lanes
+
+The shared canonical Role overlay is now used by
+`tools/native-role-lifecycle.py --matrix roles` and
+`tools/native-retained-registry-sql.py --matrix roles --controls <controls>`.
+Both derive the actual native role-free preimage by removing the last
+Role from a valid empty-role seed; they do not treat a malformed historical
+version counter as valid. The six own derived-first cases still pass
+after extracting the shared helper (96 commands, repeat receipt
+`261eed0631228ec731f59b9a46aa33b648651fcc0439c1ba49649ca21abc12f5`).
+
+The File driver accepts a sealed `--candidate` and `--candidate-sha256`,
+copies each newly captured native staged image byte-exactly, and runs
+the candidate with empty PATH. It records every native/candidate export
+path (including ConfigDumpInfo), table definition, nonservice data,
+raw service row, inflated registry, repeat, and reversed source. SQL
+replays clone an actual native stage within the independently bound
+disposable SQL cluster and additionally record the inflated registry
+and semantic Role-source differences. No SQL capability or equality
+gate is weakened by those extra diagnostics.
+
+Dry-run verified the 30 File cases and the 60 SQL cases (two backend
+types), both exact platform executables, the immutable controls and
+the candidate hash. The comparator self-check on a frozen generated
+File snapshot found no differences and the SQL bytea decoder reproduced
+the identical inflated registry. These are orchestration checks, not
+live parity results. With the unchanged reserves, estimated File peak
+including the candidate clones is 4,236,158,510 bytes above 15 GiB,
+and full SQL peak 4,194,304,000 bytes above 20 GiB. At preflight only
+16,158,228,480 bytes were free on the laboratory volume, so both lanes
+correctly reported ineligible and wrote no native/database artifacts.
+
 This is a real intermediate step, not complete #817 acceptance. Native
 same-stage publication and live PostgreSQL/MSSQL execution, the independent
 assigned-user deletion/rename/default/security transition, mixed runtime
