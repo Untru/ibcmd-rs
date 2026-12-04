@@ -32,3 +32,25 @@ provides the acceptance scenario once the first registry/service lifecycle
 and exact mutation profiles are proven. No experimental registry writes,
 opaque descriptor fabrication, profile aliasing or permission changes were
 performed.
+
+## Read-only diagnostic measurements
+
+The #840 candidate exposes `mssql-extension-first-install-check` with an
+optional main-configuration reference context. Nine offline invocations
+returned strict source proof: original 1.2.0.7 source, proposed 1.2.0.8
+source, and retained original CFE paired with its XML, for each exact build.
+The original package has 54 complete packed graph rows and the update has 56.
+No publication capability is asserted.
+
+An additional live run on each of the three synthetic targets verified the
+exact RAS build, independently observed SQL schema fingerprint, a whole-registry
+census of zero rows and a non-colliding proposed identity; all returned exit 0.
+The read-only observation is not an exclusive preimage, nor does the command
+claim to establish a physical database binding or idle generation. Independent
+administrative registration readback was consistent with all three target SQL
+names. 1529's measured read fingerprint must not admit its writer.
+
+All three builds report `publication_supported=false`; the two earlier
+measured writer profiles admit the package's storage dialect, while the exact
+1529 writer remains unadmitted. These checks preserve, rather than replace,
+the outstanding first-publication and live additive data-retention criteria.
