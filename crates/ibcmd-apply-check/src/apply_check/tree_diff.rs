@@ -189,6 +189,23 @@ fn label_of(key: &Key, child: &Element) -> Option<String> {
     }
 }
 
+/// The descriptor writers store an absent MinValue or MaxValue as undefined,
+/// the same as an explicit nil. FillValue defaults depend on the writer.
+fn omitted_nil_attribute_bound(path: &[Seg], child: &Element, parent: &Element) -> bool {
+    let [objects, field, properties] = path else {
+        return false;
+    };
+    objects.name == "ChildObjects"
+        && matches!(field.name.as_str(), "Attribute" | "Dimension" | "Resource")
+        && properties.name == "Properties"
+        && matches!(child.name.as_str(), "MinValue" | "MaxValue")
+        && child.attrs.len() == 1
+        && child.is_nil()
+        && child.children.is_empty()
+        && child.text.trim().is_empty()
+        && parent.children_named(&child.name).count() == 1
+}
+
 /// Every difference between two objects' element trees (`old` and `new` are
 /// the object elements, `<Catalog uuid=...>`).
 pub fn diff(old: &Element, new: &Element) -> Vec<Change> {
@@ -253,13 +270,17 @@ fn diff_element(old: &Element, new: &Element, path: &mut Vec<Seg>, out: &mut Vec
         .collect::<HashMap<_, _>>();
 
     for (key, child) in &old_children {
+        let other = new_index.get(key).copied();
+        if other.is_none() && omitted_nil_attribute_bound(path, child, old) {
+            continue;
+        }
         let seg = Seg {
             name: child.name.clone(),
             label: label_of(key, child),
         };
         path.push(seg);
-        match new_index.get(key) {
-            Some(&index) => diff_element(child, new_children[index].1, path, out),
+        match other {
+            Some(index) => diff_element(child, new_children[index].1, path, out),
             None => out.push(Change {
                 path: path.clone(),
                 op: ChangeOp::Removed,
@@ -268,7 +289,7 @@ fn diff_element(old: &Element, new: &Element, path: &mut Vec<Seg>, out: &mut Vec
         path.pop();
     }
     for (key, child) in &new_children {
-        if old_index.contains_key(key) {
+        if old_index.contains_key(key) || omitted_nil_attribute_bound(path, child, new) {
             continue;
         }
         path.push(Seg {
@@ -320,6 +341,30 @@ mod tests {
 
     fn tree(xml: &str) -> Element {
         parse_element_tree(xml.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn a_missing_attribute_bound_is_equivalent_only_to_a_nil_bound() {
+        let catalog = |value: &str| {
+            format!(
+                r#"<Catalog xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><ChildObjects><Attribute uuid="attr"><Properties><Name>Label</Name>{value}</Properties></Attribute></ChildObjects></Catalog>"#,
+            )
+        };
+        let omitted = catalog("");
+        let nil = catalog(r#"<MinValue xsi:nil="true"/><MaxValue xsi:nil="true"/>"#);
+        assert!(diff(&tree(&nil), &tree(&omitted)).is_empty());
+        assert!(diff(&tree(&omitted), &tree(&nil)).is_empty());
+        for element in [
+            r#"<FillValue xsi:type="xs:string"/>"#,
+            r#"<FillValue xsi:nil="true"/>"#,
+            r#"<FillValue xsi:nil="false"/>"#,
+            r#"<MinValue xsi:nil="true">42</MinValue>"#,
+            r#"<MaxValue xsi:nil="true"/><MaxValue xsi:nil="true"/>"#,
+        ] {
+            assert!(!diff(&tree(&catalog(element)), &tree(&omitted)).is_empty());
+        }
+        let owner = r#"<Catalog xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Properties><FillValue xsi:nil="true"/></Properties></Catalog>"#;
+        assert!(!diff(&tree(owner), &tree("<Catalog><Properties/></Catalog>")).is_empty());
     }
 
     fn changes(old: &str, new: &str) -> Vec<String> {
