@@ -167,5 +167,32 @@ The targeted regression passed, followed by the full
 `cargo test --locked -p ibcmd-config-apply --lib --no-default-features`
 (365 passed, 0 failed, 15 existing ignores). The physical-adapter policy
 guard passed without changing its baseline. The actual corrected MSSQL 27
-roundtrip remains to be replayed using the next integrated sealed build;
-the MSSQL 1529 capability and assigned-user scope remain unchanged.
+roundtrip was then replayed with the clean integrated candidate
+`482c486f10cb6c0d52173d82e68c20d4108ff11f` (build-info `dirty=false`),
+SHA-256 `2f270c294c4f087e372880da2e62483cc2ddc0b7122d4544f9fc9a964ed939e0`.
+The full actual MSSQL 8.3.27.2214 add-rights own cycle passed: create,
+canonical seed import/apply, controlled edit import/apply, export, repeat
+and reverse import/apply/export. Reverse canonical XML, inflated Role
+registry and DBNames were exact; all application data and physical table
+definitions remained unchanged, all security/extension relation censuses
+stayed empty, and ConfigSave was consumed. The disposable database was
+dropped and absence verified. Receipt
+`own-retained-registry-sql-e14fbe7e4d4b450f9e730e075d8ea217/manifest.json`,
+SHA-256 `d35e9185e9d65ba9aea2caf116d43b87ac206c6ad1736a47b95a98721049ab68`.
+This proves the SQL batch-name correction on an actual backend, not only
+generated SQL text. Clippy for all `ibcmd-config-apply` targets passed.
+
+The same sealed executable independently ran the 8.5.1.1529 MSSQL
+negative control. Initial own create/import/apply and the edit import
+succeeded; the edit apply refused the explicit undeclared
+`mssql.config.apply.existing-registry-leaf` capability. The complete
+post-refusal SQL census matched the prepared stage exactly: every table
+definition, every row and all service payloads were unchanged. The owned
+database was then dropped and its absence verified. Receipt
+`own-retained-registry-sql-7f6ff1e7f799449a9cf280bbc43f3c54/manifest.json`,
+SHA-256 `819ce93603a665e195394a987de9604fdc9f09b3236e03ff3ab67733ab43857a`.
+The existing profile evidence explicitly requires a native SQL same-stage
+comparison for that capability; no corresponding complete historical
+1529 MSSQL Role/registry stage was found. The own File/PostgreSQL results
+are not a substitute for that backend's evidence, so neither the profile
+capability nor the assigned-user guard was changed.
