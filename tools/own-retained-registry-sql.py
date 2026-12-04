@@ -420,11 +420,15 @@ class OwnCase(SQL.Case):
             self.receipt['cache_sha256'] = caches
             cache_restored = caches['before'] == caches['reversed']
             self.receipt['reverse_caches_plain_exact'] = cache_restored
+            cache_name = SQL.common_form.CACHES['functional_options']
+            self.receipt['functional_option_inverse_map_exact'] = SQL.common_form.functional_option_cache_transition(
+                SQL.param_plain(before, cache_name), SQL.param_plain(applied, cache_name),
+                SQL.common_form.form_owner_ids(baseline) if stage == 'remove' else frozenset())
         frozen = [(self.source, self.entry), (self.target, self.target_entry)]
         if self.donor is not None:
             frozen.append(self.donor)
         self.receipt['frozen_sources_unchanged'] = all(SQL.fixture.tree(folder / 'source') == entry['source'] and SQL.fixture.sha(folder / 'applied.1CD') == entry['applied_sha256'] and SQL.fixture.sha(folder / 'applied-rows.json') == entry['readback_sha256'] for folder, entry in frozen)
-        self.receipt['success'] = (rights_witness_ok and self.receipt['stage_empty'] and not self.receipt['semantic_differences'] and self.receipt['reverse_xml_exact'] and cache_restored and self.receipt['reverse_stage_empty'] and self.receipt['dbnames_exact'] and self.receipt['frozen_sources_unchanged'] and all(self.receipt[k]['catalog_equal'] and not self.receipt[k]['nonservice_tables_changed'] for k in ('applied_delta', 'reverse_delta', 'repeat_delta', 'reverse_stage_delta')) and not self.receipt['repeat_delta']['tables_changed'])
+        self.receipt['success'] = (rights_witness_ok and (role or self.receipt['functional_option_inverse_map_exact']) and self.receipt['stage_empty'] and not self.receipt['semantic_differences'] and self.receipt['reverse_xml_exact'] and cache_restored and self.receipt['reverse_stage_empty'] and self.receipt['dbnames_exact'] and self.receipt['frozen_sources_unchanged'] and all(self.receipt[k]['catalog_equal'] and not self.receipt[k]['nonservice_tables_changed'] for k in ('applied_delta', 'reverse_delta', 'repeat_delta', 'reverse_stage_delta')) and not self.receipt['repeat_delta']['tables_changed'])
         self.record()
 
 

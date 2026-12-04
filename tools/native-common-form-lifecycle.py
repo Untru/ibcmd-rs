@@ -45,6 +45,7 @@ CACHES = {
     'registry': '1a621f0f-5568-4183-bd9f-f6ef670e7090.si',
     'properties': 'c4629235-4823-4320-b8b5-1d08f4c6d612.si',
     'presentations': 'facbfffe-feb2-4d30-8930-a557b185e5c4.si',
+    'functional_options': 'cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si',
 }
 NAME_ROWS = frozenset(('dbnames', 'dbnamesversion-dbnames'))
 GIB = 1024**3
@@ -186,14 +187,58 @@ def logical_initial_physical_delta(before, after):
     }
 
 
-def cache(snapshot, name):
+def cache_plain(snapshot, name):
     parts = sorted((row for row in snapshot['services']['PARAMS'] if row['name'].lower() == name), key=lambda row: row['part'])
     assert parts and [p['part'] for p in parts] == list(range(len(parts)))
     packed = bytes.fromhex(''.join(p['hex'] for p in parts))
+    assert all(p['size'] == len(packed) for p in parts), 'incomplete logical cache size'
     decoder = zlib.decompressobj(-15)
     plain = decoder.decompress(packed) + decoder.flush()
     assert decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail
-    return hashlib.sha256(plain).hexdigest()
+    return plain
+
+
+def cache(snapshot, name):
+    return hashlib.sha256(cache_plain(snapshot, name)).hexdigest()
+
+
+def functional_option_inverse_map(plain):
+    """Strict measured flat CF8B5E0F inverse-cache envelope, not a prefix parse."""
+    match = re.fullmatch(rb'\xef\xbb\xbf\{0,\r\n\{([^{}\r\n]+)\}\r\n\}', plain)
+    assert match is not None, 'invalid complete functional option cache envelope'
+    tokens = iter(match.group(1).decode('ascii').split(','))
+    def count():
+        token = next(tokens)
+        value = int(token)
+        assert value >= 0 and str(value) == token, 'invalid functional option count'
+        return value
+    def identity():
+        token = next(tokens)
+        value = uuid.UUID(token)
+        assert value.int != 0 and str(value) == token, 'invalid functional option identity'
+        return token
+    result = {}
+    for _ in range(count()):
+        target = identity()
+        options = [identity() for _ in range(count())]
+        assert target not in result and options and len(options) == len(set(options)), 'duplicate/empty functional option cache entry'
+        result[target] = options
+    assert next(tokens, None) is None, 'trailing functional option cache values'
+    return result
+
+
+def functional_option_cache_transition(before, after, removed_owners=frozenset()):
+    """Only the controlled Form deletion removes target identities.
+
+    Preserve every other target's ordered option list and compare unchanged
+    maps byte-exactly. The runtime's hash-table iteration order can change
+    when the target set changes; the engine test separately proves the full
+    first-writer byte projection.
+    """
+    previous = functional_option_inverse_map(before)
+    expected = {target: options for target, options in previous.items() if target not in removed_owners}
+    effective = functional_option_inverse_map(after)
+    return effective == expected and (expected != previous or before == after)
 
 
 def create_source(original, target, stage, profile):
@@ -451,6 +496,10 @@ def main():
                 row['physical_delta'], row['physical_unchanged'] = bound_own_physical_delta(
                     historical_rows, after, form_owner_ids(baseline) if stage == 'remove' else frozenset())
                 row['caches'] = {kind:cache(after,name) for kind,name in CACHES.items()}
+                row['functional_option_inverse_map_exact'] = functional_option_cache_transition(
+                    cache_plain(historical_rows, CACHES['functional_options']),
+                    cache_plain(after, CACHES['functional_options']),
+                    form_owner_ids(baseline) if stage == 'remove' else frozenset())
                 row['body_caches_unchanged'] = stage!='body' or row['caches']==historical_cache
                 row['stage_empty'] = not after['services']['CONFIGSAVE']
                 settled_sha = HARNESS.sha(base/'1Cv8.1CD')
@@ -469,6 +518,7 @@ def main():
                 row['inverse_stage_empty'] = not reverted['services']['CONFIGSAVE']
                 row['source_unchanged'] = source_tree(source)==authored
                 row['logical_pass'] = (not row['xml_delta'] and row['physical_unchanged'] and row['body_caches_unchanged']
+                    and row['functional_option_inverse_map_exact']
                     and row['stage_empty'] and row['repeat_unchanged'] and not row['inverse_xml_delta']
                     and row['inverse_physical_unchanged'] and row['inverse_cache_equal'] and row['inverse_stage_empty'] and row['source_unchanged'])
                 save()
