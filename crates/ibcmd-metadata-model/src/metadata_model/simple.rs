@@ -9,7 +9,7 @@
 #[doc(hidden)]
 pub mod export;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use super::attribute::{
     attribute_body, attribute_body_with_type_pattern, bool_prop, localized_prop, typed_header,
@@ -450,6 +450,123 @@ fn owned_object_uuids(
 
 const TEMPLATES: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
 const SETTINGS_STORAGE_FORMS: &str = "b8533c0c-2342-4db3-91a2-c2b08cbf6b23";
+pub const SETTINGS_STORAGE_KIND: &str = ibcmd_schema::metadata_storage_facts::SETTINGS_STORAGE_KIND;
+
+/// A specialized owner whose stored order is Templates, Forms, but the
+/// semantic registry order is Forms, Templates (as in the XML writer).
+pub struct SettingsStorageMembers {
+    pub forms: ibcmd_restructure::descriptor::OwnedForms,
+    pub templates: Vec<String>,
+}
+
+fn exact_separate_group(group: &Brace, expected: &str) -> Result<Vec<String>> {
+    let [class, count, values @ ..] = group.as_list().context("owned child group envelope")? else {
+        bail!("owned child group envelope differs");
+    };
+    ensure!(
+        class.as_atom() == Some(expected)
+            && count
+                .as_atom()
+                .and_then(|value| value.parse::<usize>().ok())
+                == Some(values.len()),
+        "owned child class/count differs"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    values
+        .iter()
+        .map(|value| {
+            let id = value
+                .as_atom()
+                .context("owned child identity is not an atom")?;
+            let parsed = uuid::Uuid::parse_str(id)?;
+            ensure!(
+                !parsed.is_nil() && parsed.to_string() == id && seen.insert(id),
+                "invalid or duplicate owned child identity"
+            );
+            Ok(id.to_owned())
+        })
+        .collect()
+}
+
+pub fn settings_storage_owned_members(row: &Brace) -> Result<SettingsStorageMembers> {
+    let [version, owner, count, templates, forms] = row
+        .as_list()
+        .context("SettingsStorage descriptor envelope")?
+    else {
+        bail!("SettingsStorage descriptor envelope differs");
+    };
+    ensure!(
+        version.as_atom() == Some("1")
+            && owner.as_list().is_some()
+            && count
+                .as_atom()
+                .and_then(|value| value.parse::<usize>().ok())
+                == Some(2),
+        "SettingsStorage collection census differs"
+    );
+    let templates = exact_separate_group(templates, TEMPLATES)?;
+    let identities = exact_separate_group(forms, SETTINGS_STORAGE_FORMS)?;
+    ensure!(
+        identities.iter().all(|id| !templates.contains(id)),
+        "SettingsStorage Form/Template identity aliases"
+    );
+    Ok(SettingsStorageMembers {
+        forms: ibcmd_restructure::descriptor::OwnedForms {
+            class: SETTINGS_STORAGE_FORMS,
+            identities,
+        },
+        templates,
+    })
+}
+
+pub fn settings_storage_without_owned_forms(row: &Brace) -> Result<Brace> {
+    settings_storage_owned_members(row)?;
+    let mut projected = row.clone();
+    let [_, _, _, _, forms] = projected
+        .as_list_mut()
+        .context("SettingsStorage descriptor envelope")?
+        .as_mut_slice()
+    else {
+        bail!("SettingsStorage descriptor envelope differs");
+    };
+    *forms = collection(SETTINGS_STORAGE_FORMS, Vec::new());
+    Ok(projected)
+}
+
+/// The load/save Form slots belong to this specialized owner record. Their
+/// service role codes are not the reference-object Form roles.
+pub fn settings_storage_form_references_empty(row: &Brace) -> Result<bool> {
+    settings_storage_owned_members(row)?;
+    let [_, owner, ..] = row
+        .as_list()
+        .context("SettingsStorage descriptor envelope")?
+    else {
+        bail!("SettingsStorage descriptor envelope differs");
+    };
+    let [
+        revision,
+        header,
+        manager_type,
+        manager_value,
+        default_load,
+        default_save,
+        auxiliary_load,
+        auxiliary_save,
+    ] = owner.as_list().context("SettingsStorage owner record")?
+    else {
+        bail!("SettingsStorage owner record differs");
+    };
+    ensure!(
+        revision.as_atom() == Some("2")
+            && header.as_list().is_some()
+            && manager_type.as_atom().is_some()
+            && manager_value.as_atom().is_some(),
+        "SettingsStorage owner record differs"
+    );
+    Ok([default_load, default_save, auxiliary_load, auxiliary_save]
+        .into_iter()
+        .all(|value| value.as_atom() == Some(NIL_UUID)))
+}
 
 /// Canonical collection classes already used by the SettingsStorage encoder.
 pub(crate) fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'static str)>> {

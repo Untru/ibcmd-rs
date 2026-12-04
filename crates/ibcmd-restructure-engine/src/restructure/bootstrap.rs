@@ -880,13 +880,16 @@ pub fn plan_with_clock(
                     .with_context(|| format!("root has no class for {kind}"))?,
             )?;
             records.push(NewRecord {
-                uuid: object,
+                uuid: object.clone(),
                 parent: uuid.clone(),
                 kind: index,
                 name: header.name,
                 synonyms: escaped_synonyms(header.synonym),
                 flags,
             });
+            if kind == ibcmd_metadata_model::metadata_model::simple::SETTINGS_STORAGE_KIND {
+                records.extend(owned.records_for_parent(&object, &mut classes)?);
+            }
         }
     }
     ensure!(

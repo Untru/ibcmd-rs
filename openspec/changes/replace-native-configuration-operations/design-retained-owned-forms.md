@@ -106,3 +106,17 @@ routing or nil reference restriction is introduced for these families.
 The measured existing registrationless Node contract remains unchanged;
 distributed configuration-change registration needs its own proof before
 that scope can be published.
+
+### Specialized SettingsStorage owner
+
+SettingsStorage uses its own two-group stored descriptor rather than the
+generic reference-object collection layout. Bind its exact Template and
+Form classes/counts and compare the complete owner with only the Form
+collection removed. Registry order is the metadata model's semantic child
+order, while the stored collection order remains unchanged. The initial
+generated Manager/type services and all unrelated physical/service facts
+must stay intact during retained Form changes. Start with independently
+bound unreferenced managed Form add/body/descriptor/remove/inverse
+controls on both profiles. Load/save Form role assignments require their
+own measured service-cache vocabulary; do not assign an unrelated role
+code merely because a source reference can be resolved.

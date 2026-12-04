@@ -15,6 +15,10 @@ use ibcmd_metadata_model::metadata_model::{
     root::export::{
         UnsignedConfigurationFooter, configuration_descriptor_footer, unsigned_configuration_footer,
     },
+    simple::{
+        SETTINGS_STORAGE_KIND, settings_storage_form_references_empty,
+        settings_storage_owned_members, settings_storage_without_owned_forms,
+    },
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
@@ -113,7 +117,7 @@ impl ExistingOwnedFormsProjection {
 /// Typed owner layouts. The collection class is always derived from the
 /// actual schema and raw parent, not the display family name of a Form.
 pub fn owned_form_owner_supported(kind: &str) -> bool {
-    kind == JOURNAL
+    matches!(kind, JOURNAL | SETTINGS_STORAGE_KIND)
         || layout(kind).is_some_and(|schema| {
             schema
                 .collections
@@ -123,7 +127,11 @@ pub fn owned_form_owner_supported(kind: &str) -> bool {
 }
 
 pub(super) fn form_reference_roles_supported(kind: &str) -> bool {
-    owned_form_owner_supported(kind) && !matches!(kind, BUSINESS_PROCESS | TASK | JOURNAL)
+    owned_form_owner_supported(kind)
+        && !matches!(
+            kind,
+            BUSINESS_PROCESS | TASK | JOURNAL | SETTINGS_STORAGE_KIND
+        )
 }
 
 /// Exact declaring parent collection of the supported owner families; the
@@ -131,6 +139,8 @@ pub(super) fn form_reference_roles_supported(kind: &str) -> bool {
 pub fn owned_form_members(kind: &str, row: &Brace) -> Result<OwnedForms> {
     if kind == JOURNAL {
         journal_owned_forms(row)
+    } else if kind == SETTINGS_STORAGE_KIND {
+        Ok(settings_storage_owned_members(row)?.forms)
     } else {
         owned_forms(kind, row)
     }
@@ -170,6 +180,19 @@ fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
         ensure!(
             journal_without_owned_forms(before)? == journal_without_owned_forms(after)?,
             "owned Journal Form transition changes an unrelated owner property or collection"
+        );
+        return Ok(());
+    }
+    if kind == SETTINGS_STORAGE_KIND {
+        ensure!(
+            settings_storage_form_references_empty(before)?
+                && settings_storage_form_references_empty(after)?,
+            "unmeasured SettingsStorage Form roles"
+        );
+        ensure!(
+            settings_storage_without_owned_forms(before)?
+                == settings_storage_without_owned_forms(after)?,
+            "owned SettingsStorage Form transition changes an unrelated owner property or collection"
         );
         return Ok(());
     }
@@ -342,6 +365,29 @@ fn parent_members(
     tree: &Brace,
     forms: &OwnedForms,
 ) -> Result<Vec<RootMember>> {
+    if kind == SETTINGS_STORAGE_KIND {
+        ensure!(
+            object_names(kind, tree)?.uuid == owner,
+            "SettingsStorage direct member owner differs"
+        );
+        let declared = settings_storage_owned_members(tree)?;
+        ensure!(
+            declared.forms.class == forms.class && declared.forms.identities == forms.identities,
+            "SettingsStorage declaring Form census differs"
+        );
+        return Ok(forms
+            .identities
+            .iter()
+            .map(|uuid| RootMember {
+                uuid: uuid.clone(),
+                class: forms.class.to_owned(),
+            })
+            .chain(declared.templates.into_iter().map(|uuid| RootMember {
+                uuid,
+                class: ibcmd_restructure::descriptor::TEMPLATES.to_owned(),
+            }))
+            .collect());
+    }
     if kind != JOURNAL {
         return direct_members(owner, kind, tree);
     }
@@ -730,7 +776,8 @@ pub fn project_existing_owned_forms(
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            let (old_roles, new_roles) = if kind == JOURNAL {
+            let (old_roles, new_roles) = if matches!(kind.as_str(), JOURNAL | SETTINGS_STORAGE_KIND)
+            {
                 (BTreeMap::new(), BTreeMap::new())
             } else {
                 let old_facts = ObjectFacts::parse(kind, &old_tree)?;

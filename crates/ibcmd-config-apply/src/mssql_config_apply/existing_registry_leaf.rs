@@ -4857,6 +4857,34 @@ mod tests {
         state: usize,
         with_refs: bool,
     ) -> BTreeMap<String, Vec<u8>> {
+        reference_form_stage(
+            profile,
+            state,
+            with_refs,
+            &[
+                ("Enums", "Enum", "CovTemplate"),
+                ("ExchangePlans", "ExchangePlan", "CovTemplate"),
+                (
+                    "ChartsOfCharacteristicTypes",
+                    "ChartOfCharacteristicTypes",
+                    "CovTemplate",
+                ),
+                ("ChartsOfAccounts", "ChartOfAccounts", "CovTemplate"),
+                (
+                    "ChartsOfCalculationTypes",
+                    "ChartOfCalculationTypes",
+                    "CovCalculationTypes",
+                ),
+            ],
+        )
+    }
+
+    fn reference_form_stage(
+        profile: BootstrapProfile,
+        state: usize,
+        with_refs: bool,
+        owners: &[(&str, &str, &str)],
+    ) -> BTreeMap<String, Vec<u8>> {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -4866,21 +4894,6 @@ mod tests {
         let scaffold = fixtures.join("file-infobase").join(empty);
         let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
         let anchor = PathBuf::from("wide-reference-owned-forms");
-        let owners = [
-            ("Enums", "Enum", "CovTemplate"),
-            ("ExchangePlans", "ExchangePlan", "CovTemplate"),
-            (
-                "ChartsOfCharacteristicTypes",
-                "ChartOfCharacteristicTypes",
-                "CovTemplate",
-            ),
-            ("ChartsOfAccounts", "ChartOfAccounts", "CovTemplate"),
-            (
-                "ChartsOfCalculationTypes",
-                "ChartOfCalculationTypes",
-                "CovCalculationTypes",
-            ),
-        ];
         let declarations = owners
             .iter()
             .map(|(_, kind, owner)| format!("<{kind}>{owner}</{kind}>"))
@@ -4910,7 +4923,7 @@ mod tests {
             public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
         )
         .unwrap();
-        for (i, (folder, kind, owner)) in owners.into_iter().enumerate() {
+        for (i, &(folder, kind, owner)) in owners.iter().enumerate() {
             let owner_path = format!("{folder}/{owner}.xml");
             let mut xml = fs::read_to_string(public.join(&owner_path)).unwrap();
             if state != 0 {
@@ -5015,6 +5028,98 @@ mod tests {
         exercise_owned_managed_form(|profile, state| {
             wide_reference_form_stage(profile, state, true)
         });
+    }
+
+    #[test]
+    fn owned_settings_storage_managed_forms_bind_initial_and_existing_sql_plans() {
+        exercise_owned_managed_form(|profile, state| {
+            reference_form_stage(
+                profile,
+                state,
+                false,
+                &[("SettingsStorages", "SettingsStorage", "CovTemplate")],
+            )
+        });
+    }
+
+    #[test]
+    fn owned_settings_storage_managed_forms_refuse_unmeasured_roles_and_wrong_groups() {
+        use ibcmd_metadata_model::metadata_model::simple::{
+            settings_storage_form_references_empty, settings_storage_owned_members,
+        };
+        use ibcmd_restructure::{
+            brace::{Brace, parse_row_strict, serialize_row},
+            service_cache::rows::SYNONYMS,
+        };
+        use ibcmd_restructure_engine::restructure::bootstrap::{
+            ExistingOwnedFormsInput, project_existing_owned_forms,
+        };
+        let owners = [("SettingsStorages", "SettingsStorage", "CovTemplate")];
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = reference_form_stage(profile, 1, false, &owners);
+            let after = reference_form_stage(profile, 2, false, &owners);
+            let source = first_packed(profile, before.clone());
+            let get = |name| {
+                logical_stored_row("Params", &source.params, name)
+                    .unwrap()
+                    .unwrap()
+            };
+            let registry = get(REGISTRY);
+            let help = get(HELP_PROPS);
+            let synonyms = get(SYNONYMS);
+            let root = parse_root_plain(&inflate_complete_row(&after["root"]).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let facts = crate::metadata_model::root::export::configuration_service_facts(
+                &parse_row_strict(&inflate_complete_row(&after[&root]).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let owner = &facts
+                .children
+                .iter()
+                .find(|(kind, _)| kind == "SettingsStorage")
+                .unwrap()
+                .1[0];
+            let tree = parse_row_strict(&inflate_complete_row(&after[owner]).unwrap()).unwrap();
+            let form = settings_storage_owned_members(&tree)
+                .unwrap()
+                .forms
+                .identities[0]
+                .clone();
+            let project = |changed: &BTreeMap<String, Vec<u8>>| {
+                project_existing_owned_forms(&ExistingOwnedFormsInput {
+                    before: &before,
+                    effective: changed,
+                    registry: &registry,
+                    help_props: &help,
+                    synonyms: &synonyms,
+                    profile,
+                })
+            };
+            assert!(project(&after).is_ok());
+            let mut nonnil = tree.clone();
+            let [_, record, ..] = nonnil.as_list_mut().unwrap().as_mut_slice() else {
+                panic!("owner")
+            };
+            let [_, _, _, _, load, ..] = record.as_list_mut().unwrap().as_mut_slice() else {
+                panic!("load form")
+            };
+            *load = Brace::atom(form);
+            assert!(!settings_storage_form_references_empty(&nonnil).unwrap());
+            let mut changed = after.clone();
+            changed.insert(owner.clone(), deflate(&serialize_row(&nonnil)).unwrap());
+            assert!(project(&changed).is_err());
+            let mut bad_group = tree.clone();
+            let [_, _, _, templates, forms] = bad_group.as_list_mut().unwrap().as_mut_slice()
+            else {
+                panic!("groups")
+            };
+            std::mem::swap(templates, forms);
+            assert!(settings_storage_owned_members(&bad_group).is_err());
+            let mut changed = after.clone();
+            changed.insert(owner.clone(), deflate(&serialize_row(&bad_group)).unwrap());
+            assert!(project(&changed).is_err());
+        }
     }
 
     #[test]

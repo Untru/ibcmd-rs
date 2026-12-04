@@ -390,6 +390,15 @@ pub(super) fn verify(
                     || kind == super::accumulation_registers::KIND
                     || super::business_task::admitted(kind)
                     || kind == super::accounting_registers::KIND
+                    || (kind
+                        == ibcmd_metadata_model::metadata_model::simple::SETTINGS_STORAGE_KIND
+                        && element
+                            .child("ChildObjects")
+                            .is_some_and(|children| children
+                                .children
+                                .iter()
+                                .all(|child| child.name
+                                    == ibcmd_restructure::service_cache::FORM_KIND)))
                     || (super::resources::physical_template_owner(kind)
                         && (super::resources::only_template_children(element)
                             || (super::owned_form_owner_supported(kind)

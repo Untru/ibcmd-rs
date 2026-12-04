@@ -49,8 +49,10 @@ impl InitialOwnedForms {
         context: &mut ExportContext,
         declared: &mut BTreeSet<String>,
     ) -> Result<()> {
-        let collection = owned_forms(kind, tree)?;
-        if !collection.identities.is_empty()
+        let collection = super::existing_owned_forms::owned_form_members(kind, tree)?;
+        if kind == ibcmd_metadata_model::metadata_model::simple::SETTINGS_STORAGE_KIND {
+            ensure!(ibcmd_metadata_model::metadata_model::simple::settings_storage_form_references_empty(tree)?, "unmeasured SettingsStorage Form roles");
+        } else if !collection.identities.is_empty()
             && !super::existing_owned_forms::form_reference_roles_supported(kind)
         {
             let facts = ObjectFacts::parse(kind, tree)?;
