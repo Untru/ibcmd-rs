@@ -11,7 +11,7 @@ use ibcmd_metadata_model::metadata_model::{
     brace::parse_row_strict,
     external_data_source_children::{
         BoundChild, appended_table_fields, bound_children, dimension_builtin_regeneration,
-        dimension_table_builtin_field_ids,
+        dimension_table_builtin_field_ids, owned_form_members, without_owned_forms,
     },
     root::export::configuration_service_facts,
 };
@@ -180,6 +180,7 @@ fn changes(
     effective: &Rows<'_>,
     old: &VersionsRow,
     new: &VersionsRow,
+    form_owners: Option<&BTreeSet<String>>,
 ) -> Result<Changes> {
     let roots = root_ids(active)?;
     let next_roots = root_ids(effective)?;
@@ -241,6 +242,20 @@ fn changes(
             result.affected.insert(Uuid::parse_str(root)?);
             result.exact_scope_rows.insert(id.clone());
             result.appended_fields.insert(id.clone(), fields);
+        } else if form_owners.is_some_and(|owners| owners.contains(id))
+            && [child::TABLE_KIND, child::CUBE_KIND].contains(&kind)
+        {
+            // Only an already source-bound retained Form projection may
+            // select this route. Independently require the exact collection
+            // transition; EDB/XDTO do not describe these separate leaves.
+            ensure!(
+                without_owned_forms(kind, &before)? == without_owned_forms(kind, &after)?
+                    && owned_form_members(kind, &before)?.identities
+                        != owned_form_members(kind, &after)?.identities,
+                "EDS Form registry projection changes more than its declaring collection"
+            );
+            require_changed_version(old, new, id)?;
+            result.outside_exact_scope = true;
         } else {
             // A retained descriptor's exact display-only changes are already
             // covered by the generic registry transition. Do not rewrite EDB
@@ -271,7 +286,7 @@ pub(crate) fn exact_scope_rows(
     old: &VersionsRow,
     new: &VersionsRow,
 ) -> Result<BTreeSet<String>> {
-    let changes = changes(&Rows::new(active), &Rows::new(effective), old, new)?;
+    let changes = changes(&Rows::new(active), &Rows::new(effective), old, new, None)?;
     ensure!(
         !changes.outside_exact_scope && !changes.exact_scope_rows.is_empty(),
         "existing EDS exact-build scope requires a measured root Comment, hidden identity regeneration or appended Table Field"
@@ -311,6 +326,7 @@ fn complete_preimage(files: &[StoredRow], name: &str) -> Result<(Vec<StoredRow>,
     Ok((parts, bytes))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     active: &[StoredRow],
     effective: &[StoredRow],
@@ -319,8 +335,15 @@ pub(crate) fn plan(
     old: &VersionsRow,
     new: &VersionsRow,
     profile: BootstrapProfile,
+    form_owners: Option<&BTreeSet<String>>,
 ) -> Result<Publication> {
-    let changes = changes(&Rows::new(active), &Rows::new(effective), old, new)?;
+    let changes = changes(
+        &Rows::new(active),
+        &Rows::new(effective),
+        old,
+        new,
+        form_owners,
+    )?;
     if changes.affected.is_empty() {
         return Ok(Publication::default());
     }
@@ -692,6 +715,7 @@ pub(crate) mod tests {
             &old,
             &next,
             BootstrapProfile::Platform83,
+            None,
         )
         .unwrap();
         assert!(unchanged.files.is_empty() && unchanged.params.is_empty());
@@ -703,7 +727,14 @@ pub(crate) mod tests {
             .unwrap();
         regenerate_hidden(dimension);
         assert!(
-            changes(&Rows::new(&active), &Rows::new(&effective), &old, &next).is_err(),
+            changes(
+                &Rows::new(&active),
+                &Rows::new(&effective),
+                &old,
+                &next,
+                None
+            )
+            .is_err(),
             "changed stored descriptor needs a fresh bound version"
         );
         next.entries
@@ -711,8 +742,16 @@ pub(crate) mod tests {
             .find(|(name, _)| name == &dimension_id)
             .unwrap()
             .1 = Uuid::new_v4();
-        let classified =
-            || changes(&Rows::new(&active), &Rows::new(&effective), &old, &next).unwrap();
+        let classified = || {
+            changes(
+                &Rows::new(&active),
+                &Rows::new(&effective),
+                &old,
+                &next,
+                None,
+            )
+            .unwrap()
+        };
         let cache = || ExistingEdsCachePlan {
             // Exercise materialization independently of the engine's separate
             // complete typed service projection tests and raw native replay.

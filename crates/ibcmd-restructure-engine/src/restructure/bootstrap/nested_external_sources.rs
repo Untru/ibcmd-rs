@@ -361,6 +361,57 @@ impl Descriptor {
             Ok(NIL_UUID)
         }
     }
+
+    /// The same direct-child traversal as initial publication: nested EDS
+    /// child subtrees, inline typed members, then the separately bound
+    /// managed Form cohort. All identities come from the closed source graph.
+    pub(super) fn form_registry_members(
+        &self,
+        descriptors: &[super::owned_descriptors::OwnedDescriptor],
+        forms: &ibcmd_restructure::descriptor::OwnedForms,
+    ) -> Result<Vec<crate::si::RootMember>> {
+        use crate::si::RootMember;
+        ensure!(
+            self.forms == forms.identities && forms.class == eds::forms_collection(&self.kind),
+            "EDS owner Form collection differs from verified descriptor"
+        );
+        let mut result = Vec::new();
+        for identity in &self.refs {
+            let child = descriptors
+                .iter()
+                .find(|child| child.id == *identity)
+                .context("EDS child registry identity missing from graph")?;
+            let class = class(child.kind)?;
+            ensure!(
+                child.owner == self.header.uuid && child.class == class,
+                "EDS direct child registry class or parent differs"
+            );
+            result.push(RootMember {
+                uuid: identity.clone(),
+                class: class.to_owned(),
+            });
+        }
+        for member in &self.members {
+            result.push(RootMember {
+                uuid: member.header.uuid.clone(),
+                class: class(&member.kind)?.to_owned(),
+            });
+        }
+        result.extend(forms.identities.iter().map(|identity| RootMember {
+            uuid: identity.clone(),
+            class: forms.class.to_owned(),
+        }));
+        ensure!(
+            result
+                .iter()
+                .map(|member| &member.uuid)
+                .collect::<BTreeSet<_>>()
+                .len()
+                == result.len(),
+            "duplicate EDS direct registry member"
+        );
+        Ok(result)
+    }
 }
 
 struct Node {

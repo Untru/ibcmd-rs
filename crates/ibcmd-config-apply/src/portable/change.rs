@@ -525,6 +525,9 @@ pub fn plan_change(
         &active,
         &staged,
         context.profile,
+        owned_forms
+            .as_ref()
+            .map(|plan| &plan.proof.owner_descriptors),
     )?;
     let eds_planned = !eds.files.is_empty();
     ensure!(

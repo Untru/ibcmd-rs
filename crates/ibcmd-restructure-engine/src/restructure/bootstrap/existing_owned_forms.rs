@@ -120,7 +120,8 @@ impl ExistingOwnedFormsProjection {
 /// Typed owner layouts. The collection class is always derived from the
 /// actual schema and raw parent, not the display family name of a Form.
 pub fn owned_form_owner_supported(kind: &str) -> bool {
-    kind == JOURNAL
+    eds_form_owner_supported(kind)
+        || kind == JOURNAL
         || specialized_form_owner(kind)
         || register_forms::supported(kind)
         || layout(kind).is_some_and(|schema| {
@@ -131,8 +132,14 @@ pub fn owned_form_owner_supported(kind: &str) -> bool {
         })
 }
 
+fn eds_form_owner_supported(kind: &str) -> bool {
+    use ibcmd_restructure::schema::external_data_source_child_layout as eds;
+    matches!(kind, eds::TABLE_KIND | eds::CUBE_KIND)
+}
+
 pub(super) fn form_reference_roles_supported(kind: &str) -> bool {
     owned_form_owner_supported(kind)
+        && !eds_form_owner_supported(kind)
         && kind != JOURNAL
         && !specialized_form_owner(kind)
         && !register_forms::supported(kind)
@@ -141,7 +148,11 @@ pub(super) fn form_reference_roles_supported(kind: &str) -> bool {
 /// Exact declaring parent collection of the supported owner families; the
 /// Journal's specialized row is not a generic reference descriptor.
 pub fn owned_form_members(kind: &str, row: &Brace) -> Result<OwnedForms> {
-    if kind == JOURNAL {
+    if eds_form_owner_supported(kind) {
+        ibcmd_metadata_model::metadata_model::external_data_source_children::owned_form_members(
+            kind, row,
+        )
+    } else if kind == JOURNAL {
         journal_owned_forms(row)
     } else if kind == SETTINGS_STORAGE_KIND {
         Ok(settings_storage_owned_members(row)?.forms)
@@ -185,6 +196,14 @@ pub fn owned_form_body_suffix() -> Result<&'static str> {
 type Stored<'a> = BTreeMap<String, &'a Vec<u8>>;
 
 fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
+    if eds_form_owner_supported(kind) {
+        use ibcmd_metadata_model::metadata_model::external_data_source_children::without_owned_forms;
+        ensure!(
+            without_owned_forms(kind, before)? == without_owned_forms(kind, after)?,
+            "owned EDS Form transition changes an unrelated property or collection"
+        );
+        return Ok(());
+    }
     if kind == JOURNAL {
         ensure!(
             specialty_roles::without_references(kind, &journal_without_owned_forms(before)?)?
@@ -456,6 +475,21 @@ fn parent_members(
     tree: &Brace,
     forms: &OwnedForms,
 ) -> Result<Vec<RootMember>> {
+    if eds_form_owner_supported(kind) {
+        let (_, xml) = graph.descriptor(owner)?;
+        let document = MetadataXml::parse(xml)?;
+        let properties = document
+            .object()?
+            .child("Properties")
+            .context("EDS owner properties missing")?;
+        let descriptor = super::nested_external_sources::Descriptor::decode(
+            kind,
+            xml,
+            Header::from_properties(owner, properties),
+            &graph.compiler,
+        )?;
+        return descriptor.form_registry_members(&graph.owned_descriptors, forms);
+    }
     if register_forms::supported(kind) {
         let names = object_names(kind, tree)?;
         let declared = register_forms::members(kind, tree)?;
@@ -879,9 +913,30 @@ pub fn project_existing_owned_forms(
     let mut old_cache = CacheFacts::default();
     let mut new_cache = CacheFacts::default();
     let mut defined_types = None;
-    for (kind, ids) in old_graph
-        .facts
-        .children
+    let mut owner_cohorts = old_graph.facts.children.clone();
+    let nested_after = new_graph
+        .owned_descriptors
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect::<BTreeMap<_, _>>();
+    for entry in old_graph
+        .owned_descriptors
+        .iter()
+        .filter(|entry| eds_form_owner_supported(entry.kind))
+    {
+        let retained = nested_after
+            .get(entry.id.as_str())
+            .context("retained EDS Form owner is missing")?;
+        ensure!(
+            entry.kind == retained.kind
+                && entry.class == retained.class
+                && entry.owner == retained.owner
+                && entry.path == retained.path,
+            "retained EDS Form owner moved or changed its declaring identity"
+        );
+        owner_cohorts.push((entry.kind.to_owned(), vec![entry.id.clone()]));
+    }
+    for (kind, ids) in owner_cohorts
         .iter()
         .filter(|(kind, _)| owned_form_owner_supported(kind))
     {
@@ -966,7 +1021,7 @@ pub fn project_existing_owned_forms(
                         specialty_roles::roles(kind, &old_tree, &old_forms.identities)?,
                         specialty_roles::roles(kind, &new_tree, &new_forms.identities)?,
                     )
-                } else if specialized_form_owner(kind) {
+                } else if specialized_form_owner(kind) || eds_form_owner_supported(kind) {
                     (BTreeMap::new(), BTreeMap::new())
                 } else {
                     let old_facts = ObjectFacts::parse(kind, &old_tree)?;

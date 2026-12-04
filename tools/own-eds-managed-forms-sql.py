@@ -1,4 +1,4 @@
-"""Own-only first publication of compact Table/Cube EDS managed forms.
+"""Own-only initial and retained publication of compact Table/Cube EDS managed forms.
 
 Use the same public generated source donors as the EDS CF/File regression.
 No external source connection or native configuration executable is used.
@@ -68,7 +68,7 @@ def source(profile):
     return dialect, tree, owners
 
 
-def registry_forms(snapshot, expected):
+def registry_forms(snapshot, expected, watched=None):
     root = HELPER.brace_tree(SQL.registry_plain(snapshot))
     def atom(value):
         require(isinstance(value, tuple) and len(value) == 2 and value[0] == 'atom', 'invalid Registry atom')
@@ -80,7 +80,7 @@ def registry_forms(snapshot, expected):
     found = {}
     for start in range(1, len(records), 7):
         identity = atom(records[start])
-        if identity not in expected:
+        if identity not in (expected if watched is None else watched):
             continue
         require(identity not in found, 'duplicate EDS Form Registry identity')
         found[identity] = {'owner': atom(records[start+1]),
@@ -88,6 +88,34 @@ def registry_forms(snapshot, expected):
                            'name': records[start+3]}
     require(found == {identity: {key: row[key] for key in ('owner','class','name')} for identity,row in expected.items()}, 'EDS Form Registry owner/class/name differs')
     return found
+
+
+def retained_states(exact):
+    edited = dict(exact)
+    descriptor_edit = dict(exact)
+    bodyless = dict(exact)
+    absent = dict(exact)
+    for _, relative, form_name, _, _ in PROBES:
+        parent = f'ExternalDataSources/{ROOT}/{relative}.xml'
+        form = f'ExternalDataSources/{ROOT}/{relative}/Forms/{form_name}'
+        descriptor, body = form+'.xml', form+'/Ext/Form.xml'
+        edited[body] = HELPER.replace(exact[body], '\t\t\t<Check>true</Check>\r\n', '', body)
+        descriptor_edit[body] = edited[body]
+        descriptor_edit[descriptor] = HELPER.replace(exact[descriptor], '<IncludeHelpInContents>false', '<IncludeHelpInContents>true', descriptor)
+        del bodyless[body]
+        for path in list(absent):
+            if path == descriptor or path.startswith(form+'/'):
+                del absent[path]
+        declaration = f'<Form>{form_name}</Form>'.encode('utf8')
+        require(exact[parent].count(declaration) == 1, 'canonical Form declaration differs')
+        absent[parent] = b''.join(line for line in exact[parent].splitlines(keepends=True) if line.strip() != declaration)
+    return (('edit-body', edited, True, True),
+            ('edit-descriptor', descriptor_edit, True, True),
+            ('restore', exact, True, True),
+            ('bodyless', bodyless, True, False),
+            ('restore-body', exact, True, True),
+            ('remove', absent, False, False),
+            ('readd', exact, True, True))
 
 
 class Case(OWN.OwnCase):
@@ -138,6 +166,41 @@ class Case(OWN.OwnCase):
         repeated = self.capture('repeated')
         delta = SQL.differences(applied, repeated)
         require(delta['catalog_equal'] and not delta['tables_changed'], 'repeat changed the published database')
+        initial_caches = {name: hashlib.sha256(SQL.param_plain(applied, name)).hexdigest() for name in HELPER.CACHE_NAMES}
+        baseline_names = SQL.dbnames_payloads(applied)
+        before = repeated
+        self.receipt['retained'] = []
+        self.record()
+        for label, expected_source, member, body in retained_states(exact):
+            target = self.run/(label+'-source')
+            write_tree(target, expected_source)
+            self.import_source(label+'-import', target)
+            staged = self.capture(label+'-staged')
+            self.stage_change(label+'-stage-delta', before, staged)
+            self.apply(label+'-apply', staged)
+            current = self.capture(label+'-applied')
+            publication = SQL.differences(before, current)
+            require(publication['catalog_equal'] and not publication['nonservice_tables_changed'], label+': changed physical schema or nonservice rows')
+            require(SQL.stage_empty(current) and SQL.dbnames_payloads(current) == baseline_names, label+': stage/DBNames differs')
+            active = HELPER.config_names(current)
+            require(all((identity in active) == member and (identity+'.0' in active) == body for identity in owners), label+': Form row census differs')
+            actual_forms = registry_forms(current, owners if member else {}, owners)
+            require(not any(identity in HELPER.help_entries(current) for identity in owners), label+': unreferenced EDS Form acquired a default role')
+            output = self.run/(label+'-export')
+            self.export(label+'-export', output)
+            emitted = source_tree(output)
+            diffs = sorted(key for key in expected_source.keys() | emitted.keys() if expected_source.get(key) != emitted.get(key))
+            caches = {name: hashlib.sha256(SQL.param_plain(current, name)).hexdigest() for name in HELPER.CACHE_NAMES}
+            self.apply(label+'-repeat', current)
+            after_repeat = self.capture(label+'-repeated')
+            repeated_delta = SQL.differences(current, after_repeat)
+            inverse = expected_source != exact or caches == initial_caches
+            state = {'label':label,'source_differences':diffs,'registry_forms':actual_forms,
+                     'caches':caches,'inverse_caches_exact':inverse,'publication':publication,'repeat':repeated_delta}
+            self.receipt['retained'].append(state)
+            self.record()
+            require(not diffs and inverse and repeated_delta['catalog_equal'] and not repeated_delta['tables_changed'], label+': source/inverse/repeat differs')
+            before = after_repeat
         self.receipt.update(success=True, initial_source_exact=True, stage_empty=True, repeat_exact=True, config_dump_info_nested_names=True)
         self.record()
 
@@ -197,7 +260,7 @@ def main():
     for profile in profiles:
         for backend in backends:
             for route in ingress:
-                case = Case(args,root,backend,(profile,'eds-managed-first-'+route,REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
+                case = Case(args,root,backend,(profile,'eds-managed-lifecycle-'+route,REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
                 try:
                     case.run_case()
                 except Exception as error:

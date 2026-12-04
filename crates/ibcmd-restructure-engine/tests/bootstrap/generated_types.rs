@@ -145,6 +145,7 @@ pub(super) fn extend_standalone(
         "ExternalDataSourceNested"
             | "ExternalDataSourceNestedExtraField"
             | "ExternalDataSourceNestedForms"
+            | "ExternalDataSourceNestedFormsExtraField"
     ) {
         // Existing compact clean-room matrix fixture, no private config.
         let matrix =
@@ -176,7 +177,13 @@ pub(super) fn extend_standalone(
             let mut xml = std::fs::read_to_string(matrix.join(format!("{name}.xml")))
                 .unwrap()
                 .replace("version=\"2.20\"", &format!("version=\"{version}\""));
-            if name == "table" && family == "ExternalDataSourceNestedExtraField" {
+            if name == "table"
+                && matches!(
+                    family,
+                    "ExternalDataSourceNestedExtraField"
+                        | "ExternalDataSourceNestedFormsExtraField"
+                )
+            {
                 let start = xml.find("<Field uuid=").unwrap();
                 let end = xml.find("</Field>").unwrap() + "</Field>".len();
                 let extra = xml[start..end]
@@ -188,7 +195,10 @@ pub(super) fn extend_standalone(
                     .replace("<NameInDataSource>Test<", "<NameInDataSource>ExtraSource<");
                 xml.insert_str(end, &extra);
             }
-            if family == "ExternalDataSourceNestedForms" {
+            if matches!(
+                family,
+                "ExternalDataSourceNestedForms" | "ExternalDataSourceNestedFormsExtraField"
+            ) {
                 for (_, form_name, form_id, _) in
                     EDS_FORM_PROBES.iter().filter(|probe| probe.0 == name)
                 {
@@ -847,6 +857,115 @@ fn initial_nested_eds_owned_managed_forms_are_bound_without_physical_allocation(
             plan(&wrong_class, &opts).is_err(),
             "foreign EDS Form owner class"
         );
+    }
+}
+
+#[test]
+fn retained_nested_eds_form_membership_restores_the_complete_registry() {
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        BootstrapPlan, ExistingOwnedFormsInput, project_existing_owned_forms,
+    };
+    fn param<'a>(plan: &'a BootstrapPlan, name: &str) -> &'a [u8] {
+        &plan
+            .params
+            .iter()
+            .find(|row| row.name == name)
+            .unwrap()
+            .bytes
+    }
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let input = |family| {
+            member_source_input(
+                profile,
+                false,
+                None,
+                false,
+                MemberSource {
+                    generated_type_standalone: Some(family),
+                    ..Default::default()
+                },
+            )
+        };
+        let absent = input("ExternalDataSourceNested");
+        let mut present = input("ExternalDataSourceNestedForms");
+        // The native DimensionTable descriptor has generated hidden field
+        // identities absent from XML. A retained stage must carry the
+        // unchanged owner row, not synthesize those identities anew.
+        let dimension = "79581bb0-b72d-43bb-b988-8f45c602139a";
+        present
+            .staged_rows
+            .insert(dimension.to_owned(), absent.staged_rows[dimension].clone());
+        regenerate_versions(&mut present);
+        let original = plan(&absent, &opts).unwrap();
+        let with_forms = plan(&present, &opts).unwrap();
+        // The measured Form cohort must not silently absorb a Table Field
+        // append just because the same parent descriptor also changes.
+        let mut mixed = input("ExternalDataSourceNestedFormsExtraField");
+        mixed
+            .staged_rows
+            .insert(dimension.to_owned(), absent.staged_rows[dimension].clone());
+        regenerate_versions(&mut mixed);
+        assert!(
+            project_existing_owned_forms(&ExistingOwnedFormsInput {
+                before: &absent.staged_rows,
+                effective: &mixed.staged_rows,
+                registry: param(&original, rows::REGISTRY),
+                help_props: param(&original, rows::HELP_PROPS),
+                synonyms: param(&original, rows::SYNONYMS),
+                profile,
+            })
+            .is_err(),
+            "{profile:?}: mixed EDS Field append needs its separate typed cache transition"
+        );
+        for (before, after, old_plan, expected_plan, adding) in [
+            (&absent, &present, &original, &with_forms, true),
+            (&present, &absent, &with_forms, &original, false),
+        ] {
+            let result = project_existing_owned_forms(&ExistingOwnedFormsInput {
+                before: &before.staged_rows,
+                effective: &after.staged_rows,
+                registry: param(old_plan, rows::REGISTRY),
+                help_props: param(old_plan, rows::HELP_PROPS),
+                synonyms: param(old_plan, rows::SYNONYMS),
+                profile,
+            })
+            .unwrap();
+            assert_eq!(
+                result.owner_descriptors,
+                EDS_FORM_PROBES
+                    .iter()
+                    .map(|probe| probe.3.to_owned())
+                    .collect(),
+            );
+            let changed: std::collections::BTreeSet<_> = EDS_FORM_PROBES
+                .iter()
+                .flat_map(|probe| [probe.2.to_owned(), format!("{}.0", probe.2)])
+                .collect();
+            if adding {
+                assert_eq!(result.added_rows, changed);
+                assert!(result.removed_rows.is_empty());
+            } else {
+                assert_eq!(result.removed_rows, changed);
+                assert!(result.added_rows.is_empty());
+            }
+            assert_eq!(
+                inflate(&result.registry.bytes).unwrap(),
+                inflate(param(expected_plan, rows::REGISTRY)).unwrap(),
+                "{profile:?}: initial and retained nested EDS registry agree",
+            );
+            for cache in result.caches {
+                assert_eq!(
+                    inflate(&cache.bytes).unwrap(),
+                    inflate(param(expected_plan, &cache.name)).unwrap(),
+                    "{profile:?}: complete nested EDS Form cache inverse {}",
+                    cache.name,
+                );
+            }
+        }
     }
 }
 

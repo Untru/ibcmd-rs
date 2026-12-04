@@ -10,7 +10,9 @@
 use anyhow::{Result, anyhow, bail};
 pub use ibcmd_schema::external_data_source::KIND as ROOT_KIND;
 use ibcmd_schema::external_data_source_children as schema;
-pub use ibcmd_schema::external_data_source_children::{DIMENSION_TABLE_KIND, TABLE_KIND};
+pub use ibcmd_schema::external_data_source_children::{
+    CUBE_KIND, DIMENSION_TABLE_KIND, TABLE_KIND,
+};
 
 use super::attribute::{CHOICE_HISTORY_ON_INPUT, CREATE_ON_INPUT, FILL_CHECKING, QUICK_CHOICE};
 use super::brace::{Brace, parse_row};
@@ -65,7 +67,7 @@ impl<'a> Row<'a> {
         let mut seen = std::collections::BTreeSet::new();
         for node in &self.root[schema::ROW_COLLECTIONS_START..] {
             let fields = list(node)?;
-            let id = atom(item(fields, 0)?)?;
+            let id = atom(item(fields, schema::COLLECTION_CLASS_SLOT)?)?;
             if !seen.insert(id) {
                 bail!("duplicate {id} collection");
             }
@@ -1168,6 +1170,49 @@ pub fn owned_source_members(kind: &str, text: &str) -> Result<Vec<(&'static str,
         }
     }
     Ok(members)
+}
+
+/// Exact file-owned Form cohort of a child descriptor, with the collection
+/// class selected by its actual owner family.
+pub fn owned_form_members(
+    kind: &str,
+    row: &Brace,
+) -> Result<ibcmd_restructure::descriptor::OwnedForms> {
+    let class = schema::forms_collection(kind);
+    anyhow::ensure!(!class.is_empty(), "unknown EDS Form collection");
+    let parsed = Row::parse(row, kind)?;
+    let mut identities = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for member in parsed.optional_items(class)?.unwrap_or_default() {
+        let identity = uuid::Uuid::parse_str(atom(member)?)?;
+        anyhow::ensure!(
+            !identity.is_nil() && seen.insert(identity),
+            "nil or duplicate EDS Form member"
+        );
+        identities.push(identity.to_string());
+    }
+    Ok(ibcmd_restructure::descriptor::OwnedForms { class, identities })
+}
+
+/// Remove only the already checked separate Form collection for comparison
+/// of two retained EDS owner descriptors. The complete payload and all
+/// other collection records (including their order) remain exact.
+pub fn without_owned_forms(kind: &str, row: &Brace) -> Result<Brace> {
+    let forms = owned_form_members(kind, row)?;
+    let mut projected = row.clone();
+    let fields = projected
+        .as_list_mut()
+        .ok_or_else(|| anyhow!("EDS owner envelope"))?;
+    let groups = fields.split_off(schema::ROW_COLLECTIONS_START);
+    for group in groups {
+        let id = atom(item(list(&group)?, schema::COLLECTION_CLASS_SLOT)?)?;
+        if id != forms.class {
+            fields.push(group);
+        }
+    }
+    fields[schema::ROW_COLLECTION_COUNT_SLOT] =
+        Brace::atom(fields.len() - schema::ROW_COLLECTIONS_START);
+    Ok(projected)
 }
 
 /// The name index contribution of an owned child row.

@@ -37,6 +37,7 @@ use crate::{
 
 pub(super) struct BoundRegistryEdit {
     pub(super) descriptors: BTreeSet<String>,
+    pub(super) owned_form_owners: BTreeSet<String>,
     pub(super) added_rows: BTreeSet<String>,
     pub(super) removed_rows: Vec<String>,
     pub(super) removed_parts: usize,
@@ -269,18 +270,20 @@ pub(super) fn candidate_scope(
     // A separately stored Form is bound through its actual retained parent.
     // Select only a hinted cohort here; the complete proof below binds the
     // descriptor, references, registry and cache services under the SQL lock.
-    let form_parents = kinds
+    let mut form_parents = kinds
         .iter()
         .filter(|(_, kind)| {
             ibcmd_restructure_engine::restructure::bootstrap::owned_form_owner_supported(kind)
         })
         .map(|(id, _)| id.clone())
         .collect::<BTreeSet<_>>();
-    if !form_parents.is_empty() {
-        let parent_changes = changed
-            .intersection(&form_parents)
-            .cloned()
-            .collect::<BTreeSet<_>>();
+    use ibcmd_metadata_model::metadata_model::external_data_source_children as eds;
+    let eds_roots = kinds
+        .iter()
+        .filter(|(_, kind)| **kind == eds::ROOT_KIND)
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    if !form_parents.is_empty() || !eds_roots.is_empty() {
         // A root module's changed .0 cannot be an owned Form. Avoid fetching
         // the entire physical-parent descriptor census for those common
         // edits. Only unknown child identities or an actually edited parent
@@ -327,6 +330,28 @@ pub(super) fn candidate_scope(
                 }
             }
         }
+        // An EDS parent is itself a separate descriptor under the root.
+        // Discover only the declared nested graph, and only for a possible
+        // child change (not every root-module copy).
+        let mut nested = HashMap::new();
+        if !selected.is_empty() && !eds_roots.is_empty() {
+            for child in eds::bound_children(&eds_roots, |id| inflate_complete_row(&packed(id)?))? {
+                if ibcmd_restructure_engine::restructure::bootstrap::owned_form_owner_supported(
+                    child.kind,
+                ) {
+                    ensure!(
+                        !kinds.contains_key(&child.id),
+                        "EDS Form owner aliases a root object"
+                    );
+                    form_parents.insert(child.id.clone());
+                    nested.insert(child.id, child.kind);
+                }
+            }
+        }
+        let parent_changes = changed
+            .intersection(&form_parents)
+            .cloned()
+            .collect::<BTreeSet<_>>();
         let form_parents = if selected.is_empty() {
             parent_changes.clone()
         } else {
@@ -346,6 +371,7 @@ pub(super) fn candidate_scope(
         for parent in form_parents {
             let kind = kinds
                 .get(&parent)
+                .or_else(|| nested.get(&parent))
                 .context("owned Form parent family missing")?;
             let members = |table, physical: &[StoredRow]| -> Result<Vec<String>> {
                 let bytes = logical_stored_row(table, physical, &parent)?
@@ -1149,6 +1175,7 @@ fn bind_with_registration(
         let retained_registration = bound.transition(source, &[], &bytes)?;
         return Ok(Some(BoundRegistryEdit {
             descriptors: display.descriptors,
+            owned_form_owners: BTreeSet::new(),
             added_rows: BTreeSet::new(),
             removed_rows: Vec::new(),
             removed_parts: 0,
@@ -1225,6 +1252,7 @@ fn bind_with_registration(
         }
         return Ok(Some(BoundRegistryEdit {
             descriptors,
+            owned_form_owners: proof.owner_descriptors,
             added_rows: proof.added_rows,
             removed_rows,
             removed_parts,
@@ -1296,6 +1324,7 @@ fn bind_with_registration(
         }
         return Ok(Some(BoundRegistryEdit {
             descriptors,
+            owned_form_owners: BTreeSet::new(),
             added_rows: proof.added_rows,
             removed_rows,
             removed_parts,
@@ -1457,6 +1486,7 @@ fn bind_with_registration(
     }
     Ok(Some(BoundRegistryEdit {
         descriptors,
+        owned_form_owners: BTreeSet::new(),
         added_rows: proof.added_rows,
         removed_rows,
         removed_parts,

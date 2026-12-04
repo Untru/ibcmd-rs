@@ -624,6 +624,7 @@ pub fn unmodeled_defaults(kind: &str) -> &'static [UnmodeledDefault] {
 
 pub const ROW_COLLECTION_COUNT_SLOT: usize = 2;
 pub const ROW_COLLECTIONS_START: usize = 3;
+pub const COLLECTION_CLASS_SLOT: usize = 0;
 pub const COLLECTION_COUNT_SLOT: usize = 1;
 pub const COLLECTION_ITEMS_START: usize = 2;
 /// The internal typed reference to the `MEMBER_UNIQUE_NAME` field. The

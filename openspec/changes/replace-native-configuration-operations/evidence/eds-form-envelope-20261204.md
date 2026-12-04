@@ -170,3 +170,43 @@ No native or external-source connection. Thus 12/12 first-publication
 combinations for the evidenced Table/Cube managed Form cohort pass;
 retained membership/body/default-role changes and DimensionTable's
 distinct form envelope are still separate open acceptance scopes.
+
+## Retained Table/Cube managed Forms
+
+The retained-membership planner regression first failed on the exact six
+changed rows: the two declaring owner descriptors, their two Form
+descriptors and two physical bundles were unclassified. The typed
+collection projection recognizes only the declared Table/Cube Form
+members, preserving every other raw field, group and owning edge. The
+complete ordered Registry and affected SI cache payloads match the
+independently built initial-state plans in both directions on each profile.
+The unchanged DimensionTable hidden identities are retained in the
+synthetic fixture; no generated identity is waived by the production proof.
+
+The actual File regression then exposed two further failures: missing
+names and placement for the removed leaf descriptors in the shared checker,
+and `EDS descriptor ... needs its typed owner/registry/XDTO transition`.
+The checker now binds the nested descriptor edges from the typed root
+graph. The EDS service planner accepts exact Form-only collection changes
+only with the source-bound Form registry projection and new owner version;
+it does not rebuild EDB/XDTO for unrelated Form rows. The MSSQL routing
+and optional-body omission paths use the same nested ownership census,
+including the retained source-root descriptor identity and declaration.
+
+The File test passed all four database cycles (both exact profiles, XML
+and CF initial ingress), each followed by seven retained states: body edit,
+descriptor edit, restoration, body omission, body restoration, whole Form
+removal, and re-addition. Each state compares the complete expected source
+tree except the generated CDI epoch, and requires a byte-identical no-stage
+apply. All temporary state trees and database trees were dropped and their
+absence checked. The SQL runner now exercises this same sequence, checking
+the full SQL schema/nonservice census, exact DBNames, Form descriptor and
+body census, Registry ownership, inverse SI caches and no-op repeats.
+Its retained SQL results are not yet claimed here. Default form roles,
+mixed EDS Field changes and DimensionTable Form layout remain separate.
+
+Local verification also passed:
+
+- `cargo test --locked -p ibcmd-rs --lib --no-default-features retained_eds_form_omission_binds_the_root_and_declared_child`: 1/1, including both distinct owner families and stale or mismatched EDS root refusal.
+- `cargo xtask affected --base ae5456bd74e98856d8765ff527074789ec62371e` selected the checker, apply, metadata, engine, schema and root EDS suites. The corresponding `check` passed all nine steps: format, workspace-crate Clippy, root compile, 131 checker, 475 config-apply, 118 metadata-model, 443 engine, 140 schema and five root integration tests (existing ignored suites unchanged). The new nested managed Form planner regression includes rejection of a mixed Table Field append.
+- Physical adapter policy guard and strict OpenSpec validation passed; no baseline update.

@@ -61,6 +61,28 @@ fn managed_family_body_names(packed: &BTreeMap<String, Vec<u8>>) -> Result<BTree
             }
         }
     }
+    use ibcmd_metadata_model::metadata_model::external_data_source_children as eds;
+    if let Some((_, roots)) = facts
+        .children
+        .iter()
+        .find(|(kind, _)| kind == eds::ROOT_KIND)
+    {
+        let read = |id: &str| {
+            inflate_complete_row(packed.get(id).context("owned EDS Form parent missing")?)
+        };
+        for child in eds::bound_children(roots, read)? {
+            if !owned_form_owner_supported(child.kind) {
+                continue;
+            }
+            let tree = parse_row_strict(&read(&child.id)?)?;
+            for form in owned_form_members(child.kind, &tree)?.identities {
+                ensure!(
+                    result.insert(format!("{form}.{suffix}")),
+                    "duplicate owned EDS Form body hint"
+                );
+            }
+        }
+    }
     Ok(result)
 }
 

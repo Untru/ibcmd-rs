@@ -1664,6 +1664,80 @@ mod tests {
     }
 
     #[test]
+    fn retained_eds_form_omission_binds_the_root_and_declared_child() {
+        const SOURCE: &str = "ExternalDataSources/External.xml";
+        let root_id = "817af800-0000-4000-8000-000000000081";
+        let owner_id = "817af800-0000-4000-8000-000000000082";
+        let form_id = "817af800-0000-4000-8000-000000000083";
+        for (folder, kind) in [("Tables", "Table"), ("Cubes", "Cube")] {
+            let owner_path = format!("ExternalDataSources/External/{folder}/Retained.xml");
+            let form_path =
+                format!("ExternalDataSources/External/{folder}/Retained/Forms/Managed.xml");
+            let body_path = format!(
+                "ExternalDataSources/External/{folder}/Retained/Forms/Managed/Ext/Form.xml"
+            );
+            let source = format!(
+                r#"<MetaDataObject version="2.20"><ExternalDataSource uuid="{root_id}"><Properties><Name>External</Name></Properties><ChildObjects><{kind}>Retained</{kind}></ChildObjects></ExternalDataSource></MetaDataObject>"#
+            );
+            let owner = format!(
+                r#"<MetaDataObject version="2.20"><{kind} uuid="{owner_id}"><Properties><Name>Retained</Name></Properties><ChildObjects><Form>Managed</Form></ChildObjects></{kind}></MetaDataObject>"#
+            );
+            let form = format!(
+                r#"<MetaDataObject version="2.20"><Form uuid="{form_id}"><Properties><Name>Managed</Name><FormType>Managed</FormType></Properties></Form></MetaDataObject>"#
+            );
+            for (actual, allowed) in [
+                (source.clone(), true),
+                (source.replace("Retained<", "Foreign<"), false),
+                (
+                    source.replace(root_id, "817af800-0000-4000-8000-000000000084"),
+                    false,
+                ),
+            ] {
+                let (mut comparer, root) = comparer(
+                    &[
+                        (SOURCE, source.as_bytes()),
+                        (&owner_path, owner.as_bytes()),
+                        (&form_path, form.as_bytes()),
+                    ],
+                    &[],
+                );
+                let manifest = crate::source::scan_sources(&root).unwrap();
+                let paths = [
+                    root.join(SOURCE),
+                    root.join(&owner_path),
+                    root.join(&form_path),
+                ];
+                let census = super::super::retained_form_omission::Census::new(
+                    &root,
+                    &paths.iter().map(|path| path.as_path()).collect::<Vec<_>>(),
+                    &manifest,
+                )
+                .unwrap();
+                comparer.capture_descriptors = census.target_paths();
+                produce(&comparer, SOURCE, actual.as_bytes());
+                produce(&comparer, &owner_path, owner.as_bytes());
+                produce(&comparer, &form_path, form.as_bytes());
+                produce(&comparer, &body_path, b"<Form/>");
+                let compared = comparer.finish().unwrap();
+                let removed = census
+                    .removed_rows(
+                        &root,
+                        &compared.differences,
+                        &compared.target_descriptors,
+                        |path| Ok(fs::read(path)?),
+                    )
+                    .unwrap();
+                let expected = if allowed {
+                    BTreeMap::from([(format!("{form_id}.0"), owner_id.to_owned())])
+                } else {
+                    BTreeMap::new()
+                };
+                assert_eq!(removed, expected, "{kind}/{allowed}");
+            }
+        }
+    }
+
+    #[test]
     fn retained_rights_omission_captures_actual_prior_role_descriptor() {
         const ROLE: &str = "Roles/Retained.xml";
         const BODY: &str = "Roles/Retained/Ext/Rights.xml";

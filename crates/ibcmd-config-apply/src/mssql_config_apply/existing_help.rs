@@ -746,6 +746,7 @@ pub(super) fn plan(
     };
     let mut registry_projection = None;
     let mut root_cache_projection = Vec::new();
+    let mut form_owners = None;
     match scope {
         Some(OrdinaryScope::Help(scope)) => admit_scope(
             &scope,
@@ -761,6 +762,7 @@ pub(super) fn plan(
             publication.guard.push_str(&scope.guard);
             registry_projection = Some(scope.registry_for_epoch(&snapshot.params)?);
             root_cache_projection = scope.cache_rows_for_epoch(&snapshot.params)?;
+            form_owners = Some(&scope.owned_form_owners);
         }
         None => {}
     }
@@ -800,6 +802,7 @@ pub(super) fn plan(
         active_versions,
         staged_versions,
         profile,
+        form_owners,
     )?;
     publication.eds_service_reconciled = !eds.files.is_empty();
     let mut typed_projection = eds.params;

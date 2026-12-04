@@ -396,6 +396,110 @@ fn nested_eds_table_cube_managed_form_source_compiles_and_reads_back_on_both_pro
                 fs::read(db.join("1Cv8.1CD")).unwrap(),
                 "{profile}: repeated apply after {verb}"
             );
+
+            let tree_bytes = |root: &Path| {
+                walkdir::WalkDir::new(root)
+                    .into_iter()
+                    .map(Result::unwrap)
+                    .filter(|entry| entry.file_type().is_file())
+                    .filter_map(|entry| {
+                        let relative = entry.path().strip_prefix(root).unwrap().to_path_buf();
+                        (relative != Path::new("ConfigDumpInfo.xml"))
+                            .then(|| (relative, fs::read(entry.path()).unwrap()))
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            // Independently edit the body, descriptor, remove/recreate the
+            // optional body, and remove/reintroduce both declared leaves.
+            let original = tree_bytes(&file_export);
+            let mut body_edit = original.clone();
+            let mut descriptor_edit = original.clone();
+            let mut bodyless = original.clone();
+            let mut without_forms = original.clone();
+            let replace = |bytes: &[u8], from: &str, to: &str| {
+                let xml = std::str::from_utf8(bytes).unwrap();
+                assert_eq!(xml.matches(from).count(), 1, "{from}");
+                xml.replace(from, to).into_bytes()
+            };
+            for (_, _, _, form) in &ids {
+                let path = Path::new(form);
+                let descriptor = path.with_extension("xml");
+                let body = path.join("Ext/Form.xml");
+                let changed_body = replace(&original[&body], "\t\t\t<Check>true</Check>\r\n", "");
+                body_edit.insert(body.clone(), changed_body.clone());
+                descriptor_edit.insert(body.clone(), changed_body);
+                descriptor_edit.insert(
+                    descriptor.clone(),
+                    replace(
+                        &original[&descriptor],
+                        "<IncludeHelpInContents>false",
+                        "<IncludeHelpInContents>true",
+                    ),
+                );
+                bodyless.remove(&body).unwrap();
+                without_forms.retain(|name, _| name != &descriptor && !name.starts_with(path));
+                let parent = path
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .with_extension("xml");
+                let declaration = format!(
+                    "<Form>{}</Form>",
+                    path.file_name().unwrap().to_str().unwrap()
+                );
+                let xml = std::str::from_utf8(&original[&parent]).unwrap();
+                assert_eq!(xml.matches(&declaration).count(), 1);
+                without_forms.insert(
+                    parent,
+                    xml.split_inclusive('\n')
+                        .filter(|line| line.trim() != declaration)
+                        .collect::<String>()
+                        .into_bytes(),
+                );
+            }
+            for (label, expected) in [
+                ("edit-body", &body_edit),
+                ("edit-descriptor", &descriptor_edit),
+                ("restore", &original),
+                ("bodyless", &bodyless),
+                ("restore-body", &original),
+                ("remove", &without_forms),
+                ("readd", &original),
+            ] {
+                let state = Tree::new();
+                let input = state.0.join("input");
+                for (relative, bytes) in expected {
+                    write(&input, relative.to_str().unwrap(), bytes);
+                }
+                succeeded(&run(vec![
+                    "config".into(),
+                    "import".into(),
+                    input.as_os_str().to_owned(),
+                ]));
+                succeeded(&apply());
+                let output = state.0.join("output");
+                succeeded(&run(vec![
+                    "config".into(),
+                    "export".into(),
+                    output.as_os_str().to_owned(),
+                ]));
+                assert_eq!(
+                    tree_bytes(&output),
+                    *expected,
+                    "{profile}/{verb}/{label}: complete retained nested Form source"
+                );
+                let restored_file = fs::read(db.join("1Cv8.1CD")).unwrap();
+                succeeded(&apply());
+                assert_eq!(
+                    restored_file,
+                    fs::read(db.join("1Cv8.1CD")).unwrap(),
+                    "{profile}/{verb}/{label}: repeat"
+                );
+                let disposed_state = state.0.clone();
+                drop(state);
+                assert!(!disposed_state.exists(), "EDS state scratch not removed");
+            }
             let disposed_db = db_tree.0.clone();
             drop(db_tree);
             assert!(

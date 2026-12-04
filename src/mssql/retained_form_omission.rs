@@ -10,7 +10,11 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::families::assets::{
     SourceAssetRegistry, SourceAssetRole, SourceAssetRoute,
 };
-use ibcmd_metadata_model::metadata_model::{index::ROOT_COLLECTIONS, xml::MetadataXml};
+use ibcmd_metadata_model::metadata_model::{
+    external_data_source_children as eds,
+    index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
+    xml::MetadataXml,
+};
 use ibcmd_restructure::service_cache::{FORM_KIND, SCHEDULED_JOB_KIND};
 use ibcmd_restructure_engine::restructure::bootstrap::{
     owned_form_body_suffix, owned_form_owner_supported,
@@ -33,6 +37,7 @@ pub(super) struct DescriptorIdentity {
     name: String,
     managed: bool,
     forms: Vec<String>,
+    eds_members: Vec<(String, String)>,
 }
 
 impl DescriptorIdentity {
@@ -58,6 +63,17 @@ impl DescriptorIdentity {
             .flat_map(|children| children.children_named(FORM_KIND))
             .map(|child| child.text.clone())
             .collect();
+        let eds_members = if object.name == eds::ROOT_KIND {
+            object
+                .child("ChildObjects")
+                .into_iter()
+                .flat_map(|children| &children.children)
+                .filter(|child| [eds::TABLE_KIND, eds::CUBE_KIND].contains(&child.name.as_str()))
+                .map(|child| (child.name.clone(), child.text.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             kind: object.name.clone(),
             uuid: uuid.to_string(),
@@ -65,11 +81,22 @@ impl DescriptorIdentity {
             managed: object.name == FORM_KIND
                 && properties.child_text("FormType") == Some("Managed"),
             forms,
+            eds_members,
         })
     }
 
     fn declares(&self, form: &Self) -> bool {
         self.forms.iter().filter(|name| *name == &form.name).count() == 1
+    }
+
+    fn declares_eds_owner(&self, owner: &Self) -> bool {
+        self.kind == eds::ROOT_KIND
+            && self
+                .eds_members
+                .iter()
+                .filter(|(kind, name)| kind == &owner.kind && name == &owner.name)
+                .count()
+                == 1
     }
 }
 
@@ -80,6 +107,7 @@ struct Candidate {
     owner_kind: &'static str,
     owner_name: String,
     form_name: String,
+    eds_root: Option<(String, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,18 +208,58 @@ impl<'a> Census<'a> {
                 }
                 continue;
             }
-            let [folder, owner_name, collection, form_file] = parts.as_slice() else {
-                continue;
-            };
+            let (owner_base, owner_kind, owner_name, collection, form_file, eds_root) =
+                match parts.as_slice() {
+                    [folder, owner_name, collection, form_file] => {
+                        let Some((_, kind)) = ROOT_COLLECTIONS
+                            .iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case(folder))
+                        else {
+                            continue;
+                        };
+                        (
+                            format!("{folder}/{owner_name}"),
+                            *kind,
+                            *owner_name,
+                            *collection,
+                            *form_file,
+                            None,
+                        )
+                    }
+                    [
+                        folder,
+                        source_name,
+                        nested_folder,
+                        owner_name,
+                        collection,
+                        form_file,
+                    ] if ROOT_COLLECTIONS.iter().any(|(name, kind)| {
+                        *kind == eds::ROOT_KIND && name.eq_ignore_ascii_case(folder)
+                    }) =>
+                    {
+                        let Some((_, kind)) = NESTED_COLLECTIONS.iter().find(|(name, kind)| {
+                            [eds::TABLE_KIND, eds::CUBE_KIND].contains(kind)
+                                && name.eq_ignore_ascii_case(nested_folder)
+                        }) else {
+                            continue;
+                        };
+                        (
+                            format!("{folder}/{source_name}/{nested_folder}/{owner_name}"),
+                            *kind,
+                            *owner_name,
+                            *collection,
+                            *form_file,
+                            Some((
+                                key(&format!("{folder}/{source_name}.xml")),
+                                (*source_name).to_owned(),
+                            )),
+                        )
+                    }
+                    _ => continue,
+                };
             if !collection.eq_ignore_ascii_case("Forms") {
                 continue;
             }
-            let Some((_, owner_kind)) = ROOT_COLLECTIONS
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(folder))
-            else {
-                continue;
-            };
             if !owned_form_owner_supported(owner_kind) {
                 continue;
             }
@@ -201,9 +269,7 @@ impl<'a> Census<'a> {
             else {
                 continue;
             };
-            let stem = key(&format!(
-                "{folder}/{owner_name}/{collection}/{form_name}/Ext/Form"
-            ));
+            let stem = key(&format!("{owner_base}/{collection}/{form_name}/Ext/Form"));
             let body = format!("{stem}.xml");
             let companion = format!("{stem}/");
             if files.contains_key(&body)
@@ -215,12 +281,15 @@ impl<'a> Census<'a> {
             {
                 continue;
             }
-            let owner = key(&format!("{folder}/{owner_name}.xml"));
+            let owner = key(&format!("{owner_base}.xml"));
             let form = key(&relative);
             if !files.contains_key(&owner)
                 || !files.contains_key(&form)
                 || ambiguous.contains(&owner)
                 || ambiguous.contains(&form)
+                || eds_root
+                    .as_ref()
+                    .is_some_and(|(root, _)| !files.contains_key(root) || ambiguous.contains(root))
             {
                 continue;
             }
@@ -229,8 +298,9 @@ impl<'a> Census<'a> {
                 form,
                 body,
                 owner_kind,
-                owner_name: (*owner_name).to_owned(),
+                owner_name: owner_name.to_owned(),
                 form_name: form_name.to_owned(),
+                eds_root,
             });
         }
         Ok(Self {
@@ -243,7 +313,11 @@ impl<'a> Census<'a> {
     pub(super) fn target_paths(&self) -> HashSet<String> {
         self.candidates
             .iter()
-            .flat_map(|candidate| [candidate.owner.clone(), candidate.form.clone()])
+            .flat_map(|candidate| {
+                [candidate.owner.clone(), candidate.form.clone()]
+                    .into_iter()
+                    .chain(candidate.eds_root.iter().map(|(root, _)| root.clone()))
+            })
             .chain(
                 self.root_bodies
                     .iter()
@@ -323,6 +397,22 @@ impl<'a> Census<'a> {
                 // Leave an unproved omission to the strict state guard;
                 // do not delete a row based solely on the source path.
                 continue;
+            }
+            if let Some((path, name)) = &candidate.eds_root {
+                let Some(old_root) = before.get(path) else {
+                    continue;
+                };
+                let new_root = self.source_identity(root, path, &mut read)?;
+                if new_root.name != *name
+                    || new_root.name != old_root.name
+                    || new_root.uuid != old_root.uuid
+                    || !new_root.declares_eds_owner(owner)
+                    || !old_root.declares_eds_owner(old_owner)
+                    || new_root.uuid == owner.uuid
+                    || new_root.uuid == form.uuid
+                {
+                    continue;
+                }
             }
             ensure!(
                 rows.insert(format!("{}.{suffix}", form.uuid), owner.uuid.clone())

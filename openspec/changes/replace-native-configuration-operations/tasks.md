@@ -214,9 +214,12 @@ and `verify-change` / `review-change` to each integrated increment.
   ConfigDumpInfo and correct nested paths. DimensionTable's
   envelope remains open; all 12 File/PostgreSQL/MSSQL XML/CF
   first-publication combinations on both profiles pass with the bound
-  service plan, exact source and repeat. Retained changes and exact
-  default-role/native service ordering remain open under the managed
-  external-source Form requirement.
+  service plan, exact source and repeat. Retained Table/Cube managed Form
+  membership, descriptor/body edits and omissions now pass 28 directed
+  actual File states on both profiles and initial ingress routes, with
+  complete source inverse and unchanged repeat; live SQL verification,
+  exact default-role/native service ordering and DimensionTable remain
+  open under the managed external-source Form requirement.
   Existing Role Rights now have closed descriptor/target graph validation,
   native dependent field denial projection and guarded source readback.
   [Planner evidence](evidence/existing-role-rights-20261203.md),

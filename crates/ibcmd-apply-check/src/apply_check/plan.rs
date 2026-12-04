@@ -206,14 +206,15 @@ pub fn build(
         })
         .map(|(id, _)| id.clone())
         .collect::<Vec<_>>();
-    match crate::metadata_model::external_data_source_children::bound_children(&eds_roots, |id| {
+    use crate::metadata_model::external_data_source_children as eds;
+    match eds::bound_children(&eds_roots, |id| {
         descriptors
             .get(id)
             .cloned()
             .with_context(|| format!("missing EDS descriptor {id}"))
     }) {
         Ok(children) => {
-            for child in children {
+            for child in &children {
                 if let Some(kind) = plan.kinds.get(&child.id) {
                     if *kind != child.kind
                         || !owned.iter().any(|(parent, kind, id)| {
@@ -224,7 +225,34 @@ pub fn build(
                     }
                 } else {
                     plan.kinds.insert(child.id.clone(), child.kind);
-                    owned.push((child.parent, child.kind, child.id));
+                    owned.push((child.parent.clone(), child.kind, child.id.clone()));
+                }
+            }
+            // EDS Table/Cube managed forms are separate, direct-envelope
+            // descriptors. Place their declared leaves after their owners
+            // so both sides can resolve removed and newly introduced names.
+            for child in &children {
+                if ![eds::TABLE_KIND, eds::CUBE_KIND].contains(&child.kind) {
+                    continue;
+                }
+                let result = (|| -> Result<()> {
+                    let tree = parse_row(&descriptors[&child.id])?;
+                    for id in eds::owned_form_members(child.kind, &tree)?.identities {
+                        let row =
+                            parse_row(descriptors.get(&id).context("missing declared EDS Form")?)?;
+                        let (header, _) = own_header(&row).context("missing EDS Form header")?;
+                        anyhow::ensure!(header == id, "EDS Form identity differs from row name");
+                        anyhow::ensure!(
+                            !plan.kinds.contains_key(&id),
+                            "EDS Form {id} has another declared owner"
+                        );
+                        plan.kinds.insert(id.clone(), "Form");
+                        owned.push((child.id.clone(), "Form", id));
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    errors.push(format!("the EDS Form graph under {}: {error:#}", child.id));
                 }
             }
         }
