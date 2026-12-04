@@ -161,6 +161,105 @@ fn run_without_platform(args: &[std::ffi::OsString]) -> Output {
     command.output().expect("run platform-free ibcmd-rs")
 }
 
+#[test]
+fn retained_functional_option_content_compiles_and_applies_exactly_both_profiles() {
+    const OPTION: &str = "FunctionalOptions/CovTemplate_FO.xml";
+    for (profile, scaffold) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("retained-fo-content");
+        let source = dir.join("source");
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(profile)
+            .join("combined/native");
+        for (path, base) in [
+            ("Configuration.xml", fixtures().join(scaffold)),
+            ("Languages/Русский.xml", fixtures().join(scaffold)),
+            ("Catalogs/CovTemplate.xml", public.clone()),
+            ("Constants/CovFlag.xml", public.clone()),
+            (OPTION, public),
+        ] {
+            let dest = source.join(path);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(base.join(path), dest).unwrap();
+        }
+        let root = source.join("Configuration.xml");
+        let xml = fs::read_to_string(&root).unwrap();
+        assert_eq!(xml.matches("\t\t</ChildObjects>").count(), 1);
+        fs::write(root, xml.replacen("\t\t</ChildObjects>", "\t\t\t<FunctionalOption>CovTemplate_FO</FunctionalOption>\r\n\t\t\t<Constant>CovFlag</Constant>\r\n\t\t\t<Catalog>CovTemplate</Catalog>\r\n\t\t</ChildObjects>", 1)).unwrap();
+        let descriptor = source.join(OPTION);
+        let xml = fs::read_to_string(&descriptor).unwrap();
+        assert_eq!(xml.matches("<Content/>").count(), 1);
+        fs::write(descriptor, xml.replacen("<Content/>", "<Content>\r\n\t\t\t\t<xr:Object>Configuration</xr:Object>\r\n\t\t\t\t<xr:Object>Catalog.CovTemplate</xr:Object>\r\n\t\t\t</Content>", 1)).unwrap();
+        let db = dir.join("db");
+        fs::create_dir_all(&db).unwrap();
+        let platform = format!("--platform={profile}");
+        let config = |verb: &str, args: &[std::ffi::OsString]| {
+            let mut command = vec![
+                "infobase".into(),
+                "config".into(),
+                verb.into(),
+                db_path(&db),
+                platform.clone().into(),
+            ];
+            command.extend_from_slice(args);
+            run_without_platform(&command)
+        };
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            platform.clone().into(),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+        ]));
+        ok(&config("import", &[source.into_os_string()]));
+        let apply = || {
+            ok(&config(
+                "apply",
+                &["--dynamic=disable".into(), "--force".into()],
+            ))
+        };
+        apply();
+        let baseline = dir.join("baseline");
+        ok(&config("export", &[baseline.clone().into_os_string()]));
+        let edited = dir.join("edited");
+        for (rel, bytes) in files(&baseline) {
+            let path = edited.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let fo = edited.join(OPTION);
+        let xml = fs::read_to_string(&fo).unwrap();
+        let marker = "<xr:Object>Catalog.CovTemplate</xr:Object>";
+        assert_eq!(xml.matches(marker).count(), 1);
+        fs::write(
+            &fo,
+            xml.replacen(
+                marker,
+                &format!("{marker}\r\n\t\t\t\t<xr:Object>Constant.CovFlag</xr:Object>"),
+                1,
+            ),
+        )
+        .unwrap();
+        ok(&config("import", &[edited.clone().into_os_string()]));
+        apply();
+        let out = dir.join("out");
+        ok(&config("export", &[out.clone().into_os_string()]));
+        assert_same_tree(&edited, &out, &["ConfigDumpInfo.xml"]);
+        ok(&config("import", &[baseline.clone().into_os_string()]));
+        apply();
+        let restored = dir.join("restored");
+        ok(&config("export", &[restored.clone().into_os_string()]));
+        assert_same_tree(&baseline, &restored, &["ConfigDumpInfo.xml"]);
+        let bytes = fs::read(db.join("1Cv8.1CD")).unwrap();
+        apply();
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), bytes);
+    }
+}
+
 const TEXT_TEMPLATE: &str = "CovTemplateType_TextDocument";
 const TEXT_TEMPLATE_KEY: &str = "2f220d26-f128-5873-b80d-1504b1f82d59.0";
 

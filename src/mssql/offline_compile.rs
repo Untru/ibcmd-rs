@@ -269,10 +269,18 @@ fn compile_source_rows_offline_inner(
         let complete_scheduled_job = !adopted
             && properties.kind == ibcmd_restructure::service_cache::SCHEDULED_JOB_KIND
             && edits.is_none_or(|edits| edits.contains(&relative(xml)));
+        // FunctionalOption Content owns an independent inverse service
+        // cache at apply, so it is deliberately not a registry-only leaf.
+        // Nevertheless its complete descriptor codec is the correct source
+        // writer. A header patch silently retains the prior Content list.
+        let complete_functional_option = !adopted
+            && properties.kind == ibcmd_restructure::service_cache::FUNCTIONAL_OPTION_KIND
+            && edits.is_none_or(|edits| edits.contains(&relative(xml)));
         if !adopted
             && (new_root_template_body
                 || retained_form_parent
                 || complete_scheduled_job
+                || complete_functional_option
                 || (matches!(properties.kind.as_str(), ibcmd_restructure::service_cache::COMMON_FORM_KIND | ibcmd_restructure::service_cache::FORM_KIND)
                     && edits.is_some_and(|edits| edits.contains(&relative(xml))))
                 || ibcmd_restructure_engine::restructure::bootstrap::is_registry_only_root_leaf_kind(
@@ -326,6 +334,10 @@ fn compile_source_rows_offline_inner(
             anyhow::ensure!(
                 !complete_scheduled_job,
                 "retained ScheduledJob descriptor cannot be compiled without reconstructing its active stored row"
+            );
+            anyhow::ensure!(
+                !complete_functional_option,
+                "retained FunctionalOption descriptor cannot be compiled without reconstructing its active stored row"
             );
         }
         if same_children(&bytes, row) {
