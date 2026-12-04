@@ -494,6 +494,14 @@ and `verify-change` / `review-change` to each integrated increment.
     retained metadata dependencies and exact backend recovery; compose with
     arbitrary qualified mixed descriptor changes. Prove independently on
     both profiles and all three backends.
+    - [x] Isolated additive membership: shared empty-owner and mixed inventory
+      projections, live insertion into a populated order, exact typed rows,
+      Registry/XDTO and backend recovery. Both SQL recovery routes refuse
+      subsequent reference creation; all six populated backend/profile
+      combinations passed.
+      [Evidence](evidence/existing-enum-membership-20261205.md).
+    - [ ] Ordinary deletion/reference migration and arbitrary qualified
+      mixed edits; independently measure those retained transitions.
 - [ ] 6b2. Add initial CommonPicture and TextDocument/BinaryData CommonTemplate
   generation in a mixed configuration with common and owned managed forms.
   First observe permanent valid-family refusals, extract the existing scalar
