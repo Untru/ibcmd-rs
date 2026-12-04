@@ -309,6 +309,31 @@ agree on the same schedule content. Bind generated seeds to the publication
 identity during recovery and compare the stored bytes and text exactly,
 including trailing whitespace, independent of backend collation.
 
+### Retained ScheduledJob lifecycle
+
+Do not reapply the first-publication defaults to existing runtime rows.
+Two-profile same-stage File controls show that retained description/key/retry
+metadata edits preserve the existing runtime identity and visible cells.
+The native activation container is physically renewed but all 24 inspected
+logical schedule streams are identical. Preserve the existing packed runtime
+schedule when its logical value is not changed; distinguish this from a raw
+native timestamp/padding parity claim.
+
+The typed plan must bind the active and effective closed descriptor graph,
+the job's DBNames allocation, exact schema and registry records, and a
+complete runtime relation census from the held backend, including instance
+ID, metadata ID and predefined state. Predefined false-to-true generates one
+publication-scoped instance through the existing typed default writer;
+true-to-false removes the native-designated instance. A retained-instance
+metadata edit must not be implemented as delete/reseed. File joins the held
+general row mutation and Config/Params updates in its existing atomic private
+generation; PostgreSQL and SQL Server bind exact old rows and verify the
+complete result inside the transaction. Obtain native customized and
+user-created instance controls before asserting their toggle/removal
+semantics. Membership creation/removal also needs explicit physical table
+allocation/drop and preservation evidence; it is not an ordinary registry
+leaf copy. See [existing-state observations](evidence/existing-scheduled-job-oracle-scope-20261203.md).
+
 ### Initial Constant singleton and FunctionalOption content
 
 Every measured ordinary Constant allocates adjacent `Const` and value `Fld`

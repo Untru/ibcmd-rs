@@ -520,3 +520,34 @@ configuration operations.
 - **THEN** the engine SHALL bind the previously published body, the exact parent-specific Form registry records, form-type properties and presentation keys, including absence in inapplicable sections
 - **AND** it SHALL preserve the existing packed registry and representation caches, without requiring removal of settled unrelated extensions solely for the body replacement
 - **AND** a stale selected preimage SHALL refuse before a configuration mutation.
+
+### Requirement: Reconcile existing ScheduledJob definitions and runtime instances
+
+The autonomous configuration publication engine SHALL bind the complete
+retained ScheduledJob descriptor and the physical job relation and record
+census under the backend's publication lock. It SHALL preserve existing
+runtime settings independently from changed metadata defaults, and the
+measured native predefined-instance lifecycle SHALL be published atomically
+with the configuration and service projections on File, PostgreSQL and MSSQL
+on both supported exact profiles. It SHALL NOT replace unrelated runtime data
+with newly generated first-publication rows.
+
+#### Scenario: Retained job metadata changes without Predefined membership change
+
+- **GIVEN** a previously published ScheduledJob with a retained identity and existing runtime rows
+- **WHEN** its metadata description, key or retry defaults change while Predefined membership remains unchanged
+- **THEN** the engine SHALL preserve the runtime instance identity, user-visible instance values and complete logical schedule, and publish the validated descriptor/cache delta atomically
+- **AND** an unexplained or stale runtime preimage SHALL be identified before mutation.
+
+#### Scenario: Toggle predefined instance membership
+
+- **GIVEN** an existing ScheduledJob relation and its exact native-defined runtime record identities
+- **WHEN** a valid stage changes the Predefined flag
+- **THEN** the engine SHALL insert or remove the designated predefined instance according to the measured native behavior, using the verified typed schema and publication-scoped identity generation
+- **AND** it SHALL preserve unrelated user-created/runtime records, verify the complete postimage and leave a no-stage repeat unchanged.
+
+#### Scenario: Unsupported or corrupt runtime schedule state
+
+- **GIVEN** a malformed stored descriptor, ambiguous record identity or inconsistent runtime relation/schema preimage
+- **WHEN** a job lifecycle is planned
+- **THEN** the engine SHALL fail before publication and preserve the original active, staged and runtime state.

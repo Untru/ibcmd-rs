@@ -131,9 +131,18 @@ in all ten cases. The complete raw row deltas show the same behavior on both
 In particular the runtime description, key, retry settings, identity and
 other instance cells are **not** overwritten by the retained descriptor
 changes in these measured uncustomized cases. No other non-configuration
-table changed. The activation condition raw blob must still be parsed and
-compared at its logical stream level before deciding which differences are
-only allocator/timestamp representation. The native result is not an
+table changed. All 24 present activation blobs (before, applied and repeat)
+were then read with the existing Format15 `cf inspect --compression stored
+--element '$Stream$'` command: exactly one stream, 40-byte element header,
+146-byte verified payload, identical payload SHA-256
+`4e603da63b7bd1e8c82abf986f4e9cd673e9d1aa6a9de4083a249591d40beca5`.
+Comparison receipt SHA-256
+`638836a411a486a8fc6c31c17a7638f73d1a507bba1ba6b2acc8f9136e163572`
+and reader binary SHA-256
+`af411188f435f7dc4badb91675de6d1645648f6fcda312247ef55b13c267d521`.
+Thus the logical default schedule did not change. The reader did not assert
+byte equality of the non-time portion of every element header; the native
+raw blob differences are retained in the report. The native result is not an
 implementation: the typed existing job plan, actual candidate File/SQL
 publication, customized/user-created instances and membership changes remain
 open, including failure atomicity and populated unrelated data witnesses.
