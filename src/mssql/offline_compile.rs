@@ -39,6 +39,16 @@ pub fn compile_source_rows_offline(
     prefixes: &[String],
     fresh: &[String],
 ) -> Result<CompiledContainerRows> {
+    compile_source_rows_offline_with_base(source_root, base, prefixes, fresh, None)
+}
+
+pub(crate) fn compile_source_rows_offline_with_base(
+    source_root: &Path,
+    base: std::collections::HashMap<String, Vec<u8>>,
+    prefixes: &[String],
+    fresh: &[String],
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
     // The object rows' texts, to see whether a changed object's children
     // are still the base's.
@@ -149,7 +159,10 @@ pub fn compile_source_rows_offline(
         }
     }
     let (metadata_xmls, common_module_xmls) = (metadata_xmls_in_base, common_module_xmls_in_base);
-    let source = MetadataSourceContext::new(source_root.to_path_buf());
+    let mut source = MetadataSourceContext::new(source_root.to_path_buf());
+    if let Some(main) = main {
+        crate::extension::base_context::install_source(&mut source, main)?;
+    }
     // Every row comes from PREFETCHED_BASE_ROWS; a request that reaches
     // the database is a bug and fails.
     let sql = SqlExec::detached("an offline compile reads no database");
@@ -201,7 +214,9 @@ pub fn compile_source_rows_offline(
     if !new_xmls.is_empty() {
         new_xmls.sort();
         new_xmls.dedup();
-        for object in super::empty_stage::prepare_empty_objects(source_root, &new_xmls)? {
+        for object in
+            super::empty_stage::prepare_empty_objects_with_base(source_root, &new_xmls, main)?
+        {
             if let Some(failure) = object.failures.first() {
                 bail!(
                     "the new object {} cannot be compiled ({} {}): {}",
