@@ -74,3 +74,33 @@ These exact initial controls establish the raw descriptor/registry/cache
 rule; retained inverse/repeat and held backend proofs are still required.
 No unset/disabled Location witness was found in the selected complete
 native exports; do not infer its valid runtime semantics.
+
+## Retained privilege/order implementation checks
+
+The generated complete first/retained graph regression
+`functional_option_retained_privilege_and_order_bind_exact_registry_and_inverse`
+first failed on the previously unrepresented privilege field; after binding
+the exact measured bit it failed independently on the rejected same-family
+order. It then passed all six transitions (privilege-only, order-only,
+combined, each profile) comparing complete fresh expected registry/cache,
+MSSQL candidate/bound proof and portable held publication, unchanged
+physical schema and drained stage. No physical store migration is involved.
+
+The own-only File regression
+`file_infobase::retained_functional_option_privilege_and_order_roundtrip`
+failed with `Configuration.xml` in the compiler's exact readback mismatch
+before a stage was written. Commit `86f9d6ca4244566c9c2014c1a6f6835366ecb55b`
+adds closed root-order detection and a typed source child census before
+the existing membership-list projection; no readback guard is removed.
+The actual compiled integration test passed **1/1** on both profiles:
+combined edit import/apply/export exact, repeat preserves the complete
+File image and inverse source readback exact. All source I/O was performed
+with ibcmd-rs and empty platform PATH, in disposable small test bases.
+
+The compact SQL harness now has `--scenario order-privilege`, checking
+privilege-only, authored option order-only and combined inverse, exact
+complete source, relative SI order and inverse-cache ordering, physical
+catalog/application/DBNames and repeat preservation. Dry-run binds both
+profiles and both SQL backends against the exact candidate. Actual sealed
+SQL evidence and full affected policy/CI review remain required; 6-fo-order
+is not yet checked.

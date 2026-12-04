@@ -27,6 +27,9 @@ SQL, LAB = RUNNER.SQL, RUNNER.LAB
 REGISTER = 'InformationRegisters/CovNetworkOptions.xml'
 LOCATION = 'InformationRegister.CovNetworkOptions.Resource.Enabled'
 OPTION = FO.FO
+SECOND_OPTION = 'FunctionalOptions/CovPrivilegedGetMode_false_FO.xml'
+FIRST_MEMBER = b'<FunctionalOption>CovTemplate_FO</FunctionalOption>'
+SECOND_MEMBER = b'<FunctionalOption>CovPrivilegedGetMode_false_FO</FunctionalOption>'
 
 
 def generated_source(profile, root):
@@ -55,6 +58,20 @@ def generated_source(profile, root):
     target.write_bytes(descriptor[:start] + descriptor[end:])
     option = (authored / OPTION).read_bytes()
     option = FO.H.replace_bytes_once(option, b'\t\t\t\t<xr:Object>Configuration</xr:Object>\r\n', b'')
+    return seed, option
+
+
+def order_source(profile, root):
+    seed, option = generated_source(profile, root)
+    target = seed / OPTION
+    target.parent.mkdir()
+    target.write_bytes(option)
+    public = FO.REPO / 'tests/fixtures/1c-fixtures/coverage' / profile / 'combined/native'
+    data = (public / SECOND_OPTION).read_bytes()
+    (seed / SECOND_OPTION).write_bytes(FO.H.replace_bytes_once(data, b'<Content/>', b'<Content><xr:Object>Catalog.CovTemplate</xr:Object></Content>'))
+    path = seed / 'Configuration.xml'
+    marker = b'\t\t\t<Constant>CovFlag</Constant>'
+    path.write_bytes(FO.H.replace_bytes_once(path.read_bytes(), marker, b'\t\t\t' + FIRST_MEMBER + b'\r\n\t\t\t' + SECOND_MEMBER + b'\r\n' + marker))
     return seed, option
 
 
@@ -136,10 +153,73 @@ class OptionCase(RUNNER.OwnCase):
         self.receipt['success'] = len(self.receipt['transitions']) == 3
         self.record()
 
+    def run_order_case(self, seed):
+        target = self.own_db
+        self.create(target)
+        self.config('own-create', target, 'create', '--create-database', '--locale=en_US')
+        self.import_source('own-import-baseline', seed)
+        self.apply('own-apply-baseline', self.capture('baseline-staged'))
+        before = self.capture('before')
+        baseline = self.run / 'baseline-export'
+        self.export('own-export-baseline', baseline)
+        first, second = (FO.identity(baseline, path, 'FunctionalOption') for path in (OPTION, SECOND_OPTION))
+        catalog = FO.identity(baseline, FO.CATALOG, 'Catalog')
+        ids = [first, second]
+        SQL.require(SQL.stage_empty(before) and cache(before) == {catalog: ids}, 'baseline visibility order differs')
+
+        def registry_order(snapshot, order):
+            data = SQL.registry_plain(snapshot)
+            markers = [identity.encode('ascii') for identity in order]
+            SQL.require(all(data.count(marker) == 1 for marker in markers), 'option SI identities are not unique leaves')
+            SQL.require(data.index(markers[0]) < data.index(markers[1]), 'option SI order differs')
+        registry_order(before, ids)
+        self.receipt['transitions'] = []
+
+        def publish(label, source, prior, order):
+            self.import_source('own-import-' + label, source)
+            staged = self.capture(label + '-staged')
+            self.stage_change(label + '_stage_delta', prior, staged)
+            self.apply('own-apply-' + label, staged)
+            applied = self.capture(label + '-applied')
+            delta = preserved(before, applied)
+            exported = self.run / (label + '-export')
+            self.export('own-export-' + label, exported)
+            SQL.require(tree(source) == tree(exported), label + ' full source differs')
+            SQL.require(SQL.stage_empty(applied) and cache(applied) == {catalog: order}, label + ' inverse cache differs')
+            registry_order(applied, order)
+            self.apply('own-repeat-' + label, applied)
+            repeated = self.capture(label + '-repeat')
+            SQL.require(not preserved(applied, repeated)['tables_changed'], label + ' repeat differs')
+            self.receipt['transitions'].append({'label': label, 'full_xml_exact': True, 'inverse_cache_exact': True, 'registry_order_exact': True, 'physical_delta': delta, 'repeat_noop': True})
+            self.record()
+            return repeated, exported
+
+        privilege = self.run / 'privileged-source'
+        shutil.copytree(baseline, privilege)
+        descriptor = privilege / OPTION
+        descriptor.write_bytes(FO.H.replace_bytes_once(descriptor.read_bytes(), b'<PrivilegedGetMode>true</PrivilegedGetMode>', b'<PrivilegedGetMode>false</PrivilegedGetMode>'))
+        changed, changed_source = publish('privilege-only', privilege, before, ids)
+        SQL.require(SQL.registry_plain(changed) == SQL.registry_plain(before), 'privilege bit changed SI bytes')
+
+        reorder = self.run / 'ordered-source'
+        shutil.copytree(changed_source, reorder)
+        path = reorder / 'Configuration.xml'
+        data = path.read_bytes()
+        SQL.require(data.count(FIRST_MEMBER) == data.count(SECOND_MEMBER) == 1, 'duplicate root markers')
+        start, end = data.index(FIRST_MEMBER), data.index(SECOND_MEMBER)
+        SQL.require(start < end, 'unexpected prior option order')
+        path.write_bytes(data[:start] + SECOND_MEMBER + data[start + len(FIRST_MEMBER):end] + FIRST_MEMBER + data[end + len(SECOND_MEMBER):])
+        permuted, _ = publish('order-only', reorder, changed, ids[::-1])
+        restored, _ = publish('inverse-combined', baseline, permuted, ids)
+        SQL.require(SQL.registry_plain(restored) == SQL.registry_plain(before) and SQL.param_plain(restored, SQL.common_form.CACHES['functional_options']) == SQL.param_plain(before, SQL.common_form.CACHES['functional_options']), 'inverse did not restore exact prior SI/cache')
+        self.receipt['success'] = len(self.receipt['transitions']) == 3
+        self.record()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=('postgres', 'mssql', 'all'), default='all')
+    parser.add_argument('--scenario', choices=('membership-location', 'order-privilege'), default='membership-location')
     parser.add_argument('--profile', action='append', choices=SQL.fixture.PROFILES)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--binary-sha256', required=True)
@@ -173,24 +253,27 @@ def main():
     count = len(profiles) * len(backends)
     peak = 2 * SQL.GIB + 512 * SQL.MIB + count * 32 * SQL.MIB
     free = shutil.disk_usage(LAB).free
-    print(json.dumps({'mode': 'own_option_stores', 'native_invocations': 0, 'cases': count, 'reserve_bytes': SQL.RESERVE, 'estimated_peak_bytes': peak, 'free_bytes': free, 'eligible': free >= SQL.RESERVE + peak}, indent=2), flush=True)
+    print(json.dumps({'mode': 'own_option_stores', 'scenario': args.scenario, 'native_invocations': 0, 'cases': count, 'reserve_bytes': SQL.RESERVE, 'estimated_peak_bytes': peak, 'free_bytes': free, 'eligible': free >= SQL.RESERVE + peak}, indent=2), flush=True)
     if not args.execute:
         return 0
     SQL.require(args.confirm_owned_targets and free >= SQL.RESERVE + peak, 'confirmation and disk reserve required')
     root = LAB / ('own-functional-option-stores-sql-' + uuid.uuid4().hex)
     root.mkdir()
-    manifest = {'comparison_mode': 'own_roundtrip', 'native_invocations': 0, 'build_info': build, 'binary_sha256': args.binary_sha256.lower(), 'cases': [], 'planned': count, 'complete': False}
+    manifest = {'comparison_mode': 'own_roundtrip', 'scenario': args.scenario, 'native_invocations': 0, 'build_info': build, 'binary_sha256': args.binary_sha256.lower(), 'cases': [], 'planned': count, 'complete': False}
     print(root, flush=True)
     SQL.save(root / 'manifest.json', manifest)
     for profile in profiles:
         place = root / ('generated-' + profile)
         place.mkdir()
-        seed, option = generated_source(profile, place)
+        seed, option = (order_source if args.scenario == 'order-privilege' else generated_source)(profile, place)
         entry = {'source': SQL.fixture.tree(seed)}
         for backend in backends:
-            job = OptionCase(args, root, backend, (profile, 'membership-location', seed, seed, entry, entry, None))
+            job = OptionCase(args, root, backend, (profile, args.scenario, seed, seed, entry, entry, None))
             try:
-                job.run_case(seed, option)
+                if args.scenario == 'order-privilege':
+                    job.run_order_case(seed)
+                else:
+                    job.run_case(seed, option)
                 SQL.require(SQL.fixture.tree(seed) == entry['source'], 'generated source changed')
             except Exception as error:
                 job.receipt.update(success=False, error=str(error))
