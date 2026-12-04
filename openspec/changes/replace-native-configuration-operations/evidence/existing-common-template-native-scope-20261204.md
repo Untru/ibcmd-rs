@@ -111,6 +111,31 @@ unlisted descriptor`). The CommonTemplate planner test isolates the
 root feature with a retained Catalog without that unsupported child.
 The known owned-Template publication gap is not considered resolved.
 
+## Sealed actual File cycles on the frozen native bases
+
+The `iter` binary of clean commit
+`8130384f5201b7e1d6c8db236a57c79bc3b25236` (embedded commit,
+dirty=false) has SHA-256
+`193e18d3a89ba75a4882a2809d8235a1d585b92f5be7d376ddbbcc610cfcaab9`.
+Independent physical reader:
+`6dc650469084c10f7506d4aed6373df6be35fc36f8c11096ffd225cb31edd07b`.
+The `tools/replay-existing-registry-leaves.py --matrix templates
+--controls <immutable controls> --execute` driver validates both
+digests, works on one approximately four MB disposable database at
+a time on F with no platform discovery, and revalidates the frozen
+preimages after each case.
+
+Receipt `own-templates-registry-matrix-cfceacac53e54d66adf95903138d7124/manifest.json`,
+SHA-256 `6d2913ea5711c21fd0d7cd863bf918cf275f2612530659160a884a3a458c4446`.
+All **4/4 strict** cases and **48/48 commands** passed: add the three
+bodies, remove them, reverse the transition and repeat apply on each
+exact runtime. All canonical source files, non-service schema/data,
+complete compressed registry in both directions, empty staging and
+no-write repeat passed. The only explicit authored-to-canonical
+projection was the known DCS parameter spelling of the Russian 27
+configuration in the add case. The input was not rewritten. The
+English 1529 control needed no source projection.
+
 Same-stage native File/SQL and actual live backend proof, including
 1529 membership, remain open. This document is an oracle scope and
 intermediate implementation proof, not completed #817 acceptance.
