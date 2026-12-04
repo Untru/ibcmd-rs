@@ -565,3 +565,27 @@ source returned to job-free. Unique F-owned database dropped and absence
 verified. No native executable ran. Immutable complete manifest
 `own-scheduled-job-sql-f5f6f994760449e0a37b60e2c291770f/manifest.json`
 SHA-256 `e645c4621172e9d4816d208da274bb4e6d11aaaa27e0e9fc74517f68fbb2bdeb`.
+
+### Corrected real MSSQL27 definition membership
+
+The same exact `177e2bd9` candidate completed all six actual SQL Server
+8.3.27.2214 definition-membership stages under the same strengthened
+harness: wrong retained owner negative and unchanged exact preimage,
+transaction rollback rehearsals 6/6, verified recovery backups and exact
+staged restore/reapply 6/6. Each original-apply/reapplied runtime row,
+physical catalog, typed published schema, SchemaStorage, DBNames
+generation and registry matched; unrelated ordinary runtime rows and
+unrelated application data remained exact. Both predefined seeds used
+exact effective descriptor defaults and distinct instance identities.
+Reintroduction reused the original monotonic definition allocation; final
+drop returned the source to the original job-free form with retired
+allocations retained. Exports and unstaged repeats 6/6 exact. Unique
+F-owned database dropped and absence verified, no native executable ran.
+Immutable complete manifest
+`own-scheduled-job-sql-20badd4b28d745baa78de27433aa9f29/manifest.json`
+SHA-256 `3fe7243b3aa5237fe83faa1a14fd649ecfb56e5384d0681412bc3d2bc45f0ff1`.
+
+Thus actual own SQL definition-membership coverage is complete for the four
+exact profile/backend combinations on this independently integrated seal,
+24 lifecycle stages with complete recovery and source inverse. This is
+own behavior evidence, not a new native definition-membership measurement.
