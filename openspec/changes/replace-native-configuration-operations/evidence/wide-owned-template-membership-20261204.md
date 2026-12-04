@@ -142,7 +142,36 @@ configuration aliases and the existing nested child-reference resolver intact.
 the complete dump crate library suite passed 1361, failed 0, with its one
 pre-existing ignored test. The physical-adapter policy guard passed without a
 baseline change. A derived combined Coverage round-trip regression exercises
-the root and two same-named forms using the already pinned public corpus.
+the root and two same-named forms using the already pinned public corpus:
+`cargo test --locked -p ibcmd-rs --test integration
+combined_functional_option_preserves_qualified_form_references_both_profiles
+--no-default-features -- --nocapture` passed 1/1 (both exact profiles).
+Strict OpenSpec validation passed.
+
+## Repeated sealed compact replay after FunctionalOption correction
+
+Commit `14ec97e87394a20fd545fdf5003f2234add7f53e`, sealed iter binary
+SHA-256 `af411188f435f7dc4badb91675de6d1645648f6fcda312247ef55b13c267d521`.
+The identical four frozen native-created preimages were rerun with the
+unchanged replay driver and no native process during the own lifecycle.
+Receipt `own-wide-templates-registry-matrix-fecffa0564534e5fb41e1fcc8335bfc5/manifest.json`,
+SHA-256 `093b21b650f830a6d49f7560fa302383508fdf958cac7c39d70b55804063550b`.
+
+| Platform | Existing native-created control | Commands | Logical | Strict compressed inverse registry |
+| --- | --- | ---: | --- | --- |
+| 8.3.27.2214 | ExchangePlan owned fields | 12/12 | Exact | Different |
+| 8.3.27.2214 | Mixed Enum composition | 12/12 | Exact | Different |
+| 8.5.1.1529 | ExchangePlan owned fields | 12/12 | Exact | Different |
+| 8.5.1.1529 | Mixed Enum composition | 12/12 | Exact | Different |
+
+All four pass the forward/reverse XML, physical definitions and application
+rows, registry transition, forward/reverse HelpProps, empty stage, inverse
+inflated registry and unchanged repeats in the manifest. Each has zero XML
+diff paths. The strict native-compressed inverse-registry comparison still
+differs in all four; the driver correctly returns a nonzero result for this
+strict criterion. The preimage is a native-created database, but the new
+same-stage native XML oracle has not been run, and this is not a live SQL
+measurement. No equality baseline was weakened to admit the replay.
 
 The remaining native same-stage comparisons of the added child variants,
 live SQL transactions, additional structural owner variants, combined

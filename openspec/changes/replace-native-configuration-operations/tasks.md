@@ -279,7 +279,10 @@ and `verify-change` / `review-change` to each integrated increment.
   BusinessProcess and Task including actual first/retained File XML lifecycle
   on both profiles. The mixed non-distributed exchange-plan route binds its
   complete node census and physical absence of configuration registrations;
-  real distributed registrations, live SQL, independent native same-stage
+  four compact native-preimage File cycles now pass all 48 commands and
+  logical checks after correction of the canonical FunctionalOption
+  reference graph (the compressed inverse registry is still different).
+  Real distributed registrations, live SQL, independent native same-stage
   evidence and other structural/runtime families remain open.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
