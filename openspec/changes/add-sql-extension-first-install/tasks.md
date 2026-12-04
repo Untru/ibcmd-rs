@@ -1,0 +1,10 @@
+# Tasks (#840)
+
+- [x] Record the distinct initial-registration blocker and #817 dependency in #840.
+- [ ] Implement and white-box test pure first-install identity/registry preflight, including duplicates and malformed identity.
+- [ ] Reuse the existing descriptor factory and complete CFE/CAS proposal, verify exact profile and all required initial registry/service fields with evidence.
+- [ ] Implement guarded first registry/manifest publication, with atomic rollback and no modification of unrelated/opaque licensing state.
+- [ ] Implement and expose first-install command, with explicit error before writes when exact profile or lifecycle evidence is absent.
+- [ ] Proven live first install by ibcmd-rs only for 8.3.27.2214, 8.5.1.1150 and 8.5.1.1529; repeated install safely refuses.
+- [ ] Own import/apply 1.2.0.7 → 1.2.0.8 with preserved values, reference IDs and writable added tables on lab SQL; repeat is no-op.
+- [ ] Full CI, independent review, and published evidence.
