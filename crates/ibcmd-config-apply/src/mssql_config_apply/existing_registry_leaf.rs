@@ -5303,6 +5303,24 @@ mod tests {
         process_task: bool,
         selected_process_owner: &str,
     ) -> BTreeMap<String, Vec<u8>> {
+        owned_form_stage_for_selected_process_owner_roles(
+            profile,
+            state,
+            nonpersistent,
+            process_task,
+            selected_process_owner,
+            false,
+        )
+    }
+
+    fn owned_form_stage_for_selected_process_owner_roles(
+        profile: BootstrapProfile,
+        state: usize,
+        nonpersistent: bool,
+        process_task: bool,
+        selected_process_owner: &str,
+        process_roles: bool,
+    ) -> BTreeMap<String, Vec<u8>> {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -5380,6 +5398,14 @@ mod tests {
                     "AuxiliaryForm"
                 } else if nonpersistent {
                     "DefaultForm"
+                } else if process_task && process_roles && state == 5 {
+                    "AuxiliaryChoiceForm"
+                } else if process_task && process_roles && state == 6 {
+                    "DefaultListForm"
+                } else if process_task && process_roles && state == 7 {
+                    "AuxiliaryListForm"
+                } else if process_task && process_roles && state == 8 {
+                    "AuxiliaryObjectForm"
                 } else if state == 2 {
                     "DefaultChoiceForm"
                 } else {
@@ -5389,7 +5415,7 @@ mod tests {
                     "<ChildObjects/>",
                     &format!("<ChildObjects><Form>{name}</Form></ChildObjects>"),
                 );
-                if !process_task {
+                if !process_task || process_roles {
                     owner = owner.replace(
                         &format!("<{default}/>"),
                         &format!("<{default}>{family}.{owner_name}.Form.{name}</{default}>"),
@@ -5529,6 +5555,33 @@ mod tests {
                 "BusinessProcess",
             )
         });
+    }
+
+    #[test]
+    fn owned_process_task_managed_forms_bind_standard_reference_roles() {
+        for kind in ["Task", "BusinessProcess"] {
+            exercise_owned_managed_form_transitions(
+                |profile, state| {
+                    owned_form_stage_for_selected_process_owner_roles(
+                        profile, state, false, true, kind, true,
+                    )
+                },
+                &[
+                    (0, 1),
+                    (1, 0),
+                    (1, 2),
+                    (2, 1),
+                    (1, 3),
+                    (3, 1),
+                    (1, 4),
+                    (1, 5),
+                    (5, 6),
+                    (6, 7),
+                    (7, 8),
+                    (8, 1),
+                ],
+            );
+        }
     }
 
     fn wide_reference_form_stage(
@@ -6323,7 +6376,7 @@ mod tests {
     }
 
     #[test]
-    fn owned_businessprocess_managed_form_refuses_unmeasured_roles_and_task_identity_alias() {
+    fn owned_businessprocess_managed_form_refuses_foreign_roles_and_task_identity_alias() {
         use ibcmd_restructure::{
             brace::{Brace, parse_row_strict, serialize_row},
             schema::business_task_layout::TASK_RESERVED_UUID_SLOTS,
@@ -6405,7 +6458,7 @@ mod tests {
             assert!(
                 project(
                     &before,
-                    &mutate(&after, process, slot, Brace::atom(form.clone()))
+                    &mutate(&after, process, slot, Brace::atom(task.clone()))
                 )
                 .is_err()
             );
@@ -6684,12 +6737,35 @@ mod tests {
             let tree = parse_row_strict(&inflate_complete_row(&after[owner]).unwrap()).unwrap();
             let (_, tag) = owner_record(&tree).unwrap();
             let form_slot = RecordMap::new("Task", tag).unwrap().names["DefaultObjectForm"];
-            assert!(project(&before, &mutate(&after, form_slot, Brace::atom(form))).is_err());
+            assert!(project(&before, &mutate(&after, form_slot, Brace::atom(form))).is_ok());
+            let foreign = &root
+                .children
+                .iter()
+                .find(|(kind, _)| kind == "BusinessProcess")
+                .unwrap()
+                .1[0];
+            assert!(
+                project(
+                    &before,
+                    &mutate(&after, form_slot, Brace::atom(foreign.clone()))
+                )
+                .is_err()
+            );
         }
     }
 
     fn exercise_owned_managed_form(
         stage: impl Fn(BootstrapProfile, usize) -> BTreeMap<String, Vec<u8>>,
+    ) {
+        exercise_owned_managed_form_transitions(
+            stage,
+            &[(0, 1), (1, 0), (1, 2), (2, 1), (1, 3), (3, 1), (1, 4)],
+        );
+    }
+
+    fn exercise_owned_managed_form_transitions(
+        stage: impl Fn(BootstrapProfile, usize) -> BTreeMap<String, Vec<u8>>,
+        transitions: &[(usize, usize)],
     ) {
         use crate::{
             portable::{ChangeContext, StructuralFacts, plan_change},
@@ -6697,7 +6773,7 @@ mod tests {
         };
         use ibcmd_restructure::service_cache::{DB_NAMES, rows::SYNONYMS};
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-            for (from, to) in [(0, 1), (1, 0), (1, 2), (2, 1), (1, 3), (3, 1), (1, 4)] {
+            for &(from, to) in transitions {
                 let a = stage(profile, from);
                 let b = stage(profile, to);
                 let expectation = first_packed(

@@ -2,6 +2,7 @@
 use crate::{
     restructure::{
         caches::{
+            facts::ObjectFacts,
             help_props::{Entry as HelpEntry, initial_ref_type_property},
             names_tables::{Entry as NameEntry, NamesTables, TableRef},
             order::iteration_order,
@@ -101,6 +102,7 @@ pub(super) struct Address {
 }
 pub(super) struct Owner {
     pub header: Header,
+    pub facts: ObjectFacts,
     pub generated_identities: BTreeSet<Uuid>,
     kind: Kind,
     slots: Vec<TypeSlot>,
@@ -127,15 +129,17 @@ fn native_localized(mut pairs: Localized) -> Localized {
 
 pub(super) fn decode(
     kind: &str,
+    tree: &Brace,
     xml: &[u8],
     mut header: Header,
     names: ObjectNames,
     compiler: &DescriptorContext,
     staged: &BTreeMap<String, &Vec<u8>>,
 ) -> Result<Owner> {
+    let facts = ObjectFacts::parse(kind, tree)?;
     let kind = Kind::from_kind(kind).context("unknown business process/task family")?;
     ensure!(
-        names.uuid == header.uuid && names.type_definition.is_none(),
+        names.uuid == header.uuid && facts.uuid == header.uuid && names.type_definition.is_none(),
         "invalid process/task descriptor identity"
     );
     header.synonym = native_localized(header.synonym);
@@ -176,19 +180,9 @@ pub(super) fn decode(
         props.child_text("DataHistory") == Some(l::DONT_USE),
         "unmeasured process/task data history"
     );
-    for name in [
-        "DefaultObjectForm",
-        "DefaultListForm",
-        "DefaultChoiceForm",
-        "AuxiliaryObjectForm",
-        "AuxiliaryListForm",
-        "AuxiliaryChoiceForm",
-    ] {
-        ensure!(
-            props.child_text(name).is_some_and(str::is_empty),
-            "unmeasured process/task default form service"
-        );
-    }
+    // The shared owned-form service planner binds the schema-named
+    // default/auxiliary references to this exact owner and separate Form
+    // census. Physical task identities and relations stay independent.
     let (task, description_length) = if kind == Kind::Process {
         ensure!(
             props.child_text("NumberPeriodicity") == Some(l::NONPERIODICAL),
@@ -354,6 +348,7 @@ pub(super) fn decode(
         .collect();
     Ok(Owner {
         header,
+        facts,
         generated_identities,
         kind,
         slots,

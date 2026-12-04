@@ -5713,6 +5713,76 @@ fn retained_scheduled_job_lifecycle(xml_overlay: bool) {
 
 #[test]
 fn existing_file_owned_unreferenced_task_form_preserves_reserved_uuids() {
+    existing_file_owned_task_form(false);
+}
+
+#[test]
+fn existing_file_owned_task_form_standard_roles_preserve_reserved_uuids() {
+    existing_file_owned_task_form(true);
+}
+
+fn form_role_source(
+    source: &BTreeMap<String, Vec<u8>>,
+    owner_path: &str,
+    qualified_form: &str,
+    property: &str,
+) -> BTreeMap<String, Vec<u8>> {
+    let mut result = source.clone();
+    let mut xml = String::from_utf8(source[owner_path].clone()).unwrap();
+    for (name, _) in ibcmd_restructure::service_cache::OWNED_FORM_REFERENCES {
+        xml = xml.replace(
+            &format!("<{name}>{qualified_form}</{name}>"),
+            &format!("<{name}/>"),
+        );
+    }
+    let empty = format!("<{property}/>");
+    assert!(xml.contains(&empty));
+    xml = xml.replace(
+        &empty,
+        &format!("<{property}>{qualified_form}</{property}>"),
+    );
+    result.insert(owner_path.into(), xml.into_bytes());
+    result
+}
+
+fn assert_standard_owned_form_help(
+    before: &[u8],
+    current: &[u8],
+    source: &BTreeMap<String, Vec<u8>>,
+    owner_path: &str,
+    id: &str,
+    qualified_form: &str,
+) {
+    use ibcmd_restructure_engine::restructure::caches::help_props::HelpProps;
+    let xml = std::str::from_utf8(&source[owner_path]).unwrap();
+    let role = ibcmd_restructure::service_cache::OWNED_FORM_REFERENCES
+        .iter()
+        .find_map(|(property, role)| {
+            xml.contains(&format!("<{property}>{qualified_form}</{property}>"))
+                .then_some(*role)
+        });
+    let Some(role) = role else {
+        assert_eq!(current, before);
+        return;
+    };
+    let mut actual = HelpProps::parse(current).unwrap();
+    let expected_form = HelpProps::owned_form_entry(id, role);
+    assert_eq!(
+        actual
+            .entries
+            .iter()
+            .filter(|item| item.key == id)
+            .collect::<Vec<_>>(),
+        vec![&expected_form]
+    );
+    actual.entries.retain(|item| item.key != id);
+    let mut prior = HelpProps::parse(before).unwrap();
+    actual.entries.sort_by(|a, b| a.key.cmp(&b.key));
+    prior.entries.sort_by(|a, b| a.key.cmp(&b.key));
+    assert_eq!(actual, prior);
+}
+
+fn existing_file_owned_task_form(with_roles: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_metadata_model::metadata_model::objects::task_reserved_uuids;
     use ibcmd_restructure::{
@@ -5766,6 +5836,7 @@ fn existing_file_owned_unreferenced_task_form_preserves_reserved_uuids() {
     const FORM: &str = "Tasks/CovTask/Forms/OwnTaskForm.xml";
     const BODY: &str = "Tasks/CovTask/Forms/OwnTaskForm/Ext/Form.xml";
     const FORM_ID: &str = "817af300-0000-4000-8000-000000000001";
+    const QUALIFIED_FORM: &str = "Task.CovTask.Form.OwnTaskForm";
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     for (profile, fixture) in [
         ("8.3.27.2214", "empty-xml-8.3.27"),
@@ -5880,6 +5951,9 @@ fn existing_file_owned_unreferenced_task_form_preserves_reserved_uuids() {
             BODY.into(),
             fs::read(public.join("CommonForms/CovBoundButtonCheck_true/Ext/Form.xml")).unwrap(),
         );
+        if with_roles {
+            added = form_role_source(&added, OWNER, QUALIFIED_FORM, "DefaultObjectForm");
+        }
         let mut edited = added.clone();
         edited.insert(
             BODY.into(),
@@ -5905,10 +5979,25 @@ fn existing_file_owned_unreferenced_task_form_preserves_reserved_uuids() {
         );
         let mut bodyless = added.clone();
         assert!(bodyless.remove(BODY).is_some());
-        for (index, expected) in [&added, &edited, &flags, &added, &bodyless, &added, &plain]
-            .into_iter()
-            .enumerate()
-        {
+        let role_states = if with_roles {
+            [
+                "DefaultChoiceForm",
+                "AuxiliaryChoiceForm",
+                "DefaultListForm",
+                "AuxiliaryListForm",
+                "AuxiliaryObjectForm",
+                "DefaultObjectForm",
+            ]
+            .iter()
+            .map(|property| form_role_source(&added, OWNER, QUALIFIED_FORM, property))
+            .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut states = vec![&added, &edited, &flags, &added, &bodyless, &added];
+        states.extend(role_states.iter());
+        states.push(&plain);
+        for (index, expected) in states.into_iter().enumerate() {
             let source = dir.join(format!("edit-{index}"));
             write(&source, expected);
             ok(&run("import", Some(&source)));
@@ -5932,7 +6021,19 @@ fn existing_file_owned_unreferenced_task_form_preserves_reserved_uuids() {
             assert_eq!(physical(&base), physical_before);
             let current = caches(&base);
             assert_eq!(current[0], before[0]);
-            assert_eq!(&current[2..], &before[2..]);
+            if with_roles {
+                assert_standard_owned_form_help(
+                    &before[2],
+                    &current[2],
+                    expected,
+                    OWNER,
+                    FORM_ID,
+                    QUALIFIED_FORM,
+                );
+            } else {
+                assert_eq!(current[2], before[2]);
+            }
+            assert_eq!(current[3], before[3]);
             assert_eq!(current[1] == before[1], !expected.contains_key(FORM));
             assert!(
                 FileDb::open(&base)
@@ -5960,12 +6061,17 @@ fn existing_file_owned_unreferenced_task_form_preserves_reserved_uuids() {
 
 #[test]
 fn existing_file_owned_unreferenced_journal_managed_forms_on_both_exact_profiles() {
-    existing_file_owned_unreferenced_parent_forms(true);
+    existing_file_owned_unreferenced_parent_forms(true, false);
 }
 
 #[test]
 fn existing_file_owned_unreferenced_businessprocess_managed_forms_on_both_exact_profiles() {
-    existing_file_owned_unreferenced_parent_forms(false);
+    existing_file_owned_unreferenced_parent_forms(false, false);
+}
+
+#[test]
+fn existing_file_owned_businessprocess_managed_forms_standard_roles_on_both_exact_profiles() {
+    existing_file_owned_unreferenced_parent_forms(false, true);
 }
 
 #[test]
@@ -6689,7 +6795,7 @@ fn existing_file_specialty_nil_form_owners(
     }
 }
 
-fn existing_file_owned_unreferenced_parent_forms(journal: bool) {
+fn existing_file_owned_unreferenced_parent_forms(journal: bool, with_roles: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{
         configuration_service::inflate_complete_row,
@@ -6851,6 +6957,7 @@ fn existing_file_owned_unreferenced_parent_forms(journal: bool) {
         let before_registry = inflate_complete_row(&cache(&base, REGISTRY)).unwrap();
         let before_help = cache(&base, HELP_PROPS);
         let before_synonyms = cache(&base, SYNONYMS);
+        let qualified_form = format!("{kind}.{owner}.Form.{form}");
         let mut added = plain.clone();
         added.insert(
             owner_path.clone(),
@@ -6884,6 +6991,9 @@ fn existing_file_owned_unreferenced_parent_forms(journal: bool) {
                 fs::read(public.join("CommonForms/CovBoundButtonCheck_true/Ext/Form.xml")).unwrap(),
             );
         }
+        if with_roles {
+            added = form_role_source(&added, &owner_path, &qualified_form, "DefaultObjectForm");
+        }
         let mut edited = added.clone();
         let xml = String::from_utf8(added[&body].clone()).unwrap();
         let changed = if navigation {
@@ -6909,10 +7019,25 @@ fn existing_file_owned_unreferenced_parent_forms(journal: bool) {
         );
         let mut bodyless = added.clone();
         assert!(bodyless.remove(&body).is_some());
-        for (index, expected) in [&added, &edited, &flags, &added, &bodyless, &added, &plain]
-            .into_iter()
-            .enumerate()
-        {
+        let role_states = if with_roles {
+            [
+                "DefaultChoiceForm",
+                "AuxiliaryChoiceForm",
+                "DefaultListForm",
+                "AuxiliaryListForm",
+                "AuxiliaryObjectForm",
+                "DefaultObjectForm",
+            ]
+            .iter()
+            .map(|property| form_role_source(&added, &owner_path, &qualified_form, property))
+            .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        let mut states = vec![&added, &edited, &flags, &added, &bodyless, &added];
+        states.extend(role_states.iter());
+        states.push(&plain);
+        for (index, expected) in states.into_iter().enumerate() {
             let source = dir.join(format!("edit-{index}"));
             write(&source, expected);
             let imported = run("import", Some(&source));
@@ -6932,7 +7057,19 @@ fn existing_file_owned_unreferenced_parent_forms(journal: bool) {
             }
             assert_eq!(physical(&base), before_physical);
             assert_eq!(cache(&base, DB_NAMES), before_names);
-            assert_eq!(cache(&base, HELP_PROPS), before_help);
+            let current_help = cache(&base, HELP_PROPS);
+            if with_roles {
+                assert_standard_owned_form_help(
+                    &inflate_complete_row(&before_help).unwrap(),
+                    &inflate_complete_row(&current_help).unwrap(),
+                    expected,
+                    &owner_path,
+                    "817af401-0000-4000-8000-000000000001",
+                    &qualified_form,
+                );
+            } else {
+                assert_eq!(current_help, before_help);
+            }
             assert_eq!(cache(&base, SYNONYMS), before_synonyms);
             assert_eq!(
                 inflate_complete_row(&cache(&base, REGISTRY)).unwrap() == before_registry,

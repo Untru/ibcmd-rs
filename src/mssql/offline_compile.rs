@@ -317,7 +317,17 @@ fn compile_source_rows_offline_inner(
                 let old_xml = export::write_document(&old, &compiler.version);
                 let roundtrip =
                     compile_descriptor(&properties.kind, xml, old_xml.as_bytes(), compiler)?;
-                if parse_row_strict(&roundtrip)? != stored { return Ok(false); }
+                let rebuilt = parse_row_strict(&roundtrip)?;
+                let exact = if properties.kind == ibcmd_restructure::schema::business_task_layout::TASK {
+                    // The two dormant Task UUIDs are not represented in XML.
+                    // Prove every other stored field before selecting a full
+                    // reconstruction; the compiled branch below restores
+                    // this exact pair before the source readback check.
+                    crate::metadata_model::objects::matches_native_task_projection(&stored, &rebuilt)?
+                } else {
+                    rebuilt == stored
+                };
+                if !exact { return Ok(false); }
                 if retained_form_parent {
                     let next=compile_descriptor(&properties.kind,xml,&bytes,compiler)?;
                     return ibcmd_restructure_engine::restructure::bootstrap::owned_form_reference_changed(&properties.kind,&stored,&parse_row_strict(&next)?);

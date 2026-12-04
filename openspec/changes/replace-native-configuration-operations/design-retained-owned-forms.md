@@ -173,3 +173,15 @@ existing no-inline-members calculation model plus individually bound Form
 declarations; do not broaden unrelated schedule, recalculation or action
 period semantics. Exercise the base-period on/off public scope, including
 all four recorder-bound registers, without inferring list-form role codes.
+
+### Standard BusinessProcess/Task form roles
+
+The existing generic reference owner schema declares the same six standard
+object/list/choice default/auxiliary properties for both process and Task.
+Bind each referenced UUID to the exact separately declared managed Form
+cohort, and use only the shared schema-owned role priority and HelpProps
+encoding. The initial process/task physical planner consumes the checked
+owner facts rather than maintaining a separate nil-reference restriction.
+Retained role-only edits still require equal unrelated descriptor slots,
+closed graph and exact active cache preimages; the Task's dormant UUID pair
+remains independently bound. No specialized owner role codes are inferred.

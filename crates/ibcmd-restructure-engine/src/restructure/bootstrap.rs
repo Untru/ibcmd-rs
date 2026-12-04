@@ -1387,7 +1387,8 @@ pub fn plan_with_clock(
             .chain(exchange_plans.iter().map(|item| &item.facts))
             .chain(characteristic_charts.iter().map(|item| &item.facts))
             .chain(account_charts.iter().map(|item| &item.facts))
-            .chain(calculation_charts.iter().map(|item| &item.facts)),
+            .chain(calculation_charts.iter().map(|item| &item.facts))
+            .chain(business_task_owners.iter().map(|item| &item.facts)),
     )?;
     nonpersistent::add_services(&nonpersistent, &owned, &root_collections, &mut service)?;
     let consumed = owned.complete(&staged, &context)?;

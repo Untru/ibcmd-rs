@@ -700,6 +700,7 @@ pub(super) fn verify(
             .then(|| {
                 super::business_task::decode(
                     &candidate.kind,
+                    &candidate.tree,
                     &candidate.xml,
                     header.clone(),
                     object_names(&candidate.kind, &candidate.tree)?,

@@ -31,7 +31,7 @@ use ibcmd_restructure::{
         Coll, OwnedForms, layout, owned_forms, owner_collections,
         validate_complete_member_collections,
     },
-    schema::business_task_layout::{BUSINESS_PROCESS, TASK},
+    schema::business_task_layout::TASK,
     schema::document_journal_layout::{COLUMN_CLASS as JOURNAL_COLUMN_CLASS, KIND as JOURNAL},
     service_cache::{
         FORM_KIND, NONPERSISTENT_FORM_REFERENCES, OWNED_FORM_REFERENCES, OwnedFormRole,
@@ -133,7 +133,7 @@ pub fn owned_form_owner_supported(kind: &str) -> bool {
 
 pub(super) fn form_reference_roles_supported(kind: &str) -> bool {
     owned_form_owner_supported(kind)
-        && !matches!(kind, BUSINESS_PROCESS | TASK | JOURNAL)
+        && kind != JOURNAL
         && !specialized_form_owner(kind)
         && !register_forms::supported(kind)
 }
