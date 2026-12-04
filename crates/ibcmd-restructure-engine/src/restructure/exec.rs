@@ -111,6 +111,12 @@ pub fn run(
 fn run_inside(connection: &mut TdsConnection, plan: &Plan, report: &mut ExecReport) -> Result<()> {
     let extensions_before = crate::restructure::extensions::fingerprint(connection)
         .context("the state of the extensions before the restructure")?;
+    for table in plan
+        .tables()
+        .filter(|table| table.copies_predefined_state())
+    {
+        verify_structure(connection, &table.table, "", true)?;
+    }
     let statements = plan.statements();
     let mut previous: Option<Phase> = None;
     for statement in &statements {

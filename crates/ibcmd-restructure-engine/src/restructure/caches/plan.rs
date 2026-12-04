@@ -153,7 +153,7 @@ pub fn new_object(input: &NewObject<'_>) -> Result<Vec<CacheRow>> {
         successor,
     )?;
     let mut help = HelpProps::parse(&cached(input.cache, rows::HELP_PROPS)?)?;
-    let help_entry = if kind == "Catalog" {
+    let help_entry = if class == super::root::CATALOG_CLASS {
         HelpProps::catalog_entry(&facts, input.has_help)?
     } else {
         HelpProps::document_entry(&facts, input.has_help)?

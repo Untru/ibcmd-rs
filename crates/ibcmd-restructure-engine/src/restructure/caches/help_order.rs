@@ -12,10 +12,10 @@ use crate::mssql_config_apply::si::{self, SiMain};
 use super::help_props::Entry;
 use super::order::iteration_order;
 use super::root::kind_of_class;
+use super::trace_diagnostic::{metadata_target_atom, set_link_members};
 
-const INFORMATION_REGISTER_DIMENSION: &str = "13134203-f60b-11d5-a3c7-0050bae0a776";
-const TYPE_SETS: &str = "9cd510d6-abfc-11d4-9434-004095e12fc7";
-const TYPE_SET_REF: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
+const TYPE_BINDINGS_PROPERTY: &str = "24";
+const REGISTER_CLASS: &str = "InformationRegister";
 
 /// Returns the new permutation only when the same model reproduces the stored
 /// order. The new entry must have no type bindings of its own.
@@ -25,7 +25,7 @@ pub(super) fn verified_order(
     entries: &[Entry],
     added: &Entry,
 ) -> Option<Vec<usize>> {
-    if property(added, "24").is_some() {
+    if property(added, TYPE_BINDINGS_PROPERTY).is_some() {
         return None;
     }
     let active = si::parse(before).ok()?;
@@ -66,12 +66,26 @@ fn project<'a>(main: &SiMain, entries: impl Iterator<Item = &'a Entry>) -> Resul
             property(entry, "23").is_none(),
             "metadata key declares a type set"
         );
-        if entry.props.iter().any(|(id, _)| id != "24") {
+        if entry
+            .props
+            .iter()
+            .any(|(id, _)| id != TYPE_BINDINGS_PROPERTY)
+        {
             let class = &main.classes[record.kind];
-            groups[property_pass(class, entry)].push(key);
+            let register_dimension = property(entry, "8").is_some()
+                && main.index_of(&record.parent).is_some_and(|parent| {
+                    kind_of_class(&main.classes[main.records[parent].kind]) == Some(REGISTER_CLASS)
+                });
+            groups[property_pass(class, entry, register_dimension)].push(key);
         }
-        if let Some(value) = property(entry, "24") {
-            bindings.insert(key, set_references(value)?);
+        if let Some(value) = property(entry, TYPE_BINDINGS_PROPERTY) {
+            // Unlike the aggregate that lists type sets once, these references
+            // retain duplicates contributed by different descendants.
+            let members = set_link_members(value)?
+                .iter()
+                .map(metadata_target_atom)
+                .collect::<Result<Vec<_>>>()?;
+            bindings.insert(key, members);
         }
     }
 
@@ -109,7 +123,7 @@ fn property<'a>(entry: &'a Entry, id: &str) -> Option<&'a Brace> {
         .map(|(_, value)| value)
 }
 
-fn property_pass(class: &str, entry: &Entry) -> usize {
+fn property_pass(class: &str, entry: &Entry, register_dimension: bool) -> usize {
     let (pass, discriminator) = match kind_of_class(class) {
         Some("Catalog") => (0, "2"),
         Some("Document") => (1, "19"),
@@ -117,8 +131,8 @@ fn property_pass(class: &str, entry: &Entry) -> usize {
         Some("DataProcessor") => (3, "4"),
         Some("Report") => (4, "4"),
         Some("ChartOfCharacteristicTypes") => (5, "2"),
-        Some("InformationRegister") => (6, "7"),
-        _ if class == INFORMATION_REGISTER_DIMENSION => (6, "8"),
+        Some(REGISTER_CLASS) => (6, "7"),
+        _ if register_dimension => (6, "8"),
         Some("CommonForm") => (7, "15"),
         Some("Task") => (8, "18"),
         _ => return 9,
@@ -128,43 +142,6 @@ fn property_pass(class: &str, entry: &Entry) -> usize {
     } else {
         9
     }
-}
-
-fn set_references(value: &Brace) -> Result<Vec<&str>> {
-    let [tag, class, body] = value.as_list().context("missing type binding list")? else {
-        anyhow::bail!("invalid type binding list");
-    };
-    ensure!(
-        tag.as_str() == Some("#") && class.as_atom() == Some(TYPE_SETS),
-        "invalid type binding class"
-    );
-    let [version, count, members @ ..] = body.as_list().context("missing type binding members")?
-    else {
-        anyhow::bail!("invalid type binding members");
-    };
-    ensure!(
-        version.as_atom() == Some("0")
-            && count.as_atom().and_then(|n| n.parse().ok()) == Some(members.len()),
-        "invalid type binding member count"
-    );
-    members
-        .iter()
-        .map(|member| {
-            let [tag, class, body] = member.as_list().context("missing type set reference")? else {
-                anyhow::bail!("invalid type set reference");
-            };
-            let [count, key] = body.as_list().context("missing type set key")? else {
-                anyhow::bail!("invalid type set key");
-            };
-            ensure!(
-                tag.as_str() == Some("#")
-                    && class.as_atom() == Some(TYPE_SET_REF)
-                    && count.as_atom() == Some("1"),
-                "invalid type set reference class"
-            );
-            key.as_atom().context("type set key is not a token")
-        })
-        .collect()
 }
 
 /// Each record's property 24 includes its children's references. Subtract the

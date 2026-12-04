@@ -251,6 +251,9 @@ impl Plan {
                 code::TABLE_STATE,
                 &format!("the table {name} is missing or {name}NG is left over"),
             );
+            if table.copies_predefined_state() {
+                assert_structure(&mut sql, &table.table, "");
+            }
         }
 
         writeln!(sql, "-- restructure: the new generation").unwrap();
