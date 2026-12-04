@@ -24,6 +24,30 @@ SPEC.loader.exec_module(PG)
 OWN, SQL, LAB, HELPER = PG.OWN, PG.SQL, PG.LAB, PG.HELPER
 REPO, PROFILES, IDS = PG.REPO, PG.PROFILES, PG.IDS
 require, source_tree, write_tree = PG.require, PG.source_tree, PG.write_tree
+CATALOG_ID=uuid.UUID(int=0x11000)
+CATALOG_ATTRIBUTE=uuid.UUID(int=0x11020)
+
+
+def reduction_source(profile):
+    result=PG.reduction_source(profile)
+    path=REPO/f'tests/fixtures/1c-fixtures/coverage/{profile}/combined/native/Catalogs/CovBindingProducts.xml'
+    data=PG.cloned_descriptor(path.read_bytes(),'Catalog','CovBindingProducts','EnumReferenceCatalog',CATALOG_ID)
+    data=HELPER.replace(data,'<Attribute uuid="70c725c6-f28c-5078-aa6a-9abe0eac6aae">',f'<Attribute uuid="{CATALOG_ATTRIBUTE}">','catalog field identity')
+    data=HELPER.replace(data,'<Name>UnitOfMeasure</Name>','<Name>SelectedValue</Name>','catalog field name')
+    data=HELPER.replace(data,'cfg:CatalogRef.CovBindingUnits','cfg:EnumRef.CovTemplate','catalog field type')
+    result['Catalogs/EnumReferenceCatalog.xml']=data
+    result['Configuration.xml']=HELPER.replace(result['Configuration.xml'],'</ChildObjects>','<Catalog>EnumReferenceCatalog</Catalog></ChildObjects>','catalog declaration')
+    return result
+
+
+def ms_bytes(hex_value):
+    require(re.fullmatch(r'[0-9a-f]+',hex_value) and len(hex_value)%2==0,'invalid synthetic binary')
+    return {'binary':base64.b64encode(bytes.fromhex(hex_value)).decode('ascii')}
+
+
+def ms_literal(value):
+    require(isinstance(value,dict) and set(value)=={'binary'},'nonbinary fixture value')
+    return '0x'+base64.b64decode(value['binary'],validate=True).hex()
 
 
 class Case(PG.Case):
@@ -222,6 +246,185 @@ SELECT CONCAT('SWITCH_PROBE|1|1|',@partitions,'|',@date);"""
         self.record()
 
 
+class ReductionCase(Case):
+    def snapshot(self,label,db):
+        self.custody(label+'-custody',db)
+        raw=db.directory/(label+'-rows.json')
+        catalog=db.directory/(label+'-catalog.json')
+        self.call(label+'-rows',[SQL.PS,'-NoProfile','-NonInteractive','-File',REPO/'tools/own-enum-mssql-dbo-snapshot.ps1','-Database',db.name,'-Directory',db.directory,'-Output',raw],hash_only=True)
+        self.call(label+'-catalog',[SQL.PS,'-NoProfile','-NonInteractive','-File',LAB/'sql-additional-index-catalog.ps1','-Database',db.name,'-Directory',db.directory,'-Output',catalog],hash_only=True)
+        result=SQL.mssql_snapshot(SQL.read_json(raw.read_text(encoding='utf-8-sig')),SQL.read_json(catalog.read_text(encoding='utf-8-sig')))
+        path=self.run/(label+'.snapshot.json')
+        SQL.save(path,result)
+        self.receipt['snapshots'][label]=HELPER.sha(path)
+        self.record()
+        return result
+
+    def change_constant(self,label,table,updates,schema='dbo'):
+        require(re.fullmatch(r'_const[0-9]+',table,re.I) and updates,'unbound constant fixture')
+        require(schema=='dbo' or re.fullmatch(r'ibcmd_enum_recovery_[0-9a-f]{32}',schema),'unbound holding schema')
+        require(all(re.fullmatch(r'_fld[0-9]+(?:_?[a-z]+)?',column,re.I) for column in updates),'unbound fixture column')
+        self.custody(label+'-custody',self.own_db)
+        assignments=','.join(f'[{column}]={ms_literal(value)}' for column,value in updates.items())
+        count=self.ms(label,f'SET NOCOUNT ON; USE [{self.own_db.name}]; UPDATE [{schema}].[{table}] SET {assignments}; SELECT @@ROWCOUNT;')
+        require(count=='1','constant seed did not affect exactly one record')
+
+    def physical(self,label,tables):
+        self.custody(label+'-custody',self.own_db)
+        require(all(re.fullmatch(r'_(?:const|reference|enum)[0-9]+',name,re.I) for name in tables),'unbound fixture relation')
+        names=','.join("N'"+name+"'" for name in tables)
+        raw=self.ms(label,f"SET NOCOUNT ON; USE [{self.own_db.name}]; SELECT CONCAT(t.name,'|',t.object_id,'|',p.index_id,'|',p.partition_id,'|',p.hobt_id) FROM sys.tables t JOIN sys.partitions p ON p.object_id=t.object_id WHERE t.schema_id=SCHEMA_ID(N'dbo') AND t.name IN ({names}) ORDER BY t.name,p.index_id,p.partition_number;")
+        result={}
+        for record in raw.splitlines():
+            name,*values=record.split('|')
+            require(name in tables and len(values)==4 and all(value.isdecimal() for value in values),'invalid physical identity record')
+            result.setdefault(name,[]).append(tuple(values))
+        require(set(result)==set(tables),'incomplete physical identity census')
+        return result
+
+    def artifact_script(self,label,artifact,script_name,hash_name,accepted=(0,)):
+        db=self.own_db
+        self.custody(label+'-custody',db)
+        artifact=artifact.resolve(strict=True)
+        require(artifact.parent==(self.temp/'ibcmd-rs/config-apply-recovery').resolve(strict=True),'recovery artifact outside owned case')
+        OWN.path_identity(artifact)
+        manifest=json.loads((artifact/'enum-order-runtime.json').read_text(encoding='utf8'))
+        confirmed=json.loads((artifact/'enum-order-commit-confirmed.json').read_text(encoding='utf8'))
+        script=artifact/script_name
+        OWN.path_identity(script)
+        require(manifest['database']==db.name and manifest['kind']=='sqlserver_retained_enum_reduction' and manifest['state']=='sealed_before_commit' and manifest['includes_preimage_bytes'] is True and confirmed['state']=='commit_confirmed' and HELPER.sha(script)==manifest[hash_name],'unsealed or mismatched reduction artifact')
+        sql=script.read_text(encoding='utf8')
+        require(re.findall(r'(?im)^\s*USE\s+\[([^\]]+)\]\s*;',sql)==[db.name] and not re.search(r'(?m)^\s*(?::|!!)',sql),'reduction SQL scope differs from disposable database')
+        return self.call(label,[self.args.sqlcmd,'-S','localhost','-E','-C','-b','-d',db.name,'-f','65001','-i',script],accepted=accepted)
+
+    def recover(self,label,artifact,accepted=(0,)):
+        return self.artifact_script(label,artifact,'enum-order-restore.sql','restore_sql_sha256',accepted)
+
+    def run_case(self):
+        db=self.own_db
+        authored=self.run/'initial-source'
+        write_tree(authored,reduction_source(self.profile))
+        self.create(db)
+        self.config('own-create',db,'create','--create-database','--locale=en_US')
+        self.import_source('initial-import',authored)
+        self.apply('initial-apply',self.capture('initial-staged'))
+        initial=self.capture('initial-applied')
+        enum=PG.allocation(initial,PG.PRIMARY_ENUM_ID,'Enum')
+        other=PG.allocation(initial,PG.OTHER_ENUM_ID,'Enum')
+        def physical_name(prefix,identity,kind):
+            logical=prefix+str(PG.allocation(initial,identity,kind))
+            matches=[name for name in initial['tables'] if name.lower()==logical.lower()]
+            require(len(matches)==1,'missing fixture relation')
+            return matches[0]
+        enum_table=physical_name('_Enum',PG.PRIMARY_ENUM_ID,'Enum')
+        tables={name:physical_name('_Const',identity,'Const') for name,identity in PG.CONSTANT_IDS.items()}
+        catalog_table=physical_name('_Reference',CATALOG_ID,'Reference')
+        attr='_Fld'+str(PG.allocation(initial,CATALOG_ATTRIBUTE,'Fld'))+'RRef'
+        changed={'Simple','Union','Multiple'} if not self.args.reduction_without_matches else set()
+        expected={}; control_columns={}; original_union={}
+        for name,table in tables.items():
+            rows=initial['tables'][table]
+            require(len(rows)==1,'constant must have one initialized row')
+            row=dict(rows[0]); updates={}
+            for column in row:
+                lower=column.lower()
+                if lower.endswith('_type'): updates[column]=ms_bytes('02' if name=='Scalar' else '07')
+                elif lower.endswith('rtref'): updates[column]=ms_bytes((other if name=='OtherType' else enum).to_bytes(4,'big').hex())
+                elif lower.endswith('rref'):
+                    value=PG.OTHER_VALUE_ID if name=='OtherType' else (uuid.UUID(int=0) if name=='Scalar' else (IDS[1] if name=='Keep' or self.args.reduction_without_matches else IDS[0]))
+                    updates[column]=ms_bytes(PG.reference(value)[2:])
+                elif lower.endswith('_l') and name=='Scalar': updates[column]=ms_bytes('01')
+                if name=='Union' and lower.endswith('_l'): control_columns['Union']=column
+            self.change_constant('seed-'+name,table,updates)
+            row.update(updates)
+            if name=='Union': original_union=dict(row)
+            if name in changed:
+                for column in row:
+                    lower=column.lower()
+                    if lower.endswith('_type'): row[column]=ms_bytes('01')
+                    elif lower.endswith('rtref'): row[column]=ms_bytes('00'*4)
+                    elif lower.endswith('rref'): row[column]=ms_bytes('00'*16)
+            expected[table]=[row]
+        require('Union' in control_columns,'missing union scalar control')
+        self.custody('catalog-seed-custody',db)
+        self.ms('seed-catalog',f"SET NOCOUNT ON; USE [{db.name}]; INSERT dbo.[{catalog_table}]([_IDRRef],[_Marked],[_Code],[_Description],[_PredefinedID],[{attr}]) VALUES(CONVERT(binary(16),1),0x00,N'A',N'Changed',CONVERT(binary(16),0),0x{PG.reference(IDS[1] if self.args.reduction_without_matches else IDS[0])[2:]}),(CONVERT(binary(16),2),0x00,N'B',N'Unchanged',CONVERT(binary(16),0),0x{PG.reference(IDS[1])[2:]});")
+        before=self.capture('populated-before')
+        public_tables=[*tables.values(),catalog_table,enum_table]
+        physical_before=self.physical('physical-before',public_tables)
+        baseline=self.run/'initial-export'
+        self.export('initial-export',baseline)
+        original=source_tree(baseline)
+        old_ids,_=OWN.dump_info((baseline/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+        updated=PG.reduced(original,self.args.reduction_without_matches)
+        target=self.run/'reduced-source'; write_tree(target,updated)
+        self.import_source('reduced-import',target)
+        staged=self.capture('reduced-staged'); self.stage_change('only-stage',before,staged)
+        root=self.temp/'ibcmd-rs/config-apply-recovery'; artifacts=set(root.iterdir())
+        self.apply('reduction-apply',staged)
+        new=set(root.iterdir())-artifacts; require(len(new)==1,'missing sealed reduction artifact')
+        artifact=next(iter(new)); after=self.capture('reduced-applied')
+        delta=SQL.differences(before,after)
+        expected_changed={enum_table}|{tables[name] for name in changed}|({catalog_table} if changed else set())
+        require(delta['catalog_equal'] and set(delta['nonservice_tables_changed'])==expected_changed and SQL.stage_empty(after),'reduction changed unrelated public schema/records')
+        require(all(after['tables'][table]==rows for table,rows in expected.items()),'constant migration differs')
+        prior_catalog=sorted(before['tables'][catalog_table],key=lambda row:row['_Code'])
+        actual_catalog=sorted(after['tables'][catalog_table],key=lambda row:row['_Code'])
+        require(len(prior_catalog)==len(actual_catalog)==2,'catalog row census differs')
+        for index,(prior,actual) in enumerate(zip(prior_catalog,actual_catalog,strict=True)):
+            expected_row=dict(prior)
+            if changed:
+                require(actual['_Version']!=prior['_Version'],'new generation did not produce a rowversion')
+                expected_row['_Version']=actual['_Version']
+                if index==0: expected_row[attr]=ms_bytes('00'*16)
+            require(actual==expected_row,'typed catalog record changed unexpectedly')
+        values=[]
+        for row in after['tables'][enum_table]:
+            normalized={key.lower():value for key,value in row.items()}; order=normalized['_enumorder']; order=Decimal(order['$exact_decimal'] if isinstance(order,dict) else order)
+            values.append((int(order),'\\x'+base64.b64decode(normalized['_idrref']['binary'],validate=True).hex()))
+        ids_expected=(IDS[2],PG.ADDED_ID,IDS[1]) if self.args.reduction_without_matches else (IDS[2],IDS[1])
+        require(sorted(values)==list(enumerate(map(PG.reference,ids_expected))),'reduced generated order differs')
+        require(SQL.dbnames_payloads(before)==SQL.dbnames_payloads(after) and all(SQL.param_plain(before,name)!=SQL.param_plain(after,name) for name in (SQL.REGISTRY,PG.XDTO)),'DBNames/Registry/XDTO differs')
+        physical_after=self.physical('physical-after',public_tables)
+        require(all(physical_after[table]==physical_before[table] for table in public_tables if table not in expected_changed or table==enum_table),'unrelated allocation changed')
+        require(all(physical_after[table][0][0]==physical_before[table][0][0] for table in public_tables),'public object identity changed')
+        output=self.run/'reduced-export';self.export('reduced-export',output)
+        ids,_=OWN.dump_info((output/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+        _,parent,versioned=old_ids.pop('Enum.CovTemplate.EnumValue.Third')
+        if not changed: old_ids['Enum.CovTemplate.EnumValue.Fourth']=(str(PG.ADDED_ID),parent,versioned)
+        require(source_tree(output)==updated and ids==old_ids,'reduced source or identity census differs')
+        journal=json.loads((artifact/'enum-order-runtime.json').read_text(encoding='utf8'))
+        schema=journal.get('retained_schema')
+        require(bool(schema)==bool(changed),'unexpected retained-generation census')
+        if changed:
+            require(re.fullmatch(r'ibcmd_enum_recovery_[0-9a-f]{32}',schema),'invalid recovery schema identity')
+            self.change_constant('drift-holding',tables['Union'],{control_columns['Union']:ms_bytes('01')},schema)
+            require(self.recover('refuse-drifted-holding',artifact,None).returncode!=0,'modified retained original admitted')
+            self.exact('private-drift-public-unchanged',after,self.capture('private-drift-refused'))
+            self.change_constant('restore-holding',tables['Union'],{control_columns['Union']:original_union[control_columns['Union']]},schema)
+        self.recover('recover-reduction',artifact)
+        self.exact('complete-recovery',staged,self.capture('recovered-stage'))
+        require(self.physical('physical-recovered',public_tables)==physical_before,'original partition or object identities not restored')
+        if changed:
+            self.change_constant('invalid-inactive',tables['Union'],{control_columns['Union']:ms_bytes('01')})
+            invalid=self.capture('invalid-stage');artifacts=set(root.iterdir())
+            refused=self.config('refuse-invalid-inactive',db,'config','apply','--dynamic=disable','--force',accepted=None)
+            require(refused.returncode!=0 and set(root.iterdir())==artifacts,'invalid inactive field admitted or artifact created')
+            self.exact('invalid-inactive-unchanged',invalid,self.capture('invalid-refused'))
+            self.change_constant('restore-inactive',tables['Union'],{control_columns['Union']:ms_bytes('00')})
+            self.exact('preimage-restored',staged,self.capture('clean-stage'))
+        artifacts=set(root.iterdir());self.apply('reapply-reduction',staged)
+        fresh=self.capture('reapplied');self.apply('repeat-reduction',fresh);self.exact('repeat-noop',fresh,self.capture('repeat-snapshot'))
+        if changed:
+            new=set(root.iterdir())-artifacts; require(len(new)==1,'reapply artifact census differs')
+            self.change_constant('later-data',tables['Union'],{control_columns['Union']:ms_bytes('01')})
+            drift=self.capture('later-data'); require(self.recover('refuse-later-data',next(iter(new)),None).returncode!=0,'recovery overwrote later application data')
+            self.exact('later-data-preserved',drift,self.capture('later-data-refused'))
+            self.artifact_script('finalize-retained',next(iter(new)),'enum-reduction-finalize.sql','finalize_sql_sha256')
+            self.exact('finalization-preserves-public',drift,self.capture('finalized'))
+        self.receipt.update(success=True,scenario='reduction' if changed else 'reduction-without-matches',converted_tables=len(changed)+bool(changed),publication=delta,native_invocations=0)
+        self.record()
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile',action='append',choices=PROFILES)
@@ -231,6 +434,8 @@ def main():
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument('--addition',action='store_true')
     mode.add_argument('--switch-probe',action='store_true')
+    mode.add_argument('--reduction',action='store_true')
+    mode.add_argument('--reduction-without-matches',action='store_true')
     parser.add_argument('--sqlcmd',type=Path,default=shutil.which('sqlcmd'))
     parser.add_argument('--execute',action='store_true')
     parser.add_argument('--confirm-owned-targets',action='store_true')
@@ -252,18 +457,19 @@ def main():
     args.native27=args.native85=args.binary
     profiles=args.profile or (PROFILES[:1] if args.switch_probe else PROFILES)
     require(len(set(profiles))==len(profiles),'duplicate profile')
-    plans={profile:HELPER.hashes(PG.initial_source(profile)) for profile in profiles}
+    reduction=args.reduction or args.reduction_without_matches
+    plans={profile:HELPER.hashes((reduction_source if reduction else PG.initial_source)(profile)) for profile in profiles}
     eligible=shutil.disk_usage(LAB).free>=SQL.RESERVE+3*SQL.GIB
     print(json.dumps({'native_invocations':0,'profiles':profiles,'fixture_commit':pin[2],'eligible':eligible,'execute':args.execute}),flush=True)
     if not args.execute:return 0
     require(args.confirm_owned_targets and eligible,'owned target confirmation and reserve required')
     root=LAB/('own-enum-order-mssql-'+uuid.uuid4().hex);root.mkdir()
-    scenario='switch-probe' if args.switch_probe else ('addition' if args.addition else 'permutation')
+    scenario='switch-probe' if args.switch_probe else ('reduction-without-matches' if args.reduction_without_matches else ('reduction' if args.reduction else ('addition' if args.addition else 'permutation')))
     manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'source_runner_sha256':HELPER.sha(Path(PG.__file__)),'fixture_commit':pin[2],'native_invocations':0,'scenario':scenario,'complete':False,'cases':[]}
     SQL.save(root/'manifest.json',manifest)
     print(root,flush=True)
     for profile in profiles:
-        case=(SwitchProbe if args.switch_probe else Case)(args,root,'mssql',(profile,scenario,REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
+        case=(SwitchProbe if args.switch_probe else (ReductionCase if reduction else Case))(args,root,'mssql',(profile,scenario,REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
         try:case.run_case()
         except Exception as error:
             case.receipt.update(success=False,error=str(error));case.record()
