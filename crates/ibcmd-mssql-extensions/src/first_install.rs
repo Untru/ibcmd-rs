@@ -357,6 +357,31 @@ pub fn preflight(
     proposed_name: &str,
 ) -> Result<FirstInstallCandidate, FirstInstallError> {
     let publication_blocker = verify_profile(profile)?;
+    verify_idle(&inventory.idle)?;
+    let (id, preimage) = validate_registry_inventory_identity(
+        inventory.rows,
+        inventory.observed_registry_rows,
+        proposed_uuid,
+        proposed_name,
+    )?;
+    Ok(FirstInstallCandidate {
+        id,
+        name: proposed_name.to_owned(),
+        profile_id: profile.profile.id.to_string(),
+        preimage,
+        publication_blocker,
+    })
+}
+
+/// Validate only the observed registry inventory and the proposed identity.
+/// This read-only diagnostic does not certify idle generation facts, exact
+/// profile admission, physical binding, or publication readiness.
+pub fn validate_registry_inventory_identity(
+    rows: &[RegistryIdentity<'_>],
+    observed_registry_rows: Option<u64>,
+    proposed_uuid: &str,
+    proposed_name: &str,
+) -> Result<(Uuid, RegistryPreimage), FirstInstallError> {
     let id = Uuid::parse_str(proposed_uuid)
         .ok()
         .filter(|uuid| {
@@ -369,20 +394,17 @@ pub fn preflight(
     if !valid_new_name(proposed_name) {
         return Err(FirstInstallError::InvalidCandidateName);
     }
-    verify_idle(&inventory.idle)?;
-    let observed = inventory
-        .observed_registry_rows
-        .ok_or(FirstInstallError::MissingEvidence(
-            "whole active registry census",
-        ))?;
-    let decoded = inventory.rows.len() as u64;
+    let observed = observed_registry_rows.ok_or(FirstInstallError::MissingEvidence(
+        "whole active registry census",
+    ))?;
+    let decoded = rows.len() as u64;
     if decoded != observed {
         return Err(FirstInstallError::IncompleteInventory { observed, decoded });
     }
     let mut identities = BTreeSet::new();
     let mut names = BTreeSet::new();
     let mut order = BTreeSet::new();
-    for row in inventory.rows {
+    for row in rows {
         if row.id.is_nil() {
             return Err(FirstInstallError::InvalidRegistryEntry("nil UUID"));
         }
@@ -417,17 +439,14 @@ pub fn preflight(
     if names.contains(&caseless(proposed_name)) {
         return Err(FirstInstallError::ExistingName);
     }
-    Ok(FirstInstallCandidate {
+    Ok((
         id,
-        name: proposed_name.to_owned(),
-        profile_id: profile.profile.id.to_string(),
-        preimage: if observed == 0 {
+        if observed == 0 {
             RegistryPreimage::Empty
         } else {
             RegistryPreimage::Populated { rows: observed }
         },
-        publication_blocker,
-    })
+    ))
 }
 
 #[cfg(test)]
@@ -680,6 +699,26 @@ mod tests {
                 ID,
                 "New"
             ),
+            Err(FirstInstallError::MissingEvidence(_))
+        ));
+    }
+
+    #[test]
+    fn standalone_identity_diagnostic_cannot_claim_a_publication_candidate() {
+        let rows = [peer(PEER, "Existing", 1, 1)];
+        assert_eq!(
+            validate_registry_inventory_identity(&rows, Some(1), ID, "New"),
+            Ok((
+                Uuid::parse_str(ID).unwrap(),
+                RegistryPreimage::Populated { rows: 1 }
+            ))
+        );
+        assert_eq!(
+            validate_registry_inventory_identity(&rows, Some(1), ID, "existing"),
+            Err(FirstInstallError::ExistingName)
+        );
+        assert!(matches!(
+            validate_registry_inventory_identity(&rows, None, ID, "New"),
             Err(FirstInstallError::MissingEvidence(_))
         ));
     }

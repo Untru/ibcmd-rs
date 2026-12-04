@@ -19,6 +19,27 @@ writing SQL or creating any activation stage.
 - **WHEN** first installation is requested
 - **THEN** the operation refuses before any CAS or registry writes
 
+### Requirement: First-install diagnostics shall be read-only
+
+The `mssql-extension-first-install-check` command SHALL validate the complete
+CFE graph or compile and compare the source tree, and optionally observe the
+live registry through the authorized read-only client. The diagnostic SHALL
+distinguish independently observed build/schema fingerprints from verified
+physical database binding, and an unlocked census from a locked preimage.
+It SHALL NOT stage or publish the extension or report publication readiness.
+
+#### Scenario: Offline CFE graph check without original source
+
+- **GIVEN** a standalone CFE and no source tree
+- **WHEN** the diagnostic validates the graph against an exact profile
+- **THEN** it reports graph compatibility separately from strict source proof and publication support
+
+#### Scenario: Live census and proposed identity check
+
+- **GIVEN** an exact-build target, authorized read-only registry access, verified source and a proposed registry identity
+- **WHEN** the diagnostic observes the complete registry and validates identity collisions
+- **THEN** it reports the observed census without claiming idle generations, locked preimage or publication readiness
+
 ### Requirement: Exact-build first publication shall be atomic and complete
 
 The first-install executor SHALL use an evidenced exact SQL platform/storage
