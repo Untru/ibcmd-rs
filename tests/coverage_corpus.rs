@@ -24,7 +24,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use coverage_compare::{
-    DUMP_INFO, Exported, Verdict, compare, compose, coverage_sets, export_result, sha256_hex,
+    DUMP_INFO, Exported, Verdict, cf_export_with_base, compare, compose, coverage_sets,
+    export_result, extension_base_source, sha256_hex,
 };
 pub(crate) use coverage_compare::{TempDirectory, cf_export, decode_base64, read_tree};
 
@@ -764,16 +765,19 @@ fn measure(set: &Path) -> Measured {
             let file = temp.0.join(file_name);
             let out = temp.0.join(format!("{variant_name}-export"));
             fs::write(&file, &bytes).unwrap();
-            let exported = cf_export(&file, &out, source_version).map(|mut ours| {
-                if kind == "extension" {
-                    ours.files = ours
-                        .files
-                        .into_iter()
-                        .map(|(path, bytes)| (format!("{variant_name}/{path}"), bytes))
-                        .collect();
-                }
-                ours
-            });
+            let base = extension_base_source(set);
+            let exported = cf_export_with_base(&file, &out, source_version, base.as_deref()).map(
+                |mut ours| {
+                    if kind == "extension" {
+                        ours.files = ours
+                            .files
+                            .into_iter()
+                            .map(|(path, bytes)| (format!("{variant_name}/{path}"), bytes))
+                            .collect();
+                    }
+                    ours
+                },
+            );
             let verdict = match exported {
                 Ok(ours) => {
                     let verdict = compare(

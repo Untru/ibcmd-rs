@@ -46,7 +46,8 @@ use serde_json::Value;
 mod coverage_compare;
 
 use coverage_compare::{
-    TempDirectory, Verdict, cf_export, compare, coverage_sets, decode_base64, read_tree, sha256_hex,
+    TempDirectory, Verdict, cf_export_with_base, compare, coverage_sets, decode_base64,
+    extension_base_source, read_tree, sha256_hex,
 };
 
 #[path = "common/coverage_paths.rs"]
@@ -336,6 +337,7 @@ fn through_cf(
     base_free: bool,
     platform: &str,
     source_version: &str,
+    base_source: Option<&Path>,
 ) -> Result<BTreeMap<String, Vec<u8>>, BTreeMap<String, String>> {
     let mut args: Vec<&std::ffi::OsStr> = vec!["cf".as_ref(), "bootstrap".as_ref()];
     if base_free {
@@ -347,12 +349,15 @@ fn through_cf(
         source.as_os_str(),
         output.as_os_str(),
     ]);
+    if let Some(base) = base_source {
+        args.extend(["--base-source".as_ref(), base.as_os_str()]);
+    }
     let built = ibcmd_rs(&args);
     if !built.status.success() {
         return Err(refused_files(&built));
     }
     let tree = output.with_extension("export");
-    match cf_export(output, &tree, source_version) {
+    match cf_export_with_base(output, &tree, source_version, base_source) {
         Ok(exported) if exported.refusal.is_none() => Ok(exported.files),
         Ok(exported) => Err(BTreeMap::from([(
             "*".to_owned(),
@@ -479,7 +484,15 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
                 (source, true)
             };
             let output = variant_work.join(&name).with_extension(extension);
-            let verdict = match through_cf(&source, &output, base_free, &platform, source_version) {
+            let base = extension_base_source(set);
+            let verdict = match through_cf(
+                &source,
+                &output,
+                base_free,
+                &platform,
+                source_version,
+                base.as_deref(),
+            ) {
                 Ok(files) => {
                     let files = if kind == "extension" {
                         files
@@ -515,6 +528,7 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
             true,
             &platform,
             source_version,
+            None,
         ),
         Route::FileInfobase => through_file_infobase(&native_root, work),
     };
@@ -890,83 +904,84 @@ fn coverage_sets_round_trip_through_ibcmd_rs_writers() {
     );
 }
 
-// The larger extension exercises failures that the first-file verdict of a
-// combined round trip cannot distinguish. Keep *every* observed diagnostic
-// and every byte difference visible even if another object still refuses
-// compilation. A resolved known gap is allowed; a new or changed gap is not.
+// This specific CFE needs the main configuration's read-only name context.
+// Every route is a strict equality check: no known-gap exceptions survive.
 #[test]
 fn real_world_extension_reports_all_regressions() {
-    let expected: Value =
-        serde_json::from_str(include_str!("fixtures/coverage/extension-regressions.json")).unwrap();
-    let known = |key: &Value| -> BTreeMap<String, String> {
-        key.as_object()
-            .unwrap()
+    fn strict_export(
+        cfe: &Path,
+        out: &Path,
+        base: &Path,
+        build: &str,
+        reference: &BTreeMap<String, Vec<u8>>,
+        failures: &mut Vec<String>,
+        label: &str,
+    ) {
+        let result = ibcmd_rs(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            cfe.as_os_str(),
+            out.as_os_str(),
+            "--platform".as_ref(),
+            build.as_ref(),
+            "--base-source".as_ref(),
+            base.as_os_str(),
+            "--fail-on-opaque".as_ref(),
+        ]);
+        if !result.status.success() {
+            failures.push(format!(
+                "{build}/{label}: strict export refused: {}",
+                String::from_utf8_lossy(&result.stdout)
+            ));
+        }
+        let actual = read_tree(out);
+        let differences: Vec<_> = reference
+            .keys()
+            .chain(actual.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|name| reference.get(*name) != actual.get(*name))
+            .cloned()
+            .collect();
+        let exact = reference
             .iter()
-            .map(|(name, value)| (name.clone(), value.as_str().unwrap().to_owned()))
-            .collect()
-    };
+            .filter(|(name, bytes)| actual.get(*name) == Some(*bytes))
+            .count();
+        println!(
+            "{build}/{label}: {exact}/{} files exact, {} differing/missing/extra",
+            reference.len(),
+            differences.len()
+        );
+        if !differences.is_empty() {
+            failures.push(format!("{build}/{label}: {differences:?}"));
+        }
+    }
+
+    fn mutation(path: &Path, before: &str, after: &str) {
+        let source = fs::read_to_string(path).unwrap();
+        assert_eq!(
+            source.matches(before).count(),
+            1,
+            "{}: exact mutation",
+            path.display()
+        );
+        fs::write(path, source.replace(before, after)).unwrap();
+    }
+
     let mut failures = Vec::new();
-    let mut check =
-        |label: &str, observed: BTreeMap<String, String>, allowed: BTreeMap<String, String>| {
-            for (name, detail) in &observed {
-                if allowed.get(name) == Some(detail) {
-                    println!("{label}: known #577: {name}: {detail}");
-                } else {
-                    failures.push(format!(
-                        "{label}: {name}: {detail} (previous: {:?})",
-                        allowed.get(name)
-                    ));
-                }
-            }
-            for name in allowed.keys().filter(|name| !observed.contains_key(*name)) {
-                println!("{label}: resolved #577: {name}");
-            }
-        };
-    for (build, version) in [
-        ("8.3.27.2214", "2.20"),
-        ("8.5.1.1150", "2.21"),
-        ("8.5.1.1529", "2.21"),
-    ] {
+    for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
         let set = coverage_root()
             .join(build)
             .join("extensions/combined-real-world");
         let native = set.join("native/CovCombined");
-        let temp = TempDirectory::new();
-        let mut raw = known(&expected["bootstrap_native"]);
-        raw.extend(known(&expected["bootstrap_raw_additional"]));
-        for (label, source, allowed) in [
-            ("raw", set.join("input/additions"), raw),
-            (
-                "native",
-                native.clone(),
-                known(&expected["bootstrap_native"]),
-            ),
-        ] {
-            let artifact = temp.0.join(format!("{label}.cfe"));
-            let result = ibcmd_rs(&[
-                "cf".as_ref(),
-                "bootstrap".as_ref(),
-                source.as_os_str(),
-                artifact.as_os_str(),
-                "--platform".as_ref(),
-                build.as_ref(),
-            ]);
-            let observed = if result.status.success() {
-                assert!(artifact.is_file(), "{build}/{label}: no compiled CFE");
-                BTreeMap::new()
-            } else {
-                assert!(
-                    !artifact.exists(),
-                    "{build}/{label}: refused compilation published a CFE"
-                );
-                refused_files(&result)
-            };
-            check(&format!("{build}/bootstrap/{label}"), observed, allowed);
-        }
-
+        let base = set.join("input/base");
         let manifest: Value =
             serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
         let variant = &manifest["variants"][0];
+        let reference = read_tree(&native);
+        assert_eq!(reference.len(), variant["files"].as_array().unwrap().len());
+        assert_eq!(reference.len(), 55, "complete extension witness");
+        let temp = TempDirectory::new();
         let bytes =
             decode_base64(&fs::read(set.join(variant["file"]["path"].as_str().unwrap())).unwrap());
         assert_eq!(
@@ -975,95 +990,99 @@ fn real_world_extension_reports_all_regressions() {
         );
         let cfe = temp.0.join("native.cfe");
         fs::write(&cfe, bytes).unwrap();
-        let output = temp.0.join("export");
-        let result = ibcmd_rs(&[
-            "cf".as_ref(),
-            "export".as_ref(),
-            cfe.as_os_str(),
-            output.as_os_str(),
-            "--platform".as_ref(),
-            build.as_ref(),
-            "--fail-on-opaque".as_ref(),
-        ]);
-        let report: Value = [&result.stdout, &result.stderr]
-            .into_iter()
-            .find_map(|bytes| serde_json::from_slice(bytes).ok())
-            .expect("typed strict CFE export report");
-        let storage = &report["export"]["storage"];
-        let problems: BTreeMap<String, String> = storage["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|entry| matches!(entry["disposition"].as_str(), Some("opaque" | "failed")))
-            .map(|entry| {
-                (
-                    entry["logical_name"].as_str().unwrap().to_owned(),
-                    format!(
-                        "{}: {}",
-                        entry["disposition"].as_str().unwrap(),
-                        entry["message"].as_str().unwrap()
-                    ),
-                )
-            })
-            .collect();
-        assert_eq!(
-            result.status.success(),
-            problems.is_empty(),
-            "{build}: strict export status"
-        );
-        let expected_error_codes: BTreeSet<&str> = [
-            ("opaque_export_refused", storage["opaque"].as_u64().unwrap()),
-            ("entry_export_failed", storage["failed"].as_u64().unwrap()),
-        ]
-        .into_iter()
-        .filter_map(|(code, count)| (count != 0).then_some(code))
-        .collect();
-        let actual_error_codes: BTreeSet<&str> = report["errors"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|error| error["code"].as_str().unwrap())
-            .collect();
-        assert_eq!(
-            actual_error_codes, expected_error_codes,
-            "{build}: strict export errors"
-        );
-        check(
-            &format!("{build}/export/storage"),
-            problems,
-            known(&expected["storage"]),
+        strict_export(
+            &cfe,
+            &temp.0.join("native-export"),
+            &base,
+            build,
+            &reference,
+            &mut failures,
+            "native-cfe",
         );
 
-        let reference = read_tree(&native);
-        let actual = read_tree(&output);
-        assert_eq!(reference.len(), variant["files"].as_array().unwrap().len());
-        let mut differences = BTreeMap::new();
-        for (path, content) in &reference {
-            match actual.get(path) {
-                Some(actual) if actual == content => (),
-                Some(actual) => {
-                    differences.insert(path.clone(), sha256_hex(actual));
-                }
-                None => {
-                    differences.insert(path.clone(), "missing".to_owned());
-                }
-            }
-        }
-        for path in actual.keys().filter(|path| !reference.contains_key(*path)) {
-            differences.insert(path.clone(), "extra".to_owned());
-        }
-        let mut allowed = known(&expected["missing"]);
-        allowed.extend(known(&expected["different"][version]));
-        println!(
-            "{build}/export: {}/{} files exact",
-            reference.len()
-                - differences
-                    .keys()
-                    .filter(|p| reference.contains_key(*p))
-                    .count(),
-            reference.len()
+        // The raw regression witness differs only in the two natively
+        // normalized forms of the source and the external types' names.
+        let raw = temp.0.join("raw");
+        copy_tree(&native, &raw);
+        mutation(
+            &raw.join("Documents/Cov_AliasDocument.xml"),
+            "<v8:Type>cfg:CatalogRef.CovAdoptedType</v8:Type>",
+            "<v8:Type xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d5p1:CatalogRef.CovAdoptedType</v8:Type>",
         );
-        check(&format!("{build}/export/files"), differences, allowed);
+        mutation(
+            &raw.join("InformationRegisters/Cov_ReductionMissing.xml"),
+            "\t\t\t\t\t<TypeReductionMode>TransformValues</TypeReductionMode>\r\n",
+            "",
+        );
+        // The fixture holds two external types; use their stored UUIDs rather
+        // than inventing identifiers for the input XML.
+        let path = raw.join("Catalogs/Cov_ExternalRefs.xml");
+        let source = fs::read_to_string(&path).unwrap();
+        let ids: Vec<_> = source
+            .split("<v8:TypeId>")
+            .skip(1)
+            .filter_map(|part| part.split_once("</v8:TypeId>").map(|(id, _)| id.to_owned()))
+            .collect();
+        assert_eq!(ids.len(), 2, "external-type reference witnesses");
+        for (id, name) in ids
+            .iter()
+            .zip(["CatalogRef.CovExternalCatalog", "EnumRef.CovExternalEnum"])
+        {
+            mutation(
+                &path,
+                &format!("<v8:TypeId>{id}</v8:TypeId>"),
+                &format!("<v8:Type>cfg:{name}</v8:Type>"),
+            );
+        }
+        // Absence of base context still must not publish an invented extension.
+        let without_base = temp.0.join("no-base.cfe");
+        let result = ibcmd_rs(&[
+            "cf".as_ref(),
+            "bootstrap".as_ref(),
+            raw.as_os_str(),
+            without_base.as_os_str(),
+            "--platform".as_ref(),
+            build.as_ref(),
+        ]);
+        assert!(
+            !result.status.success() && !without_base.exists(),
+            "{build}: base-dependent source must refuse without base context"
+        );
+
+        for (label, source) in [("canonical", native.clone()), ("raw", raw)] {
+            let artifact = temp.0.join(format!("{label}.cfe"));
+            let result = ibcmd_rs(&[
+                "cf".as_ref(),
+                "bootstrap".as_ref(),
+                source.as_os_str(),
+                artifact.as_os_str(),
+                "--platform".as_ref(),
+                build.as_ref(),
+                "--base-source".as_ref(),
+                base.as_os_str(),
+            ]);
+            if !result.status.success() {
+                assert!(
+                    !artifact.exists(),
+                    "{build}/{label}: refusal published a CFE"
+                );
+                failures.push(format!(
+                    "{build}/{label}: {}",
+                    String::from_utf8_lossy(&result.stdout)
+                ));
+                continue;
+            }
+            assert!(artifact.is_file());
+            strict_export(
+                &artifact,
+                &temp.0.join(format!("{label}-export")),
+                &base,
+                build,
+                &reference,
+                &mut failures,
+                label,
+            );
+        }
     }
     assert!(
         failures.is_empty(),
