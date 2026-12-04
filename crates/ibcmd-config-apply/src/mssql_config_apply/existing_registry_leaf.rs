@@ -915,6 +915,9 @@ fn bind_with_runtime(
             cache_preimages,
             header_changes: proof.changed_forms.len(),
             guard,
+            // This early route is reached only after the ScheduledJob
+            // proof was absent; it owns no runtime publication plan.
+            scheduled_jobs: None,
         }));
     }
     if let Some(owned) = owned {
@@ -3838,6 +3841,7 @@ mod tests {
                 let proof = bind(&source, profile, &staged, &active)
                     .unwrap_or_else(|err| panic!("{profile:?}/{from}->{to} SQL bind {err:#}"))
                     .expect("owned Form SQL proof");
+                assert!(proof.scheduled_jobs.is_none());
                 assert_eq!(proof.added_rows, added);
                 assert_eq!(
                     proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
