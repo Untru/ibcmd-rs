@@ -34,6 +34,7 @@ use crate::sql::SqlParam;
 
 mod rows;
 use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
+use ibcmd_compiler_families::compiler::bodies::style::Layout as Style;
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use rows::SqlRows;
 pub use rows::{ComparedRow, ConservativeInput, ConservativeRow, ConservativeRows};
@@ -139,9 +140,10 @@ pub struct GateInput<'a> {
     pub accepted_owner_descriptors: &'a HashSet<String>,
     /// Complete source-bound first/last PaletteColor version transition.
     pub accepted_palette_version: bool,
-    /// Rights bodies and the default-role property independently proved
-    /// by the complete role-lifecycle projection.
-    pub accepted_role_rights: &'a HashSet<String>,
+    /// Optional typed Role/Style body rows independently proved by the
+    /// complete root leaf lifecycle projection.
+    pub accepted_optional_leaf_bodies: &'a HashSet<String>,
+    /// Default-role property independently proved by the Role projection.
     pub accepted_default_role_root: Option<&'a str>,
     /// The kind of every accepted new object, by uuid, for the role check of
     /// its bodies.
@@ -326,7 +328,7 @@ impl StructuralGate for ConservativeGate {
             accepted_new_rows: input.accepted_new_rows,
             accepted_owner_descriptors: input.accepted_owner_descriptors,
             accepted_palette_version: input.accepted_palette_version,
-            accepted_role_rights: input.accepted_role_rights,
+            accepted_optional_leaf_bodies: input.accepted_optional_leaf_bodies,
             new_object_kinds: input.new_object_kinds,
             consumed_rows: input.consumed_rows,
             removed_rows: input.removed_rows,
@@ -672,16 +674,23 @@ fn classify_bodies(
                 continue;
             }
         };
-        if kind == Role::KIND
-            && suffix == Role::BODY_SUFFIX
+        if ((kind == Role::KIND && suffix == Role::BODY_SUFFIX)
+            || (kind == Style::KIND && suffix == Style::SUFFIX))
             && input
-                .accepted_role_rights
+                .accepted_optional_leaf_bodies
                 .contains(&row.name.to_ascii_lowercase())
         {
             *verdict
                 .stats
                 .bodies_by_role
-                .entry("Rights".to_owned())
+                .entry(
+                    if kind == Role::KIND {
+                        "Rights"
+                    } else {
+                        "Style"
+                    }
+                    .to_owned(),
+                )
                 .or_default() += 1;
             continue;
         }

@@ -325,7 +325,7 @@ fn conservative(
         accepted_new_rows: &empty,
         accepted_owner_descriptors: &empty,
         accepted_palette_version: false,
-        accepted_role_rights: &empty,
+        accepted_optional_leaf_bodies: &empty,
         new_object_kinds: &kinds,
         consumed_rows: &empty,
         removed_rows: &empty,

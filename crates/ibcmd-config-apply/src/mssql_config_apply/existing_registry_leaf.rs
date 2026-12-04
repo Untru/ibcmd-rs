@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
+use ibcmd_compiler_families::compiler::bodies::style::Layout as Style;
 use ibcmd_restructure::{
     configuration_service::{inflate_complete_row, parse_root_plain},
     service_cache::{configuration_rows, rows::REGISTRY},
@@ -19,8 +20,8 @@ use sha2::{Digest, Sha256};
 use super::model::{RowMeta, RowName, classify_name, hex_lower, quote_ident};
 use crate::{
     portable::{
-        ROLE_SECURITY_RELATIONS, RoleSecurityCensus, admit_registry_membership,
-        admit_retained_leaves, admit_role_lifecycle, check_change, role_lifecycle_hint,
+        ROLE_SECURITY_RELATIONS, RoleSecurityCensus, admit_optional_leaf_lifecycle,
+        admit_registry_membership, admit_retained_leaves, check_change,
     },
     snapshot::{
         ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
@@ -36,9 +37,10 @@ pub(super) struct BoundRegistryEdit {
     pub(super) removed_parts: usize,
     pub(super) palette_version_changed: bool,
     pub(super) role_lifecycle: bool,
+    pub(super) style_lifecycle: bool,
     pub(super) role_default_root: Option<String>,
-    pub(super) role_rights: BTreeSet<String>,
-    pub(super) new_role_kinds: HashMap<String, &'static str>,
+    pub(super) optional_leaf_bodies: BTreeSet<String>,
+    pub(super) new_leaf_kinds: HashMap<String, &'static str>,
     pub(super) registry: ServiceRow,
     pub(super) old_registry: Vec<u8>,
     pub(super) header_changes: usize,
@@ -99,15 +101,33 @@ pub(super) fn candidate(
         &root.configuration_uuid,
     )?)?)?;
     let kinds = crate::metadata_model::export::names::root_kinds(&tree);
-    if changed.iter().any(|id| {
-        kinds
-            .get(id)
-            .is_some_and(|kind| is_registry_only_root_leaf_kind(kind) || *kind == Role::KIND)
-    }) {
+    let recognized = |kind: &str| {
+        is_registry_only_root_leaf_kind(kind) || matches!(kind, Role::KIND | Style::KIND)
+    };
+    if changed
+        .iter()
+        .any(|id| kinds.get(id).is_some_and(|kind| recognized(kind)))
+    {
         return Ok(true);
     }
-    if has_new_body && staged.iter().any(|row|matches!(classify_name(&row.name),RowName::Body{owner,suffix} if suffix==Role::BODY_SUFFIX && kinds.get(&owner.to_ascii_lowercase())==Some(&Role::KIND) && !active.contains_key(&row.key()))) {return Ok(true);}
-    if has_deleted && kinds.values().any(|kind| *kind == Role::KIND) {
+    if has_new_body
+        && staged.iter().any(|row| {
+            let RowName::Body { owner, suffix } = classify_name(&row.name) else {
+                return false;
+            };
+            matches!(
+                (kinds.get(&owner.to_ascii_lowercase()).copied(), suffix),
+                (Some(Role::KIND), Role::BODY_SUFFIX) | (Some(Style::KIND), Style::SUFFIX)
+            ) && !active.contains_key(&row.key())
+        })
+    {
+        return Ok(true);
+    }
+    if has_deleted
+        && kinds
+            .values()
+            .any(|kind| matches!(*kind, Role::KIND | Style::KIND))
+    {
         let deleted = mssql::read_named_rows(
             client,
             database,
@@ -122,7 +142,10 @@ pub(super) fn candidate(
                 let owner = name
                     .split_once('.')
                     .map_or(name.as_str(), |(owner, _)| owner);
-                kinds.get(&owner.to_ascii_lowercase()) == Some(&Role::KIND)
+                matches!(
+                    kinds.get(&owner.to_ascii_lowercase()).copied(),
+                    Some(Role::KIND | Style::KIND)
+                )
             })
         {
             return Ok(true);
@@ -146,11 +169,12 @@ pub(super) fn candidate(
         return Ok(true);
     }
     let next = crate::metadata_model::export::names::root_kinds(&next_tree);
-    Ok(kinds.iter().any(|(id, kind)| {
-        !next.contains_key(id) && (is_registry_only_root_leaf_kind(kind) || *kind == Role::KIND)
-    }) || next.iter().any(|(id, kind)| {
-        !kinds.contains_key(id) && (is_registry_only_root_leaf_kind(kind) || *kind == Role::KIND)
-    }))
+    Ok(kinds
+        .iter()
+        .any(|(id, kind)| !next.contains_key(id) && recognized(kind))
+        || next
+            .iter()
+            .any(|(id, kind)| !kinds.contains_key(id) && recognized(kind)))
 }
 
 const EXTENSION_STATE_TABLES: &[&str] = &[
@@ -277,18 +301,22 @@ fn bind(
     active: &HashMap<(String, i32), RowMeta>,
 ) -> Result<Option<BoundRegistryEdit>> {
     let mut check = check_change(source, profile)?;
-    let role = if role_lifecycle_hint(source)?
-        && (check.stats.added_files != 0
-            || check.stats.removed_files != 0
-            || crate::portable::display::admit(source, &check)?.is_none())
+    let optional_leaf = if check.stats.added_files != 0
+        || check.stats.removed_files != 0
+        || crate::portable::display::admit(source, &check)?.is_none()
     {
-        admit_role_lifecycle(source, profile, &mut check)?
+        admit_optional_leaf_lifecycle(source, profile, &mut check)?
     } else {
         None
     };
-    let role_lifecycle = role.is_some();
-    let proof = if role_lifecycle {
-        role
+    let role_lifecycle = optional_leaf
+        .as_ref()
+        .is_some_and(|leaf| leaf.role_lifecycle);
+    let style_lifecycle = optional_leaf
+        .as_ref()
+        .is_some_and(|leaf| leaf.style_lifecycle);
+    let proof = if let Some(leaf) = optional_leaf {
+        Some(leaf.proof)
     } else {
         match admit_retained_leaves(source, profile, &check)? {
             Some(proof) => Some(proof),
@@ -370,7 +398,11 @@ fn bind(
         .map(|change| change.before.uuid.clone())
         .collect::<BTreeSet<_>>();
     let mut role_default_root = None;
-    if !proof.added_rows.is_empty() || !proof.removed_rows.is_empty() || role_lifecycle {
+    if !proof.added_rows.is_empty()
+        || !proof.removed_rows.is_empty()
+        || role_lifecycle
+        || style_lifecycle
+    {
         let root = logical_stored_row("Config", &source.active, configuration_rows::ROOT)?
             .context("registry membership root missing")?;
         let root = parse_root_plain(&inflate_complete_row(&root)?)?
@@ -397,25 +429,27 @@ fn bind(
         removed_rows.len() == proof.removed_rows.len(),
         "SQL removed root row census differs from logical identities"
     );
-    let mut role_rights = BTreeSet::new();
-    let mut new_role_kinds = HashMap::new();
-    if role_lifecycle {
+    let mut optional_leaf_bodies = BTreeSet::new();
+    let mut new_leaf_kinds = HashMap::new();
+    if role_lifecycle || style_lifecycle {
         for change in &proof.registry.added {
-            if let RootLeafService::RoleSecurity { has_body } = &change.service {
-                new_role_kinds.insert(change.uuid.clone(), Role::KIND);
-                if *has_body {
-                    role_rights.insert(format!("{}.{}", change.uuid, Role::BODY_SUFFIX));
+            if let Some((suffix, has_body)) = change.service.optional_body() {
+                let kind = match change.service {
+                    RootLeafService::RoleSecurity { .. } => Role::KIND,
+                    RootLeafService::StyleResource { .. } => Style::KIND,
+                    _ => unreachable!("only typed optional bodies"),
+                };
+                new_leaf_kinds.insert(change.uuid.clone(), kind);
+                if has_body {
+                    optional_leaf_bodies.insert(format!("{}.{suffix}", change.uuid));
                 }
             }
         }
         for change in &proof.registry.modified {
             if change.body_changed
-                && matches!(
-                    change.after.service,
-                    RootLeafService::RoleSecurity { has_body: true }
-                )
+                && let Some((suffix, true)) = change.after.service.optional_body()
             {
-                role_rights.insert(format!("{}.{}", change.after.uuid, Role::BODY_SUFFIX));
+                optional_leaf_bodies.insert(format!("{}.{suffix}", change.after.uuid));
             }
         }
     }
@@ -434,9 +468,10 @@ fn bind(
         removed_parts,
         palette_version_changed: proof.palette_version_changed,
         role_lifecycle,
+        style_lifecycle,
         role_default_root,
-        role_rights,
-        new_role_kinds,
+        optional_leaf_bodies,
+        new_leaf_kinds,
         registry: proof.registry.registry,
         old_registry,
         header_changes,
@@ -821,9 +856,16 @@ mod tests {
         assert_eq!(before.row, after.row);
         assert_eq!(before.catalog, after.catalog);
         assert_eq!(before.changed, after.changed);
-        let old = before.packed.clone();
-        let next = after.packed;
-        let mut source = first_packed(profile, before.packed);
+        transition_packed(profile, before.packed, after.packed)
+    }
+
+    fn transition_packed(
+        profile: BootstrapProfile,
+        before: BTreeMap<String, Vec<u8>>,
+        next: BTreeMap<String, Vec<u8>>,
+    ) -> (ConfigurationSnapshot, BTreeSet<String>, BTreeSet<String>) {
+        let old = before.clone();
+        let mut source = first_packed(profile, before);
         let added = next
             .keys()
             .filter(|name| !old.contains_key(*name))
@@ -945,7 +987,10 @@ mod tests {
                 );
                 assert_eq!(proof.removed_parts, removed.len());
                 assert_eq!(proof.role_default_root.is_some(), (from == 3) != (to == 3));
-                assert_eq!(proof.role_rights.contains(&body), added.contains(&body));
+                assert_eq!(
+                    proof.optional_leaf_bodies.contains(&body),
+                    added.contains(&body)
+                );
                 let mut drifted = staged.clone();
                 drifted[0].sha256.clear();
                 assert!(bind(&source, profile, &drifted, &active).is_err());
@@ -1016,6 +1061,169 @@ mod tests {
                     assert!(!plan.output().active.iter().any(|row| &row.name == name));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn style_lifecycle_binds_sql_and_shared_postgres_publication() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let stage = |state| {
+                let (empty_style, populated_style, body) = match state {
+                    0 => (false, false, false),
+                    1 => (true, false, false),
+                    2 => (true, true, false),
+                    3 => (true, true, true),
+                    _ => unreachable!(),
+                };
+                style_fixture::style_stage_for_membership(
+                    profile,
+                    empty_style,
+                    populated_style,
+                    body,
+                )
+            };
+            for (from, to) in [
+                (0, 1),
+                (1, 0),
+                (1, 3),
+                (3, 1),
+                (2, 3),
+                (3, 2),
+                (1, 2),
+                (2, 1),
+            ] {
+                let before = stage(from);
+                let after = stage(to);
+                let body = after.body.clone();
+                let (mut source, added, removed) =
+                    transition_packed(profile, before.packed, after.packed);
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let meta = meta(row);
+                        (meta.key(), meta)
+                    })
+                    .collect();
+                let proof = bind(&source, profile, &staged, &active)
+                    .unwrap_or_else(|err| panic!("{profile:?} Style {from}->{to}: {err:#}"))
+                    .expect("Style projection");
+                assert!(proof.style_lifecycle && !proof.role_lifecycle);
+                assert_eq!(proof.added_rows, added);
+                assert_eq!(
+                    proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
+                    removed
+                );
+                assert_eq!(proof.removed_parts, removed.len());
+                assert_eq!(
+                    proof.optional_leaf_bodies.contains(&body),
+                    added.contains(&body)
+                );
+                assert!(proof.role_default_root.is_none());
+                let mut drifted = staged.clone();
+                drifted[0].sha256.clear();
+                assert!(bind(&source, profile, &drifted, &active).is_err());
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic locked Style registry facts".to_owned();
+                let context =
+                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                assert!(plan_change(&source, &context, &stamp).is_err());
+                let facts = StructuralFacts::verified(
+                    &source,
+                    binding,
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context = context.with_structural_facts(&source, facts).unwrap();
+                let plan = plan_change(&source, &context, &stamp).unwrap();
+                assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
+                assert_eq!(plan.output().published_schema, source.published_schema);
+                assert_eq!(plan.output().schema_storage, source.schema_storage);
+                assert_eq!(
+                    logical_stored_row("Params", &plan.output().params, REGISTRY)
+                        .unwrap()
+                        .unwrap(),
+                    proof.registry.bytes
+                );
+                for name in &added {
+                    assert!(plan.output().active.iter().any(|row| &row.name == name));
+                }
+                for name in &removed {
+                    assert!(!plan.output().active.iter().any(|row| &row.name == name));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_style_body_needs_a_closed_typed_item_graph() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = style_fixture::style_stage_for_membership(profile, true, true, false);
+            let mut after = style_fixture::style_stage(profile);
+            let body = &after.body;
+            let plain =
+                String::from_utf8(inflate_complete_row(&after.packed[body]).unwrap()).unwrap();
+            assert_eq!(plain.matches(&after.item).count(), 1);
+            let missing = uuid::Uuid::new_v4().to_string();
+            after.packed.insert(
+                body.clone(),
+                deflate(plain.replace(&after.item, &missing).as_bytes()).unwrap(),
+            );
+            let (source, _, _) = transition_packed(profile, before.packed, after.packed);
+            let check = check_change(&source, profile).unwrap();
+            assert!(
+                check.needs_restructuring
+                    && check.stats.unreadable == 1
+                    && check.reasons.iter().any(|reason| {
+                        reason.rule == ibcmd_apply_check::apply_check::RuleId::BodyRowUnreadable
+                            && reason
+                                .change
+                                .contains("style reference lacks a matching declared StyleItem")
+                    }),
+                "unknown StyleItem must fail the complete body check: {check:?}"
+            );
+            let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+            let names = staged
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let active = source
+                .active
+                .iter()
+                .filter(|row| names.contains(row.name.as_str()))
+                .map(|row| {
+                    let meta = meta(row);
+                    (meta.key(), meta)
+                })
+                .collect();
+            assert!(matches!(
+                bind(&source, profile, &staged, &active),
+                Ok(None) | Err(_)
+            ));
         }
     }
 

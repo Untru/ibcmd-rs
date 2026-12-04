@@ -243,6 +243,11 @@ and `verify-change` / `review-change` to each integrated increment.
   backend-plan transitions across the two profiles and the real File
   removal/restoration regression pass. Live same-stage SQL and a measured
   assigned-user security transition remain open.
+  [Existing Style membership and body lifecycle](evidence/existing-style-membership-20261204.md)
+  now binds typed Style additions/removals through the shared root leaf
+  transaction, with both exact File profile cycles, sixteen SQL plan
+  transitions and inverse native registry projection. Same-stage native
+  and live SQL proofs remain open.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,

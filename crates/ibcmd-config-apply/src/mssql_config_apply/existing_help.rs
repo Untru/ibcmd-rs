@@ -716,11 +716,10 @@ pub(super) fn plan(
             // optional Rights body, including additions/removals. The
             // narrower selected retained-role reader cannot represent them.
             include_role_rights: !matches!(&scope, Some(OrdinaryScope::RegistryLeaf(proof)) if proof.role_lifecycle),
-            include_templates: template_stage_possible(
-                active_versions,
-                staged_versions,
-                staged_metas,
-            ),
+            // The complete Style lifecycle projection already validates all
+            // selected body rows, including new and removed Style bodies.
+            include_templates: !matches!(&scope, Some(OrdinaryScope::RegistryLeaf(proof)) if proof.style_lifecycle)
+                && template_stage_possible(active_versions, staged_versions, staged_metas),
             history_names: &BTreeSet::new(),
         },
     )?;

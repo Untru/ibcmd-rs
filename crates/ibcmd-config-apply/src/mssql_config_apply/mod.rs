@@ -1721,15 +1721,15 @@ pub fn plan_with_gate(
         )
         .cloned()
         .collect();
-    let accepted_role_rights = registry_leaf
+    let accepted_optional_leaf_bodies = registry_leaf
         .iter()
-        .flat_map(|proof| proof.role_rights.iter().cloned())
+        .flat_map(|proof| proof.optional_leaf_bodies.iter().cloned())
         .collect();
     let mut new_object_kinds = new.kinds.clone();
     if let Some(proof) = &registry_leaf {
         new_object_kinds.extend(
             proof
-                .new_role_kinds
+                .new_leaf_kinds
                 .iter()
                 .map(|(id, kind)| (id.clone(), *kind)),
         );
@@ -1744,7 +1744,7 @@ pub fn plan_with_gate(
         accepted_palette_version: registry_leaf
             .as_ref()
             .is_some_and(|proof| proof.palette_version_changed),
-        accepted_role_rights: &accepted_role_rights,
+        accepted_optional_leaf_bodies: &accepted_optional_leaf_bodies,
         accepted_default_role_root: registry_leaf
             .as_ref()
             .and_then(|proof| proof.role_default_root.as_deref()),

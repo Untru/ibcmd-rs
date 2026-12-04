@@ -101,20 +101,22 @@ pub fn plan_change(
     let (mut verdict, lifecycle, changed_templates) =
         check_change_with_lifecycle(source, context.profile)?;
     let mut display = super::display::admit(source, &verdict)?;
-    let role = if lifecycle.is_none()
+    let optional_leaf = if lifecycle.is_none()
         && !changed_templates
         && (display.is_none() || verdict.stats.added_files != 0 || verdict.stats.removed_files != 0)
     {
-        super::root_registry::admit_role_lifecycle(source, context.profile, &mut verdict)?
+        super::root_registry::admit_optional_leaf_lifecycle(source, context.profile, &mut verdict)?
     } else {
         None
     };
-    let role_lifecycle = role.is_some();
-    if role_lifecycle {
+    let role_lifecycle = optional_leaf
+        .as_ref()
+        .is_some_and(|leaf| leaf.role_lifecycle);
+    if optional_leaf.is_some() {
         display = None;
     }
-    let registry_leaf = if role_lifecycle {
-        role
+    let registry_leaf = if let Some(leaf) = optional_leaf {
+        Some(leaf.proof)
     } else if display.is_none() && lifecycle.is_none() && !changed_templates {
         match super::root_registry::admit_retained_leaves(source, context.profile, &verdict)? {
             Some(proof) => Some(proof),

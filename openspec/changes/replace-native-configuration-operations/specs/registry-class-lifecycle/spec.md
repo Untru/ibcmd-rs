@@ -175,6 +175,37 @@ security, runtime and extension state.
 - **THEN** the body SHALL validate against both complete typed StyleItem inventories
 - **AND** a dangling or incompatible effective reference SHALL refuse before publication
 
+### Requirement: Existing Style membership and optional typed body are published together
+
+The shared registry projection SHALL distinguish a Style whose descriptor
+is present with or without its optional typed style body. The before and
+effective graph SHALL validate the complete physical/version census and
+typed StyleItem dependencies. Root addition or removal SHALL bind its
+descriptor and optional body to the exact registry member; a retained
+body insertion or removal SHALL preserve the Style UUID and unrelated
+registry records. No unrelated data, runtime or security obligation SHALL
+be silently consumed by the Style route.
+
+#### Scenario: A Style with a typed body is added and removed
+
+- **GIVEN** an ordinary applied graph and a valid typed Style body
+- **WHEN** its Style member is added or removed through a complete stage
+- **THEN** apply SHALL promote or remove exactly the descriptor and
+  versioned body and update the registry membership, leaving other
+  service state, application rows and schema unchanged
+- **AND** reverse import and repeated apply SHALL preserve the complete
+  original logical registry and unrelated application state
+
+#### Scenario: A retained Style gains or loses its optional body
+
+- **GIVEN** a valid retained Style identity and an exact new optional-body
+  census with the appropriate deletion marker and fresh generation
+- **WHEN** the stage is published
+- **THEN** the body addition or removal SHALL be applied without replacing
+  the retained registry identity or any unrelated row
+- **AND** an unresolved StyleItem reference, unknown auxiliary row or
+  inconsistent owner/version/deletion census SHALL refuse before writing
+
 #### Scenario: The first or last PaletteColor changes the version feature
 
 - **GIVEN** a V76 configuration with a compatible, validated version service row

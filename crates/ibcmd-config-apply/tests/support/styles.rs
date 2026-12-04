@@ -13,6 +13,16 @@ pub(crate) struct StyleStage {
 }
 
 pub(crate) fn style_stage(profile: BootstrapProfile) -> StyleStage {
+    style_stage_for_membership(profile, true, true, true)
+}
+
+pub(crate) fn style_stage_for_membership(
+    profile: BootstrapProfile,
+    empty_style: bool,
+    populated_style: bool,
+    with_body: bool,
+) -> StyleStage {
+    assert!(!with_body || populated_style);
     let (runtime, dialect, empty) = match profile {
         BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
         BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
@@ -21,7 +31,24 @@ pub(crate) fn style_stage(profile: BootstrapProfile) -> StyleStage {
     let scaffold = repo.join("file-infobase").join(empty);
     let public = repo.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
     let anchor = PathBuf::from("existing-style-activation");
-    let configuration=fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace("</ChildObjects>","<Style>CovTemplate</Style><Style>CovErpParityStyle</Style><StyleItem>CovStyleColorTomato</StyleItem></ChildObjects>");
+    let configuration = fs::read_to_string(scaffold.join("Configuration.xml"))
+        .unwrap()
+        .replace(
+            "</ChildObjects>",
+            &format!(
+                "{}{}<StyleItem>CovStyleColorTomato</StyleItem></ChildObjects>",
+                if empty_style {
+                    "<Style>CovTemplate</Style>"
+                } else {
+                    ""
+                },
+                if populated_style {
+                    "<Style>CovErpParityStyle</Style>"
+                } else {
+                    ""
+                }
+            ),
+        );
     let mut files = vec![
         (
             anchor.join("Configuration.xml"),
@@ -33,10 +60,13 @@ pub(crate) fn style_stage(profile: BootstrapProfile) -> StyleStage {
         ),
     ];
     for path in [
-        "Styles/CovTemplate.xml",
-        "Styles/CovErpParityStyle.xml",
-        "StyleItems/CovStyleColorTomato.xml",
-    ] {
+        empty_style.then_some("Styles/CovTemplate.xml"),
+        populated_style.then_some("Styles/CovErpParityStyle.xml"),
+        Some("StyleItems/CovStyleColorTomato.xml"),
+    ]
+    .into_iter()
+    .flatten()
+    {
         files.push((
             anchor.join(path),
             Arc::new(fs::read(public.join(path)).unwrap()),
@@ -44,9 +74,21 @@ pub(crate) fn style_stage(profile: BootstrapProfile) -> StyleStage {
     }
     let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
     let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
+    let style_xml = fs::read(public.join("Styles/CovErpParityStyle.xml")).unwrap();
+    let style_owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&style_xml)
+        .unwrap()
+        .uuid;
     let body = format!(
         "{}.0",
-        compiler.index.uuid_of("Style.CovErpParityStyle").unwrap()
+        if populated_style {
+            compiler
+                .index
+                .uuid_of("Style.CovErpParityStyle")
+                .unwrap()
+                .to_owned()
+        } else {
+            style_owner
+        }
     );
     let item = compiler
         .index
@@ -80,7 +122,9 @@ pub(crate) fn style_stage(profile: BootstrapProfile) -> StyleStage {
         )
     };
     let changed = deflate(plain.replace("{123}", "{456}").as_bytes()).unwrap();
-    packed.insert(body.clone(), deflate(plain.as_bytes()).unwrap());
+    if with_body {
+        packed.insert(body.clone(), deflate(plain.as_bytes()).unwrap());
+    }
     let names = packed.keys().cloned().collect::<Vec<_>>();
     packed.insert(
         "versions".into(),

@@ -154,4 +154,17 @@ impl Cohort {
         }
         Ok(())
     }
+
+    pub(super) fn validate_body(&self, name: &str, suffix: &str, packed: &[u8]) -> Result<()> {
+        ensure!(
+            suffix == Layout::SUFFIX && self.bodies.contains_key(name),
+            "body is not a declared typed Style resource"
+        );
+        let items = self.verified_items()?;
+        style::validate_plaintext(
+            &inflate_complete_row(packed)?,
+            self.context.is_xml_2_21(),
+            &|id| items.get(id).copied(),
+        )
+    }
 }

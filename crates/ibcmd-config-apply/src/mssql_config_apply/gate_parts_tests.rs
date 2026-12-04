@@ -122,7 +122,7 @@ fn check_with_role_proof(
             accepted_new_rows: &accepted_new_rows,
             accepted_owner_descriptors: &accepted_owner_descriptors,
             accepted_palette_version: false,
-            accepted_role_rights: rights,
+            accepted_optional_leaf_bodies: rights,
             accepted_default_role_root: None,
             new_object_kinds: &new_object_kinds,
             consumed_rows: &consumed_rows,
@@ -153,6 +153,34 @@ fn a_multipart_role_body_requires_its_exact_complete_projection() {
     let verdict = check_with_role_proof(&client, &staged, &active, &kinds, &proof);
     assert!(!verdict.restructuring_required);
     assert_eq!(verdict.stats.bodies_by_role.get("Rights"), Some(&1));
+    assert!(
+        check_with_role_proof(&client, &staged, &active, &[(CATALOG, "StyleItem")], &proof)
+            .restructuring_required
+    );
+}
+
+#[test]
+fn a_multipart_style_body_requires_its_exact_complete_projection() {
+    let name = format!("{CATALOG}.{}", Style::SUFFIX);
+    let active = [meta(&name, 0, "old"), meta(&name, 1, "old-tail")];
+    let staged = [meta(&name, 0, "old"), meta(&name, 1, "new-tail")];
+    let client = Canned::default();
+    let kinds = [(CATALOG, Style::KIND)];
+    assert!(check(&client, &staged, &active, &kinds).restructuring_required);
+    assert!(
+        check_with_role_proof(
+            &client,
+            &staged,
+            &active,
+            &kinds,
+            &HashSet::from([format!("{TEMPLATE}.{}", Style::SUFFIX)])
+        )
+        .restructuring_required
+    );
+    let proof = HashSet::from([name]);
+    let verdict = check_with_role_proof(&client, &staged, &active, &kinds, &proof);
+    assert!(!verdict.restructuring_required);
+    assert_eq!(verdict.stats.bodies_by_role.get("Style"), Some(&1));
     assert!(
         check_with_role_proof(&client, &staged, &active, &[(CATALOG, "StyleItem")], &proof)
             .restructuring_required
@@ -356,7 +384,7 @@ fn a_consumed_row_is_not_judged_and_an_unconsumed_one_is_refused() {
                 accepted_new_rows: &accepted,
                 accepted_owner_descriptors: &accepted,
                 accepted_palette_version: false,
-                accepted_role_rights: &HashSet::new(),
+                accepted_optional_leaf_bodies: &HashSet::new(),
                 accepted_default_role_root: None,
                 new_object_kinds: &kinds,
                 consumed_rows: consumed,
@@ -448,7 +476,7 @@ fn ask(gate: &dyn StructuralGate) -> GateVerdict {
         accepted_new_rows: &none,
         accepted_owner_descriptors: &none,
         accepted_palette_version: false,
-        accepted_role_rights: &HashSet::new(),
+        accepted_optional_leaf_bodies: &HashSet::new(),
         accepted_default_role_root: None,
         new_object_kinds: &HashMap::new(),
         consumed_rows: &none,

@@ -1681,7 +1681,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             accepted_new_rows: &none_names,
             accepted_owner_descriptors: &none_names,
             accepted_palette_version: false,
-            accepted_role_rights: &none_names,
+            accepted_optional_leaf_bodies: &none_names,
             accepted_default_role_root: None,
             new_object_kinds: &none_kinds,
             // a list of removals that passed is no row the check judges

@@ -227,23 +227,24 @@ pub(crate) fn role_body_names(
     active: &[StoredRow],
     staged: &[StoredRow],
 ) -> Result<BTreeSet<String>> {
+    root_body_names(active, staged, Layout::KIND, Layout::BODY_SUFFIX)
+}
+
+pub(super) fn root_body_names(
+    active: &[StoredRow],
+    staged: &[StoredRow],
+    family: &str,
+    suffix: &str,
+) -> Result<BTreeSet<String>> {
     let old = Rows::new(active);
     let pending = Rows::new(staged);
     let effective = old.overlay(&pending, &BTreeSet::new());
     let mut names = BTreeSet::new();
     for config in [&old, &effective] {
         let facts = super::help_props::configuration_facts(config)?;
-        for (_, ids) in facts
-            .children
-            .iter()
-            .filter(|(kind, _)| kind == Layout::KIND)
-        {
+        for (_, ids) in facts.children.iter().filter(|(kind, _)| kind == family) {
             for id in ids {
-                names.insert(format!(
-                    "{}.{suffix}",
-                    id.to_ascii_lowercase(),
-                    suffix = Layout::BODY_SUFFIX
-                ));
+                names.insert(format!("{}.{suffix}", id.to_ascii_lowercase()));
             }
         }
     }

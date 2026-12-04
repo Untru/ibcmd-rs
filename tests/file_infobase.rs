@@ -3667,6 +3667,196 @@ fn existing_file_style_change_roundtrips_on_both_exact_profiles_without_platform
 }
 
 #[test]
+fn existing_file_style_membership_and_optional_body_roundtrip_on_both_profiles() {
+    use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row, service_cache::rows::REGISTRY,
+    };
+    const STYLE: &str = "Styles/CovErpParityStyle.xml";
+    const BODY: &str = "Styles/CovErpParityStyle/Ext/Style.xml";
+    const OWNER: &str = "c5303380-eb13-5fd9-9c2d-021e4d6c7df9";
+    let registry = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let mut rows = db
+            .config_rows("PARAMS")
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.file_name.eq_ignore_ascii_case(REGISTRY))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| row.part_no);
+        let packed = rows
+            .into_iter()
+            .flat_map(|row| row.binary)
+            .collect::<Vec<_>>();
+        inflate_complete_row(&packed).unwrap()
+    };
+    let physical = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let defs = db
+            .tables()
+            .map(|table| TableDefinition {
+                name: table.name.clone(),
+                fields: table.fields.clone(),
+                indexes: table.indexes.clone(),
+            })
+            .collect::<Vec<_>>();
+        let rows = defs
+            .iter()
+            .filter(|def| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&def.name.as_str()))
+            .map(|def| (def.name.clone(), db.rows(&def.name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        (defs, rows)
+    };
+    for (version, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("own-style-membership");
+        let base = dir.join("base");
+        let source = dir.join("source");
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native");
+        let platform: std::ffi::OsString = format!("--platform={version}").into();
+        let mut input = files(&fixtures().join(fixture));
+        input.remove("ConfigDumpInfo.xml");
+        let config = String::from_utf8(input["Configuration.xml"].clone()).unwrap();
+        input.insert("Configuration.xml".into(), config.replace("\t\t</ChildObjects>", "\t\t\t<StyleItem>CovStyleColorTomato</StyleItem>\r\n\t\t\t<Style>CovTemplate</Style>\r\n\t\t</ChildObjects>").into_bytes());
+        for relative in [
+            "StyleItems/CovStyleColorTomato.xml",
+            "Styles/CovTemplate.xml",
+        ] {
+            input.insert(relative.into(), fs::read(public.join(relative)).unwrap());
+        }
+        let write = |root: &Path, values: &BTreeMap<String, Vec<u8>>| {
+            for (relative, bytes) in values {
+                let file = root.join(relative);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, bytes).unwrap();
+            }
+        };
+        write(&source, &input);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let run = |command: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                command.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if command == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.to_owned().into_os_string());
+            }
+            run_without_platform(&args)
+        };
+        ok(&run("import", Some(&source)));
+        ok(&run("apply", None));
+        let baseline = dir.join("baseline");
+        ok(&run("export", Some(&baseline)));
+        let before_registry = registry(&base);
+        let before_physical = physical(&base);
+        let mut original = files(&baseline);
+        original.remove("ConfigDumpInfo.xml");
+        let mut with_style = original.clone();
+        let config = String::from_utf8(original["Configuration.xml"].clone()).unwrap();
+        let needle = "\t\t\t<Style>CovTemplate</Style>\r\n";
+        assert_eq!(config.matches(needle).count(), 1);
+        with_style.insert(
+            "Configuration.xml".into(),
+            config
+                .replace(
+                    needle,
+                    &format!("\t\t\t<Style>CovErpParityStyle</Style>\r\n{needle}"),
+                )
+                .into_bytes(),
+        );
+        with_style.insert(STYLE.into(), fs::read(public.join(STYLE)).unwrap());
+        with_style.insert(BODY.into(), fs::read(public.join(BODY)).unwrap());
+        let mut no_body = with_style.clone();
+        no_body.remove(BODY);
+        let mut no_style = original.clone();
+        no_style.insert(
+            "Configuration.xml".into(),
+            config.replace(needle, "").into_bytes(),
+        );
+        no_style.remove("Styles/CovTemplate.xml");
+        let mut added_registry = None;
+        for (number, (expected, has_style, has_body)) in [
+            (&with_style, true, true),
+            (&no_body, true, false),
+            (&with_style, true, true),
+            (&original, false, false),
+            (&no_style, false, false),
+            (&original, false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let edit = dir.join(format!("edit-{number}"));
+            write(&edit, expected);
+            ok(&run("import", Some(&edit)));
+            let staged = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let applied = run("apply", None);
+            if !applied.status.success() {
+                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), staged);
+                panic!(
+                    "{version} Style lifecycle step {number}: {}",
+                    String::from_utf8_lossy(&applied.stderr)
+                );
+            }
+            let mut db = FileDb::open(&base).unwrap();
+            let rows = db.config_rows("CONFIG").unwrap();
+            assert_eq!(
+                rows.iter()
+                    .any(|row| row.file_name.eq_ignore_ascii_case(OWNER)),
+                has_style
+            );
+            assert_eq!(
+                rows.iter()
+                    .any(|row| row.file_name.eq_ignore_ascii_case(&format!("{OWNER}.0"))),
+                has_body
+            );
+            assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+            drop(db);
+            assert_eq!(physical(&base), before_physical);
+            let active_registry = registry(&base);
+            match number {
+                0 => {
+                    assert_ne!(active_registry, before_registry);
+                    added_registry = Some(active_registry);
+                }
+                1 | 2 => assert_eq!(&active_registry, added_registry.as_ref().unwrap()),
+                3 | 5 => assert_eq!(active_registry, before_registry),
+                4 => assert_ne!(active_registry, before_registry),
+                _ => unreachable!(),
+            }
+            let exported = dir.join(format!("readback-{number}"));
+            ok(&run("export", Some(&exported)));
+            let mut actual = files(&exported);
+            actual.remove("ConfigDumpInfo.xml");
+            assert_eq!(
+                &actual, expected,
+                "{version} Style lifecycle source step {number}"
+            );
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&run("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+}
+
+#[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");
     let db = infobase(&dir, "tiny");

@@ -279,6 +279,12 @@ fn closed_cohort(
         .chain(forward.modified.iter().map(|change| &change.after))
         .filter(|change| matches!(change.service, RootLeafService::WebSocketRuntime { .. }))
         .count();
+    let style = forward
+        .added
+        .iter()
+        .chain(forward.modified.iter().map(|change| &change.after))
+        .filter(|change| matches!(change.service, RootLeafService::StyleResource { .. }))
+        .count();
     let predefined = forward
         .added
         .iter()
@@ -291,7 +297,7 @@ fn closed_cohort(
         })
         .count();
     println!(
-        "{profile:?}: complete stored descriptor graphs, {} added / {} removed / {} retained modifications, Role security {role}, WebSocket runtime {websocket} (predefined {predefined}), independent root property transition {}, other root property transition {}, {independently_changed_modules} independently changed module bodies preserved from their own preimage, entire registry exact both directions",
+        "{profile:?}: complete stored descriptor graphs, {} added / {} removed / {} retained modifications, Role security {role}, Style resource {style}, WebSocket runtime {websocket} (predefined {predefined}), independent root property transition {}, other root property transition {}, {independently_changed_modules} independently changed module bodies preserved from their own preimage, entire registry exact both directions",
         forward.added.len(),
         forward.removed.len(),
         forward.modified.len(),

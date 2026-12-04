@@ -331,6 +331,13 @@ impl ExistingResourceInventory {
         }
         Ok(())
     }
+
+    /// Validate a newly present optional Style body against its complete
+    /// declared effective graph. Publication still requires the separate
+    /// root registry, inventory and deletion binding.
+    pub fn validate_style_body(&self, name: &str, suffix: &str, packed: &[u8]) -> Result<()> {
+        self.style_cohort.validate_body(name, suffix, packed)
+    }
 }
 
 /// Catalog and Document help is stored in its declared owner asset. The body

@@ -39,12 +39,27 @@ pub enum RootLeafService {
     /// The measured descriptor envelope has no additional body or
     /// first-publication runtime record. This is not publication admission.
     RegistryOnly,
+    /// A Style has an optional, versioned typed body. Its dependency
+    /// graph is checked independently of the registry header.
+    StyleResource {
+        has_body: bool,
+    },
     RoleSecurity {
         has_body: bool,
     },
     WebSocketRuntime {
         predefined: bool,
     },
+}
+
+impl RootLeafService {
+    pub fn optional_body(&self) -> Option<(&'static str, bool)> {
+        match self {
+            Self::StyleResource { has_body } => Some((Style::SUFFIX, *has_body)),
+            Self::RoleSecurity { has_body } => Some((Role::BODY_SUFFIX, *has_body)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -268,6 +283,10 @@ fn same_row(left: Option<&&Vec<u8>>, right: Option<&&Vec<u8>>) -> Result<bool> {
     }
 }
 
+fn supported_root_leaf_kind(kind: &str) -> bool {
+    super::registry_only::admitted(kind) || matches!(kind, Role::KIND | Style::KIND)
+}
+
 fn verify_leaf(
     graph: &Graph,
     stored: &BTreeMap<String, &Vec<u8>>,
@@ -277,7 +296,7 @@ fn verify_leaf(
 ) -> Result<(RootLeafAddition, RootLeafChange)> {
     let kind = kind_of_class(&member.class).context("unknown root leaf family")?;
     ensure!(
-        super::registry_only::admitted(kind) || kind == Role::KIND,
+        supported_root_leaf_kind(kind),
         "root member {kind} has no measured leaf registry projection"
     );
     let (path, xml) = graph.descriptor(&member.uuid)?;
@@ -330,6 +349,17 @@ fn verify_leaf(
             has_body: *role_bodies
                 .get(&member.uuid)
                 .context("missing verified Role body census")?,
+        }
+    } else if kind == Style::KIND {
+        let body = format!("{}.{}", member.uuid, Style::SUFFIX);
+        ensure!(
+            physical
+                .iter()
+                .all(|name| name == &member.uuid || name == &body),
+            "Style leaf owns an unmeasured auxiliary body"
+        );
+        RootLeafService::StyleResource {
+            has_body: physical.contains(&body),
         }
     } else {
         ensure!(
@@ -455,8 +485,7 @@ pub fn project_existing_root_registry(
         };
         ensure!(
             after_members.get(owner) == Some(member)
-                && kind_of_class(&member.class)
-                    .is_some_and(|kind| super::registry_only::admitted(kind) || kind == Role::KIND),
+                && kind_of_class(&member.class).is_some_and(supported_root_leaf_kind),
             "unrelated stored row {name} changed in membership projection"
         );
         modified.insert(member.uuid.as_str());
@@ -473,7 +502,12 @@ pub fn project_existing_root_registry(
         before_members
             .get(*owner)
             .or_else(|| after_members.get(*owner))
-            .is_some_and(|member| kind_of_class(&member.class) == Some(Style::ITEM_KIND))
+            .is_some_and(|member| {
+                matches!(
+                    kind_of_class(&member.class),
+                    Some(Style::ITEM_KIND | Style::KIND)
+                )
+            })
     }) {
         verify_style_bodies(&previous, &old_stored, &old_versions)?;
         verify_style_bodies(&effective, &new_stored, &new_versions)?;
@@ -528,11 +562,14 @@ pub fn project_existing_root_registry(
             verify_leaf(&previous, &old_stored, &old_versions, member, &old_roles)?;
         let (new_leaf, new_change) =
             verify_leaf(&effective, &new_stored, &new_versions, member, &new_roles)?;
-        let body = format!("{}.{}", member.uuid, Role::BODY_SUFFIX);
         let descriptor_changed =
             !same_row(old_stored.get(&member.uuid), new_stored.get(&member.uuid))?;
-        let body_changed = old_change.kind == Role::KIND
-            && !same_row(old_stored.get(&body), new_stored.get(&body))?;
+        let body_changed = if let Some((suffix, _)) = old_change.service.optional_body() {
+            let body = format!("{}.{suffix}", member.uuid);
+            !same_row(old_stored.get(&body), new_stored.get(&body))?
+        } else {
+            false
+        };
         ensure!(
             descriptor_changed || body_changed,
             "retained root leaf change has no verified descriptor or body delta"

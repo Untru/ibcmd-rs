@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import tempfile
 import time
 import uuid
 import zlib
+import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 parser = argparse.ArgumentParser(description=__doc__)
@@ -22,9 +24,9 @@ parser.add_argument('--binary-sha256', required=True)
 parser.add_argument('--reader', type=Path, required=True)
 parser.add_argument('--reader-sha256', required=True)
 parser.add_argument('--execute', action='store_true', help='write disposable own File copies; default validates frozen inputs only')
-parser.add_argument('--matrix', choices=('retained','membership','roles','all'), default='retained',
-                    help='select retained descriptor edits, isolated membership cohorts, or the Role cohort')
-parser.add_argument('--controls', type=Path, help='immutable Role controls, required for roles')
+parser.add_argument('--matrix', choices=('retained','membership','roles','styles','all'), default='retained',
+                    help='select retained descriptor edits, isolated membership cohorts, Role or Style controls')
+parser.add_argument('--controls', type=Path, help='immutable Role or Style first-state controls')
 parser.add_argument('--role-free-from-valid', action='store_true',
                     help='only first-Role cases, with a role-free preimage produced by own removal from a valid frozen empty-role control')
 args = parser.parse_args()
@@ -41,6 +43,9 @@ assert native.sha(reader) == args.reader_sha256.lower()
 reserve = 15 * 1024**3
 allowance = 30 * 1024**2
 registry = '1a621f0f-5568-4183-bd9f-f6ef670e7090.si'
+style_descriptor = 'Styles/CovErpParityStyle.xml'
+style_body = 'Styles/CovErpParityStyle/Ext/Style.xml'
+style_empty = 'Styles/CovTemplate.xml'
 env = dict(os.environ, PATH='')
 for key in list(env):
     if key.upper().startswith(('IBCMD_', 'V8', 'ONEC', 'JAVA_', 'JDK_', 'EDT_')):
@@ -68,6 +73,92 @@ def registry_plain(snapshot):
 def tree(root):
     return {p: h for p, h in native.tree(root).items() if p != 'ConfigDumpInfo.xml'}
 
+def changed_paths(before,after):
+    return {path for path in before.keys()|after.keys() if before.get(path)!=after.get(path)}
+
+def style_plans(controls):
+    controls = controls.resolve(strict=True)
+    assert controls.is_relative_to(lab)
+    manifest = controls/'manifest.json'
+    assert native.sha(manifest) == 'd1d44ece2c47168901b469fa9b6d47fc3ca2c6df67357040661ba7402a371deb'
+    evidence = json.loads(manifest.read_bytes())
+    for profile in native.PROFILES:
+        empty, a = native.control(controls,evidence,profile,'empty-style')
+        body, b = native.control(controls,evidence,profile,'body-style')
+        assert changed_paths(a['source'], b['source']) == {'Configuration.xml', style_descriptor, style_body}
+        for case,old,target,old_entry,target_entry in (
+            ('add-populated-style',empty,body,a,b),('remove-populated-style',body,empty,b,a),
+            ('remove-optional-style-body',body,body,b,b),('remove-last-style',empty,empty,a,a),
+        ):
+            yield profile,case,old,target,old_entry,target_entry,None
+
+def style_signature(folder):
+    root,members,_ = native.role_root(folder)
+    styles=[node.text for node in members if node.tag==native.MD+'Style']
+    assert len(styles)==len(set(styles))
+    for node in list(members):
+        if node.tag==native.MD+'Style':
+            members.remove(node)
+    return styles,native.semantic_xml(root)
+
+def prepare_style_edit(case, old, target, initial, source):
+    shutil.copytree(initial,source)
+    baseline = style_signature(initial)
+    assert set(baseline[0]) == set(style_signature(old/'source')[0])
+    desired = baseline[0].copy()
+    if case == 'add-populated-style':
+        desired.append('CovErpParityStyle')
+        changes={style_descriptor:target/'source'/style_descriptor,style_body:target/'source'/style_body}
+    elif case == 'remove-populated-style':
+        desired.remove('CovErpParityStyle')
+        changes={style_descriptor:None,style_body:None}
+    elif case == 'remove-optional-style-body':
+        changes={style_body:None}
+    elif case == 'remove-last-style':
+        assert desired==['CovTemplate']
+        desired=[]
+        changes={style_empty:None}
+    else:
+        raise AssertionError(case)
+    if desired != baseline[0]:
+        root=source/'Configuration.xml'
+        data=root.read_bytes()
+        lines=list(re.finditer(rb'(?m)^\t\t\t<Style>[^<]*</Style>\r?\n',data))
+        assert lines and len(lines)==len(baseline[0])
+        assert all(a.end()==b.start() for a,b in zip(lines,lines[1:]))
+        eol=b'\r\n' if lines[0].group(0).endswith(b'\r\n') else b'\n'
+        insert=b''.join(f'\t\t\t<Style>{name}</Style>'.encode()+eol for name in desired)
+        root.write_bytes(data[:lines[0].start()]+insert+data[lines[-1].end():])
+    for relative,donor in changes.items():
+        edit=source/relative
+        assert edit.resolve().is_relative_to(source.resolve())
+        if donor is None:
+            assert edit.is_file()
+            edit.unlink()
+        else:
+            assert not edit.exists()
+            edit.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(donor,edit)
+    assert style_signature(source)==(desired,baseline[1])
+    expected=tree(source)
+    changed=changed_paths(tree(initial),expected)
+    assert changed==set(changes)|({'Configuration.xml'} if desired!=baseline[0] else set())
+    return expected,sorted(changed)
+
+def style_export_differences(source,readback,expected,actual,changed):
+    differences=[]
+    for relative in sorted(expected.keys()|actual.keys()):
+        if expected.get(relative)==actual.get(relative):
+            continue
+        if relative not in expected or relative not in actual:
+            differences.append(relative)
+        elif relative in changed and (relative=='Configuration.xml' or relative.startswith('Styles/')):
+            if native.semantic_xml(ET.parse(source/relative).getroot()) != native.semantic_xml(ET.parse(readback/relative).getroot()):
+                differences.append(relative)
+        else:
+            differences.append(relative)
+    return differences
+
 if args.matrix=='roles':
     if not args.controls:
         parser.error('--controls is required for the Role matrix')
@@ -77,6 +168,10 @@ if args.matrix=='roles':
         # ordinary versions count. Keep their strict refusal as separate
         # evidence; obtain a role-free image by a real reversible removal.
         plans=[plan for plan in plans if plan[1] in native.FIRST_CASES]
+elif args.matrix=='styles':
+    if not args.controls or args.role_free_from_valid:
+        parser.error('styles requires --controls and does not accept --role-free-from-valid')
+    plans=list(style_plans(args.controls))
 else:
     if args.role_free_from_valid:
         parser.error('--role-free-from-valid requires --matrix roles')
@@ -158,7 +253,11 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             initial=tree(initial_source)
             membership=case in native.REGISTRY_ONLY_CASES
             role_case=args.matrix=='roles'
-            if role_case:
+            style_case=args.matrix=='styles'
+            if style_case:
+                expected,changed=prepare_style_edit(case,old,target,initial_source,source)
+                row['changed_source_paths']=changed
+            elif role_case:
                 security=('V8USERS','V8USERPWDPLCS','V8USERSMATKEYS','_USERSWORKHISTORY')
                 counts={name:len(tables(before)[name]['data']['rows']) for name in security}
                 assert all(count==0 for count in counts.values())
@@ -195,8 +294,9 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 raise
             after=snapshot('after')
             row['data_and_schema_exact']=tables(before)==tables(after)
-            registry_check='registry_transition' if membership else 'registry_exact'
-            row[registry_check]=registry_bytes(before)!=registry_bytes(after) if membership else registry_bytes(before)==registry_bytes(after)
+            changed_membership=membership or (style_case and 'Configuration.xml' in changed)
+            registry_check='registry_transition' if changed_membership else 'registry_exact'
+            row[registry_check]=registry_plain(before)!=registry_plain(after) if changed_membership else registry_bytes(before)==registry_bytes(after)
             row['stage_empty']=not after['services']['CONFIGSAVE']
             config('export',root/'readback')
             actual=tree(root/'readback')
@@ -204,6 +304,9 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             row['xml_diff_paths']=sorted(k for k in actual.keys()|expected.keys() if actual.get(k)!=expected.get(k))
             if role_case:
                 row['semantic_diff_paths']=native.role_export_differences(source,root/'readback',expected,actual,changed)
+                row['semantic_export_equal']=not row['semantic_diff_paths']
+            elif style_case:
+                row['semantic_diff_paths']=style_export_differences(source,root/'readback',expected,actual,changed)
                 row['semantic_export_equal']=not row['semantic_diff_paths']
             applied_image=native.sha(db)
             config('apply','--force','--dynamic=disable')
@@ -213,7 +316,9 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 # The authored controls are not canonical native exports.
                 # Record byte differences and separately compare semantics.
                 required=['data_and_schema_exact','semantic_export_equal','stage_empty','repeat_exact']
-            if membership or role_case:
+            elif style_case:
+                required=['data_and_schema_exact',registry_check,'semantic_export_equal','stage_empty','repeat_exact']
+            if membership or role_case or style_case:
                 config('import',initial_source)
                 config('apply','--force','--dynamic=disable')
                 reverse=snapshot('reverse')
@@ -236,7 +341,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 row['reverse_repeat_exact']=native.sha(db)==reverse_image
                 required.extend(['reverse_data_schema_exact','reverse_registry_exact','reverse_stage_empty','reverse_xml_exact','reverse_repeat_exact'])
             row['strict_pass']=all(row[name] for name in required)
-            if membership or role_case:
+            if membership or role_case or style_case:
                 row['logical_pass']=all(row[name] for name in required if name!='reverse_registry_exact') and row['reverse_registry_plain_exact']
                 row['native_source_complete']=row['strict_pass'] and row.get('baseline_native_equal',False)
         except Exception as e:

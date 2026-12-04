@@ -95,20 +95,29 @@ impl TemplateAdmission {
         kind: &str,
         suffix: &str,
     ) -> Result<()> {
-        let previous = old
-            .stored(name)
-            .context("changed existing template has no active body")?;
         let next = staged
             .stored(name)
             .context("classified template body vanished")?;
-        let old_version = self
-            .old_versions
-            .get(name)
-            .context("active template body has no version")?;
         let new_version = self
             .new_versions
             .get(name)
             .context("staged template body has no version")?;
+        let previous = old.stored(name);
+        if kind == StyleLayout::KIND && previous.is_none() {
+            ensure!(
+                !self.old_versions.contains_key(name) && !new_version.is_nil(),
+                "new Style body has an inconsistent prior or staged version"
+            );
+            let graphs = self.graphs(old, effective)?;
+            // This only proves the copy payload. The root lifecycle
+            // planner must admit the exact new owner/body inventory.
+            return graphs.effective.validate_style_body(name, suffix, &next);
+        }
+        let previous = previous.context("changed existing template has no active body")?;
+        let old_version = self
+            .old_versions
+            .get(name)
+            .context("active template body has no version")?;
         let changed = !old.same_payload(staged, name);
         if changed {
             ensure!(

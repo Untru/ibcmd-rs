@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::{ObjectOp, RuleId, Verdict};
-use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
 use ibcmd_module_blob::DeletedEntryKind;
 use ibcmd_restructure::service_cache::{
     CONFIGURATION_KIND, configuration_rows as rows, rows::REGISTRY,
@@ -235,16 +234,55 @@ pub(crate) fn role_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool
     Ok(configuration_default_role_ids(&prior)? != configuration_default_role_ids(&next)?)
 }
 
-/// Bind Role lifecycle and any accompanying registry-only leaf edit to the
-/// exact checked objects and full physical delta. This does not authorize
-/// a user/security write: the caller must separately bind backend facts.
-pub(crate) fn admit_role_lifecycle(
+/// Bind optional-body root lifecycle edits and accompanying registry-only
+/// leaves to the exact checked objects and full physical delta. This does
+/// not authorize a security write: callers separately bind backend facts.
+pub(crate) struct OptionalLeafLifecycle {
+    pub(crate) proof: RootRegistryStageProjection,
+    pub(crate) role_lifecycle: bool,
+    pub(crate) style_lifecycle: bool,
+}
+
+fn style_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
+    use ibcmd_compiler_families::compiler::bodies::style::Layout as Style;
+    let state = source.validate()?;
+    let ActiveConfiguration::Applied(active) = state.active else {
+        return Ok(false);
+    };
+    let Some(staged) = state.staged else {
+        return Ok(false);
+    };
+    let names =
+        super::check::root_body_names(&source.active, &source.staged, Style::KIND, Style::SUFFIX)?;
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let before = super::check::version_entries(&active)?;
+    let after = super::check::version_entries(&staged)?;
+    let old = Rows::new(&source.active);
+    let pending = Rows::new(&source.staged);
+    for body in &names {
+        let owner = body
+            .split_once('.')
+            .context("Style body name has no owner")?
+            .0;
+        if before.contains_key(owner) != after.contains_key(owner)
+            || before.contains_key(body) != after.contains_key(body)
+            || (pending.contains(owner)
+                && old.complete_content(owner)? != pending.complete_content(owner)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn admit_optional_leaf_lifecycle(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
     verdict: &mut Verdict,
-) -> Result<Option<RootRegistryStageProjection>> {
-    if !role_lifecycle_hint(source)?
-        || verdict.incomplete
+) -> Result<Option<OptionalLeafLifecycle>> {
+    if verdict.incomplete
         || verdict.stats.unreadable != 0
         || verdict.stats.format_upgrades != 0
         || verdict.stats.eds_service_changes != 0
@@ -257,16 +295,21 @@ pub(crate) fn admit_role_lifecycle(
     {
         return Ok(None);
     }
+    let role_hint = role_lifecycle_hint(source)?;
+    let style_hint = style_lifecycle_hint(source)?;
+    if !(role_hint || style_hint) {
+        return Ok(None);
+    }
     let proof = project_root_registry_stage(source, profile)?;
     ensure!(
         !proof.registry.other_root_nonmembership_changed,
-        "Role lifecycle also changes unrelated Configuration properties"
+        "optional root leaf lifecycle also changes unrelated Configuration properties"
     );
     let old = Rows::new(&source.active);
     let pending = Rows::new(&source.staged);
     let root = ibcmd_restructure::configuration_service::parse_root_plain(
         &old.complete_content(rows::ROOT)?
-            .context("Role lifecycle root missing")?,
+            .context("optional root leaf lifecycle root missing")?,
     )?
     .configuration_uuid
     .to_ascii_lowercase();
@@ -274,6 +317,7 @@ pub(crate) fn admit_role_lifecycle(
     let mut expected_removed = BTreeSet::new();
     let mut projected = BTreeMap::new();
     let mut role_change = proof.registry.default_roles.is_some();
+    let mut style_change = false;
     for (changes, op, rows) in [
         (&proof.registry.added, ObjectOp::Added, &mut expected_added),
         (
@@ -289,16 +333,17 @@ pub(crate) fn admit_role_lifecycle(
             );
             match &change.service {
                 RootLeafService::RegistryOnly => {}
-                RootLeafService::RoleSecurity { has_body } => {
-                    role_change = true;
-                    if *has_body {
-                        ensure!(
-                            rows.insert(format!("{}.{}", change.uuid, Role::BODY_SUFFIX)),
-                            "duplicate Role body"
-                        );
-                    }
-                }
-                _ => anyhow::bail!("Role lifecycle mixes a distinct runtime transition"),
+                RootLeafService::RoleSecurity { .. } => role_change = true,
+                RootLeafService::StyleResource { .. } => style_change = true,
+                _ => anyhow::bail!(
+                    "optional root leaf lifecycle mixes a distinct runtime transition"
+                ),
+            }
+            if let Some((suffix, true)) = change.service.optional_body() {
+                ensure!(
+                    rows.insert(format!("{}.{suffix}", change.uuid)),
+                    "duplicate optional root leaf body"
+                );
             }
             ensure!(
                 projected
@@ -313,35 +358,49 @@ pub(crate) fn admit_role_lifecycle(
         match (&change.before.service, &change.after.service) {
             (RootLeafService::RegistryOnly, RootLeafService::RegistryOnly) => ensure!(
                 change.before == change.after && change.descriptor_changed && !change.body_changed,
-                "Role lifecycle mixes a distinct leaf transition"
+                "optional root leaf lifecycle mixes a distinct leaf transition"
             ),
-            (
-                RootLeafService::RoleSecurity { has_body: before },
-                RootLeafService::RoleSecurity { has_body: after },
-            ) => {
+            (RootLeafService::RoleSecurity { .. }, RootLeafService::RoleSecurity { .. })
+            | (RootLeafService::StyleResource { .. }, RootLeafService::StyleResource { .. }) => {
                 ensure!(
                     change.before.uuid == change.after.uuid
                         && change.before.kind == change.after.kind,
-                    "retained Role identity changed"
+                    "retained optional root leaf identity changed"
                 );
-                role_change = true;
+                role_change |=
+                    matches!(change.before.service, RootLeafService::RoleSecurity { .. });
+                style_change |=
+                    matches!(change.before.service, RootLeafService::StyleResource { .. });
                 renamed |= change.before_name != change.after_name;
+                let (suffix, before) = change
+                    .before
+                    .service
+                    .optional_body()
+                    .context("missing previous optional body state")?;
+                let (next_suffix, after) = change
+                    .after
+                    .service
+                    .optional_body()
+                    .context("missing effective optional body state")?;
+                ensure!(suffix == next_suffix, "optional body suffix changed");
                 if before != after {
-                    let body = format!("{}.{}", change.before.uuid, Role::BODY_SUFFIX);
-                    if *after {
+                    let body = format!("{}.{suffix}", change.before.uuid);
+                    if after {
                         ensure!(
                             expected_added.insert(body),
-                            "duplicate retained Role body addition"
+                            "duplicate retained optional body addition"
                         )
                     } else {
                         ensure!(
                             expected_removed.insert(body),
-                            "duplicate retained Role body removal"
+                            "duplicate retained optional body removal"
                         )
                     }
                 }
             }
-            _ => anyhow::bail!("Role lifecycle mixes a distinct security or runtime transition"),
+            _ => anyhow::bail!(
+                "optional root leaf lifecycle mixes a distinct security or runtime transition"
+            ),
         }
         if change.descriptor_changed {
             ensure!(
@@ -356,8 +415,11 @@ pub(crate) fn admit_role_lifecycle(
         }
     }
     ensure!(
-        role_change && proof.added_rows == expected_added && proof.removed_rows == expected_removed,
-        "Role lifecycle does not bind its complete physical delta"
+        (role_change || style_change)
+            && (!role_change || role_hint)
+            && proof.added_rows == expected_added
+            && proof.removed_rows == expected_removed,
+        "optional root leaf lifecycle does not bind its complete physical delta or locked security scope"
     );
     let root_required = proof.registry.default_roles.is_some()
         || !proof.registry.added.is_empty()
@@ -372,21 +434,21 @@ pub(crate) fn admit_role_lifecycle(
                     && object.kind == CONFIGURATION_KIND
                     && object.op == ObjectOp::Changed
                     && (object.class.is_none() || proof.registry.default_roles.is_some()),
-                "Role lifecycle checker names an unrelated Configuration change"
+                "optional root leaf lifecycle checker names an unrelated Configuration change"
             );
             root_checked = true;
         } else {
             ensure!(
                 object.class.is_none()
                     && projected.remove(&id) == Some((object.kind.as_str(), object.op)),
-                "Role lifecycle checker names an unproved descriptor {}",
+                "optional root leaf lifecycle checker names an unproved descriptor {}",
                 object.file_name
             );
         }
     }
     ensure!(
         (!root_required || root_checked) && projected.is_empty(),
-        "Role lifecycle checker misses its projected descriptors"
+        "optional root leaf lifecycle checker misses its projected descriptors"
     );
     ensure!(
         verdict.reasons.iter().all(|reason| {
@@ -396,23 +458,27 @@ pub(crate) fn admit_role_lifecycle(
                     && reason.file_name.eq_ignore_ascii_case(&root))
                 || (palette_version_reason(reason) && proof.palette_version_changed)
         }),
-        "Role lifecycle checker reasons differ from the proven transition"
+        "optional root leaf lifecycle checker reasons differ from the proven transition"
     );
     ensure!(
         verdict.reasons.iter().any(palette_version_reason) == proof.palette_version_changed,
-        "Role lifecycle has a mismatched palette feature reason"
+        "optional root leaf lifecycle has a mismatched palette feature reason"
     );
     for name in [rows::ROOT, rows::VERSION] {
         ensure!(
             !pending.contains(name)
                 || old.same_payload(&pending, name)
                 || (name == rows::VERSION && proof.palette_version_changed),
-            "Role lifecycle changes configuration service {name}"
+            "optional root leaf lifecycle changes configuration service {name}"
         );
     }
     verdict.reasons.clear();
     verdict.needs_restructuring = false;
-    Ok(Some(proof))
+    Ok(Some(OptionalLeafLifecycle {
+        proof,
+        role_lifecycle: role_change,
+        style_lifecycle: style_change,
+    }))
 }
 
 pub(crate) fn admit_registry_membership(
@@ -687,14 +753,17 @@ pub fn project_root_registry_stage(
     let mut removed_bodies = BTreeSet::new();
     let mut added_bodies = BTreeSet::new();
     for change in &registry.modified {
-        if let (
-            RootLeafService::RoleSecurity { has_body: before },
-            RootLeafService::RoleSecurity { has_body: after },
-        ) = (&change.before.service, &change.after.service)
-            && before != after
+        if let (Some((suffix, before)), Some((next_suffix, after))) = (
+            change.before.service.optional_body(),
+            change.after.service.optional_body(),
+        ) && before != after
         {
-            let body = format!("{}.{}", change.before.uuid, Role::BODY_SUFFIX);
-            if *after {
+            ensure!(
+                suffix == next_suffix,
+                "retained optional body changed its suffix"
+            );
+            let body = format!("{}.{suffix}", change.before.uuid);
+            if after {
                 added_bodies.insert(body);
             } else {
                 removed_bodies.insert(body);
