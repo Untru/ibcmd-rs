@@ -24,7 +24,8 @@ use ibcmd_xml::{
     AttributeKind, XmlElement, XmlNode, XmlReader,
     metadata::{PackageIntent, inspect_package_intent},
     source_tree::{
-        ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree, SourceTreeWriter,
+        MAX_SOURCE_FILES, ReaderLimits, SourceEntry, SourceKind, SourcePath, SourceTree,
+        publish_new_with_limits,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -426,7 +427,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     let destination = publication.context("expected a validated destination")?;
     if args.output.is_some() {
         profile.validate(input.source_format, &translated)?;
-        SourceTreeWriter::publish_new(&translated, &destination)?;
+        publish_new_with_limits(&translated, &destination, translation_tree_limits())?;
         return Ok(Some(output.clone()));
     }
     let platform = args.platform.context("a build requires --platform")?;
@@ -436,7 +437,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
     );
     let stage = TemporaryDirectory::new("translation")?;
     let staged_source = stage.path().join("source");
-    SourceTreeWriter::publish_new(&translated, &staged_source)?;
+    publish_new_with_limits(&translated, &staged_source, translation_tree_limits())?;
     let edt = if input.source_format == SourceFormat::Edt {
         Some(prepare_edt_import_stage(
             &staged_source,
@@ -849,10 +850,19 @@ pub(crate) fn default_storages(domain: Domain) -> &'static [Storage] {
 }
 
 pub(crate) fn read_tree(format: SourceFormat, path: &Path) -> Result<SourceTree> {
-    let limits = ReaderLimits::default();
+    let limits = translation_tree_limits();
     match format {
         SourceFormat::Xml => Ok(ibcmd_edt::read_xml_source(path, limits)?),
         SourceFormat::Edt => Ok(ibcmd_edt::read_project(path, limits)?.tree().clone()),
+    }
+}
+
+fn translation_tree_limits() -> ReaderLimits {
+    // Full configurations can have more entries than the default reader allows.
+    // Use the source converter's file ceiling and retain the memory bounds.
+    ReaderLimits {
+        files: MAX_SOURCE_FILES,
+        ..ReaderLimits::default()
     }
 }
 
