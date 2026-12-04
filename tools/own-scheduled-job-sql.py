@@ -449,8 +449,10 @@ def case_type(own, definition_membership=False, schedule_body=False):
                 self.config(label + '-reapply', db, 'config', 'apply', '--dynamic=disable', '--force', '--i-have-a-backup')
                 reapplied = self.capture(label + '-reapplied')
                 require(job_inventory(reapplied, sql) == job_inventory(applied, sql), 'replayed runtime identity/value differs')
-                if self.args.definition_membership:
+                if self.args.definition_membership or self.args.schedule_body:
                     require(reapplied['catalog']==applied['catalog'] and schema_generation(reapplied)==schema_generation(applied) and own.dbnames(reapplied)==own.dbnames(applied) and sql.registry_plain(reapplied)==sql.registry_plain(applied),'MSSQL reapply changed physical/registry/allocation postimage')
+                if self.args.schedule_body:
+                    require(stored_schedule(reapplied,self.schedule_owner)==stored_schedule(applied,self.schedule_owner),'MSSQL reapply changed stored Schedule asset')
                 applied = reapplied
             elif self.backend == 'postgres':
                 created = set(recovery_root.iterdir()) - previous
@@ -465,8 +467,10 @@ def case_type(own, definition_membership=False, schedule_body=False):
                 self.config(label + '-reapply', db, 'config', 'apply', '--dynamic=disable', '--force')
                 reapplied = self.capture(label + '-reapplied')
                 require(job_inventory(reapplied, sql) == job_inventory(applied, sql), 'PG replan changed runtime value/identity')
-                if self.args.definition_membership:
+                if self.args.definition_membership or self.args.schedule_body:
                     require(reapplied['catalog']==applied['catalog'] and schema_generation(reapplied)==schema_generation(applied) and own.dbnames(reapplied)==own.dbnames(applied) and sql.registry_plain(reapplied)==sql.registry_plain(applied),'PG reapply changed physical/registry/allocation postimage')
+                if self.args.schedule_body:
+                    require(stored_schedule(reapplied,self.schedule_owner)==stored_schedule(applied,self.schedule_owner),'PG reapply changed stored Schedule asset')
                 applied = reapplied
             return applied
 
@@ -779,6 +783,7 @@ def case_type(own, definition_membership=False, schedule_body=False):
             db = self.own_db
             donor = self.seed()
             owner = metadata_identity(donor/JOB)
+            self.schedule_owner=owner
             seed = self.run/'body-initial-source'
             shutil.copytree(donor, seed)
             (seed/'ConfigDumpInfo.xml').unlink(missing_ok=True)
@@ -825,7 +830,10 @@ def case_type(own, definition_membership=False, schedule_body=False):
                     self.equivalent(before,self.capture('negative-activation-refused'),'negative-activation-exact')
                     self.update('negative-activation-restore',self.original_id,'_activationcondition',good)
                     self.equivalent(staged,self.capture('negative-activation-restored'),'negative-activation-restored-exact')
-                applied=self.apply_stage(label,staged,membership=toggle is not None)
+                # Even metadata-only Schedule changes have a disposable full
+                # backup/restore witness in SQL Server; PG always verifies
+                # the actual staged journal before deterministic replay.
+                applied=self.apply_stage(label,staged,membership=True)
                 table,instance_rows=rows(applied)
                 delta=sql.differences(current,applied)
                 require(delta['catalog_equal'] and delta['nonservice_tables_changed']==([table] if toggle is not None else []) and own.dbnames(applied)==own.dbnames(baseline) and sql.registry_plain(applied)==sql.registry_plain(baseline),'Schedule publication changed unrelated schema/data/allocation')
