@@ -547,6 +547,16 @@ impl ExtensionContext {
         self.adopted.get(&uuid.to_ascii_lowercase())
     }
 
+    pub(super) fn records_dimension_type(&self, uuid: &str) -> bool {
+        self.adopted(uuid).is_some_and(|header| {
+            header.properties.iter().any(|(guid, state)| {
+                *state == STATE_RECORDED
+                    && properties::meaning("Dimension", guid)
+                        == Some(properties::Meaning::Multi("Type"))
+            })
+        })
+    }
+
     #[expect(dead_code, reason = "moved verbatim in #559; cleanup later")]
     pub(crate) fn len(&self) -> usize {
         self.adopted.len()
