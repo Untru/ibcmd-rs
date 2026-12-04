@@ -8440,6 +8440,11 @@ const FORM_DYNAMIC_LIST_MAIN_TABLE_CHILD_KINDS: &[&str] = &[
     "EnumValue",
 ];
 
+/// Whether a top-level metadata child can name a dynamic-list table field.
+pub fn is_dynamic_list_main_table_child_kind(kind: &str) -> bool {
+    FORM_DYNAMIC_LIST_MAIN_TABLE_CHILD_KINDS.contains(&kind)
+}
+
 /// Whether some key of `object_refs` maps to exactly `reference`.
 fn form_object_refs_contain(
     object_refs: &BTreeMap<String, String>,

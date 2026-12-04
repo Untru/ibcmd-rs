@@ -635,6 +635,15 @@ impl ExtensionContext {
                 let Some(suffix) = child_name.strip_prefix(&prefix) else {
                     continue;
                 };
+                let Some((kind, child)) = suffix.split_once('.') else {
+                    continue;
+                };
+                if child.is_empty()
+                    || child.contains('.')
+                    || !ibcmd_form_body::form_body::is_dynamic_list_main_table_child_kind(kind)
+                {
+                    continue;
+                }
                 let effective = format!("{name}.{suffix}");
                 if form_refs
                     .get(child_id)
@@ -802,6 +811,45 @@ mod effective_catalog_fields_regression {
 
         assert!(context.inherit_form_catalog_children(&mut names).is_err());
         assert_eq!(names, original);
+    }
+
+    #[test]
+    fn inherited_forms_are_not_dynamic_list_fields() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let base_id = "10000000-0000-4000-8000-000000000002";
+        let base_form = "10000000-0000-4000-8000-000000000003";
+        let own_form = "10000000-0000-4000-8000-000000000004";
+        let base_field = "10000000-0000-4000-8000-000000000005";
+        let header = |id: &str, original: &str| AdoptedHeader {
+            uuid: id.to_owned(),
+            properties: Vec::new(),
+            extended_object: Some(original.to_owned()),
+            added_values: Vec::new(),
+        };
+        let base = ResolvedIndexes {
+            object_refs: [
+                (base_id.to_owned(), "Catalog.Original".to_owned()),
+                (
+                    base_form.to_owned(),
+                    "Catalog.Original.Form.Element".to_owned(),
+                ),
+                (
+                    base_field.to_owned(),
+                    "Catalog.Original.Attribute.Field".to_owned(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new([header(own, base_id), header(own_form, base_form)])
+            .with_base_provider(Some(provider));
+        // Forms live in their separate form-reference index, not object_refs.
+        let mut names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
+
+        context.inherit_form_catalog_children(&mut names).unwrap();
+        assert_eq!(names[base_field], "Catalog.Renamed.Attribute.Field");
+        assert!(!names.contains_key(base_form));
     }
 
     #[test]
