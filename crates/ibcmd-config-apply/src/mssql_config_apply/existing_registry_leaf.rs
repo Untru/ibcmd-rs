@@ -3513,7 +3513,7 @@ mod tests {
         if member {
             files.push((anchor.join(descriptor), Arc::new(xml)));
         }
-        if let Some((content, change_privileged)) = option_content {
+        if let Some((content, change_comment)) = option_content {
             assert!(matches!(leaf, FixtureLeaf::Form));
             let constant = "Constants/CovFlag.xml";
             files.push((
@@ -3524,16 +3524,9 @@ mod tests {
             let xml = fs::read_to_string(public.join(path)).unwrap();
             assert_eq!(xml.matches("<Content/>").count(), 1);
             let mut xml = xml.replace("<Content/>", &format!("<Content>{content}</Content>"));
-            if change_privileged {
-                assert_eq!(
-                    xml.matches("<PrivilegedGetMode>true</PrivilegedGetMode>")
-                        .count(),
-                    1
-                );
-                xml = xml.replace(
-                    "<PrivilegedGetMode>true</PrivilegedGetMode>",
-                    "<PrivilegedGetMode>false</PrivilegedGetMode>",
-                );
+            if change_comment {
+                assert_eq!(xml.matches("<Comment/>").count(), 1);
+                xml = xml.replace("<Comment/>", "<Comment>Unproved retained comment</Comment>");
             }
             files.push((anchor.join(path), Arc::new(xml.into_bytes())));
             // A second option owns the same visible targets. Recomputing
@@ -4196,7 +4189,7 @@ mod tests {
                 .unwrap()
         };
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-            let stage = |member, content, change_privileged| {
+            let stage = |member, content, change_comment| {
                 resource_stage_with_option(
                     profile,
                     FixtureLeaf::Form,
@@ -4204,7 +4197,7 @@ mod tests {
                     member,
                     false,
                     None,
-                    Some((content, change_privileged)),
+                    Some((content, change_comment)),
                 )
                 .0
             };
@@ -4351,7 +4344,7 @@ mod tests {
                     .collect();
                 assert!(
                     bind(&source, profile, &pending, &active).is_err(),
-                    "unbound/duplicate/non-Content FO edit admitted"
+                    "unbound/duplicate/unproved FO edit admitted"
                 );
             }
         }

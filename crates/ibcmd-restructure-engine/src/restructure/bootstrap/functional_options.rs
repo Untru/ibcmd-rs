@@ -36,7 +36,9 @@ fn privileged(tree: &Brace) -> Result<&Brace> {
         .at(DescriptorLayout::PRIVILEGED_PATH)
         .context("FunctionalOption descriptor lacks its measured PrivilegedGetMode slot")?;
     ensure!(
-        matches!(value.as_atom(), Some("0" | "1")),
+        value
+            .as_atom()
+            .is_some_and(|token| DescriptorLayout::PRIVILEGED_VALUES.contains(&token)),
         "invalid FunctionalOption PrivilegedGetMode"
     );
     Ok(value)
