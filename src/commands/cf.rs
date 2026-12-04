@@ -2551,6 +2551,7 @@ mod tests {
         let args = CfBootstrapArgs {
             source_dir: PathBuf::from("synthetic-source"),
             output: PathBuf::from("synthetic.cf"),
+            base_source: None,
             platform: None,
             source_version: crate::legacy_version::InfobaseConfigSourceVersion::V2_20,
             target_profile: "platform-8.3.27.2214".to_owned(),
