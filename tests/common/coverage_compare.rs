@@ -47,6 +47,30 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+pub(crate) fn decode_base64(source: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    let (mut buffer, mut bits) = (0_u32, 0_u8);
+    for &byte in source {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => panic!("invalid Base64 byte 0x{byte:02x}"),
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(((buffer >> bits) & 0xff) as u8);
+            buffer &= (1_u32 << bits) - 1;
+        }
+    }
+    output
+}
+
 /// File names as the platform composes them: `й`/`ё` may come decomposed from
 /// some file systems.
 pub(crate) fn compose(path: &str) -> String {

@@ -45,7 +45,9 @@ use serde_json::Value;
 #[path = "common/coverage_compare.rs"]
 mod coverage_compare;
 
-use coverage_compare::{TempDirectory, Verdict, cf_export, compare, coverage_sets, read_tree};
+use coverage_compare::{
+    TempDirectory, Verdict, cf_export, compare, coverage_sets, decode_base64, read_tree, sha256_hex,
+};
 
 #[path = "common/coverage_paths.rs"]
 mod coverage_paths;
@@ -885,6 +887,188 @@ fn coverage_sets_round_trip_through_ibcmd_rs_writers() {
         report.regressions.is_empty(),
         "coverage round trips regressed:\n{}",
         report.regressions.join("\n")
+    );
+}
+
+// The larger extension exercises failures that the first-file verdict of a
+// combined round trip cannot distinguish. Keep *every* observed diagnostic
+// and every byte difference visible even if another object still refuses
+// compilation. A resolved known gap is allowed; a new or changed gap is not.
+#[test]
+fn real_world_extension_reports_all_regressions() {
+    let expected: Value =
+        serde_json::from_str(include_str!("fixtures/coverage/extension-regressions.json")).unwrap();
+    let known = |key: &Value| -> BTreeMap<String, String> {
+        key.as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, value)| (name.clone(), value.as_str().unwrap().to_owned()))
+            .collect()
+    };
+    let mut failures = Vec::new();
+    let mut check =
+        |label: &str, observed: BTreeMap<String, String>, allowed: BTreeMap<String, String>| {
+            for (name, detail) in &observed {
+                if allowed.get(name) == Some(detail) {
+                    println!("{label}: known #577: {name}: {detail}");
+                } else {
+                    failures.push(format!(
+                        "{label}: {name}: {detail} (previous: {:?})",
+                        allowed.get(name)
+                    ));
+                }
+            }
+            for name in allowed.keys().filter(|name| !observed.contains_key(*name)) {
+                println!("{label}: resolved #577: {name}");
+            }
+        };
+    for (build, version) in [
+        ("8.3.27.2214", "2.20"),
+        ("8.5.1.1150", "2.21"),
+        ("8.5.1.1529", "2.21"),
+    ] {
+        let set = coverage_root()
+            .join(build)
+            .join("extensions/combined-real-world");
+        let native = set.join("native/CovCombined");
+        let temp = TempDirectory::new();
+        let mut raw = known(&expected["bootstrap_native"]);
+        raw.extend(known(&expected["bootstrap_raw_additional"]));
+        for (label, source, allowed) in [
+            ("raw", set.join("input/additions"), raw),
+            (
+                "native",
+                native.clone(),
+                known(&expected["bootstrap_native"]),
+            ),
+        ] {
+            let artifact = temp.0.join(format!("{label}.cfe"));
+            let result = ibcmd_rs(&[
+                "cf".as_ref(),
+                "bootstrap".as_ref(),
+                source.as_os_str(),
+                artifact.as_os_str(),
+                "--platform".as_ref(),
+                build.as_ref(),
+            ]);
+            let observed = if result.status.success() {
+                assert!(artifact.is_file(), "{build}/{label}: no compiled CFE");
+                BTreeMap::new()
+            } else {
+                assert!(
+                    !artifact.exists(),
+                    "{build}/{label}: refused compilation published a CFE"
+                );
+                refused_files(&result)
+            };
+            check(&format!("{build}/bootstrap/{label}"), observed, allowed);
+        }
+
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(set.join("manifest.json")).unwrap()).unwrap();
+        let variant = &manifest["variants"][0];
+        let bytes =
+            decode_base64(&fs::read(set.join(variant["file"]["path"].as_str().unwrap())).unwrap());
+        assert_eq!(
+            sha256_hex(&bytes),
+            variant["file"]["decoded_sha256"].as_str().unwrap()
+        );
+        let cfe = temp.0.join("native.cfe");
+        fs::write(&cfe, bytes).unwrap();
+        let output = temp.0.join("export");
+        let result = ibcmd_rs(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            cfe.as_os_str(),
+            output.as_os_str(),
+            "--platform".as_ref(),
+            build.as_ref(),
+            "--fail-on-opaque".as_ref(),
+        ]);
+        let report: Value = [&result.stdout, &result.stderr]
+            .into_iter()
+            .find_map(|bytes| serde_json::from_slice(bytes).ok())
+            .expect("typed strict CFE export report");
+        let storage = &report["export"]["storage"];
+        let problems: BTreeMap<String, String> = storage["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|entry| matches!(entry["disposition"].as_str(), Some("opaque" | "failed")))
+            .map(|entry| {
+                (
+                    entry["logical_name"].as_str().unwrap().to_owned(),
+                    format!(
+                        "{}: {}",
+                        entry["disposition"].as_str().unwrap(),
+                        entry["message"].as_str().unwrap()
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(
+            result.status.success(),
+            problems.is_empty(),
+            "{build}: strict export status"
+        );
+        let expected_error_codes: BTreeSet<&str> = [
+            ("opaque_export_refused", storage["opaque"].as_u64().unwrap()),
+            ("entry_export_failed", storage["failed"].as_u64().unwrap()),
+        ]
+        .into_iter()
+        .filter_map(|(code, count)| (count != 0).then_some(code))
+        .collect();
+        let actual_error_codes: BTreeSet<&str> = report["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|error| error["code"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            actual_error_codes, expected_error_codes,
+            "{build}: strict export errors"
+        );
+        check(
+            &format!("{build}/export/storage"),
+            problems,
+            known(&expected["storage"]),
+        );
+
+        let reference = read_tree(&native);
+        let actual = read_tree(&output);
+        assert_eq!(reference.len(), variant["files"].as_array().unwrap().len());
+        let mut differences = BTreeMap::new();
+        for (path, content) in &reference {
+            match actual.get(path) {
+                Some(actual) if actual == content => (),
+                Some(actual) => {
+                    differences.insert(path.clone(), sha256_hex(actual));
+                }
+                None => {
+                    differences.insert(path.clone(), "missing".to_owned());
+                }
+            }
+        }
+        for path in actual.keys().filter(|path| !reference.contains_key(*path)) {
+            differences.insert(path.clone(), "extra".to_owned());
+        }
+        let mut allowed = known(&expected["missing"]);
+        allowed.extend(known(&expected["different"][version]));
+        println!(
+            "{build}/export: {}/{} files exact",
+            reference.len()
+                - differences
+                    .keys()
+                    .filter(|p| reference.contains_key(*p))
+                    .count(),
+            reference.len()
+        );
+        check(&format!("{build}/export/files"), differences, allowed);
+    }
+    assert!(
+        failures.is_empty(),
+        "extension coverage regressed:\n{}",
+        failures.join("\n")
     );
 }
 

@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 use coverage_compare::{
     DUMP_INFO, Exported, Verdict, compare, compose, coverage_sets, export_result, sha256_hex,
 };
-pub(crate) use coverage_compare::{TempDirectory, cf_export, read_tree};
+pub(crate) use coverage_compare::{TempDirectory, cf_export, decode_base64, read_tree};
 
 #[test]
 fn stored_role_right_order_matches_complete_native_rights() {
@@ -666,30 +666,6 @@ fn period_field_storage_validation_bounds_nested_records() {
             .to_string()
             .contains("nesting")
     );
-}
-
-pub(crate) fn decode_base64(source: &[u8]) -> Vec<u8> {
-    let mut output = Vec::new();
-    let (mut buffer, mut bits) = (0_u32, 0_u8);
-    for &byte in source {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\r' | b'\n' | b' ' => continue,
-            _ => panic!("invalid Base64 byte 0x{byte:02x}"),
-        };
-        buffer = (buffer << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            output.push(((buffer >> bits) & 0xff) as u8);
-            buffer &= (1_u32 << bits) - 1;
-        }
-    }
-    output
 }
 
 fn inputs_digest(set: &Path) -> String {

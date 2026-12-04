@@ -1,5 +1,20 @@
 {
   "xml-cf-xml": {
+    "8.3.27.2214/extensions/combined-real-world": {
+      "gaps": {
+        "CovCombined": "#577: refused: Catalogs/Cov_ExternalRefs.xml"
+      }
+    },
+    "8.5.1.1150/extensions/combined-real-world": {
+      "gaps": {
+        "CovCombined": "#577: refused: Catalogs/Cov_ExternalRefs.xml"
+      }
+    },
+    "8.5.1.1529/extensions/combined-real-world": {
+      "gaps": {
+        "CovCombined": "#577: refused: Catalogs/Cov_ExternalRefs.xml"
+      }
+    },
     "8.5.1.1150/combined": {
       "gaps": {
         "CommonTemplates/CovCompositionStandardPictures": "#618: CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml differs"
