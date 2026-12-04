@@ -19,6 +19,11 @@ pub mod root;
 pub(crate) mod base_context;
 pub(crate) mod build;
 
+// The extension exporter owns process-global model settings. In-process
+// tests in different root modules must not run it concurrently.
+#[cfg(test)]
+pub(crate) static TEST_EXPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use std::path::Path;
 
 use anyhow::Result;

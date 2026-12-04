@@ -605,6 +605,7 @@ mod tests {
 
     #[test]
     fn first_install_package_uses_strict_compiler_but_does_not_authorize_publication() {
+        let _serial = super::super::TEST_EXPORT_LOCK.lock().unwrap();
         use crate::mssql_platform_profile::MssqlNativePlatformProfile;
         let root = source_fixture();
         let verified = super::super::first_install_package::compile_source(
@@ -640,6 +641,7 @@ mod tests {
     }
     #[test]
     fn empty_native_extension_compiles_from_sources_without_base_rows() {
+        let _serial = super::super::TEST_EXPORT_LOCK.lock().unwrap();
         let root = source_fixture();
         let compilation = patch(&root.0, InfobaseConfigSourceVersion::V2_21).unwrap();
         assert_eq!(
@@ -664,6 +666,7 @@ mod tests {
     }
     #[test]
     fn unknown_controlled_property_is_refused_instead_of_dropped() {
+        let _serial = super::super::TEST_EXPORT_LOCK.lock().unwrap();
         let root = source_fixture();
         let path = root.0.join("Languages/Русский.xml");
         let xml = std::fs::read_to_string(&path).unwrap().replace(

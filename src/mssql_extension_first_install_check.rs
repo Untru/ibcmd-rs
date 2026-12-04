@@ -258,6 +258,7 @@ mod tests {
 
     #[test]
     fn first_install_check_strict_source_never_certifies_publication() {
+        let _serial = crate::extension::TEST_EXPORT_LOCK.lock().unwrap();
         let source = SourceScratch(
             std::env::temp_dir().join(format!("ibcmd-first-install-check-{}", Uuid::new_v4())),
         );
