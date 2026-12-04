@@ -18,6 +18,8 @@ use anyhow::{Context, Result, anyhow, ensure};
 #[path = "registers_export.rs"]
 pub(crate) mod export;
 pub use export::matches_native_information_register_projection;
+#[path = "registers_owned_forms.rs"]
+pub mod owned_forms;
 #[path = "registers_parts.rs"]
 pub mod parts;
 

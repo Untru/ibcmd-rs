@@ -582,12 +582,33 @@ pub(super) fn verify(
             .transpose()?;
         let information_register = (candidate.kind == super::information_registers::KIND)
             .then(|| {
+                let forms = ibcmd_metadata_model::metadata_model::registers::owned_forms::members(
+                    &candidate.kind,
+                    &candidate.tree,
+                )?
+                .forms;
+                let declared = owned
+                    .iter()
+                    .filter(|child| {
+                        child.owner == header.uuid
+                            && child.kind == ibcmd_restructure::service_cache::FORM_KIND
+                    })
+                    .collect::<Vec<_>>();
+                ensure!(
+                    declared.iter().all(|child| child.class == forms.class)
+                        && declared
+                            .iter()
+                            .map(|child| child.id.as_str())
+                            .eq(forms.identities.iter().map(String::as_str)),
+                    "information register Form graph differs from exact declared class"
+                );
                 super::information_registers::decode(
                     &candidate.xml,
                     header.clone(),
                     object_names(&candidate.kind, &candidate.tree)?,
                     &compiler,
                     &candidate.path,
+                    &forms.identities,
                 )
             })
             .transpose()?;

@@ -4,7 +4,8 @@ use ibcmd_metadata_model::metadata_model::{
     DescriptorContext, ObjectXml,
     common::{CommonCommand, Header, Localized, validate_registry_identity},
     export::ObjectNames,
-    types::type_pattern,
+    registers::owned_forms as register_forms,
+    types::{object_uuid, type_pattern},
     xml::MetadataXml,
     xml_names::is_ncname,
 };
@@ -14,7 +15,7 @@ use ibcmd_restructure::{
         DbSchema, FieldEntry, InformationRegisterRelations, PhysicalTable, TableView,
         information_register_entries, information_register_layout as l, physical_tables,
     },
-    service_cache::{DOCUMENT_KIND, TYPE_SET_ORDER},
+    service_cache::{DOCUMENT_KIND, FORM_KIND, TYPE_SET_ORDER},
 };
 use std::{collections::BTreeSet, path::Path};
 use uuid::Uuid;
@@ -92,6 +93,7 @@ pub(super) fn decode(
     names: ObjectNames,
     compiler: &DescriptorContext,
     path: &Path,
+    form_ids: &[String],
 ) -> Result<InformationRegister> {
     ensure!(
         names.uuid == header.uuid && names.type_definition.is_none(),
@@ -116,17 +118,10 @@ pub(super) fn decode(
         !periodic || !subordinate,
         "unmeasured periodical recorder register"
     );
-    for prop in [
-        "DefaultRecordForm",
-        "DefaultListForm",
-        "AuxiliaryRecordForm",
-        "AuxiliaryListForm",
-    ] {
-        ensure!(
-            props.child_text(prop).is_some_and(str::is_empty),
-            "information register form references require their own service contract"
-        );
-    }
+    ensure!(
+        register_forms::references_empty(KIND, props)?,
+        "information register form references require their own service contract"
+    );
     ensure!(
         props.child_text("DataHistory") == Some(l::NO_DATA_HISTORY),
         "information register data-history relations are not implemented"
@@ -173,8 +168,27 @@ pub(super) fn decode(
     let mut members = Vec::new();
     let mut commands = Vec::new();
     let mut unique_names = BTreeSet::new();
+    let mut forms = Vec::new();
     if let Some(children) = object.child("ChildObjects") {
         for child in &children.children {
+            if child.name == FORM_KIND {
+                ensure!(
+                    child.children.is_empty()
+                        && child.attrs.is_empty()
+                        && !child.text.trim().is_empty(),
+                    "invalid separate information register Form declaration"
+                );
+                forms.push(object_uuid(
+                    &format!(
+                        "{KIND}.{}.{}.{name}",
+                        header.name,
+                        FORM_KIND,
+                        name = child.text.trim()
+                    ),
+                    compiler,
+                )?);
+                continue;
+            }
             let p = child
                 .child("Properties")
                 .context("information register member properties")?;
@@ -238,6 +252,10 @@ pub(super) fn decode(
             });
         }
     }
+    ensure!(
+        forms == form_ids,
+        "information register Form declarations differ from the separately bound cohort"
+    );
     ensure!(
         members.len() + commands.len() == names.children.len(),
         "unrepresented information register children"
@@ -345,6 +363,7 @@ impl InformationRegister {
         &self,
         classes: &mut Vec<String>,
         configuration: &str,
+        owned: &super::owned_forms::InitialOwnedForms,
     ) -> Result<Vec<NewRecord>> {
         let mut records = vec![NewRecord {
             uuid: self.header.uuid.clone(),
@@ -374,6 +393,7 @@ impl InformationRegister {
                 });
             }
         }
+        records.extend(owned.records_for_parent(&self.header.uuid, classes)?);
         for child in &self.commands {
             records.push(NewRecord {
                 uuid: child.header.uuid.clone(),

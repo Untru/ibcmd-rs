@@ -131,3 +131,15 @@ type/pattern/content caches, virtual allocation and retained physical
 relations are unaffected by unreferenced Form lifecycle. Its DefaultForm
 and AuxiliaryForm role wire values must be established independently;
 the initial filter service's existing nil-reference contract remains.
+
+### Specialized InformationRegister owner
+
+Keep the six direct stored group classes of the register's specialized
+descriptor separate from its semantic registry order. Existing generated
+record/type services and physical dimension/resource/attribute relations
+remain owned by the typed register planner. The Form cohort is bound
+separately and admitted at the semantic position between inline members
+and later Template/Command children. Retained Form-only edits project out
+only the exact declared Form group; bind every unchanged inline sibling
+identity and count before touching registry entries. Unmeasured record/
+list Form role wire facts remain the explicit prior nil-reference scope.

@@ -623,7 +623,7 @@ pub fn plan_with_clock(
                             register.header.uuid == object,
                             "information register identity differs from staged owner"
                         );
-                        records.extend(register.records(&mut classes, &uuid)?);
+                        records.extend(register.records(&mut classes, &uuid, &owned)?);
                         owned_command_owners.extend(register.commands.iter().cloned());
                         information_registers.push(register);
                         continue;

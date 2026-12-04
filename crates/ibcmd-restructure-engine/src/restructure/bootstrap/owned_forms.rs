@@ -11,7 +11,7 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    descriptor::{OwnedFormEnvelope, OwnedForms, owned_forms},
+    descriptor::{OwnedFormEnvelope, OwnedForms},
 };
 
 use crate::{
@@ -54,7 +54,8 @@ impl InitialOwnedForms {
             ensure!(ibcmd_metadata_model::metadata_model::simple::settings_storage_form_references_empty(tree)?, "unmeasured SettingsStorage Form roles");
         } else if kind == ibcmd_metadata_model::metadata_model::simple::FILTER_CRITERION_KIND {
             ensure!(ibcmd_metadata_model::metadata_model::simple::filter_criterion_form_references_empty(tree)?, "unmeasured FilterCriterion Form roles");
-        } else if !collection.identities.is_empty()
+        } else if !ibcmd_metadata_model::metadata_model::registers::owned_forms::supported(kind)
+            && !collection.identities.is_empty()
             && !super::existing_owned_forms::form_reference_roles_supported(kind)
         {
             let facts = ObjectFacts::parse(kind, tree)?;
@@ -209,7 +210,7 @@ impl InitialOwnedForms {
         owner: &str,
         tree: &ibcmd_restructure::brace::Brace,
     ) -> Result<OwnedForms> {
-        let declared = owned_forms(kind, tree)?;
+        let declared = super::existing_owned_forms::owned_form_members(kind, tree)?;
         let accounted = self
             .forms
             .iter()

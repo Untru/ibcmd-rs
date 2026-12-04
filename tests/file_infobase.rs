@@ -6287,6 +6287,14 @@ fn existing_file_owned_filter_criterion_managed_forms_on_both_exact_profiles() {
     );
 }
 
+#[test]
+fn existing_file_owned_information_register_managed_forms_on_both_exact_profiles() {
+    existing_file_specialty_nil_form_owners(
+        &[("InformationRegisters", "InformationRegister", "CovTemplate")],
+        &[],
+    );
+}
+
 fn existing_file_specialty_nil_form_owners(
     families: &[(&str, &str, &str)],
     companions: &[(&str, &str, &str)],
@@ -6397,6 +6405,35 @@ fn existing_file_specialty_nil_form_owners(
         ok(&run("export", Some(&baseline)));
         plain = files(&baseline);
         plain.remove("ConfigDumpInfo.xml");
+        if families
+            .iter()
+            .any(|(_, kind, _)| *kind == "InformationRegister")
+        {
+            use ibcmd_filedb::{Cell, FieldKind, Mutation, open_for_write};
+            let db = FileDb::open(&base).unwrap();
+            let tables = db
+                .tables()
+                .filter(|table| table.name.to_ascii_lowercase().starts_with("_inforg"))
+                .map(|table| (table.name.clone(), table.fields.clone()))
+                .collect::<Vec<_>>();
+            let [(table, fields)] = tables.as_slice() else {
+                panic!("one independent non-periodic InformationRegister table expected")
+            };
+            let [field] = fields.as_slice() else {
+                panic!("one string dimension expected")
+            };
+            assert!(
+                matches!(field.kind, FieldKind::FixedString | FieldKind::VarString)
+                    && !field.nullable
+            );
+            drop(db);
+            let rows = vec![vec![Cell::String("KeepRow".into())]];
+            let held = open_for_write(&base).unwrap();
+            let snapshot = held.snapshot().unwrap();
+            held.mutate_at_snapshot(&snapshot, &[Mutation::Rows { table, rows: &rows }])
+                .unwrap();
+            assert_eq!(FileDb::open(&base).unwrap().rows(table).unwrap(), rows);
+        }
         let nonservice = physical(&base);
         let names = cache(&base, DB_NAMES);
         let services = |base: &Path| {
@@ -6423,15 +6460,19 @@ fn existing_file_specialty_nil_form_owners(
             let descriptor = format!("{folder}/{owner}/Forms/{form}.xml");
             let form_body = format!("{folder}/{owner}/Forms/{form}/Ext/Form.xml");
             let xml = String::from_utf8(plain[&parent].clone()).unwrap();
-            assert!(xml.contains("<ChildObjects/>"));
-            added.insert(
-                parent,
+            let changed = if xml.contains("<ChildObjects/>") {
                 xml.replace(
                     "<ChildObjects/>",
                     &format!("<ChildObjects>\r\n\t\t\t<Form>{form}</Form>\r\n\t\t</ChildObjects>"),
                 )
-                .into_bytes(),
-            );
+            } else {
+                assert!(xml.contains("\t\t</ChildObjects>"));
+                xml.replace(
+                    "\t\t</ChildObjects>",
+                    &format!("\t\t\t<Form>{form}</Form>\r\n\t\t</ChildObjects>"),
+                )
+            };
+            added.insert(parent, changed.into_bytes());
             added.insert(
                 descriptor.clone(),
                 donor

@@ -11,7 +11,7 @@ use ibcmd_metadata_model::metadata_model::{
     },
     export::object_names,
     objects::{matches_native_task_projection, task_reserved_uuids},
-    registers::{journal_owned_forms, journal_without_owned_forms},
+    registers::{journal_owned_forms, journal_without_owned_forms, owned_forms as register_forms},
     root::export::{
         UnsignedConfigurationFooter, configuration_descriptor_footer, unsigned_configuration_footer,
     },
@@ -122,6 +122,7 @@ impl ExistingOwnedFormsProjection {
 pub fn owned_form_owner_supported(kind: &str) -> bool {
     kind == JOURNAL
         || specialized_form_owner(kind)
+        || register_forms::supported(kind)
         || layout(kind).is_some_and(|schema| {
             schema
                 .collections
@@ -134,6 +135,7 @@ pub(super) fn form_reference_roles_supported(kind: &str) -> bool {
     owned_form_owner_supported(kind)
         && !matches!(kind, BUSINESS_PROCESS | TASK | JOURNAL)
         && !specialized_form_owner(kind)
+        && !register_forms::supported(kind)
 }
 
 /// Exact declaring parent collection of the supported owner families; the
@@ -145,6 +147,8 @@ pub fn owned_form_members(kind: &str, row: &Brace) -> Result<OwnedForms> {
         Ok(settings_storage_owned_members(row)?.forms)
     } else if kind == FILTER_CRITERION_KIND {
         Ok(filter_criterion_owned_members(row)?.forms)
+    } else if register_forms::supported(kind) {
+        Ok(register_forms::members(kind, row)?.forms)
     } else {
         owned_forms(kind, row)
     }
@@ -210,6 +214,14 @@ fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
             filter_criterion_without_owned_forms(before)?
                 == filter_criterion_without_owned_forms(after)?,
             "owned FilterCriterion Form transition changes an unrelated owner property or collection"
+        );
+        return Ok(());
+    }
+    if register_forms::supported(kind) {
+        ensure!(
+            register_forms::without_forms(kind, before)?
+                == register_forms::without_forms(kind, after)?,
+            "owned register Form transition changes an unrelated owner property or collection"
         );
         return Ok(());
     }
@@ -382,6 +394,56 @@ fn parent_members(
     tree: &Brace,
     forms: &OwnedForms,
 ) -> Result<Vec<RootMember>> {
+    if register_forms::supported(kind) {
+        let names = object_names(kind, tree)?;
+        let declared = register_forms::members(kind, tree)?;
+        ensure!(
+            names.uuid == owner
+                && declared.forms.class == forms.class
+                && declared.forms.identities == forms.identities,
+            "register Form direct member census differs"
+        );
+        let mut records = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut inline_count = 0;
+        for group in declared.direct {
+            let ids = if let Some(ids) = group.identities {
+                ids
+            } else {
+                let prefix = format!("{}.{}.", names.full_name, group.kind);
+                let ids = names
+                    .children
+                    .iter()
+                    .filter(|(path, _)| {
+                        path.strip_prefix(&prefix)
+                            .is_some_and(|short| !short.is_empty() && !short.contains('.'))
+                    })
+                    .map(|(_, uuid)| uuid.clone())
+                    .collect::<Vec<_>>();
+                inline_count += ids.len();
+                ids
+            };
+            ensure!(
+                ids.len() == group.count,
+                "register direct member class/count differs"
+            );
+            for uuid in ids {
+                ensure!(
+                    seen.insert(uuid.clone()),
+                    "duplicate register direct member identity"
+                );
+                records.push(RootMember {
+                    uuid,
+                    class: group.class.to_owned(),
+                });
+            }
+        }
+        ensure!(
+            inline_count == names.children.len(),
+            "unrepresented register inline child identity"
+        );
+        return Ok(records);
+    }
     if kind == FILTER_CRITERION_KIND {
         let names = object_names(kind, tree)?;
         let declared = filter_criterion_owned_members(tree)?;
@@ -835,7 +897,21 @@ pub fn project_existing_owned_forms(
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            let (old_roles, new_roles) = if kind == JOURNAL || specialized_form_owner(kind) {
+            let (old_roles, new_roles) = if register_forms::supported(kind) {
+                for graph in [&old_graph, &new_graph] {
+                    let (_, xml) = graph.descriptor(owner)?;
+                    let document = MetadataXml::parse(xml)?;
+                    let props = document
+                        .object()?
+                        .child("Properties")
+                        .context("register Form owner properties missing")?;
+                    ensure!(
+                        register_forms::references_empty(kind, props)?,
+                        "unmeasured register Form roles"
+                    );
+                }
+                (BTreeMap::new(), BTreeMap::new())
+            } else if kind == JOURNAL || specialized_form_owner(kind) {
                 (BTreeMap::new(), BTreeMap::new())
             } else {
                 let old_facts = ObjectFacts::parse(kind, &old_tree)?;
