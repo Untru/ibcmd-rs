@@ -578,7 +578,7 @@ pub(super) fn candidate_scope(
             .collect())
     };
     if option_order(&tree)? != option_order(&next_tree)? {
-        return Ok(true);
+        return Ok(RegistryCandidate::Optional);
     }
     let next = crate::metadata_model::export::names::root_kinds(&next_tree);
     let membership = kinds
