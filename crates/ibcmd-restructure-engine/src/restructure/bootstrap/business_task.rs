@@ -272,7 +272,10 @@ pub(super) fn decode(
                 // resource descriptors; they do not allocate a runtime field.
                 continue;
             }
-            if child.name == l::FORM_KIND && kind == Kind::Task {
+            if child.name == l::FORM_KIND {
+                // The separately stored managed Form census was already
+                // bound through the exact declaring parent/class before
+                // this owner projection. It creates no application field.
                 continue;
             }
             ensure!(

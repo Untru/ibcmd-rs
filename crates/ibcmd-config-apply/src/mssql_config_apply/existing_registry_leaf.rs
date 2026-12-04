@@ -3537,6 +3537,22 @@ mod tests {
         nonpersistent: bool,
         process_task: bool,
     ) -> BTreeMap<String, Vec<u8>> {
+        owned_form_stage_for_selected_process_owner(
+            profile,
+            state,
+            nonpersistent,
+            process_task,
+            "Task",
+        )
+    }
+
+    fn owned_form_stage_for_selected_process_owner(
+        profile: BootstrapProfile,
+        state: usize,
+        nonpersistent: bool,
+        process_task: bool,
+        selected_process_owner: &str,
+    ) -> BTreeMap<String, Vec<u8>> {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -3603,7 +3619,7 @@ mod tests {
         for (i, (folder, family, owner_name)) in owners.into_iter().enumerate() {
             let path = format!("{folder}/{owner_name}.xml");
             let mut owner = fs::read_to_string(public.join(&path)).unwrap();
-            if state != 0 && (!process_task || family == "Task") {
+            if state != 0 && (!process_task || family == selected_process_owner) {
                 let id =
                     uuid::Uuid::from_u128(0x817a_f100_0000_4000_8000_0000_0000_0000 + i as u128)
                         .to_string();
@@ -3750,6 +3766,126 @@ mod tests {
         exercise_owned_managed_form(|profile, state| {
             owned_form_stage_for_cohort(profile, state, false, true)
         });
+    }
+
+    #[test]
+    fn owned_businessprocess_managed_form_binds_initial_and_existing_sql_plans() {
+        exercise_owned_managed_form(|profile, state| {
+            owned_form_stage_for_selected_process_owner(
+                profile,
+                state,
+                false,
+                true,
+                "BusinessProcess",
+            )
+        });
+    }
+
+    #[test]
+    fn owned_businessprocess_managed_form_refuses_unmeasured_roles_and_task_identity_alias() {
+        use ibcmd_restructure::{
+            brace::{Brace, parse_row_strict, serialize_row},
+            schema::business_task_layout::TASK_RESERVED_UUID_SLOTS,
+            service_cache::rows::SYNONYMS,
+        };
+        use ibcmd_restructure_engine::restructure::{
+            bootstrap::{ExistingOwnedFormsInput, project_existing_owned_forms},
+            caches::slots::{RecordMap, owner_record},
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = owned_form_stage_for_selected_process_owner(
+                profile,
+                0,
+                false,
+                true,
+                "BusinessProcess",
+            );
+            let after = owned_form_stage_for_selected_process_owner(
+                profile,
+                1,
+                false,
+                true,
+                "BusinessProcess",
+            );
+            let source = first_packed(profile, before.clone());
+            let service = |name| {
+                logical_stored_row("Params", &source.params, name)
+                    .unwrap()
+                    .unwrap()
+            };
+            let (registry, help, synonyms) =
+                (service(REGISTRY), service(HELP_PROPS), service(SYNONYMS));
+            let project = |old: &BTreeMap<String, Vec<u8>>, next: &BTreeMap<String, Vec<u8>>| {
+                project_existing_owned_forms(&ExistingOwnedFormsInput {
+                    before: old,
+                    effective: next,
+                    registry: &registry,
+                    help_props: &help,
+                    synonyms: &synonyms,
+                    profile,
+                })
+            };
+            assert!(project(&before, &after).is_ok());
+            let config = parse_root_plain(&inflate_complete_row(&after["root"]).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let root = crate::metadata_model::root::export::configuration_service_facts(
+                &parse_row_strict(&inflate_complete_row(&after[&config]).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let process = &root
+                .children
+                .iter()
+                .find(|(kind, _)| kind == "BusinessProcess")
+                .unwrap()
+                .1[0];
+            let task = &root
+                .children
+                .iter()
+                .find(|(kind, _)| kind == "Task")
+                .unwrap()
+                .1[0];
+            let form = uuid::Uuid::from_u128(0x817a_f100_0000_4000_8000_0000_0000_0000).to_string();
+            let mutate =
+                |source: &BTreeMap<String, Vec<u8>>, id: &str, slot: usize, value: Brace| {
+                    let mut result = source.clone();
+                    let mut tree =
+                        parse_row_strict(&inflate_complete_row(&source[id]).unwrap()).unwrap();
+                    let [_, owner, ..] = tree.as_list_mut().unwrap().as_mut_slice() else {
+                        panic!("owner envelope")
+                    };
+                    owner.as_list_mut().unwrap()[slot] = value;
+                    result.insert(id.into(), deflate(&serialize_row(&tree)).unwrap());
+                    result
+                };
+            let tree = parse_row_strict(&inflate_complete_row(&after[process]).unwrap()).unwrap();
+            let (_, tag) = owner_record(&tree).unwrap();
+            let slot = RecordMap::new("BusinessProcess", tag).unwrap().names["DefaultObjectForm"];
+            assert!(
+                project(
+                    &before,
+                    &mutate(&after, process, slot, Brace::atom(form.clone()))
+                )
+                .is_err()
+            );
+            let slot = TASK_RESERVED_UUID_SLOTS[0];
+            let alias = Brace::atom(form.clone());
+            assert!(
+                project(
+                    &mutate(&before, task, slot, alias.clone()),
+                    &mutate(&after, task, slot, alias)
+                )
+                .is_err()
+            );
+            let mut versioned = after.clone();
+            let mut tree = parse_row_strict(&inflate_complete_row(&after[&form]).unwrap()).unwrap();
+            let [_, payload, ..] = tree.as_list_mut().unwrap().as_mut_slice() else {
+                panic!("Form envelope")
+            };
+            *payload = Brace::List(vec![Brace::num(0), payload.clone()]);
+            versioned.insert(form, deflate(&serialize_row(&tree)).unwrap());
+            assert!(project(&before, &versioned).is_err());
+        }
     }
 
     fn journal_form_stage(profile: BootstrapProfile, state: usize) -> BTreeMap<String, Vec<u8>> {

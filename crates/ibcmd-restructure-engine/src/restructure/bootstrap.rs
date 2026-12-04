@@ -684,13 +684,7 @@ pub fn plan_with_clock(
                             "process/task identity differs from staged owner"
                         );
                         records.extend(owner.records(&mut classes, &uuid)?);
-                        if owner.is_task() {
-                            records.extend(owned.records(
-                                &object,
-                                ibcmd_restructure::schema::business_task_layout::TASK_FORM_CLASS,
-                                &mut classes,
-                            )?);
-                        }
+                        records.extend(owned.records_for_parent(&object, &mut classes)?);
                         records.extend(physical_templates.records(&object, &mut classes)?);
                         business_task_owners.push(owner);
                         continue;

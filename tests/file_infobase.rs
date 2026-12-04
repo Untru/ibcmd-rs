@@ -5231,6 +5231,15 @@ fn existing_file_owned_unreferenced_task_form_preserves_reserved_uuids() {
 
 #[test]
 fn existing_file_owned_unreferenced_journal_managed_forms_on_both_exact_profiles() {
+    existing_file_owned_unreferenced_parent_forms(true);
+}
+
+#[test]
+fn existing_file_owned_unreferenced_businessprocess_managed_forms_on_both_exact_profiles() {
+    existing_file_owned_unreferenced_parent_forms(false);
+}
+
+fn existing_file_owned_unreferenced_parent_forms(journal: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{
         configuration_service::inflate_complete_row,
@@ -5278,38 +5287,73 @@ fn existing_file_owned_unreferenced_journal_managed_forms_on_both_exact_profiles
         }
     };
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-    for (profile, fixture, owner, form, navigation) in [
-        (
-            "8.3.27.2214",
-            "empty-xml-8.3.27",
-            "CovTemplate",
-            "OwnJournalForm",
-            false,
-        ),
-        (
-            "8.5.1.1529",
-            "empty-xml-8.5.1",
-            "CovNavigationJournal",
-            "ListForm",
-            true,
-        ),
+    for (profile, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
     ] {
-        let dir = scratch("existing-owned-journal-form");
+        let navigation = journal && profile == "8.5.1.1529";
+        let (folder, kind, owner, form, other_folder, other_kind, other) = if navigation {
+            (
+                "DocumentJournals",
+                "DocumentJournal",
+                "CovNavigationJournal",
+                "ListForm",
+                "Documents",
+                "Document",
+                "CovRecorder",
+            )
+        } else if journal {
+            (
+                "DocumentJournals",
+                "DocumentJournal",
+                "CovTemplate",
+                "OwnJournalForm",
+                "Documents",
+                "Document",
+                "CovRecorder",
+            )
+        } else {
+            (
+                "BusinessProcesses",
+                "BusinessProcess",
+                "CovTemplate",
+                "OwnProcessForm",
+                "Tasks",
+                "Task",
+                "CovTask",
+            )
+        };
+        let dir = scratch("existing-unreferenced-parent-form");
         let base = dir.join("base");
         let public = repo
             .join("tests/fixtures/1c-fixtures/coverage")
             .join(profile)
             .join("combined/native");
-        let owner_path = format!("DocumentJournals/{owner}.xml");
-        let descriptor = format!("DocumentJournals/{owner}/Forms/{form}.xml");
-        let body = format!("DocumentJournals/{owner}/Forms/{form}/Ext/Form.xml");
+        let owner_path = format!("{folder}/{owner}.xml");
+        let descriptor = format!("{folder}/{owner}/Forms/{form}.xml");
+        let body = format!("{folder}/{owner}/Forms/{form}/Ext/Form.xml");
         let mut plain = files(&fixtures().join(fixture));
         plain.remove("ConfigDumpInfo.xml");
-        let root=String::from_utf8(plain["Configuration.xml"].clone()).unwrap().replace("\t\t</ChildObjects>",&format!("\t\t\t<Document>CovRecorder</Document>\r\n\t\t\t<DocumentJournal>{owner}</DocumentJournal>\r\n\t\t</ChildObjects>"));
+        let declarations = if journal {
+            format!(
+                "\t\t\t<{other_kind}>{other}</{other_kind}>\r\n\t\t\t<{kind}>{owner}</{kind}>\r\n"
+            )
+        } else {
+            format!(
+                "\t\t\t<{kind}>{owner}</{kind}>\r\n\t\t\t<{other_kind}>{other}</{other_kind}>\r\n"
+            )
+        };
+        let root = String::from_utf8(plain["Configuration.xml"].clone())
+            .unwrap()
+            .replace(
+                "\t\t</ChildObjects>",
+                &(declarations + "\t\t</ChildObjects>"),
+            );
         plain.insert("Configuration.xml".into(), root.into_bytes());
+        let other_path = format!("{other_folder}/{other}.xml");
         plain.insert(
-            "Documents/CovRecorder.xml".into(),
-            fs::read(public.join("Documents/CovRecorder.xml")).unwrap(),
+            other_path.clone(),
+            fs::read(public.join(other_path)).unwrap(),
         );
         let mut owner_xml = fs::read_to_string(public.join(&owner_path)).unwrap();
         if navigation {

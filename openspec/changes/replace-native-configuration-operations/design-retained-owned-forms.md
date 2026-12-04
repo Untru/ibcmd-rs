@@ -75,3 +75,16 @@ Require the measured empty DefaultForm/AuxiliaryForm reference contract;
 no new owner role is inferred. The first-publication 8.5 managed navigation
 form is an existing immutable envelope/registry witness. Small generated
 same-owner lifecycle controls exercise both profiles.
+
+### BusinessProcess direct managed form admission
+
+First-publication and existing BusinessProcess Forms use the descriptor
+compiler's existing direct-envelope and declaring collection rule, together
+with the exact closed owner/census validation used by other managed forms.
+The first registry transition inserts that known Form class in the same
+parent-member order as the typed owner model; no runtime relation or
+unmeasured property/role is synthesized. The current initial BusinessProcess
+and Task nil Form-reference contract remains strict. Generated small own
+first-publication and retained lifecycle controls on both profiles provide
+explicit implementation evidence; this is not a fresh independent native
+BusinessProcess Form oracle.

@@ -162,6 +162,26 @@ impl InitialOwnedForms {
             .collect()
     }
 
+    /// A separately planned physical owner whose only separate Form class
+    /// has already been bound from its exact source descriptor (e.g. process
+    /// or task) through `bind_owner`. Never invent a registry class from its
+    /// name or assign a class shared by another family.
+    pub fn records_for_parent(
+        &self,
+        owner: &str,
+        classes: &mut Vec<String>,
+    ) -> Result<Vec<NewRecord>> {
+        let mut forms = self.forms.iter().filter(|form| form.owner == owner);
+        let Some(first) = forms.next() else {
+            return Ok(Vec::new());
+        };
+        ensure!(
+            forms.all(|form| form.class == first.class),
+            "multiple separately declared Form classes for one owner"
+        );
+        self.records(owner, first.class, classes)
+    }
+
     pub fn add_service<'a>(
         &self,
         service: &mut BTreeMap<&'static str, Vec<u8>>,

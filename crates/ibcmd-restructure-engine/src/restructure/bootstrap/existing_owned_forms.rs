@@ -24,7 +24,7 @@ use ibcmd_restructure::{
         Coll, OwnedForms, layout, owned_forms, owner_collections,
         validate_complete_member_collections,
     },
-    schema::business_task_layout::TASK,
+    schema::business_task_layout::{BUSINESS_PROCESS, TASK},
     schema::document_journal_layout::{COLUMN_CLASS as JOURNAL_COLUMN_CLASS, KIND as JOURNAL},
     service_cache::{
         CATALOG_KIND, DOCUMENT_KIND, FORM_KIND, NONPERSISTENT_FORM_REFERENCES,
@@ -114,7 +114,7 @@ impl ExistingOwnedFormsProjection {
 /// actual schema and raw parent, not the display family name of a Form.
 pub fn owned_form_owner_supported(kind: &str) -> bool {
     kind == JOURNAL
-        || ((matches!(kind, CATALOG_KIND | DOCUMENT_KIND | TASK)
+        || ((matches!(kind, CATALOG_KIND | DOCUMENT_KIND | TASK | BUSINESS_PROCESS)
             || super::nonpersistent::admitted(kind))
             && layout(kind).is_some_and(|schema| {
                 schema
@@ -145,7 +145,7 @@ fn form_references(kind: &str) -> &'static [(&'static str, OwnedFormRole)] {
 /// Only schema-owned properties of the exact declaring family may select
 /// the retained Form route; the planner still binds their UUID values.
 pub fn owned_form_reference_property(kind: &str, property: &str) -> bool {
-    !matches!(kind, TASK | JOURNAL)
+    !matches!(kind, TASK | BUSINESS_PROCESS | JOURNAL)
         && (form_references(kind)
             .iter()
             .any(|(name, _)| *name == property)
@@ -213,7 +213,7 @@ fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
 /// in two complete typed descriptor records. Publication still proves the
 /// whole owner, membership, body and service preimages independently.
 pub fn owned_form_reference_changed(kind: &str, before: &Brace, after: &Brace) -> Result<bool> {
-    if matches!(kind, TASK | JOURNAL) {
+    if matches!(kind, TASK | BUSINESS_PROCESS | JOURNAL) {
         return Ok(false);
     }
     let (old, old_tag) = owner_record(before)?;
@@ -301,7 +301,10 @@ fn roles(
         if properties.contains(property)
             && let Some(id) = super::owned_forms::referenced_role(facts, property)?
         {
-            ensure!(facts.kind != TASK, "unmeasured nonnil Task form reference");
+            ensure!(
+                facts.kind != TASK && facts.kind != BUSINESS_PROCESS,
+                "unmeasured nonnil process/task form reference"
+            );
             ensure!(
                 leaves.contains_key(id),
                 "owner form reference is outside its declared Form collection"
@@ -644,7 +647,6 @@ pub fn project_existing_owned_forms(
     let mut old_cache = CacheFacts::default();
     let mut new_cache = CacheFacts::default();
     let mut defined_types = None;
-    let mut selected_task = false;
     for (kind, ids) in old_graph
         .facts
         .children
@@ -687,7 +689,6 @@ pub fn project_existing_owned_forms(
                 "owned Form owner descriptor roundtrip differs"
             );
             owner_delta(kind, &old_tree, &new_tree)?;
-            selected_task |= kind == TASK;
             if changed.remove(owner) {
                 proof.owner_descriptors.insert(owner.clone());
             }
@@ -852,7 +853,15 @@ pub fn project_existing_owned_forms(
         changed.is_empty(),
         "unrelated stored rows changed in owned Form transition: {changed:?}"
     );
-    if selected_task {
+    // An added Form in any other family must not alias a retained Task's
+    // dormant identity. Bind the Task namespace even when that owner was
+    // not selected for a descriptor or body change.
+    if old_graph
+        .facts
+        .children
+        .iter()
+        .any(|(kind, ids)| kind == TASK && !ids.is_empty())
+    {
         ensure!(
             task_reserved_namespace(&old_graph, &old, &old_versions, &original_registry)?
                 == task_reserved_namespace(&new_graph, &new, &new_versions, &registry)?,
