@@ -127,6 +127,11 @@ pub enum S1Operation {
         object: ObjectId,
         value: String,
     },
+    /// A candidate tail resource of an independent information register.
+    AppendRegisterResource {
+        object: ObjectId,
+        resource: String,
+    },
 }
 
 impl S1Operation {
@@ -141,6 +146,7 @@ impl S1Operation {
             Self::AddSectionAttribute { .. } => "add-section-attribute",
             Self::AddObject { .. } => "add-object",
             Self::AppendEnumValue { .. } => "append-enum-value",
+            Self::AppendRegisterResource { .. } => "append-register-resource",
         }
     }
 
@@ -154,7 +160,8 @@ impl S1Operation {
             | Self::AddTabularSection { object, .. }
             | Self::AddSectionAttribute { object, .. }
             | Self::AddObject { object }
-            | Self::AppendEnumValue { object, .. } => object,
+            | Self::AppendEnumValue { object, .. }
+            | Self::AppendRegisterResource { object, .. } => object,
         }
     }
 }
@@ -406,9 +413,6 @@ fn refuse(code: RefusalCode, reason: &Reason, detail: &str) -> Refusal {
 /// The object a reason is on, when it is a top-level catalog or document:
 /// `Catalog._ДемоПартнеры` of kind `Catalog`.
 fn top_level_object(reason: &Reason) -> Option<ObjectId> {
-    if !S1_KINDS.contains(&reason.kind.as_str()) {
-        return None;
-    }
     let name = reason.object.strip_prefix(&format!("{}.", reason.kind))?;
     (!name.is_empty() && !name.contains('.')).then(|| ObjectId {
         kind: reason.kind.clone(),
@@ -479,6 +483,17 @@ fn one(reason: &Reason) -> Taken {
     }
     if reason.kind == "Configuration" {
         return configuration(reason);
+    }
+    if reason.kind == "InformationRegister"
+        && reason.rule == RuleId::ColumnAddedOrDropped
+        && reason.op == Some(ChangeOp::Added)
+        && let Some(object) = top_level_object(reason)
+        && let Some(resource) = labelled_path(reason, &["ChildObjects", "Resource"], 1)
+    {
+        return Taken::Operation(S1Operation::AppendRegisterResource {
+            object,
+            resource: resource.to_owned(),
+        });
     }
     if !S1_KINDS.contains(&reason.kind.as_str()) {
         return Taken::Refused(refuse(
@@ -761,6 +776,43 @@ mod tests {
             vec![seg("ChildObjects", None), seg("Attribute", Some("A"))],
             Some(op),
         )
+    }
+
+    #[test]
+    fn only_top_level_register_resource_additions_are_candidates() {
+        let resource = |object, child, op| {
+            reason(
+                RuleId::ColumnAddedOrDropped,
+                "InformationRegister",
+                object,
+                vec![seg("ChildObjects", None), seg(child, Some("Attempts"))],
+                Some(op),
+            )
+        };
+        let add = resource("InformationRegister.Queue", "Resource", ChangeOp::Added);
+        let class = classify(&verdict(vec![add]));
+        assert!(class.accepted());
+        let [
+            S1Operation::AppendRegisterResource {
+                object,
+                resource: name,
+            },
+        ] = class.operations.as_slice()
+        else {
+            panic!("expected a resource addition");
+        };
+        assert_eq!((object.name.as_str(), name.as_str()), ("Queue", "Attempts"));
+        for refused in [
+            resource("InformationRegister.Queue", "Resource", ChangeOp::Removed),
+            resource("InformationRegister.Queue", "Dimension", ChangeOp::Added),
+            resource(
+                "InformationRegister.Queue.Form.List",
+                "Resource",
+                ChangeOp::Added,
+            ),
+        ] {
+            assert!(!classify(&verdict(vec![refused])).accepted());
+        }
     }
 
     #[test]

@@ -189,6 +189,10 @@ impl Plan {
     /// and `DBNames`. `now` is the T-SQL expression of the timestamp the `Params` rows get (the apply's
     /// `@now`). It does not touch `Config`, `ConfigSave` and the derived caches ([`Plan::caches`]).
     pub fn phase_sql(&self, now: &str) -> Result<String> {
+        self.phase_sql_with_ddl(now, "")
+    }
+
+    pub(super) fn phase_sql_with_ddl(&self, now: &str, ddl: &str) -> Result<String> {
         if self.method == Method::AlterAdd {
             bail!("the alter method is a research switch of the command, not of the apply");
         }
@@ -337,6 +341,7 @@ impl Plan {
             }
         }
 
+        sql.push_str(ddl);
         writeln!(sql, "-- restructure: publication").unwrap();
         writeln!(
             sql,

@@ -37,6 +37,7 @@ pub mod names;
 pub mod object;
 pub mod plan;
 pub mod reader;
+pub mod register_resource;
 pub mod registry;
 pub mod schema;
 pub mod script;

@@ -641,6 +641,7 @@ fn with_extensions(adopted: &[(&str, &str)]) -> crate::restructure::plan::Inputs
                     name: (*name).to_owned(),
                     extends: None,
                     enum_aliases: None,
+                    register_aliases: None,
                 },
             })
             .collect(),

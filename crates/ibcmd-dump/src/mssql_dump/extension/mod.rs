@@ -1108,6 +1108,7 @@ pub fn adopted_objects(image: &StorageImage) -> Result<Vec<AdoptedObject>> {
             name,
             extends: first.extended_object.clone(),
             enum_aliases: enum_aliases(&normalized, first),
+            register_aliases: register_aliases(&normalized, first),
         });
     }
     Ok(objects)
@@ -1161,6 +1162,81 @@ fn enum_aliases(
             })
         })
         .collect()
+}
+
+/// An adopted register can override forms and its manager module while every
+/// storage member remains a borrowed value with a type recorded for checking.
+fn register_aliases(
+    row: &NormalizedDescriptor,
+    owner: &AdoptedHeader,
+) -> Option<Vec<ibcmd_restructure::descriptor::RegisterAlias>> {
+    use ibcmd_restructure::descriptor::RegisterAlias;
+    use ibcmd_restructure::descriptor::register::{
+        ATTRIBUTES, DIMENSIONS, InformationRegister, RESOURCES, member_header,
+    };
+    use properties::Meaning;
+    if !row.text.contains(RESOURCES)
+        || !owner.added_values.is_empty()
+        || !owner.properties.iter().all(|(id, state)| {
+            match properties::meaning("InformationRegister", id) {
+                Some(Meaning::ExtendedObject) => true,
+                Some(Meaning::Block("ManagerModule"))
+                | Some(Meaning::PropertyWithState("DefaultRecordForm" | "DefaultListForm")) => {
+                    *state == STATE_EXTENDED
+                }
+                Some(Meaning::Property("WriteMode" | "InformationRegisterPeriodicity")) => {
+                    *state == STATE_RECORDED
+                }
+                _ => false,
+            }
+        })
+    {
+        return None;
+    }
+    let tree = ibcmd_restructure::brace::parse_row(row.text.as_bytes()).ok()?;
+    let register = InformationRegister::parse(&tree)?;
+    // Other cached fields of an adopted object may contain defaults. Only
+    // the recorded periodicity and write mode are active storage properties.
+    if !register.independent_mode() {
+        return None;
+    }
+    [
+        (RESOURCES, register.resources),
+        (DIMENSIONS, register.dimensions),
+        (ATTRIBUTES, register.attributes),
+    ]
+    .into_iter()
+    .flat_map(|(collection, records)| records.iter().map(move |record| (collection, record)))
+    .map(|(collection, record)| {
+        let header = member_header(record)?;
+        let id = header.at(&[1, 2])?.as_atom()?;
+        let name = header.at(&[2])?.as_str()?;
+        let child = row
+            .adopted
+            .iter()
+            .find(|child| child.uuid.eq_ignore_ascii_case(id))?;
+        if !child.added_values.is_empty()
+            || !child.properties.iter().all(|(id, state)| {
+                match properties::meaning("Resource", id) {
+                    Some(Meaning::ExtendedObject) => true,
+                    Some(Meaning::Multi("Type")) => *state == STATE_RECORDED,
+                    _ => false,
+                }
+            })
+        {
+            return None;
+        }
+        Some(RegisterAlias {
+            collection,
+            base_uuid: child
+                .extended_object
+                .as_deref()
+                .unwrap_or(id)
+                .to_ascii_lowercase(),
+            name: name.to_owned(),
+        })
+    })
+    .collect()
 }
 
 /// The quoted name that follows the identity `{1,0,<uuid>}` of a header.

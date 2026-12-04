@@ -41,6 +41,7 @@ use crate::restructure::enumeration::{self, Append};
 use crate::restructure::names::{deflate, inflate};
 use crate::restructure::plan::{Inputs, Plan, PlanOptions, plan};
 use crate::restructure::reader::{ClientSource, read_inputs};
+use crate::restructure::register_resource::{ResourcePlan, ResourceRequest};
 use crate::restructure::registry;
 use crate::restructure::size_guard::{LimitSetting, guard_phase};
 use crate::restructure::storage::EMPTY_GENERATION;
@@ -159,7 +160,7 @@ fn phase_of(plan: &Plan, inputs: &Inputs) -> Result<StructurePhase> {
     })
 }
 
-fn rewrite_enum_cache(
+fn rewrite_phase_cache(
     phase: &mut StructurePhase,
     inputs: &Inputs,
     row: &str,
@@ -208,10 +209,25 @@ fn add_enum_phase(phase: &mut StructurePhase, inputs: &Inputs, appends: &[Append
         phase.objects.push(append.description());
     }
     phase.sql.insert_str(0, &sql);
-    rewrite_enum_cache(phase, inputs, registry::REGISTRY_ROW, true, |stored| {
-        deflate(&enumeration::update_registry(&inflate(stored)?, appends)?)
+    rewrite_registry(phase, inputs, |text| {
+        enumeration::update_registry(text, appends)
     })?;
-    rewrite_enum_cache(phase, inputs, registry::VERSIONS_ROW, false, |stored| {
+    phase.caches.push(format!(
+        "Params.{}: enum values and synonyms",
+        registry::REGISTRY_ROW
+    ));
+    Ok(())
+}
+
+fn rewrite_registry(
+    phase: &mut StructurePhase,
+    inputs: &Inputs,
+    update: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+) -> Result<()> {
+    rewrite_phase_cache(phase, inputs, registry::REGISTRY_ROW, true, |stored| {
+        deflate(&update(&inflate(stored)?)?)
+    })?;
+    rewrite_phase_cache(phase, inputs, registry::VERSIONS_ROW, false, |stored| {
         let bom = [0xef, 0xbb, 0xbf];
         let updated = registry::bump_versions(
             stored.strip_prefix(&bom).unwrap_or(stored),
@@ -222,12 +238,7 @@ fn add_enum_phase(phase: &mut StructurePhase, inputs: &Inputs, appends: &[Append
         } else {
             updated
         })
-    })?;
-    phase.caches.push(format!(
-        "Params.{}: enum values and synonyms",
-        registry::REGISTRY_ROW
-    ));
-    Ok(())
+    })
 }
 
 /// The decision, from what the database said: the conservative verdict, the check's verdict, the plan's
@@ -281,6 +292,7 @@ pub fn decide(
                 | S1Operation::AddTabularSection { .. }
                 | S1Operation::AddSectionAttribute { .. }
                 | S1Operation::AppendEnumValue { .. }
+                | S1Operation::AppendRegisterResource { .. }
         ) {
             unbuilt = true;
             verdict.block(
@@ -333,16 +345,49 @@ pub fn decide(
         Ok(appends) => appends,
         Err(error) => return refuse(verdict, "", format!("{error:#}")),
     };
-    let plan = if classification
-        .operations
+    let register_operations: Vec<_> = classification
+        .by_object()
+        .into_iter()
+        .filter_map(|(owner, operations)| {
+            let resources: BTreeSet<_> = operations
+                .into_iter()
+                .filter_map(|operation| match operation {
+                    S1Operation::AppendRegisterResource { resource, .. } => Some(resource.clone()),
+                    _ => None,
+                })
+                .collect();
+            (!resources.is_empty()).then(|| {
+                (
+                    owner.row.to_ascii_lowercase(),
+                    owner.name.as_str(),
+                    resources,
+                )
+            })
+        })
+        .collect();
+    let register_rows: BTreeSet<_> = register_operations
         .iter()
-        .all(|operation| matches!(operation, S1Operation::AppendEnumValue { .. }))
-    {
+        .map(|(row, _, _)| row.as_str())
+        .collect();
+    let legacy = classification.operations.iter().any(|operation| {
+        !matches!(
+            operation,
+            S1Operation::AppendEnumValue { .. } | S1Operation::AppendRegisterResource { .. }
+        )
+    });
+    if legacy && !register_operations.is_empty() {
+        return refuse(
+            verdict,
+            "",
+            "mixed register and catalog/document restructuring has not been validated".to_owned(),
+        );
+    }
+    let plan = if !legacy {
         if let Some(deleted) = &inputs.staged.deleted {
             match crate::restructure::plan::parse_deleted(deleted).and_then(|rows| {
                 ensure!(
                     rows.is_empty(),
-                    "an enum-only plan cannot consume deleted rows"
+                    "an additive plan cannot consume nonempty deleted rows"
                 );
                 Ok(())
             }) {
@@ -414,7 +459,10 @@ pub fn decide(
     let named_by_check: BTreeMap<String, Names> = classification
         .by_object()
         .into_iter()
-        .filter(|(object, _)| !enum_rows.contains(&object.row.to_ascii_lowercase()))
+        .filter(|(object, _)| {
+            let row = object.row.to_ascii_lowercase();
+            !enum_rows.contains(&row) && !register_rows.contains(row.as_str())
+        })
         .map(|(object, operations)| {
             let names = |wanted: fn(&S1Operation) -> Option<String>| -> BTreeSet<String> {
                 operations.iter().copied().filter_map(wanted).collect()
@@ -504,6 +552,7 @@ pub fn decide(
         let row = blocker.row.to_ascii_lowercase();
         let answered = planned.contains_key(&row)
             || enum_rows.contains(&row)
+            || register_rows.contains(row.as_str())
             || created_files.contains(&row)
             || (blocker.reason == DESCRIPTOR_DIFFERS && !refused_by_the_check.contains(&row))
             || (has_deleted && row == "deleted")
@@ -525,6 +574,25 @@ pub fn decide(
                 ..StructurePhase::default()
             },
         };
+        if !register_operations.is_empty() {
+            let requests: Vec<_> = register_operations
+                .iter()
+                .map(|(owner, name, resources)| ResourceRequest {
+                    owner,
+                    name,
+                    resources,
+                })
+                .collect();
+            let resources = ResourcePlan::build(inputs, options, &requests)?;
+            phase.sql = resources.phase_sql("@now")?;
+            phase.tables.extend(resources.tables().map(str::to_owned));
+            phase.objects.extend(resources.descriptions());
+            rewrite_registry(&mut phase, inputs, |text| resources.update_registry(text))?;
+            phase.caches.push(format!(
+                "Params.{}: information register resources",
+                registry::REGISTRY_ROW
+            ));
+        }
         add_enum_phase(&mut phase, inputs, &appends)?;
         Ok(phase)
     })();

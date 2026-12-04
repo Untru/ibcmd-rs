@@ -443,6 +443,7 @@ mod tests {
                     base_uuid: OLD.into(),
                     name: "Open".into(),
                 }]),
+                register_aliases: None,
             },
         });
         let additions = BTreeSet::from(["Closed".into()]);

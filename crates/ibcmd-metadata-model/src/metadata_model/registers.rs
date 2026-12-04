@@ -83,10 +83,11 @@ const NUMBER_PERIODICITY: &[(&str, i64)] = &[
 // Collection class ids, in the order the rows keep them (sorted).
 const TEMPLATES: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
 
-pub const IR_RESOURCES: &str = "13134202-f60b-11d5-a3c7-0050bae0a776";
-const IR_DIMENSIONS: &str = "13134203-f60b-11d5-a3c7-0050bae0a776";
+pub use ibcmd_restructure::descriptor::register::RESOURCES as IR_RESOURCES;
+use ibcmd_restructure::descriptor::register::{
+    ATTRIBUTES as IR_ATTRIBUTES, DIMENSIONS as IR_DIMENSIONS,
+};
 const IR_FORMS: &str = "13134204-f60b-11d5-a3c7-0050bae0a776";
-const IR_ATTRIBUTES: &str = "a2207540-1400-11d6-a3c7-0050bae0a776";
 const IR_COMMANDS: &str = "b44ba719-945c-445c-8aab-1088fa4df16e";
 
 const ACCUM_COMMANDS: &str = "99f328af-a77f-4572-a2d8-80ed20c81890";

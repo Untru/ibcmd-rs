@@ -1072,6 +1072,8 @@ static ENUM: Layout = Layout {
     ],
 };
 
+pub mod register;
+
 /// The class of the value collection of an enumeration.
 pub const ENUM_VALUE_CLASS: &str = "bee0a08c-07eb-40c0-8544-5c364c171465";
 
@@ -1138,10 +1140,20 @@ pub struct AdoptedObject {
     /// Complete value aliases when an enum adoption contributes no values or value controls of its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enum_aliases: Option<Vec<EnumAlias>>,
+    /// Storage members the extension merely borrows from an information register.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub register_aliases: Option<Vec<RegisterAlias>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct EnumAlias {
+    pub base_uuid: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct RegisterAlias {
+    pub collection: &'static str,
     pub base_uuid: String,
     pub name: String,
 }

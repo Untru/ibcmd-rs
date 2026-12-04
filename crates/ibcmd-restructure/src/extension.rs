@@ -215,12 +215,21 @@ impl SchemaPlan {
     /// DDL/data work for the caller's transaction; metadata publication follows.
     /// Every table uses the measured extension namespace X1.
     pub fn ddl(&self) -> Result<String> {
+        self.ddl_in_namespace("X1", "Extension")
+    }
+
+    /// The same guarded table rebuild for the main configuration's namespace.
+    pub fn main_ddl(&self) -> Result<String> {
+        self.ddl_in_namespace("", "Main configuration")
+    }
+
+    fn ddl_in_namespace(&self, suffix: &str, label: &str) -> Result<String> {
         let mut sql = String::new();
         for table in &self.tables {
-            sql.push_str(&table.preflight());
+            sql.push_str(&table.preflight(suffix, label));
         }
         for table in &self.tables {
-            sql.push_str(&table.ddl()?);
+            sql.push_str(&table.ddl(suffix, label)?);
         }
         Ok(sql)
     }
@@ -306,26 +315,31 @@ fn default_value(column: &Column) -> Result<String> {
 }
 
 impl TablePlan {
-    fn preflight(&self) -> String {
+    fn preflight(&self, suffix: &str, label: &str) -> String {
         let mut sql = String::new();
-        let target = format!("{}X1", self.after.name);
-        let temporary = format!("{}X1NG", self.after.name);
+        let target = format!("{}{suffix}", self.after.name);
+        let temporary = format!("{target}NG");
         if self.before.is_none() {
-            sql.push_str(&format!("IF OBJECT_ID(N'dbo.{target}',N'U') IS NOT NULL OR OBJECT_ID(N'dbo.{temporary}',N'U') IS NOT NULL THROW 57501,N'New extension table already exists',1;\n"));
+            sql.push_str(&format!("IF OBJECT_ID(N'dbo.{target}',N'U') IS NOT NULL OR OBJECT_ID(N'dbo.{temporary}',N'U') IS NOT NULL THROW 57501,N'{label} table already exists',1;\n"));
         } else {
-            sql.push_str(&format!("IF OBJECT_ID(N'dbo.{target}',N'U') IS NULL OR OBJECT_ID(N'dbo.{temporary}',N'U') IS NOT NULL THROW 57501,N'Extension rebuild table state changed',1;\n"));
-            sql.push_str(&format!("IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.foreign_keys WHERE parent_object_id=OBJECT_ID(N'dbo.{target}') OR referenced_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.default_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.database_permissions WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.extended_properties WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (has_filter=1 OR is_hypothetical=1 OR is_disabled=1 OR type NOT IN(0,1,2))) OR EXISTS(SELECT 1 FROM sys.index_columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_included_column=1 OR is_descending_key=1)) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_computed=1 OR is_identity=1 OR is_sparse=1 OR is_column_set=1 OR is_rowguidcol=1 OR is_hidden=1 OR generated_always_type<>0 OR encryption_type IS NOT NULL OR is_masked=1 OR (collation_name IS NOT NULL AND collation_name<>CONVERT(nvarchar(128),DATABASEPROPERTYEX(DB_NAME(),'Collation'))))) OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=OBJECT_ID(N'dbo.{target}') AND temporal_type<>0) OR EXISTS(SELECT 1 FROM sys.partitions WHERE object_id=OBJECT_ID(N'dbo.{target}') AND data_compression<>0) THROW 57507,N'Unmodeled SQL constraints, permissions, triggers or indexes on extension table',1;\n"));
+            sql.push_str(&format!("IF OBJECT_ID(N'dbo.{target}',N'U') IS NULL OR OBJECT_ID(N'dbo.{temporary}',N'U') IS NOT NULL THROW 57501,N'{label} rebuild table state changed',1;\n"));
+            sql.push_str(&format!("IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.foreign_keys WHERE parent_object_id=OBJECT_ID(N'dbo.{target}') OR referenced_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.default_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.database_permissions WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.extended_properties WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (has_filter=1 OR is_hypothetical=1 OR is_disabled=1 OR type NOT IN(0,1,2))) OR EXISTS(SELECT 1 FROM sys.index_columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_included_column=1 OR is_descending_key=1)) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_computed=1 OR is_identity=1 OR is_sparse=1 OR is_column_set=1 OR is_rowguidcol=1 OR is_hidden=1 OR generated_always_type<>0 OR encryption_type IS NOT NULL OR is_masked=1 OR (collation_name IS NOT NULL AND collation_name<>CONVERT(nvarchar(128),DATABASEPROPERTYEX(DB_NAME(),'Collation'))))) OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=OBJECT_ID(N'dbo.{target}') AND temporal_type<>0) OR EXISTS(SELECT 1 FROM sys.partitions WHERE object_id=OBJECT_ID(N'dbo.{target}') AND data_compression<>0) THROW 57507,N'Unmodeled SQL constraints, permissions, triggers or indexes on {target}',1;\n"));
         }
         if let Some(old) = &self.before {
-            assert_structure(&mut sql, old, "X1");
+            assert_structure(&mut sql, old, suffix);
         }
         sql
     }
 
-    fn ddl(&self) -> Result<String> {
+    fn ddl(&self, target_suffix: &str, label: &str) -> Result<String> {
         let mut sql = String::new();
-        let suffix = if self.before.is_some() { "X1NG" } else { "X1" };
-        let target = format!("{}X1", self.after.name);
+        let rebuild_suffix = format!("{target_suffix}NG");
+        let suffix = if self.before.is_some() {
+            rebuild_suffix.as_str()
+        } else {
+            target_suffix
+        };
+        let target = format!("{}{target_suffix}", self.after.name);
         let temporary = format!("{}{suffix}", self.after.name);
         sql.push_str(&create_table_sql(&self.after, suffix));
         sql.push('\n');
@@ -358,7 +372,7 @@ impl TablePlan {
                 })
                 .collect::<Result<Vec<_>>>()?
                 .join(",");
-            sql.push_str(&format!("INSERT dbo.{temporary} ({names}) SELECT {values} FROM dbo.{target} WITH(TABLOCKX,HOLDLOCK);\nIF (SELECT COUNT_BIG(*) FROM dbo.{temporary})<>(SELECT COUNT_BIG(*) FROM dbo.{target}) THROW 57502,N'Extension data copy count differs',1;\n"));
+            sql.push_str(&format!("INSERT dbo.{temporary} ({names}) SELECT {values} FROM dbo.{target} WITH(TABLOCKX,HOLDLOCK);\nIF (SELECT COUNT_BIG(*) FROM dbo.{temporary})<>(SELECT COUNT_BIG(*) FROM dbo.{target}) THROW 57502,N'{label} data copy count differs',1;\n"));
             let retained = old
                 .columns
                 .iter()
@@ -367,12 +381,24 @@ impl TablePlan {
                 .collect::<Vec<_>>()
                 .join(",");
             if !retained.is_empty() {
-                sql.push_str(&format!("IF EXISTS(SELECT {retained} FROM dbo.{target} EXCEPT SELECT {retained} FROM dbo.{temporary}) OR EXISTS(SELECT {retained} FROM dbo.{temporary} EXCEPT SELECT {retained} FROM dbo.{target}) THROW 57503,N'Extension data copy contents differ',1;\n"));
+                sql.push_str(&format!("IF EXISTS(SELECT {retained} FROM dbo.{target} EXCEPT SELECT {retained} FROM dbo.{temporary}) OR EXISTS(SELECT {retained} FROM dbo.{temporary} EXCEPT SELECT {retained} FROM dbo.{target}) THROW 57503,N'{label} data copy contents differ',1;\n"));
+            }
+            let added = columns
+                .iter()
+                .filter(|column| !prior.contains(column.name.as_str()));
+            for column in added {
+                let name = &column.name;
+                let predicate = if column.nullable {
+                    format!("[{name}] IS NOT NULL")
+                } else {
+                    format!("[{name}] <> {}", default_value(column)?)
+                };
+                writeln!(sql, "IF EXISTS(SELECT 1 FROM dbo.{temporary} WHERE {predicate}) THROW 57503,N'{label} default for {name} differs',1;").unwrap();
             }
             sql.push_str(&format!("DROP TABLE dbo.{target}; EXEC sys.sp_rename N'dbo.{temporary}',N'{target}',N'OBJECT';\n"));
             for index in &self.after.indexes {
                 sql.push_str(&format!(
-                    "EXEC sys.sp_rename N'dbo.{target}.{}{suffix}',N'{}X1',N'INDEX';\n",
+                    "EXEC sys.sp_rename N'dbo.{target}.{}{suffix}',N'{}{target_suffix}',N'INDEX';\n",
                     index.name, index.name
                 ));
             }
@@ -641,6 +667,35 @@ mod tests {
         assert!(check < drop);
         assert!(sql.contains("FROM dbo._InfoRg1X1 EXCEPT SELECT [_Fld1] FROM dbo._InfoRg1X1NG"));
         assert!(sql.contains("FROM dbo._InfoRg1X1NG EXCEPT SELECT [_Fld1] FROM dbo._InfoRg1X1"));
+    }
+
+    #[test]
+    fn main_schema_uses_unsuffixed_tables_and_checks_defaults() {
+        let old = table("InfoRg1", vec![field("Fld1", 40)]);
+        let next = table(
+            "InfoRg1",
+            vec![
+                FieldEntry::new("Fld2", false, vec![TypeEntry::new("T", 0, 0, "", 0)]),
+                field("Fld1", 40),
+            ],
+        );
+        let before = DbSchema::from_tables(vec![old.clone()]).to_text();
+        let plan = SchemaPlan::build(
+            &before,
+            &[TableChange {
+                before: Some(old),
+                after: next,
+            }],
+        )
+        .unwrap();
+        let sql = plan.main_ddl().unwrap();
+        assert!(sql.contains("INSERT dbo._InfoRg1NG ([_Fld2],[_Fld1]) SELECT CONVERT(datetime2(0),'20010101',112),[_Fld1] FROM dbo._InfoRg1"));
+        assert!(
+            sql.contains(
+                "FROM dbo._InfoRg1NG WHERE [_Fld2] <> CONVERT(datetime2(0),'20010101',112)"
+            )
+        );
+        assert!(!sql.contains("X1"));
     }
 
     #[test]

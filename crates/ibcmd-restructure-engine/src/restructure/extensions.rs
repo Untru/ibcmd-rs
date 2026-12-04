@@ -223,6 +223,39 @@ pub fn check_enum_append(
     })
 }
 
+/// An independent register may keep pure aliases of its existing members if
+/// the extension contributes no storage entry for the register.
+pub fn check_register_resource_append(
+    inputs: &ExtensionInputs,
+    object: ChangedObject<'_>,
+    old: &[(&str, &str, &str)],
+    new: &[(&str, &str, &str)],
+) -> Result<(), Refusal> {
+    let has_extension_table = !tables_of(&inputs.tables, object.table).is_empty();
+    check_adoptions(inputs, &[object], |object, adoption| {
+        let adopted = &adoption.object;
+        let base_id = adopted.extends.as_deref().unwrap_or(&adopted.uuid);
+        if has_extension_table || !base_id.eq_ignore_ascii_case(object.uuid) {
+            return false;
+        }
+        let Some(aliases) = &adopted.register_aliases else {
+            return false;
+        };
+        let mut available = match adoption.image {
+            "active" => old.iter(),
+            "staged" => new.iter(),
+            _ => return false,
+        };
+        aliases.iter().all(|alias| {
+            available.any(|(collection, uuid, name)| {
+                alias.collection == *collection
+                    && alias.base_uuid.eq_ignore_ascii_case(uuid)
+                    && alias.name == *name
+            })
+        })
+    })
+}
+
 fn check_adoptions(
     inputs: &ExtensionInputs,
     changed: &[ChangedObject<'_>],
@@ -458,6 +491,7 @@ mod tests {
                 name: name.to_owned(),
                 extends: extends.map(str::to_owned),
                 enum_aliases: None,
+                register_aliases: None,
             },
         }
     }
@@ -660,6 +694,7 @@ mod tests {
                     name: text(&entry["object"], "name"),
                     extends: entry["object"]["extends"].as_str().map(str::to_owned),
                     enum_aliases: None,
+                    register_aliases: None,
                 },
             })
             .collect::<Vec<_>>();
