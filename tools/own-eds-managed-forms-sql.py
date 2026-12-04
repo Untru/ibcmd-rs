@@ -382,6 +382,7 @@ class AppendFieldCase(OWN.OwnCase):
         native_cache_exact = {name: SQL.param_plain(after, name) == payload for name,payload in native_caches.items()}
         self.receipt['inverse_native_file_comparison'] = {'edb_logical_exact':native_edb_exact,'cache_logical_exact':native_cache_exact}
         self.record()
+        require(all(native_edb_exact.values()) and all(native_cache_exact.values()), 'inverse differs from the independently frozen native initial payloads')
         output = self.run/'inverse-export'
         self.export('inverse-export', output)
         require(HELPER.hashes(source_tree(output)) == baseline, 'inverse source differs')

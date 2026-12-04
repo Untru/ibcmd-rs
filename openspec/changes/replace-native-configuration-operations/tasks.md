@@ -215,6 +215,13 @@ and `verify-change` / `review-change` to each integrated increment.
     stale or retained references before publication, and prove full own-only
     inverse/repeat on each qualified backend. Do not broaden the independent
     MSSQL exact-profile qualification from a File proof.
+    [Inverse evidence](evidence/retained-eds-field-inverse-20261204.md):
+    both exact File profiles and all three currently qualified SQL
+    combinations pass append, inverse and repeat. The restored 42/42
+    SQL logical owner/cache streams match the independently frozen native
+    initial File controls; related stale Rights and descriptor references
+    refuse. MSSQL 8.5.1 qualification, arbitrary field membership/order
+    and independently measured native same-stage inverse remain open.
   Typed EDT remains RED on both exact profiles at nested Cube membership;
   the installed model and writer rules and exact pending vendor adaptation
   scope are recorded in [nested EDT writer evidence](evidence/nested-eds-edt-writer-scope-20261203.md).
