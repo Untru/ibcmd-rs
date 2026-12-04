@@ -22897,23 +22897,19 @@ fn writes_exchange_plan_content_without_metadata_xml_indexes() {
 
 #[test]
 fn extension_exchange_plan_resolves_base_metadata_content() {
-    use super::extension::{ExtensionContext, ResolvedIndexes, activate};
-    use std::sync::Arc;
+    use super::extension::ResolvedIndexes;
     let id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
     let indexes = ResolvedIndexes {
         object_refs: BTreeMap::from([(id.to_owned(), "Catalog.BaseItem".to_owned())]),
         ..Default::default()
     };
-    let _guard = activate(
-        ExtensionContext::new([]).with_base_provider(Some(Arc::new(move || Some(indexes.clone())))),
-    )
-    .unwrap();
     let content = deflate_for_test(format!("{{2,1,{id},0}}").as_bytes());
     let items = parse_exchange_plan_content_blob(
         &content,
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        Some(&indexes),
     )
     .unwrap();
     assert_eq!(items.len(), 1);
@@ -22929,6 +22925,7 @@ fn exchange_plan_content_drops_unresolved_metadata_id() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     )
     .expect("an unresolvable content slot is dropped, not fatal");
 
@@ -22952,6 +22949,7 @@ fn exchange_plan_content_reads_the_older_marker() {
         &object_refs,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     )
     .unwrap();
     assert_eq!(items.len(), 1);
@@ -22976,6 +22974,7 @@ fn exchange_plan_content_resolves_constant_metadata_refs() {
         &object_refs,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     )
     .unwrap();
 

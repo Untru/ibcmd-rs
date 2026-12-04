@@ -8274,6 +8274,7 @@ fn parse_exchange_plan_content_blob(
     object_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
     _metadata_order: &BTreeMap<String, usize>,
+    base: Option<&extension::ResolvedIndexes>,
 ) -> Result<Vec<ExchangePlanContentItem>> {
     let inflated = inflate_raw_deflate(bytes).context("failed to inflate ExchangePlanContent")?;
     let text = String::from_utf8(inflated).context("ExchangePlanContent is not valid UTF-8")?;
@@ -8318,8 +8319,6 @@ fn parse_exchange_plan_content_blob(
         // declares 4212, one is unresolvable, and the platform writes 4211.
         // Every other exchange plan of the corpus resolves all of its slots
         // and loses nothing.
-        let context = extension::active();
-        let base = context.as_ref().and_then(|context| context.base_indexes());
         let Some(metadata) = object_refs
             .get(&object_id)
             .or_else(|| type_index.get(&object_id))
