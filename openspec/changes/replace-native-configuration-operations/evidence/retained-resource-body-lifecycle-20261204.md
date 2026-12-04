@@ -159,3 +159,31 @@ Run directories, in the table's order:
 `own-retained-resources-sql-fef787da01d4455b9a4a36d2195de819`.
 Zero native invocations, verified deletion of every SQL candidate, and
 per-case disposable cleanup on all three backends.
+
+## Restore the first CommonModule body and route retained descriptors
+
+The old frozen CommonModule body controls record `Attributes=0` in both
+profiles. The whole-source planner now proves that a retained module's
+descriptor is versioned, the incoming body is not versioned, and its
+physical row is actually absent before assigning the initial body
+attribute rule. Existing bodies and every retained descriptor still
+require their prior Config row; inconsistent physical/version inventory or
+failed retrieval refuses. The same explicitly classified row drives the
+bulk and per-row writers; the complete candidate readback and SQL snapshot
+and prepared-payload guards remain mandatory.
+
+An isolated retained root resource descriptor cohort with unchanged
+version-name membership is selected for the full optional leaf projection
+even when the preliminary display comparison finds no restructuring.
+Unrelated changed rows are excluded by the hint and still require their
+own proof. Descriptor changes are not classified as ordinary body-only
+copies by this addition.
+
+- `cargo test --locked -p ibcmd-config-apply retained_root_resource_descriptor_selects_its_own_publication_scope --lib`: 1 passed (both profiles).
+- `cargo test --locked -p ibcmd-rs --lib retained_common_module_body_addition_requires_version_and_physical_absence --no-default-features`: 1 passed, including physical/version disagreement and failed read refusals.
+- `cargo test --locked -p ibcmd-rs --lib builds_common_module_object_stage_sql --no-default-features`: 2 passed.
+- `cargo test --locked -p ibcmd-rs --lib source_stage_batch --no-default-features`: 4 passed.
+- `cargo xtask check --base 43fa508bad4f72b437095d87c900aae9c91728af`: 4/4 steps; 478 config-apply tests passed, 0 failed, 47 existing ignored tests. Strict OpenSpec and physical-adapter policy passed.
+
+The complete root MSSQL lifecycle still requires the next clean sealed
+live replay; the successful unit checks alone are not the live result.

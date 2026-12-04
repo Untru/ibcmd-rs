@@ -27,6 +27,7 @@ use crate::{
         admit_optional_leaf_lifecycle, admit_registry_membership, admit_retained_leaves,
         check_change, is_node_relation, retained_functional_option_content_hint,
         retained_role_body_hint, retained_root_resource_body_hint,
+        retained_root_resource_descriptor_hint,
     },
     snapshot::{
         ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
@@ -957,6 +958,7 @@ fn bind_with_registration(
     let mut check = check_change(source, profile)?;
     let ordinary_display = crate::portable::display::admit(source, &check)?.is_some();
     let retained_resource_body = retained_root_resource_body_hint(source)?;
+    let retained_resource_descriptor = retained_root_resource_descriptor_hint(source)?;
     let retained_rights_body = retained_role_body_hint(source)?;
     let retained_fo_content = retained_functional_option_content_hint(source)?;
     let job_proof = crate::portable::scheduled_jobs::prove(source, profile, &check)?;
@@ -969,6 +971,7 @@ fn bind_with_registration(
     }
     let optional_leaf = if job_proof.is_none()
         && (retained_resource_body
+            || retained_resource_descriptor
             || retained_rights_body
             || retained_fo_content
             || check.stats.added_files != 0
@@ -5970,6 +5973,64 @@ mod tests {
             let settled = fs::read(path.join("1Cv8.1CD")).unwrap();
             crate::file_apply::apply(&path, Some(profile)).unwrap();
             assert_eq!(fs::read(path.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+
+    #[test]
+    fn retained_root_resource_descriptor_selects_its_own_publication_scope() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (before, body, _) = resource_stage(profile, FixtureLeaf::Module, true, true, false);
+            let owner = body.split_once('.').unwrap().0.to_owned();
+            let runtime = match profile {
+                BootstrapProfile::Platform83 => "8.3.27.2214",
+                BootstrapProfile::Platform85 => "8.5.1.1529",
+            };
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/fixtures/1c-fixtures/coverage/{runtime}/combined/native/CommonModules/CovHandlers.xml"));
+            let xml = fs::read_to_string(path).unwrap();
+            let edited = xml.replace(
+                "<Comment/>",
+                "<Comment>Retained resource descriptor edit</Comment>",
+            );
+            assert_ne!(xml, edited);
+            let replacement = ibcmd_metadata_blob::pack_common_module_metadata_blob_from_xml(
+                &before[&owner],
+                edited.as_bytes(),
+            )
+            .unwrap()
+            .blob;
+            let mut after = before.clone();
+            assert_ne!(before[&owner], replacement);
+            after.insert(owner.clone(), replacement);
+            let (source, added, removed) = transition_packed(profile, before, after);
+            assert!(added.is_empty() && removed.is_empty());
+            let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+            let names = staged
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let active = source
+                .active
+                .iter()
+                .filter(|row| names.contains(row.name.as_str()))
+                .map(|row| {
+                    let row = meta(row);
+                    (row.key(), row)
+                })
+                .collect();
+            assert!(candidate(&SelectedSnapshot(&source), "synthetic", &staged, &active).unwrap());
+            let bound = bind(&source, profile, &staged, &active)
+                .unwrap()
+                .expect("retained resource descriptor scope");
+            assert!(bound.resource_lifecycle && bound.descriptors.contains(&owner));
+            assert!(
+                bound.added_rows.is_empty()
+                    && bound.removed_rows.is_empty()
+                    && bound.optional_leaf_bodies.is_empty()
+            );
+            assert_eq!(
+                bound.registry_for_epoch(&source.params).unwrap().bytes,
+                bound.old_registry
+            );
         }
     }
 

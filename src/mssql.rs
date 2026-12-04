@@ -650,6 +650,9 @@ struct PreparedCommonModuleObjectStage {
     /// stores no `.0` row for it at all (three ERP УХ common modules), so
     /// only the metadata row is staged.
     has_module_body: bool,
+    /// Only the exact retained body-addition proof may remove the existing
+    /// row preimage requirement for the body, never for the descriptor.
+    body_requires_config_row: bool,
     xml: PathBuf,
     text: PathBuf,
     properties: CommonModuleXmlProperties,
@@ -4315,6 +4318,11 @@ fn stage_source_objects_patch(
             &args.database,
             &legacy_non_xml_compile_axes(),
             changes.len(),
+        )?;
+        classify_new_common_module_bodies(
+            &mut common_modules,
+            &override_stage::versions_names(&versions_blob)?,
+            |name| Ok(fetch_optional_config_blob(&sql, &args.database, name)?.is_some()),
         )?;
         let mut patched_versions =
             patch_versions_blob_bytes_allowing_additions(&versions_blob, &changes, true)?;
@@ -8293,6 +8301,7 @@ fn prepare_common_module_object_stage_with_resources(
         module_id,
         module_body_id,
         has_module_body,
+        body_requires_config_row: true,
         xml: xml_path,
         text: text_path,
         properties: packed_metadata.properties,
@@ -10014,7 +10023,6 @@ fn build_stage_common_module_objects_sql(
 
     for (index, module) in modules.iter().enumerate() {
         let metadata_blob_hex = sql_hex(&module.metadata_blob);
-        let module_blob_hex = sql_hex(&module.module_blob);
         let metadata_error = 53001 + index * 2;
         let body_error = metadata_error + 1;
         sql.push_str(&format!(
@@ -10028,19 +10036,7 @@ fn build_stage_common_module_objects_sql(
             metadata_blob_hex = metadata_blob_hex,
             metadata_error = metadata_error,
         ));
-        if module.has_module_body {
-            sql.push_str(&format!(
-                "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
-                 SELECT N'{module_body_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {module_blob_len}, 0x{module_blob_hex}, PartNo\n\
-                 FROM Config\n\
-                 WHERE FileName = N'{module_body_id}' AND PartNo = 0;\n\
-                 IF @@ROWCOUNT <> 1 THROW {body_error}, 'Expected to insert common module body row into ConfigSave', 1;\n",
-                module_body_id = quote_string(&module.module_body_id),
-                module_blob_len = module.module_blob.len(),
-                module_blob_hex = module_blob_hex,
-                body_error = body_error,
-            ));
-        }
+        push_insert_common_module_body_row_sql(&mut sql, module, body_error);
     }
 
     sql.push_str(&format!(
@@ -10227,7 +10223,6 @@ fn build_stage_source_objects_sql(
 
     for (index, module) in common_modules.iter().enumerate() {
         let metadata_blob_hex = sql_hex(&module.metadata_blob);
-        let module_blob_hex = sql_hex(&module.module_blob);
         let metadata_error = 56001 + index * 2;
         let body_error = metadata_error + 1;
         sql.push_str(&format!(
@@ -10241,19 +10236,7 @@ fn build_stage_source_objects_sql(
             metadata_blob_hex = metadata_blob_hex,
             metadata_error = metadata_error,
         ));
-        if module.has_module_body {
-            sql.push_str(&format!(
-                "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
-                 SELECT N'{module_body_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {module_blob_len}, 0x{module_blob_hex}, PartNo\n\
-                 FROM Config\n\
-                 WHERE FileName = N'{module_body_id}' AND PartNo = 0;\n\
-                 IF @@ROWCOUNT <> 1 THROW {body_error}, 'Expected to insert common module body row into ConfigSave', 1;\n",
-                module_body_id = quote_string(&module.module_body_id),
-                module_blob_len = module.module_blob.len(),
-                module_blob_hex = module_blob_hex,
-                body_error = body_error,
-            ));
-        }
+        push_insert_common_module_body_row_sql(&mut sql, module, body_error);
     }
 
     if include_versions_row {
@@ -10274,6 +10257,63 @@ fn build_stage_source_objects_sql(
     ));
 
     crate::mssql_live_continue::guard_pending_live(database, &sql)
+}
+
+fn push_insert_common_module_body_row_sql(
+    sql: &mut String,
+    module: &PreparedCommonModuleObjectStage,
+    body_error: usize,
+) {
+    if !module.has_module_body {
+        return;
+    }
+    let module_body_id = quote_string(&module.module_body_id);
+    let module_blob_len = module.module_blob.len();
+    let module_blob_hex = sql_hex(&module.module_blob);
+    if !module.body_requires_config_row {
+        sql.push_str(&format!(
+            "IF EXISTS (SELECT 1 FROM Config WHERE FileName = N'{module_body_id}') THROW {body_error}, 'New CommonModule body preimage drifted', 1;\n\
+             INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
+             VALUES (N'{module_body_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), 0, {module_blob_len}, 0x{module_blob_hex}, 0);\n"
+        ));
+    } else {
+        sql.push_str(&format!(
+            "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
+             SELECT N'{module_body_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {module_blob_len}, 0x{module_blob_hex}, PartNo\n\
+             FROM Config\n\
+             WHERE FileName = N'{module_body_id}' AND PartNo = 0;\n\
+             IF @@ROWCOUNT <> 1 THROW {body_error}, 'Expected to insert common module body row into ConfigSave', 1;\n"
+        ));
+    }
+}
+
+/// Require both the previous version census and the actual physical row
+/// absence before a retained CommonModule can acquire an optional body.
+fn classify_new_common_module_bodies(
+    modules: &mut [PreparedCommonModuleObjectStage],
+    version_names: &[String],
+    mut has_physical_row: impl FnMut(&str) -> Result<bool>,
+) -> Result<()> {
+    let names = version_names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect::<std::collections::HashSet<_>>();
+    for module in modules {
+        module.body_requires_config_row = true;
+        if !module.has_module_body || names.contains(&module.module_body_id.to_ascii_lowercase()) {
+            continue;
+        }
+        anyhow::ensure!(
+            names.contains(&module.module_id.to_ascii_lowercase()),
+            "retained CommonModule descriptor absent from the active versions census"
+        );
+        anyhow::ensure!(
+            !has_physical_row(&module.module_body_id)?,
+            "CommonModule body has a physical row but is absent from the active versions census"
+        );
+        module.body_requires_config_row = false;
+    }
+    Ok(())
 }
 
 /// One staged row on the bulk path: its Config file name, whether the target
@@ -10325,7 +10365,7 @@ fn bulk_stage_rows<'a>(
         if module.has_module_body {
             rows.push(BulkStageRow {
                 file_name: &module.module_body_id,
-                requires_config_row: true,
+                requires_config_row: module.body_requires_config_row,
                 blob: &module.module_blob,
             });
         }
@@ -12041,6 +12081,7 @@ mod tests {
             module_id: uuid.to_string(),
             module_body_id: format!("{uuid}.0"),
             has_module_body: true,
+            body_requires_config_row: true,
             xml: PathBuf::from(xml),
             text: PathBuf::from(text),
             properties: test_common_module_properties(uuid, name),
@@ -12482,6 +12523,69 @@ mod tests {
         assert_eq!(bulk_stage_parts(&blob, 4).count(), 3);
         assert_eq!(bulk_stage_part_count(&rows), 1);
         assert_eq!(bulk_stage_parts(&[], 4).count(), 1);
+    }
+
+    #[test]
+    fn retained_common_module_body_addition_requires_version_and_physical_absence() {
+        let id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let body = format!("{id}.0");
+        let mut modules = [test_common_module_stage_object(
+            id,
+            "TestModule",
+            "CommonModules/TestModule.xml",
+            "CommonModules/TestModule/Ext/Module.bsl",
+        )];
+        let existing = [id.to_owned(), body.clone()];
+        super::classify_new_common_module_bodies(&mut modules, &existing, |_| {
+            panic!("retained row needs no absent-row lookup")
+        })
+        .unwrap();
+        assert!(modules[0].body_requires_config_row);
+        assert!(
+            super::classify_new_common_module_bodies(&mut modules, &[], |_| Ok(false)).is_err()
+        );
+        let without_body = [id.to_owned()];
+        assert!(
+            super::classify_new_common_module_bodies(&mut modules, &without_body, |_| Ok(true))
+                .is_err()
+        );
+        assert!(
+            super::classify_new_common_module_bodies(&mut modules, &without_body, |_| Err(
+                anyhow::anyhow!("I/O failure")
+            ))
+            .is_err()
+        );
+        super::classify_new_common_module_bodies(&mut modules, &without_body, |name| {
+            assert_eq!(name, body);
+            Ok(false)
+        })
+        .unwrap();
+        let additions = super::StageAdditions::default();
+        let rows = super::bulk_stage_rows(&[], &modules, b"versions", &additions, false);
+        assert!(
+            rows.iter()
+                .find(|row| row.file_name == id)
+                .unwrap()
+                .requires_config_row
+        );
+        assert!(
+            !rows
+                .iter()
+                .find(|row| row.file_name == body)
+                .unwrap()
+                .requires_config_row
+        );
+        let sql = super::build_stage_source_objects_sql(
+            "TestDb",
+            &[],
+            &modules,
+            b"versions",
+            true,
+            true,
+            5,
+        );
+        assert!(sql.contains("New CommonModule body preimage drifted"));
+        assert!(sql.contains(&format!("VALUES (N'{body}',")));
     }
 
     #[test]
@@ -13559,6 +13663,7 @@ mod tests {
             module_id: "cccccccc-cccc-4ccc-cccc-cccccccccccc".to_string(),
             module_body_id: "cccccccc-cccc-4ccc-cccc-cccccccccccc.0".to_string(),
             has_module_body: true,
+            body_requires_config_row: true,
             xml: PathBuf::from("CommonModules/C.xml"),
             text: PathBuf::from("CommonModules/C/Ext/Module.bsl"),
             properties: test_common_module_properties("cccccccc-cccc-4ccc-cccc-cccccccccccc", "C"),
@@ -18577,6 +18682,7 @@ mod tests {
             module_id: "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb".to_string(),
             module_body_id: "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb.0".to_string(),
             has_module_body: true,
+            body_requires_config_row: true,
             xml: PathBuf::from("CommonModules/TestModule.xml"),
             text: PathBuf::from("CommonModules/TestModule/Ext/Module.bsl"),
             properties: CommonModuleXmlProperties {
@@ -18620,6 +18726,7 @@ mod tests {
                 module_id: "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb".to_string(),
                 module_body_id: "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb.0".to_string(),
                 has_module_body: true,
+                body_requires_config_row: true,
                 xml: PathBuf::from("CommonModules/TestModule.xml"),
                 text: PathBuf::from("CommonModules/TestModule/Ext/Module.bsl"),
                 properties: CommonModuleXmlProperties {
@@ -18647,6 +18754,7 @@ mod tests {
                 module_id: "cccccccc-cccc-4ccc-cccc-cccccccccccc".to_string(),
                 module_body_id: "cccccccc-cccc-4ccc-cccc-cccccccccccc.0".to_string(),
                 has_module_body: true,
+                body_requires_config_row: true,
                 xml: PathBuf::from("CommonModules/Batch.xml"),
                 text: PathBuf::from("CommonModules/Batch/Ext/Module.bsl"),
                 properties: CommonModuleXmlProperties {

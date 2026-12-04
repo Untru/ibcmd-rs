@@ -850,6 +850,58 @@ pub(crate) fn retained_root_resource_body_hint(source: &ConfigurationSnapshot) -
         }))
 }
 
+/// A closed retained root resource descriptor cohort may look like an
+/// ordinary display change to the checker. Its resource registry proof,
+/// not the unrelated Help descriptor route, must bind the publication.
+pub(crate) fn retained_root_resource_descriptor_hint(
+    source: &ConfigurationSnapshot,
+) -> Result<bool> {
+    let state = source.validate()?;
+    let ActiveConfiguration::Applied(active) = state.active else {
+        return Ok(false);
+    };
+    let Some(staged) = state.staged else {
+        return Ok(false);
+    };
+    let before = super::check::version_entries(&active)?;
+    let after = super::check::version_entries(&staged)?;
+    if !before.keys().eq(after.keys()) {
+        return Ok(false);
+    }
+    let resource_names = super::check::root_body_names_many(
+        &source.active,
+        &source.staged,
+        &root_resource_body_routes()?,
+    )?;
+    let owners = resource_names
+        .iter()
+        .map(|name| {
+            name.split_once('.')
+                .map(|(owner, _)| owner)
+                .context("root resource body has no owner")
+        })
+        .collect::<Result<BTreeSet<_>>>()?;
+    let old = Rows::new(&source.active);
+    let pending = Rows::new(&source.staged);
+    let control = [rows::ROOT, rows::VERSION, rows::VERSIONS, rows::DELETED];
+    let mut replaced_owner = false;
+    for owner in &owners {
+        if before.contains_key(*owner)
+            && pending.contains(owner)
+            && old.complete_content(owner)? != pending.complete_content(owner)?
+        {
+            replaced_owner = true;
+        }
+    }
+    Ok(replaced_owner
+        && pending.names().all(|name| {
+            control.contains(&name.as_str())
+                || owners.contains(name.as_str())
+                || resource_names.contains(name)
+                || old.same_payload(&pending, name)
+        }))
+}
+
 pub(crate) fn admit_optional_leaf_lifecycle(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,

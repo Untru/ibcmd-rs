@@ -337,6 +337,13 @@ the registry. The same proof SHALL be used for File, PostgreSQL and MSSQL.
 - **AND** every applicable CommonForm cache preimage SHALL be bound and preserved, without requiring removal of unrelated settled extension state solely for the body replacement
 - **AND** unrelated changes SHALL follow their own fully bound publication route; an invalid body or inconsistent preimage SHALL refuse before publication.
 
+#### Scenario: Edit retained root resource descriptors without membership changes
+
+- **GIVEN** a closed retained root resource cohort, exact unchanged version-name census and new valid descriptor payloads
+- **WHEN** the backend selects a publication plan for the ordinary change
+- **THEN** it SHALL bind changed descriptors and resource bodies using their own typed registry lifecycle, not require a Catalog/Document Help asset route
+- **AND** it SHALL preserve every unmodified resource identity, body, unrelated registry record and physical application table; a foreign or unproved staged change SHALL NOT be admitted by this hint alone.
+
 #### Scenario: Remove the body or the complete template
 
 - **GIVEN** a valid CommonTemplate member with a typed body and no unrelated dependency changes
@@ -406,6 +413,13 @@ published without rewriting its bytes.
 - **THEN** the exact descriptor, body, versions and registry membership SHALL change together
 - **AND** unrelated tables and data SHALL remain unchanged
 - **AND** reverse import and repeated apply SHALL remain valid
+
+#### Scenario: Restore the body of a retained empty CommonModule
+
+- **GIVEN** a retained declared CommonModule with no physical body and no active body version, and a valid source module body
+- **WHEN** source import prepares the body addition against the verified prior snapshot
+- **THEN** the new physical part SHALL use the measured initial body attributes instead of requiring a nonexistent Config row, while the descriptor still requires its exact prior row
+- **AND** an existing body SHALL inherit its previous attributes, and an inconsistent physical/version census or failed read SHALL refuse rather than manufacture absence.
 
 #### Scenario: The declared module body cannot be validated
 
