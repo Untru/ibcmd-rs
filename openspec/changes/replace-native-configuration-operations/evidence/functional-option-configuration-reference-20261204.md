@@ -105,3 +105,28 @@ the actual export or admit another root identity.
 The corrected compact actual File legacy/canonical/inverse controls still
 need the corresponding sealed integrated candidate. No native source I/O
 occurred in these follow-up tests.
+
+## Actual own-only compact File alias acceptance
+
+Exact sealed integrated `f17401c88307f842c4f98546b5b73f85409b4fec`, SHA-256
+`3ebfa6012313dcb49dd4293c3aa207dd35a421e3bf3a534e044ecb310cf418c0`,
+passed 8/8 generated File root-reference cases across both profiles with
+`tools/own-functional-option-file.py --alias-only --execute`. The source
+has only five generated public XML files: Configuration, Language, Catalog,
+Boolean Constant and FunctionalOption. The authored source is 20,334 bytes
+on 8.3.27.2214 and 21,300 bytes on 8.5.1.1529; each generated baseline
+1Cv8.1CD is 3,629,056 bytes (3.46 MiB). No existing typical application
+database is involved.
+
+Both profiles completed own initial creation, bare-reference import, apply
+and canonical export; canonical and legacy existing imports, apply/export
+and no-stage repeat were exact. A wrong root alias refused without altering
+the entire File image. Full physical table definitions, nonservice rows,
+registry, DBNames and expected inverse visibility map are preserved, and
+ConfigSave drains. The sealed manifest
+`own-functional-option-file-c83270239d804076a8ae7d0c721a0649/manifest.json`,
+SHA-256 `5e697637c3e4f02a0e8122dd42f7b804977f338f629d07b41b3f6b21330e8cff`,
+records `scope=alias-only`, all command/snapshot hashes and
+`native_invocations=0`. Retained Content changes use the same runner without
+`--alias-only` on the subsequent Content-capable candidate; they are not
+included in this alias result.
