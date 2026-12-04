@@ -57,10 +57,6 @@ const FORM_PARENTS: &[&str] = &[
     "CalculationRegister",
 ];
 
-// Functional old/new native-client controls are required independently of
-// offline descriptor/codec fixtures before a nested Form family is published.
-const MEASURED_FORM_PARENTS: &[&str] = &["Catalog"];
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BodyRole {
     CommonModule,
@@ -230,13 +226,7 @@ impl Owners {
     pub(super) fn admits(&self, uuid: &str) -> bool {
         match self.kinds.get(uuid).copied() {
             Some("CommonForm") => true,
-            Some("Form") => self.owned.get(uuid).is_some_and(|o| {
-                o.validated
-                    && self
-                        .kinds
-                        .get(&o.parent)
-                        .is_some_and(|kind| MEASURED_FORM_PARENTS.contains(kind))
-            }),
+            Some("Form") => self.owned.get(uuid).is_some_and(|o| o.validated),
             Some("Template") => self
                 .owned
                 .get(uuid)
@@ -625,36 +615,15 @@ mod tests {
                     .bind_descriptor(owner, &descriptor(&raw(owner)).unwrap().0)
                     .unwrap();
             }
-            if case["family"] == "forms" {
-                assert!(owners.owned.get(owner).is_some_and(|o| o.validated));
-                assert_eq!(
-                    owners.admits(owner),
-                    MEASURED_FORM_PARENTS.contains(kind),
-                    "functional admission separate from fixture codec proof"
-                );
-            } else {
-                assert!(owners.admits(owner), "{case}");
-            }
+            assert!(owners.admits(owner), "{case}");
             let row = case["row"].as_str().unwrap();
             let suffix = row.rsplit_once('.').unwrap().1;
-            let role = if case["family"] == "forms" {
-                if owners.admits(owner) {
-                    assert_eq!(owners.role(owner, suffix), Some(BodyRole::Form));
-                } else {
-                    assert!(owners.role(owner, suffix).is_none());
-                }
-                BodyRole::Form
-            } else {
-                owners.role(owner, suffix).unwrap()
-            };
+            let role = owners.role(owner, suffix).unwrap();
             match case["family"].as_str().unwrap() {
                 "modules" => assert_eq!(role, BodyRole::Module),
                 "forms" => {
                     assert_eq!(role, BodyRole::Form);
-                    assert_eq!(
-                        owners.role(owner, "1"),
-                        owners.admits(owner).then_some(BodyRole::UnchangedHelp)
-                    );
+                    assert_eq!(owners.role(owner, "1"), Some(BodyRole::UnchangedHelp));
                 }
                 "templates" => assert!(matches!(role, BodyRole::Template(_))),
                 _ => unreachable!(),

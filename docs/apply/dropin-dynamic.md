@@ -176,7 +176,7 @@ with the reasons named:
    removals remain refused; the September refusal in `acceptance.md`, section 7 is historical.
 2. **A generation is made of** `root`, `version` and `versions`; `root` and `version` must have the text of the active rows.
 3. **Every other row** belongs to an existing, admitted body role. This includes common modules and common forms,
-   the measured object and manager modules, managed catalog forms, and the measured text, spreadsheet and HTML
+   the measured object and manager modules, managed forms of typed existing owners, and the measured text, spreadsheet and HTML
    templates. The configuration root and existing parent descriptor establish ownership of nested forms and templates.
    An unchanged help row may accompany an admitted form. A changed help row, a new object, an unknown body role or
    a structural `deleted` list refuses the stage.
