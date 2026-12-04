@@ -109,6 +109,16 @@ pub(crate) fn compile_edit(
     whole_diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
 ) -> std::result::Result<CompiledEdit, LoadError> {
+    compile_edit_with_base_references(edited, base_rows, whole_diff, keys, None)
+}
+
+pub(crate) fn compile_edit_with_base_references(
+    edited: &Path,
+    base_rows: HashMap<String, Vec<u8>>,
+    whole_diff: &TreeDiff,
+    keys: &BTreeMap<String, String>,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+) -> std::result::Result<CompiledEdit, LoadError> {
     // Module text is overlaid on the base's body as `cf load` always did
     // (a form's module into its base body); only the other edits compile --
     // a form the compiler cannot write stays loadable for its module.
@@ -217,8 +227,10 @@ pub(crate) fn compile_edit(
             .into_iter()
             .filter(|parent| parent != "Configuration.xml")
             .collect::<Vec<_>>();
-        crate::mssql::compile_source_rows_offline(edited, base_rows, &prefixes, &fresh)
-            .context("failed to compile the edited objects")?
+        crate::mssql::offline_compile::compile_source_rows_offline_with_base(
+            edited, base_rows, &prefixes, &fresh, base,
+        )
+        .context("failed to compile the edited objects")?
     };
     // Only the entries of the files the tree changed or added are taken, and
     // new entries: an object's other bodies stay the base's byte for byte (a

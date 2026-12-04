@@ -538,6 +538,10 @@ pub struct CfExportArgs {
     /// Target source XML dialect.
     #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
     pub source_version: InfobaseConfigSourceVersion,
+    /// Read-only native XML dump of the main configuration an extension
+    /// extends. Resolves references not present in the CFE itself.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["index", "update"])]
+    pub base_source: Option<PathBuf>,
     /// Replace files under the output directory.
     #[arg(long, alias = "force")]
     pub overwrite: bool,
@@ -659,6 +663,10 @@ pub struct CfBootstrapArgs {
     /// platform); independent from the container revision.
     #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
     pub source_version: InfobaseConfigSourceVersion,
+    /// Read-only native XML dump of the main configuration an extension
+    /// extends. Gives names and TypeIds without adding base objects to CFE.
+    #[arg(long, value_name = "DIR")]
+    pub base_source: Option<PathBuf>,
     /// Exact target platform profile selecting native family layouts. When
     /// omitted, CFE uses the source dialect's platform; --platform selects
     /// the base-free CF target, otherwise CF defaults to 8.3.27.1989.

@@ -1,0 +1,145 @@
+//! Reference context of an extension's main configuration. Context names are
+//! lookup-only: no object from the main configuration becomes a CFE row.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+
+use crate::legacy_version::InfobaseConfigSourceVersion;
+use crate::metadata_model::{index::ConfigIndex, types::is_uuid, xml::MetadataXml};
+use crate::mssql_dump::extension::{BaseIndexProvider, ResolvedIndexes};
+
+pub(super) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<ResolvedIndexes> {
+    let path = root.join("Configuration.xml");
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("read main configuration {}", path.display()))?;
+    let document = MetadataXml::parse(&bytes)?;
+    let object = document.object()?;
+    if object.name != "Configuration"
+        || object
+            .path(&["Properties", "ConfigurationExtensionPurpose"])
+            .is_some()
+    {
+        bail!("--base-source must be a main configuration XML dump, not an extension");
+    }
+    if document.version() != Some(version.as_str()) {
+        bail!(
+            "--base-source XML version {:?} differs from {}",
+            document.version(),
+            version.as_str()
+        );
+    }
+    let index = ConfigIndex::build(root)?;
+    let mut type_index = BTreeMap::new();
+    let mut object_refs = BTreeMap::new();
+    for generated in index.generated_types.values() {
+        insert(
+            &mut type_index,
+            &generated.type_id,
+            format!("cfg:{}", generated.name),
+        )?;
+    }
+    for entry in index
+        .objects
+        .values()
+        .filter(|entry| entry.kind != "Configuration")
+    {
+        insert(&mut object_refs, &entry.uuid, entry.full_name.clone())?;
+    }
+    for (name, id) in &index.children {
+        insert(&mut object_refs, id, name.clone())?;
+    }
+    Ok(ResolvedIndexes {
+        type_index,
+        object_refs,
+        compatibility_mode: index.compatibility_mode,
+    })
+}
+
+/// A read-only input cannot also be the output, including through an existing
+/// directory link. Resolve the existing part of a not-yet-created output.
+pub(crate) fn require_separate_destination(root: &Path, destination: &Path) -> Result<()> {
+    let root = std::fs::canonicalize(root)?;
+    let output = std::path::absolute(destination)?;
+    let mut ancestor = output.as_path();
+    let resolved = loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(path) => break path.join(output.strip_prefix(ancestor)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().context("cannot resolve output path")?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    if resolved.starts_with(&root) || root.starts_with(&resolved) {
+        bail!("--base-source and output must be separate paths");
+    }
+    Ok(())
+}
+
+fn insert(map: &mut BTreeMap<String, String>, id: &str, name: String) -> Result<()> {
+    if !is_uuid(id) {
+        bail!("invalid main-configuration reference UUID {id}");
+    }
+    if let Some(previous) = map.insert(id.to_ascii_lowercase(), name.clone())
+        && previous != name
+    {
+        bail!("ambiguous main-configuration reference UUID {id}: {previous}, {name}");
+    }
+    Ok(())
+}
+
+pub(crate) fn install(index: &mut ConfigIndex, base: &ResolvedIndexes) -> Result<()> {
+    for (id, name) in &base.type_index {
+        let Some(local) = name.strip_prefix("cfg:") else {
+            continue;
+        };
+        if let Some(previous) = index.external_types.insert(local.to_owned(), id.clone())
+            && previous != *id
+        {
+            bail!("ambiguous main-configuration type {name}");
+        }
+    }
+    for (id, name) in &base.object_refs {
+        // SQL's export index also has owner-qualified synthetic keys for
+        // predefined values. They are not metadata-object identities.
+        if !is_uuid(id) {
+            continue;
+        }
+        if let Some(previous) = index.external_objects.insert(name.clone(), id.clone())
+            && previous != *id
+        {
+            bail!("ambiguous main-configuration object {name}");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn install_source(
+    source: &mut crate::module_blob::MetadataSourceContext,
+    base: &ResolvedIndexes,
+) -> Result<()> {
+    let mut lookup = ConfigIndex::default();
+    install(&mut lookup, base)?;
+    source.set_external_references(lookup.external_types, lookup.external_objects);
+    Ok(())
+}
+
+pub(crate) fn install_descriptor(
+    context: &mut crate::metadata_model::DescriptorContext,
+    base: &ResolvedIndexes,
+) -> Result<()> {
+    install(&mut context.index, base)?;
+    context.source.set_external_references(
+        context.index.external_types.clone(),
+        context.index.external_objects.clone(),
+    );
+    Ok(())
+}
+
+pub(super) fn provider(base: &ResolvedIndexes) -> BaseIndexProvider {
+    let base = base.clone();
+    Arc::new(move || Some(base.clone()))
+}

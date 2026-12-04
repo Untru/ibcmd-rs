@@ -68,10 +68,7 @@ const BINARY_KEY: &str = "40000000-0000-0000-0000-000000000000";
 /// A type the configuration generates (`CatalogRef.X`, `DefinedType.Y`,
 /// `Characteristic.Z`, `CatalogObject.X`, ...) -> its TypeId.
 pub fn generated_type_id(name: &str, context: &DescriptorContext) -> Option<String> {
-    context
-        .index
-        .generated_type(name)
-        .map(|generated| generated.type_id.clone())
+    context.index.generated_type_id(name).map(str::to_owned)
 }
 
 /// A `v8:Type` / `v8:TypeSet` text -> the uuid its pattern item names.
@@ -111,7 +108,13 @@ pub fn type_pattern_items(
     let binary_q = type_el.child("BinaryDataQualifiers");
     let mut keyed: Vec<(String, Brace)> = Vec::new();
     for child in &type_el.children {
-        let name = child.text.trim();
+        let raw = child.text.trim();
+        let canonical = if matches!(child.name.as_str(), "Type" | "TypeSet") {
+            canonical_type_qname(child, type_el)?
+        } else {
+            None
+        };
+        let name = canonical.as_deref().unwrap_or(raw);
         match child.name.as_str() {
             "Type" => keyed.push(match name {
                 "xs:boolean" => (BOOLEAN_KEY.to_string(), brace_list![Brace::str("B")]),
@@ -132,6 +135,37 @@ pub fn type_pattern_items(
     keyed.sort_by(|left, right| left.0.cmp(&right.0));
     keyed.dedup();
     Ok(keyed.into_iter().map(|(_, item)| item).collect())
+}
+
+/// The lexical prefix is not part of a QName's identity. The source parser
+/// retains its in-scope URI, including inherited declarations. Existing
+/// compiler-generated Elements and standalone test fragments without a
+/// declaration may still use the canonical spellings directly.
+fn canonical_type_qname(child: &Element, parent: &Element) -> Result<Option<String>> {
+    let raw = child.text.trim();
+    let Some((prefix, local)) = raw.split_once(':') else {
+        return Ok(None);
+    };
+    let namespace = child.type_qname_namespace.as_deref().or_else(|| {
+        child
+            .namespaces
+            .iter()
+            .chain(parent.namespaces.iter())
+            .find(|(name, _)| name == prefix)
+            .map(|(_, uri)| uri.as_str())
+    });
+    let Some(namespace) = namespace else {
+        return Ok(None);
+    };
+    let canonical = match namespace {
+        "http://v8.1c.ru/8.1/data/enterprise/current-config" => "cfg",
+        "http://www.w3.org/2001/XMLSchema" => "xs",
+        "http://v8.1c.ru/8.1/data/core" => "v8",
+        "http://v8.1c.ru/8.1/data/ui" => "v8ui",
+        "http://v8.1c.ru/8.1/data/enterprise" => "ent",
+        _ => bail!("unknown type namespace {namespace} for {raw}"),
+    };
+    Ok(Some(format!("{canonical}:{local}")))
 }
 
 fn type_id_item(id: String) -> (String, Brace) {
@@ -991,6 +1025,62 @@ pub(crate) mod tests {
             format!(
                 r##"{{"#",{FIXED_ARRAY_TYPE},{{2,{{"#",{DESIGN_TIME_REF_TYPE},{{0,{ENUM_TYPE},{ENUM_VALUE}}}}},{{"N",30}}}}}}"##
             )
+        );
+    }
+
+    #[test]
+    fn type_qname_resolves_inherited_and_nearest_namespace() {
+        let context = context();
+        let inherited = element(
+            r#"<Root xmlns:alias="http://v8.1c.ru/8.1/data/enterprise/current-config"><Type><v8:Type>alias:CatalogRef.Валюты</v8:Type></Type></Root>"#,
+        );
+        let local = element(
+            r#"<Type><v8:Type xmlns:d5p1="http://v8.1c.ru/8.1/data/enterprise/current-config">d5p1:CatalogRef.Валюты</v8:Type></Type>"#,
+        );
+        let expected = format!(r##"{{"Pattern",{{"#",{VALUTA_TYPE}}}}}"##);
+        assert_eq!(
+            text(type_pattern(inherited.child("Type"), &context)),
+            expected
+        );
+        assert_eq!(text(type_pattern(Some(&local), &context)), expected);
+        let shadowed = element(
+            r#"<Root xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config"><Type><v8:Type xmlns:cfg="urn:not-config">cfg:CatalogRef.Валюты</v8:Type></Type></Root>"#,
+        );
+        assert!(
+            type_pattern(shadowed.child("Type"), &context)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown type namespace urn:not-config")
+        );
+    }
+
+    #[test]
+    fn external_reference_lookup_is_separate_and_local_identity_wins() {
+        let mut context = context();
+        const BASE_TYPE: &str = "47480654-5aab-4b06-b8c5-800c9ca60824";
+        assert!(design_time_ref_ids("Catalog.External.EmptyRef", &context).is_err());
+        context
+            .index
+            .external_types
+            .insert("CatalogRef.External".into(), BASE_TYPE.into());
+        context
+            .index
+            .external_types
+            .insert("CatalogRef.Валюты".into(), BASE_TYPE.into());
+        assert_eq!(
+            design_time_ref_ids("Catalog.External.EmptyRef", &context).unwrap(),
+            (BASE_TYPE.to_owned(), NIL_UUID.to_owned())
+        );
+        assert_eq!(
+            named_type_id("cfg:CatalogRef.Валюты", &context).unwrap(),
+            VALUTA_TYPE
+        );
+        assert!(
+            context
+                .index
+                .generated_type("CatalogRef.External")
+                .is_none(),
+            "the main configuration's type must not become a CFE object"
         );
     }
 

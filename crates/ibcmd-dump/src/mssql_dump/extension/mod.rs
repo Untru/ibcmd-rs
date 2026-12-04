@@ -637,6 +637,27 @@ pub fn export_extension_entries_to_source(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
+    export_extension_entries_with_base_to_source(
+        source_profile,
+        entries,
+        output_dir,
+        overwrite,
+        source_version,
+        None,
+    )
+}
+
+/// File export with the main-configuration reference index supplied by the
+/// caller, using the same reference-value path as SQL export.
+#[doc(hidden)]
+pub fn export_extension_entries_with_base_to_source(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    base_provider: Option<BaseIndexProvider>,
+) -> Result<StorageImageSourceExportReport> {
     use std::collections::BTreeSet;
     let physical_entries = entries.len();
     let mut names = BTreeMap::new();
@@ -701,7 +722,7 @@ pub fn export_extension_entries_to_source(
         output_dir,
         overwrite,
         source_version,
-        None,
+        base_provider,
         false,
     )?;
     report
