@@ -103,12 +103,25 @@ impl TemplateAdmission {
             .get(name)
             .context("staged template body has no version")?;
         let previous = old.stored(name);
-        if matches!(kind, StyleLayout::KIND | COMMON_TEMPLATE_KIND) && previous.is_none() {
+        if matches!(
+            kind,
+            StyleLayout::KIND | COMMON_TEMPLATE_KIND | TEMPLATE_KIND
+        ) && previous.is_none()
+        {
             ensure!(
                 !self.old_versions.contains_key(name) && !new_version.is_nil(),
                 "new root resource body has an inconsistent prior or staged version"
             );
             let graphs = self.graphs(old, effective)?;
+            if kind == TEMPLATE_KIND {
+                let owner = graphs
+                    .effective
+                    .owned_template_parent(name)
+                    .context("new Template body has no declared immediate owner")?;
+                return graphs
+                    .effective
+                    .validate_optional_owned_template_body(name, owner, suffix, &next);
+            }
             // This only proves the copy payload. The root lifecycle
             // planner must admit the exact new owner/body inventory.
             return graphs

@@ -371,6 +371,31 @@ published without rewriting its bytes.
 - **WHEN** the ordinary lifecycle is planned
 - **THEN** the transition SHALL fail before changing active data
 
+### Requirement: Publish owned Template lifecycles from their retained owner graph
+
+An ordinary publication SHALL reconcile a separately stored Template with its
+declared retained owner, its typed optional body, and exact version census.
+The ordered owner subtree and first-use class ordering in the registry SHALL
+remain valid. A Report's changed MainDataCompositionSchema SHALL reference a
+declared DataCompositionSchema template with a validated body, and the
+corresponding owner HelpProps reference SHALL be reconciled in the same
+publication. Unrelated descriptor, cache, application and security state SHALL
+be preserved. Any unproved owner change, missing body or mismatched prior
+registry or property reference SHALL refuse before publication.
+
+#### Scenario: Report acquires and removes a main data composition schema
+
+- **GIVEN** an applied Report and a valid source-owned composition schema
+- **WHEN** the ordinary stage adds the template and sets the main schema reference
+- **THEN** its descriptor, body, registry record and owner property SHALL publish atomically
+- **AND** clearing the reference and removing the template SHALL preserve unrelated state
+
+#### Scenario: Main schema reference does not bind the staged template
+
+- **GIVEN** an unknown, wrong-kind or missing-body main schema reference
+- **WHEN** the ordinary publication is planned
+- **THEN** it SHALL refuse without changing the active generation
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

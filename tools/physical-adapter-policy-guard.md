@@ -142,6 +142,13 @@ concatenations.  It remains lexical inventory governance, not a full Rust parser
 or general data-flow analysis, and cannot replace migration of XML policy into
 schema-owned writers.
 
+The retained owned-Template lifecycle adds
+`crates/ibcmd-restructure-engine/src/restructure/bootstrap/existing_owned_templates.rs`
+and `crates/ibcmd-config-apply/src/portable/owned_templates.rs` with empty
+occurrence lists. The scanner reports no UUID literals, name special cases
+or XML policy literals in either file. All 463 previous file records and
+their occurrence counts are preserved; no permission is added.
+
 The standard common-command-group table in
 `crates/ibcmd-1c-vocab/src/command_groups.rs`, formerly
 `src/mssql_dump/mod.rs::COMMON_COMMAND_GROUPS`, is part of the same guarded

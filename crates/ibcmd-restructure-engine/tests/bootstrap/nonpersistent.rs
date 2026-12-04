@@ -3,6 +3,7 @@ use ibcmd_restructure::service_cache::rows;
 use ibcmd_restructure_engine::restructure::caches::{
     help_props::HelpProps, names_tables::NamesTables, synonyms::Synonyms, type_index::TypeIndex,
 };
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -363,6 +364,95 @@ fn nonpersistent_main_schema_requires_bound_valid_owned_template() {
         input.staged_rows.remove(body);
         regenerate_versions(&mut input);
         assert!(plan(&input, &opts).is_err());
+    }
+}
+
+#[test]
+fn existing_report_schema_projects_exact_registry_and_properties_both_directions() {
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        ExistingOwnedTemplatesInput, project_existing_owned_templates,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let plain = input(profile, Mode::Plain);
+        let composed = input(profile, Mode::MainSchema);
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let owner = descriptor_names(&plain, "Report").pop().unwrap();
+        let template = "952a4216-9b06-42b0-b0c4-2f3a13aa00d7";
+        let body = format!("{template}.0");
+        let mut next = input(profile, Mode::Plain);
+        for key in [&owner, &template.to_owned(), &body] {
+            next.staged_rows
+                .insert(key.clone(), composed.staged_rows[key].clone());
+        }
+        regenerate_versions(&mut next);
+        let before = plan(&plain, &opts).unwrap();
+        let after = plan(&next, &opts).unwrap();
+        let cache = |p: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan,
+                     name: &str| {
+            p.params
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap()
+                .bytes
+                .clone()
+        };
+        let mut missing_body = input(profile, Mode::Plain);
+        missing_body.staged_rows = next.staged_rows.clone();
+        missing_body.staged_rows.remove(&body);
+        regenerate_versions(&mut missing_body);
+        assert!(
+            project_existing_owned_templates(&ExistingOwnedTemplatesInput {
+                before: &plain.staged_rows,
+                effective: &missing_body.staged_rows,
+                registry: &cache(&before, rows::REGISTRY),
+                help_props: &cache(&before, rows::HELP_PROPS),
+                profile,
+            })
+            .is_err()
+        );
+        assert!(
+            project_existing_owned_templates(&ExistingOwnedTemplatesInput {
+                before: &plain.staged_rows,
+                effective: &next.staged_rows,
+                registry: &cache(&before, rows::REGISTRY),
+                help_props: &cache(&after, rows::HELP_PROPS),
+                profile,
+            })
+            .is_err()
+        );
+        for (source, target, old, new) in [
+            (&plain, &next, &before, &after),
+            (&next, &plain, &after, &before),
+        ] {
+            let result = project_existing_owned_templates(&ExistingOwnedTemplatesInput {
+                before: &source.staged_rows,
+                effective: &target.staged_rows,
+                registry: &cache(old, rows::REGISTRY),
+                help_props: &cache(old, rows::HELP_PROPS),
+                profile,
+            })
+            .unwrap_or_else(|err| panic!("{profile:?}: {err:#}"));
+            assert_eq!(
+                inflate(&result.registry.bytes).unwrap(),
+                inflate(&cache(new, rows::REGISTRY)).unwrap()
+            );
+            assert_eq!(
+                inflate(&result.help_props.bytes).unwrap(),
+                inflate(&cache(new, rows::HELP_PROPS)).unwrap()
+            );
+            assert_eq!(result.owner_descriptors, BTreeSet::from([owner.clone()]));
+            let delta = BTreeSet::from([template.to_owned(), body.clone()]);
+            if source.staged_rows.contains_key(template) {
+                assert_eq!(result.removed_rows, delta);
+                assert!(result.added_rows.is_empty());
+            } else {
+                assert_eq!(result.added_rows, delta);
+                assert!(result.removed_rows.is_empty());
+            }
+        }
     }
 }
 

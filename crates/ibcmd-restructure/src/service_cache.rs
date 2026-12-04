@@ -320,6 +320,7 @@ pub const NONPERSISTENT_FORM_REFERENCES: &[(&str, OwnedFormRole)] = &[
 pub const NONPERSISTENT_FORM_PROPERTIES: &[(&str, &str)] =
     &[("4", "DefaultForm"), ("11", "AuxiliaryForm")];
 pub const REPORT_COMPOSITION_PROPERTY: &str = "9";
+pub const REPORT_MAIN_SCHEMA_PROPERTY: &str = "MainDataCompositionSchema";
 pub const REPORT_AUXILIARY_VARIANT_PROPERTY: &str = "AuxiliaryVariantForm";
 
 #[cfg(test)]

@@ -183,7 +183,7 @@ fn memberships(graph: &Graph) -> Result<Vec<RootMember>> {
     Ok(result)
 }
 
-fn versions(stored: &BTreeMap<String, &Vec<u8>>) -> Result<ConfigurationVersions> {
+pub(super) fn versions(stored: &BTreeMap<String, &Vec<u8>>) -> Result<ConfigurationVersions> {
     let plain = inflate_complete_row(
         stored
             .get(configuration_rows::VERSIONS)
@@ -194,7 +194,7 @@ fn versions(stored: &BTreeMap<String, &Vec<u8>>) -> Result<ConfigurationVersions
     parse_versions_plain(&plain)
 }
 
-fn owner_census<V>(map: &BTreeMap<String, V>, owner: &str) -> BTreeSet<String> {
+pub(super) fn owner_census<V>(map: &BTreeMap<String, V>, owner: &str) -> BTreeSet<String> {
     let prefix = format!("{owner}.");
     let mut result = map
         .range(prefix.clone()..)
@@ -207,7 +207,7 @@ fn owner_census<V>(map: &BTreeMap<String, V>, owner: &str) -> BTreeSet<String> {
     result
 }
 
-fn owner_absent(
+pub(super) fn owner_absent(
     stored: &BTreeMap<String, &Vec<u8>>,
     versions: &ConfigurationVersions,
     owner: &str,
@@ -326,7 +326,7 @@ fn verify_style_bodies(
     Ok(())
 }
 
-fn same_row(left: Option<&&Vec<u8>>, right: Option<&&Vec<u8>>) -> Result<bool> {
+pub(super) fn same_row(left: Option<&&Vec<u8>>, right: Option<&&Vec<u8>>) -> Result<bool> {
     match (left, right) {
         (None, None) => Ok(true),
         (Some(a), Some(b)) => Ok(a == b || inflate_complete_row(a)? == inflate_complete_row(b)?),

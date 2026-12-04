@@ -166,12 +166,31 @@ pub fn edit_root_leaf_headers(
     root: &str,
     changes: &[(RootLeafAddition, RootLeafAddition)],
 ) -> Result<Vec<u8>> {
+    edit_scoped_leaf_headers(text, root, root, changes)
+}
+
+pub fn edit_owned_leaf_headers(
+    text: &[u8],
+    root: &str,
+    owner: &str,
+    changes: &[(RootLeafAddition, RootLeafAddition)],
+) -> Result<Vec<u8>> {
+    ensure!(owner != root, "owned leaf requires a non-root owner");
+    edit_scoped_leaf_headers(text, root, owner, changes)
+}
+
+fn edit_scoped_leaf_headers(
+    text: &[u8],
+    root: &str,
+    owner: &str,
+    changes: &[(RootLeafAddition, RootLeafAddition)],
+) -> Result<Vec<u8>> {
     let original = parse(text)?;
     ensure!(
         order_from_output(&original)?,
         "root leaf header preimage has noncanonical class order"
     );
-    let membership = root_members(&original, root)?;
+    let membership = scoped_members(&original, root, owner)?;
     let mut seen = BTreeSet::new();
     let mut edits = Vec::new();
     for (before, after) in changes {
@@ -186,17 +205,17 @@ pub fn edit_root_leaf_headers(
             .context("retained root leaf header missing")?;
         let record = &original.records[index];
         ensure!(
-            record.parent == root
+            record.parent == owner
                 && original.classes[record.kind] == before.member.class
                 && original.subtree_end(index) == index + 1,
             "retained root header does not bind a leaf of its declared class"
         );
-        let old = leaf_record(root, record.kind, before).render(original.eol);
+        let old = leaf_record(owner, record.kind, before).render(original.eol);
         ensure!(
             &text[record.start..record.end] == old.as_bytes(),
             "retained root leaf registry record differs from verified descriptor"
         );
-        let new = leaf_record(root, record.kind, after).render(original.eol);
+        let new = leaf_record(owner, record.kind, after).render(original.eol);
         if new != old {
             edits.push((record.start, record.end, new.into_bytes()));
         }
@@ -204,7 +223,8 @@ pub fn edit_root_leaf_headers(
     let result = replace(text, edits)?;
     let verified = parse(&result)?;
     ensure!(
-        verified.classes == original.classes && root_members(&verified, root)? == membership,
+        verified.classes == original.classes
+            && scoped_members(&verified, root, owner)? == membership,
         "retained root leaf edit changed membership or class binding"
     );
     for (_, after) in changes {
@@ -215,7 +235,7 @@ pub fn edit_root_leaf_headers(
         ensure!(
             record.name == after.name
                 && &result[record.start..record.end]
-                    == leaf_record(root, record.kind, after)
+                    == leaf_record(owner, record.kind, after)
                         .render(verified.eol)
                         .as_bytes(),
             "retained leaf header did not round-trip"
@@ -269,14 +289,57 @@ pub fn transition_root_leaves(
     after: &[RootMember],
     additions: &[RootLeafAddition],
 ) -> Result<Vec<u8>> {
+    transition_scoped_leaves(text, root, root, before, after, additions)
+}
+
+/// Edit the leaf membership of a retained non-root owner. The caller binds
+/// the complete direct children (including unchanged nonleaf siblings) to
+/// the source descriptor graph and independently validates every removed
+/// and added leaf. The class table is shared by the entire registry.
+pub fn transition_owned_leaves(
+    text: &[u8],
+    root: &str,
+    owner: &str,
+    before: &[RootMember],
+    after: &[RootMember],
+    additions: &[RootLeafAddition],
+) -> Result<Vec<u8>> {
+    ensure!(owner != root, "owned leaf requires a non-root owner");
+    transition_scoped_leaves(text, root, owner, before, after, additions)
+}
+
+fn scoped_members(main: &SiMain, root: &str, owner: &str) -> Result<Vec<RootMember>> {
+    let roots = root_members(main, root)?;
+    if owner == root {
+        return Ok(roots);
+    }
+    let index = main.index_of(owner).context("leaf scope owner is absent")?;
+    Ok(main.records[index + 1..main.subtree_end(index)]
+        .iter()
+        .filter(|record| record.parent == owner)
+        .map(|record| RootMember {
+            uuid: record.uuid.clone(),
+            class: main.classes[record.kind].clone(),
+        })
+        .collect())
+}
+
+fn transition_scoped_leaves(
+    text: &[u8],
+    root: &str,
+    owner: &str,
+    before: &[RootMember],
+    after: &[RootMember],
+    additions: &[RootLeafAddition],
+) -> Result<Vec<u8>> {
     let original = parse(text)?;
     ensure!(
         order(&original)? == (0..original.classes.len()).collect::<Vec<_>>(),
         "registry class order is not its measured first-use traversal"
     );
     ensure!(
-        root_members(&original, root)? == before,
-        "registry does not match complete old root membership"
+        scoped_members(&original, root, owner)? == before,
+        "registry does not match complete old leaf scope membership"
     );
     let previous = before
         .iter()
@@ -315,7 +378,7 @@ pub fn transition_root_leaves(
             .context("removed root member missing")?;
         ensure!(
             original.subtree_end(index) == index + 1,
-            "root membership removal is not a leaf"
+            "membership removal is not a leaf"
         );
         removals.push(index);
     }
@@ -357,7 +420,7 @@ pub fn transition_root_leaves(
     for member in after {
         if let Some(addition) = added.get(member.uuid.as_str()) {
             pending.push(leaf_record(
-                root,
+                owner,
                 main.kind_of_class(&member.class)
                     .context("new leaf class absent")?,
                 addition,
@@ -373,8 +436,11 @@ pub fn transition_root_leaves(
         }
     }
     if !pending.is_empty() {
+        let parent = main
+            .index_of(owner)
+            .context("leaf scope owner disappeared")?;
         insertions.push(Insertion {
-            at: main.records.len(),
+            at: main.subtree_end(parent),
             records: pending,
         });
     }
@@ -387,9 +453,15 @@ pub fn transition_root_leaves(
     let result = remap_classes(&edited, &parsed, &used)?;
     let verified = parse(&result)?;
     ensure!(
-        order_from_output(&verified)? && root_members(&verified, root)? == after,
-        "edited registry did not bind effective root membership"
+        order_from_output(&verified)? && scoped_members(&verified, root, owner)? == after,
+        "edited registry did not bind effective leaf scope membership"
     );
+    if owner != root {
+        ensure!(
+            root_members(&original, root)? == root_members(&verified, root)?,
+            "owned leaf edit changed root membership"
+        );
+    }
     for addition in additions {
         let index = verified
             .index_of(&addition.member.uuid)
@@ -497,6 +569,66 @@ mod tests {
             synonyms: vec![("ru".into(), "A, {value} and \"\"quotes\"\"".into())],
             flags: (0, 0),
         }
+    }
+
+    #[test]
+    fn owned_leaves_insert_inside_the_owner_subtree_and_remap_global_classes() {
+        let base = row(&[class(0)], &[0]);
+        let main = parse(&base).unwrap();
+        let root = &main.records[0].uuid;
+        let owner = leaf(100, class(1));
+        let sibling = leaf(101, class(2));
+        let roots = vec![owner.member.clone(), sibling.member.clone()];
+        let original =
+            transition_root_leaves(&base, root, &[], &roots, &[owner.clone(), sibling.clone()])
+                .unwrap();
+        let nested = leaf(102, class(3));
+        let second = leaf(103, class(2));
+        let initial_members = vec![nested.member.clone()];
+        let middle = transition_owned_leaves(
+            &original,
+            root,
+            &owner.member.uuid,
+            &[],
+            &initial_members,
+            std::slice::from_ref(&nested),
+        )
+        .unwrap();
+        let next_members = vec![second.member.clone(), nested.member.clone()];
+        let updated = transition_owned_leaves(
+            &middle,
+            root,
+            &owner.member.uuid,
+            &initial_members,
+            &next_members,
+            std::slice::from_ref(&second),
+        )
+        .unwrap();
+        let parsed = parse(&updated).unwrap();
+        assert_eq!(root_members(&parsed, root).unwrap(), roots);
+        assert_eq!(
+            scoped_members(&parsed, root, &owner.member.uuid).unwrap(),
+            next_members
+        );
+        assert_eq!(parsed.classes, vec![class(0), class(1), class(2), class(3)]);
+        assert_eq!(parsed.records.last().unwrap().uuid, sibling.member.uuid);
+        assert_eq!(
+            transition_owned_leaves(&updated, root, &owner.member.uuid, &next_members, &[], &[])
+                .unwrap(),
+            original
+        );
+        assert!(
+            transition_owned_leaves(
+                &updated,
+                root,
+                &sibling.member.uuid,
+                &next_members,
+                &[],
+                &[]
+            )
+            .is_err()
+        );
+        assert!(transition_root_leaves(&updated, root, &roots, &roots[1..], &[]).is_err());
     }
 
     #[test]

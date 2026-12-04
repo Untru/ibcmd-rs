@@ -728,6 +728,7 @@ pub(super) fn plan(
         ..HelpPublication::default()
     };
     let mut registry_projection = None;
+    let mut owned_help_projection = None;
     match scope {
         Some(OrdinaryScope::Help(scope)) => admit_scope(
             &scope,
@@ -742,6 +743,7 @@ pub(super) fn plan(
         Some(OrdinaryScope::RegistryLeaf(scope)) => {
             publication.guard.push_str(&scope.guard);
             registry_projection = Some(scope.registry_for_epoch(&snapshot.params)?);
+            owned_help_projection = scope.owned_help_for_epoch(&snapshot.params)?;
         }
         None => {}
     }
@@ -755,12 +757,20 @@ pub(super) fn plan(
         } else {
             logical_stored_row("Params", &snapshot.params, rows::HELP_PROPS)?
         };
+    if owned_help_projection.is_some() {
+        ensure!(
+            !logical_params.contains_key(&rows::HELP_PROPS.to_ascii_lowercase()),
+            "owned Template HelpProps cannot mix an independent property rewrite"
+        );
+    }
+    let owned_help = owned_help_projection.map(|service| service.bytes);
     let changed_help = help_props::reconcile(
         &effective(&snapshot.active, &snapshot.staged),
         staged_versions,
         profile,
-        before_help,
-    )?;
+        owned_help.clone().or(before_help),
+    )?
+    .or(owned_help);
     let eds = eds_files::plan(
         &snapshot.active,
         &effective(&snapshot.active, &snapshot.staged),

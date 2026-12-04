@@ -129,7 +129,15 @@ pub fn plan_change(
     } else {
         None
     };
-    if registry_leaf.is_some() {
+    let owned_templates = if lifecycle.is_none() && registry_leaf.is_none() {
+        super::owned_templates::admit_owned_templates(source, context.profile, &mut verdict)?
+    } else {
+        None
+    };
+    if owned_templates.is_some() {
+        display = None;
+    }
+    if registry_leaf.is_some() || owned_templates.is_some() {
         let facts = context
             .structural_facts
             .as_ref()
@@ -140,7 +148,8 @@ pub fn plan_change(
             facts.require_retained_root_leaf_scope(source, &context.publication_binding)?;
         }
     }
-    let needs_structural = display.is_none() && registry_leaf.is_none();
+    let needs_structural =
+        display.is_none() && registry_leaf.is_none() && owned_templates.is_none();
     ensure!(
         !changed_templates || (!needs_structural && lifecycle.is_none()),
         "changed existing Template or Style body cannot mix with an unmeasured structural or lifecycle publication"
@@ -181,6 +190,9 @@ pub fn plan_change(
             && registry_leaf
                 .as_ref()
                 .is_none_or(|proof| proof.removed_rows.is_empty())
+            && owned_templates
+                .as_ref()
+                .is_none_or(|plan| plan.proof.removed_rows.is_empty())
             && let Some(deleted) = pending.content(configuration_rows::DELETED)
         {
             ensure!(
@@ -207,6 +219,7 @@ pub fn plan_change(
         ensure!(
             lifecycle.is_some()
                 || registry_leaf.is_some()
+                || owned_templates.is_some()
                 || inventory(&active) == inventory(&staged),
             "an existing object/asset lifecycle needs its registration and service transition"
         );
@@ -216,7 +229,7 @@ pub fn plan_change(
             verdict.reasons
         );
         ensure!(
-            display.is_some() || registry_leaf.is_some(),
+            display.is_some() || registry_leaf.is_some() || owned_templates.is_some(),
             "metadata property changes need a complete shared transition"
         );
         ensure!(
@@ -250,6 +263,12 @@ pub fn plan_change(
             && registry_leaf
                 .as_ref()
                 .is_none_or(|proof| !proof.removed_rows.contains(&row.name.to_ascii_lowercase()))
+            && owned_templates.as_ref().is_none_or(|plan| {
+                !plan
+                    .proof
+                    .removed_rows
+                    .contains(&row.name.to_ascii_lowercase())
+            })
     });
     output.active.append(&mut output.staged);
     output
@@ -307,6 +326,23 @@ pub fn plan_change(
                 true,
                 now,
             )?;
+        }
+    }
+    if let Some(plan) = &owned_templates {
+        ensure!(
+            plan.source_fingerprint() == context.source,
+            "owned Template proof is stale"
+        );
+        for service in [&plan.proof.registry, &plan.proof.help_props] {
+            if params.stored(&service.name).as_ref() != Some(&service.bytes) {
+                super::structural::replace(
+                    &mut output.params,
+                    &service.name,
+                    &service.bytes,
+                    true,
+                    now,
+                )?;
+            }
         }
     }
     super::help_props::publish(&mut output, &staged, context.profile, now)?;

@@ -4430,6 +4430,213 @@ fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
 }
 
 #[test]
+fn existing_report_main_schema_lifecycle_on_both_exact_profiles() {
+    use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_restructure::configuration_service::inflate_complete_row;
+    use ibcmd_restructure::service_cache::rows::{HELP_PROPS, REGISTRY};
+    let physical = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let definitions = db
+            .tables()
+            .map(|table| TableDefinition {
+                name: table.name.clone(),
+                fields: table.fields.clone(),
+                indexes: table.indexes.clone(),
+            })
+            .collect::<Vec<_>>();
+        let rows = definitions
+            .iter()
+            .filter(|d| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&d.name.as_str()))
+            .map(|d| (d.name.clone(), db.rows(&d.name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        (definitions, rows)
+    };
+    let service = |base: &Path, name: &str| {
+        let mut db = FileDb::open(base).unwrap();
+        let mut rows = db
+            .config_rows("PARAMS")
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.file_name.eq_ignore_ascii_case(name))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| row.part_no);
+        inflate_complete_row(
+            &rows
+                .into_iter()
+                .flat_map(|row| row.binary)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let report = "Reports/CovTemplate.xml";
+    let template = "Reports/CovTemplate/Templates/MainSchema.xml";
+    let body = "Reports/CovTemplate/Templates/MainSchema/Ext/Template.xml";
+    for (version, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("own-report-main-schema-lifecycle");
+        let base = dir.join("base");
+        let coverage = repo
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(version);
+        let mut input = files(&fixtures().join(fixture));
+        input.remove("ConfigDumpInfo.xml");
+        let config = String::from_utf8(input["Configuration.xml"].clone()).unwrap();
+        input.insert(
+            "Configuration.xml".into(),
+            config
+                .replace(
+                    "\t\t</ChildObjects>",
+                    "\t\t\t<Report>CovTemplate</Report>\r\n\t\t</ChildObjects>",
+                )
+                .into_bytes(),
+        );
+        input.insert(
+            report.into(),
+            fs::read(coverage.join("combined/native").join(report)).unwrap(),
+        );
+        let write = |root: &Path, values: &BTreeMap<String, Vec<u8>>| {
+            for (relative, bytes) in values {
+                let path = root.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+        };
+        let start = dir.join("start");
+        write(&start, &input);
+        let platform: std::ffi::OsString = format!("--platform={version}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let run = |command: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                command.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if command == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.to_owned().into_os_string());
+            }
+            run_without_platform(&args)
+        };
+        ok(&run("import", Some(&start)));
+        ok(&run("apply", None));
+        let baseline = dir.join("baseline");
+        ok(&run("export", Some(&baseline)));
+        let mut original = files(&baseline);
+        let initial_physical = physical(&base);
+        let initial_registry = service(&base, REGISTRY);
+        let initial_help = service(&base, HELP_PROPS);
+        original.remove("ConfigDumpInfo.xml");
+        let mut enabled = original.clone();
+        let descriptor = String::from_utf8(original[report].clone()).unwrap();
+        let changed = descriptor.replace("<ChildObjects/>", "<ChildObjects>\r\n\t\t\t<Template>MainSchema</Template>\r\n\t\t</ChildObjects>")
+            .replace("<MainDataCompositionSchema/>", "<MainDataCompositionSchema>Report.CovTemplate.Template.MainSchema</MainDataCompositionSchema>");
+        assert_ne!(descriptor, changed);
+        enabled.insert(report.into(), changed.into_bytes());
+        let template_xml = fs::read_to_string(
+            coverage.join("combined/native/CommonTemplates/CovEnglishComposition.xml"),
+        )
+        .unwrap()
+        .replace("<CommonTemplate ", "<Template ")
+        .replace("</CommonTemplate>", "</Template>")
+        .replace(
+            "<Name>CovEnglishComposition</Name>",
+            "<Name>MainSchema</Name>",
+        );
+        enabled.insert(template.into(), template_xml.into_bytes());
+        // The public donor uses the English script variant; this minimal
+        // configuration is Russian. The native DCS writer localizes the
+        // built-in title parameter. Author its measured Russian spelling
+        // so the forward comparison remains byte-exact.
+        assert!(
+            String::from_utf8(original["Configuration.xml"].clone())
+                .unwrap()
+                .contains("<ScriptVariant>Russian</ScriptVariant>")
+        );
+        let schema = fs::read_to_string(
+            coverage.join("combined/native/CommonTemplates/CovEnglishComposition/Ext/Template.xml"),
+        )
+        .unwrap();
+        assert_eq!(schema.matches(">Title</dcscor:parameter>").count(), 1);
+        enabled.insert(
+            body.into(),
+            schema
+                .replace(">Title</dcscor:parameter>", ">Заголовок</dcscor:parameter>")
+                .into_bytes(),
+        );
+        let next = dir.join("next");
+        write(&next, &enabled);
+        ok(&run("import", Some(&next)));
+        let staged = fs::read(base.join("1Cv8.1CD")).unwrap();
+        let applied = run("apply", None);
+        if !applied.status.success() {
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), staged);
+            panic!(
+                "{version} Report MainSchema addition: {}",
+                String::from_utf8_lossy(&applied.stderr)
+            );
+        }
+        let active = dir.join("active");
+        ok(&run("export", Some(&active)));
+        assert!(active.join(template).is_file() && active.join(body).is_file());
+        let mut actual = files(&active);
+        actual.remove("ConfigDumpInfo.xml");
+        let differing = enabled
+            .keys()
+            .chain(actual.keys())
+            .filter(|path| enabled.get(*path) != actual.get(*path))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(
+            differing.is_empty(),
+            "{version} forward Report schema source differences: {differing:?}"
+        );
+        assert!(
+            fs::read_to_string(active.join(report))
+                .unwrap()
+                .contains("Report.CovTemplate.Template.MainSchema")
+        );
+        assert_eq!(physical(&base), initial_physical);
+        assert_ne!(service(&base, REGISTRY), initial_registry);
+        assert_ne!(service(&base, HELP_PROPS), initial_help);
+        assert!(
+            FileDb::open(&base)
+                .unwrap()
+                .config_rows("CONFIGSAVE")
+                .unwrap()
+                .is_empty()
+        );
+        let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+        ok(&run("apply", None));
+        assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        ok(&run("import", Some(&baseline)));
+        ok(&run("apply", None));
+        let reverse = dir.join("reverse");
+        ok(&run("export", Some(&reverse)));
+        let mut restored = files(&reverse);
+        restored.remove("ConfigDumpInfo.xml");
+        assert_eq!(restored, original);
+        assert_eq!(physical(&base), initial_physical);
+        assert_eq!(service(&base, REGISTRY), initial_registry);
+        assert_eq!(service(&base, HELP_PROPS), initial_help);
+        let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+        ok(&run("apply", None));
+        assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+    }
+}
+
+#[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");
     let db = infobase(&dir, "tiny");

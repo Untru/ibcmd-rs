@@ -357,6 +357,34 @@ impl ExistingResourceInventory {
         );
         validate(kind, &body.facts, suffix, packed, &self.styles)
     }
+
+    /// A copy-valid owned template is still not permission to change its
+    /// owning descriptor, membership or reference caches. The caller proves
+    /// those separately; this binds the exact body to its immediate owner.
+    pub fn validate_optional_owned_template_body(
+        &self,
+        name: &str,
+        owner: &str,
+        suffix: &str,
+        packed: &[u8],
+    ) -> Result<()> {
+        let body = self
+            .templates
+            .get(name)
+            .context("body is not a declared owned Template")?;
+        ensure!(
+            body.kind == TEMPLATE_KIND
+                && body.ancestry.first().is_some_and(|id| id == owner)
+                && body_row_suffix(TEMPLATE_KIND) == Some(suffix),
+            "owned Template body does not bind its declared parent and route"
+        );
+        validate(TEMPLATE_KIND, &body.facts, suffix, packed, &self.styles)
+    }
+
+    pub fn owned_template_parent(&self, name: &str) -> Option<&str> {
+        let body = self.templates.get(name)?;
+        (body.kind == TEMPLATE_KIND).then_some(body.ancestry.first()?.as_str())
+    }
 }
 
 /// Catalog and Document help is stored in its declared owner asset. The body

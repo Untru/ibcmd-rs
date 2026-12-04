@@ -623,10 +623,19 @@ pub(crate) fn admit_registry_membership(
 /// Bind the proposed cache edit to complete active/staged logical rows and
 /// their exact versions/deletion census. Backend callers must still prove
 /// physical publication and all typed side effects against this snapshot.
-pub fn project_root_registry_stage(
+pub(super) struct OrdinaryStageInventory {
+    pub(super) before: BTreeMap<String, Vec<u8>>,
+    pub(super) after: BTreeMap<String, Vec<u8>>,
+    pub(super) added_rows: BTreeSet<String>,
+    pub(super) removed_rows: BTreeSet<String>,
+    pub(super) deleted_entries: Vec<(String, DeletedEntryKind)>,
+}
+
+/// Every registry lifecycle uses the same exact ordinary generation,
+/// physical/version census and deletion marker contract.
+pub(super) fn ordinary_stage_inventory(
     source: &ConfigurationSnapshot,
-    profile: BootstrapProfile,
-) -> Result<RootRegistryStageProjection> {
+) -> Result<OrdinaryStageInventory> {
     let state = source.validate()?;
     let ActiveConfiguration::Applied(active) = state.active else {
         anyhow::bail!("root registry stage requires an applied generation");
@@ -634,7 +643,6 @@ pub fn project_root_registry_stage(
     let staged = state.staged.context("root registry stage is absent")?;
     let old = Rows::new(&source.active);
     let pending = Rows::new(&source.staged);
-    let params = Rows::new(&source.params);
     ensure!(
         !super::dynamic_help::has_dynamic_state(source),
         "root registry stage requires ordinary configuration history"
@@ -730,6 +738,30 @@ pub fn project_root_registry_stage(
     };
     let before = packed(&old)?;
     let after = packed(&effective)?;
+    Ok(OrdinaryStageInventory {
+        before,
+        after,
+        added_rows,
+        removed_rows,
+        deleted_entries,
+    })
+}
+
+pub fn project_root_registry_stage(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<RootRegistryStageProjection> {
+    let OrdinaryStageInventory {
+        before,
+        after,
+        added_rows,
+        removed_rows,
+        deleted_entries,
+    } = ordinary_stage_inventory(source)?;
+    let old = Rows::new(&source.active);
+    let pending = Rows::new(&source.staged);
+    let params = Rows::new(&source.params);
+    let effective = old.overlay(&pending, &removed_rows);
     let active_registry = params
         .stored(REGISTRY)
         .context("root registry service row absent")?;

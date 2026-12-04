@@ -11,7 +11,7 @@ pub use enumeration::enumeration_values;
 mod owned_form;
 pub use owned_form::{
     OwnedFormEnvelope, OwnedFormRecord, OwnedForms, owned_command_members, owned_form_record,
-    owned_form_record_for, owned_form_record_with_envelope, owned_forms,
+    owned_form_record_for, owned_form_record_with_envelope, owned_forms, owner_collections,
     validate_complete_member_collections,
 };
 

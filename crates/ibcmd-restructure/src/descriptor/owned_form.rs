@@ -17,7 +17,7 @@ pub struct OwnedForms {
 }
 
 /// Direct owner collections, rather than a recursive UUID-pattern search.
-pub(crate) fn owner_collections<'a>(
+pub fn owner_collections<'a>(
     kind: &str,
     row: &'a Brace,
 ) -> Result<Vec<(&'static str, Coll, &'a [Brace])>> {

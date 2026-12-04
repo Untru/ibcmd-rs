@@ -8,7 +8,10 @@ use std::fmt::Write as _;
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     configuration_service::{inflate_complete_row, parse_root_plain},
-    service_cache::{configuration_rows, rows::REGISTRY},
+    service_cache::{
+        DATA_PROCESSOR_KIND, REPORT_KIND, TEMPLATE_KIND, configuration_rows,
+        rows::{HELP_PROPS, REGISTRY},
+    },
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ServiceRow, is_registry_only_root_leaf_kind, optional_root_leaf_body_suffix,
@@ -41,6 +44,7 @@ pub(super) struct BoundRegistryEdit {
     pub(super) new_leaf_kinds: HashMap<String, &'static str>,
     pub(super) registry: ServiceRow,
     pub(super) old_registry: Vec<u8>,
+    owned_help_props: Option<(Vec<u8>, ServiceRow)>,
     pub(super) header_changes: usize,
     pub(super) guard: String,
 }
@@ -54,6 +58,17 @@ impl BoundRegistryEdit {
             "retained root leaf registry changed after the complete snapshot"
         );
         Ok(self.registry.clone())
+    }
+
+    pub(super) fn owned_help_for_epoch(&self, params: &[StoredRow]) -> Result<Option<ServiceRow>> {
+        let Some((before, after)) = &self.owned_help_props else {
+            return Ok(None);
+        };
+        ensure!(
+            logical_stored_row("Params", params, HELP_PROPS)?.as_ref() == Some(before),
+            "owned Template HelpProps preimage changed after the complete snapshot"
+        );
+        Ok((before != &after.bytes).then(|| after.clone()))
     }
 }
 
@@ -108,6 +123,17 @@ pub(super) fn candidate(
     {
         return Ok(true);
     }
+    // A retained Report or DataProcessor owns a separately stored Template.
+    // This is just a routing hint; the full proof must still bind the owner
+    // and every affected descriptor/body/service row under the SQL lock.
+    let owners = kinds
+        .iter()
+        .filter(|(_, kind)| matches!(**kind, REPORT_KIND | DATA_PROCESSOR_KIND))
+        .map(|(id, _)| id.clone())
+        .collect::<BTreeSet<_>>();
+    if changed.iter().any(|id| owners.contains(id)) {
+        return Ok(true);
+    }
     if has_new_body
         && staged.iter().any(|row| {
             let RowName::Body { owner, suffix } = classify_name(&row.name) else {
@@ -152,6 +178,56 @@ pub(super) fn candidate(
         }
     }
     if !changed.contains(&root.configuration_uuid.to_ascii_lowercase()) {
+        if !owners.is_empty() {
+            let mut selected = changed.clone();
+            selected.extend(
+                staged
+                    .iter()
+                    .filter(|row| !active.contains_key(&row.key()))
+                    .filter_map(|row| match classify_name(&row.name) {
+                        RowName::Body { owner, .. } => Some(owner.to_ascii_lowercase()),
+                        _ => None,
+                    }),
+            );
+            if has_deleted {
+                let deleted = mssql::read_named_rows(
+                    client,
+                    database,
+                    SelectedTable::ConfigSave,
+                    &BTreeSet::from([configuration_rows::DELETED.to_owned()]),
+                )?;
+                if let Some(bytes) =
+                    logical_stored_row("ConfigSave", &deleted, configuration_rows::DELETED)?
+                {
+                    for (name, _) in
+                        ibcmd_module_blob::parse_deleted_plain(&inflate_complete_row(&bytes)?)?
+                    {
+                        selected.insert(
+                            name.split_once('.')
+                                .map_or(name.as_str(), |(owner, _)| owner)
+                                .to_ascii_lowercase(),
+                        );
+                    }
+                }
+            }
+            if !selected.is_empty() {
+                let descriptors =
+                    mssql::read_named_rows(client, database, SelectedTable::Config, &owners)?;
+                for id in owners {
+                    let packed = logical_stored_row("Config", &descriptors, &id)?
+                        .context("owned Template hint has missing parent")?;
+                    let tree = ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(
+                        &packed,
+                    )?)?;
+                    if crate::metadata_model::export::names::owned_objects_strict(&tree)?
+                        .iter()
+                        .any(|(kind, id)| *kind == TEMPLATE_KIND && selected.contains(id))
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         return Ok(false);
     }
     let stage = mssql::read_named_rows(
@@ -323,9 +399,14 @@ fn bind(
             None => admit_registry_membership(source, profile, &mut check)?,
         }
     };
-    let Some(proof) = proof else {
-        return Ok(None);
+    let owned = if proof.is_none() {
+        crate::portable::owned_templates::admit_owned_templates(source, profile, &mut check)?
+    } else {
+        None
     };
+    if proof.is_none() && owned.is_none() {
+        return Ok(None);
+    }
     for state in source.schema_storage.iter().filter(|state| state.id != 0) {
         ensure!(
             state.id == 1
@@ -386,11 +467,67 @@ fn bind(
         )?;
     }
     ensure!(
-        proof.source_fingerprint() == source.fingerprint()?,
+        proof
+            .as_ref()
+            .map(|proof| proof.source_fingerprint())
+            .or_else(|| owned.as_ref().map(|plan| plan.source_fingerprint()))
+            == Some(source.fingerprint()?),
         "retained root leaf snapshot changed"
     );
     let old_registry = logical_stored_row("Params", &source.params, REGISTRY)?
         .context("retained root leaf registry absent")?;
+    if let Some(owned) = owned {
+        let proof = owned.proof;
+        let physical_removed = source
+            .active
+            .iter()
+            .filter(|row| proof.removed_rows.contains(&row.name.to_ascii_lowercase()))
+            .map(|row| row.name.clone())
+            .collect::<Vec<_>>();
+        let removed_parts = physical_removed.len();
+        let removed_rows = physical_removed
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        ensure!(
+            removed_rows.len() == proof.removed_rows.len(),
+            "SQL owned Template removed physical census differs"
+        );
+        let descriptors = proof
+            .owner_descriptors
+            .union(&proof.changed_templates)
+            .cloned()
+            .collect();
+        let new_leaf_kinds = proof
+            .changed_templates
+            .iter()
+            .filter(|id| proof.added_rows.contains(*id))
+            .map(|id| (id.clone(), TEMPLATE_KIND))
+            .collect();
+        let before_help = logical_stored_row("Params", &source.params, HELP_PROPS)?
+            .context("owned Template HelpProps absent")?;
+        let mut guard = mssql::guard_sql(source)?;
+        append_empty_scope_guard(&mut guard);
+        return Ok(Some(BoundRegistryEdit {
+            descriptors,
+            added_rows: proof.added_rows,
+            removed_rows,
+            removed_parts,
+            palette_version_changed: false,
+            role_lifecycle: false,
+            resource_lifecycle: true,
+            role_default_root: None,
+            optional_leaf_bodies: proof.new_bodies,
+            new_leaf_kinds,
+            registry: proof.registry,
+            old_registry,
+            owned_help_props: Some((before_help, proof.help_props)),
+            header_changes: proof.changed_templates.len(),
+            guard,
+        }));
+    }
+    let proof = proof.context("root registry projection disappeared")?;
     let mut descriptors = proof
         .registry
         .modified
@@ -473,6 +610,7 @@ fn bind(
         new_leaf_kinds,
         registry: proof.registry.registry,
         old_registry,
+        owned_help_props: None,
         header_changes,
         guard,
     }))
@@ -1519,6 +1657,235 @@ mod tests {
     #[test]
     fn common_module_lifecycle_binds_sql_and_shared_postgres_publication() {
         resource_lifecycle_binds_sql_and_shared_postgres_publication(FixtureLeaf::Module);
+    }
+
+    fn report_schema_stage(
+        profile: BootstrapProfile,
+        member: bool,
+    ) -> (BTreeMap<String, Vec<u8>>, String, String) {
+        use ibcmd_compiler::compiler::bodies::template::{
+            TemplateKind, TemplateSource, compile_evidenced_template,
+        };
+        use ibcmd_metadata_model::metadata_model::root;
+        let (runtime, dialect, empty) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        };
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let scaffold = fixtures.join("file-infobase").join(empty);
+        let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}"));
+        let anchor = PathBuf::from("existing-report-schema");
+        let root_xml = fs::read_to_string(scaffold.join("Configuration.xml"))
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<Catalog>CovTemplate</Catalog><Report>CovTemplate</Report></ChildObjects>",
+            );
+        let mut report_xml =
+            fs::read_to_string(public.join("combined/native/Reports/CovTemplate.xml")).unwrap();
+        let template_xml = fs::read_to_string(
+            public.join("combined/native/CommonTemplates/CovEnglishComposition.xml"),
+        )
+        .unwrap()
+        .replace("<CommonTemplate ", "<Template ")
+        .replace("</CommonTemplate>", "</Template>")
+        .replace(
+            "<Name>CovEnglishComposition</Name>",
+            "<Name>MainSchema</Name>",
+        );
+        let report =
+            ibcmd_metadata_blob::parse_simple_metadata_xml_properties(report_xml.as_bytes())
+                .unwrap()
+                .uuid;
+        let template =
+            ibcmd_metadata_blob::parse_simple_metadata_xml_properties(template_xml.as_bytes())
+                .unwrap()
+                .uuid;
+        let body = format!("{template}.0");
+        if member {
+            report_xml=report_xml.replace("<ChildObjects/>", "<ChildObjects><Template>MainSchema</Template></ChildObjects>").replace("<MainDataCompositionSchema/>", "<MainDataCompositionSchema>Report.CovTemplate.Template.MainSchema</MainDataCompositionSchema>");
+        }
+        let mut files = vec![
+            (
+                anchor.join("Configuration.xml"),
+                Arc::new(root_xml.as_bytes().to_vec()),
+            ),
+            (
+                anchor.join("Languages/Русский.xml"),
+                Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+            ),
+            (
+                anchor.join("Catalogs/CovTemplate.xml"),
+                Arc::new(
+                    fs::read(public.join("combined/native/Catalogs/CovTemplate.xml")).unwrap(),
+                ),
+            ),
+            (
+                anchor.join("Reports/CovTemplate.xml"),
+                Arc::new(report_xml.into_bytes()),
+            ),
+        ];
+        if member {
+            files.push((
+                anchor.join("Reports/CovTemplate/Templates/MainSchema.xml"),
+                Arc::new(template_xml.into_bytes()),
+            ));
+        }
+        let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+        let facts = root::configuration_facts(root_xml.as_bytes()).unwrap();
+        let mut packed = BTreeMap::from([
+            ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
+            (
+                "version".into(),
+                deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            ),
+        ]);
+        for entry in compiler.index.objects.values() {
+            let xml = &files
+                .iter()
+                .find(|(path, _)| path == &entry.path)
+                .unwrap()
+                .1;
+            packed.insert(
+                entry.uuid.clone(),
+                deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap())
+                    .unwrap(),
+            );
+        }
+        if member {
+            let schema = fs::read(
+                public
+                    .join("combined/native/CommonTemplates/CovEnglishComposition/Ext/Template.xml"),
+            )
+            .unwrap();
+            packed.insert(
+                body.clone(),
+                compile_evidenced_template(
+                    TemplateKind::DataCompositionSchema,
+                    TemplateSource::Bytes(&schema),
+                )
+                .unwrap(),
+            );
+        }
+        let names = packed.keys().cloned().collect::<Vec<_>>();
+        packed.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || {
+                uuid::Uuid::new_v4().to_string()
+            }))
+            .unwrap(),
+        );
+        (packed, template, report)
+    }
+
+    #[test]
+    fn report_schema_membership_binds_sql_and_portable_service_effects() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for add in [true, false] {
+                let (a, _, _) = report_schema_stage(profile, !add);
+                let (b, template, report) = report_schema_stage(profile, add);
+                let expectation = first_packed(profile, b.clone());
+                let (mut source, added, removed) = transition_packed(profile, a, b);
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let meta = meta(row);
+                        (meta.key(), meta)
+                    })
+                    .collect();
+                let proof = bind(&source, profile, &staged, &active)
+                    .unwrap_or_else(|err| panic!("{profile:?}/{add}: {err:#}"))
+                    .expect("owned report schema plan");
+                assert!(
+                    proof.resource_lifecycle
+                        && !proof.role_lifecycle
+                        && proof.descriptors.contains(&report)
+                );
+                assert_eq!(proof.added_rows, added);
+                assert_eq!(
+                    proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
+                    removed
+                );
+                assert_eq!(
+                    proof.new_leaf_kinds.get(&template).copied(),
+                    add.then_some("Template")
+                );
+                let expected = |name| {
+                    inflate_complete_row(
+                        &logical_stored_row("Params", &expectation.params, name)
+                            .unwrap()
+                            .unwrap(),
+                    )
+                    .unwrap()
+                };
+                assert_eq!(
+                    inflate_complete_row(&proof.registry.bytes).unwrap(),
+                    expected(REGISTRY)
+                );
+                let help = proof.owned_help_for_epoch(&source.params).unwrap().unwrap();
+                assert_eq!(
+                    inflate_complete_row(&help.bytes).unwrap(),
+                    expected(HELP_PROPS)
+                );
+                let mut stale = source.params.clone();
+                stale
+                    .iter_mut()
+                    .find(|r| r.name.eq_ignore_ascii_case(HELP_PROPS))
+                    .unwrap()
+                    .bytes[0] ^= 1;
+                assert!(proof.owned_help_for_epoch(&stale).is_err());
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic retained Report schema facts".to_owned();
+                let context =
+                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                let facts = StructuralFacts::verified(
+                    &source,
+                    binding,
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context = context.with_structural_facts(&source, facts).unwrap();
+                let applied = plan_change(&source, &context, &stamp).unwrap();
+                assert!(applied.output().staged.is_empty() && applied.created_tables().is_empty());
+                assert_eq!(applied.output().schema_storage, source.schema_storage);
+                for name in [REGISTRY, HELP_PROPS] {
+                    assert_eq!(
+                        inflate_complete_row(
+                            &logical_stored_row("Params", &applied.output().params, name)
+                                .unwrap()
+                                .unwrap()
+                        )
+                        .unwrap(),
+                        expected(name)
+                    );
+                }
+            }
+        }
     }
 
     #[test]
