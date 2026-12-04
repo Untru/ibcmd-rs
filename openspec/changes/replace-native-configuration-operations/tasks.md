@@ -400,6 +400,14 @@ and `verify-change` / `review-change` to each integrated increment.
   Existing Style body changes have [typed admission and both File CLI proofs](evidence/existing-style-copy-admission-20261203.md),
   including exact retained dependency and selected SQL guard; same-stage
   native and actual SQL execution remain open.
+  [Retained root resources and owned Templates](evidence/retained-resource-body-lifecycle-20261204.md)
+  measure the mixed four-family root cohort and all eleven supported owned
+  Template parent families. The sealed omission correction passes 36/36
+  File, 36/36 PostgreSQL and 18/18 MSSQL owned-Template directed states on
+  both exact profiles. MSSQL root omission is proved on 8.3.27; independent
+  restoration and 8.5.1 body-only publication failures remain under repair.
+  Every SQL candidate is dropped immediately and all disposable source
+  trees are removed; no native source operation is used.
   Existing ScheduledJob lifecycle remains open: exact independent native
   first controls isolate the descriptor and runtime-instance differences.
   [Existing job oracle scope](evidence/existing-scheduled-job-oracle-scope-20261203.md)

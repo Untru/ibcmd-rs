@@ -23,10 +23,10 @@ use sha2::{Digest, Sha256};
 use super::model::{RowMeta, RowName, classify_name, hex_lower, quote_ident, quote_string};
 use crate::{
     portable::{
-        NodeRelationCensus, ROLE_SECURITY_RELATIONS, RoleSecurityCensus,
+        NodeRelationCensus, ROLE_SECURITY_RELATIONS, ROOT_RESOURCE_KINDS, RoleSecurityCensus,
         admit_optional_leaf_lifecycle, admit_registry_membership, admit_retained_leaves,
-        check_change, is_node_relation, retained_common_form_body_hint,
-        retained_functional_option_content_hint, retained_role_body_hint,
+        check_change, is_node_relation, retained_functional_option_content_hint,
+        retained_role_body_hint, retained_root_resource_body_hint,
     },
     snapshot::{
         ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
@@ -176,6 +176,14 @@ pub(super) fn candidate_scope(
     let changed_body_owners = changed_owners(template_suffix);
     let changed_form_owners = changed_owners(form_suffix);
     let changed_role_owners = changed_owners(RoleLayout::BODY_SUFFIX);
+    let changed_resources = ROOT_RESOURCE_KINDS
+        .into_iter()
+        .map(|kind| {
+            let suffix =
+                optional_root_leaf_body_suffix(kind).context("root resource body route missing")?;
+            Ok((kind, changed_owners(suffix)))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let changed_schedule_owners = staged
         .iter()
         .filter_map(|row| {
@@ -201,6 +209,9 @@ pub(super) fn candidate_scope(
         && changed_body_owners.is_empty()
         && changed_form_owners.is_empty()
         && changed_role_owners.is_empty()
+        && changed_resources
+            .iter()
+            .all(|(_, owners)| owners.is_empty())
         && changed_schedule_owners.is_empty()
     {
         return Ok(RegistryCandidate::None);
@@ -265,6 +276,15 @@ pub(super) fn candidate_scope(
     {
         // Retained CommonForm copy still needs its exact source/cache proof,
         // even if there is no metadata descriptor or application Node edit.
+        return Ok(RegistryCandidate::Optional);
+    }
+    if changed.is_empty()
+        && changed_resources
+            .iter()
+            .any(|(kind, owners)| owners.iter().any(|id| kinds.get(id) == Some(kind)))
+    {
+        // Root resource replacements need a typed body and unchanged registry
+        // proof even when the descriptor and membership remain unchanged.
         return Ok(RegistryCandidate::Optional);
     }
     // A separately stored Form is bound through its actual retained parent.
@@ -787,9 +807,9 @@ pub(super) fn plan(
 ) -> Result<Option<BoundRegistryEdit>> {
     let db = quote_ident(database)?;
     let source = mssql::read(client, database)?;
-    let retained_form_body = retained_common_form_body_hint(&source)?;
+    let retained_resource_body = retained_root_resource_body_hint(&source)?;
     let mut query = String::from("SELECT CASE WHEN 1=0");
-    if !retained_form_body {
+    if !retained_resource_body {
         for table in EXTENSION_STATE_TABLES {
             write!(query, " OR EXISTS (SELECT 1 FROM {db}.dbo.{table})").unwrap();
         }
@@ -797,8 +817,8 @@ pub(super) fn plan(
     query.push_str(" THEN 0 ELSE 1 END");
     if super::scalar_i64(client, &query)? != 1 {
         ensure!(
-            !retained_form_body,
-            "retained CommonForm body does not have a registration-free preimage"
+            !retained_resource_body,
+            "retained root resource body does not have a registration-free preimage"
         );
         return Ok(None);
     }
@@ -936,7 +956,7 @@ fn bind_with_registration(
 ) -> Result<Option<BoundRegistryEdit>> {
     let mut check = check_change(source, profile)?;
     let ordinary_display = crate::portable::display::admit(source, &check)?.is_some();
-    let retained_form_body = retained_common_form_body_hint(source)?;
+    let retained_resource_body = retained_root_resource_body_hint(source)?;
     let retained_rights_body = retained_role_body_hint(source)?;
     let retained_fo_content = retained_functional_option_content_hint(source)?;
     let job_proof = crate::portable::scheduled_jobs::prove(source, profile, &check)?;
@@ -948,7 +968,7 @@ fn bind_with_registration(
         scope.require_source(source)?;
     }
     let optional_leaf = if job_proof.is_none()
-        && (retained_form_body
+        && (retained_resource_body
             || retained_rights_body
             || retained_fo_content
             || check.stats.added_files != 0
@@ -960,8 +980,8 @@ fn bind_with_registration(
         None
     };
     ensure!(
-        !retained_form_body || optional_leaf.is_some(),
-        "retained CommonForm body has no complete registry/cache proof"
+        !retained_resource_body || optional_leaf.is_some(),
+        "retained root resource body has no complete registry/cache proof"
     );
     ensure!(
         !retained_rights_body
@@ -1057,7 +1077,7 @@ fn bind_with_registration(
     for state in source
         .schema_storage
         .iter()
-        .filter(|state| state.id != 0 && !retained_form_body && !retained_owned_form_body)
+        .filter(|state| state.id != 0 && !retained_resource_body && !retained_owned_form_body)
     {
         ensure!(
             state.id == 1
@@ -1099,7 +1119,7 @@ fn bind_with_registration(
             .registry
             .registration_free_node_ids
             .as_ref();
-        if expected.is_some_and(BTreeSet::is_empty) && retained_form_body {
+        if expected.is_some_and(BTreeSet::is_empty) && retained_resource_body {
             ibcmd_restructure::names::DbNames::parse_row(&dbnames)?
                 .numbers_of(ibcmd_restructure::names::EXCHANGE_NODE_KIND)
                 .next()
@@ -1468,13 +1488,13 @@ fn bind_with_registration(
         &functional_option_stores,
         true,
     )?);
-    append_retained_scope_guard(&mut guard, !retained_form_body, distributed_empty);
+    append_retained_scope_guard(&mut guard, !retained_resource_body, distributed_empty);
     let retained_registration = distributed_empty
         .map(|bound| bound.transition(source, &removed_rows, &proof.registry.registry.bytes))
         .transpose()?
         .flatten();
     if distributed_empty.is_none()
-        && !(retained_form_body
+        && !(retained_resource_body
             && proof
                 .registry
                 .registration_free_node_ids
@@ -5950,6 +5970,107 @@ mod tests {
             let settled = fs::read(path.join("1Cv8.1CD")).unwrap();
             crate::file_apply::apply(&path, Some(profile)).unwrap();
             assert_eq!(fs::read(path.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+
+    #[test]
+    fn retained_root_module_body_binds_registry_without_structural_scope() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (before, body, _) = resource_stage(profile, FixtureLeaf::Module, true, true, false);
+            let mut after = before.clone();
+            let replacement = ibcmd_module_blob::pack_module_blob_bytes_base_free(
+                b"// retained resource body edit\r\n",
+                None,
+            )
+            .unwrap()
+            .blob;
+            assert_ne!(before[&body], replacement);
+            after.insert(body.clone(), replacement);
+            for (a, b) in [
+                (before.clone(), after.clone()),
+                (after.clone(), before.clone()),
+            ] {
+                let (source, added, removed) = transition_packed(profile, a, b);
+                assert!(added.is_empty() && removed.is_empty());
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let row = meta(row);
+                        (row.key(), row)
+                    })
+                    .collect();
+                assert!(
+                    candidate(&SelectedSnapshot(&source), "synthetic", &staged, &active).unwrap()
+                );
+                let bound = bind(&source, profile, &staged, &active)
+                    .unwrap()
+                    .expect("retained module resource proof");
+                assert!(bound.resource_lifecycle);
+                assert_eq!(bound.optional_leaf_bodies, BTreeSet::from([body.clone()]));
+                assert!(bound.removed_rows.is_empty() && bound.added_rows.is_empty());
+                assert_eq!(
+                    bound.registry_for_epoch(&source.params).unwrap().bytes,
+                    bound.old_registry
+                );
+                assert!(
+                    bound
+                        .cache_rows_for_epoch(&source.params)
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    !bound
+                        .guard
+                        .contains("retained root leaf extension preimage drifted")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn retained_style_body_composes_with_the_typed_copy_validator() {
+        use crate::portable::{ChangeContext, plan_change};
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let style = style_fixture::style_stage(profile);
+            let before = style.packed;
+            let mut after = before.clone();
+            after.insert(style.body.clone(), style.changed);
+            let (mut source, added, removed) = transition_packed(profile, before, after.clone());
+            assert!(added.is_empty() && removed.is_empty());
+            let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+            for row in source
+                .active
+                .iter_mut()
+                .chain(&mut source.staged)
+                .chain(&mut source.params)
+                .chain(&mut source.files)
+            {
+                row.creation = stamp.clone();
+                row.modified = stamp.clone();
+            }
+            let context =
+                ChangeContext::verified(&source, "held retained Style copy".into(), profile, false)
+                    .unwrap();
+            let plan = plan_change(&source, &context, &stamp).unwrap();
+            assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
+            assert_eq!(plan.output().schema_storage, source.schema_storage);
+            assert_eq!(
+                logical_stored_row("Params", &plan.output().params, REGISTRY).unwrap(),
+                logical_stored_row("Params", &source.params, REGISTRY).unwrap()
+            );
+            assert_eq!(
+                logical_stored_row("Config", &plan.output().active, &style.body)
+                    .unwrap()
+                    .as_ref(),
+                Some(&after[&style.body])
+            );
         }
     }
 

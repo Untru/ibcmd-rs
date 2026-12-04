@@ -296,11 +296,19 @@ impl RootRegistryStageProjection {
         self.source_fingerprint
     }
 
-    /// An isolated replacement of an existing CommonForm body proves the
+    /// An isolated replacement of an existing optional resource body proves the
     /// registry and cache preimages but must not change them. Do not impose
     /// the structural extension-scope requirement on this ordinary copy.
-    fn require_retained_common_form_body_only(&self, source: &ConfigurationSnapshot) -> Result<()> {
+    fn require_retained_root_resource_body_only(
+        &self,
+        source: &ConfigurationSnapshot,
+    ) -> Result<()> {
         let params = Rows::new(&source.params);
+        let form_changed = self
+            .registry
+            .modified
+            .iter()
+            .any(|change| change.before.kind == COMMON_FORM_KIND);
         ensure!(
             self.added_rows.is_empty()
                 && self.removed_rows.is_empty()
@@ -313,7 +321,7 @@ impl RootRegistryStageProjection {
                 && !self.registry.modified.is_empty()
                 && self.registry.modified.iter().all(|change| {
                     change.before == change.after
-                        && change.before.kind == COMMON_FORM_KIND
+                        && ROOT_RESOURCE_KINDS.contains(&change.before.kind.as_str())
                         && change.body_changed
                         && !change.descriptor_changed
                         && !change.registry_header_changed
@@ -324,12 +332,13 @@ impl RootRegistryStageProjection {
                             .is_some_and(|(_, present)| present)
                 })
                 && params.stored(REGISTRY).as_ref() == Some(&self.registry.registry.bytes)
-                && self.common_form_caches.len() == 2
+                && self.functional_option_cache.is_none()
+                && self.common_form_caches.len() == if form_changed { 2 } else { 0 }
                 && self
                     .common_form_caches
                     .iter()
                     .all(|row| { params.stored(&row.name).as_ref() == Some(&row.bytes) }),
-            "retained CommonForm body replacement changes registry membership or service bytes"
+            "retained root resource body replacement changes registry membership or service bytes"
         );
         Ok(())
     }
@@ -740,8 +749,27 @@ fn functional_option_hints(source: &ConfigurationSnapshot) -> Result<(bool, bool
     Ok((content, stores))
 }
 
+pub(crate) const ROOT_RESOURCE_KINDS: [&str; 5] = [
+    ibcmd_compiler_families::compiler::bodies::style::Layout::KIND,
+    COMMON_TEMPLATE_KIND,
+    COMMON_PICTURE_KIND,
+    COMMON_MODULE_KIND,
+    COMMON_FORM_KIND,
+];
+
+fn root_resource_body_routes() -> Result<Vec<(&'static str, &'static str)>> {
+    ROOT_RESOURCE_KINDS
+        .into_iter()
+        .map(|kind| {
+            Ok((
+                kind,
+                optional_root_leaf_body_suffix(kind).context("root resource body route missing")?,
+            ))
+        })
+        .collect()
+}
+
 fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
-    use ibcmd_compiler_families::compiler::bodies::style::Layout as Style;
     let state = source.validate()?;
     let ActiveConfiguration::Applied(active) = state.active else {
         return Ok(false);
@@ -749,21 +777,7 @@ fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
     let Some(staged) = state.staged else {
         return Ok(false);
     };
-    let routes = [
-        Style::KIND,
-        COMMON_TEMPLATE_KIND,
-        COMMON_PICTURE_KIND,
-        COMMON_MODULE_KIND,
-        COMMON_FORM_KIND,
-    ]
-    .into_iter()
-    .map(|kind| {
-        Ok((
-            kind,
-            optional_root_leaf_body_suffix(kind).context("root resource body route missing")?,
-        ))
-    })
-    .collect::<Result<Vec<_>>>()?;
+    let routes = root_resource_body_routes()?;
     let names = super::check::root_body_names_many(&source.active, &source.staged, &routes)?;
     if names.is_empty() {
         return Ok(false);
@@ -785,19 +799,18 @@ fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
             return Ok(true);
         }
     }
-    retained_common_form_body_hint(source)
+    retained_root_resource_body_hint(source)
 }
 
-/// Select the isolated retained CommonForm body route even when the ordinary
+/// Select the isolated retained root resource body route even when the ordinary
 /// display checker sees no descriptor change. This is only a hint, never an
 /// admission in its own right. Mixed body edits keep their separate route.
-pub(crate) fn retained_common_form_body_hint(source: &ConfigurationSnapshot) -> Result<bool> {
-    let suffix = optional_root_leaf_body_suffix(COMMON_FORM_KIND)
-        .context("CommonForm body route missing")?;
+pub(crate) fn retained_root_resource_body_hint(source: &ConfigurationSnapshot) -> Result<bool> {
+    let routes = root_resource_body_routes()?;
     if !source.staged.iter().any(|row| {
         row.name
             .split_once('.')
-            .is_some_and(|(_, tail)| tail == suffix)
+            .is_some_and(|(_, tail)| routes.iter().any(|(_, suffix)| tail == *suffix))
     }) {
         return Ok(false);
     }
@@ -808,34 +821,31 @@ pub(crate) fn retained_common_form_body_hint(source: &ConfigurationSnapshot) -> 
     let Some(staged) = state.staged else {
         return Ok(false);
     };
-    let form_names = super::check::root_body_names_many(
-        &source.active,
-        &source.staged,
-        &[(COMMON_FORM_KIND, suffix)],
-    )?;
-    if form_names.is_empty() {
+    let resource_names =
+        super::check::root_body_names_many(&source.active, &source.staged, &routes)?;
+    if resource_names.is_empty() {
         return Ok(false);
     }
     let old = Rows::new(&source.active);
     let pending = Rows::new(&source.staged);
     let before = super::check::version_entries(&active)?;
     let after = super::check::version_entries(&staged)?;
-    let mut replaced_form = false;
-    for body in &form_names {
+    let mut replaced_resource = false;
+    for body in &resource_names {
         if before.contains_key(body)
             && after.contains_key(body)
             && pending.contains(body)
             && old.complete_content(body)? != pending.complete_content(body)?
         {
-            replaced_form = true;
+            replaced_resource = true;
         }
     }
     let control = [rows::ROOT, rows::VERSION, rows::VERSIONS, rows::DELETED];
-    Ok(replaced_form
+    Ok(replaced_resource
         && before.keys().eq(after.keys())
         && pending.names().all(|name| {
             control.contains(&name.as_str())
-                || form_names.contains(name)
+                || resource_names.contains(name)
                 || old.same_payload(&pending, name)
         }))
 }
@@ -865,8 +875,8 @@ pub(crate) fn admit_optional_leaf_lifecycle(
         return Ok(None);
     }
     let proof = project_root_registry_stage(source, profile)?;
-    if retained_common_form_body_hint(source)? {
-        proof.require_retained_common_form_body_only(source)?;
+    if retained_root_resource_body_hint(source)? {
+        proof.require_retained_root_resource_body_only(source)?;
     }
     ensure!(
         !proof.registry.other_root_nonmembership_changed,

@@ -327,6 +327,15 @@ the registry. The same proof SHALL be used for File, PostgreSQL and MSSQL.
 - **WHEN** a new versioned body of the declared type is imported and applied
 - **THEN** only the proved body and service generation changes SHALL publish
 - **AND** the complete registry, unrelated schema and application data SHALL remain unchanged
+- **AND** a writer SHALL use the declared type and profile when the preceding physical body is genuinely absent, while an I/O, transport or corrupt-row error SHALL NOT be treated as absence.
+
+#### Scenario: Replace an isolated cohort of existing root resource bodies
+
+- **GIVEN** retained Style, CommonTemplate, CommonPicture, CommonModule or CommonForm descriptors, an unchanged owner and version-name census, and a stage that replaces only their existing typed bodies
+- **WHEN** publication is planned from the exact active and staged inventories
+- **THEN** the engine SHALL bind every replaced body to its declared root owner, validate its codec, and prove that the packed registry and unrelated service payloads remain unchanged
+- **AND** every applicable CommonForm cache preimage SHALL be bound and preserved, without requiring removal of unrelated settled extension state solely for the body replacement
+- **AND** unrelated changes SHALL follow their own fully bound publication route; an invalid body or inconsistent preimage SHALL refuse before publication.
 
 #### Scenario: Remove the body or the complete template
 

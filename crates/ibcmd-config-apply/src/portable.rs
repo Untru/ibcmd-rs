@@ -22,10 +22,11 @@ pub(crate) mod scheduled_jobs;
 mod structural;
 pub use change::{ChangeContext, plan_change, plan_dynamic_help};
 pub(crate) use root_registry::{
-    FunctionalOptionStoreCensus, NodeRelationCensus, admit_optional_leaf_lifecycle,
-    admit_registry_membership, admit_retained_leaves, default_role_reason, is_node_relation,
-    registrationless_node_scope, registry_membership_candidate, retained_common_form_body_hint,
-    retained_functional_option_content_hint, retained_leaf_candidate, retained_role_body_hint,
+    FunctionalOptionStoreCensus, NodeRelationCensus, ROOT_RESOURCE_KINDS,
+    admit_optional_leaf_lifecycle, admit_registry_membership, admit_retained_leaves,
+    default_role_reason, is_node_relation, registrationless_node_scope,
+    registry_membership_candidate, retained_functional_option_content_hint,
+    retained_leaf_candidate, retained_role_body_hint, retained_root_resource_body_hint,
     role_lifecycle_hint, storage_neutral_property_reason,
 };
 pub use root_registry::{RootRegistryStageProjection, project_root_registry_stage};

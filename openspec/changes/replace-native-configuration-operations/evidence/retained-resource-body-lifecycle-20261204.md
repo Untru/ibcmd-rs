@@ -77,6 +77,60 @@ candidate readback remains mandatory.
 
 The six `mssql::stage_guard::tests::retained_` tests passed, including the
 new root resource and owned-template cases with stale UUID, owner, wrong
-type and residual asset refusals. The full SQL rerun on the corrected
-sealed binary remains to be recorded. Broader #817 acceptance is not
-inferred from this source-side correction.
+type and residual asset refusals.
+
+## Second sealed matrix: omission and independent remaining defects
+
+Commit `9a589e2557121cc75e9fd33ccf239a562d4e8272`, executable SHA256
+`981f5661360e5b752965b8010f37a5a9c0953f2fd22aeab1f726b92faf6e4aa9`:
+
+| Backend | 8.3.27 root/owned | 8.5.1 root/owned | Manifest SHA256 |
+| --- | --- | --- | --- |
+| File | pass/pass | pass/pass | `9b5a4a3f9cecd7ab0f72eb7d8a338232c577251d6e5b0fd520d1d55003aa3c9d` |
+| PostgreSQL | pass/pass | pass/pass | `3e617fe6ebb632b7526113831454ef8a60dafcc87e45fded3e99a99abf109828` |
+| MSSQL | safe refusal/pass | safe refusal/pass | `97ece4171555ff2fa99bc72817e94b2793dbaacc3da9d1a9bb603eaf1463d287` |
+
+Root and owned positive cohorts on File and PostgreSQL completed all
+36 directed states per backend; MSSQL owned Templates completed all 18
+directed states across the two profiles. MSSQL 8.3.27 root omission now
+passes import, apply, export and no-op repeat; the subsequent restoration
+refused because the SpreadsheetDocument writer required a nonexistent
+prior Config body. MSSQL 8.5.1 root first body-only replacement refused
+before publication: the ordinary Help stage reported an unmeasured
+versioned root resource row. Both refusals verified the unchanged image.
+Manifests are respectively `own-retained-resources-sql-8688d56f39b24fca86354297c816a1b6`,
+`own-retained-resources-sql-6b4df95a448d41cc9902b38552213b4e`, and
+`own-retained-resources-sql-5ea2a4410fff4cdfbc6a81492ba7af9e`.
+Each recorded zero native invocations. All eight SQL candidates were
+dropped and their absence verified, with scratch cleanup completed;
+File disposable trees were also cleaned. Broader #817 acceptance remains open.
+
+## Restoration and retained-body publication correction
+
+The optional previous physical row reader now distinguishes an actual
+absent row from a read/transport/decoding error by its typed error.
+SpreadsheetDocument restoration reuses the typed compiler result when
+there is no previous body; it preserves the preceding language spelling
+when there is one. GraphicalSchema likewise no longer conflates failed
+retrieval and absence.
+
+The shared retained CommonForm body-only gate now covers the isolated
+cohort of Style, CommonTemplate, CommonPicture, CommonModule and
+CommonForm. The exact root owner/body routing, closed version census,
+typed codec and complete unchanged registry preimage remain required.
+CommonForm caches, when applicable, are checked and kept unchanged. The
+nonstructural path does not impose unrelated extension removal. The
+existing typed Style/CommonTemplate copy validator is composed with the
+root projection, not skipped. Mixed edits continue through their own
+admission route.
+
+Verification (base `9a589e2557121cc75e9fd33ccf239a562d4e8272`):
+
+- `cargo test --locked -p ibcmd-rs --lib optional_config_blob_distinguishes_absence_from_read_failure --no-default-features`: 1 passed.
+- `cargo test --locked -p ibcmd-rs --lib prepares_base_free_spreadsheet_template_without_fetching_base_blob --no-default-features`: 1 passed.
+- `cargo xtask check --base 9a589e2557121cc75e9fd33ccf239a562d4e8272`: 4/4 steps, including 477 passing config-apply tests, zero failures, 47 pre-existing ignored tests. Both new retained root module and Style copy regressions pass on both profiles.
+- Strict OpenSpec validation and physical-adapter policy: passed.
+
+The next sealed live matrix will verify the actual previously refused
+root restoration/replacement states. Unit/compile gates alone do not
+establish that live acceptance.

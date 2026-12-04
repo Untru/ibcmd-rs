@@ -6028,7 +6028,7 @@ fn prepare_template_body_row_with_resources(
                 return Ok(Vec::new());
             }
             let body_id = format!("{}.0", properties.uuid);
-            let base = fetch_config_blob(sql, database, &body_id).ok();
+            let base = fetch_optional_config_blob(sql, database, &body_id)?;
             let brace_base = base.filter(|blob| {
                 crate::compiler::families::native::inflate(blob).is_ok_and(|plain| {
                     let text = String::from_utf8_lossy(&plain);
@@ -6244,16 +6244,17 @@ fn prepare_spreadsheet_template_body_row_with_resources(
         crate::module_blob::XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed),
         resources,
     )?;
-    let packed = if base_free(sql) {
-        packed
-    } else {
-        let base = fetch_config_blob(sql, database, &body_id)?;
+    let packed = if let Some(base) = fetch_optional_config_blob(sql, database, &body_id)? {
         crate::compiler::bodies::mxl_native::preserve_spreadsheet_language_with_policy(
             &base,
             &packed,
             resources.policy,
             &mut || resources.check(),
         )?
+    } else {
+        // A retained descriptor may gain its first optional body. There is
+        // no preceding native language spelling to preserve in that case.
+        packed
     };
     Ok(vec![PreparedMetadataBodyStage {
         body_id,
@@ -9206,6 +9207,43 @@ fn base_free(sql: &SqlExec) -> bool {
     sql.detached_reason() == Some(BASE_FREE_MISSING_ROW)
 }
 
+/// An absent physical Config row, distinct from failed retrieval.
+#[derive(Debug)]
+struct MissingConfigRow(String);
+
+impl std::fmt::Display for MissingConfigRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Config row not found: {}", self.0)
+    }
+}
+
+impl std::error::Error for MissingConfigRow {}
+
+fn missing_config_row(name: &str) -> anyhow::Error {
+    MissingConfigRow(name.to_owned()).into()
+}
+
+/// Only a genuine absence of the prior physical body permits a base-free
+/// writer for that body. Corrupt data, I/O and SQL errors remain errors.
+fn fetch_optional_config_blob(
+    sql: &SqlExec,
+    database: &str,
+    file_name: &str,
+) -> Result<Option<Vec<u8>>> {
+    if base_free(sql) {
+        return Ok(None);
+    }
+    optional_config_blob_result(fetch_config_blob(sql, database, file_name))
+}
+
+fn optional_config_blob_result(result: Result<Vec<u8>>) -> Result<Option<Vec<u8>>> {
+    match result {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.downcast_ref::<MissingConfigRow>().is_some() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Part 0 of one Config row: from the bulk prefetch, the lab row folder, or
 /// a query.
 fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<Vec<u8>> {
@@ -9225,7 +9263,7 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
         return rows
             .get(stored)
             .map(|bytes| bytes.as_ref().clone())
-            .ok_or_else(|| anyhow!("Config row not found: {file_name}"));
+            .ok_or_else(|| missing_config_row(file_name));
     }
     // A dry run over a large tree fetches thousands of base rows one query
     // at a time (ERP УХ: over an hour through sqlcmd).
@@ -9234,19 +9272,24 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
     // in place of the query.
     if let Some(dir) = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR") {
         let path = PathBuf::from(dir).join(format!("{file_name}__part0.bin"));
-        if let Ok(bytes) = fs::read(&path) {
-            return Ok(bytes);
+        match fs::read(&path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read base Config row {}", path.display()));
+            }
         }
         // Offline, the directory is the whole table: what it lacks, the
         // database lacks.
         if OFFLINE_STAGE.load(std::sync::atomic::Ordering::Relaxed) {
-            bail!("Config row not found: {file_name}");
+            return Err(missing_config_row(file_name));
         }
     }
     let history = active_generation_history(sql, database)?;
     if !history.is_empty() {
         return fetch_effective_row(sql, database, file_name, &history)?
-            .ok_or_else(|| anyhow!("Config row not found: {file_name}"));
+            .ok_or_else(|| missing_config_row(file_name));
     }
     if let SqlBackend::Client(client) = sql.backend() {
         ensure_online("run a query")?;
@@ -9261,7 +9304,7 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
             }
             Ok(())
         })?;
-        let (data_size, bytes) = row.ok_or_else(|| anyhow!("Config row not found: {file_name}"))?;
+        let (data_size, bytes) = row.ok_or_else(|| missing_config_row(file_name))?;
         if bytes.len() as i64 != data_size {
             bail!(
                 "Config row {file_name} DataSize {data_size} does not match BinaryData length {}",
@@ -9286,9 +9329,7 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
     let json = query_json_required(sql, &query, &format!("fetch_config_blob({file_name})"))?;
     let mut rows: Vec<BinaryBlobRow> = serde_json::from_str(&json)
         .with_context(|| format!("failed to parse Config blob JSON for {file_name}"))?;
-    let row = rows
-        .pop()
-        .ok_or_else(|| anyhow!("Config row not found: {file_name}"))?;
+    let row = rows.pop().ok_or_else(|| missing_config_row(file_name))?;
     let bytes = decode_hex(&row.binary_hex)?;
     if bytes.len() != row.data_size as usize {
         return Err(anyhow!(
@@ -16622,6 +16663,24 @@ mod tests {
         let refusal =
             super::spreadsheet_template_for_platform(xml, kept, false, cancelled).unwrap_err();
         assert!(refusal.chain().any(|cause| matches!(cause.downcast_ref::<StorageBuildError>(), Some(StorageBuildError::Interrupted(message)) if message == "test interrupted")));
+    }
+
+    #[test]
+    fn optional_config_blob_distinguishes_absence_from_read_failure() {
+        use super::{missing_config_row, optional_config_blob_result};
+        assert_eq!(
+            optional_config_blob_result(Ok(vec![1, 2])).unwrap(),
+            Some(vec![1, 2])
+        );
+        assert_eq!(
+            optional_config_blob_result(Err(missing_config_row("body"))).unwrap(),
+            None
+        );
+        assert!(
+            optional_config_blob_result(Err(anyhow::anyhow!("Config row not found: body")))
+                .is_err()
+        );
+        assert!(optional_config_blob_result(Err(anyhow::anyhow!("corrupt Config row"))).is_err());
     }
 
     #[test]

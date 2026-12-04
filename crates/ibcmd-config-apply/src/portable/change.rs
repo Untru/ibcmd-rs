@@ -159,14 +159,17 @@ pub fn plan_change(
         !retained_jobs || (lifecycle.is_none() && !changed_templates),
         "ScheduledJob transition mixes an independent lifecycle"
     );
-    let retained_form_body = super::root_registry::retained_common_form_body_hint(source)?;
+    let retained_resource_body = super::root_registry::retained_root_resource_body_hint(source)?;
     let retained_rights_body = super::root_registry::retained_role_body_hint(source)?;
     let retained_fo_content =
         super::root_registry::retained_functional_option_content_hint(source)?;
     let optional_leaf = if !retained_jobs
         && lifecycle.is_none()
-        && !changed_templates
-        && (retained_form_body
+        // The copy checker also classifies retained Style and CommonTemplate
+        // bodies. An isolated root cohort has already bound their exact names;
+        // both the copy validator and the full root projection are required.
+        && (!changed_templates || retained_resource_body)
+        && (retained_resource_body
             || retained_rights_body
             || retained_fo_content
             || display.is_none()
@@ -178,8 +181,8 @@ pub fn plan_change(
         None
     };
     ensure!(
-        !retained_form_body || optional_leaf.is_some(),
-        "retained CommonForm body has no complete registry/cache proof"
+        !retained_resource_body || optional_leaf.is_some(),
+        "retained root resource body has no complete registry/cache proof"
     );
     ensure!(
         !retained_rights_body
@@ -318,7 +321,7 @@ pub fn plan_change(
         let expected = leaf.registry.registration_free_node_ids.as_ref();
         if expected.is_some_and(BTreeSet::is_empty) {
             !context.registration_work
-                && (retained_form_body
+                && (retained_resource_body
                     || (context.configuration_registration_absent != Some(false)
                         && super::registrationless_node_scope(
                             source,
@@ -340,7 +343,7 @@ pub fn plan_change(
         registration_free,
         "existing application nodes require their shared change-registration transition"
     );
-    if (registry_leaf.is_some() && !retained_form_body)
+    if (registry_leaf.is_some() && !retained_resource_body)
         || owned_templates.is_some()
         || registered_display.is_some()
         || owned_forms
