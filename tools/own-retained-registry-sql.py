@@ -7,6 +7,7 @@ stage cloning are never called. Results are own roundtrips, not native parity.
 """
 
 import argparse
+import base64
 import hashlib
 import importlib.util
 import json
@@ -15,6 +16,8 @@ import re
 import shutil
 import subprocess
 import uuid
+import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 
@@ -25,6 +28,15 @@ LAB = SQL.ROOT
 ROLE_CONTROLS = LAB / 'initial-role-first-apply-680d3012eb'
 ROLE_RIGHTS = LAB / 'initial-roles-extended-4ddf47ce07'
 ROLE_RIGHTS_SHA = '15c2d024253af03949dcdf363629be62013203a5473fda34ee6edaf4cfe9cb7f'
+RIGHTS_RELATIVE = 'Roles/CovObjectRights/Ext/Rights.xml'
+# Existing independent native *stored* Role restriction controls, and the
+# separately captured canonical own export of those exact native rows.
+# See evidence/existing-role-source-intake-20261203.md. Do not normalize
+# unrestricted rights generally in this test harness.
+RIGHTS_CANONICAL_SHA = {
+    '8.3.27.2214': 'cb13fb61e056bb03b95623c7a8d4ad06bd1d8a6e90e435e3813772da1a8ca652',
+    '8.5.1.1529': '216f9bf6e9b239300c603913bfd5618b45f509bd65222c85646f386f530827af',
+}
 ROLE_CASES = SQL.ROLE_CASES | {'rights-edit'}
 FORM_CASES = frozenset(SQL.COMMON_FORM_CASES)
 DBNAMES = frozenset(('dbnames', 'dbnamesversion-dbnames'))
@@ -34,6 +46,93 @@ def dbnames(snapshot):
     rows = {key: value for key, value in SQL.service_payloads(snapshot)['params'].items() if key[0] in DBNAMES}
     SQL.require({name for name, _ in rows} == DBNAMES, 'incomplete DBNames census')
     return rows
+
+
+def complete_rights_stream(parts):
+    """Prove the complete physical row, not a successful prefix inflate."""
+    parts = sorted(parts, key=lambda item: item[0])
+    SQL.require(parts and [part for part, _, _, _ in parts] == list(range(len(parts))), 'missing or duplicate Role Rights parts')
+    packed = b''.join(data for _, data, _, _ in parts)
+    SQL.require(all(size == len(packed) and attributes == 0 for _, _, size, attributes in parts), 'invalid Role Rights size/attributes')
+    decoder = zlib.decompressobj(-15)
+    plain = decoder.decompress(packed) + decoder.flush()
+    SQL.require(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail, 'incomplete Role Rights stream')
+    return plain
+
+
+def sql_role_rights_plain(snapshot, table, identity):
+    relations = [rows for name, rows in snapshot['tables'].items() if name.lower() == table.lower()]
+    SQL.require(len(relations) == 1, 'missing or ambiguous Role Rights table')
+    parts = []
+    for row in relations[0]:
+        fields = {name.lower(): value for name, value in row.items()}
+        if fields['filename'].lower() != identity:
+            continue
+        binary = fields['binarydata']
+        if isinstance(binary, dict):
+            data = base64.b64decode(binary['binary'], validate=True)
+        else:
+            SQL.require(isinstance(binary, str) and binary.startswith('\\x'), 'invalid Role Rights bytea')
+            data = bytes.fromhex(binary[2:])
+        parts.append((fields['partno'], data, fields['datasize'], fields['attributes']))
+    return complete_rights_stream(parts)
+
+
+def measured_rights_edit(profile, source, exported, before, staged, applied, reverse):
+    """Only the exact authored compact donor has this independent witness.
+
+    Its two explicit View denials expand to measured dependent Edit denials.
+    Require full native stored plaintext (including flags, conditions, order,
+    templates and every right) and the separately sealed canonical export;
+    no arbitrary semantic equality or general rights suppression is used.
+    """
+    manifest_path = ROLE_RIGHTS / 'manifest.json'
+    SQL.require(__debug__ and SQL.fixture.sha(manifest_path) == ROLE_RIGHTS_SHA, 'Rights donor manifest differs')
+    donor, entry = SQL.fixture.control(ROLE_RIGHTS, json.loads(manifest_path.read_bytes()), profile, 'role-restrictions')
+    descriptor = 'Roles/CovObjectRights.xml'
+    md = SQL.fixture.MD
+
+    def owner(folder):
+        role = ET.parse(folder / descriptor).getroot().find(md + 'Role')
+        SQL.require(role is not None and role.find(md + 'Properties').findtext(md + 'Name') == 'CovObjectRights', 'unbound measured Rights owner')
+        identity = uuid.UUID(role.attrib['uuid'])
+        SQL.require(identity.int != 0, 'nil Rights owner')
+        return str(identity)
+
+    identity = owner(donor / 'source') + '.0'
+    SQL.require(owner(source) + '.0' == identity and owner(exported) + '.0' == identity, 'measured Rights owner changed')
+    input_sha = SQL.fixture.sha(source / RIGHTS_RELATIVE)
+    SQL.require(input_sha == entry['source'][RIGHTS_RELATIVE], 'Rights source is not the exact measured authored donor')
+    native = json.loads((donor / 'applied-rows.json').read_bytes())
+    native_plain = complete_rights_stream([
+        (row['part'], bytes.fromhex(row['hex']), row['size'], row['attributes'])
+        for row in native['services']['CONFIG'] if row['name'].lower() == identity
+    ])
+    old_plain = sql_role_rights_plain(before, 'Config', identity)
+    staged_plain = sql_role_rights_plain(staged, 'ConfigSave', identity)
+    active_plain = sql_role_rights_plain(applied, 'Config', identity)
+    restored_plain = sql_role_rights_plain(reverse, 'Config', identity)
+    xml_sha = SQL.fixture.sha(exported / RIGHTS_RELATIVE)
+    digest = lambda data: hashlib.sha256(data).hexdigest()
+    exact = native_plain == staged_plain == active_plain and old_plain == restored_plain and old_plain != active_plain and xml_sha == RIGHTS_CANONICAL_SHA[profile]
+    return {'exact': exact, 'native_donor_manifest_sha256': ROLE_RIGHTS_SHA,
+            'native_donor_readback_sha256': entry['readback_sha256'], 'authored_xml_sha256': input_sha,
+            'native_plain_sha256': digest(native_plain), 'staged_plain_sha256': digest(staged_plain),
+            'applied_plain_sha256': digest(active_plain), 'before_plain_sha256': digest(old_plain),
+            'reversed_plain_sha256': digest(restored_plain), 'canonical_export_sha256': xml_sha,
+            'expected_canonical_export_sha256': RIGHTS_CANONICAL_SHA[profile],
+            'plain_bytes': len(native_plain)}
+
+
+def accept_measured_rights_difference(receipt, witness):
+    """Preserve the original strict authored diff in the receipt."""
+    receipt['strict_authored_differences'] = list(receipt['semantic_differences'])
+    receipt['measured_rights_witness'] = witness
+    if (witness['exact'] and receipt['export_diff_paths'] == [RIGHTS_RELATIVE]
+            and receipt['strict_authored_differences'] == [RIGHTS_RELATIVE]):
+        receipt['semantic_differences'] = []
+        return True
+    return False
 
 
 def role_plans(controls, rights_edit):
@@ -306,6 +405,10 @@ class OwnCase(SQL.Case):
         self.receipt['reverse_xml_exact'] = SQL.fixture.canonical_role_tree(restored) == original
         self.receipt['reverse_stage_empty'] = SQL.stage_empty(reverse)
         self.receipt['dbnames_exact'] = dbnames(before) == dbnames(staged) == dbnames(applied) == dbnames(repeated) == dbnames(reverse_stage) == dbnames(reverse)
+        rights_witness_ok = True
+        if self.case == 'rights-edit':
+            witness = measured_rights_edit(self.profile, edit, after, before, staged, applied, reverse)
+            rights_witness_ok = accept_measured_rights_difference(self.receipt, witness)
         if role:
             self.receipt['registry_before_sha256'] = hashlib.sha256(SQL.registry_plain(before)).hexdigest()
             self.receipt['registry_applied_sha256'] = hashlib.sha256(SQL.registry_plain(applied)).hexdigest()
@@ -321,7 +424,7 @@ class OwnCase(SQL.Case):
         if self.donor is not None:
             frozen.append(self.donor)
         self.receipt['frozen_sources_unchanged'] = all(SQL.fixture.tree(folder / 'source') == entry['source'] and SQL.fixture.sha(folder / 'applied.1CD') == entry['applied_sha256'] and SQL.fixture.sha(folder / 'applied-rows.json') == entry['readback_sha256'] for folder, entry in frozen)
-        self.receipt['success'] = (self.receipt['stage_empty'] and not self.receipt['semantic_differences'] and self.receipt['reverse_xml_exact'] and cache_restored and self.receipt['reverse_stage_empty'] and self.receipt['dbnames_exact'] and self.receipt['frozen_sources_unchanged'] and all(self.receipt[k]['catalog_equal'] and not self.receipt[k]['nonservice_tables_changed'] for k in ('applied_delta', 'reverse_delta', 'repeat_delta', 'reverse_stage_delta')) and not self.receipt['repeat_delta']['tables_changed'])
+        self.receipt['success'] = (rights_witness_ok and self.receipt['stage_empty'] and not self.receipt['semantic_differences'] and self.receipt['reverse_xml_exact'] and cache_restored and self.receipt['reverse_stage_empty'] and self.receipt['dbnames_exact'] and self.receipt['frozen_sources_unchanged'] and all(self.receipt[k]['catalog_equal'] and not self.receipt[k]['nonservice_tables_changed'] for k in ('applied_delta', 'reverse_delta', 'repeat_delta', 'reverse_stage_delta')) and not self.receipt['repeat_delta']['tables_changed'])
         self.record()
 
 
