@@ -235,10 +235,11 @@ pub fn without_adoption(
                         bail!("namespaced callType attributes are unsupported");
                     }
                     let call_type = attribute.decode_and_unescape_value(reader.decoder())?;
-                    let event_change_and_validate = call_type == "ChangeAndValidate"
-                        && node.name().local_name().as_ref() == b"Event";
+                    let node_name = node.name().local_name();
+                    let change_and_validate = call_type == "ChangeAndValidate"
+                        && matches!(node_name.as_ref(), b"Event" | b"Action");
                     if !matches!(call_type.as_ref(), "Before" | "After" | "Override")
-                        && !event_change_and_validate
+                        && !change_and_validate
                     {
                         bail!("unsupported form interceptor callType {call_type:?}");
                     }

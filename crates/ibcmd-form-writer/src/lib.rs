@@ -271,6 +271,7 @@ struct FormXmlCommand {
     tooltip: Vec<LocalizedString>,
     action: Option<String>,
     extra_actions: Vec<String>,
+    primary_action_change_and_validate: bool,
     functional_options: Vec<String>,
     modifies_saved_data: Option<bool>,
     /// `<Representation>`, member 10. Absent stores 3 and the three words 0,
@@ -6957,6 +6958,7 @@ fn format_native_form_body(
                 tooltip: &tooltip,
                 action: command.action.as_deref().unwrap_or(""),
                 extra_actions: &command.extra_actions,
+                primary_action_change_and_validate: command.primary_action_change_and_validate,
                 representation: command.representation.as_deref(),
                 picture: &command_picture,
                 functional_options: &command_options,
@@ -8194,6 +8196,19 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                 }
                 if local == "Command" && path_ends_with(&path, &["Form", "Commands"]) {
                     current_command = parse_form_command_xml(&event)?;
+                } else if local == ibcmd_form_schema::FormCommandSchema::ACTION_XML_NAME
+                    && path_ends_with(&path, &["Form", "Commands", "Command"])
+                    && xml_attribute_value(&event, "callType")?.as_deref()
+                        == Some("ChangeAndValidate")
+                    && let Some(command) = current_command.as_mut()
+                {
+                    if command.action.is_some() {
+                        anyhow::bail!(
+                            "ChangeAndValidate must be the primary action of {}",
+                            command.name
+                        );
+                    }
+                    command.primary_action_change_and_validate = true;
                 } else if local == "Attribute" && path_ends_with(&path, &["Form", "Attributes"]) {
                     current_attribute = parse_form_attribute_xml(&event)?;
                 // At `Event::Start` the path does not yet carry the element
@@ -8399,6 +8414,14 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                     && path_ends_with(&path, &["Form", "Commands", "Command"])
                     && let Some(command) = current_command.as_mut()
                 {
+                    if xml_attribute_value(&event, "callType")?.as_deref()
+                        == Some("ChangeAndValidate")
+                    {
+                        anyhow::bail!(
+                            "ChangeAndValidate action of {} has no handler",
+                            command.name
+                        );
+                    }
                     if command.action.is_some() {
                         command.extra_actions.push(String::new());
                     } else {
@@ -12980,6 +13003,7 @@ fn parse_form_command_xml(event: &BytesStart<'_>) -> Result<Option<FormXmlComman
         tooltip: Vec::new(),
         action: None,
         extra_actions: Vec::new(),
+        primary_action_change_and_validate: false,
         representation: None,
         functional_options: Vec::new(),
         picture: None,
@@ -22885,6 +22909,28 @@ fn patch_form_body_command_entry(
     {
         replacements.push((action_range.clone(), format_1c_string(action)));
     }
+    if command.primary_action_change_and_validate {
+        use ibcmd_form_schema::FormCommandSchema;
+
+        let Some(call_type) = fields.get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT) else {
+            anyhow::bail!("missing primary action slot for command {}", command.name);
+        };
+        if Some(fields.len()) != FormCommandSchema::member_count_8_3_27(1)
+            || fields
+                .get(FormCommandSchema::ACTION_BINDING_COUNT_SLOT)
+                .is_none_or(|count| text[count.clone()].trim() != "1")
+            || command.action.as_deref().is_none_or(str::is_empty)
+        {
+            anyhow::bail!(
+                "unsupported ChangeAndValidate binding for command {}",
+                command.name
+            );
+        }
+        replacements.push((
+            call_type.clone(),
+            ibcmd_form_native::CHANGE_AND_VALIDATE_ACTION_CODE.to_string(),
+        ));
+    }
     if let Some(current_row_use) = command.current_row_use
         && let Some(current_row_use_range) = fields.get(9)
     {
@@ -23141,6 +23187,17 @@ fn format_form_body_new_command(
         );
     }
     let action = command.action.as_deref().unwrap_or("");
+    let primary_action_call_type = if command.primary_action_change_and_validate {
+        if action.is_empty() {
+            anyhow::bail!(
+                "ChangeAndValidate action of {} has no handler",
+                command.name
+            );
+        }
+        ibcmd_form_native::CHANGE_AND_VALIDATE_ACTION_CODE
+    } else {
+        "0"
+    };
     let current_row_use = if command.current_row_use == Some(FormXmlCommandCurrentRowUse::DontUse) {
         "1"
     } else {
@@ -23160,7 +23217,7 @@ fn format_form_body_new_command(
     };
 
     Ok(format!(
-        "{{11,{{{},{}}},{},{},{},0,0,{{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},{},3,{},0,{},1,0,1,0,0,{}}}",
+        "{{11,{{{},{}}},{},{},{},0,0,{{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},{},3,{},0,{},1,0,1,{primary_action_call_type},0,{}}}",
         command.id,
         uuid,
         format_1c_string(&command.name),
@@ -24163,6 +24220,16 @@ pub fn form_body_base_free_blockers_with_resolver(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_primary_change_and_validate_action_on_adopted_form() -> anyhow::Result<()> {
+        let xml = r#"<Form><Commands><Command name="Run" id="1"><Action callType="ChangeAndValidate">RunHandler</Action></Command></Commands><BaseForm/></Form>"#;
+        let (own_xml, _) = super::adopted_form::without_adoption(xml)?;
+        let properties = super::parse_form_xml_body_properties(own_xml.as_bytes())?;
+        assert!(properties.commands[0].primary_action_change_and_validate);
+        assert_eq!(properties.commands[0].action.as_deref(), Some("RunHandler"));
+        Ok(())
+    }
+
     #[test]
     fn review_empty_command_actions_are_counted_in_both_xml_spellings() -> anyhow::Result<()> {
         for actions in [

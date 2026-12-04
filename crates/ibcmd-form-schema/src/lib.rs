@@ -1986,6 +1986,7 @@ pub struct FormCommandSchema<'a> {
 impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
+    pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
     pub fn member_count_8_3_27(bindings: usize) -> Option<usize> {
