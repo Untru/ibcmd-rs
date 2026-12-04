@@ -26,6 +26,7 @@ use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     common::{Header, Localized, validate_registry_identity},
     export::ObjectNames,
+    registers::owned_forms as register_forms,
     types::type_pattern,
     xml::MetadataXml,
 };
@@ -37,7 +38,7 @@ use ibcmd_restructure::{
         PhysicalTable, TableView, accumulation_option_entry, accumulation_register_entries,
         accumulation_register_layout as l, physical_tables,
     },
-    service_cache::{DOCUMENT_KIND, TYPE_SET_ORDER},
+    service_cache::{DOCUMENT_KIND, FORM_KIND, TYPE_SET_ORDER},
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
@@ -70,6 +71,7 @@ pub(super) fn decode(
     header: Header,
     names: ObjectNames,
     compiler: &DescriptorContext,
+    form_ids: &[String],
 ) -> Result<AccumulationRegister> {
     ensure!(
         names.uuid == header.uuid && names.type_definition.is_none(),
@@ -101,12 +103,10 @@ pub(super) fn decode(
         props.child_text("FullTextSearch") == Some(l::UNUSED),
         "accumulation register full-text search has no measured service contract"
     );
-    for prop in ["DefaultListForm", "AuxiliaryListForm"] {
-        ensure!(
-            props.child_text(prop).is_some_and(str::is_empty),
-            "accumulation register form references require a separate service contract"
-        );
-    }
+    ensure!(
+        register_forms::references_empty(KIND, props)?,
+        "accumulation register form references require a separate service contract"
+    );
     let mut slots = Vec::new();
     let mut generated_identities = BTreeSet::new();
     ensure!(
@@ -141,8 +141,18 @@ pub(super) fn decode(
     }
     let mut members = Vec::new();
     let mut unique_names = BTreeSet::new();
+    let mut forms = Vec::new();
     if let Some(children) = object.child("ChildObjects") {
         for child in &children.children {
+            if child.name == FORM_KIND {
+                forms.push(register_forms::source_member_identity(
+                    KIND,
+                    &header.name,
+                    child,
+                    compiler,
+                )?);
+                continue;
+            }
             let kind = MemberKind::from_xml(&child.name)
                 .context("unmeasured accumulation register member class")?;
             let p = child
@@ -199,6 +209,10 @@ pub(super) fn decode(
             });
         }
     }
+    ensure!(
+        forms == form_ids,
+        "accumulation register Form declarations differ from the separately bound cohort"
+    );
     ensure!(
         members.len() == names.children.len(),
         "unrepresented accumulation register children"
@@ -330,6 +344,7 @@ impl AccumulationRegister {
         &self,
         classes: &mut Vec<String>,
         configuration: &str,
+        owned: &super::owned_forms::InitialOwnedForms,
     ) -> Result<Vec<NewRecord>> {
         let mut result = vec![NewRecord {
             uuid: self.header.uuid.clone(),
@@ -358,6 +373,7 @@ impl AccumulationRegister {
                 });
             }
         }
+        result.extend(owned.records_for_parent(&self.header.uuid, classes)?);
         Ok(result)
     }
     fn totals_kind(&self) -> &'static str {

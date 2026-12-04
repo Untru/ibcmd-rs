@@ -6295,6 +6295,42 @@ fn existing_file_owned_information_register_managed_forms_on_both_exact_profiles
     );
 }
 
+#[test]
+fn existing_file_owned_accumulation_register_managed_forms_on_both_exact_profiles() {
+    existing_file_specialty_nil_form_owners(
+        &[
+            (
+                "AccumulationRegisters",
+                "AccumulationRegister",
+                "CovTemplate_Acc",
+            ),
+            (
+                "AccumulationRegisters",
+                "AccumulationRegister",
+                "CovRegisterType_Turnovers_Acc",
+            ),
+        ],
+        &[
+            ("Documents", "Document", "CovAccumulationRecorder"),
+            (
+                "AccumulationRegisters",
+                "AccumulationRegister",
+                "CovUseStandardCommands_false_Acc",
+            ),
+            (
+                "AccumulationRegisters",
+                "AccumulationRegister",
+                "CovIncludeHelpInContents_true_Acc",
+            ),
+            (
+                "AccumulationRegisters",
+                "AccumulationRegister",
+                "CovEnableTotalsSplitting_true_Acc",
+            ),
+        ],
+    );
+}
+
 fn existing_file_specialty_nil_form_owners(
     families: &[(&str, &str, &str)],
     companions: &[(&str, &str, &str)],

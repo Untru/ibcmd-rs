@@ -633,7 +633,7 @@ pub fn plan_with_clock(
                             register.header.uuid == object,
                             "accumulation register identity differs from staged owner"
                         );
-                        records.extend(register.records(&mut classes, &uuid)?);
+                        records.extend(register.records(&mut classes, &uuid, &owned)?);
                         accumulation_registers.push(register);
                         continue;
                     }

@@ -5,7 +5,7 @@ use ibcmd_metadata_model::metadata_model::{
     common::{CommonCommand, Header, Localized, validate_registry_identity},
     export::ObjectNames,
     registers::owned_forms as register_forms,
-    types::{object_uuid, type_pattern},
+    types::type_pattern,
     xml::MetadataXml,
     xml_names::is_ncname,
 };
@@ -172,19 +172,10 @@ pub(super) fn decode(
     if let Some(children) = object.child("ChildObjects") {
         for child in &children.children {
             if child.name == FORM_KIND {
-                ensure!(
-                    child.children.is_empty()
-                        && child.attrs.is_empty()
-                        && !child.text.trim().is_empty(),
-                    "invalid separate information register Form declaration"
-                );
-                forms.push(object_uuid(
-                    &format!(
-                        "{KIND}.{}.{}.{name}",
-                        header.name,
-                        FORM_KIND,
-                        name = child.text.trim()
-                    ),
+                forms.push(register_forms::source_member_identity(
+                    KIND,
+                    &header.name,
+                    child,
                     compiler,
                 )?);
                 continue;

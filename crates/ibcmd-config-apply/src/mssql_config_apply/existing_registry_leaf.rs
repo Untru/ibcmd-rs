@@ -5644,6 +5644,12 @@ mod tests {
                         } else {
                             "DefaultRecordForm"
                         }
+                    } else if kind == "AccumulationRegister" {
+                        if state == 2 {
+                            "AuxiliaryListForm"
+                        } else {
+                            "DefaultListForm"
+                        }
                     } else if state == 2 {
                         "AuxiliaryChoiceForm"
                     } else if kind == "Enum" {
@@ -5770,8 +5776,73 @@ mod tests {
         });
     }
 
+    const ACCUMULATION_FORM_OWNERS: &[(&str, &str, &str)] = &[
+        (
+            "AccumulationRegisters",
+            "AccumulationRegister",
+            "CovTemplate_Acc",
+        ),
+        (
+            "AccumulationRegisters",
+            "AccumulationRegister",
+            "CovRegisterType_Turnovers_Acc",
+        ),
+    ];
+    const ACCUMULATION_FORM_COMPANIONS: &[(&str, &str, &str)] = &[
+        ("Documents", "Document", "CovAccumulationRecorder"),
+        (
+            "AccumulationRegisters",
+            "AccumulationRegister",
+            "CovUseStandardCommands_false_Acc",
+        ),
+        (
+            "AccumulationRegisters",
+            "AccumulationRegister",
+            "CovIncludeHelpInContents_true_Acc",
+        ),
+        (
+            "AccumulationRegisters",
+            "AccumulationRegister",
+            "CovEnableTotalsSplitting_true_Acc",
+        ),
+    ];
+
+    #[test]
+    fn owned_accumulation_register_managed_forms_bind_initial_and_existing_sql_plans() {
+        exercise_owned_managed_form(|profile, state| {
+            reference_form_stage_with_companions(
+                profile,
+                state,
+                false,
+                ACCUMULATION_FORM_OWNERS,
+                ACCUMULATION_FORM_COMPANIONS,
+            )
+        });
+    }
+
     #[test]
     fn owned_information_register_managed_forms_refuse_roles_and_unrelated_member_groups() {
+        exercise_register_form_refusals(
+            &[("InformationRegisters", "InformationRegister", "CovTemplate")],
+            &[],
+            "Dimension",
+        );
+    }
+
+    #[test]
+    fn owned_accumulation_register_managed_forms_refuse_roles_and_unrelated_member_groups() {
+        exercise_register_form_refusals(
+            ACCUMULATION_FORM_OWNERS,
+            ACCUMULATION_FORM_COMPANIONS,
+            "Resource",
+        );
+    }
+
+    fn exercise_register_form_refusals(
+        owners: &[(&str, &str, &str)],
+        companions: &[(&str, &str, &str)],
+        unrelated: &str,
+    ) {
         use ibcmd_metadata_model::metadata_model::registers::owned_forms as register_forms;
         use ibcmd_restructure::{
             brace::{Brace, parse_row_strict, serialize_row},
@@ -5780,10 +5851,12 @@ mod tests {
         use ibcmd_restructure_engine::restructure::bootstrap::{
             ExistingOwnedFormsInput, project_existing_owned_forms,
         };
-        let owners = [("InformationRegisters", "InformationRegister", "CovTemplate")];
+        let kind = owners[0].1;
+        assert!(owners.iter().all(|(_, family, _)| *family == kind));
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-            let before = reference_form_stage(profile, 1, false, &owners);
-            let after = reference_form_stage(profile, 2, false, &owners);
+            let before =
+                reference_form_stage_with_companions(profile, 1, false, owners, companions);
+            let after = reference_form_stage_with_companions(profile, 2, false, owners, companions);
             let source = first_packed(profile, before.clone());
             let get = |name| {
                 logical_stored_row("Params", &source.params, name)
@@ -5800,60 +5873,79 @@ mod tests {
                 &parse_row_strict(&inflate_complete_row(&after[&root]).unwrap()).unwrap(),
             )
             .unwrap();
-            let owner = &facts
+            let candidates = &facts
                 .children
                 .iter()
-                .find(|(kind, _)| kind == "InformationRegister")
+                .find(|(family, _)| family == kind)
                 .unwrap()
-                .1[0];
-            let tree = parse_row_strict(&inflate_complete_row(&after[owner]).unwrap()).unwrap();
-            let declared = register_forms::members("InformationRegister", &tree).unwrap();
-            let project = |changed: &BTreeMap<String, Vec<u8>>| {
-                project_existing_owned_forms(&ExistingOwnedFormsInput {
-                    before: &before,
-                    effective: changed,
-                    registry: &registry,
-                    help_props: &help,
-                    synonyms: &synonyms,
-                    profile,
-                })
-            };
-            assert!(project(&after).is_ok());
-            let with_role = reference_form_stage(profile, 2, true, &owners);
-            assert!(project(&with_role).is_err());
-            let mut swapped = tree.clone();
-            let [_, _, _, groups @ ..] = swapped.as_list_mut().unwrap().as_mut_slice() else {
-                panic!("groups")
-            };
-            groups.swap(0, 1);
-            assert!(register_forms::members("InformationRegister", &swapped).is_err());
-            let mut changed = after.clone();
-            changed.insert(owner.clone(), deflate(&serialize_row(&swapped)).unwrap());
-            assert!(project(&changed).is_err());
-            let dimension = declared
-                .direct
+                .1;
+            let targets = candidates
                 .iter()
-                .find(|group| group.kind == "Dimension")
-                .unwrap();
-            assert_eq!(dimension.count, 1);
-            let mut missing = tree.clone();
-            let [_, _, _, groups @ ..] = missing.as_list_mut().unwrap().as_mut_slice() else {
-                panic!("groups")
-            };
-            let group = groups
-                .iter_mut()
-                .find(|group| {
-                    group
-                        .as_list()
-                        .and_then(|items| items.first())
-                        .and_then(Brace::as_atom)
-                        == Some(dimension.class)
+                .filter(|owner| {
+                    let tree =
+                        parse_row_strict(&inflate_complete_row(&after[*owner]).unwrap()).unwrap();
+                    let names =
+                        ibcmd_metadata_model::metadata_model::export::object_names(kind, &tree)
+                            .unwrap();
+                    owners
+                        .iter()
+                        .any(|(_, _, name)| names.full_name == format!("{kind}.{name}"))
                 })
-                .unwrap();
-            *group = Brace::List(vec![Brace::atom(dimension.class), Brace::num(0)]);
-            let mut changed = after.clone();
-            changed.insert(owner.clone(), deflate(&serialize_row(&missing)).unwrap());
-            assert!(project(&changed).is_err());
+                .collect::<Vec<_>>();
+            assert_eq!(targets.len(), owners.len());
+            let with_role =
+                reference_form_stage_with_companions(profile, 2, true, owners, companions);
+            for owner in targets {
+                let tree = parse_row_strict(&inflate_complete_row(&after[owner]).unwrap()).unwrap();
+                let declared = register_forms::members(kind, &tree).unwrap();
+                let project = |changed: &BTreeMap<String, Vec<u8>>| {
+                    project_existing_owned_forms(&ExistingOwnedFormsInput {
+                        before: &before,
+                        effective: changed,
+                        registry: &registry,
+                        help_props: &help,
+                        synonyms: &synonyms,
+                        profile,
+                    })
+                };
+                assert!(project(&after).is_ok());
+                let mut changed = after.clone();
+                changed.insert(owner.clone(), with_role[owner].clone());
+                assert!(project(&changed).is_err());
+                let mut swapped = tree.clone();
+                let [_, _, _, groups @ ..] = swapped.as_list_mut().unwrap().as_mut_slice() else {
+                    panic!("groups")
+                };
+                groups.swap(0, 1);
+                assert!(register_forms::members(kind, &swapped).is_err());
+                let mut changed = after.clone();
+                changed.insert(owner.clone(), deflate(&serialize_row(&swapped)).unwrap());
+                assert!(project(&changed).is_err());
+                let member = declared
+                    .direct
+                    .iter()
+                    .find(|group| group.kind == unrelated)
+                    .unwrap();
+                assert_eq!(member.count, 1);
+                let mut missing = tree.clone();
+                let [_, _, _, groups @ ..] = missing.as_list_mut().unwrap().as_mut_slice() else {
+                    panic!("groups")
+                };
+                let group = groups
+                    .iter_mut()
+                    .find(|group| {
+                        group
+                            .as_list()
+                            .and_then(|items| items.first())
+                            .and_then(Brace::as_atom)
+                            == Some(member.class)
+                    })
+                    .unwrap();
+                *group = Brace::List(vec![Brace::atom(member.class), Brace::num(0)]);
+                let mut changed = after.clone();
+                changed.insert(owner.clone(), deflate(&serialize_row(&missing)).unwrap());
+                assert!(project(&changed).is_err());
+            }
         }
     }
 

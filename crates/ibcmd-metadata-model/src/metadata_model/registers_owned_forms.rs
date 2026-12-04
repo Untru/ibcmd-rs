@@ -2,9 +2,11 @@
 //! order is not the order in the metadata registry; both come from the
 //! existing register descriptor model.
 
-use super::super::xml::Element;
+use super::super::{DescriptorContext, types::object_uuid, xml::Element};
 use super::{
-    IR_ATTRIBUTES, IR_COMMANDS, IR_DIMENSIONS, IR_FORMS, IR_RESOURCES, TEMPLATES, parts::collection,
+    ACCUM_ATTRIBUTES, ACCUM_COMMANDS, ACCUM_DIMENSIONS, ACCUM_FORMS, ACCUM_RESOURCES,
+    IR_ATTRIBUTES, IR_COMMANDS, IR_DIMENSIONS, IR_FORMS, IR_RESOURCES, TEMPLATES,
+    parts::collection,
 };
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
@@ -15,6 +17,7 @@ use ibcmd_restructure::{
 use std::collections::{BTreeMap, BTreeSet};
 
 const INFORMATION: &str = ibcmd_schema::metadata_storage_facts::INFORMATION_REGISTER_KIND;
+const ACCUMULATION: &str = ibcmd_schema::accumulation_register::KIND;
 #[derive(Clone, Copy)]
 struct GroupSpec {
     class: &'static str,
@@ -67,9 +70,30 @@ const INFORMATION_LAYOUT: Layout = Layout {
         "AuxiliaryListForm",
     ],
 };
+const ACCUMULATION_LAYOUT: Layout = Layout {
+    stored: &[
+        separate(TEMPLATES, TEMPLATE_KIND),
+        inline(ACCUM_COMMANDS, "Command"),
+        inline(ACCUM_RESOURCES, "Resource"),
+        inline(ACCUM_ATTRIBUTES, "Attribute"),
+        inline(ACCUM_DIMENSIONS, "Dimension"),
+        separate(ACCUM_FORMS, FORM_KIND),
+    ],
+    registry: &[
+        ACCUM_RESOURCES,
+        ACCUM_ATTRIBUTES,
+        ACCUM_DIMENSIONS,
+        ACCUM_FORMS,
+        TEMPLATES,
+        ACCUM_COMMANDS,
+    ],
+    form_class: ACCUM_FORMS,
+    references: &["DefaultListForm", "AuxiliaryListForm"],
+};
 fn layout(kind: &str) -> Option<&'static Layout> {
     match kind {
         INFORMATION => Some(&INFORMATION_LAYOUT),
+        ACCUMULATION => Some(&ACCUMULATION_LAYOUT),
         _ => None,
     }
 }
@@ -214,4 +238,22 @@ pub fn references_empty(kind: &str, properties: &Element) -> Result<bool> {
         .references
         .iter()
         .all(|property| properties.child_text(property).is_some_and(str::is_empty)))
+}
+
+pub fn source_member_identity(
+    kind: &str,
+    owner: &str,
+    child: &Element,
+    context: &DescriptorContext,
+) -> Result<String> {
+    ensure!(
+        supported(kind)
+            && child.name == FORM_KIND
+            && child.children.is_empty()
+            && child.attrs.is_empty()
+            && !child.text.trim().is_empty(),
+        "invalid separate register Form declaration"
+    );
+    let name = child.text.trim();
+    object_uuid(&format!("{kind}.{owner}.{FORM_KIND}.{name}"), context)
 }

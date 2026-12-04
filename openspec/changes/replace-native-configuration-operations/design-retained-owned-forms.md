@@ -143,3 +143,12 @@ and later Template/Command children. Retained Form-only edits project out
 only the exact declared Form group; bind every unchanged inline sibling
 identity and count before touching registry entries. Unmeasured record/
 list Form role wire facts remain the explicit prior nil-reference scope.
+
+### Specialized AccumulationRegister owner
+
+Use the same register-owned Form contract, with the AccumulationRegister's
+own six stored classes and semantic order (different class UUIDs and
+stored positions). Its existing typed recorder/member/totals relations
+and balance/turnover service ownership stay unchanged. The compact source
+keeps the public recorder's complete declared five-register scope; only
+the target register's Form group and Form body/descriptor may change.

@@ -115,6 +115,31 @@ pub(super) fn verified_kind(kind: &str) -> bool {
         || kind == super::accounting_registers::KIND
 }
 
+fn bound_register_forms(
+    kind: &str,
+    owner: &str,
+    tree: &Brace,
+    owned: &[super::owned_descriptors::OwnedDescriptor],
+) -> Result<ibcmd_restructure::descriptor::OwnedForms> {
+    let forms =
+        ibcmd_metadata_model::metadata_model::registers::owned_forms::members(kind, tree)?.forms;
+    let declared = owned
+        .iter()
+        .filter(|child| {
+            child.owner == owner && child.kind == ibcmd_restructure::service_cache::FORM_KIND
+        })
+        .collect::<Vec<_>>();
+    ensure!(
+        declared.iter().all(|child| child.class == forms.class)
+            && declared
+                .iter()
+                .map(|child| child.id.as_str())
+                .eq(forms.identities.iter().map(String::as_str)),
+        "register Form graph differs from exact declared class"
+    );
+    Ok(forms)
+}
+
 /// Prove the complete AST through the existing metadata compiler and its
 /// actual reference graph, not just the fields a tolerant exporter displays.
 /// This revision is intentionally limited to the measured descriptor-only
@@ -582,26 +607,8 @@ pub(super) fn verify(
             .transpose()?;
         let information_register = (candidate.kind == super::information_registers::KIND)
             .then(|| {
-                let forms = ibcmd_metadata_model::metadata_model::registers::owned_forms::members(
-                    &candidate.kind,
-                    &candidate.tree,
-                )?
-                .forms;
-                let declared = owned
-                    .iter()
-                    .filter(|child| {
-                        child.owner == header.uuid
-                            && child.kind == ibcmd_restructure::service_cache::FORM_KIND
-                    })
-                    .collect::<Vec<_>>();
-                ensure!(
-                    declared.iter().all(|child| child.class == forms.class)
-                        && declared
-                            .iter()
-                            .map(|child| child.id.as_str())
-                            .eq(forms.identities.iter().map(String::as_str)),
-                    "information register Form graph differs from exact declared class"
-                );
+                let forms =
+                    bound_register_forms(&candidate.kind, &header.uuid, &candidate.tree, owned)?;
                 super::information_registers::decode(
                     &candidate.xml,
                     header.clone(),
@@ -614,11 +621,14 @@ pub(super) fn verify(
             .transpose()?;
         let accumulation_register = (candidate.kind == super::accumulation_registers::KIND)
             .then(|| {
+                let forms =
+                    bound_register_forms(&candidate.kind, &header.uuid, &candidate.tree, owned)?;
                 super::accumulation_registers::decode(
                     &candidate.xml,
                     header.clone(),
                     object_names(&candidate.kind, &candidate.tree)?,
                     &compiler,
+                    &forms.identities,
                 )
             })
             .transpose()?;
