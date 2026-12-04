@@ -931,6 +931,87 @@ pub struct Role {
     pub header: Header,
 }
 
+/// Edit the declared ordinary Role header against its exact retained identity.
+/// A Role can contain a private tail not represented in XML; neither recompiling
+/// the whole descriptor nor guessing at nested headers would preserve it.
+pub fn patch_retained_role_header(object: &Element, row: &mut Brace) -> Result<bool> {
+    use ibcmd_schema::{
+        extension_adoption::{ExtensionHeaderLayout as Layout, HeaderSpelling},
+        role_rights::{RoleDescriptorLayout as RoleLayout, RoleRightsLayout},
+    };
+
+    anyhow::ensure!(object.name == RoleRightsLayout::KIND, "not a Role source");
+    let id = object.attr("uuid").context("Role source UUID missing")?;
+    let properties = object
+        .child("Properties")
+        .context("Role Properties missing")?;
+    anyhow::ensure!(
+        properties.child("ObjectBelonging").is_none(),
+        "extension Role is not an ordinary retained descriptor"
+    );
+    let outer = row
+        .as_list_mut()
+        .context("Role descriptor envelope missing")?;
+    anyhow::ensure!(
+        outer.len() == RoleLayout::FIELDS
+            && outer.first().and_then(Brace::as_atom) == Some(RoleLayout::VERSION),
+        "unrecognized Role descriptor envelope"
+    );
+    let payload = outer[RoleLayout::PAYLOAD]
+        .as_list_mut()
+        .context("Role descriptor payload missing")?;
+    anyhow::ensure!(
+        payload.len() == RoleLayout::PAYLOAD_FIELDS
+            && payload.first().and_then(Brace::as_atom) == Some(RoleLayout::PAYLOAD_VERSION),
+        "unrecognized Role descriptor payload"
+    );
+    let header = payload[RoleLayout::HEADER]
+        .as_list_mut()
+        .context("Role descriptor header missing")?;
+    let identity = header
+        .get(Layout::IDENTITY)
+        .and_then(Brace::as_list)
+        .context("Role descriptor identity missing")?;
+    let spelling = HeaderSpelling::detect(
+        header
+            .get(Layout::VERSION)
+            .and_then(Brace::as_atom)
+            .context("Role header version missing")?,
+        identity
+            .get(Layout::IDENTITY_VERSION)
+            .and_then(Brace::as_atom)
+            .context("Role identity version missing")?,
+    )
+    .context("unrecognized Role header spelling")?;
+    anyhow::ensure!(
+        header.len() == spelling.ordinary_fields()
+            && identity.len() == Layout::IDENTITY_FIELDS
+            && identity[Layout::IDENTITY_RESERVED].as_atom() == Some("0")
+            && identity[Layout::IDENTITY_UUID]
+                .as_atom()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(id))
+            && uuid::Uuid::parse_str(id).is_ok_and(|value| !value.is_nil())
+            && header[Layout::NAME].as_str().is_some()
+            && header[Layout::COMMENT].as_str().is_some(),
+        "unbound or malformed retained Role header"
+    );
+    ibcmd_restructure::brace::validate_counted_localized_strings(&header[Layout::SYNONYM])?;
+    let authored = super::md_base(id, properties);
+    let authored = authored.as_list().context("compiled Role header missing")?;
+    let mut changed = false;
+    for (property, slot) in [
+        ("Name", Layout::NAME),
+        ("Synonym", Layout::SYNONYM),
+        ("Comment", Layout::COMMENT),
+    ] {
+        if properties.child(property).is_some() && header[slot] != authored[slot] {
+            header[slot] = authored[slot].clone();
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
 impl Role {
     pub fn from_xml(object: &ObjectXml<'_>) -> Result<Self> {
         Ok(Self {

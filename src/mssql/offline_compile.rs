@@ -649,6 +649,19 @@ fn patch_child_headers(
     }
     if let Some(xml) = xml {
         let object = xml.object()?;
+        if object.name == ibcmd_schema::role_rights::RoleRightsLayout::KIND
+            && object
+                .child("Properties")
+                .is_some_and(|properties| properties.child("ObjectBelonging").is_none())
+        {
+            let mut row = ibcmd_restructure::brace::parse_row_strict(
+                &crate::module_blob::inflate_raw(packed)?,
+            )?;
+            if crate::metadata_model::common::patch_retained_role_header(object, &mut row)? {
+                return crate::module_blob::deflate_raw(&brace::serialize_row(&row));
+            }
+            return Ok(packed.to_vec());
+        }
         let Some(children) = object.child("ChildObjects") else {
             return Ok(packed.to_vec());
         };
@@ -667,6 +680,51 @@ fn patch_child_headers(
 #[cfg(test)]
 mod child_header_tests {
     use super::*;
+
+    #[test]
+    fn edited_retained_role_comment_preserves_private_descriptor_tail() {
+        let id = "aaaaaaaa-0000-0000-0000-000000000001";
+        let xml = crate::metadata_model::xml::MetadataXml::parse(format!(
+            "<MetaDataObject><Role uuid=\"{id}\"><Properties><Name>RetainedRole</Name><Synonym/><Comment>edited</Comment></Properties></Role></MetaDataObject>"
+        ).as_bytes()).unwrap();
+        let row = format!(
+            "{{1,{{6,{{3,{{1,0,{id}}},\"RetainedRole\",{{0}},\"old\",0,0,00000000-0000-0000-0000-000000000000,0}},1,0,1}},0}}"
+        );
+        let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
+        let result = patch_child_headers(Some(&xml), &packed).unwrap();
+        let result = crate::metadata_model::brace::parse_row(
+            &crate::module_blob::inflate_raw(&result).unwrap(),
+        )
+        .unwrap();
+        let expected = row.replace("\"old\"", "\"edited\"");
+        assert_eq!(
+            result,
+            crate::metadata_model::brace::parse_row(expected.as_bytes()).unwrap()
+        );
+    }
+
+    #[test]
+    fn retained_role_header_edit_rejects_foreign_identity_and_preserves_absent_comment() {
+        let id = "aaaaaaaa-0000-0000-0000-000000000001";
+        let foreign = "aaaaaaaa-0000-0000-0000-000000000002";
+        let xml = |owner: &str| {
+            crate::metadata_model::xml::MetadataXml::parse(format!(
+                "<MetaDataObject><Role uuid=\"{owner}\"><Properties><Name>RetainedRole</Name><Synonym/></Properties></Role></MetaDataObject>"
+            ).as_bytes()).unwrap()
+        };
+        let row = format!(
+            "{{1,{{6,{{3,{{1,0,{id}}},\"RetainedRole\",{{0}},\"kept\",0,0,00000000-0000-0000-0000-000000000000,0}},1,0,1}},0}}"
+        );
+        let packed = crate::module_blob::deflate_raw(row.as_bytes()).unwrap();
+        assert_eq!(
+            patch_child_headers(Some(&xml(id)), &packed).unwrap(),
+            packed
+        );
+        assert!(patch_child_headers(Some(&xml(foreign)), &packed).is_err());
+        let bad =
+            crate::module_blob::deflate_raw(row.replacen("{6,", "{7,", 1).as_bytes()).unwrap();
+        assert!(patch_child_headers(Some(&xml(id)), &bad).is_err());
+    }
 
     #[test]
     fn edited_child_comment_preserves_unexported_header_fields() {

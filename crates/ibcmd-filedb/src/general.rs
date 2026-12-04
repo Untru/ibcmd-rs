@@ -518,13 +518,15 @@ fn key(table: &Table, index: &IndexDefinition, row: &Row, collation: Collation) 
             .get(at)
             .ok_or_else(|| refused("index record has too few fields"))?;
         if field.nullable {
-            // Both independently observed File runtime registration indexes
-            // use a marker followed by the entire six-byte numeric(10,0)
-            // component. NULL is 00 01 00 00 00 00 00, not a zero-filled
-            // numeric payload. Non-null uses 01 and the ordinary numeric
-            // index encoding below. Other nullable types need their own
-            // measured serialization contract.
-            if field.kind != FieldKind::Numeric || field.length != 10 || field.precision != 0 {
+            // The two exact runtime profiles independently establish the
+            // nullable numeric registration component, the collated variable
+            // text component (including NULL), and non-null boolean values.
+            // A NULL boolean or another layout still needs its own evidence.
+            let numeric =
+                field.kind == FieldKind::Numeric && field.length == 10 && field.precision == 0;
+            let variable_text = field.kind == FieldKind::VarString && field.case_insensitive;
+            let boolean = field.kind == FieldKind::Bool && cell != &Null;
+            if !(numeric || variable_text || boolean) {
                 return Err(refused(format!(
                     "{}: nullable index encoding needs native evidence",
                     index.name
@@ -532,11 +534,25 @@ fn key(table: &Table, index: &IndexDefinition, row: &Row, collation: Collation) 
             }
             capacity += 1;
             if cell == &Null {
-                let payload_width = field.size() - 1;
                 key.push(0);
-                key.push(1);
-                key.resize(key.len() + payload_width - 1, 0);
-                capacity += payload_width;
+                if numeric {
+                    // A full signed numeric zero payload follows the marker.
+                    let payload_width = field.size() - 1;
+                    key.push(1);
+                    key.resize(key.len() + payload_width - 1, 0);
+                    capacity += payload_width;
+                } else {
+                    // NULL text is followed by an empty collated key, not
+                    // per-component zero-padding. Later key components retain
+                    // their original placement and only the full key pads.
+                    let length = if component.length == 0 {
+                        field.length
+                    } else {
+                        component.length.min(field.length)
+                    };
+                    index::append_text_key(collation, "", &mut key)?;
+                    capacity += length as usize * 3 + 2;
+                }
                 continue;
             }
             key.push(1);
@@ -1021,5 +1037,58 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn nullable_variable_text_preserves_following_components() {
+        // Independently observed on both exact File runtime fixture profiles:
+        // NULL has a null marker and an empty collated text value. The next
+        // component follows that value, not the field's maximum capacity.
+        let mut table = indexed_text(128, FieldKind::VarString);
+        table.fields[0].nullable = true;
+        for (value, prefix) in [(Null, vec![0, 1, 0]), (String("".into()), vec![1, 1, 0])] {
+            let row = vec![value, Binary(vec![0x42; 16])];
+            let mut expected = prefix;
+            expected.extend([0x42; 16]);
+            expected.resize(1 + 128 * 3 + 2 + 16, 0);
+            assert_eq!(
+                key(&table, &table.indexes[0], &row, Collation::Russian).unwrap(),
+                expected
+            );
+            assert_eq!(
+                index_width(&table, &table.indexes[0]).unwrap(),
+                expected.len()
+            );
+        }
+    }
+
+    #[test]
+    fn nullable_boolean_nonnull_key_keeps_its_presence_marker() {
+        let mut table = indexed_text(0, FieldKind::Bool);
+        table.fields[0].nullable = true;
+        table.fields[0].case_insensitive = false;
+        for flag in [false, true] {
+            let row = vec![Bool(flag), Binary(vec![0x42; 16])];
+            let mut expected = vec![1, u8::from(flag)];
+            expected.extend([0x42; 16]);
+            assert_eq!(
+                key(&table, &table.indexes[0], &row, Collation::Russian).unwrap(),
+                expected
+            );
+            assert_eq!(
+                index_width(&table, &table.indexes[0]).unwrap(),
+                expected.len()
+            );
+        }
+        // No NULL boolean key was produced by either runtime control.
+        assert!(
+            key(
+                &table,
+                &table.indexes[0],
+                &vec![Null, Binary(vec![0x42; 16])],
+                Collation::Russian
+            )
+            .is_err()
+        );
     }
 }
