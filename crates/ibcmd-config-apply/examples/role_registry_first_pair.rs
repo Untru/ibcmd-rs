@@ -295,6 +295,17 @@ fn closed_cohort(
             )
         })
         .count();
+    let pictures = forward
+        .added
+        .iter()
+        .chain(forward.modified.iter().map(|change| &change.after))
+        .filter(|change| {
+            matches!(
+                change.service,
+                RootLeafService::CommonPictureResource { .. }
+            )
+        })
+        .count();
     let predefined = forward
         .added
         .iter()
@@ -307,7 +318,7 @@ fn closed_cohort(
         })
         .count();
     println!(
-        "{profile:?}: complete stored descriptor graphs, {} added / {} removed / {} retained modifications, Role security {role}, Style resource {style}, CommonTemplate resource {templates}, WebSocket runtime {websocket} (predefined {predefined}), independent root property transition {}, other root property transition {}, {independently_changed_modules} independently changed module bodies preserved from their own preimage, entire registry exact both directions",
+        "{profile:?}: complete stored descriptor graphs, {} added / {} removed / {} retained modifications, Role security {role}, Style resource {style}, CommonTemplate resource {templates}, CommonPicture resource {pictures}, WebSocket runtime {websocket} (predefined {predefined}), independent root property transition {}, other root property transition {}, {independently_changed_modules} independently changed module bodies preserved from their own preimage, entire registry exact both directions",
         forward.added.len(),
         forward.removed.len(),
         forward.modified.len(),
@@ -321,7 +332,13 @@ fn closed_cohort(
 /// expected registry. Never use the new registry as the membership source.
 fn members(folder: &Path) -> Result<(String, Vec<RootMember>), Box<dyn std::error::Error>> {
     let snapshot: Value = serde_json::from_slice(&fs::read(folder.join("applied-rows.json"))?)?;
-    let xml = MetadataXml::parse(&fs::read(folder.join("source/Configuration.xml"))?)?;
+    let source = folder.join("source/Configuration.xml");
+    let config = if source.is_file() {
+        source
+    } else {
+        folder.join("native-export/Configuration.xml")
+    };
+    let xml = MetadataXml::parse(&fs::read(config)?)?;
     let uuid = xml
         .object()?
         .attr("uuid")

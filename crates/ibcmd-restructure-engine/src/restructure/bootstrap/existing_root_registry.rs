@@ -4,6 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::{self as rights, Layout as Role};
 use ibcmd_compiler_families::compiler::bodies::style::{self, Layout as Style, StyleItemKind};
+use ibcmd_compiler_families::compiler::families::assets::{
+    SourceAssetRegistry, SourceAssetRole, decode_picture,
+};
 use ibcmd_metadata_model::metadata_model::{
     bodies_rows::body_row_suffix,
     common::{Header, validate_registry_identity},
@@ -19,7 +22,9 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::{ConfigurationVersions, inflate_complete_row, parse_versions_plain},
-    service_cache::{COMMON_TEMPLATE_KIND, WebSocketClientLayout, configuration_rows},
+    service_cache::{
+        COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, WebSocketClientLayout, configuration_rows,
+    },
 };
 
 use super::{BootstrapProfile, ServiceRow, closed_descriptors::Graph};
@@ -48,6 +53,9 @@ pub enum RootLeafService {
     CommonTemplateResource {
         has_body: bool,
     },
+    CommonPictureResource {
+        has_body: bool,
+    },
     RoleSecurity {
         has_body: bool,
     },
@@ -57,15 +65,41 @@ pub enum RootLeafService {
 }
 
 impl RootLeafService {
-    pub fn optional_body(&self) -> Option<(&'static str, bool)> {
+    pub fn optional_family(&self) -> Option<&'static str> {
         match self {
-            Self::StyleResource { has_body } => Some((Style::SUFFIX, *has_body)),
-            Self::CommonTemplateResource { has_body } => {
-                body_row_suffix(COMMON_TEMPLATE_KIND).map(|suffix| (suffix, *has_body))
-            }
-            Self::RoleSecurity { has_body } => Some((Role::BODY_SUFFIX, *has_body)),
+            Self::StyleResource { .. } => Some(Style::KIND),
+            Self::CommonTemplateResource { .. } => Some(COMMON_TEMPLATE_KIND),
+            Self::CommonPictureResource { .. } => Some(COMMON_PICTURE_KIND),
+            Self::RoleSecurity { .. } => Some(Role::KIND),
             _ => None,
         }
+    }
+
+    pub fn optional_body(&self) -> Option<(&'static str, bool)> {
+        let has_body = match self {
+            Self::StyleResource { has_body }
+            | Self::CommonTemplateResource { has_body }
+            | Self::CommonPictureResource { has_body }
+            | Self::RoleSecurity { has_body } => *has_body,
+            _ => return None,
+        };
+        optional_root_leaf_body_suffix(self.optional_family()?).map(|suffix| (suffix, has_body))
+    }
+}
+
+/// The exact typed optional-body route shared by the held backend planners.
+/// A family having a source asset alone does not imply these lifecycle
+/// semantics; the complete root projection must also prove the transition.
+pub fn optional_root_leaf_body_suffix(kind: &str) -> Option<&'static str> {
+    match kind {
+        Role::KIND => Some(Role::BODY_SUFFIX),
+        Style::KIND => Some(Style::SUFFIX),
+        COMMON_TEMPLATE_KIND => body_row_suffix(kind),
+        COMMON_PICTURE_KIND => SourceAssetRegistry
+            .route(kind, SourceAssetRole::Picture)?
+            .suffix()
+            .strip_prefix('.'),
+        _ => None,
     }
 }
 
@@ -291,8 +325,7 @@ fn same_row(left: Option<&&Vec<u8>>, right: Option<&&Vec<u8>>) -> Result<bool> {
 }
 
 fn supported_root_leaf_kind(kind: &str) -> bool {
-    super::registry_only::admitted(kind)
-        || matches!(kind, Role::KIND | Style::KIND | COMMON_TEMPLATE_KIND)
+    super::registry_only::admitted(kind) || optional_root_leaf_body_suffix(kind).is_some()
 }
 
 fn verify_leaf(
@@ -380,6 +413,26 @@ fn verify_leaf(
             "CommonTemplate leaf owns an unmeasured auxiliary body"
         );
         RootLeafService::CommonTemplateResource {
+            has_body: physical.contains(&body),
+        }
+    } else if kind == COMMON_PICTURE_KIND {
+        let suffix = optional_root_leaf_body_suffix(kind)
+            .context("CommonPicture family has no declared picture route")?;
+        let body = format!("{}.{suffix}", member.uuid);
+        ensure!(
+            physical
+                .iter()
+                .all(|name| name == &member.uuid || name == &body),
+            "CommonPicture leaf owns an unmeasured auxiliary body"
+        );
+        if let Some(bytes) = stored.get(&body) {
+            // Bind complete compression framing before the typed picture
+            // reader validates the image container.
+            inflate_complete_row(bytes)?;
+            decode_picture(bytes)
+                .context("CommonPicture body does not match its native picture envelope")?;
+        }
+        RootLeafService::CommonPictureResource {
             has_body: physical.contains(&body),
         }
     } else {

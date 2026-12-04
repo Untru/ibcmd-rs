@@ -4067,6 +4067,196 @@ fn existing_file_common_template_optional_body_cycle_on_both_exact_profiles() {
 }
 
 #[test]
+fn existing_file_common_picture_optional_body_cycle_on_both_profiles() {
+    use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row, service_cache::rows::REGISTRY,
+    };
+    const DESCRIPTOR: &str = "CommonPictures/CovTemplate.xml";
+    const BODY: &str = "CommonPictures/CovTemplate/Ext/Picture.xml";
+    const IMAGE: &str = "CommonPictures/CovTemplate/Ext/Picture/Picture.png";
+    let physical = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let defs = db
+            .tables()
+            .map(|t| TableDefinition {
+                name: t.name.clone(),
+                fields: t.fields.clone(),
+                indexes: t.indexes.clone(),
+            })
+            .collect::<Vec<_>>();
+        let rows = defs
+            .iter()
+            .filter(|d| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&d.name.as_str()))
+            .map(|d| (d.name.clone(), db.rows(&d.name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        (defs, rows)
+    };
+    let registry = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let mut rows = db
+            .config_rows("PARAMS")
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.file_name.eq_ignore_ascii_case(REGISTRY))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|r| r.part_no);
+        inflate_complete_row(&rows.into_iter().flat_map(|r| r.binary).collect::<Vec<_>>()).unwrap()
+    };
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let png=fs::read(repo.join("tests/fixtures/1c-fixtures/coverage/8.3.27.2214/corpus-graphical-schema-image/input/bodies/pixel.png")).unwrap();
+    for (version, fixture, dialect) in [
+        ("8.3.27.2214", "empty-xml-8.3.27", "2.20"),
+        ("8.5.1.1529", "empty-xml-8.5.1", "2.21"),
+    ] {
+        let dir = scratch("own-common-picture-membership");
+        let base = dir.join("base");
+        let source = dir.join("source");
+        let platform: std::ffi::OsString = format!("--platform={version}").into();
+        let public = repo
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native");
+        let descriptor = fs::read(public.join(DESCRIPTOR)).unwrap();
+        let owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&descriptor)
+            .unwrap()
+            .uuid;
+        let mut input = files(&fixtures().join(fixture));
+        input.remove("ConfigDumpInfo.xml");
+        let config = String::from_utf8(input["Configuration.xml"].clone()).unwrap();
+        let member = "\t\t\t<CommonPicture>CovTemplate</CommonPicture>\r\n";
+        input.insert(
+            "Configuration.xml".into(),
+            config
+                .replace(
+                    "\t\t</ChildObjects>",
+                    &format!("{member}\t\t</ChildObjects>"),
+                )
+                .into_bytes(),
+        );
+        input.insert(DESCRIPTOR.into(), descriptor);
+        let write = |root: &Path, values: &BTreeMap<String, Vec<u8>>| {
+            for (relative, bytes) in values {
+                let path = root.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+        };
+        write(&source, &input);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let run = |command: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                command.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if command == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.to_owned().into_os_string());
+            }
+            run_without_platform(&args)
+        };
+        ok(&run("import", Some(&source)));
+        ok(&run("apply", None));
+        let baseline = dir.join("baseline");
+        ok(&run("export", Some(&baseline)));
+        let old_registry = registry(&base);
+        let old_physical = physical(&base);
+        let mut empty = files(&baseline);
+        empty.remove("ConfigDumpInfo.xml");
+        let mut populated = empty.clone();
+        let picture_xml = format!(
+            "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<ExtPicture xmlns=\"http://v8.1c.ru/8.3/xcf/extrnprops\" xmlns:xr=\"http://v8.1c.ru/8.3/xcf/readable\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" version=\"{dialect}\">\r\n\t<Picture>\r\n\t\t<xr:Abs>Picture.png</xr:Abs>\r\n\t\t<xr:LoadTransparent>false</xr:LoadTransparent>\r\n\t</Picture>\r\n</ExtPicture>"
+        );
+        populated.insert(BODY.into(), picture_xml.into_bytes());
+        populated.insert(IMAGE.into(), png.clone());
+        let mut transparent = populated.clone();
+        let true_xml = String::from_utf8(populated[BODY].clone()).unwrap().replace(
+            "<xr:LoadTransparent>false</xr:LoadTransparent>",
+            "<xr:LoadTransparent>true</xr:LoadTransparent>",
+        );
+        transparent.insert(BODY.into(), true_xml.as_bytes().to_vec());
+        let mut pixelated = transparent.clone();
+        pixelated.insert(BODY.into(),true_xml.replace(
+            "<xr:LoadTransparent>true</xr:LoadTransparent>\r\n",
+            "<xr:LoadTransparent>true</xr:LoadTransparent>\r\n\t\t<xr:TransparentPixel x=\"0\" y=\"0\"/>\r\n",
+        ).into_bytes());
+        let mut removed = empty.clone();
+        let config = String::from_utf8(empty["Configuration.xml"].clone()).unwrap();
+        assert_eq!(config.matches(member).count(), 1);
+        removed.insert(
+            "Configuration.xml".into(),
+            config.replace(member, "").into_bytes(),
+        );
+        removed.remove(DESCRIPTOR);
+        for (i, (expected, member, body)) in [
+            (&populated, true, true),
+            (&transparent, true, true),
+            (&pixelated, true, true),
+            (&empty, true, false),
+            (&transparent, true, true),
+            (&removed, false, false),
+            (&pixelated, true, true),
+            (&empty, true, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let edit = dir.join(format!("edit-{i}"));
+            write(&edit, expected);
+            ok(&run("import", Some(&edit)));
+            let staged = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let applied = run("apply", None);
+            if !applied.status.success() {
+                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), staged);
+                panic!(
+                    "{version} CommonPicture lifecycle step {i}: {}",
+                    String::from_utf8_lossy(&applied.stderr)
+                );
+            }
+            let mut db = FileDb::open(&base).unwrap();
+            let rows = db.config_rows("CONFIG").unwrap();
+            assert_eq!(
+                rows.iter()
+                    .any(|r| r.file_name.eq_ignore_ascii_case(&owner)),
+                member
+            );
+            assert_eq!(
+                rows.iter()
+                    .any(|r| r.file_name.eq_ignore_ascii_case(&format!("{owner}.0"))),
+                body
+            );
+            assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+            drop(db);
+            assert_eq!(physical(&base), old_physical);
+            if member {
+                assert_eq!(registry(&base), old_registry);
+            } else {
+                assert_ne!(registry(&base), old_registry);
+            }
+            let out = dir.join(format!("readback-{i}"));
+            ok(&run("export", Some(&out)));
+            let mut actual = files(&out);
+            actual.remove("ConfigDumpInfo.xml");
+            assert_eq!(&actual, expected, "{version} CommonPicture XML step {i}");
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&run("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+}
+
+#[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");
     let db = infobase(&dir, "tiny");

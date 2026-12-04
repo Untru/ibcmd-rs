@@ -253,6 +253,10 @@ and `verify-change` / `review-change` to each integrated increment.
   graphical, DCS and spreadsheet File cycles and twelve SQL plan
   transitions. Live SQL, native same-stage membership, and Catalog-owned
   Template initial/incremental publication remain open.
+  [Existing CommonPicture lifecycle](evidence/existing-common-picture-membership-20261204.md)
+  reuses the common optional-body registry proof, validates the measured
+  native transparency variants, and proves actual File cycles and both
+  SQL plans. Exact 1529 same-stage native and live SQL execution remain open.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,

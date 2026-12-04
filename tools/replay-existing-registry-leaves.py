@@ -24,9 +24,9 @@ parser.add_argument('--binary-sha256', required=True)
 parser.add_argument('--reader', type=Path, required=True)
 parser.add_argument('--reader-sha256', required=True)
 parser.add_argument('--execute', action='store_true', help='write disposable own File copies; default validates frozen inputs only')
-parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','all'), default='retained',
-                    help='select retained descriptor edits, isolated membership cohorts, Role, Style or CommonTemplate controls')
-parser.add_argument('--controls', type=Path, help='immutable Role, Style or CommonTemplate first-state controls')
+parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','pictures','all'), default='retained',
+                    help='select retained descriptor edits, isolated membership cohorts, Role, Style, CommonTemplate or CommonPicture controls')
+parser.add_argument('--controls', type=Path, help='immutable first-state controls for the selected family')
 parser.add_argument('--role-free-from-valid', action='store_true',
                     help='only first-Role cases, with a role-free preimage produced by own removal from a valid frozen empty-role control')
 args = parser.parse_args()
@@ -49,6 +49,10 @@ style_empty = 'Styles/CovTemplate.xml'
 template_assets = frozenset(f'CommonTemplates/{name}/Ext/Template.xml' for name in
     ('CovEnglishComposition','CovGraphicalSchemaBody','CovMxlFontValue06'))
 dcs_template = 'CommonTemplates/CovEnglishComposition/Ext/Template.xml'
+picture_members = frozenset(('PictureAppearance','PictureBoth','PictureChoice','PictureEmpty','ResourcePicture'))
+picture_descriptors = frozenset(f'CommonPictures/{name}.xml' for name in picture_members)
+picture_assets = frozenset(f'CommonPictures/{name}/Ext/{asset}' for name in picture_members-{'PictureEmpty'}
+    for asset in ('Picture.xml','Picture/Picture.png'))
 env = dict(os.environ, PATH='')
 for key in list(env):
     if key.upper().startswith(('IBCMD_', 'V8', 'ONEC', 'JAVA_', 'JDK_', 'EDT_')):
@@ -205,6 +209,43 @@ def prepare_template_edit(case,target,initial,source):
             expected[dcs_template]=hashlib.sha256(native_bytes).hexdigest()
     return expected,sorted(template_assets),sorted(changed_paths(authored,expected))
 
+def picture_plans(controls):
+    controls=controls.resolve(strict=True)
+    assert controls.is_relative_to(lab)
+    manifest=controls/'manifest.json'
+    assert native.sha(manifest)=='764e79c0a5b7daaa586c42e1965ef4b6db53f60ed2a49d3c882f5b34a1da13c1'
+    evidence=json.loads(manifest.read_bytes())
+    for profile in native.PROFILES:
+        base,entry=native.control(controls,evidence,profile,'templates-body')
+        assert {p for p in entry['source'] if p.startswith('CommonPictures/')}==picture_descriptors|picture_assets
+        for case in ('remove-picture-bodies','remove-all-picture-members'):
+            yield profile,case,base,base,entry,entry,None
+
+def prepare_picture_edit(case,initial,source):
+    shutil.copytree(initial,source)
+    baseline=tree(initial)
+    assert {p for p in baseline if p.startswith('CommonPictures/')}==picture_descriptors|picture_assets
+    remove=set(picture_assets)
+    if case=='remove-all-picture-members':
+        root=source/'Configuration.xml'
+        data=root.read_bytes()
+        matches=list(re.finditer(rb'(?m)^\t\t\t<CommonPicture>([^<]+)</CommonPicture>\r?\n',data))
+        assert {m.group(1).decode() for m in matches}==picture_members and len(matches)==len(picture_members)
+        for match in reversed(matches):
+            data=data[:match.start()]+data[match.end():]
+        root.write_bytes(data)
+        remove.update(picture_descriptors)
+    else:
+        assert case=='remove-picture-bodies'
+    for relative in sorted(remove):
+        edit=source/relative
+        assert edit.resolve().is_relative_to(source.resolve()) and edit.is_file()
+        edit.unlink()
+    expected=tree(source)
+    changed=changed_paths(baseline,expected)
+    assert changed==remove|({'Configuration.xml'} if case=='remove-all-picture-members' else set())
+    return expected,sorted(changed)
+
 if args.matrix=='roles':
     if not args.controls:
         parser.error('--controls is required for the Role matrix')
@@ -222,6 +263,10 @@ elif args.matrix=='templates':
     if not args.controls or args.role_free_from_valid:
         parser.error('templates requires --controls and does not accept --role-free-from-valid')
     plans=list(template_plans(args.controls))
+elif args.matrix=='pictures':
+    if not args.controls or args.role_free_from_valid:
+        parser.error('pictures requires --controls and does not accept --role-free-from-valid')
+    plans=list(picture_plans(args.controls))
 else:
     if args.role_free_from_valid:
         parser.error('--role-free-from-valid requires --matrix roles')
@@ -305,7 +350,11 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             role_case=args.matrix=='roles'
             style_case=args.matrix=='styles'
             template_case=args.matrix=='templates'
-            if template_case:
+            picture_case=args.matrix=='pictures'
+            if picture_case:
+                expected,changed=prepare_picture_edit(case,initial_source,source)
+                row['changed_source_paths']=changed
+            elif template_case:
                 expected,changed,canonicalized=prepare_template_edit(case,target,initial_source,source)
                 row['changed_source_paths']=changed
                 row['native_canonicalized_paths']=canonicalized
@@ -349,7 +398,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 raise
             after=snapshot('after')
             row['data_and_schema_exact']=tables(before)==tables(after)
-            changed_membership=membership or (style_case and 'Configuration.xml' in changed)
+            changed_membership=membership or ((style_case or picture_case) and 'Configuration.xml' in changed)
             registry_check='registry_transition' if changed_membership else 'registry_exact'
             row[registry_check]=registry_plain(before)!=registry_plain(after) if changed_membership else registry_bytes(before)==registry_bytes(after)
             row['stage_empty']=not after['services']['CONFIGSAVE']
@@ -373,7 +422,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 required=['data_and_schema_exact','semantic_export_equal','stage_empty','repeat_exact']
             elif style_case:
                 required=['data_and_schema_exact',registry_check,'semantic_export_equal','stage_empty','repeat_exact']
-            if membership or role_case or style_case or template_case:
+            if membership or role_case or style_case or template_case or picture_case:
                 config('import',initial_source)
                 config('apply','--force','--dynamic=disable')
                 reverse=snapshot('reverse')
@@ -396,7 +445,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 row['reverse_repeat_exact']=native.sha(db)==reverse_image
                 required.extend(['reverse_data_schema_exact','reverse_registry_exact','reverse_stage_empty','reverse_xml_exact','reverse_repeat_exact'])
             row['strict_pass']=all(row[name] for name in required)
-            if membership or role_case or style_case or template_case:
+            if membership or role_case or style_case or template_case or picture_case:
                 row['logical_pass']=all(row[name] for name in required if name!='reverse_registry_exact') and row['reverse_registry_plain_exact']
                 row['native_source_complete']=row['strict_pass'] and row.get('baseline_native_equal',False)
         except Exception as e:

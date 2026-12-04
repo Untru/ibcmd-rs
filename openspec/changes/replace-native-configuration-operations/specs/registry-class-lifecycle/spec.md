@@ -316,6 +316,36 @@ the registry. The same proof SHALL be used for File, PostgreSQL and MSSQL.
 - **WHEN** the complete lifecycle projection is requested
 - **THEN** publication SHALL refuse before any active data is modified
 
+### Requirement: Publish existing CommonPicture optional-body and membership changes
+
+The ordinary main publication SHALL bind a CommonPicture descriptor,
+its exact optional picture asset, complete versions and deletion census
+to the shared root registry. It SHALL validate the declared picture
+envelope and preserve unrelated table definitions and data. The first
+or last member of this family SHALL update registry classes consistently;
+changing only its body SHALL not change registry membership. The same
+proof SHALL drive File, PostgreSQL and MSSQL publication.
+
+#### Scenario: Attach or remove a picture without changing its descriptor
+
+- **GIVEN** a declared CommonPicture and a known active or newly staged native picture asset
+- **WHEN** its exact optional body is added or removed
+- **THEN** only the verified body and ordinary publication generations SHALL change
+- **AND** unrelated data, schema and registry SHALL remain unchanged
+
+#### Scenario: First or last CommonPicture is changed
+
+- **GIVEN** an applied configuration and a valid CommonPicture membership delta
+- **WHEN** the descriptor and optional body are added or removed
+- **THEN** the exact root registry and physical/version inventory SHALL change together
+- **AND** reverse import SHALL restore the original structure and picture payload
+
+#### Scenario: Malformed or unbound picture
+
+- **GIVEN** a picture whose version, owner, suffix or payload framing is invalid
+- **WHEN** the publication is planned
+- **THEN** the invalid transition SHALL be refused before writing active data
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

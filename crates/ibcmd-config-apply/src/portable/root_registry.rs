@@ -7,11 +7,13 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::{ObjectOp, RuleId, Verdict};
 use ibcmd_module_blob::DeletedEntryKind;
 use ibcmd_restructure::service_cache::{
-    COMMON_TEMPLATE_KIND, CONFIGURATION_KIND, configuration_rows as rows, rows::REGISTRY,
+    COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, CONFIGURATION_KIND, configuration_rows as rows,
+    rows::REGISTRY,
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ExistingRootRegistryInput, ExistingRootRegistryProjection, RootLeafService,
-    is_registry_only_root_leaf_kind, project_existing_root_registry,
+    is_registry_only_root_leaf_kind, optional_root_leaf_body_suffix,
+    project_existing_root_registry,
 };
 
 use super::check::Rows;
@@ -252,15 +254,16 @@ fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
     let Some(staged) = state.staged else {
         return Ok(false);
     };
-    let mut names =
-        super::check::root_body_names(&source.active, &source.staged, Style::KIND, Style::SUFFIX)?;
-    names.extend(super::check::root_body_names(
-        &source.active,
-        &source.staged,
-        COMMON_TEMPLATE_KIND,
-        ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(COMMON_TEMPLATE_KIND)
-            .context("CommonTemplate body route missing")?,
-    )?);
+    let routes = [Style::KIND, COMMON_TEMPLATE_KIND, COMMON_PICTURE_KIND]
+        .into_iter()
+        .map(|kind| {
+            Ok((
+                kind,
+                optional_root_leaf_body_suffix(kind).context("root resource body route missing")?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let names = super::check::root_body_names_many(&source.active, &source.staged, &routes)?;
     if names.is_empty() {
         return Ok(false);
     }
@@ -342,7 +345,8 @@ pub(crate) fn admit_optional_leaf_lifecycle(
                 RootLeafService::RegistryOnly => {}
                 RootLeafService::RoleSecurity { .. } => role_change = true,
                 RootLeafService::StyleResource { .. }
-                | RootLeafService::CommonTemplateResource { .. } => resource_change = true,
+                | RootLeafService::CommonTemplateResource { .. }
+                | RootLeafService::CommonPictureResource { .. } => resource_change = true,
                 _ => anyhow::bail!(
                     "optional root leaf lifecycle mixes a distinct runtime transition"
                 ),
@@ -373,6 +377,10 @@ pub(crate) fn admit_optional_leaf_lifecycle(
             | (
                 RootLeafService::CommonTemplateResource { .. },
                 RootLeafService::CommonTemplateResource { .. },
+            )
+            | (
+                RootLeafService::CommonPictureResource { .. },
+                RootLeafService::CommonPictureResource { .. },
             ) => {
                 ensure!(
                     change.before.uuid == change.after.uuid
@@ -385,6 +393,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
                     change.before.service,
                     RootLeafService::StyleResource { .. }
                         | RootLeafService::CommonTemplateResource { .. }
+                        | RootLeafService::CommonPictureResource { .. }
                 );
                 renamed |= change.before_name != change.after_name;
                 let (suffix, before) = change
@@ -644,6 +653,11 @@ pub fn project_root_registry_stage(
         .filter(|name| !before.contains_key(*name))
         .cloned()
         .collect::<BTreeSet<_>>();
+    ensure!(
+        added_rows.iter().all(|name| !after[name].is_nil())
+            && removed_rows.iter().all(|name| !before[name].is_nil()),
+        "root lifecycle physical identities require non-nil active and staged versions"
+    );
     let effective = old.overlay(&pending, &removed_rows);
     let physical = |inventory: &Rows<'_>| {
         inventory

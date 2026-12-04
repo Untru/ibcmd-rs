@@ -236,13 +236,24 @@ pub(super) fn root_body_names(
     family: &str,
     suffix: &str,
 ) -> Result<BTreeSet<String>> {
+    root_body_names_many(active, staged, &[(family, suffix)])
+}
+
+pub(super) fn root_body_names_many(
+    active: &[StoredRow],
+    staged: &[StoredRow],
+    routes: &[(&str, &str)],
+) -> Result<BTreeSet<String>> {
     let old = Rows::new(active);
     let pending = Rows::new(staged);
     let effective = old.overlay(&pending, &BTreeSet::new());
     let mut names = BTreeSet::new();
     for config in [&old, &effective] {
         let facts = super::help_props::configuration_facts(config)?;
-        for (_, ids) in facts.children.iter().filter(|(kind, _)| kind == family) {
+        for (kind, ids) in &facts.children {
+            let Some((_, suffix)) = routes.iter().find(|(family, _)| kind == family) else {
+                continue;
+            };
             for id in ids {
                 names.insert(format!("{}.{suffix}", id.to_ascii_lowercase()));
             }

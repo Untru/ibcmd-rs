@@ -6,14 +6,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
-use ibcmd_compiler_families::compiler::bodies::style::Layout as Style;
 use ibcmd_restructure::{
     configuration_service::{inflate_complete_row, parse_root_plain},
-    service_cache::{COMMON_TEMPLATE_KIND, configuration_rows, rows::REGISTRY},
+    service_cache::{configuration_rows, rows::REGISTRY},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, RootLeafService, ServiceRow, is_registry_only_root_leaf_kind,
+    BootstrapProfile, ServiceRow, is_registry_only_root_leaf_kind, optional_root_leaf_body_suffix,
 };
 use sha2::{Digest, Sha256};
 
@@ -102,8 +100,7 @@ pub(super) fn candidate(
     )?)?)?;
     let kinds = crate::metadata_model::export::names::root_kinds(&tree);
     let recognized = |kind: &str| {
-        is_registry_only_root_leaf_kind(kind)
-            || matches!(kind, Role::KIND | Style::KIND | COMMON_TEMPLATE_KIND)
+        is_registry_only_root_leaf_kind(kind) || optional_root_leaf_body_suffix(kind).is_some()
     };
     if changed
         .iter()
@@ -116,17 +113,10 @@ pub(super) fn candidate(
             let RowName::Body { owner, suffix } = classify_name(&row.name) else {
                 return false;
             };
-            let kind = kinds.get(&owner.to_ascii_lowercase()).copied();
-            let optional_suffix = match kind {
-                Some(Role::KIND) => Some(Role::BODY_SUFFIX),
-                Some(Style::KIND) => Some(Style::SUFFIX),
-                Some(COMMON_TEMPLATE_KIND) => {
-                    ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(
-                        COMMON_TEMPLATE_KIND,
-                    )
-                }
-                _ => None,
-            };
+            let optional_suffix = kinds
+                .get(&owner.to_ascii_lowercase())
+                .copied()
+                .and_then(optional_root_leaf_body_suffix);
             optional_suffix == Some(suffix) && !active.contains_key(&row.key())
         })
     {
@@ -135,7 +125,7 @@ pub(super) fn candidate(
     if has_deleted
         && kinds
             .values()
-            .any(|kind| matches!(*kind, Role::KIND | Style::KIND | COMMON_TEMPLATE_KIND))
+            .any(|kind| optional_root_leaf_body_suffix(kind).is_some())
     {
         let deleted = mssql::read_named_rows(
             client,
@@ -151,10 +141,11 @@ pub(super) fn candidate(
                 let owner = name
                     .split_once('.')
                     .map_or(name.as_str(), |(owner, _)| owner);
-                matches!(
-                    kinds.get(&owner.to_ascii_lowercase()).copied(),
-                    Some(Role::KIND | Style::KIND | COMMON_TEMPLATE_KIND)
-                )
+                kinds
+                    .get(&owner.to_ascii_lowercase())
+                    .copied()
+                    .and_then(optional_root_leaf_body_suffix)
+                    .is_some()
             })
         {
             return Ok(true);
@@ -443,12 +434,10 @@ fn bind(
     if role_lifecycle || resource_lifecycle {
         for change in &proof.registry.added {
             if let Some((suffix, has_body)) = change.service.optional_body() {
-                let kind = match change.service {
-                    RootLeafService::RoleSecurity { .. } => Role::KIND,
-                    RootLeafService::StyleResource { .. } => Style::KIND,
-                    RootLeafService::CommonTemplateResource { .. } => COMMON_TEMPLATE_KIND,
-                    _ => unreachable!("only typed optional bodies"),
-                };
+                let kind = change
+                    .service
+                    .optional_family()
+                    .context("optional leaf body has no measured family")?;
                 new_leaf_kinds.insert(change.uuid.clone(), kind);
                 if has_body {
                     optional_leaf_bodies.insert(format!("{}.{suffix}", change.uuid));
@@ -1385,6 +1374,192 @@ mod tests {
                 check.reasons.iter().any(|reason| reason.rule
                     == ibcmd_apply_check::apply_check::RuleId::BodyRowUnreadable)
             );
+        }
+    }
+
+    fn picture_stage(
+        profile: BootstrapProfile,
+        member: bool,
+        body: bool,
+    ) -> (BTreeMap<String, Vec<u8>>, String, String) {
+        use ibcmd_metadata_model::metadata_model::root;
+        assert!(!body || member);
+        let (runtime, dialect, empty) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        };
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let scaffold = fixtures.join("file-infobase").join(empty);
+        let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
+        let anchor = PathBuf::from("existing-common-picture-activation");
+        let picture_xml = fs::read(public.join("CommonPictures/CovTemplate.xml")).unwrap();
+        let owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&picture_xml)
+            .unwrap()
+            .uuid;
+        let suffix = optional_root_leaf_body_suffix("CommonPicture").unwrap();
+        let picture_body = format!("{owner}.{suffix}");
+        let root_xml=fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace("</ChildObjects>",
+            if member {"<Catalog>CovTemplate</Catalog><CommonPicture>CovTemplate</CommonPicture></ChildObjects>"} else {"<Catalog>CovTemplate</Catalog></ChildObjects>"});
+        let mut files = vec![
+            (
+                anchor.join("Configuration.xml"),
+                Arc::new(root_xml.as_bytes().to_vec()),
+            ),
+            (
+                anchor.join("Languages/Русский.xml"),
+                Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+            ),
+            (
+                anchor.join("Catalogs/CovTemplate.xml"),
+                Arc::new(fs::read(public.join("Catalogs/CovTemplate.xml")).unwrap()),
+            ),
+        ];
+        if member {
+            files.push((
+                anchor.join("CommonPictures/CovTemplate.xml"),
+                Arc::new(picture_xml),
+            ));
+        }
+        let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+        let catalog = compiler
+            .index
+            .uuid_of("Catalog.CovTemplate")
+            .unwrap()
+            .to_owned();
+        let facts = root::configuration_facts(root_xml.as_bytes()).unwrap();
+        let mut packed = BTreeMap::from([
+            ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
+            (
+                "version".into(),
+                deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            ),
+        ]);
+        for entry in compiler.index.objects.values() {
+            let xml = &files
+                .iter()
+                .find(|(path, _)| path == &entry.path)
+                .unwrap()
+                .1;
+            packed.insert(
+                entry.uuid.clone(),
+                deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap())
+                    .unwrap(),
+            );
+        }
+        if body {
+            let png=fs::read(fixtures.join("1c-fixtures/coverage/8.3.27.2214/corpus-graphical-schema-image/input/bodies/pixel.png")).unwrap();
+            packed.insert(
+                picture_body.clone(),
+                ibcmd_metadata_blob::pack_ext_picture_blob_from_bytes(&png)
+                    .unwrap()
+                    .blob,
+            );
+        }
+        let names = packed.keys().cloned().collect::<Vec<_>>();
+        packed.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || {
+                uuid::Uuid::new_v4().to_string()
+            }))
+            .unwrap(),
+        );
+        (packed, picture_body, catalog)
+    }
+
+    #[test]
+    fn common_picture_lifecycle_binds_sql_and_shared_postgres_publication() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (from, to) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
+                let (before, _, _) = picture_stage(profile, from > 0, from == 2);
+                let (after, body, catalog) = picture_stage(profile, to > 0, to == 2);
+                let (mut source, added, removed) = transition_packed(profile, before, after);
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|r| names.contains(r.name.as_str()))
+                    .map(|r| {
+                        let m = meta(r);
+                        (m.key(), m)
+                    })
+                    .collect();
+                let proof = bind(&source, profile, &staged, &active)
+                    .unwrap_or_else(|err| panic!("{profile:?} CommonPicture {from}->{to}: {err:#}"))
+                    .expect("CommonPicture projection");
+                assert!(proof.resource_lifecycle && !proof.role_lifecycle);
+                assert_eq!(proof.added_rows, added);
+                assert_eq!(
+                    proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
+                    removed
+                );
+                assert_eq!(
+                    proof.optional_leaf_bodies.contains(&body),
+                    added.contains(&body)
+                );
+                assert_eq!(
+                    proof.registry.bytes
+                        == logical_stored_row("Params", &source.params, REGISTRY)
+                            .unwrap()
+                            .unwrap(),
+                    from != 0 && to != 0
+                );
+                let mut drifted = staged.clone();
+                drifted[0].sha256.clear();
+                assert!(bind(&source, profile, &drifted, &active).is_err());
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic locked Picture registry facts".to_owned();
+                let context =
+                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                let facts = StructuralFacts::verified(
+                    &source,
+                    binding,
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context = context.with_structural_facts(&source, facts).unwrap();
+                let plan = plan_change(&source, &context, &stamp).unwrap();
+                assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
+                assert_eq!(plan.output().published_schema, source.published_schema);
+                assert_eq!(plan.output().schema_storage, source.schema_storage);
+                assert_eq!(
+                    logical_stored_row("Params", &plan.output().params, REGISTRY)
+                        .unwrap()
+                        .unwrap(),
+                    proof.registry.bytes
+                );
+                assert_eq!(
+                    logical_stored_row("Config", &plan.output().active, &catalog).unwrap(),
+                    logical_stored_row("Config", &source.active, &catalog).unwrap()
+                );
+                for name in &added {
+                    assert!(plan.output().active.iter().any(|r| &r.name == name));
+                }
+                for name in &removed {
+                    assert!(!plan.output().active.iter().any(|r| &r.name == name));
+                }
+            }
         }
     }
 

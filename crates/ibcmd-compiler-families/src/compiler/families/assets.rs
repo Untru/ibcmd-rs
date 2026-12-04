@@ -21,9 +21,9 @@ use ibcmd_core::version::PlatformBuild;
 use super::super::CompileAxes;
 use super::super::graph::{BootstrapGraph, StorageSuffix};
 use super::native::{
-    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inline_list, parse_help_body,
-    parse_optional_bom, required_list, required_text, required_token, serialize_without_bom, text,
-    token,
+    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inline_list, parse_bool_token,
+    parse_help_body, parse_optional_bom, required_list, required_text, required_token,
+    serialize_without_bom, text, token,
 };
 use ibcmd_module_blob::{pack_module_blob_bytes_base_free, unpack_module_container_text};
 
@@ -1333,9 +1333,32 @@ pub fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     let value = parse_optional_bom(&plain).map_err(native_error)?;
     let root = exact_list(&value, 3, "picture body").map_err(native_error)?;
     exact_token(&root[0], "1", "picture body marker").map_err(native_error)?;
-    let dimensions = exact_list(&root[1], 4, "picture dimensions").map_err(native_error)?;
-    for (value, expected) in dimensions.iter().zip(["0", "0", "-1", "-1"]) {
-        exact_token(value, expected, "picture dimension").map_err(native_error)?;
+    let header = exact_list(&root[1], 4, "picture transparency header").map_err(native_error)?;
+    let [flag, reserved, x, y] = header else {
+        return Err(AssetCodecError::InvalidModel(
+            "invalid picture header arity".into(),
+        ));
+    };
+    let transparent = parse_bool_token(flag, "picture transparency flag").map_err(native_error)?;
+    exact_token(reserved, "0", "picture reserved member").map_err(native_error)?;
+    let coordinate = |value, name| -> Result<i32, AssetCodecError> {
+        let value = required_token(value, name).map_err(native_error)?;
+        value
+            .parse()
+            .map_err(|_| AssetCodecError::InvalidModel("invalid picture pixel coordinate".into()))
+    };
+    let pixel = (
+        coordinate(x, "picture pixel x")?,
+        coordinate(y, "picture pixel y")?,
+    );
+    // Native corpus and the ExtPicture XML writer distinguish false/no
+    // pixel, true/no pixel, and true with two actual pixel coordinates.
+    // A mixed sentinel or a pixel under a false flag would lose information
+    // on the native XML export and is not a measured envelope.
+    if pixel != (-1, -1) && !(transparent && pixel.0 >= 0 && pixel.1 >= 0) {
+        return Err(AssetCodecError::InvalidModel(
+            "inconsistent picture transparency pixel".into(),
+        ));
     }
     let payload = exact_list(&root[2], 1, "picture payload wrapper").map_err(native_error)?;
     let payload = exact_list(&payload[0], 1, "picture payload").map_err(native_error)?;
@@ -2028,6 +2051,15 @@ mod tests {
         // Independent synthetic native 27/85 import/apply produced this BOM envelope.
         let native = deflate_bytes(plain.as_bytes()).unwrap();
         assert_eq!(decode_picture(&native).unwrap(), pixel);
+        // Existing native corpus controls and the ExtPicture XML writer
+        // preserve transparency without a pixel and with explicit x/y.
+        for header in ["{1,0,-1,-1}", "{1,0,3,4}"] {
+            let transparent = plain.replace("{0,0,-1,-1}", header);
+            assert_eq!(
+                decode_picture(&deflate_bytes(transparent.as_bytes()).unwrap()).unwrap(),
+                pixel
+            );
+        }
         let asset = Asset::from_bytes(pixel.to_vec(), "image/png").unwrap();
         let legacy = encode_picture(&asset).unwrap();
         assert!(!inflate(&legacy).unwrap().starts_with(b"\xef\xbb\xbf"));
@@ -2036,6 +2068,11 @@ mod tests {
         for malformed in [
             double_bom,
             plain.replace("{0,0,-1,-1}", "{0,0,-1}"),
+            plain.replace("{0,0,-1,-1}", "{0,0,3,4}"),
+            plain.replace("{0,0,-1,-1}", "{2,0,-1,-1}"),
+            plain.replace("{0,0,-1,-1}", "{1,1,3,4}"),
+            plain.replace("{0,0,-1,-1}", "{1,0,-1,4}"),
+            plain.replace("{0,0,-1,-1}", "{1,0,3,unknown}"),
             plain.replace("{1,", "{999,"),
             format!("{plain}{{0}}"),
             plain.replace("ggg==", "ggh=="),
