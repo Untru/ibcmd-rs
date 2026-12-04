@@ -34,7 +34,7 @@ pub struct RootRegistryStageProjection {
     pub deleted_entries: Vec<(String, DeletedEntryKind)>,
 }
 
-/// Held backend verification of exact existing Boolean-store definitions.
+/// Held backend verification of exact existing visibility/programmatic store definitions.
 /// The complete source fingerprint prevents using a census of another
 /// staged configuration or published allocation.
 #[derive(Clone, Debug)]

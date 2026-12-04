@@ -1,6 +1,6 @@
 //! Closed logical store bindings for retained FunctionalOption membership
 //! and Location changes. Physical backend verification is a separate fact.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
@@ -11,15 +11,22 @@ use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::inflate_complete_row,
     names::{ATTRIBUTE_FIELD_KIND, DbNames},
-    schema::{DbSchema, FieldEntry, PhysicalTable, SqlType, field_columns, physical_tables},
+    schema::{
+        DbSchema, FieldEntry, PhysicalTable, SqlType, TableView, TypeEntry, field_columns,
+        physical_tables,
+    },
     service_cache::{
-        CONSTANT_KIND, CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, DEFINED_TYPE_KIND,
-        configuration_rows, rows,
+        CATALOG_KIND, CONSTANT_KIND, CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND, DEFINED_TYPE_KIND,
+        ENUM_KIND, configuration_rows, rows,
     },
 };
 
 use crate::restructure::{
-    caches::names_tables::NamesTables, create, entry::attribute_pattern_types, plan::Inputs,
+    caches::names_tables::{NamesTables, kind_names},
+    create,
+    entry::attribute_pattern_types,
+    object::ObjectKind,
+    plan::Inputs,
 };
 
 use super::closed_descriptors::Graph;
@@ -61,7 +68,167 @@ struct Store<'a> {
     owner: &'a str,
     kind: &'static str,
     full_name: String,
-    types: Vec<ibcmd_restructure::schema::TypeEntry>,
+    type_id: String,
+    types: Vec<TypeEntry>,
+}
+
+/// The measured programmatic-only domain is one ordinary scalar column,
+/// including exact typed EnumRef, never a multi-type discriminator or blob.
+/// Declarative visibility still requires one Boolean column.
+pub(super) fn validate_location_types(types: &[TypeEntry], visibility: bool) -> Result<()> {
+    let columns = field_columns(&FieldEntry::new("Value", false, types.to_vec()))?;
+    let one_boolean =
+        matches!((types,columns.as_slice()), ([_],[column]) if column.sql_type==SqlType::Boolean);
+    if visibility {
+        ensure!(
+            one_boolean,
+            "functional option requires a boolean store (FunctionalOption Location is not a Boolean store)"
+        );
+    } else {
+        let single = matches!((types,columns.as_slice()),([_],[column]) if matches!(column.sql_type,SqlType::Boolean|SqlType::NVarChar(_)|SqlType::NVarCharMax|SqlType::NChar(_)|SqlType::DateTime2|SqlType::Numeric(_,_)))
+            || matches!((types,columns.as_slice()),([kind],[column]) if column.sql_type==SqlType::Reference && enum_table_number(&kind.reference).is_some());
+        ensure!(
+            single,
+            "FunctionalOption programmatic Location requires a measured scalar or EnumRef store"
+        );
+    }
+    Ok(())
+}
+
+fn enum_table_number(name: &str) -> Option<u64> {
+    let (_, kind) = kind_names(ENUM_KIND)?;
+    let suffix = name.strip_prefix(kind)?;
+    let number = suffix.parse::<u64>().ok()?;
+    (number > 0 && number.to_string() == suffix).then_some(number)
+}
+
+fn generated_ref(
+    graph: &Graph,
+    packed: &BTreeMap<String, &Vec<u8>>,
+    kind: &str,
+    owner: &str,
+) -> Result<String> {
+    let tree = graph.exact_descriptor(packed, kind, owner)?;
+    let declaration = object_names(kind, &tree)?;
+    let refs = declaration
+        .types
+        .iter()
+        .filter(|item| item.category == ibcmd_restructure::service_cache::functional_option_cache::DescriptorLayout::STORE_REFERENCE_CATEGORY)
+        .collect::<Vec<_>>();
+    let [reference] = refs.as_slice() else {
+        anyhow::bail!("FunctionalOption store owner has no unique generated Ref identity");
+    };
+    ensure!(
+        !uuid::Uuid::parse_str(&reference.type_id)?.is_nil()
+            && graph
+                .compiler
+                .index
+                .generated_types
+                .values()
+                .filter(|item| item.type_id == reference.type_id)
+                .count()
+                == 1,
+        "FunctionalOption store Ref identity is invalid or aliased"
+    );
+    Ok(reference.type_id.clone())
+}
+
+fn bind_enum_reference(
+    graph: &Graph,
+    packed: &BTreeMap<String, &Vec<u8>>,
+    dbnames: &DbNames,
+    names: &NamesTables,
+    types: &[TypeEntry],
+) -> Result<Vec<(String, u64)>> {
+    let mut targets = Vec::new();
+    for ty in types {
+        let Some(number) = enum_table_number(&ty.reference) else {
+            continue;
+        };
+        let matching = names
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .table
+                    .as_ref()
+                    .is_some_and(|table| table.sql.eq_ignore_ascii_case(&ty.reference))
+            })
+            .collect::<Vec<_>>();
+        let [entry] = matching.as_slice() else {
+            anyhow::bail!("FunctionalOption EnumRef table is missing or ambiguous");
+        };
+        ensure!(
+            entry.a == 1
+                && entry.b == 0
+                && graph
+                    .facts
+                    .children
+                    .iter()
+                    .any(|(kind, ids)| kind == ENUM_KIND && ids.contains(&entry.object)),
+            "FunctionalOption EnumRef target is not a declared Enum"
+        );
+        let type_id = generated_ref(graph, packed, ENUM_KIND, &entry.object)?;
+        let (_, table_kind) = kind_names(ENUM_KIND).context("Enum table family missing")?;
+        let table = entry
+            .table
+            .as_ref()
+            .context("FunctionalOption EnumRef table absent")?;
+        ensure!(
+            table.sql == ty.reference
+                && table.number == number
+                && table.type_id == type_id
+                && allocation(dbnames, &entry.object, table_kind)? == number
+                && graph.export.names.name(&entry.object) == Some(entry.name.as_str())
+                && names
+                    .entries
+                    .iter()
+                    .filter(|other| other
+                        .table
+                        .as_ref()
+                        .is_some_and(|value| value.type_id.eq_ignore_ascii_case(&type_id)))
+                    .count()
+                    == 1,
+            "FunctionalOption EnumRef target allocation or generated type differs"
+        );
+        targets.push((table.sql.clone(), number));
+    }
+    Ok(targets)
+}
+
+fn published_table<'a>(schema: &'a DbSchema, table: &str, number: u64) -> Result<TableView<'a>> {
+    let mut positions = Vec::new();
+    for i in 0..schema.len() {
+        if schema.name_at(i)?.eq_ignore_ascii_case(table) {
+            positions.push(i);
+        }
+    }
+    let [position] = positions.as_slice() else {
+        anyhow::bail!("FunctionalOption published store relation is missing or ambiguous");
+    };
+    let view = schema.view(*position)?;
+    ensure!(
+        view.name() == table && view.is_object_table() && view.number()? == number,
+        "FunctionalOption published store relation differs from its allocation"
+    );
+    Ok(view)
+}
+
+fn include_physical(
+    definitions: &mut BTreeMap<String, PhysicalTable>,
+    view: &TableView<'_>,
+) -> Result<()> {
+    for definition in physical_tables(view)? {
+        let key = definition.name.to_ascii_lowercase();
+        ensure!(
+            definitions
+                .get(&key)
+                .is_none_or(|before| before == &definition),
+            "FunctionalOption store physical definition is ambiguous"
+        );
+        definitions.insert(key, definition);
+    }
+    Ok(())
 }
 
 fn store<'a>(
@@ -69,6 +236,7 @@ fn store<'a>(
     packed: &BTreeMap<String, &Vec<u8>>,
     location: &'a str,
     refs: &crate::restructure::entry::RefTables,
+    visibility: bool,
 ) -> Result<Store<'a>> {
     let name = graph
         .export
@@ -86,10 +254,20 @@ fn store<'a>(
             .index
             .uuid_of(owner_name)
             .context("FunctionalOption register resource has no declared owner")?;
-        (register::KIND, owner, Some(member))
+        (register::KIND, owner, Some(("Resource", member)))
+    } else if let Some((owner_name, member)) = name
+        .rsplit_once(".Attribute.")
+        .filter(|(name, _)| name.starts_with(&format!("{CATALOG_KIND}.")))
+    {
+        let owner = graph
+            .compiler
+            .index
+            .uuid_of(owner_name)
+            .context("FunctionalOption Catalog attribute has no declared owner")?;
+        (CATALOG_KIND, owner, Some(("Attribute", member)))
     } else {
         anyhow::bail!(
-            "FunctionalOption Location is not a Constant or InformationRegister resource"
+            "FunctionalOption Location is not a Constant, direct Catalog attribute or InformationRegister resource"
         );
     };
     ensure!(
@@ -104,11 +282,11 @@ fn store<'a>(
     let (_, xml) = graph.descriptor(owner)?;
     let document = MetadataXml::parse(xml)?;
     let object = document.object()?;
-    let properties = if let Some(member) = member {
+    let properties = if let Some((member_kind, member)) = member {
         let matching = object
             .child("ChildObjects")
             .context("FunctionalOption resource owner has no members")?
-            .children_named("Resource")
+            .children_named(member_kind)
             .filter(|resource| resource.attr("uuid") == Some(location))
             .collect::<Vec<_>>();
         let [resource] = matching.as_slice() else {
@@ -129,12 +307,7 @@ fn store<'a>(
     };
     let pattern = type_pattern(properties.child("Type"), &graph.compiler)?;
     let types = attribute_pattern_types(name, &pattern, refs)?;
-    let columns = field_columns(&FieldEntry::new("Value", false, types.clone()))?;
-    let one_boolean = matches!(columns.as_slice(), [column] if column.sql_type == SqlType::Boolean);
-    ensure!(
-        one_boolean,
-        "FunctionalOption Location is not a Boolean store"
-    );
+    validate_location_types(&types, visibility)?;
     let full_name = graph
         .export
         .names
@@ -145,6 +318,11 @@ fn store<'a>(
         owner,
         kind,
         full_name,
+        type_id: if kind == CATALOG_KIND {
+            generated_ref(graph, packed, kind, owner)?
+        } else {
+            ibcmd_restructure::brace::NIL_UUID.to_owned()
+        },
         types,
     })
 }
@@ -217,7 +395,7 @@ pub(super) fn plan(
     effective: &Graph,
     old: &BTreeMap<String, &Vec<u8>>,
     new: &BTreeMap<String, &Vec<u8>>,
-    locations: &BTreeSet<String>,
+    locations: &BTreeMap<String, bool>,
     inputs: &FunctionalOptionStoreInputs<'_>,
 ) -> Result<Vec<PhysicalTable>> {
     let names_text = inflate_complete_row(inputs.database_names)?;
@@ -231,13 +409,22 @@ pub(super) fn plan(
     let old_context = context(previous, old, inputs.names_tables)?;
     let new_context = context(effective, new, inputs.names_tables)?;
     let mut definitions = BTreeMap::<String, PhysicalTable>::new();
-    for location in locations {
-        let prior = store(previous, old, location, &old_context.refs)?;
-        let next = store(effective, new, location, &new_context.refs)?;
+    for (location, visibility) in locations {
+        let prior = store(previous, old, location, &old_context.refs, *visibility)?;
+        let next = store(effective, new, location, &new_context.refs, *visibility)?;
+        let targets = bind_enum_reference(previous, old, &names, &names_tables, &prior.types)?;
+        ensure!(
+            targets == bind_enum_reference(effective, new, &names, &names_tables, &next.types)?,
+            "FunctionalOption EnumRef target changed"
+        );
+        for (table, number) in targets {
+            include_physical(&mut definitions, &published_table(&schema, &table, number)?)?;
+        }
         ensure!(
             prior.owner == next.owner
                 && prior.kind == next.kind
                 && prior.full_name == next.full_name
+                && prior.type_id == next.type_id
                 && prior.types == next.types
                 && inflate_complete_row(old[prior.owner])?
                     == inflate_complete_row(new[next.owner])?,
@@ -245,6 +432,8 @@ pub(super) fn plan(
         );
         let (table_kind, field_kind) = if prior.kind == CONSTANT_KIND {
             (CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND)
+        } else if prior.kind == CATALOG_KIND {
+            (ObjectKind::Catalog.table_kind(), ATTRIBUTE_FIELD_KIND)
         } else {
             (register::TABLE_KIND, ATTRIBUTE_FIELD_KIND)
         };
@@ -279,7 +468,7 @@ pub(super) fn plan(
                 && entry.name == prior.full_name
                 && entry.table.as_ref().is_some_and(|table| table.sql == main
                     && table.number == number
-                    && table.type_id == ibcmd_restructure::brace::NIL_UUID),
+                    && table.type_id == prior.type_id),
             "FunctionalOption store NamesTables binding differs"
         );
         let mut tables = vec![(main, number)];
@@ -296,20 +485,7 @@ pub(super) fn plan(
         }
         let field_name = format!("{field_kind}{field_number}");
         for (table, number) in tables {
-            let mut positions = Vec::new();
-            for i in 0..schema.len() {
-                if schema.name_at(i)?.eq_ignore_ascii_case(&table) {
-                    positions.push(i);
-                }
-            }
-            let [position] = positions.as_slice() else {
-                anyhow::bail!("FunctionalOption published store relation is missing or ambiguous")
-            };
-            let view = schema.view(*position)?;
-            ensure!(
-                view.name() == table && view.is_object_table() && view.number()? == number,
-                "FunctionalOption published store relation differs from its allocation"
-            );
+            let view = published_table(&schema, &table, number)?;
             let matches = view
                 .fields()?
                 .into_iter()
@@ -320,24 +496,12 @@ pub(super) fn plan(
                     "FunctionalOption published store value field is missing or ambiguous"
                 )
             };
-            let one_boolean = matches!(field_columns(field)?.as_slice(),[column] if column.sql_type==SqlType::Boolean);
+            validate_location_types(&field.types, *visibility)?;
             ensure!(
-                field.name == field_name
-                    && !field.nullable
-                    && field.types == prior.types
-                    && one_boolean,
-                "FunctionalOption published store value field differs from the Boolean pattern"
+                field.name == field_name && !field.nullable && field.types == prior.types,
+                "FunctionalOption published store value field differs from the declared pattern"
             );
-            for definition in physical_tables(&view)? {
-                let key = definition.name.to_ascii_lowercase();
-                ensure!(
-                    definitions
-                        .get(&key)
-                        .is_none_or(|before| before == &definition),
-                    "FunctionalOption store physical definition is ambiguous"
-                );
-                definitions.insert(key, definition);
-            }
+            include_physical(&mut definitions, &view)?;
         }
     }
     ensure!(

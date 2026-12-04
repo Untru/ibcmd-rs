@@ -963,22 +963,39 @@ pub(super) fn build(
         sequence.validate_mapped_types(&created, &context.refs)?;
     }
     for option in functional_options {
-        let mut valid = None;
+        let mut store = None;
         if let Some(constant) = constants.iter().find(|item| item.uuid == option.location) {
-            valid = Some(super::constants::boolean_store(constant, &context.refs)?);
+            store = Some(super::constants::store_types(constant, &context.refs)?);
         }
         for register in information_registers {
-            if let Some(value) = register.boolean_store(&option.location, &context.refs)? {
+            if let Some(value) = register.store_types(&option.location, &context.refs)? {
                 ensure!(
-                    valid.replace(value).is_none(),
+                    store.replace(value).is_none(),
                     "functional option has ambiguous physical store"
                 );
             }
         }
-        ensure!(
-            valid.context("functional option location has no represented physical store")?,
-            "functional option requires a boolean store"
-        );
+        for catalog in created
+            .iter()
+            .filter(|item| item.kind == ObjectKind::Catalog)
+        {
+            for member in catalog
+                .members
+                .attributes
+                .iter()
+                .filter(|member| member.uuid == option.location)
+            {
+                let types = crate::restructure::entry::attribute_types(member, &context.refs)?;
+                ensure!(
+                    store.replace(types).is_none(),
+                    "functional option has ambiguous physical store"
+                );
+            }
+        }
+        super::functional_option_stores::validate_location_types(
+            &store.context("functional option location has no represented physical store")?,
+            option.has_visibility_content(),
+        )?;
     }
     let mut tables = vec![];
     let mut pending_external_parameters = has_external_parameters;

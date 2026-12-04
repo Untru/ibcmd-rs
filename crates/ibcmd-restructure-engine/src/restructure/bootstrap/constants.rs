@@ -182,17 +182,11 @@ pub(super) fn append_tables(
     Ok(())
 }
 
-pub(super) fn boolean_store(constant: &Constant, refs: &RefTables) -> Result<bool> {
-    let types = crate::restructure::entry::attribute_pattern_types(
-        &constant.name,
-        &constant.pattern,
-        refs,
-    )?;
-    let field = ibcmd_restructure::schema::FieldEntry::new("Value", false, types);
-    let columns = ibcmd_restructure::schema::field_columns(&field)?;
-    Ok(
-        matches!(columns.as_slice(),[column] if column.sql_type==ibcmd_restructure::schema::SqlType::Boolean),
-    )
+pub(super) fn store_types(
+    constant: &Constant,
+    refs: &RefTables,
+) -> Result<Vec<ibcmd_restructure::schema::TypeEntry>> {
+    crate::restructure::entry::attribute_pattern_types(&constant.name, &constant.pattern, refs)
 }
 
 pub(super) fn append_caches(

@@ -19,7 +19,10 @@ impl DescriptorLayout {
     pub const LOCATION_PATH: &'static [usize] = &[Self::PAYLOAD_SLOT, Self::LOCATION_SLOT];
     pub const CONTENT_PATH: &'static [usize] = &[Self::PAYLOAD_SLOT, Self::CONTENT_SLOT];
     pub const PRIVILEGED_PATH: &'static [usize] = &[Self::PAYLOAD_SLOT, Self::PRIVILEGED_SLOT];
+    pub const CONTENT_LIST_TAG: &'static str = "0";
     pub const PRIVILEGED_VALUES: &'static [&'static str] = &["0", "1"];
+    pub const STORE_REFERENCE_CATEGORY: &'static str =
+        super::GeneratedMetadataOwnerRole::Ref.token();
 }
 
 const VISIBLE: &[&str] = &[

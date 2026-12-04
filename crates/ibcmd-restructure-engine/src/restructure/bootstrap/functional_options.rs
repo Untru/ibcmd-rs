@@ -18,6 +18,21 @@ fn content(tree: &Brace) -> Result<&Brace> {
         .context("FunctionalOption descriptor lacks its measured Content slot")
 }
 
+pub(super) fn visibility_content(tree: &Brace) -> Result<bool> {
+    let [tag, count, entries @ ..] = content(tree)?
+        .as_list()
+        .context("FunctionalOption Content is not a list")?
+    else {
+        anyhow::bail!("FunctionalOption Content has no complete envelope");
+    };
+    ensure!(
+        tag.as_atom() == Some(DescriptorLayout::CONTENT_LIST_TAG)
+            && count.as_atom().and_then(|text| text.parse::<usize>().ok()) == Some(entries.len()),
+        "invalid FunctionalOption Content count or tag"
+    );
+    Ok(!entries.is_empty())
+}
+
 /// A routing hint over complete descriptor plaintext; never publication
 /// admission. The closed graph verifier must still classify every field.
 pub fn functional_option_content_changed(before: &[u8], after: &[u8]) -> Result<bool> {
@@ -44,13 +59,15 @@ fn privileged(tree: &Brace) -> Result<&Brace> {
     Ok(value)
 }
 
-/// Routing only; the exact store and descriptor proofs remain mandatory.
+/// Routing only: (visibility/property transition, held store proof needed).
+/// Positive activation of empty Content also requires a Boolean store.
 pub fn functional_option_transition_changes(before: &[u8], after: &[u8]) -> Result<(bool, bool)> {
     let prior = parse_row_strict(before)?;
     let next = parse_row_strict(after)?;
     Ok((
         content(&prior)? != content(&next)? || privileged(&prior)? != privileged(&next)?,
-        location(&prior)? != location(&next)?,
+        location(&prior)? != location(&next)?
+            || (!visibility_content(&prior)? && visibility_content(&next)?),
     ))
 }
 
@@ -85,7 +102,7 @@ pub(super) fn require_retained_fields_only(before: &Brace, after: &Brace) -> Res
         &projected == after,
         "FunctionalOption also changes an unproved property"
     );
-    Ok(location_changed)
+    Ok(location_changed || (!visibility_content(before)? && visibility_content(after)?))
 }
 
 pub(super) fn location_id(tree: &Brace) -> Result<String> {
@@ -100,10 +117,25 @@ pub(super) fn location_id(tree: &Brace) -> Result<String> {
     Ok(id.to_owned())
 }
 
+pub(super) fn include_location(stores: &mut BTreeMap<String, bool>, tree: &Brace) -> Result<()> {
+    let visibility = visibility_content(tree)?;
+    stores
+        .entry(location_id(tree)?)
+        .and_modify(|prior| *prior |= visibility)
+        .or_insert(visibility);
+    Ok(())
+}
+
 pub(super) struct FunctionalOption {
     pub uuid: String,
     pub location: String,
     content: Vec<String>,
+}
+
+impl FunctionalOption {
+    pub(super) fn has_visibility_content(&self) -> bool {
+        !self.content.is_empty()
+    }
 }
 
 pub(super) fn decode(

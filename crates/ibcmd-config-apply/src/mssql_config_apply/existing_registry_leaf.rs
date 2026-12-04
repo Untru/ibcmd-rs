@@ -3683,6 +3683,64 @@ mod tests {
         reverse: bool,
         privileged: Option<bool>,
     ) -> BTreeMap<String, Vec<u8>> {
+        functional_option_store_stage_domain(
+            profile,
+            location,
+            FoStoreOptions {
+                resource_boolean,
+                reference_option,
+                secondary,
+                reverse,
+                privileged,
+                ..FoStoreOptions::default()
+            },
+        )
+    }
+
+    #[derive(Clone, Copy)]
+    struct FoStoreOptions {
+        resource_boolean: bool,
+        reference_option: bool,
+        secondary: bool,
+        reverse: bool,
+        privileged: Option<bool>,
+        catalog_boolean: Option<bool>,
+        constant_pattern: Option<&'static str>,
+        enum_reference: bool,
+        visibility: bool,
+    }
+    impl Default for FoStoreOptions {
+        fn default() -> Self {
+            Self {
+                resource_boolean: true,
+                reference_option: false,
+                secondary: false,
+                reverse: false,
+                privileged: None,
+                catalog_boolean: None,
+                constant_pattern: None,
+                enum_reference: false,
+                visibility: true,
+            }
+        }
+    }
+
+    fn functional_option_store_stage_domain(
+        profile: BootstrapProfile,
+        location: Option<&str>,
+        options: FoStoreOptions,
+    ) -> BTreeMap<String, Vec<u8>> {
+        let FoStoreOptions {
+            resource_boolean,
+            reference_option,
+            secondary,
+            reverse,
+            privileged,
+            catalog_boolean,
+            constant_pattern,
+            enum_reference,
+            visibility,
+        } = options;
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -3709,7 +3767,7 @@ mod tests {
         };
         let root_xml = fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace(
             "</ChildObjects>",
-            &format!("<Catalog>CovTemplate</Catalog><Constant>CovFlag</Constant><InformationRegister>CovNetworkOptions</InformationRegister>{option_members}{}</ChildObjects>", if reference_option { "<FunctionalOptionsParameter>CovTemplate</FunctionalOptionsParameter>" } else { "" }),
+            &format!("<Catalog>CovTemplate</Catalog><Constant>CovFlag</Constant><InformationRegister>CovNetworkOptions</InformationRegister>{option_members}{}{}</ChildObjects>", if reference_option { "<FunctionalOptionsParameter>CovTemplate</FunctionalOptionsParameter>" } else { "" },if enum_reference {"<Enum>CovTemplate</Enum>"}else{""}),
         );
         let mut files = vec![(
             anchor.join("Configuration.xml"),
@@ -3720,9 +3778,44 @@ mod tests {
             ("Catalogs/CovTemplate.xml", &public),
             ("Constants/CovFlag.xml", &public),
         ] {
+            let mut xml = fs::read_to_string(source.join(path)).unwrap();
+            if path == "Catalogs/CovTemplate.xml"
+                && let Some(boolean) = catalog_boolean
+            {
+                let fragment =
+                    fs::read_to_string(public.join("Catalogs/CovOwnedProducts.xml")).unwrap();
+                let start = fragment.find("<Attribute uuid=").unwrap();
+                let end =
+                    start + fragment[start..].find("</Attribute>").unwrap() + "</Attribute>".len();
+                let mut attribute = fragment[start..end].replace("UnitOfMeasure", "StoreFlag");
+                let pattern = if boolean {
+                    "<v8:Type>xs:boolean</v8:Type>"
+                } else {
+                    "<v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers>"
+                };
+                let type_start = attribute.find("<Type>").unwrap();
+                let type_end =
+                    type_start + attribute[type_start..].find("</Type>").unwrap() + "</Type>".len();
+                attribute.replace_range(type_start..type_end, &format!("<Type>{pattern}</Type>"));
+                xml = xml.replace(
+                    "<ChildObjects/>",
+                    &format!("<ChildObjects>{attribute}</ChildObjects>"),
+                );
+            }
+            if path == "Constants/CovFlag.xml"
+                && let Some(pattern) = constant_pattern
+            {
+                let start = xml.find("<Type>").unwrap();
+                let end = start + xml[start..].find("</Type>").unwrap() + "</Type>".len();
+                xml.replace_range(start..end, &format!("<Type>{pattern}</Type>"));
+            }
+            files.push((anchor.join(path), Arc::new(xml.into_bytes())));
+        }
+        if enum_reference {
+            let path = "Enums/CovTemplate.xml";
             files.push((
                 anchor.join(path),
-                Arc::new(fs::read(source.join(path)).unwrap()),
+                Arc::new(fs::read(public.join(path)).unwrap()),
             ));
         }
         let register = "InformationRegisters/CovNetworkOptions.xml";
@@ -3759,15 +3852,16 @@ mod tests {
                     .count(),
                 1
             );
-            let mut xml = source
-                .replace(
-                    "<Location>Constant.CovFlag</Location>",
-                    &format!("<Location>{location}</Location>"),
-                )
-                .replace(
+            let mut xml = source.replace(
+                "<Location>Constant.CovFlag</Location>",
+                &format!("<Location>{location}</Location>"),
+            );
+            if visibility {
+                xml = xml.replace(
                     "<Content/>",
                     "<Content><xr:Object>Catalog.CovTemplate</xr:Object></Content>",
                 );
+            }
             if let Some(privileged) = privileged {
                 assert_eq!(
                     xml.matches("<PrivilegedGetMode>true</PrivilegedGetMode>")
@@ -3826,6 +3920,158 @@ mod tests {
             .unwrap(),
         );
         packed
+    }
+
+    #[test]
+    fn functional_option_retained_catalog_and_programmatic_stores_bind_held_schema() {
+        use ibcmd_restructure::service_cache::CACHE_CF8B5E0F;
+        const STRING: &str = "<v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers>";
+        let catalog = "Catalog.CovTemplate.Attribute.StoreFlag";
+        let constant = "Constant.CovFlag";
+        let resource = "InformationRegister.CovNetworkOptions.Resource.Enabled";
+        let read_cache = |source: &ConfigurationSnapshot| {
+            inflate_complete_row(
+                &logical_stored_row("Params", &source.params, CACHE_CF8B5E0F)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (location, options) in [
+                (
+                    catalog,
+                    FoStoreOptions {
+                        catalog_boolean: Some(true),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    catalog,
+                    FoStoreOptions {
+                        catalog_boolean: Some(false),
+                        visibility: false,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    constant,
+                    FoStoreOptions {
+                        constant_pattern: Some(STRING),
+                        visibility: false,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    resource,
+                    FoStoreOptions {
+                        resource_boolean: false,
+                        visibility: false,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    constant,
+                    FoStoreOptions {
+                        constant_pattern: Some("<v8:Type>cfg:EnumRef.CovTemplate</v8:Type>"),
+                        enum_reference: true,
+                        visibility: false,
+                        ..Default::default()
+                    },
+                ),
+            ] {
+                for (old, next) in [(None, Some(location)), (Some(location), None)] {
+                    let before = functional_option_store_stage_domain(profile, old, options);
+                    let after = functional_option_store_stage_domain(profile, next, options);
+                    let expected = first_packed(profile, after.clone());
+                    let (source, added, removed) = transition_packed(profile, before, after);
+                    let proof = crate::portable::project_root_registry_stage(&source, profile)
+                        .unwrap_or_else(|err| {
+                            panic!("{profile:?} {location} {old:?}->{next:?}: {err:#}")
+                        });
+                    assert_eq!(proof.added_rows, added);
+                    assert_eq!(proof.removed_rows, removed);
+                    assert!(!proof.registry.functional_option_stores.is_empty());
+                    assert_eq!(
+                        proof.functional_option_cache.as_ref().map_or_else(
+                            || read_cache(&source),
+                            |row| inflate_complete_row(&row.bytes).unwrap()
+                        ),
+                        read_cache(&expected)
+                    );
+                    assert_eq!(source.published_schema, expected.published_schema);
+                    let rows = source.staged.iter().map(meta).collect::<Vec<_>>();
+                    let names = rows
+                        .iter()
+                        .map(|r| r.name.as_str())
+                        .collect::<BTreeSet<_>>();
+                    let active = source
+                        .active
+                        .iter()
+                        .filter(|r| names.contains(r.name.as_str()))
+                        .map(|r| {
+                            let m = meta(r);
+                            (m.key(), m)
+                        })
+                        .collect();
+                    let bound = bind(&source, profile, &rows, &active)
+                        .unwrap_or_else(|err| panic!("held MSSQL {location}: {err:#}"))
+                        .unwrap();
+                    for table in &proof.registry.functional_option_stores {
+                        assert!(bound.guard.contains(&format!(
+                            "FROM dbo.[{}] WITH(TABLOCKX,HOLDLOCK)",
+                            table.name
+                        )));
+                    }
+                }
+                if !options.visibility {
+                    let (source, _, _) = transition_packed(
+                        profile,
+                        functional_option_store_stage_domain(profile, Some(location), options),
+                        functional_option_store_stage_domain(
+                            profile,
+                            Some(location),
+                            FoStoreOptions {
+                                visibility: true,
+                                ..options
+                            },
+                        ),
+                    );
+                    let error =
+                        crate::portable::project_root_registry_stage(&source, profile).unwrap_err();
+                    assert!(
+                        format!("{error:#}").contains("not a Boolean store"),
+                        "{error:#}"
+                    );
+                }
+            }
+            // Empty -> used Content needs a held store even with no Location change.
+            let empty = FoStoreOptions {
+                catalog_boolean: Some(true),
+                visibility: false,
+                ..Default::default()
+            };
+            let (source, added, removed) = transition_packed(
+                profile,
+                functional_option_store_stage_domain(profile, Some(catalog), empty),
+                functional_option_store_stage_domain(
+                    profile,
+                    Some(catalog),
+                    FoStoreOptions {
+                        visibility: true,
+                        ..empty
+                    },
+                ),
+            );
+            assert!(added.is_empty() && removed.is_empty());
+            let proof = crate::portable::project_root_registry_stage(&source, profile).unwrap();
+            assert_eq!(proof.registry.functional_option_stores.len(), 1);
+            let census =
+                crate::portable::FunctionalOptionStoreCensus::read(&source, profile, |_| Ok(()))
+                    .unwrap()
+                    .unwrap();
+            assert!(format!("{census:?}").contains("definitions"));
+        }
     }
 
     #[test]
@@ -3985,7 +4231,9 @@ mod tests {
             );
             let error = crate::portable::project_root_registry_stage(&source, profile).unwrap_err();
             assert!(
-                format!("{error:#}").contains("not a Constant or InformationRegister resource"),
+                format!("{error:#}").contains(
+                    "not a Constant, direct Catalog attribute or InformationRegister resource"
+                ),
                 "{error:#}"
             );
 
@@ -4344,7 +4592,7 @@ mod tests {
                     .collect();
                 assert!(
                     bind(&source, profile, &pending, &active).is_err(),
-                    "unbound/duplicate/unproved FO edit admitted"
+                    "unbound/duplicate/unproved FO property edit admitted"
                 );
             }
         }

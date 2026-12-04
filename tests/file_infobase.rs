@@ -392,6 +392,253 @@ fn retained_functional_option_privilege_and_order_roundtrip() {
 }
 
 #[test]
+fn functional_option_programmatic_and_catalog_location_preserve_populated_rows() {
+    use ibcmd_filedb::{Cell, FieldKind, FileDb, Mutation, Row, open_for_write};
+    use ibcmd_restructure::service_cache::{CACHE_CF8B5E0F, DB_NAMES};
+    const OPTION: &str = "FunctionalOptions/CovTemplate_FO.xml";
+    let copy_tree = |from: &Path, to: &Path| {
+        for (rel, bytes) in files(from) {
+            let p = to.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, bytes).unwrap();
+        }
+    };
+    for (profile, scaffold) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("fo-programmatic");
+        let source = dir.join("source");
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(profile)
+            .join("combined/native");
+        for (path, base) in [
+            ("Configuration.xml", fixtures().join(scaffold)),
+            ("Languages/Русский.xml", fixtures().join(scaffold)),
+            ("Catalogs/CovTemplate.xml", public.clone()),
+            ("Constants/CovFlag.xml", public.clone()),
+            (OPTION, public.clone()),
+        ] {
+            let dest = source.join(path);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::copy(base.join(path), dest).unwrap();
+        }
+        let root = source.join("Configuration.xml");
+        let xml = fs::read_to_string(&root).unwrap();
+        fs::write(root,xml.replace("</ChildObjects>","<Catalog>CovTemplate</Catalog><Constant>CovFlag</Constant><FunctionalOption>CovTemplate_FO</FunctionalOption></ChildObjects>")).unwrap();
+        let path = source.join("Constants/CovFlag.xml");
+        let mut xml = fs::read_to_string(&path).unwrap();
+        let start = xml.find("<Type>").unwrap();
+        let end = start + xml[start..].find("</Type>").unwrap() + "</Type>".len();
+        xml.replace_range(start..end,"<Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>");
+        fs::write(path, xml).unwrap();
+        let path = source.join("Catalogs/CovTemplate.xml");
+        let xml = fs::read_to_string(&path).unwrap();
+        let template = fs::read_to_string(public.join("Catalogs/CovOwnedProducts.xml")).unwrap();
+        let start = template.find("<Attribute uuid=").unwrap();
+        let end = start + template[start..].find("</Attribute>").unwrap() + "</Attribute>".len();
+        let mut attribute = template[start..end].replace("UnitOfMeasure", "StoreFlag");
+        let start = attribute.find("<Type>").unwrap();
+        let end = start + attribute[start..].find("</Type>").unwrap() + "</Type>".len();
+        attribute.replace_range(start..end, "<Type><v8:Type>xs:boolean</v8:Type></Type>");
+        fs::write(
+            path,
+            xml.replace(
+                "<ChildObjects/>",
+                &format!("<ChildObjects>{attribute}</ChildObjects>"),
+            ),
+        )
+        .unwrap();
+        let db = dir.join("db");
+        fs::create_dir_all(&db).unwrap();
+        let platform = format!("--platform={profile}");
+        let config = |target: &Path, verb: &str, args: &[std::ffi::OsString]| {
+            let mut cmd = vec![
+                "infobase".into(),
+                "config".into(),
+                verb.into(),
+                db_path(target),
+                platform.clone().into(),
+            ];
+            cmd.extend_from_slice(args);
+            run_without_platform(&cmd)
+        };
+        let apply = |target: &Path| {
+            config(
+                target,
+                "apply",
+                &["--dynamic=disable".into(), "--force".into()],
+            )
+        };
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&db),
+            platform.clone().into(),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+        ]));
+        ok(&config(&db, "import", &[source.into_os_string()]));
+        ok(&apply(&db));
+
+        // The retained option edit must preserve actual populated string and Boolean values.
+        let mut image = FileDb::open(&db).unwrap();
+        let table = |prefix: &str| {
+            let matches = image
+                .tables()
+                .filter(|table| {
+                    table
+                        .name
+                        .to_ascii_lowercase()
+                        .strip_prefix(prefix)
+                        .is_some_and(|tail| {
+                            !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+                        })
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            assert_eq!(matches.len(), 1);
+            matches.into_iter().next().unwrap()
+        };
+        let constant = table("_const");
+        let catalog = table("_reference");
+        let mut constant_rows = image.rows(&constant.name).unwrap();
+        assert_eq!(constant_rows.len(), 1);
+        let pos = constant
+            .fields
+            .iter()
+            .position(|field| matches!(field.kind, FieldKind::VarString | FieldKind::FixedString))
+            .unwrap();
+        constant_rows[0][pos] = Cell::String("probe-text".into());
+        let catalog_rows = (0..2)
+            .map(|i| {
+                catalog
+                    .fields
+                    .iter()
+                    .map(|field| match field.kind {
+                        FieldKind::Binary => Cell::Binary(vec![
+                            if field.name.eq_ignore_ascii_case("_IDRRef") {
+                                0x61 + i as u8
+                            } else {
+                                0
+                            };
+                            field.length as usize
+                        ]),
+                        FieldKind::RowVersion => {
+                            Cell::RowVersion(ibcmd_filedb::regenerated_row_version(i).unwrap())
+                        }
+                        FieldKind::Bool => Cell::Bool(
+                            field.name.to_ascii_lowercase().starts_with("_fld") && i == 1,
+                        ),
+                        FieldKind::VarString | FieldKind::FixedString => {
+                            Cell::String(format!("probe-{i}"))
+                        }
+                        FieldKind::Numeric => Cell::Number("0".into()),
+                        _ => panic!("unexpected generated Catalog field {field:?}"),
+                    })
+                    .collect::<Row>()
+            })
+            .collect::<Vec<_>>();
+        drop(image);
+        let held = open_for_write(&db).unwrap();
+        let snapshot = held.snapshot().unwrap();
+        held.mutate_at_snapshot(
+            &snapshot,
+            &[
+                Mutation::Rows {
+                    table: &constant.name,
+                    rows: &constant_rows,
+                },
+                Mutation::Rows {
+                    table: &catalog.name,
+                    rows: &catalog_rows,
+                },
+            ],
+        )
+        .unwrap();
+        drop(held);
+        let physical = || {
+            let mut image = FileDb::open(&db).unwrap();
+            for (table, expected) in [(&constant, &constant_rows), (&catalog, &catalog_rows)] {
+                let actual = image.table(&table.name).unwrap();
+                assert_eq!(actual.fields, table.fields);
+                assert_eq!(actual.indexes, table.indexes);
+                let rows = image.rows(&table.name).unwrap();
+                assert_eq!(rows.len(), expected.len());
+                assert!(expected.iter().all(|row| rows.contains(row)));
+                assert_eq!(image.verify_table_indexes(&table.name).unwrap(), rows.len());
+            }
+        };
+        physical();
+        let cache = |name: &str| {
+            let mut image = FileDb::open(&db).unwrap();
+            let mut parts = image
+                .config_rows("Params")
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.file_name.eq_ignore_ascii_case(name))
+                .collect::<Vec<_>>();
+            parts.sort_by_key(|row| row.part_no);
+            parts
+                .into_iter()
+                .flat_map(|row| row.binary)
+                .collect::<Vec<_>>()
+        };
+        let names = cache(DB_NAMES);
+        let empty = cache(CACHE_CF8B5E0F);
+        let baseline = dir.join("baseline");
+        ok(&config(&db, "export", &[baseline.clone().into_os_string()]));
+        let visible =
+            "<Content>\r\n\t\t\t\t<xr:Object>Catalog.CovTemplate</xr:Object>\r\n\t\t\t</Content>";
+        let wrong = dir.join("wrong");
+        copy_tree(&baseline, &wrong);
+        let path = wrong.join(OPTION);
+        let xml = fs::read_to_string(&path).unwrap();
+        fs::write(path, xml.replace("<Content/>", visible)).unwrap();
+        let refused = dir.join("refused-db");
+        fs::create_dir_all(&refused).unwrap();
+        fs::copy(db.join("1Cv8.1CD"), refused.join("1Cv8.1CD")).unwrap();
+        ok(&config(&refused, "import", &[wrong.into_os_string()]));
+        let preimage = fs::read(refused.join("1Cv8.1CD")).unwrap();
+        assert!(!apply(&refused).status.success());
+        assert_eq!(fs::read(refused.join("1Cv8.1CD")).unwrap(), preimage);
+        let moved = dir.join("moved");
+        copy_tree(&baseline, &moved);
+        let path = moved.join(OPTION);
+        let xml = fs::read_to_string(&path).unwrap();
+        fs::write(
+            path,
+            xml.replace(
+                "<Location>Constant.CovFlag</Location>",
+                "<Location>Catalog.CovTemplate.Attribute.StoreFlag</Location>",
+            )
+            .replace("<Content/>", visible),
+        )
+        .unwrap();
+        ok(&config(&db, "import", &[moved.clone().into_os_string()]));
+        ok(&apply(&db));
+        physical();
+        assert_eq!(cache(DB_NAMES), names);
+        assert_ne!(cache(CACHE_CF8B5E0F), empty);
+        let out = dir.join("out");
+        ok(&config(&db, "export", &[out.clone().into_os_string()]));
+        assert_same_tree(&moved, &out, &["ConfigDumpInfo.xml"]);
+        ok(&config(&db, "import", &[baseline.clone().into_os_string()]));
+        ok(&apply(&db));
+        physical();
+        assert_eq!(cache(DB_NAMES), names);
+        assert_eq!(cache(CACHE_CF8B5E0F), empty);
+        let restored = dir.join("restored");
+        ok(&config(&db, "export", &[restored.clone().into_os_string()]));
+        assert_same_tree(&baseline, &restored, &["ConfigDumpInfo.xml"]);
+        let bytes = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply(&db));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn functional_option_membership_and_location_preserve_populated_boolean_stores() {
     use ibcmd_filedb::{Cell, FieldKind, FileDb, Mutation, Row, open_for_write};
     use ibcmd_restructure::service_cache::{CACHE_CF8B5E0F, DB_NAMES};

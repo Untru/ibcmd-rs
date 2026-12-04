@@ -529,7 +529,11 @@ impl InformationRegister {
         }
         Ok(())
     }
-    pub(super) fn boolean_store(&self, location: &str, refs: &RefTables) -> Result<Option<bool>> {
+    pub(super) fn store_types(
+        &self,
+        location: &str,
+        refs: &RefTables,
+    ) -> Result<Option<Vec<ibcmd_restructure::schema::TypeEntry>>> {
         let Some(m) = self
             .members
             .iter()
@@ -537,12 +541,11 @@ impl InformationRegister {
         else {
             return Ok(None);
         };
-        let types = attribute_pattern_types(&m.header.name, &m.pattern, refs)?;
-        let field = FieldEntry::new("Value", false, types);
-        let columns = ibcmd_restructure::schema::field_columns(&field)?;
-        Ok(Some(
-            matches!(columns.as_slice(),[column] if column.sql_type==ibcmd_restructure::schema::SqlType::Boolean),
-        ))
+        Ok(Some(attribute_pattern_types(
+            &m.header.name,
+            &m.pattern,
+            refs,
+        )?))
     }
     pub(super) fn append_xdto(
         &self,

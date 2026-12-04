@@ -208,7 +208,7 @@ pub struct ExistingRootRegistryProjection {
     /// Every active ScheduledJob definition, including removed owners,
     /// bound to the active root cohort. Empty for a first member addition.
     pub scheduled_jobs: Vec<super::scheduled_jobs::Job>,
-    /// Exact published logical Boolean store definitions. Backend-held
+    /// Exact published logical visibility/programmatic store definitions. Backend-held
     /// physical verification is mandatory before a plan may publish.
     pub functional_option_stores: Vec<ibcmd_restructure::schema::PhysicalTable>,
     /// Exact same-family root permutation, with no changed membership.
@@ -1005,7 +1005,7 @@ pub fn project_existing_root_registry_with_option_stores(
         );
     }
     let mut removals = Vec::new();
-    let mut option_locations = BTreeSet::new();
+    let mut option_locations = BTreeMap::new();
     let mut removed_options = BTreeSet::new();
     for member in before
         .iter()
@@ -1015,9 +1015,10 @@ pub fn project_existing_root_registry_with_option_stores(
         let (leaf, change) =
             verify_leaf(&previous, &old_stored, &old_versions, member, &old_roles)?;
         if change.kind == super::functional_options::KIND {
-            option_locations.insert(super::functional_options::location_id(&parse_row_strict(
-                &inflate_complete_row(old_stored[&member.uuid])?,
-            )?)?);
+            super::functional_options::include_location(
+                &mut option_locations,
+                &parse_row_strict(&inflate_complete_row(old_stored[&member.uuid])?)?,
+            )?;
             removed_options.insert(uuid::Uuid::parse_str(&member.uuid)?);
         }
         let index = main
@@ -1048,9 +1049,10 @@ pub fn project_existing_root_registry_with_option_stores(
         let (leaf, change) =
             verify_leaf(&effective, &new_stored, &new_versions, member, &new_roles)?;
         if change.kind == super::functional_options::KIND {
-            option_locations.insert(super::functional_options::location_id(&parse_row_strict(
-                &inflate_complete_row(new_stored[&member.uuid])?,
-            )?)?);
+            super::functional_options::include_location(
+                &mut option_locations,
+                &parse_row_strict(&inflate_complete_row(new_stored[&member.uuid])?)?,
+            )?;
         }
         additions.push(leaf);
         changes.push(change);
@@ -1085,8 +1087,8 @@ pub fn project_existing_root_registry_with_option_stores(
             let prior = stored_tree(&old_stored)?;
             let next = stored_tree(&new_stored)?;
             if super::functional_options::require_retained_fields_only(&prior, &next)? {
-                option_locations.insert(super::functional_options::location_id(&prior)?);
-                option_locations.insert(super::functional_options::location_id(&next)?);
+                super::functional_options::include_location(&mut option_locations, &prior)?;
+                super::functional_options::include_location(&mut option_locations, &next)?;
             }
         }
         if old_change.kind == super::scheduled_jobs::KIND {

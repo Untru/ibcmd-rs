@@ -75,6 +75,33 @@ def order_source(profile, root):
     return seed, option
 
 
+def programmatic_source(profile, root):
+    seed, _ = generated_source(profile, root)
+    public = FO.REPO / 'tests/fixtures/1c-fixtures/coverage' / profile / 'combined/native'
+    target = seed / OPTION
+    target.parent.mkdir()
+    option = (public / OPTION).read_bytes()
+    assert b'<Content/>' in option
+    target.write_bytes(option)
+    path = seed / 'Configuration.xml'
+    marker = b'\t\t\t<Constant>CovFlag</Constant>'
+    path.write_bytes(FO.H.replace_bytes_once(path.read_bytes(), marker, b'\t\t\t' + FIRST_MEMBER + b'\r\n' + marker))
+    path = seed / FO.CONSTANT
+    data = path.read_bytes()
+    start, end = data.index(b'<Type>'), data.index(b'</Type>') + len(b'</Type>')
+    pattern = b'<Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>'
+    path.write_bytes(data[:start] + pattern + data[end:])
+    path = seed / FO.CATALOG
+    template = (public / 'Catalogs/CovOwnedProducts.xml').read_bytes()
+    start = template.index(b'<Attribute uuid=')
+    end = template.index(b'</Attribute>', start) + len(b'</Attribute>')
+    attribute = FO.H.replace_bytes_once(template[start:end], b'UnitOfMeasure', b'StoreFlag')
+    start, end = attribute.index(b'<Type>'), attribute.index(b'</Type>') + len(b'</Type>')
+    attribute = attribute[:start] + b'<Type><v8:Type>xs:boolean</v8:Type></Type>' + attribute[end:]
+    path.write_bytes(FO.H.replace_bytes_once(path.read_bytes(), b'<ChildObjects/>', b'<ChildObjects>' + attribute + b'</ChildObjects>'))
+    return seed, option
+
+
 def tree(folder):
     return SQL.common_form.source_tree(folder)
 
@@ -215,11 +242,68 @@ class OptionCase(RUNNER.OwnCase):
         self.receipt['success'] = len(self.receipt['transitions']) == 3
         self.record()
 
+    def run_programmatic_case(self, seed):
+        target = self.own_db
+        self.create(target)
+        self.config('own-create', target, 'create', '--create-database', '--locale=en_US')
+        self.import_source('own-import-baseline', seed)
+        self.apply('own-apply-baseline', self.capture('baseline-staged'))
+        before = self.capture('before')
+        SQL.require(SQL.stage_empty(before) and cache(before) == {}, 'programmatic option has visibility cache entries')
+        baseline = self.run / 'baseline-export'
+        self.export('own-export-baseline', baseline)
+        option = FO.identity(baseline, OPTION, 'FunctionalOption')
+        catalog = FO.identity(baseline, FO.CATALOG, 'Catalog')
+        visible = b'<Content>\r\n\t\t\t\t<xr:Object>Catalog.CovTemplate</xr:Object>\r\n\t\t\t</Content>'
+        wrong = self.run / 'wrong-source'
+        shutil.copytree(baseline, wrong)
+        descriptor = wrong / OPTION
+        descriptor.write_bytes(FO.H.replace_bytes_once(descriptor.read_bytes(), b'<Content/>', visible))
+        self.import_source('own-import-nonboolean-activation', wrong)
+        staged = self.capture('wrong-staged')
+        self.stage_change('wrong_stage_delta', before, staged)
+        refused = self.config('own-apply-nonboolean-activation', target, 'config', 'apply', '--dynamic=disable', '--force', accepted=None)
+        after_refusal = self.capture('wrong-refused')
+        delta = SQL.differences(staged, after_refusal)
+        SQL.require(refused.returncode != 0 and delta['catalog_equal'] and not delta['tables_changed'], 'nonboolean activation was admitted or changed its preimage')
+        self.config('own-reset-refused-stage', target, 'config', 'reset')
+        reset = self.capture('wrong-reset')
+        SQL.require(not SQL.differences(before, reset)['tables_changed'], 'reset did not restore exact baseline')
+        self.receipt['nonboolean_activation_refused_unchanged'] = True
+        self.receipt['transitions'] = []
+
+        def publish(label, source, prior, expected_cache):
+            self.import_source('own-import-' + label, source)
+            pending = self.capture(label + '-staged')
+            self.stage_change(label + '_stage_delta', prior, pending)
+            self.apply('own-apply-' + label, pending)
+            applied = self.capture(label + '-applied')
+            physical = preserved(before, applied)
+            exported = self.run / (label + '-export')
+            self.export('own-export-' + label, exported)
+            SQL.require(tree(source) == tree(exported) and SQL.stage_empty(applied) and cache(applied) == expected_cache, label + ' full XML/cache differs')
+            self.apply('own-repeat-' + label, applied)
+            repeated = self.capture(label + '-repeat')
+            SQL.require(not preserved(applied, repeated)['tables_changed'], label + ' repeat differs')
+            self.receipt['transitions'].append({'label': label, 'full_xml_exact': True, 'inverse_cache_exact': True, 'physical_delta': physical, 'repeat_noop': True})
+            self.record()
+            return repeated
+
+        moved = self.run / 'catalog-location-source'
+        shutil.copytree(wrong, moved)
+        path = moved / OPTION
+        path.write_bytes(FO.H.replace_bytes_once(path.read_bytes(), b'<Location>Constant.CovFlag</Location>', b'<Location>Catalog.CovTemplate.Attribute.StoreFlag</Location>'))
+        applied = publish('catalog-location', moved, reset, {catalog: [option]})
+        restored = publish('programmatic-inverse', baseline, applied, {})
+        SQL.require(SQL.registry_plain(restored) == SQL.registry_plain(before) and SQL.param_plain(restored, SQL.common_form.CACHES['functional_options']) == SQL.param_plain(before, SQL.common_form.CACHES['functional_options']), 'inverse did not restore exact prior SI/cache')
+        self.receipt['success'] = self.receipt['nonboolean_activation_refused_unchanged'] and len(self.receipt['transitions']) == 2
+        self.record()
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=('postgres', 'mssql', 'all'), default='all')
-    parser.add_argument('--scenario', choices=('membership-location', 'order-privilege'), default='membership-location')
+    parser.add_argument('--scenario', choices=('membership-location', 'order-privilege', 'programmatic-catalog'), default='membership-location')
     parser.add_argument('--profile', action='append', choices=SQL.fixture.PROFILES)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--binary-sha256', required=True)
@@ -265,13 +349,15 @@ def main():
     for profile in profiles:
         place = root / ('generated-' + profile)
         place.mkdir()
-        seed, option = (order_source if args.scenario == 'order-privilege' else generated_source)(profile, place)
+        seed, option = {'order-privilege': order_source,'programmatic-catalog': programmatic_source,'membership-location': generated_source}[args.scenario](profile, place)
         entry = {'source': SQL.fixture.tree(seed)}
         for backend in backends:
             job = OptionCase(args, root, backend, (profile, args.scenario, seed, seed, entry, entry, None))
             try:
                 if args.scenario == 'order-privilege':
                     job.run_order_case(seed)
+                elif args.scenario == 'programmatic-catalog':
+                    job.run_programmatic_case(seed)
                 else:
                     job.run_case(seed, option)
                 SQL.require(SQL.fixture.tree(seed) == entry['source'], 'generated source changed')

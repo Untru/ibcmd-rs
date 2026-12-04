@@ -12,6 +12,8 @@ pub(super) enum Mode {
     ScalarDefaults,
     ReferenceDefaults,
     NonBooleanOption,
+    NonBooleanContent,
+    ProgrammaticStores,
     ValidNames,
     InvalidName,
     DefinedBool,
@@ -40,9 +42,12 @@ pub(super) fn extend_source(
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "xml"))
             .collect()
-    } else if matches!(mode, Mode::NonBooleanOption) {
+    } else if matches!(mode, Mode::NonBooleanOption | Mode::NonBooleanContent) {
         vec![public.join("Constants/CovTemplate.xml")]
-    } else if matches!(mode, Mode::ScalarDefaults | Mode::ReferenceDefaults) {
+    } else if matches!(
+        mode,
+        Mode::ScalarDefaults | Mode::ReferenceDefaults | Mode::ProgrammaticStores
+    ) {
         Vec::new()
     } else {
         vec![public.join("Constants/CovFlag.xml")]
@@ -119,6 +124,21 @@ pub(super) fn extend_source(
                 "<v8:Type>xs:boolean</v8:Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers><v8:Type>cfg:CatalogRef.CovTemplate</v8:Type>",
             ),
         ],
+        Mode::ProgrammaticStores => &[
+            (
+                "Text",
+                "<v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>10</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers>",
+            ),
+            (
+                "Date",
+                "<v8:Type>xs:dateTime</v8:Type><v8:DateQualifiers><v8:DateFractions>DateTime</v8:DateFractions></v8:DateQualifiers>",
+            ),
+            (
+                "Number",
+                "<v8:Type>xs:decimal</v8:Type><v8:NumberQualifiers><v8:Digits>12</v8:Digits><v8:FractionDigits>2</v8:FractionDigits><v8:AllowedSign>Any</v8:AllowedSign></v8:NumberQualifiers>",
+            ),
+            ("Enum", "<v8:Type>cfg:EnumRef.CovTemplate</v8:Type>"),
+        ],
         _ => &[],
     };
     let template = std::fs::read(public.join("Constants/CovTemplate.xml")).unwrap();
@@ -186,6 +206,10 @@ pub(super) fn extend_source(
             ),
         ],
         Mode::NonBooleanOption => &[("CovTemplate_FO", "")],
+        Mode::NonBooleanContent => &[(
+            "CovTemplate_FO",
+            "<xr:Object>Constant.CovTemplate</xr:Object>",
+        )],
         Mode::OrderedContent => &[("CovTemplate_FO", "")],
         Mode::UnusualContent => &[(
             "CovTemplate_FO",
@@ -196,7 +220,7 @@ pub(super) fn extend_source(
     for (name, content) in options {
         let path = public.join(format!("FunctionalOptions/{name}.xml"));
         let mut xml = std::fs::read_to_string(path).unwrap();
-        if matches!(mode, Mode::NonBooleanOption) {
+        if matches!(mode, Mode::NonBooleanOption | Mode::NonBooleanContent) {
             xml = xml.replace("Constant.CovFlag", "Constant.CovTemplate");
         }
         let ordered_content = ordered_target_names
@@ -217,6 +241,42 @@ pub(super) fn extend_source(
             Arc::new(xml.into_bytes()),
         ));
         children.push_str(&format!("<FunctionalOption>{name}</FunctionalOption>"));
+    }
+    if matches!(mode, Mode::ProgrammaticStores) {
+        let template =
+            std::fs::read_to_string(public.join("FunctionalOptions/CovTemplate_FO.xml")).unwrap();
+        let doc =
+            ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(template.as_bytes())
+                .unwrap();
+        let id = doc.object().unwrap().attr("uuid").unwrap();
+        for (i, (location, visibility)) in [
+            ("Constant.CovConstText", false),
+            ("Constant.CovConstDate", false),
+            ("Constant.CovConstNumber", false),
+            ("Constant.CovConstEnum", false),
+            ("Catalog.CovTemplate.Attribute.OwnText", false),
+            ("Catalog.CovTemplate.Attribute.Boolean", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("CovProgrammaticOption{i}");
+            let mut xml = template
+                .replace(id, &Uuid::from_u128(0x817a00 + i as u128).to_string())
+                .replace("CovTemplate_FO", &name)
+                .replace("Constant.CovFlag", location);
+            if visibility {
+                xml = xml.replace(
+                    "<Content/>",
+                    "<Content><xr:Object>Catalog.CovTemplate</xr:Object></Content>",
+                );
+            }
+            files.push((
+                source.join(format!("FunctionalOptions/{name}.xml")),
+                Arc::new(xml.into_bytes()),
+            ));
+            children.push_str(&format!("<FunctionalOption>{name}</FunctionalOption>"));
+        }
     }
     *configuration = String::from_utf8(configuration.clone())
         .unwrap()
@@ -497,7 +557,7 @@ fn initial_constant_defaults_cover_scalar_and_reference_components() {
 }
 
 #[test]
-fn functional_option_refuses_unrepresented_nonboolean_location() {
+fn functional_option_nonboolean_store_domain() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let input = member_source_input(
             profile,
@@ -506,6 +566,31 @@ fn functional_option_refuses_unrepresented_nonboolean_location() {
             false,
             MemberSource {
                 constant_options: Some(Mode::NonBooleanOption),
+                ..Default::default()
+            },
+        );
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap();
+        assert_eq!(descriptor_names(&input, "FunctionalOption").len(), 1);
+        assert!(
+            result
+                .params
+                .iter()
+                .any(|row| row.name == ibcmd_restructure::service_cache::CACHE_CF8B5E0F)
+        );
+        let input = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                constant_options: Some(Mode::NonBooleanContent),
                 ..Default::default()
             },
         );
@@ -521,6 +606,46 @@ fn functional_option_refuses_unrepresented_nonboolean_location() {
             format!("{error:#}").contains("functional option requires a boolean store"),
             "{error:#}"
         );
+    }
+}
+
+#[test]
+fn functional_option_programmatic_scalar_and_catalog_store_domain() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let input = member_source_input(
+            profile,
+            false,
+            Some(1),
+            true,
+            MemberSource {
+                enumerations: true,
+                coverage_enumerations: true,
+                own_attributes: true,
+                full_types: true,
+                constant_options: Some(Mode::ProgrammaticStores),
+                ..Default::default()
+            },
+        );
+        let result = plan(
+            &input,
+            &BootstrapOptions {
+                profile,
+                ..options()
+            },
+        )
+        .unwrap_or_else(|err| panic!("{profile:?}: {err:#}"));
+        assert_eq!(descriptor_names(&input, "FunctionalOption").len(), 6);
+        let row = result
+            .params
+            .iter()
+            .find(|row| row.name == ibcmd_restructure::service_cache::CACHE_CF8B5E0F)
+            .unwrap();
+        let plain = String::from_utf8(inflate(&row.bytes).unwrap()).unwrap();
+        let active = Uuid::from_u128(0x817a05).to_string();
+        assert!(plain.contains(&active));
+        for n in 0..5 {
+            assert!(!plain.contains(&Uuid::from_u128(0x817a00 + n).to_string()));
+        }
     }
 }
 

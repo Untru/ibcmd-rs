@@ -104,3 +104,44 @@ catalog/application/DBNames and repeat preservation. Dry-run binds both
 profiles and both SQL backends against the exact candidate. Actual sealed
 SQL evidence and full affected policy/CI review remain required; 6-fo-order
 is not yet checked.
+
+## Programmatic/Catalog store implementation checks
+
+Two first-publication regressions originally refused the historically
+valid empty-Content string and generated scalar/Catalog cohort with
+`functional option requires a boolean store`. The new shared planner
+classifies the exact lowered single scalar type and requires Boolean
+only for visibility Content. Numeric/date/string/EnumRef programmatic
+stores and direct Boolean Catalog attributes are admitted; a non-Boolean
+visibility list remains refused. Exact first metadata owner and type
+resolution is unchanged; no new relation is allocated for the option.
+
+Retained locations bind the complete old/effective closed descriptor,
+direct Catalog attribute or register resource membership, exact unchanged
+owner/field allocation, published logical store and held physical table.
+Catalog reference type and programmatic EnumRef target are bound to the
+unique generated identity and actual NamesTables/DBNames/database schema;
+the EnumRef target's physical relation is also included in the held proof.
+Adding visibility Content to an existing empty option requires the same
+held Boolean store proof even when Location does not change. Other
+retained properties and unsupported store families remain guarded.
+
+The complete local config-apply FunctionalOption subset passed **6/6**,
+including twenty generated direct Catalog/Constant/register scalar and
+EnumRef membership transitions across the two profiles, exact physical
+table guards, negative non-Boolean activation and held-census positive
+activation, in addition to existing stale/alias/cache/drift tests. The
+prior negative privilege example was replaced by an explicitly unproved
+mixed Comment change because the exact privilege slot now has its own
+positive test; stale and duplicate controls remain unchanged. Complete
+initial bootstrap **212/212** passed, affected crate all-targets clippy
+`-D warnings` passed, physical adapter policy passed without a baseline
+change and OpenSpec 1.6.0 strict validation passed.
+
+The new compact SQL scenario `programmatic-catalog` generates six XML
+files per profile (27,951 and 28,972 bytes), initial programmatic option,
+negative non-Boolean activation with unchanged stage and own reset, exact
+retained Catalog Boolean visibility transition, inverse and no-op repeat.
+The generator XML parse preflight passed on both profiles. Sealed SQL
+runtime acceptance and populated File regression remain required; task
+6-fo-programmatic is not yet checked.
