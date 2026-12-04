@@ -130,8 +130,7 @@ this measured direct Table/Cube lane.
   discovery environment removed.
 - `tools/own-eds-managed-forms-sql.py` dry-run binds both SQL backends,
   both profiles, XML and CF ingress (eight cases), the public fixture pin
-  and ten generated source files per profile. Live first SQL publication
-  is still to be executed.
+  and ten generated source files per profile.
 - `cargo xtask affected --base 58f36bcf0a59f97a24d932c690e3ff70aa083aa3`
   and `cargo xtask check --base 58f36bcf0a59f97a24d932c690e3ff70aa083aa3`:
   all six steps passed, including 420 config-apply unit tests, its
@@ -143,3 +142,31 @@ This is concrete own-only initial publication; it is not independent
 same-stage native service/order evidence or the retained add/edit/remove
 cycle. The existing-stage EDS route still refuses a Form cohort that
 does not have a complete bound service plan.
+
+### Actual SQL first-publication matrix
+
+Clean sealed `f03bda2064d53499ab2ba17cdb238f5e15718e88`,
+SHA256 `89f49cdceaf565c3ad63c98e630e61a434968066130f70107773ee4c3bc4633a`.
+Fixture pin `0b42ad11c12cbeda47e11495a2dfcabd8171ac9f`.
+All eight actual SQL cases passed (XML and CF on each backend/profile).
+Each of the two Form descriptors and bodies is present in Config, the
+complete Registry has the exact nested owner/class/name entries, there
+is no invented default HelpProps role and no EDBT physical table.
+The entire source tree matches the candidate's own CF reference export;
+ConfigDumpInfo independently contains both canonical nested Form names.
+Stage is empty and full SQL repeat exact. Generated ConfigDumpInfo
+generation bytes are not compared between independent new databases.
+
+| First-publication route | File 27 | File 85 | PostgreSQL 27 | PostgreSQL 85 | MSSQL 27 | MSSQL 85 |
+| --- | --- | --- | --- | --- | --- | --- |
+| XML | PASS | PASS | PASS | PASS | PASS | PASS |
+| CF | PASS | PASS | PASS | PASS | PASS | PASS |
+
+SQL receipt `own-eds-managed-forms-sql-797924e29a364755aa6175d228d448a1/manifest.json`,
+SHA256 `3d6beae51f41d66045bf5222842f9d4facde6b76be7c45009a9652fc88ef56bc`.
+All eight owned SQL databases dropped, absence verified;
+11,736,034 bytes of temporary source/CF and other scratch removed.
+No native or external-source connection. Thus 12/12 first-publication
+combinations for the evidenced Table/Cube managed Form cohort pass;
+retained membership/body/default-role changes and DimensionTable's
+distinct form envelope are still separate open acceptance scopes.

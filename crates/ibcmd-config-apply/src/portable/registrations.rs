@@ -19,7 +19,7 @@ use super::{
     check::Rows,
     root_registry::{NodeRelationCensus, node_namespace},
 };
-use crate::snapshot::ConfigurationSnapshot;
+use crate::snapshot::{ConfigurationSnapshot, StoredRow};
 
 mod live;
 pub(crate) use live::{FileEntry, NodePlan, RegisterRows, Registration};
@@ -411,6 +411,7 @@ impl LiveScope {
             &active,
             &staged,
             &applied,
+            changed_staged_names(&source.active, &source.staged),
             registry_ids(source)?,
             registry_ids_bytes(new_registry)?,
         )?;
@@ -463,6 +464,20 @@ fn row_names(rows: &[crate::snapshot::StoredRow]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// PostgreSQL and File may stage a complete authored source tree, whereas
+/// an ordinary MSSQL patch often stages only changed rows. A row merely
+/// present in ConfigSave is not a changed configuration registration.
+/// Compare the complete stored payload (all parts, attributes and length),
+/// ignoring only the staging timestamps.
+fn changed_staged_names(active: &[StoredRow], staged: &[StoredRow]) -> BTreeSet<String> {
+    let before = Rows::new(active);
+    let pending = Rows::new(staged);
+    row_names(staged)
+        .into_values()
+        .filter(|name| !before.same_payload(&pending, name))
+        .collect()
+}
+
 fn delta_from_publication(
     source: &ConfigurationSnapshot,
     output: &ConfigurationSnapshot,
@@ -471,6 +486,7 @@ fn delta_from_publication(
         &row_names(&source.active),
         &row_names(&source.staged),
         &row_names(&output.active),
+        changed_staged_names(&source.active, &source.staged),
         registry_ids(source)?,
         registry_ids(output)?,
     )
@@ -480,10 +496,10 @@ fn delta_from_census(
     active: &BTreeMap<String, String>,
     staged: &BTreeMap<String, String>,
     applied: &BTreeMap<String, String>,
+    mut touched: BTreeSet<String>,
     before: BTreeSet<String>,
     after: BTreeSet<String>,
 ) -> Result<live::Delta> {
-    let mut touched = staged.values().cloned().collect::<BTreeSet<_>>();
     let mut appended = BTreeSet::new();
     for (name, original) in active {
         if !applied.contains_key(name) {
@@ -526,4 +542,104 @@ fn delta_from_census(
         appended,
         new_objects,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::StoredTimestamp;
+
+    fn stored(name: &str, bytes: &[u8], stamp: &str) -> StoredRow {
+        StoredRow {
+            name: name.to_owned(),
+            part: 0,
+            creation: StoredTimestamp::PostgreSql(stamp.to_owned()),
+            modified: StoredTimestamp::PostgreSql(stamp.to_owned()),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn full_stage_unchanged_owner_does_not_reset_unrelated_registration() {
+        let catalog = "17af7d5b-d70f-5d41-b57b-9e0f4b0b05c4";
+        let form = "d23a8c5c-da7d-514c-8c6c-dd9394f8f3f7";
+        let body = format!("{form}.0");
+        let active = vec![
+            stored(catalog, b"catalog", "previous"),
+            stored(&format!("{catalog}.0"), b"catalog body", "previous"),
+        ];
+        let staged = vec![
+            stored(catalog, b"catalog", "pending"),
+            stored(&format!("{catalog}.0"), b"catalog body", "pending"),
+            stored(form, b"new form", "pending"),
+            stored(&body, b"new form body", "pending"),
+        ];
+        let delta = delta_from_census(
+            &row_names(&active),
+            &row_names(&staged),
+            &row_names(&staged),
+            changed_staged_names(&active, &staged),
+            BTreeSet::from([catalog.to_owned()]),
+            BTreeSet::from([catalog.to_owned(), form.to_owned()]),
+        )
+        .unwrap();
+        assert_eq!(
+            delta.touched,
+            BTreeSet::from([form.to_owned(), body.clone()])
+        );
+        assert_eq!(delta.appended, BTreeSet::from([body]));
+        assert_eq!(delta.new_objects.len(), 1);
+        assert!(
+            !delta
+                .new_objects
+                .contains_key(&uuid::Uuid::parse_str(catalog).unwrap().to_bytes_le())
+        );
+        let catalog_id = uuid::Uuid::parse_str(catalog).unwrap().to_bytes_le();
+        let before_rows = RegisterRows {
+            registrations: vec![Registration {
+                id: [0x7a; 16],
+                node_type: 53u32.to_be_bytes(),
+                node: [0x71; 16],
+                object: catalog_id,
+                message: Some(71),
+            }],
+            files: vec![FileEntry {
+                registration: [0x7a; 16],
+                key: [0; 4],
+                file: format!("{catalog}.0"),
+            }],
+        };
+        let nodes = [NodePlan {
+            node_type: 53u32.to_be_bytes(),
+            own_marker: [0x33; 16],
+            distributed: true,
+            nodes: vec![
+                NodeRow {
+                    id: [0x70; 16],
+                    predefined: [0x33; 16],
+                    marked: false,
+                },
+                NodeRow {
+                    id: [0x71; 16],
+                    predefined: [0; 16],
+                    marked: false,
+                },
+                NodeRow {
+                    id: [0x72; 16],
+                    predefined: [0; 16],
+                    marked: false,
+                },
+            ],
+        }];
+        let result = live::plan_rows(&nodes, &before_rows, &delta, [0x45; 16]).unwrap();
+        assert_eq!(result.registrations.len(), 3);
+        assert_eq!(result.files.len(), 3);
+        assert!(result.registrations.contains(&before_rows.registrations[0]));
+        assert!(result.files.contains(&before_rows.files[0]));
+        let mut changed = staged.clone();
+        changed[1] = stored(&format!("{catalog}.0"), b"edited catalog body", "pending");
+        assert!(changed_staged_names(&active, &changed).contains(&format!("{catalog}.0")));
+    }
 }

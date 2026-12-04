@@ -99,3 +99,44 @@ parameter and explicitly converting it to the actual bounded storage
 type. The shared transaction, exact-row and before/after census checks
 are unchanged. The targeted SQL rendering regression passes for both
 read and insert; a new sealed actual SQL replay is required.
+
+### Replayed PostgreSQL transport and complete-stage selection
+
+The clean `f03bda2064d53499ab2ba17cdb238f5e15718e88` binary,
+SHA256 `89f49cdceaf565c3ad63c98e630e61a434968066130f70107773ee4c3bc4633a`,
+passed actual add and recovery on both profiles. On 27 the subsequent
+reapply refused a transient `55P03` lock on public.params. On 85,
+reapply completed but the exact unrelated-registration comparator failed.
+The owned stage included ten logical staged rows, five with byte-identical
+complete payloads to the old Config. The unchanged Catalog descriptor's
+payload was exact in old Config, ConfigSave and published Config;
+nevertheless its historical message 71 was reset to null and an extra
+remote Catalog registration was created. Recovery reproduced the exact
+original data and stage. This fails functional acceptance even though
+the PostgreSQL filename storage cast has proven correct.
+
+Both candidates were dropped and verified absent; 22,190,530 bytes of
+scratch were cleaned. Aggregate receipt
+`own-distributed-registration-14edbd1d5a/manifest.json`,
+SHA256 `b0ae6c92f15b540b1354e84ac7018225eaeb8c4c2fa01cabc93cc85c6a16f50b`.
+
+The registration decision now derives touched names from the complete
+physical staged payload (all parts, size/attributes and bytes), not
+ConfigSave presence or regenerated stage timestamps. Introduced and
+removed rows still pass their exact descriptor/body/registry binding.
+The shared decision is used by portable/File/PG and MSSQL projections.
+The laboratory runner also verifies the complete preimage for reapply
+refusals. A single retry on 55P03 is permitted only for the same unchanged
+owned stage after that database has no active sessions, without killing an
+unrelated session or changing the candidate lock protocol.
+The corrected complete-stage registration lifecycle requires a new
+sealed live replay.
+
+Verification of the complete-payload selection correction:
+`cargo test --locked -p ibcmd-config-apply --lib portable::registrations::`
+passed 3/3, including the full retained unrelated historical row
+regression and both existing strict row decision tests.
+`cargo xtask check --base f03bda2064d53499ab2ba17cdb238f5e15718e88`
+passed all four steps; 421 config-apply unit tests passed and the existing
+integration suites passed. Format, Clippy, root compile, unchanged
+physical-adapter policy and strict OpenSpec validation all passed.

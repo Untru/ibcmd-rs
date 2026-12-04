@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import time
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -170,6 +171,36 @@ class Case(OWN.OwnCase):
         delta=SQL.differences(left,right)
         require(delta['catalog_equal'] and not delta['tables_changed'],label+': exact database preimage differs')
 
+    def apply_exact(self,label,staged,extra):
+        db=self.own_db
+        def attempt(name):
+            return self.config(name,db,'config','apply','--dynamic=disable','--force',*extra,accepted=None)
+        result=attempt(label)
+        if not result.returncode:
+            return
+        self.equivalent(staged,self.capture(label+'-refused'),label+' refusal')
+        require(self.backend=='postgres' and b'55P03' in result.stdout+result.stderr,
+                label+' failed; exact stage preserved')
+        # A fresh lock attempt is allowed only for the same fully unchanged
+        # owned stage, never by weakening the candidate's NOWAIT guard or
+        # terminating other sessions. This avoids rebuilding the case on
+        # transient catalog/maintenance lock contention.
+        self.custody(label+'-retry-custody',db)
+        for index in range(30):
+            active=self.pg(label+f'-retry-quiet-{index}','postgres',
+                           f"SELECT count(*) FROM pg_stat_activity WHERE datname='{db.name}';")
+            if active=='0':
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError(label+' remained busy; exact stage preserved')
+        self.equivalent(staged,self.capture(label+'-retry-preimage'),label+' retry preimage')
+        result=attempt(label+'-retry')
+        if result.returncode:
+            self.equivalent(staged,self.capture(label+'-retry-refused'),label+' retry refusal')
+            raise RuntimeError(label+' retry failed; exact stage preserved')
+        self.receipt[label+'-lock-retry']=True; self.record()
+
     def apply_recover(self,label,staged):
         db=self.own_db; extra=[]; backup=None
         if self.backend=='mssql':
@@ -181,10 +212,7 @@ class Case(OWN.OwnCase):
             extra=['--recovery-backup='+str(backup)]
         root=self.run/'candidate-data'/'config-apply-recovery'
         previous=set(root.iterdir()) if root.is_dir() else set()
-        result=self.config(label+'-apply',db,'config','apply','--dynamic=disable','--force',*extra,accepted=None)
-        if result.returncode:
-            self.equivalent(staged,self.capture(label+'-refused'),label+' refusal')
-            raise RuntimeError(label+' failed; exact stage preserved')
+        self.apply_exact(label+'-apply',staged,extra)
         applied=self.capture(label+'-applied'); require(SQL.stage_empty(applied),'stage not consumed')
         if backup is not None:
             require(backup.is_file() and backup.resolve(strict=True).parent==db.directory.resolve(strict=True),'unowned backup')
@@ -204,7 +232,7 @@ class Case(OWN.OwnCase):
             self.custody(label+'-recover-custody',db)
             self.call(label+'-recover',[self.args.binary,'postgres-config-recover',artifact,'--db-server=127.0.0.1:'+SQL.PG_PORT,'--db-name='+db.name,'--db-user=postgres'],own=True)
         self.equivalent(staged,self.capture(label+'-recovered'),label+' recovery')
-        self.config(label+'-reapply',db,'config','apply','--dynamic=disable','--force',*extra)
+        self.apply_exact(label+'-reapply',staged,extra)
         replay=self.capture(label+'-reapplied')
         require(registration_rows(replay)==registration_rows(applied),'replayed registration row identity/value differs')
         return replay
