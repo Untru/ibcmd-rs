@@ -46,7 +46,8 @@ use super::{
     families::{
         assets::{
             AssetCodecProfile, SourceAssetCodec, SourceAssetPayload, SourceAssetRegistry,
-            SourceAssetRoute, compile_source_asset_with_policy, encode_source_module_with_policy,
+            SourceAssetRole, SourceAssetRoute, compile_source_asset_with_policy,
+            encode_source_module_with_policy,
         },
         business_process::{
             BusinessProcessMetadataProfile, compile_business_process_metadata_with_policy,
@@ -1061,6 +1062,45 @@ fn compile_source_tree_mode(
     for asset in &assets {
         let source = &tree.entries()[asset.source_index];
         let codec = asset.route.codec();
+        if asset.route.role() == SourceAssetRole::Schedule {
+            check().map_err(resource_error)?;
+            // The schedule XML packer is typed and independently validates
+            // every compact field; do not pass XML as an arbitrary binary.
+            let packed = ibcmd_metadata_blob::pack_schedule_blob_from_xml(source.bytes()).map_err(
+                |error| BootstrapCompileError::Asset {
+                    path: source.path().as_str().to_owned(),
+                    message: error.to_string(),
+                },
+            )?;
+            let suffix = StorageSuffix::new(asset.route.suffix())
+                .map_err(|error| graph_error(error, policy))?;
+            let target = graph
+                .object_entry(asset.owner_uuid, &suffix)
+                .ok_or_else(|| BootstrapCompileError::Asset {
+                    path: source.path().as_str().to_owned(),
+                    message: "missing declared ScheduledJob schedule storage target".into(),
+                })?;
+            let provenance = StorageProvenance::new_with_policy(
+                "bootstrap:scheduled-job-schedule",
+                policy,
+                check,
+            )
+            .map_err(|error| patch_error(error, policy))?;
+            let entry = StoragePatchEntry::new(
+                StoragePatchTarget::new(
+                    target
+                        .key()
+                        .try_clone_owned(check)
+                        .map_err(resource_error)?,
+                    MultipartIdentity::single(),
+                    provenance,
+                ),
+                StoragePatchOutcome::compiled_with_source_policy(packed.blob, policy, check)
+                    .map_err(|error| patch_error(error, policy))?,
+            );
+            insert_compiled(&mut compiled, entry, check)?;
+            continue;
+        }
         let selected = AssetCodecProfile::from_effective_for_codec(target_profile, codec)
             .map_err(|error| profile_error("source asset", error))?;
         let entry = match codec {

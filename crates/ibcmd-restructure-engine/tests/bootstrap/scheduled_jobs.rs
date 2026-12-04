@@ -83,6 +83,99 @@ pub(super) fn extend_source(
 }
 
 #[test]
+fn scheduled_job_schedule_body_binds_new_seed_and_retained_inventory() {
+    use ibcmd_module_blob::v8_container::parse_v8_container;
+    use ibcmd_restructure::{
+        brace::parse_row_strict, initial::InitialValue, scheduled_jobs::JobLayout,
+        service_cache::rows,
+    };
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        ExistingRootRegistryInput, project_existing_root_registry,
+    };
+    let schedule = "\u{feff}{00010101000000,00010101000000,00010101080000,00010101170000,00010101000000,0,60,0,2,6,7,0,-1,2,1,12,1,0,0}";
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let before = member_source_input(
+            profile,
+            false,
+            None,
+            false,
+            MemberSource {
+                scheduled_jobs: Some(Mode::Predefined),
+                ..Default::default()
+            },
+        );
+        let owner = descriptor_names(&before, "ScheduledJob").remove(0);
+        let body = format!("{owner}.0");
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let mut after = before.clone();
+        after
+            .staged_rows
+            .insert(body.clone(), deflate(schedule.as_bytes()).unwrap());
+        regenerate_versions(&mut after);
+        let initial = plan(&after, &opts).unwrap();
+        let group = &initial.initial_rows[0];
+        let column = group
+            .definition()
+            .columns
+            .iter()
+            .position(|column| {
+                column
+                    .name
+                    .eq_ignore_ascii_case(&format!("_{}", JobLayout::ACTIVATION_CONDITION))
+            })
+            .unwrap();
+        let InitialValue::Blob(blob) = &group.rows()[0][column] else {
+            panic!("typed activation")
+        };
+        let streams = parse_v8_container(blob).unwrap();
+        let activation = parse_row_strict(&streams[0].data).unwrap();
+        assert_eq!(
+            activation.as_list().unwrap().last().unwrap(),
+            &parse_row_strict(schedule.as_bytes()).unwrap()
+        );
+        let previous = plan(&before, &opts).unwrap();
+        let registry = &previous
+            .params
+            .iter()
+            .find(|row| row.name == rows::REGISTRY)
+            .unwrap()
+            .bytes;
+        let projection = project_existing_root_registry(&ExistingRootRegistryInput {
+            before: &before.staged_rows,
+            effective: &after.staged_rows,
+            registry,
+            profile,
+        })
+        .unwrap();
+        assert!(
+            projection.modified[0].body_changed
+                && !projection.modified[0].descriptor_changed
+                && !projection.modified[0].registry_header_changed
+        );
+        assert_eq!(&projection.registry.bytes, registry);
+        let mut bad = after.clone();
+        bad.staged_rows.insert(
+            body,
+            deflate(schedule.replace(",2,6,7,", ",3,6,7,").as_bytes()).unwrap(),
+        );
+        regenerate_versions(&mut bad);
+        assert!(plan(&bad, &opts).is_err());
+        assert!(
+            project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &before.staged_rows,
+                effective: &bad.staged_rows,
+                registry,
+                profile
+            })
+            .is_err()
+        );
+    }
+}
+
+#[test]
 fn scheduled_job_definition_membership_projects_only_the_bound_cohort() {
     use ibcmd_restructure::service_cache::rows;
     use ibcmd_restructure_engine::restructure::bootstrap::{

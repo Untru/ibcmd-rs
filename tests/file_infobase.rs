@@ -4713,6 +4713,279 @@ fn retained_file_scheduled_job_xml_overlay_on_both_exact_profiles() {
 }
 
 #[test]
+fn scheduled_job_schedule_file_lifecycle_on_both_exact_profiles_and_sources() {
+    use ibcmd_filedb::{Cell, FileDb, Mutation, Row, open_for_write};
+    use ibcmd_module_blob::v8_container::{
+        V8Element, build_v8_container, make_v8_element_header, parse_v8_container,
+    };
+    use ibcmd_restructure::{
+        brace::parse_row_strict,
+        scheduled_jobs::{JobLayout, activation_payload_for_schedule, decode_schedule_body},
+    };
+    use sha2::{Digest, Sha256};
+    let binary = Path::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    let hash = Sha256::digest(fs::read(binary).unwrap());
+    let receipt = run_without_platform(&["build-info".into()]);
+    ok(&receipt);
+    let compiled: serde_json::Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    if let Some(expected) = option_env!("IBCMD_BUILD_COMMIT") {
+        assert_eq!(compiled["commit"], expected);
+    }
+    if let Some(expected) = option_env!("IBCMD_BUILD_DIRTY") {
+        assert_eq!(compiled["dirty"], expected.parse::<bool>().unwrap());
+    }
+    eprintln!(
+        "ScheduledJob schedule CLI {} sha256={hash:x}",
+        String::from_utf8_lossy(&receipt.stdout)
+    );
+    let descriptor = "ScheduledJobs/CovPredefined_true.xml";
+    let module = "CommonModules/CovHandlers.xml";
+    let body = "ScheduledJobs/CovPredefined_true/Ext/Schedule.xml";
+    let schedule = |dialect: &str, period: u64| {
+        format!(r#"<?xml version="1.0" encoding="UTF-8"?>
+<JobSchedule xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" version="{dialect}">
+<Schedule BeginDate="0001-01-01" EndDate="0001-01-01" BeginTime="08:00:00" EndTime="17:00:00" CompletionTime="00:00:00" CompletionInterval="0" RepeatPeriodInDay="{period}" RepeatPause="0" WeekDayInMonth="0" DayInMonth="-1" WeeksPeriod="1" DaysRepeatPeriod="0">
+<ent:WeekDays>6 7</ent:WeekDays><ent:Months>1 12</ent:Months>
+<DetailedDailySchedules BeginDate="0001-01-01" EndDate="0001-01-01" BeginTime="10:00:00" EndTime="12:00:00" CompletionTime="00:00:00" CompletionInterval="0" RepeatPeriodInDay="30" RepeatPause="0" WeekDayInMonth="0" DayInMonth="0" WeeksPeriod="1" DaysRepeatPeriod="0"/>
+</Schedule></JobSchedule>"#).into_bytes()
+    };
+    let logical = |xml: &[u8]| {
+        decode_schedule_body(
+            &ibcmd_metadata_blob::pack_schedule_blob_from_xml(xml)
+                .unwrap()
+                .blob,
+        )
+        .unwrap()
+    };
+    for (version, dialect, fixture) in [
+        ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+    ] {
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native");
+        for xml_overlay in [false, true] {
+            let dir = scratch("scheduled-job-schedule-retained");
+            let base = dir.join("base");
+            let platform: std::ffi::OsString = format!("--platform={version}").into();
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "create".into(),
+                db_path(&base),
+                platform.clone(),
+                "--create-database".into(),
+            ]));
+            let cli = |operation: &str, path: Option<&Path>| {
+                let mut args = vec![
+                    "infobase".into(),
+                    "config".into(),
+                    operation.into(),
+                    db_path(&base),
+                    platform.clone(),
+                ];
+                if operation == "apply" {
+                    args.extend(["--dynamic=disable".into(), "--force".into()]);
+                }
+                if let Some(path) = path {
+                    args.push(path.as_os_str().to_owned());
+                }
+                run_without_platform(&args)
+            };
+            let mut source = files(&fixtures().join(fixture));
+            source.remove("ConfigDumpInfo.xml");
+            let config=String::from_utf8(source["Configuration.xml"].clone()).unwrap().replace("</ChildObjects>","<CommonModule>CovHandlers</CommonModule><ScheduledJob>CovPredefined_true</ScheduledJob></ChildObjects>");
+            source.insert("Configuration.xml".into(), config.into_bytes());
+            source.insert(module.into(), fs::read(public.join(module)).unwrap());
+            source.insert(
+                descriptor.into(),
+                fs::read(public.join(descriptor)).unwrap(),
+            );
+            source.insert(body.into(), schedule(dialect, 60));
+            let sequence = std::cell::Cell::new(0usize);
+            let stage = |source: &BTreeMap<String, Vec<u8>>, initial: bool| {
+                let number = sequence.get();
+                sequence.set(number + 1);
+                let folder = dir.join(format!("source-{number}"));
+                for (name, bytes) in source {
+                    let path = folder.join(name);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, bytes).unwrap();
+                }
+                eprintln!("{version}/XML={xml_overlay}: schedule stage {number}");
+                if xml_overlay && !initial {
+                    return cli("import", Some(&folder));
+                }
+                let cf = dir.join(format!("schedule-{number}.cf"));
+                let compiled = run_without_platform(&[
+                    "cf".into(),
+                    "bootstrap".into(),
+                    "--base-free".into(),
+                    platform.clone(),
+                    folder.into_os_string(),
+                    cf.clone().into_os_string(),
+                ]);
+                if !compiled.status.success() {
+                    return compiled;
+                }
+                if xml_overlay {
+                    let canonical = dir.join("initial-canonical");
+                    let exported = run_without_platform(&[
+                        "cf".into(),
+                        "export".into(),
+                        platform.clone(),
+                        cf.into_os_string(),
+                        canonical.clone().into_os_string(),
+                    ]);
+                    if !exported.status.success() {
+                        return exported;
+                    }
+                    cli("import", Some(&canonical))
+                } else {
+                    cli("load", Some(&cf))
+                }
+            };
+            ok(&stage(&source, true));
+            ok(&cli("apply", None));
+            let baseline = dir.join("baseline");
+            ok(&cli("export", Some(&baseline)));
+            source = files(&baseline);
+            source.remove("ConfigDumpInfo.xml");
+            assert_eq!(logical(&source[body]), logical(&schedule(dialect, 60)));
+            let db = FileDb::open(&base).unwrap();
+            let jobs = db
+                .tables()
+                .filter(|table| {
+                    table
+                        .name
+                        .to_ascii_lowercase()
+                        .starts_with(&format!("_{}", JobLayout::TABLE_KIND.to_ascii_lowercase()))
+                })
+                .map(|table| (table.name.clone(), table.fields.clone()))
+                .collect::<Vec<_>>();
+            drop(db);
+            let [(table, fields)] = jobs.as_slice() else {
+                panic!("exact one ScheduledJob relation")
+            };
+            let col = |name: &str| {
+                fields
+                    .iter()
+                    .position(|field| field.name.eq_ignore_ascii_case(&format!("_{name}")))
+                    .unwrap()
+            };
+            let read = || FileDb::open(&base).unwrap().rows(table).unwrap();
+            let write = |rows: &[Row]| {
+                let held = open_for_write(&base).unwrap();
+                let snapshot = held.snapshot().unwrap();
+                held.mutate_at_snapshot(&snapshot, &[Mutation::Rows { table, rows }])
+                    .unwrap();
+            };
+            let activation = |row: &Row| {
+                let Cell::Binary(bytes) = &row[col(JobLayout::ACTIVATION_CONDITION)] else {
+                    panic!("activation binary")
+                };
+                let elements = parse_v8_container(bytes).unwrap();
+                let [element] = elements.as_slice() else {
+                    panic!("one typed activation")
+                };
+                let tree = parse_row_strict(&element.data).unwrap();
+                tree.as_list().unwrap().last().unwrap().clone()
+            };
+            let initial = read();
+            assert_eq!(initial.len(), 1);
+            assert_eq!(activation(&initial[0]), logical(&source[body]));
+            let canonical_body = String::from_utf8(source[body].clone()).unwrap();
+            let with_period = |period: u64| {
+                let changed = canonical_body.replace(
+                    "RepeatPeriodInDay=\"60\"",
+                    &format!("RepeatPeriodInDay=\"{period}\""),
+                );
+                assert_ne!(changed, canonical_body);
+                changed.into_bytes()
+            };
+            let runtime_schedule = logical(&with_period(90));
+            let runtime_bytes = build_v8_container(&[V8Element {
+                name: JobLayout::ACTIVATION_STREAM_NAME.into(),
+                header: make_v8_element_header(JobLayout::ACTIVATION_STREAM_NAME),
+                data: activation_payload_for_schedule(&runtime_schedule).unwrap(),
+            }])
+            .unwrap();
+            let mut custom = initial[0].clone();
+            custom[col(JobLayout::ACTIVATION_CONDITION)] = Cell::Binary(runtime_bytes);
+            custom[col("Description")] = Cell::String("Runtime override".into());
+            let mut ordinary = custom.clone();
+            ordinary[col(JobLayout::ID)] = Cell::Binary(vec![0x61; 16]);
+            ordinary[col(JobLayout::PREDEFINED)] = Cell::Bool(false);
+            write(&[custom.clone(), ordinary.clone()]);
+            let same = |rows: &[Row]| {
+                let actual = read();
+                assert_eq!(actual.len(), rows.len());
+                assert!(rows.iter().all(|row| actual.contains(row)));
+            };
+            let replacement = with_period(120);
+            source.insert(body.into(), replacement);
+            ok(&stage(&source, false));
+            let mut wrong = ordinary.clone();
+            wrong[col(JobLayout::ACTIVATION_CONDITION)] = Cell::Binary(vec![1, 2, 3]);
+            write(&[custom.clone(), wrong]);
+            let challenged = fs::read(base.join("1Cv8.1CD")).unwrap();
+            assert!(!cli("apply", None).status.success());
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), challenged);
+            write(&[custom.clone(), ordinary.clone()]);
+            ok(&cli("apply", None));
+            same(&[custom.clone(), ordinary.clone()]);
+            source.remove(body).unwrap();
+            ok(&stage(&source, false));
+            ok(&cli("apply", None));
+            same(&[custom.clone(), ordinary.clone()]);
+            source.insert(body.into(), with_period(180));
+            ok(&stage(&source, false));
+            ok(&cli("apply", None));
+            same(&[custom.clone(), ordinary.clone()]);
+            let old = String::from_utf8(source[descriptor].clone()).unwrap();
+            let off = old.replace(
+                "<Predefined>true</Predefined>",
+                "<Predefined>false</Predefined>",
+            );
+            assert_ne!(old, off);
+            source.insert(descriptor.into(), off.into_bytes());
+            ok(&stage(&source, false));
+            ok(&cli("apply", None));
+            same(std::slice::from_ref(&ordinary));
+            source.insert(descriptor.into(), old.into_bytes());
+            ok(&stage(&source, false));
+            ok(&cli("apply", None));
+            let final_rows = read();
+            assert_eq!(final_rows.len(), 2);
+            assert!(final_rows.contains(&ordinary));
+            let seed = final_rows
+                .iter()
+                .find(|row| row[col(JobLayout::PREDEFINED)] == Cell::Bool(true))
+                .unwrap();
+            assert_eq!(activation(seed), logical(&source[body]));
+            assert_ne!(seed[col(JobLayout::ID)], custom[col(JobLayout::ID)]);
+            let final_source = dir.join("final");
+            ok(&cli("export", Some(&final_source)));
+            assert_eq!(
+                logical(&fs::read(final_source.join(body)).unwrap()),
+                logical(&source[body])
+            );
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&cli("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+            let bad = String::from_utf8(source[body].clone()).unwrap().replace(
+                "RepeatPause=\"0\"",
+                "RepeatPause=\"0\" UnknownProperty=\"1\"",
+            );
+            source.insert(body.into(), bad.into_bytes());
+            assert!(!stage(&source, false).status.success());
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+    assert_eq!(Sha256::digest(fs::read(binary).unwrap()), hash);
+}
+
+#[test]
 fn scheduled_job_definition_file_lifecycle_on_both_exact_profiles_and_sources() {
     use ibcmd_filedb::{Cell, FileDb, Mutation, Row, open_for_write};
     use ibcmd_metadata_model::metadata_model::xml::MetadataXml;

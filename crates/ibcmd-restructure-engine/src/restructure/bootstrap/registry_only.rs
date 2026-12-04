@@ -518,7 +518,18 @@ pub(super) fn verify(
             .transpose()?;
         let scheduled_job = (candidate.kind == super::scheduled_jobs::KIND)
             .then(|| {
-                super::scheduled_jobs::decode(&candidate.tree, &candidate.xml, &header, &compiler)
+                let name = format!(
+                    "{}{}",
+                    identity,
+                    ibcmd_restructure::scheduled_jobs::JobLayout::SCHEDULE_STORAGE_SUFFIX
+                );
+                super::scheduled_jobs::decode(
+                    &candidate.tree,
+                    &candidate.xml,
+                    &header,
+                    &compiler,
+                    staged.get(&name).map(|bytes| bytes.as_slice()),
+                )
             })
             .transpose()?;
         let constant = (candidate.kind == super::constants::KIND)
@@ -720,6 +731,14 @@ pub(super) fn verify(
                     .context("missing closed Role inventory")?;
                 rights::validate_plaintext(&plain, inventory)
                     .with_context(|| format!("invalid initial Role rights body {name}"))?;
+                continue;
+            }
+            if let Some(job) = &verified.scheduled_job {
+                ensure!(
+                    suffix == ibcmd_restructure::scheduled_jobs::JobLayout::SCHEDULE_BODY_SUFFIX
+                        && job.has_schedule(),
+                    "ScheduledJob owner has an unmeasured auxiliary asset"
+                );
                 continue;
             }
             // Both native profiles preserve a declared CommonCommand

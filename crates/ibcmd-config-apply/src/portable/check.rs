@@ -476,6 +476,11 @@ impl RowProvider for Provider<'_> {
                 SourceAssetRole::ClientApplicationInterface => {
                     parse_client_application_interface_plaintext(&plain)?;
                 }
+                SourceAssetRole::Schedule => {
+                    ibcmd_restructure::scheduled_jobs::validate_schedule_record(
+                        &ibcmd_restructure::brace::parse_row_strict(&plain)?,
+                    )?;
+                }
                 _ => anyhow::bail!(
                     "copy body {:?} requires its typed payload admission",
                     route.role()

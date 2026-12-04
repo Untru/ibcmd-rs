@@ -9,7 +9,10 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_module_blob::v8_container::{V8Element, build_v8_container, make_v8_element_header};
 use ibcmd_restructure::{
     initial::{InitialTableRows, InitialValue, reference_storage_bytes},
-    scheduled_jobs::{JobLayout, default_activation_payload, table_entry},
+    scheduled_jobs::{
+        JobLayout, activation_payload_for_schedule, decode_schedule_body,
+        default_activation_payload, table_entry,
+    },
     schema::{DbSchema, PhysicalTable, TableView, physical_tables},
     service_cache::{COMMON_MODULE_KIND, SCHEDULED_JOB_KIND},
 };
@@ -31,6 +34,7 @@ pub struct Job {
     enabled: bool,
     restart_count: u64,
     restart_period: u64,
+    schedule: Option<Brace>,
 }
 
 /// The caller has independently proved exact reconstruction of the entire
@@ -40,6 +44,7 @@ pub(super) fn decode(
     xml: &[u8],
     header: &Header,
     compiler: &DescriptorContext,
+    schedule_body: Option<&[u8]>,
 ) -> Result<Job> {
     let doc = MetadataXml::parse(xml)?;
     let props = doc
@@ -87,20 +92,27 @@ pub(super) fn decode(
         enabled: text("Use")?.parse::<bool>()?,
         restart_count,
         restart_period,
+        schedule: schedule_body.map(decode_schedule_body).transpose()?,
     })
 }
 
-fn activation() -> Result<Vec<u8>> {
+fn activation(schedule: Option<&Brace>) -> Result<Vec<u8>> {
     // Logical stream and schema-owned defaults are stable. The writer
     // canonicalizes container padding and never copies native instance data.
     build_v8_container(&[V8Element {
         name: JobLayout::ACTIVATION_STREAM_NAME.to_owned(),
         header: make_v8_element_header(JobLayout::ACTIVATION_STREAM_NAME),
-        data: default_activation_payload(),
+        data: schedule
+            .map(activation_payload_for_schedule)
+            .transpose()?
+            .unwrap_or_else(default_activation_payload),
     }])
 }
 
 impl Job {
+    pub fn has_schedule(&self) -> bool {
+        self.schedule.is_some()
+    }
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -139,7 +151,7 @@ impl Job {
             V::Boolean(true),
             V::Blob(JobLayout::EMPTY_PARAMETERS.to_vec()),
             V::EmptyString,
-            V::Blob(activation()?),
+            V::Blob(activation(self.schedule.as_ref())?),
             V::Boolean(self.enabled),
             V::UnsignedDecimal(self.restart_count),
             V::UnsignedDecimal(self.restart_period),

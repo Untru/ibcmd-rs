@@ -9,9 +9,12 @@ use ibcmd_module_blob::v8_container::{make_v8_element_header, parse_v8_container
 use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::inflate_complete_row,
-    initial::{InitialDateTime, InitialTableRows, InitialValue, reference_storage_bytes},
+    initial::{InitialTableRows, InitialValue, reference_storage_bytes},
     names::DbNames,
-    scheduled_jobs::{DescriptorLayout, JobLayout, default_activation_payload, table_entry},
+    scheduled_jobs::{
+        DescriptorLayout, JobLayout, default_activation_payload, table_entry,
+        validate_schedule_record,
+    },
     schema::{DbSchema, PhysicalTable, TableView, physical_tables},
     service_cache::{
         CONFIGURATION_KIND, DB_NAMES, DB_NAMES_EXTENSION_PREFIX, SCHEDULED_JOB_KIND,
@@ -155,6 +158,15 @@ impl Table {
     pub(crate) fn dropped(&self) -> bool {
         self.after.is_none()
     }
+    pub(crate) fn schedule_removed(&self) -> bool {
+        self.before
+            .as_ref()
+            .is_some_and(ScheduledJobDefaults::has_schedule)
+            && !self
+                .after
+                .as_ref()
+                .is_some_and(ScheduledJobDefaults::has_schedule)
+    }
     fn new(
         number: u64,
         before: Option<ScheduledJobDefaults>,
@@ -273,36 +285,8 @@ fn require_activation(bytes: &[u8]) -> Result<()> {
         actual_prefix == expected_prefix,
         "unrecognized ScheduledJob activation type"
     );
-    let (Some(values), Some(sample)) = (actual_values.as_list(), expected_values.as_list()) else {
-        anyhow::bail!("ScheduledJob activation body is not a schedule");
-    };
-    ensure!(
-        values.len() == JobLayout::ACTIVATION_FIELD_COUNT
-            && sample.len() == JobLayout::ACTIVATION_FIELD_COUNT,
-        "unrecognized ScheduledJob activation field census"
-    );
-    for (slot, value) in values.iter().enumerate() {
-        let value = value
-            .as_atom()
-            .context("ScheduledJob activation field is not an atom")?;
-        let date = slot < JobLayout::ACTIVATION_DATE_FIELDS;
-        if date {
-            ensure!(
-                value.len() == 14 && value.bytes().all(|b| b.is_ascii_digit()),
-                "invalid ScheduledJob activation date"
-            );
-            let mut packed = [0u8; 7];
-            for (cell, pair) in packed.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
-                *cell = ((pair[0] - b'0') << 4) | (pair[1] - b'0');
-            }
-            InitialDateTime::from_bcd(packed)?;
-        } else {
-            value
-                .parse::<u64>()
-                .context("invalid ScheduledJob activation numeric field")?;
-        }
-    }
-    Ok(())
+    validate_schedule_record(expected_values)?;
+    validate_schedule_record(actual_values)
 }
 
 /// Runtime table definitions are obtained only from the complete retained
@@ -440,33 +424,96 @@ pub(crate) fn tables(
     Ok(result)
 }
 
+/// A body-only Schedule addition/removal/replacement may have no changed
+/// descriptor in the checker object list. Select it from the active typed
+/// root's exact owner identities and actual stage/version delta.
+fn schedule_body_hint(source: &ConfigurationSnapshot) -> Result<bool> {
+    let old = Rows::new(&source.active);
+    let staged = Rows::new(&source.staged);
+    if !source.staged.iter().any(|row| {
+        row.name.ends_with(JobLayout::SCHEDULE_STORAGE_SUFFIX)
+            || row.name.eq_ignore_ascii_case(configuration_rows::DELETED)
+    }) {
+        return Ok(false);
+    }
+    let root = ibcmd_restructure::configuration_service::parse_root_plain(
+        &old.complete_content(configuration_rows::ROOT)?
+            .context("ScheduledJob root missing")?,
+    )?
+    .configuration_uuid;
+    let tree = parse_row_strict(
+        &old.complete_content(&root)?
+            .context("ScheduledJob root descriptor missing")?,
+    )?;
+    let kinds = ibcmd_metadata_model::metadata_model::export::names::root_kinds(&tree);
+    let versions = source
+        .validate()?
+        .staged
+        .context("ScheduledJob stage missing")?;
+    let effective = versions
+        .entries
+        .iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    Ok(kinds
+        .iter()
+        .filter(|(_, kind)| **kind == SCHEDULED_JOB_KIND)
+        .any(|(owner, _)| {
+            let body = format!("{}{}", owner, JobLayout::SCHEDULE_STORAGE_SUFFIX);
+            (staged.contains(&body) && !old.same_payload(&staged, &body))
+                || (old.contains(&body) && !effective.contains(&body))
+        }))
+}
+
 pub(crate) fn prove(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
     verdict: &Verdict,
 ) -> Result<Option<RootRegistryStageProjection>> {
-    if !candidate(verdict) {
+    let descriptor_candidate = candidate(verdict);
+    let schedule_hint = (verdict
+        .stats
+        .body_rows_by_role
+        .contains_key(JobLayout::SCHEDULE_ROLE)
+        || verdict.stats.removed_files != 0
+        || verdict.stats.added_files != 0)
+        && schedule_body_hint(source)?;
+    if schedule_hint {
+        ensure!(
+            descriptor_candidate
+                || (!verdict.incomplete
+                    && verdict.needs_restructuring != verdict.reasons.is_empty()
+                    && verdict.stats.unreadable == 0
+                    && verdict.stats.format_upgrades == 0
+                    && verdict.stats.eds_service_changes == 0
+                    && verdict
+                        .objects
+                        .iter()
+                        .filter(|object| object.changes != 0)
+                        .all(|object| object.kind == SCHEDULED_JOB_KIND
+                            && object.op == ObjectOp::Changed)
+                    && verdict
+                        .reasons
+                        .iter()
+                        .all(|reason| runtime_reason(reason) || deletion_reason(reason))),
+            "ScheduledJob schedule change mixes an independent unresolved lifecycle"
+        );
+    } else if !descriptor_candidate {
         return Ok(None);
     }
     let proof = project_root_registry_stage(source, profile)?;
     let membership = !(proof.registry.added.is_empty() && proof.registry.removed.is_empty());
     let mut projected = BTreeMap::new();
+    let mut expected_added = BTreeSet::new();
+    let mut expected_removed = BTreeSet::new();
     for (changes, op, rows) in [
-        (&proof.registry.added, ObjectOp::Added, &proof.added_rows),
+        (&proof.registry.added, ObjectOp::Added, &mut expected_added),
         (
             &proof.registry.removed,
             ObjectOp::Removed,
-            &proof.removed_rows,
+            &mut expected_removed,
         ),
     ] {
-        let owners = changes
-            .iter()
-            .map(|change| change.uuid.clone())
-            .collect::<BTreeSet<_>>();
-        ensure!(
-            &owners == rows,
-            "ScheduledJob definition membership has unproved source rows"
-        );
         for change in changes {
             ensure!(
                 change.kind == SCHEDULED_JOB_KIND
@@ -476,6 +523,16 @@ pub(crate) fn prove(
                         .is_none(),
                 "ScheduledJob membership mixes another lifecycle"
             );
+            ensure!(
+                rows.insert(change.uuid.clone()),
+                "duplicate job definition row"
+            );
+            if let Some((suffix, true)) = change.service.optional_body() {
+                ensure!(
+                    rows.insert(format!("{}.{suffix}", change.uuid)),
+                    "duplicate job schedule row"
+                );
+            }
         }
     }
     if membership {
@@ -501,8 +558,7 @@ pub(crate) fn prove(
         ensure!(
             change.before.kind == SCHEDULED_JOB_KIND
                 && change.before.uuid == change.after.uuid
-                && change.descriptor_changed
-                && !change.body_changed
+                && (change.descriptor_changed || change.body_changed)
                 && matches!(
                     change.before.service,
                     RootLeafService::ScheduledJobRuntime { .. }
@@ -513,16 +569,44 @@ pub(crate) fn prove(
                 ),
             "unmeasured ScheduledJob lifecycle"
         );
-        ensure!(
-            projected
-                .insert(
-                    change.before.uuid.clone(),
-                    (SCHEDULED_JOB_KIND, ObjectOp::Changed)
-                )
-                .is_none(),
-            "duplicate changed ScheduledJob identity"
-        );
+        if change.descriptor_changed {
+            ensure!(
+                projected
+                    .insert(
+                        change.before.uuid.clone(),
+                        (SCHEDULED_JOB_KIND, ObjectOp::Changed)
+                    )
+                    .is_none(),
+                "duplicate changed ScheduledJob identity"
+            );
+        }
+        let before = change
+            .before
+            .service
+            .optional_body()
+            .context("ScheduledJob schedule state missing")?;
+        let after = change
+            .after
+            .service
+            .optional_body()
+            .context("effective ScheduledJob schedule state missing")?;
+        ensure!(before.0 == after.0, "ScheduledJob body role changed");
+        if before.1 != after.1 {
+            let target = if after.1 {
+                &mut expected_added
+            } else {
+                &mut expected_removed
+            };
+            ensure!(
+                target.insert(format!("{}.{}", change.before.uuid, before.0)),
+                "duplicate retained Schedule row lifecycle"
+            );
+        }
     }
+    ensure!(
+        proof.added_rows == expected_added && proof.removed_rows == expected_removed,
+        "ScheduledJob definition/schedule membership has unproved source rows"
+    );
     let expected = projected.clone();
     for object in verdict.objects.iter().filter(|object| object.changes != 0) {
         ensure!(
@@ -532,7 +616,13 @@ pub(crate) fn prove(
         );
     }
     ensure!(
-        !expected.is_empty() && projected.is_empty(),
+        (!expected.is_empty()
+            || proof
+                .registry
+                .modified
+                .iter()
+                .any(|change| change.body_changed))
+            && projected.is_empty(),
         "ScheduledJob checker and raw projection inventories differ"
     );
     for reason in &verdict.reasons {

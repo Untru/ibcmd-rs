@@ -1,9 +1,9 @@
 //! Native scheduled-job tables and their extension service mapping.
 
-use crate::brace::{Brace, parse_row, serialize};
+use crate::brace::{Brace, parse_row, parse_row_strict, serialize};
 use crate::brace_list;
 use crate::schema::{FieldEntry, IndexEntry, TypeEntry};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout as L;
 use std::collections::BTreeSet;
 
@@ -18,6 +18,118 @@ pub fn default_activation_payload() -> Vec<u8> {
         L::DEFAULT_ACTIVATION_TYPE
     )
     .into_bytes()
+}
+
+/// Validate a full compact schedule record, including its counted weekday,
+/// month and detailed daily record lists. Do not treat the fixed empty
+/// default as the only valid user/runtime schedule shape.
+pub fn validate_schedule_record(record: &Brace) -> Result<()> {
+    fn atom<'a>(fields: &mut std::slice::Iter<'a, Brace>) -> Result<&'a str> {
+        fields
+            .next()
+            .and_then(Brace::as_atom)
+            .context("ScheduledJob schedule scalar missing or not an atom")
+    }
+    fn numbers(fields: &mut std::slice::Iter<'_, Brace>, count: usize) -> Result<()> {
+        ensure!(
+            count <= fields.len(),
+            "ScheduledJob schedule count exceeds remaining fields"
+        );
+        for _ in 0..count {
+            atom(fields)?
+                .parse::<i64>()
+                .context("invalid ScheduledJob schedule number")?;
+        }
+        Ok(())
+    }
+    fn counted(fields: &mut std::slice::Iter<'_, Brace>) -> Result<usize> {
+        let count = atom(fields)?
+            .parse::<usize>()
+            .context("invalid ScheduledJob schedule list count")?;
+        ensure!(
+            count <= fields.len(),
+            "ScheduledJob schedule list count exceeds remaining fields"
+        );
+        Ok(count)
+    }
+    fn selection(fields: &mut std::slice::Iter<'_, Brace>, count: usize, max: u8) -> Result<()> {
+        ensure!(
+            count <= usize::from(max) && count <= fields.len(),
+            "ScheduledJob selection cardinality exceeds its calendar domain"
+        );
+        let mut seen = BTreeSet::new();
+        for _ in 0..count {
+            let value = atom(fields)?.parse::<u8>()?;
+            ensure!(
+                (1..=max).contains(&value) && seen.insert(value),
+                "invalid or duplicate ScheduledJob selection value"
+            );
+        }
+        Ok(())
+    }
+    fn record_shape(record: &Brace, details_allowed: bool) -> Result<()> {
+        let values = record
+            .as_list()
+            .context("ScheduledJob schedule is not a record")?;
+        ensure!(
+            values.len() >= L::ACTIVATION_FIELD_COUNT,
+            "ScheduledJob schedule record incomplete"
+        );
+        let mut fields = values.iter();
+        for _ in 0..L::ACTIVATION_DATE_FIELDS {
+            let value = atom(&mut fields)?;
+            ensure!(
+                value.len() == 14 && value.bytes().all(|b| b.is_ascii_digit()),
+                "invalid ScheduledJob schedule date/time"
+            );
+            let mut packed = [0u8; 7];
+            for (cell, pair) in packed.iter_mut().zip(value.as_bytes().chunks_exact(2)) {
+                *cell = ((pair[0] - b'0') << 4) | (pair[1] - b'0');
+            }
+            crate::initial::InitialDateTime::from_bcd(packed)?;
+        }
+        numbers(&mut fields, L::SCHEDULE_INTERVAL_FIELDS)?;
+        let weekdays = counted(&mut fields)?;
+        selection(&mut fields, weekdays, L::SCHEDULE_WEEKDAY_MAX)?;
+        numbers(&mut fields, L::SCHEDULE_MONTH_DAY_FIELDS)?;
+        let months = counted(&mut fields)?;
+        selection(&mut fields, months, L::SCHEDULE_MONTH_MAX)?;
+        numbers(&mut fields, L::SCHEDULE_REPEAT_FIELDS)?;
+        let details = counted(&mut fields)?;
+        ensure!(
+            details_allowed || details == 0,
+            "nested ScheduledJob daily detail depth differs"
+        );
+        for _ in 0..details {
+            record_shape(
+                fields.next().context("ScheduledJob daily detail missing")?,
+                false,
+            )?;
+        }
+        ensure!(
+            fields.len() == 0,
+            "ScheduledJob schedule record has unrepresented trailing fields"
+        );
+        Ok(())
+    }
+    record_shape(record, true)
+}
+
+pub fn decode_schedule_body(stored: &[u8]) -> Result<Brace> {
+    let plain = crate::configuration_service::inflate_complete_row(stored)?;
+    let record = parse_row_strict(&plain)?;
+    validate_schedule_record(&record)?;
+    Ok(record)
+}
+
+pub fn activation_payload_for_schedule(record: &Brace) -> Result<Vec<u8>> {
+    validate_schedule_record(record)?;
+    Ok(format!(
+        "\u{feff}{{\"#\",{},\r\n{}\r\n}}",
+        L::DEFAULT_ACTIVATION_TYPE,
+        serialize(record)
+    )
+    .into_bytes())
 }
 
 fn list(items: Vec<Brace>) -> Brace {

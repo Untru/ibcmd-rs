@@ -1255,6 +1255,16 @@ pub fn plan_with_clock(
             let route = SourceAssetRegistry
                 .route_by_suffix(kind, suffix)
                 .with_context(|| format!("staged row {name} is not a declared asset of {kind}"))?;
+            if route.role() == SourceAssetRole::Schedule {
+                ensure!(
+                    scheduled_jobs
+                        .iter()
+                        .any(|job| job.uuid == owner && job.has_schedule()),
+                    "unvalidated ScheduledJob schedule asset"
+                );
+                asset_rows.push(name.clone());
+                continue;
+            }
             if kind == RoleLayout::KIND && route.role() == SourceAssetRole::Rights {
                 // Registry verification has already checked the complete
                 // native rights body and all its references.

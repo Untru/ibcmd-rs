@@ -2323,6 +2323,9 @@ pub fn pack_schedule_blob_from_xml(xml: &[u8]) -> Result<PackedScheduleBlob> {
 
     let mut plain = b"\xEF\xBB\xBF".to_vec();
     plain.extend_from_slice(text.as_bytes());
+    ibcmd_restructure::scheduled_jobs::validate_schedule_record(
+        &ibcmd_restructure::brace::parse_row_strict(&plain)?,
+    )?;
     let blob = deflate_raw(&plain)?;
     let output_sha256 = hex_sha256(&blob);
 
@@ -5490,6 +5493,38 @@ struct ScheduleXmlProperties {
 /// The `<Schedule>` of a `JobSchedule` and its `<DetailedDailySchedules>`,
 /// in document order.
 fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<ScheduleXmlProperties>)> {
+    use ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout as L;
+    fn attributes(
+        event: &BytesStart<'_>,
+        allowed: &[&str],
+        required: bool,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut attrs = BTreeMap::new();
+        for attribute in event.attributes() {
+            let attribute = attribute?;
+            let name = std::str::from_utf8(attribute.key.as_ref())?;
+            if name == L::SCHEDULE_XML_NAMESPACE_ATTRIBUTE
+                || name.starts_with(L::SCHEDULE_XML_NAMESPACE_PREFIX)
+            {
+                continue;
+            }
+            anyhow::ensure!(
+                allowed.contains(&name),
+                "unrepresented JobSchedule attribute {name}"
+            );
+            anyhow::ensure!(
+                attrs
+                    .insert(name.to_owned(), attribute.unescape_value()?.into_owned())
+                    .is_none(),
+                "duplicate JobSchedule attribute {name}"
+            );
+        }
+        anyhow::ensure!(
+            !required || attrs.len() == allowed.len(),
+            "JobSchedule attribute census incomplete"
+        );
+        Ok(attrs)
+    }
     #[derive(Default)]
     struct Pending {
         attrs: BTreeMap<String, String>,
@@ -5504,41 +5539,73 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
     let mut details = Vec::<Pending>::new();
     let mut text_target = None::<String>;
     let mut text_value = String::new();
+    let mut root_seen = false;
+    let mut declaration_seen = false;
 
     loop {
         match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(event)) => {
+            Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
+                let empty = matches!(&event, Event::Empty(_));
+                let (Event::Start(event) | Event::Empty(event)) = event else {
+                    unreachable!()
+                };
                 let local = xml_local_name(event.local_name().as_ref());
-                if path_ends_with(&path, &["JobSchedule"]) && local == "Schedule" {
+                let root = path.as_slice() == [L::SCHEDULE_ROOT];
+                let schedule = path.as_slice() == [L::SCHEDULE_ROOT, L::SCHEDULE_ROLE];
+                let daily =
+                    path.as_slice() == [L::SCHEDULE_ROOT, L::SCHEDULE_ROLE, L::SCHEDULE_DETAILS];
+                if path.is_empty() {
+                    anyhow::ensure!(
+                        !root_seen && !empty && local == L::SCHEDULE_ROOT,
+                        "unrepresented or duplicate JobSchedule root"
+                    );
+                    attributes(&event, &[L::SCHEDULE_XML_VERSION], false)?;
+                    root_seen = true;
+                } else if root && local == L::SCHEDULE_ROLE {
+                    anyhow::ensure!(main.is_none(), "duplicate JobSchedule main schedule");
                     main = Some(Pending {
-                        attrs: xml_attrs_map(&event),
+                        attrs: attributes(&event, L::SCHEDULE_XML_PROPERTIES, true)?,
                         ..Pending::default()
                     });
-                } else if path_ends_with(&path, &["JobSchedule", "Schedule"])
-                    && local == "DetailedDailySchedules"
-                {
-                    detail = Some(Pending {
-                        attrs: xml_attrs_map(&event),
+                } else if schedule && local == L::SCHEDULE_DETAILS {
+                    anyhow::ensure!(detail.is_none(), "nested JobSchedule detail");
+                    let pending = Pending {
+                        attrs: attributes(&event, L::SCHEDULE_XML_PROPERTIES, true)?,
                         ..Pending::default()
-                    });
-                } else if (path_ends_with(&path, &["JobSchedule", "Schedule"])
-                    || path_ends_with(&path, &["Schedule", "DetailedDailySchedules"]))
-                    && (local == "WeekDays" || local == "Months")
+                    };
+                    if empty {
+                        details.push(pending)
+                    } else {
+                        detail = Some(pending)
+                    }
+                } else if (schedule || daily)
+                    && (local == L::SCHEDULE_WEEKDAYS || local == L::SCHEDULE_MONTHS)
                 {
-                    text_target = Some(local.clone());
-                    text_value.clear();
+                    attributes(&event, &[], true)?;
+                    let owner = detail
+                        .as_mut()
+                        .or(main.as_mut())
+                        .context("Schedule selection has no owner")?;
+                    let list = if local == L::SCHEDULE_WEEKDAYS {
+                        &mut owner.week_days
+                    } else {
+                        &mut owner.months
+                    };
+                    anyhow::ensure!(
+                        list.is_none() && text_target.is_none(),
+                        "duplicate JobSchedule selection list"
+                    );
+                    if empty {
+                        *list = Some(Vec::new())
+                    } else {
+                        text_target = Some(local.clone());
+                        text_value.clear();
+                    }
+                } else {
+                    return Err(anyhow!("unrepresented JobSchedule element {local}"));
                 }
-                path.push(local);
-            }
-            Ok(Event::Empty(event)) => {
-                let local = xml_local_name(event.local_name().as_ref());
-                if path_ends_with(&path, &["JobSchedule", "Schedule"])
-                    && local == "DetailedDailySchedules"
-                {
-                    details.push(Pending {
-                        attrs: xml_attrs_map(&event),
-                        ..Pending::default()
-                    });
+                if !empty {
+                    path.push(local);
                 }
             }
             Ok(Event::Text(text)) => {
@@ -5546,11 +5613,21 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
                     let text = text.xml_content()?;
                     let text = unescape(text.as_ref())?;
                     text_value.push_str(text.as_ref());
+                } else {
+                    anyhow::ensure!(
+                        text.xml_content()?.trim().is_empty(),
+                        "unrepresented JobSchedule text"
+                    );
                 }
             }
             Ok(Event::CData(text)) => {
                 if text_target.is_some() {
                     text_value.push_str(text.xml_content()?.as_ref());
+                } else {
+                    anyhow::ensure!(
+                        text.xml_content()?.trim().is_empty(),
+                        "unrepresented JobSchedule CDATA"
+                    );
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
@@ -5564,6 +5641,8 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
                             .to_string()
                     };
                     text_value.push_str(&text);
+                } else {
+                    return Err(anyhow!("unrepresented JobSchedule entity"));
                 }
             }
             Ok(Event::End(event)) => {
@@ -5576,7 +5655,7 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
                         main.as_mut()
                     };
                     if let Some(owner) = owner {
-                        if local == "WeekDays" {
+                        if local == L::SCHEDULE_WEEKDAYS {
                             owner.week_days = Some(values);
                         } else {
                             owner.months = Some(values);
@@ -5584,12 +5663,25 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
                     }
                     text_target = None;
                     text_value.clear();
-                } else if local == "DetailedDailySchedules"
+                } else if local == L::SCHEDULE_DETAILS
                     && let Some(done) = detail.take()
                 {
                     details.push(done);
                 }
-                let _ = path.pop();
+                anyhow::ensure!(
+                    path.pop().as_deref() == Some(local.as_str()),
+                    "unbalanced JobSchedule element"
+                );
+            }
+            Ok(Event::Decl(_)) => {
+                anyhow::ensure!(
+                    !root_seen && !declaration_seen,
+                    "unexpected JobSchedule XML declaration"
+                );
+                declaration_seen = true;
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(anyhow!("unrepresented JobSchedule document type"));
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -5597,6 +5689,10 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
         }
         buffer.clear();
     }
+    anyhow::ensure!(
+        root_seen && path.is_empty() && detail.is_none() && text_target.is_none(),
+        "incomplete JobSchedule XML document"
+    );
 
     let build = |pending: Pending| -> Result<ScheduleXmlProperties> {
         let attrs = &pending.attrs;
@@ -9973,6 +10069,25 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
             "\u{feff}{00010101000000,00010101000000,00010101080000,00010101170000,00010101000000,0,60,0,2,6,7,0,1,12,1,2,3,4,5,6,7,8,9,10,11,12,1,0,0}"
         );
         assert_eq!(packed.plain_bytes, text.len());
+
+        let source = std::str::from_utf8(xml)?;
+        for invalid in [
+            source.replace(
+                "RepeatPause=\"0\"",
+                "RepeatPause=\"0\" UnknownProperty=\"1\"",
+            ),
+            source.replace("</Schedule>", "<UnknownChild/></Schedule>"),
+            source.replace(
+                "<ent:WeekDays>6 7</ent:WeekDays>",
+                "<ent:WeekDays>6 7</ent:WeekDays><ent:WeekDays>1</ent:WeekDays>",
+            ),
+            source.replace("BeginTime=\"08:00:00\"", "BeginTime=\"31:00:00\""),
+        ] {
+            assert!(
+                super::pack_schedule_blob_from_xml(invalid.as_bytes()).is_err(),
+                "unrepresented or invalid schedule was packed"
+            );
+        }
 
         Ok(())
     }

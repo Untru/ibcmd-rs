@@ -118,6 +118,7 @@ pub enum SourceAssetRole {
     Aggregates,
     Predefined,
     Flowchart,
+    Schedule,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -201,6 +202,14 @@ const ROUTES: &[SourceAssetRoute] = &[
     ),
     route!("CommonModule", Module, ".0", "Ext/Module.bsl", Module),
     route!("HTTPService", Module, ".0", "Ext/Module.bsl", Module),
+    SourceAssetRoute {
+        owner_family: ibcmd_schema::metadata_kind::SCHEDULED_JOB_KIND,
+        role: SourceAssetRole::Schedule,
+        suffix:
+            ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout::SCHEDULE_STORAGE_SUFFIX,
+        relative_path: ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout::SCHEDULE_PATH,
+        codec: SourceAssetCodec::Deferred,
+    },
     SourceAssetRoute {
         owner_family: ibcmd_schema::websocket_client::WebSocketClientLayout::KIND,
         role: SourceAssetRole::Module,

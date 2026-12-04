@@ -678,6 +678,26 @@ fn classify_bodies(
                 continue;
             }
         };
+        if kind == ibcmd_restructure::service_cache::SCHEDULED_JOB_KIND
+            && suffix == ibcmd_restructure::scheduled_jobs::JobLayout::SCHEDULE_BODY_SUFFIX
+        {
+            if input
+                .accepted_optional_leaf_bodies
+                .contains(&row.name.to_ascii_lowercase())
+            {
+                *verdict
+                    .stats
+                    .bodies_by_role
+                    .entry(ibcmd_restructure::scheduled_jobs::JobLayout::SCHEDULE_ROLE.into())
+                    .or_default() += 1;
+            } else {
+                verdict.block(
+                    &row.name,
+                    "ScheduledJob schedule requires its held typed runtime proof",
+                );
+            }
+            continue;
+        }
         if ((kind == Role::KIND && suffix == Role::BODY_SUFFIX)
             || (kind == Style::KIND && suffix == Style::SUFFIX))
             && input

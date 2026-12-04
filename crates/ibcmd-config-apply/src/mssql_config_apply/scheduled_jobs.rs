@@ -275,7 +275,7 @@ pub(super) fn bind(
 ) -> Result<BoundRuntime> {
     if transitions
         .iter()
-        .any(|transition| transition.table.dropped())
+        .any(|transition| transition.table.dropped() || transition.table.schedule_removed())
     {
         reasons.retain(|reason| !jobs::deletion_reason(reason));
     }

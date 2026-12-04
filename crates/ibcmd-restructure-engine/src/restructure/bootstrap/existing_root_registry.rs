@@ -100,6 +100,12 @@ impl RootLeafService {
     }
 
     pub fn optional_body(&self) -> Option<(&'static str, bool)> {
+        if let Self::ScheduledJobRuntime { defaults } = self {
+            return Some((
+                ibcmd_restructure::scheduled_jobs::JobLayout::SCHEDULE_BODY_SUFFIX,
+                defaults.has_schedule(),
+            ));
+        }
         let has_body = match self {
             Self::StyleResource { has_body }
             | Self::CommonTemplateResource { has_body }
@@ -130,6 +136,9 @@ pub fn optional_root_leaf_body_suffix(kind: &str) -> Option<&'static str> {
             .suffix()
             .strip_prefix('.'),
         COMMON_FORM_KIND => common_form_body_suffix(),
+        super::scheduled_jobs::KIND => {
+            Some(ibcmd_restructure::scheduled_jobs::JobLayout::SCHEDULE_BODY_SUFFIX)
+        }
         _ => None,
     }
 }
@@ -655,6 +664,27 @@ fn verify_leaf(
             has_body: physical.contains(&body),
             facts: Box::new(facts),
         }
+    } else if kind == super::scheduled_jobs::KIND {
+        let body = format!(
+            "{}{}",
+            member.uuid,
+            ibcmd_restructure::scheduled_jobs::JobLayout::SCHEDULE_STORAGE_SUFFIX
+        );
+        ensure!(
+            physical
+                .iter()
+                .all(|name| name == &member.uuid || name == &body),
+            "ScheduledJob leaf owns an unmeasured auxiliary body"
+        );
+        RootLeafService::ScheduledJobRuntime {
+            defaults: Box::new(super::scheduled_jobs::decode(
+                &tree,
+                xml,
+                &header,
+                &graph.compiler,
+                stored.get(&body).map(|bytes| bytes.as_slice()),
+            )?),
+        }
     } else {
         ensure!(
             physical.len() == 1,
@@ -663,15 +693,6 @@ fn verify_leaf(
         if kind == WebSocketClientLayout::KIND {
             RootLeafService::WebSocketRuntime {
                 predefined: WebSocketClient::from_brace(&tree)?.predefined,
-            }
-        } else if kind == super::scheduled_jobs::KIND {
-            RootLeafService::ScheduledJobRuntime {
-                defaults: Box::new(super::scheduled_jobs::decode(
-                    &tree,
-                    xml,
-                    &header,
-                    &graph.compiler,
-                )?),
             }
         } else if kind == super::functional_options::KIND {
             super::functional_options::decode(xml, &header, &graph.compiler)?;

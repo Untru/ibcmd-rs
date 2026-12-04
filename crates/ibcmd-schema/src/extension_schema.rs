@@ -69,6 +69,38 @@ impl ExtensionScheduledJobsLayout {
     pub const ACTIVATION_STREAM_NAME: &str = "$Stream$";
     pub const ACTIVATION_DATE_FIELDS: usize = 5;
     pub const ACTIVATION_FIELD_COUNT: usize = 15;
+    /// Compact JobSchedule record: the fixed fields around the two counted
+    /// selections, followed by the counted daily details.
+    pub const SCHEDULE_INTERVAL_FIELDS: usize = 3;
+    pub const SCHEDULE_MONTH_DAY_FIELDS: usize = 2;
+    pub const SCHEDULE_REPEAT_FIELDS: usize = 2;
+    pub const SCHEDULE_WEEKDAY_MAX: u8 = 7;
+    pub const SCHEDULE_MONTH_MAX: u8 = 12;
+    pub const SCHEDULE_STORAGE_SUFFIX: &str = ".0";
+    pub const SCHEDULE_BODY_SUFFIX: &str = "0";
+    pub const SCHEDULE_PATH: &str = "Ext/Schedule.xml";
+    pub const SCHEDULE_ROOT: &str = "JobSchedule";
+    pub const SCHEDULE_ROLE: &str = "Schedule";
+    pub const SCHEDULE_DETAILS: &str = "DetailedDailySchedules";
+    pub const SCHEDULE_WEEKDAYS: &str = "WeekDays";
+    pub const SCHEDULE_MONTHS: &str = "Months";
+    pub const SCHEDULE_XML_VERSION: &str = "version";
+    pub const SCHEDULE_XML_NAMESPACE_ATTRIBUTE: &str = "xmlns";
+    pub const SCHEDULE_XML_NAMESPACE_PREFIX: &str = "xmlns:";
+    pub const SCHEDULE_XML_PROPERTIES: &[&str] = &[
+        "BeginDate",
+        "EndDate",
+        "BeginTime",
+        "EndTime",
+        "CompletionTime",
+        "CompletionInterval",
+        "RepeatPeriodInDay",
+        "RepeatPause",
+        "WeekDayInMonth",
+        "DayInMonth",
+        "WeeksPeriod",
+        "DaysRepeatPeriod",
+    ];
     pub const EMPTY_PARAMETERS: &[u8] = &[0x41, 0x20];
     pub const ID: &str = "ID";
     pub const METADATA_ID: &str = "MetadataID";
