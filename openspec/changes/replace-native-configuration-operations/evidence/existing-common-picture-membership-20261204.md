@@ -76,6 +76,31 @@ profile) without changing the frozen inputs.
   and strict OpenSpec validation passes. Clippy with all targets
   and `-D warnings` for all three changed crates passed.
 
+## Sealed actual File cycles on the exact 27/1529 mixed native bases
+
+The clean `iter` build of
+`f3a4794da7031501f5b549fbda07c4c89d78ffcd` reports its exact commit
+and dirty=false, SHA-256
+`7f98cc755e8b891caa7bfbc4b0e6e1a07fdea359d1072c21c208ee01485b01d2`.
+Independent physical reader:
+`7c115410787d513c6db34c28d2247b8c9e684b4a8fad2d6b8d4a113c903a33a5`.
+The replay driver validates the frozen control, removes the four
+image bodies or all five picture members, then reverses the change
+against one disposable approx. four MB native-created database at a
+time. The candidate has no native-platform discovery, and the
+original control hashes are rechecked after each case.
+
+Receipt `own-pictures-registry-matrix-7582a0beae2d4001886b9a81eb733ae6/manifest.json`,
+SHA-256 `e601c1d2516b4d7b2b4956f2b8d2edc2b4248bc1412523e3f0f95d24f9f28e61`.
+All 48 commands succeeded. Both exact runtimes had byte-identical
+forward/reverse XML trees (except separately generated ConfigDumpInfo),
+non-service schema and application data, an empty stage and
+byte-identical no-stage repeats. All four reverse inflated registry
+payloads match; the two body-only cases also keep the exact compressed
+registry. The two first/last class cases differ only in reversible
+compression, so the strict harness returns exit 1 (2/4 strict,
+4/4 logical). No strict criterion was removed.
+
 Live native same-stage File, PostgreSQL and MSSQL, all combined
 families, and exact 1529 native membership are still required for #817.
 The measured positive planner and actual File cases are not a claim of
