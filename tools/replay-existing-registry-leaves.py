@@ -24,8 +24,8 @@ parser.add_argument('--binary-sha256', required=True)
 parser.add_argument('--reader', type=Path, required=True)
 parser.add_argument('--reader-sha256', required=True)
 parser.add_argument('--execute', action='store_true', help='write disposable own File copies; default validates frozen inputs only')
-parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','pictures','all'), default='retained',
-                    help='select retained descriptor edits, isolated membership cohorts, Role, Style, CommonTemplate or CommonPicture controls')
+parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','pictures','modules','all'), default='retained',
+                    help='select retained descriptor edits, isolated membership cohorts, Role, Style, CommonTemplate, CommonPicture or CommonModule controls')
 parser.add_argument('--controls', type=Path, help='immutable first-state controls for the selected family')
 parser.add_argument('--role-free-from-valid', action='store_true',
                     help='only first-Role cases, with a role-free preimage produced by own removal from a valid frozen empty-role control')
@@ -53,6 +53,9 @@ picture_members = frozenset(('PictureAppearance','PictureBoth','PictureChoice','
 picture_descriptors = frozenset(f'CommonPictures/{name}.xml' for name in picture_members)
 picture_assets = frozenset(f'CommonPictures/{name}/Ext/{asset}' for name in picture_members-{'PictureEmpty'}
     for asset in ('Picture.xml','Picture/Picture.png'))
+module_name='CovHandlers'
+module_descriptor=f'CommonModules/{module_name}.xml'
+module_body=f'CommonModules/{module_name}/Ext/Module.bsl'
 env = dict(os.environ, PATH='')
 for key in list(env):
     if key.upper().startswith(('IBCMD_', 'V8', 'ONEC', 'JAVA_', 'JDK_', 'EDT_')):
@@ -246,6 +249,52 @@ def prepare_picture_edit(case,initial,source):
     assert changed==remove|({'Configuration.xml'} if case=='remove-all-picture-members' else set())
     return expected,sorted(changed)
 
+def module_plans(controls):
+    controls=controls.resolve(strict=True)
+    assert controls.is_relative_to(lab)
+    manifest=controls/'manifest.json'
+    assert native.sha(manifest)=='764e79c0a5b7daaa586c42e1965ef4b6db53f60ed2a49d3c882f5b34a1da13c1'
+    evidence=json.loads(manifest.read_bytes())
+    for profile in native.PROFILES:
+        base,entry=native.control(controls,evidence,profile,'templates-body')
+        assert {module_descriptor,module_body} <= entry['source'].keys()
+        # This public control has no external reference to the selected module.
+        for relative in entry['source']:
+            if relative not in ('Configuration.xml',module_descriptor,module_body) and relative.endswith(('.xml','.bsl')):
+                assert module_name.encode() not in (base/'source'/relative).read_bytes()
+        for case in ('remove-module-body','remove-module-member','edit-module-property'):
+            yield profile,case,base,base,entry,entry,None
+
+
+def prepare_module_edit(case,initial,source):
+    shutil.copytree(initial,source)
+    baseline=tree(initial)
+    assert {module_descriptor,module_body} <= baseline.keys()
+    if case=='edit-module-property':
+        descriptor=source/module_descriptor
+        prior=b'<ClientManagedApplication>false</ClientManagedApplication>'
+        next_value=b'<ClientManagedApplication>true</ClientManagedApplication>'
+        descriptor.write_bytes(native.replace_bytes_once(descriptor.read_bytes(),prior,next_value))
+        changed={module_descriptor}
+    elif case=='remove-module-body':
+        (source/module_body).unlink()
+        changed={module_body}
+    else:
+        assert case=='remove-module-member'
+        config=source/'Configuration.xml'
+        data=config.read_bytes()
+        pattern=rb'(?m)^\t\t\t<CommonModule>'+module_name.encode()+rb'</CommonModule>\r?\n'
+        data,count=re.subn(pattern,b'',data)
+        assert count==1
+        config.write_bytes(data)
+        for relative in (module_descriptor,module_body):
+            (source/relative).unlink()
+        changed={'Configuration.xml',module_descriptor,module_body}
+    expected=tree(source)
+    assert changed_paths(baseline,expected)==changed
+    return expected,sorted(changed)
+
+
 if args.matrix=='roles':
     if not args.controls:
         parser.error('--controls is required for the Role matrix')
@@ -267,6 +316,10 @@ elif args.matrix=='pictures':
     if not args.controls or args.role_free_from_valid:
         parser.error('pictures requires --controls and does not accept --role-free-from-valid')
     plans=list(picture_plans(args.controls))
+elif args.matrix=='modules':
+    if not args.controls or args.role_free_from_valid:
+        parser.error('modules requires --controls and does not accept --role-free-from-valid')
+    plans=list(module_plans(args.controls))
 else:
     if args.role_free_from_valid:
         parser.error('--role-free-from-valid requires --matrix roles')
@@ -351,7 +404,13 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             style_case=args.matrix=='styles'
             template_case=args.matrix=='templates'
             picture_case=args.matrix=='pictures'
-            if picture_case:
+            module_case=args.matrix=='modules'
+            if module_case:
+                expected,changed=prepare_module_edit(case,initial_source,source)
+                row['changed_source_paths']=changed
+                row['baseline_native_diff_paths']=sorted(changed_paths(tree(old/'native-export'),initial))
+                row['baseline_native_equal']=not row['baseline_native_diff_paths']
+            elif picture_case:
                 expected,changed=prepare_picture_edit(case,initial_source,source)
                 row['changed_source_paths']=changed
             elif template_case:
@@ -398,7 +457,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 raise
             after=snapshot('after')
             row['data_and_schema_exact']=tables(before)==tables(after)
-            changed_membership=membership or ((style_case or picture_case) and 'Configuration.xml' in changed)
+            changed_membership=membership or ((style_case or picture_case or module_case) and 'Configuration.xml' in changed)
             registry_check='registry_transition' if changed_membership else 'registry_exact'
             row[registry_check]=registry_plain(before)!=registry_plain(after) if changed_membership else registry_bytes(before)==registry_bytes(after)
             row['stage_empty']=not after['services']['CONFIGSAVE']
@@ -422,7 +481,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 required=['data_and_schema_exact','semantic_export_equal','stage_empty','repeat_exact']
             elif style_case:
                 required=['data_and_schema_exact',registry_check,'semantic_export_equal','stage_empty','repeat_exact']
-            if membership or role_case or style_case or template_case or picture_case:
+            if membership or role_case or style_case or template_case or picture_case or module_case:
                 config('import',initial_source)
                 config('apply','--force','--dynamic=disable')
                 reverse=snapshot('reverse')
@@ -445,7 +504,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 row['reverse_repeat_exact']=native.sha(db)==reverse_image
                 required.extend(['reverse_data_schema_exact','reverse_registry_exact','reverse_stage_empty','reverse_xml_exact','reverse_repeat_exact'])
             row['strict_pass']=all(row[name] for name in required)
-            if membership or role_case or style_case or template_case or picture_case:
+            if membership or role_case or style_case or template_case or picture_case or module_case:
                 row['logical_pass']=all(row[name] for name in required if name!='reverse_registry_exact') and row['reverse_registry_plain_exact']
                 row['native_source_complete']=row['strict_pass'] and row.get('baseline_native_equal',False)
         except Exception as e:

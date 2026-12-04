@@ -1377,10 +1377,18 @@ mod tests {
         }
     }
 
-    fn picture_stage(
+    #[derive(Clone, Copy, Debug)]
+    enum FixtureLeaf {
+        Picture,
+        Module,
+    }
+
+    fn resource_stage(
         profile: BootstrapProfile,
+        leaf: FixtureLeaf,
         member: bool,
         body: bool,
+        changed_property: bool,
     ) -> (BTreeMap<String, Vec<u8>>, String, String) {
         use ibcmd_metadata_model::metadata_model::root;
         assert!(!body || member);
@@ -1391,15 +1399,46 @@ mod tests {
         let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let scaffold = fixtures.join("file-infobase").join(empty);
         let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
-        let anchor = PathBuf::from("existing-common-picture-activation");
-        let picture_xml = fs::read(public.join("CommonPictures/CovTemplate.xml")).unwrap();
-        let owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&picture_xml)
+        let anchor = PathBuf::from("existing-root-resource-activation");
+        let (kind, name, descriptor) = match leaf {
+            FixtureLeaf::Picture => (
+                "CommonPicture",
+                "CovTemplate",
+                "CommonPictures/CovTemplate.xml",
+            ),
+            FixtureLeaf::Module => (
+                "CommonModule",
+                "CovHandlers",
+                "CommonModules/CovHandlers.xml",
+            ),
+        };
+        let mut xml = fs::read(public.join(descriptor)).unwrap();
+        if changed_property {
+            assert!(matches!(leaf, FixtureLeaf::Module));
+            let prior = String::from_utf8(xml).unwrap();
+            let next = prior.replace(
+                "<ClientManagedApplication>false</ClientManagedApplication>",
+                "<ClientManagedApplication>true</ClientManagedApplication>",
+            );
+            assert_ne!(prior, next);
+            xml = next.into_bytes();
+        }
+        let owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&xml)
             .unwrap()
             .uuid;
-        let suffix = optional_root_leaf_body_suffix("CommonPicture").unwrap();
-        let picture_body = format!("{owner}.{suffix}");
-        let root_xml=fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace("</ChildObjects>",
-            if member {"<Catalog>CovTemplate</Catalog><CommonPicture>CovTemplate</CommonPicture></ChildObjects>"} else {"<Catalog>CovTemplate</Catalog></ChildObjects>"});
+        let suffix = optional_root_leaf_body_suffix(kind).unwrap();
+        let body_name = format!("{owner}.{suffix}");
+        let membership = if member {
+            format!("<{kind}>{name}</{kind}>")
+        } else {
+            String::new()
+        };
+        let root_xml = fs::read_to_string(scaffold.join("Configuration.xml"))
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                &format!("<Catalog>CovTemplate</Catalog>{membership}</ChildObjects>"),
+            );
         let mut files = vec![
             (
                 anchor.join("Configuration.xml"),
@@ -1415,10 +1454,7 @@ mod tests {
             ),
         ];
         if member {
-            files.push((
-                anchor.join("CommonPictures/CovTemplate.xml"),
-                Arc::new(picture_xml),
-            ));
+            files.push((anchor.join(descriptor), Arc::new(xml)));
         }
         let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
         let catalog = compiler
@@ -1447,13 +1483,22 @@ mod tests {
             );
         }
         if body {
-            let png=fs::read(fixtures.join("1c-fixtures/coverage/8.3.27.2214/corpus-graphical-schema-image/input/bodies/pixel.png")).unwrap();
-            packed.insert(
-                picture_body.clone(),
-                ibcmd_metadata_blob::pack_ext_picture_blob_from_bytes(&png)
-                    .unwrap()
-                    .blob,
-            );
+            let bytes = match leaf {
+                FixtureLeaf::Picture => {
+                    let png=fs::read(fixtures.join("1c-fixtures/coverage/8.3.27.2214/corpus-graphical-schema-image/input/bodies/pixel.png")).unwrap();
+                    ibcmd_metadata_blob::pack_ext_picture_blob_from_bytes(&png)
+                        .unwrap()
+                        .blob
+                }
+                FixtureLeaf::Module => {
+                    let bsl =
+                        fs::read(public.join("CommonModules/CovHandlers/Ext/Module.bsl")).unwrap();
+                    ibcmd_module_blob::pack_module_blob_bytes_base_free(&bsl, None)
+                        .unwrap()
+                        .blob
+                }
+            };
+            packed.insert(body_name.clone(), bytes);
         }
         let names = packed.keys().cloned().collect::<Vec<_>>();
         packed.insert(
@@ -1463,19 +1508,68 @@ mod tests {
             }))
             .unwrap(),
         );
-        (packed, picture_body, catalog)
+        (packed, body_name, catalog)
     }
 
     #[test]
     fn common_picture_lifecycle_binds_sql_and_shared_postgres_publication() {
+        resource_lifecycle_binds_sql_and_shared_postgres_publication(FixtureLeaf::Picture);
+    }
+
+    #[test]
+    fn common_module_lifecycle_binds_sql_and_shared_postgres_publication() {
+        resource_lifecycle_binds_sql_and_shared_postgres_publication(FixtureLeaf::Module);
+    }
+
+    #[test]
+    fn a_new_common_module_body_must_have_complete_framing() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (before, _, _) = resource_stage(profile, FixtureLeaf::Module, true, false, false);
+            let (mut after, body, _) =
+                resource_stage(profile, FixtureLeaf::Module, true, true, false);
+            after.get_mut(&body).unwrap().pop();
+            let (source, _, _) = transition_packed(profile, before, after);
+            let check = check_change(&source, profile).unwrap();
+            assert!(check.needs_restructuring && check.stats.unreadable == 1);
+            assert!(
+                check.reasons.iter().any(|reason| reason.rule
+                    == ibcmd_apply_check::apply_check::RuleId::BodyRowUnreadable)
+            );
+            let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+            let names = staged
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let active = source
+                .active
+                .iter()
+                .filter(|row| names.contains(row.name.as_str()))
+                .map(|row| {
+                    let meta = meta(row);
+                    (meta.key(), meta)
+                })
+                .collect();
+            assert!(matches!(
+                bind(&source, profile, &staged, &active),
+                Ok(None) | Err(_)
+            ));
+        }
+    }
+
+    fn resource_lifecycle_binds_sql_and_shared_postgres_publication(leaf: FixtureLeaf) {
         use crate::{
             portable::{ChangeContext, StructuralFacts, plan_change},
             restructure::extensions::ExtensionInputs,
         };
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
-            for (from, to) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
-                let (before, _, _) = picture_stage(profile, from > 0, from == 2);
-                let (after, body, catalog) = picture_stage(profile, to > 0, to == 2);
+            let mut transitions = vec![(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)];
+            if matches!(leaf, FixtureLeaf::Module) {
+                transitions.extend([(2, 3), (3, 2)]);
+            }
+            for (from, to) in transitions {
+                let (before, _, _) = resource_stage(profile, leaf, from > 0, from >= 2, from == 3);
+                let (after, body, catalog) =
+                    resource_stage(profile, leaf, to > 0, to >= 2, to == 3);
                 let (mut source, added, removed) = transition_packed(profile, before, after);
                 let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
                 let names = staged
@@ -1492,8 +1586,8 @@ mod tests {
                     })
                     .collect();
                 let proof = bind(&source, profile, &staged, &active)
-                    .unwrap_or_else(|err| panic!("{profile:?} CommonPicture {from}->{to}: {err:#}"))
-                    .expect("CommonPicture projection");
+                    .unwrap_or_else(|err| panic!("{profile:?} {leaf:?} {from}->{to}: {err:#}"))
+                    .expect("root resource projection");
                 assert!(proof.resource_lifecycle && !proof.role_lifecycle);
                 assert_eq!(proof.added_rows, added);
                 assert_eq!(
@@ -1525,7 +1619,7 @@ mod tests {
                     row.creation = stamp.clone();
                     row.modified = stamp.clone();
                 }
-                let binding = "synthetic locked Picture registry facts".to_owned();
+                let binding = format!("synthetic locked {leaf:?} registry facts");
                 let context =
                     ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
                 let facts = StructuralFacts::verified(

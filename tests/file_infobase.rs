@@ -4257,6 +4257,179 @@ fn existing_file_common_picture_optional_body_cycle_on_both_profiles() {
 }
 
 #[test]
+fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
+    use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row, service_cache::rows::REGISTRY,
+    };
+    const DESC: &str = "CommonModules/CovHandlers.xml";
+    const BODY: &str = "CommonModules/CovHandlers/Ext/Module.bsl";
+    let physical = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let defs = db
+            .tables()
+            .map(|t| TableDefinition {
+                name: t.name.clone(),
+                fields: t.fields.clone(),
+                indexes: t.indexes.clone(),
+            })
+            .collect::<Vec<_>>();
+        let rows = defs
+            .iter()
+            .filter(|d| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&d.name.as_str()))
+            .map(|d| (d.name.clone(), db.rows(&d.name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        (defs, rows)
+    };
+    let registry = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let mut rows = db
+            .config_rows("PARAMS")
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.file_name.eq_ignore_ascii_case(REGISTRY))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|r| r.part_no);
+        inflate_complete_row(&rows.into_iter().flat_map(|r| r.binary).collect::<Vec<_>>()).unwrap()
+    };
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (version, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("own-common-module-membership");
+        let base = dir.join("base");
+        let source = dir.join("source");
+        let platform: std::ffi::OsString = format!("--platform={version}").into();
+        let public = repo
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native");
+        let desc = fs::read(public.join(DESC)).unwrap();
+        let owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&desc)
+            .unwrap()
+            .uuid;
+        let mut input = files(&fixtures().join(fixture));
+        input.remove("ConfigDumpInfo.xml");
+        let write = |root: &Path, values: &BTreeMap<String, Vec<u8>>| {
+            for (relative, bytes) in values {
+                let path = root.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+        };
+        write(&source, &input);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let run = |command: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                command.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if command == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.to_owned().into_os_string());
+            }
+            run_without_platform(&args)
+        };
+        ok(&run("import", Some(&source)));
+        ok(&run("apply", None));
+        let baseline = dir.join("baseline");
+        ok(&run("export", Some(&baseline)));
+        let old_registry = registry(&base);
+        let old_physical = physical(&base);
+        let mut absent = files(&baseline);
+        absent.remove("ConfigDumpInfo.xml");
+        let mut empty = absent.clone();
+        let config = String::from_utf8(absent["Configuration.xml"].clone()).unwrap();
+        let member = "\t\t\t<CommonModule>CovHandlers</CommonModule>\r\n";
+        empty.insert(
+            "Configuration.xml".into(),
+            config
+                .replace(
+                    "\t\t</ChildObjects>",
+                    &format!("{member}\t\t</ChildObjects>"),
+                )
+                .into_bytes(),
+        );
+        empty.insert(DESC.into(), desc);
+        let mut populated = empty.clone();
+        populated.insert(BODY.into(), fs::read(public.join(BODY)).unwrap());
+        let mut property = populated.clone();
+        property.insert(
+            DESC.into(),
+            String::from_utf8(populated[DESC].clone())
+                .unwrap()
+                .replace(
+                    "<ClientManagedApplication>false</ClientManagedApplication>",
+                    "<ClientManagedApplication>true</ClientManagedApplication>",
+                )
+                .into_bytes(),
+        );
+        for (i, (expected, member, body)) in [
+            (&populated, true, true),
+            (&empty, true, false),
+            (&populated, true, true),
+            (&property, true, true),
+            (&absent, false, false),
+            (&empty, true, false),
+            (&populated, true, true),
+            (&absent, false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let edit = dir.join(format!("edit-{i}"));
+            write(&edit, expected);
+            ok(&run("import", Some(&edit)));
+            let staged = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let apply = run("apply", None);
+            if !apply.status.success() {
+                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), staged);
+                panic!(
+                    "{version} CommonModule step {i}: {}",
+                    String::from_utf8_lossy(&apply.stderr)
+                );
+            }
+            let mut db = FileDb::open(&base).unwrap();
+            let rows = db.config_rows("CONFIG").unwrap();
+            assert_eq!(
+                rows.iter()
+                    .any(|r| r.file_name.eq_ignore_ascii_case(&owner)),
+                member
+            );
+            assert_eq!(
+                rows.iter()
+                    .any(|r| r.file_name.eq_ignore_ascii_case(&format!("{owner}.0"))),
+                body
+            );
+            assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+            drop(db);
+            assert_eq!(physical(&base), old_physical);
+            assert_eq!(registry(&base) == old_registry, !member);
+            let out = dir.join(format!("readback-{i}"));
+            ok(&run("export", Some(&out)));
+            let mut actual = files(&out);
+            actual.remove("ConfigDumpInfo.xml");
+            assert_eq!(&actual, expected, "{version} CommonModule XML step {i}");
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&run("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+}
+
+#[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");
     let db = infobase(&dir, "tiny");

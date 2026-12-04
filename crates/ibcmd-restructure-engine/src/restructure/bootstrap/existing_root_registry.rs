@@ -23,7 +23,8 @@ use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::{ConfigurationVersions, inflate_complete_row, parse_versions_plain},
     service_cache::{
-        COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, WebSocketClientLayout, configuration_rows,
+        COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, WebSocketClientLayout,
+        configuration_rows,
     },
 };
 
@@ -56,6 +57,9 @@ pub enum RootLeafService {
     CommonPictureResource {
         has_body: bool,
     },
+    CommonModuleResource {
+        has_body: bool,
+    },
     RoleSecurity {
         has_body: bool,
     },
@@ -70,6 +74,7 @@ impl RootLeafService {
             Self::StyleResource { .. } => Some(Style::KIND),
             Self::CommonTemplateResource { .. } => Some(COMMON_TEMPLATE_KIND),
             Self::CommonPictureResource { .. } => Some(COMMON_PICTURE_KIND),
+            Self::CommonModuleResource { .. } => Some(COMMON_MODULE_KIND),
             Self::RoleSecurity { .. } => Some(Role::KIND),
             _ => None,
         }
@@ -80,6 +85,7 @@ impl RootLeafService {
             Self::StyleResource { has_body }
             | Self::CommonTemplateResource { has_body }
             | Self::CommonPictureResource { has_body }
+            | Self::CommonModuleResource { has_body }
             | Self::RoleSecurity { has_body } => *has_body,
             _ => return None,
         };
@@ -97,6 +103,10 @@ pub fn optional_root_leaf_body_suffix(kind: &str) -> Option<&'static str> {
         COMMON_TEMPLATE_KIND => body_row_suffix(kind),
         COMMON_PICTURE_KIND => SourceAssetRegistry
             .route(kind, SourceAssetRole::Picture)?
+            .suffix()
+            .strip_prefix('.'),
+        COMMON_MODULE_KIND => SourceAssetRegistry
+            .route(kind, SourceAssetRole::Module)?
             .suffix()
             .strip_prefix('.'),
         _ => None,
@@ -433,6 +443,23 @@ fn verify_leaf(
                 .context("CommonPicture body does not match its native picture envelope")?;
         }
         RootLeafService::CommonPictureResource {
+            has_body: physical.contains(&body),
+        }
+    } else if kind == COMMON_MODULE_KIND {
+        let suffix = optional_root_leaf_body_suffix(kind)
+            .context("CommonModule family has no declared module route")?;
+        let body = format!("{}.{suffix}", member.uuid);
+        ensure!(
+            physical
+                .iter()
+                .all(|name| name == &member.uuid || name == &body),
+            "CommonModule leaf owns an unmeasured auxiliary body"
+        );
+        if let Some(bytes) = stored.get(&body) {
+            super::validate_module_payload(bytes)
+                .context("CommonModule body does not match its native module envelope")?;
+        }
+        RootLeafService::CommonModuleResource {
             has_body: physical.contains(&body),
         }
     } else {

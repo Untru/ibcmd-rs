@@ -346,6 +346,31 @@ proof SHALL drive File, PostgreSQL and MSSQL publication.
 - **WHEN** the publication is planned
 - **THEN** the invalid transition SHALL be refused before writing active data
 
+### Requirement: Publish an existing CommonModule lifecycle without native apply
+
+The ordinary main publication SHALL bind the complete CommonModule
+descriptor and its optional typed module body to their source version
+identities and exact root registry membership. It SHALL distinguish a
+body-only change from the first or last member of the class, preserve
+unrelated service rows and application data, and use the same proven
+transition for all three backend executors. A module body with code or
+protected content SHALL be validated by the existing module codec and
+published without rewriting its bytes.
+
+#### Scenario: CommonModule membership and body are changed
+
+- **GIVEN** an applied configuration with or without the declared module
+- **WHEN** an ordinary stage adds or removes its descriptor or module body
+- **THEN** the exact descriptor, body, versions and registry membership SHALL change together
+- **AND** unrelated tables and data SHALL remain unchanged
+- **AND** reverse import and repeated apply SHALL remain valid
+
+#### Scenario: The declared module body cannot be validated
+
+- **GIVEN** a module with an invalid payload, suffix, ownership or version census
+- **WHEN** the ordinary lifecycle is planned
+- **THEN** the transition SHALL fail before changing active data
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

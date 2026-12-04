@@ -7,8 +7,8 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::{ObjectOp, RuleId, Verdict};
 use ibcmd_module_blob::DeletedEntryKind;
 use ibcmd_restructure::service_cache::{
-    COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, CONFIGURATION_KIND, configuration_rows as rows,
-    rows::REGISTRY,
+    COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, CONFIGURATION_KIND,
+    configuration_rows as rows, rows::REGISTRY,
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ExistingRootRegistryInput, ExistingRootRegistryProjection, RootLeafService,
@@ -254,15 +254,20 @@ fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
     let Some(staged) = state.staged else {
         return Ok(false);
     };
-    let routes = [Style::KIND, COMMON_TEMPLATE_KIND, COMMON_PICTURE_KIND]
-        .into_iter()
-        .map(|kind| {
-            Ok((
-                kind,
-                optional_root_leaf_body_suffix(kind).context("root resource body route missing")?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let routes = [
+        Style::KIND,
+        COMMON_TEMPLATE_KIND,
+        COMMON_PICTURE_KIND,
+        COMMON_MODULE_KIND,
+    ]
+    .into_iter()
+    .map(|kind| {
+        Ok((
+            kind,
+            optional_root_leaf_body_suffix(kind).context("root resource body route missing")?,
+        ))
+    })
+    .collect::<Result<Vec<_>>>()?;
     let names = super::check::root_body_names_many(&source.active, &source.staged, &routes)?;
     if names.is_empty() {
         return Ok(false);
@@ -346,7 +351,8 @@ pub(crate) fn admit_optional_leaf_lifecycle(
                 RootLeafService::RoleSecurity { .. } => role_change = true,
                 RootLeafService::StyleResource { .. }
                 | RootLeafService::CommonTemplateResource { .. }
-                | RootLeafService::CommonPictureResource { .. } => resource_change = true,
+                | RootLeafService::CommonPictureResource { .. }
+                | RootLeafService::CommonModuleResource { .. } => resource_change = true,
                 _ => anyhow::bail!(
                     "optional root leaf lifecycle mixes a distinct runtime transition"
                 ),
@@ -381,6 +387,10 @@ pub(crate) fn admit_optional_leaf_lifecycle(
             | (
                 RootLeafService::CommonPictureResource { .. },
                 RootLeafService::CommonPictureResource { .. },
+            )
+            | (
+                RootLeafService::CommonModuleResource { .. },
+                RootLeafService::CommonModuleResource { .. },
             ) => {
                 ensure!(
                     change.before.uuid == change.after.uuid
@@ -394,6 +404,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
                     RootLeafService::StyleResource { .. }
                         | RootLeafService::CommonTemplateResource { .. }
                         | RootLeafService::CommonPictureResource { .. }
+                        | RootLeafService::CommonModuleResource { .. }
                 );
                 renamed |= change.before_name != change.after_name;
                 let (suffix, before) = change
