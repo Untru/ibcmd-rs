@@ -68,13 +68,44 @@ their own preimage; no production normalization is introduced.
   is refused with the exact typed-body reason.
 - The full config-apply (349 library tests plus enabled integration
   suites), restructure-engine (200 library and 204 bootstrap tests
-  plus other suites), and Clippy for both crates passed. Strict OpenSpec
-  and the unchanged physical-adapter policy also passed. Existing opt-in native/live SQL cases
+  plus other suites), and Clippy for both crates passed. Strict OpenSpec,
+  the unchanged physical-adapter policy and its self-tests also passed.
+  Existing opt-in native/live SQL cases
   were not silently enabled or counted as successful execution.
 - The compact Style replay driver read-only preflight validated eight
-  source cases on the immutable controls. Live same-stage native,
-  SQL Server and PostgreSQL execution remains open; pure planning
-  evidence does not assert physical SQL publication.
+  source cases on the immutable controls.
+
+## Sealed own File replay
+
+Built from the clean implementation commit
+`e80d069f3cc291d4a592c97e2582e84cfbfecd71` with
+`cargo build --locked --profile iter` and embedded commit/dirty=false.
+Binary SHA-256:
+`954024e950766a29f0ad7d71ea551473674fe12ad8df0672765adb200424c8a1`;
+independent physical reader:
+`5a6d6a70ceba2795ebef3fad7e6f259a56a043d409e5cf7acf91d822e829baea`.
+Executed `tools/replay-existing-registry-leaves.py --matrix styles
+--controls <immutable controls> --execute` with the explicit binary
+and reader SHA-256 arguments and the F-volume lab root. No native
+tool is on the candidate PATH. Each case uses a single disposable
+approximately 4 MB source database, the canonical export and the
+controlled overlay; the frozen inputs remain unchanged.
+
+Receipt `own-styles-registry-matrix-dc787ed07d3647b2808871356ce39995/manifest.json`,
+SHA-256 `ee650cf8890fa61a9f6c5ab6a93cb845dde32731466b1d8a174c6720acd6e47c`.
+All 96 commands executed successfully, and all eight forward/reverse
+source trees were byte-identical to their intended canonical trees
+(apart from separately generated ConfigDumpInfo). All eight preserved
+the exact non-service schema/data, had empty stages, and repeated
+forward and reverse apply without changing the file. Complete inflated
+reverse registries matched eight of eight; two retained-body cases
+also matched compressed bytes. Six membership/first-last-class cases
+differed only in reversible registry compression. The harness retained
+the strict compressed-byte criterion and therefore returned exit 1
+(2/8 strict, 8/8 logical), rather than disguising the distinction.
+
+Live same-stage native, SQL Server and PostgreSQL execution remains
+open; pure planning evidence does not assert physical SQL publication.
 
 The complete #817 acceptance remains open, including combined
 unmeasured families, assigned-user Role transitions, runtime relations
