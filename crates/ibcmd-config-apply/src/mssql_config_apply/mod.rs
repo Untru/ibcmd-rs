@@ -1751,8 +1751,7 @@ pub fn plan_with_gate(
             .and_then(|proof| proof.role_default_root.as_deref()),
         accepted_registry_reasons: registry_leaf
             .as_ref()
-            .and_then(|proof| proof.scheduled_jobs.as_ref())
-            .map(scheduled_jobs::BoundRuntime::gate_reasons),
+            .and_then(existing_registry_leaf::BoundRegistryEdit::gate_reasons),
         new_object_kinds: &new_object_kinds,
         consumed_rows: &consumed,
         removed_rows: &removed_names,

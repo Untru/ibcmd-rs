@@ -50,9 +50,16 @@ pub(super) struct BoundRegistryEdit {
     pub(super) header_changes: usize,
     pub(super) guard: String,
     pub(super) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
+    property_gate_reasons: Option<super::check_gate::RegistryReasonProof>,
 }
 
 impl BoundRegistryEdit {
+    pub(super) fn gate_reasons(&self) -> Option<&super::check_gate::RegistryReasonProof> {
+        self.scheduled_jobs
+            .as_ref()
+            .map(super::scheduled_jobs::BoundRuntime::gate_reasons)
+            .or(self.property_gate_reasons.as_ref())
+    }
     /// The ordinary cache reader runs after the full proof. Bind its exact
     /// selected preimage as well, before composing anything with the epoch.
     pub(super) fn registry_for_epoch(&self, params: &[StoredRow]) -> Result<ServiceRow> {
@@ -708,13 +715,29 @@ fn bind_with_runtime(
     let resource_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.resource_lifecycle);
+    let mut property_gate_reasons = None;
     let proof = if let Some(proof) = job_proof {
         Some(proof)
     } else if let Some(leaf) = optional_leaf {
         Some(leaf.proof)
     } else {
+        let unresolved = check.reasons.clone();
         match admit_retained_leaves(source, profile, &mut check)? {
-            Some(proof) => Some(proof),
+            Some(proof) => {
+                if !unresolved.is_empty() {
+                    ensure!(
+                        check.reasons.is_empty() && !check.needs_restructuring,
+                        "retained property reasons have not been completely bound"
+                    );
+                    property_gate_reasons = Some(super::check_gate::RegistryReasonProof::verified(
+                        source,
+                        proof.source_fingerprint(),
+                        unresolved,
+                        crate::portable::storage_neutral_property_reason,
+                    )?);
+                }
+                Some(proof)
+            }
             None => admit_registry_membership(source, profile, &mut check)?,
         }
     };
@@ -923,6 +946,7 @@ fn bind_with_runtime(
             // This early route is reached only after the ScheduledJob
             // proof was absent; it owns no runtime publication plan.
             scheduled_jobs: None,
+            property_gate_reasons: None,
         }));
     }
     if let Some(owned) = owned {
@@ -978,6 +1002,7 @@ fn bind_with_runtime(
             header_changes: proof.changed_templates.len(),
             guard,
             scheduled_jobs: None,
+            property_gate_reasons: None,
         }));
     }
     let proof = proof.context("root registry projection disappeared")?;
@@ -1090,6 +1115,7 @@ fn bind_with_runtime(
         header_changes,
         guard,
         scheduled_jobs,
+        property_gate_reasons,
     }))
 }
 
@@ -5333,6 +5359,11 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{profile:?} {from:?}->{to:?}: {error:#}"))
                     .expect("retained typed storage-neutral property must be admitted");
                 assert_eq!(proof.descriptors, owners);
+                proof
+                    .gate_reasons()
+                    .expect("retained exact property reason proof")
+                    .require_source(&source)
+                    .unwrap();
                 assert_eq!(proof.registry.bytes, proof.old_registry);
                 // No real relation is introduced by either root leaf.
                 let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
