@@ -343,35 +343,53 @@ def main():
     SQL.require(args.confirm_owned_targets and free >= SQL.RESERVE + peak, 'confirmation and disk reserve required')
     root = LAB / ('own-functional-option-stores-sql-' + uuid.uuid4().hex)
     root.mkdir()
-    manifest = {'comparison_mode': 'own_roundtrip', 'scenario': args.scenario, 'native_invocations': 0, 'build_info': build, 'binary_sha256': args.binary_sha256.lower(), 'cases': [], 'planned': count, 'complete': False}
+    root_identity = RUNNER.path_identity(root)
+    manifest = {'comparison_mode': 'own_roundtrip', 'scenario': args.scenario, 'native_invocations': 0, 'build_info': build, 'binary_sha256': args.binary_sha256.lower(), 'cases': [], 'planned': count, 'complete': False, 'generated_seed_cleanup': {}}
     print(root, flush=True)
     SQL.save(root / 'manifest.json', manifest)
     for profile in profiles:
         place = root / ('generated-' + profile)
         place.mkdir()
-        seed, option = {'order-privilege': order_source,'programmatic-catalog': programmatic_source,'membership-location': generated_source}[args.scenario](profile, place)
-        entry = {'source': SQL.fixture.tree(seed)}
-        for backend in backends:
-            job = OptionCase(args, root, backend, (profile, args.scenario, seed, seed, entry, entry, None))
+        jobs = []
+        try:
+            seed, option = {'order-privilege': order_source,'programmatic-catalog': programmatic_source,'membership-location': generated_source}[args.scenario](profile, place)
+            entry = {'source': SQL.fixture.tree(seed)}
+            for backend in backends:
+                job = OptionCase(args, root, backend, (profile, args.scenario, seed, seed, entry, entry, None))
+                jobs.append(job)
+                try:
+                    if args.scenario == 'order-privilege':
+                        job.run_order_case(seed)
+                    elif args.scenario == 'programmatic-catalog':
+                        job.run_programmatic_case(seed)
+                    else:
+                        job.run_case(seed, option)
+                    SQL.require(SQL.fixture.tree(seed) == entry['source'], 'generated source changed')
+                except Exception as error:
+                    job.receipt.update(success=False, error=str(error))
+                    job.record()
+                finally:
+                    job.cleanup()
+                manifest['cases'].append({'backend': backend, 'profile': profile, 'success': job.receipt.get('success', False), 'error': job.receipt.get('error'), 'cleanup': job.receipt['cleanup'], 'receipt_sha256': SQL.fixture.sha(job.run / 'manifest.json')})
+                SQL.save(root / 'manifest.json', manifest)
+        finally:
+            cleanup = manifest['generated_seed_cleanup'][profile] = {'removed': False}
             try:
-                if args.scenario == 'order-privilege':
-                    job.run_order_case(seed)
-                elif args.scenario == 'programmatic-catalog':
-                    job.run_programmatic_case(seed)
-                else:
-                    job.run_case(seed, option)
-                SQL.require(SQL.fixture.tree(seed) == entry['source'], 'generated source changed')
+                SQL.require(all(job.receipt['cleanup'].get('candidate') in ('dropped; verified absence', 'no SQL database created', 'creation incomplete; verified absence') for job in jobs), 'generated seed retained for an unresolved database recovery')
+                identity, details = RUNNER.scratch_inventory(place, root_identity, source=True)
+                cleanup['evidence'] = details
+                SQL.save(root / 'manifest.json', manifest)
+                guard = subprocess.run([str(SQL.PS), '-NoProfile', '-NonInteractive', '-Command', RUNNER.scratch_process_guard_script([identity[0]])], capture_output=True, timeout=30)
+                SQL.require(guard.returncode == 0, 'generated seed still in use')
+                RUNNER.remove_verified_scratch(place, root_identity, identity)
+                cleanup['removed'] = True
             except Exception as error:
-                job.receipt.update(success=False, error=str(error))
-                job.record()
-            finally:
-                job.cleanup()
-            manifest['cases'].append({'backend': backend, 'profile': profile, 'success': job.receipt.get('success', False), 'error': job.receipt.get('error'), 'cleanup': job.receipt['cleanup'], 'receipt_sha256': SQL.fixture.sha(job.run / 'manifest.json')})
+                cleanup['error'] = str(error)
             SQL.save(root / 'manifest.json', manifest)
     manifest['complete'] = True
     SQL.save(root / 'manifest.json', manifest)
     print('manifest', root / 'manifest.json', SQL.fixture.sha(root / 'manifest.json'), flush=True)
-    return 0 if all(case['success'] for case in manifest['cases']) else 1
+    return 0 if all(case['success'] for case in manifest['cases']) and all(seed['removed'] for seed in manifest['generated_seed_cleanup'].values()) else 1
 
 
 if __name__ == '__main__':

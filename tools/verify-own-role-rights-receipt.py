@@ -34,7 +34,7 @@ def reverify(index_path, expected_sha):
     case_path = folder / 'manifest.json'
     SQL.require(SQL.fixture.sha(case_path) == entry['receipt_sha256'], 'case receipt SHA differs')
     case = json.loads(case_path.read_bytes())
-    SQL.require(case['native_invocations'] == 0 and case['cleanup'] == entry['cleanup'] == {'candidate': 'dropped; verified absence'}
+    SQL.require(case['native_invocations'] == 0 and case['cleanup'] == entry['cleanup'] and case['cleanup'].get('candidate') == 'dropped; verified absence'
                 and case['profile'] == entry['profile'] and case['backend'] == entry['backend'] and case['case'] == 'rights-edit', 'own case or cleanup differs')
     steps = {step['label']: step for step in case['steps']}
     SQL.require(len(steps) == len(case['steps']) and all(step['exit'] == 0 for step in case['steps']), 'own command failed or duplicated')
@@ -72,12 +72,26 @@ def reverify(index_path, expected_sha):
     SQL.require(SQL.fixture.sha(controls_path) == SQL.fixture.CONTROL_MANIFEST, 'baseline fixture manifest changed')
     SQL.fixture.control(OWN.ROLE_CONTROLS, json.loads(controls_path.read_bytes()), entry['profile'], 'rights-role')
     SQL.require(case['frozen_sources_unchanged'], 'source custody failed')
-    edited, exported, baseline, restored = [folder / name for name in ('edited', 'applied-export', 'baseline-export', 'reversed-export')]
-    expected = SQL.fixture.canonical_role_tree(edited)
-    actual = SQL.fixture.canonical_role_tree(exported)
+    scratch = case['cleanup'].get('scratch')
+    if scratch is None:
+        SQL.require(case['cleanup'] == {'candidate': 'dropped; verified absence'}, 'unexpected legacy cleanup record')
+        edited, exported, baseline, restored = [folder / name for name in ('edited', 'applied-export', 'baseline-export', 'reversed-export')]
+        expected, actual, original, inverse = [SQL.fixture.canonical_role_tree(path) for path in (edited, exported, baseline, restored)]
+    else:
+        SQL.require(scratch['complete'] and set(scratch['planned']) == set(scratch['removed']), 'incomplete owned scratch cleanup')
+        def hashes(name):
+            return {path: digest for path, digest in scratch['planned']['case/' + name]['evidence_hashes'].items() if path != 'ConfigDumpInfo.xml'}
+        expected, actual, original, inverse = [hashes(name) for name in ('edited', 'applied-export', 'baseline-export', 'reversed-export')]
+        edited, exported = [folder / 'rights-evidence' / name for name in ('edited', 'applied-export')]
+        for name, tree, expected_hashes in (('edited', edited, expected), ('applied-export', exported, actual)):
+            for relative in ('Roles/CovObjectRights.xml', OWN.RIGHTS_RELATIVE):
+                evidence = scratch['retained']['case/rights-evidence']['files']['rights-evidence/' + name + '/' + relative]
+                SQL.require(SQL.fixture.sha(tree / relative) == evidence['sha256'] == expected_hashes[relative], 'compact Rights evidence changed')
     SQL.require(expected == case['expected_source_hashes'] and case['changed_source_paths'] == [OWN.RIGHTS_RELATIVE], 'authored source changed')
-    SQL.require(SQL.fixture.canonical_role_tree(restored) == SQL.fixture.canonical_role_tree(baseline) and case['reverse_xml_exact'], 'inverse XML changed')
+    SQL.require(inverse == original and case['reverse_xml_exact'], 'inverse XML changed')
     diff = sorted(key for key in expected.keys() | actual.keys() if expected.get(key) != actual.get(key))
+    if scratch is not None:
+        SQL.require(diff == [OWN.RIGHTS_RELATIVE], 'compact evidence cannot prove additional source differences')
     strict = SQL.fixture.role_export_differences(edited, exported, expected, actual, case['changed_source_paths'])
     recorded_strict = case.get('strict_authored_differences', case['semantic_differences'])
     SQL.require(diff == case['export_diff_paths'] and strict == recorded_strict, 'forward difference receipt changed')

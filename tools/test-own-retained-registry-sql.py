@@ -1,0 +1,233 @@
+"""Offline tests of the own-only registry plan and exact cache comparison."""
+import base64
+import hashlib
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import zlib
+
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location('own_registry', Path(__file__).with_name('own-retained-registry-sql.py'))
+own = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(own)
+
+
+def digest(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def packed(plain, level):
+    encoder = zlib.compressobj(level=level, wbits=-15)
+    return encoder.compress(plain) + encoder.flush()
+
+
+def snapshot(stream):
+    return {'tables': {'Config': [], 'ConfigSave': [], 'Files': [], 'Params': [{
+        'FileName': own.SQL.REGISTRY, 'PartNo': 0, 'DataSize': len(stream), 'Attributes': 0,
+        'BinaryData': {'binary': base64.b64encode(stream).decode()},
+    }]}, 'catalog': {}}
+
+
+def config_dump(entries, dialect='2.20'):
+    return (f'<ConfigDumpInfo xmlns="http://v8.1c.ru/8.3/xcf/dumpinfo" format="Hierarchical" version="{dialect}"><ConfigVersions>'
+            + entries + '</ConfigVersions></ConfigDumpInfo>').encode()
+
+
+CONFIGURATION = '<Metadata name="Configuration.Probe" id="00000000-0000-0000-0000-000000000001" configVersion="' + 'a' * 40 + '"/>'
+EVENT = '<Metadata name="EventSubscription.CovEvent_OnWrite" id="00000000-0000-0000-0000-000000000002" configVersion="' + 'b' * 40 + '"/>'
+
+
+class RegistryPlanTests(unittest.TestCase):
+    def test_retained_edit_uses_only_independently_bound_selected_path(self):
+        for case, (relative, prior, next_value) in own.SQL.fixture.RETAINED_DESCRIPTORS.items():
+            with self.subTest(case=case):
+                old = b'<Properties>' + prior + b'</Properties>'
+                original = {'Configuration.xml': digest(b'root'), relative: digest(old), 'Other.xml': digest(b'unchanged')}
+                path, replacement, expected, changed = own.retained_edit(case, original, old, digest(old))
+                self.assertEqual(path, relative)
+                self.assertEqual(changed, [relative])
+                self.assertEqual(replacement, b'<Properties>' + next_value + b'</Properties>')
+                self.assertEqual(expected, {**original, relative: digest(replacement)})
+                self.assertEqual(original[relative], digest(old))
+                with self.assertRaises(RuntimeError):
+                    own.retained_edit(case, original, old, digest(b'wrong frozen descriptor'))
+                with self.assertRaises(RuntimeError):
+                    own.retained_edit(case, {**original, relative: digest(b'drift')}, old, digest(old))
+                for malformed in (b'<Properties/>', prior + prior):
+                    with self.assertRaises(RuntimeError):
+                        own.retained_edit(case, {**original, relative: digest(malformed)}, malformed, digest(malformed))
+
+    def test_registry_control_sets_are_disjoint_from_roles_and_forms(self):
+        self.assertEqual(own.MATRIX_CASES['registry'], own.RETAINED_CASES | own.MEMBERSHIP_CASES)
+        self.assertEqual(len(own.RETAINED_CASES), 10)
+        self.assertEqual(len(own.MEMBERSHIP_CASES), 2)
+        self.assertFalse(own.REGISTRY_CASES & (own.ROLE_CASES | own.FORM_CASES))
+
+    def test_retained_registry_requires_exact_packed_census(self):
+        raw = b'unchanged registry' * 100
+        original = snapshot(packed(raw, 0))
+        recompressed = snapshot(packed(raw, 9))
+        self.assertTrue(own.registry_cache_proof(original, original, original, False)['success'])
+        self.assertFalse(own.registry_cache_proof(original, recompressed, original, False)['success'])
+        self.assertFalse(own.registry_cache_proof(original, original, recompressed, False)['success'])
+
+    def test_membership_requires_change_and_exact_inflated_inverse(self):
+        raw = b'original registry' * 100
+        original = snapshot(packed(raw, 0))
+        changed = snapshot(packed(b'new membership', 9))
+        restored = snapshot(packed(raw, 9))
+        proof = own.registry_cache_proof(original, changed, restored, True)
+        self.assertTrue(proof['success'])
+        self.assertTrue(proof['reverse_registry_plain_exact'])
+        self.assertFalse(proof['reverse_registry_packed_exact'])
+        self.assertFalse(own.registry_cache_proof(original, original, restored, True)['success'])
+        self.assertFalse(own.registry_cache_proof(original, changed, changed, True)['success'])
+
+    def test_incomplete_or_trailing_registry_stream_is_not_evidence(self):
+        stream = packed(b'complete registry', 9)
+        original = snapshot(stream)
+        for damaged in (stream[:-1], stream + b'\x00'):
+            with self.assertRaises(RuntimeError):
+                own.registry_cache_proof(original, snapshot(damaged), original, False)
+
+    def test_dump_info_keeps_identity_and_generation_separate(self):
+        profile = own.SQL.fixture.PROFILES[0]
+        old, old_versions = own.dump_info(config_dump(CONFIGURATION + EVENT), profile)
+        new, new_versions = own.dump_info(config_dump(CONFIGURATION + EVENT.replace('b' * 40, 'c' * 40)), profile)
+        self.assertEqual(old, new)
+        self.assertEqual(own.identity_digest(old), own.identity_digest(new))
+        self.assertNotEqual(old_versions, new_versions)
+        for data in (
+            config_dump(CONFIGURATION + EVENT.replace('000000000002', '000000000001')),
+            config_dump(CONFIGURATION + EVENT + EVENT),
+            config_dump(CONFIGURATION + EVENT.replace('b' * 40, 'bad')),
+            config_dump(CONFIGURATION + EVENT.replace('/>', ' unknown="x"/>')),
+            config_dump(CONFIGURATION + EVENT, '2.21'),
+            config_dump(CONFIGURATION.replace('/>', '>' + EVENT + '</Metadata>')),
+        ):
+            with self.assertRaises(RuntimeError):
+                own.dump_info(data, profile)
+
+    def test_dump_info_membership_projects_exact_controlled_identities(self):
+        profile = own.SQL.fixture.PROFILES[0]
+        old = config_dump(CONFIGURATION)
+        donor = config_dump(CONFIGURATION + EVENT)
+        relative = 'EventSubscriptions/CovEvent_OnWrite.xml'
+        add = own.dump_info_plan(profile, 'root-leaf-registry-only-add', old, donor, ['Configuration.xml', relative], {relative: 'new-hash'})
+        remove = own.dump_info_plan(profile, 'root-leaf-registry-only-remove', donor, donor, ['Configuration.xml', relative], {relative: None})
+        self.assertEqual((add['before_identity_count'], add['after_identity_count']), (1, 2))
+        self.assertEqual((remove['before_identity_count'], remove['after_identity_count']), (2, 1))
+        self.assertEqual(add['after_identity_sha256'], remove['before_identity_sha256'])
+        self.assertEqual(add['before_identity_sha256'], remove['after_identity_sha256'])
+        with self.assertRaises(RuntimeError):
+            own.dump_info_plan(profile, 'root-leaf-registry-only-add', old, old, ['Configuration.xml', relative], {relative: 'new-hash'})
+
+
+class ScratchCleanupTests(unittest.TestCase):
+    def test_remove_only_verified_owned_scratch_preserves_receipt(self):
+        with tempfile.TemporaryDirectory(prefix='own-registry-cleanup-') as directory:
+            root = Path(directory)
+            case = root / 'case'
+            case.mkdir()
+            source = case / 'baseline-export'
+            source.mkdir()
+            (source / 'Configuration.xml').write_bytes(b'fixture')
+            receipt = case / 'manifest.json'
+            receipt.write_bytes(b'needed receipt')
+            unrelated = root / 'user.xml'
+            unrelated.write_bytes(b'not owned by case')
+            parent_identity = own.path_identity(case)
+            identity, details = own.scratch_inventory(source, parent_identity, source=True)
+            self.assertEqual(details['evidence_hashes'], {'Configuration.xml': digest(b'fixture')})
+            self.assertEqual(details['bytes'], 7)
+            self.assertTrue(own.disposable_case_entry(source))
+            self.assertFalse(own.disposable_case_entry(receipt))
+            with self.assertRaises(RuntimeError):
+                own.remove_verified_scratch(unrelated, parent_identity, own.path_identity(unrelated))
+            own.remove_verified_scratch(source, parent_identity, identity)
+            self.assertFalse(source.exists())
+            self.assertEqual(receipt.read_bytes(), b'needed receipt')
+            self.assertEqual(unrelated.read_bytes(), b'not owned by case')
+
+    def test_scratch_link_is_not_followed_or_deleted(self):
+        with tempfile.TemporaryDirectory(prefix='own-registry-link-') as directory:
+            root = Path(directory)
+            owner = root / 'case'
+            owner.mkdir()
+            outside = root / 'outside'
+            outside.mkdir()
+            (outside / 'user.xml').write_bytes(b'keep')
+            target = owner / 'edited'
+            target.mkdir()
+            try:
+                (target / 'link').symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('symbolic link creation unavailable')
+            with self.assertRaises(RuntimeError):
+                own.scratch_inventory(target, own.path_identity(owner), source=True)
+            self.assertTrue(target.is_dir())
+            self.assertEqual((outside / 'user.xml').read_bytes(), b'keep')
+
+    def test_completed_case_keeps_only_minimum_needed_rights_evidence(self):
+        with tempfile.TemporaryDirectory(prefix='own-registry-case-') as directory:
+            lab = Path(directory)
+            case = object.__new__(own.OwnCase)
+            case.run = lab / 'case'
+            case.run.mkdir()
+            case.case_identity = own.path_identity(case.run)
+            case.case, case.backend = 'rights-edit', 'postgres'
+            case.own_db = SimpleNamespace(directory=lab / 'absent-sql')
+            case.receipt = {'cleanup': {}, 'snapshots': {}, 'success': True}
+            case.call = lambda *args, **kwargs: None  # no platform or SQL processes
+            case.record = lambda: None
+            for name in ('edited', 'applied-export', 'baseline-export', 'reversed-export'):
+                tree = case.run / name
+                (tree / own.RIGHTS_RELATIVE).parent.mkdir(parents=True)
+                (tree / own.RIGHTS_RELATIVE).write_bytes(name.encode())
+                (tree / 'Roles/CovObjectRights.xml').write_bytes(b'header')
+                (tree / 'Configuration.xml').write_bytes(b'full tree')
+            (case.run / 'tmp').mkdir()
+            (case.run / 'tmp/work').write_bytes(b'cache')
+            (case.run / 'manifest.json').write_bytes(b'kept manifest')
+            with patch.object(own, 'LAB', lab):
+                case.prune_scratch()
+            self.assertTrue(case.receipt['cleanup']['scratch']['complete'])
+            self.assertTrue(case.receipt['success'])
+            self.assertEqual(sorted(p.name for p in case.run.iterdir()), ['manifest.json', 'rights-evidence'])
+            self.assertEqual(len(case.receipt['cleanup']['scratch']['retained']['case/rights-evidence']['files']), 4)
+            self.assertEqual((case.run / 'rights-evidence/edited' / own.RIGHTS_RELATIVE).read_bytes(), b'edited')
+            self.assertEqual(case.receipt['cleanup']['scratch']['planned']['case/edited']['evidence_hashes']['Configuration.xml'], digest(b'full tree'))
+
+    def test_sql_scratch_removes_backup_and_duplicate_rows_but_keeps_failed_readback(self):
+        with tempfile.TemporaryDirectory(prefix='own-registry-sql-scratch-') as directory:
+            lab = Path(directory)
+            case = object.__new__(own.OwnCase)
+            case.run = lab / 'case'
+            case.run.mkdir()
+            case.case_identity = own.path_identity(case.run)
+            case.case, case.backend = 'retain-event-change', 'mssql'
+            physical = lab / 'sql/12345678'
+            physical.mkdir(parents=True)
+            case.own_db = SimpleNamespace(directory=physical, id='12345678')
+            case.receipt = {'cleanup': {}, 'snapshots': {'before': 'saved'}, 'success': False}
+            case.call = lambda *args, **kwargs: None
+            case.record = lambda: None
+            (physical / 'before-rows.json').write_bytes(b'duplicate')
+            (physical / 'failed-catalog.json').write_bytes(b'unconverted evidence')
+            (physical / 'apply.bak').write_bytes(b'disposable backup')
+            (case.run / 'before.snapshot.json').write_bytes(b'normalized receipt')
+            with patch.object(own, 'LAB', lab):
+                case.prune_scratch()
+            self.assertFalse(physical.exists())
+            self.assertFalse(case.receipt['success'])  # never reclassify failed cycle
+            self.assertTrue(case.receipt['cleanup']['scratch']['complete'])
+            self.assertEqual((case.run / 'diagnostic-failed-catalog.json').read_bytes(), b'unconverted evidence')
+            self.assertEqual((case.run / 'before.snapshot.json').read_bytes(), b'normalized receipt')
+
+
+if __name__ == '__main__':
+    unittest.main()

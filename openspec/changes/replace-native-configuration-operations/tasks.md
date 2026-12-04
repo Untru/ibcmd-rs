@@ -335,6 +335,14 @@ and `verify-change` / `review-change` to each integrated increment.
   passes both File CLI profiles and four synthetic SQL/portable stage
   snapshots. Four isolated native File and eight cloned SQL cases are
   now planned; native/live reference verification remains open.
+  The [own-only SQL registry preflight](evidence/own-retained-registry-sql-preflight-20261204.md)
+  covers the 19 retained property and four membership profile cases on
+  both SQL backends (46 planned), including complete ConfigDumpInfo identity
+  census and exact inverse; executes no platform source operations. The
+  first EventSubscription pair passed on 8.3.27.2214 after reserve recovery;
+  44 remaining actual cases are open. [Immediate scratch cleanup evidence](evidence/immediate-disposable-scratch-cleanup-20261204.md)
+  proves per-case cleanup on both SQL backends and on a safe refusal, while
+  retaining compact independently verifiable source and physical receipts.
   Preserve descriptor UUIDs through source-level top-level path renames and
   retain unchanged physical bodies using base source evidence before the
   existing-stage lifecycle planner. See [identity moves](design-source-identity-moves.md)
@@ -538,7 +546,9 @@ and `verify-change` / `review-change` to each integrated increment.
   [Design](design-functional-option-membership-location.md).
 - [ ] 6-fo-order. Prove exact retained PrivilegedGetMode and same-family
   option permutation in the root descriptor, SI and complete inverse
-  cache, on all three backends and both exact profiles.
+  cache, on all three backends and both exact profiles. The first actual
+  PostgreSQL 8.3.27.2214 order/privilege/inverse cycle now passes with
+  immediate scratch cleanup; the other SQL combinations remain open.
 - [ ] 6-fo-programmatic. Bind measured direct Catalog.Attribute Boolean
   visibility locations and exact scalar programmatic no-Content locations
   for first and retained publication, preserving physical store state and

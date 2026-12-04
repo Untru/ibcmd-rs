@@ -285,8 +285,8 @@ def main():
             except Exception as error:case.receipt['error']=str(error); case.receipt['success']=False; case.record()
             finally:
                 if args.source_only:
-                    require(not case.own_db.created,'source-only runner created a SQL database'); case.receipt['cleanup']['candidate']='no SQL database created'; case.record()
-                else:case.cleanup()
+                    require(not case.own_db.created,'source-only runner created a SQL database')
+                case.cleanup()
             index['cases'].append({'backend':backend,'profile':profile,'success':case.receipt.get('success',False),'error':case.receipt.get('error'),'cleanup':case.receipt['cleanup'],'manifest_sha256':sha(case.run/'manifest.json')}); SQL.save(root/'manifest.json',index)
     index['completed']=True; SQL.save(root/'manifest.json',index); print('manifest',sha(root/'manifest.json'),flush=True)
     return 0 if all(case['success'] for case in index['cases']) else 1
