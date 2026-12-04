@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     ConfigApplyOptions, RecoveryBlobs,
+    enum_reduction::BoundReduction,
     first::{
         self,
         catalog::{Catalog, GeneratedProof},
@@ -27,6 +28,7 @@ pub(crate) struct BoundRuntime {
     changes: Arc<Vec<EnumOrderTransition>>,
     caches: Arc<Vec<ServiceRow>>,
     catalog: Arc<GeneratedProof>,
+    reduction: Option<Arc<BoundReduction>>,
     pub(super) guard: String,
     pub(super) publish: String,
     post_guard: String,
@@ -69,7 +71,6 @@ fn updates(changes: &[EnumOrderTransition], reverse: bool) -> Result<String> {
                     hex_upper(reference)
                 )?;
             } else {
-                ensure!(reverse, "forward Enum transition cannot remove an identity");
                 writeln!(
                     sql,
                     "DELETE FROM dbo.{table} WHERE {id}=0x{} AND {order}={ordinal}; IF @@ROWCOUNT<>1 THROW 57304,'Enum recovery did not delete exactly one bound row',1;",
@@ -79,7 +80,6 @@ fn updates(changes: &[EnumOrderTransition], reverse: bool) -> Result<String> {
         }
         for (reference, ordinal) in after.iter().filter(|(id, _)| !before.contains_key(*id)) {
             crate::cancel::check()?;
-            ensure!(!reverse, "Enum recovery cannot introduce an identity");
             writeln!(
                 sql,
                 "INSERT INTO dbo.{table}({id},{order}) VALUES (0x{},{ordinal}); IF @@ROWCOUNT<>1 THROW 57304,'Enum addition did not insert exactly one bound row',1;",
@@ -100,12 +100,9 @@ impl BoundRuntime {
         scope_guard: &str,
     ) -> Result<Self> {
         ensure!(!proof.tables.is_empty(), "Enum order projection is empty");
-        for change in &proof.tables {
-            ensure!(
-                change.removed_references()?.is_empty(),
-                "SQL Server Enum reduction requires the dependent reference migration executor and recovery proof"
-            );
-        }
+        let reduction =
+            BoundReduction::bind(client, database, &source, &proof.tables, scope_guard)?
+                .map(Arc::new);
         let mut names: BTreeSet<String> = [
             "Config",
             "ConfigSave",
@@ -136,16 +133,28 @@ impl BoundRuntime {
         preflight.push_str(&guard);
         let catalog = GeneratedProof::retained_preflight(client, database, names, &preflight)?;
         guard.push_str(&catalog.guard_sql());
+        if let Some(reduction) = &reduction {
+            writeln!(
+                guard,
+                "EXEC sys.sp_executesql N'{}';",
+                quote_string(&reduction.guard)
+            )?;
+        }
         let mut post_guard = scope_guard.to_owned();
         post_guard.push_str(&behavior);
         exact_rows(&mut post_guard, &proof.tables, true)?;
         let reverse = updates(&proof.tables, true)?;
-        let publish = updates(&proof.tables, false)?;
+        let mut publish = String::new();
+        if let Some(reduction) = &reduction {
+            publish.push_str(&reduction.publish);
+        }
+        publish.push_str(&updates(&proof.tables, false)?);
         Ok(Self {
             source: Arc::new(source),
             changes: Arc::new(proof.tables),
             caches: Arc::new(proof.params),
             catalog: Arc::new(catalog),
+            reduction,
             guard,
             publish,
             post_guard,
@@ -197,6 +206,11 @@ impl BoundRuntime {
             catalog.digest == self.catalog.digest,
             "retained Enum/core catalog identity changed during publication"
         );
+        let reduction = self
+            .reduction
+            .as_ref()
+            .map(|bound| bound.seal(session))
+            .transpose()?;
         // The artifact restores only configuration rows changed by the
         // publication and the generated ordinals. It never deletes or
         // rebuilds retained tables or rewrites unrelated application rows.
@@ -215,10 +229,11 @@ impl BoundRuntime {
         // An inverse that removes newly introduced identities must also
         // prove that application data has not changed since publication.
         // Capture under the still-held transaction and keep only digests.
-        let membership_changed = self
-            .changes
-            .iter()
-            .any(|change| change.before.rows().len() != change.after.rows().len());
+        let mut membership_changed = false;
+        for change in self.changes.iter() {
+            let (before, after) = change.ordinal_maps()?;
+            membership_changed |= before.keys().ne(after.keys());
+        }
         let keeps = options.recovery_blobs == RecoveryBlobs::Changed;
         let data_guard = if membership_changed && keeps {
             let excluded = self
@@ -227,11 +242,20 @@ impl BoundRuntime {
                 .iter()
                 .map(String::as_str)
                 .collect::<BTreeSet<_>>();
-            super::enum_membership_recovery::capture(session, &excluded)?
+            Some(super::enum_membership_recovery::capture(
+                session, &excluded,
+            )?)
         } else {
-            String::new()
+            None
         };
-        restore.push_str(&data_guard);
+        if let Some(data_guard) = &data_guard {
+            restore.push_str(&data_guard.catalog);
+            restore.push_str(&data_guard.records);
+        }
+        if let Some(reduction) = &reduction {
+            restore.push_str(&reduction.callbacks);
+            restore.push_str(&reduction.guard);
+        }
         for (table, before, after) in [
             ("Config", &self.source.active, &post.active),
             ("ConfigSave", &self.source.staged, &post.staged),
@@ -241,6 +265,9 @@ impl BoundRuntime {
             first::services(&mut restore, table, after, before)?;
         }
         restore.push_str(&self.reverse);
+        if let Some(reduction) = &reduction {
+            restore.push_str(&reduction.restore);
+        }
         first::assert_snapshot(&mut restore, &self.source)?;
         writeln!(
             restore,
@@ -248,9 +275,48 @@ impl BoundRuntime {
             quote_string(&catalog.guard_sql())
         )?;
         first::finish(&mut restore, false);
-        let manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_retained_enum_order","state":"sealed_before_commit","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&post.fingerprint()?),"catalog_sha256":catalog.digest,"catalog_relations":catalog.names,"transitions":self.changes.as_ref(),"restore_sql_sha256":keeps.then(||hex_lower(&Sha256::digest(restore.as_bytes()))),"includes_preimage_bytes":keeps});
+        let mut finalize = None;
+        if let Some(reduction) = &reduction
+            && reduction.schema.is_some()
+        {
+            if keeps {
+                let data_guard = data_guard.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("retained Enum reduction lacks the complete public catalog")
+                })?;
+                let mut script = first::transaction(&options.database)?;
+                script.push_str(&crate::mssql_platform_profile::session_visibility_gate(
+                    code::NO_VIEW_SERVER_STATE,
+                ));
+                writeln!(
+                    script,
+                    "IF EXISTS(SELECT 1 FROM sys.dm_exec_sessions WHERE is_user_process=1 AND session_id<>@@SPID AND database_id=DB_ID()) THROW {},'another session is connected to the finalization database',1;",
+                    code::OTHER_SESSIONS
+                )?;
+                script.push_str(&reduction.callbacks);
+                writeln!(
+                    script,
+                    "EXEC sys.sp_executesql N'{}';",
+                    quote_string(&data_guard.catalog)
+                )?;
+                script.push_str(&reduction.guard);
+                script.push_str(&reduction.discard);
+                writeln!(
+                    script,
+                    "EXEC sys.sp_executesql N'{}';",
+                    quote_string(&data_guard.catalog)
+                )?;
+                first::finish(&mut script, false);
+                finalize = Some(script);
+            } else {
+                session.query_rows(&reduction.discard, &[])?;
+            }
+        }
+        let manifest = serde_json::json!({"schema_version":if reduction.is_some(){2}else{1},"kind":if reduction.is_some(){"sqlserver_retained_enum_reduction"}else{"sqlserver_retained_enum_order"},"state":"sealed_before_commit","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&post.fingerprint()?),"catalog_sha256":catalog.digest,"catalog_relations":catalog.names,"transitions":self.changes.as_ref(),"restore_sql_sha256":keeps.then(||hex_lower(&Sha256::digest(restore.as_bytes()))),"includes_preimage_bytes":keeps,"retained_schema":reduction.as_ref().filter(|_|keeps).and_then(|reduction|reduction.schema.as_ref()),"finalize_sql_sha256":finalize.as_ref().map(|sql|hex_lower(&Sha256::digest(sql.as_bytes())))});
         if keeps {
             write_new(dir, "enum-order-restore.sql", restore.as_bytes())?;
+        }
+        if let Some(finalize) = finalize {
+            write_new(dir, "enum-reduction-finalize.sql", finalize.as_bytes())?;
         }
         write_new(
             dir,
@@ -326,10 +392,14 @@ mod tests {
         let mut invalid = transition.clone();
         invalid.after = invalid.before.clone();
         assert!(updates(&[invalid], false).is_err());
-        let mut invalid = transition;
-        invalid.after = enumeration(53, &[[1; 16], [2; 16], [4; 16]])
+        let mut replacement = transition;
+        replacement.after = enumeration(53, &[[1; 16], [2; 16], [4; 16]])
             .unwrap()
             .records;
-        assert!(updates(&[invalid], false).is_err());
+        for reverse in [false, true] {
+            let sql = updates(std::slice::from_ref(&replacement), reverse).unwrap();
+            assert_eq!(sql.matches("DELETE FROM dbo.").count(), 1);
+            assert_eq!(sql.matches("INSERT INTO dbo.").count(), 1);
+        }
     }
 }

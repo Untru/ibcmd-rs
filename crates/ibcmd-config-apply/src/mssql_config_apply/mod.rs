@@ -29,6 +29,7 @@ pub mod dynamic_platform85;
 mod empty_registration;
 mod enum_membership_recovery;
 mod enum_order;
+mod enum_reduction;
 pub mod errors;
 mod existing_catalog;
 mod existing_eds;

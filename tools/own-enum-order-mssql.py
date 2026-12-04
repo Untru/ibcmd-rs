@@ -266,14 +266,15 @@ class ReductionCase(Case):
         require(all(re.fullmatch(r'_fld[0-9]+(?:_?[a-z]+)?',column,re.I) for column in updates),'unbound fixture column')
         self.custody(label+'-custody',self.own_db)
         assignments=','.join(f'[{column}]={ms_literal(value)}' for column,value in updates.items())
-        count=self.ms(label,f'SET NOCOUNT ON; USE [{self.own_db.name}]; UPDATE [{schema}].[{table}] SET {assignments}; SELECT @@ROWCOUNT;')
+        count=self.ms(label,f'SET NOCOUNT ON; UPDATE [{self.own_db.name}].[{schema}].[{table}] SET {assignments}; SELECT @@ROWCOUNT;')
         require(count=='1','constant seed did not affect exactly one record')
 
     def physical(self,label,tables):
         self.custody(label+'-custody',self.own_db)
         require(all(re.fullmatch(r'_(?:const|reference|enum)[0-9]+',name,re.I) for name in tables),'unbound fixture relation')
         names=','.join("N'"+name+"'" for name in tables)
-        raw=self.ms(label,f"SET NOCOUNT ON; USE [{self.own_db.name}]; SELECT CONCAT(t.name,'|',t.object_id,'|',p.index_id,'|',p.partition_id,'|',p.hobt_id) FROM sys.tables t JOIN sys.partitions p ON p.object_id=t.object_id WHERE t.schema_id=SCHEMA_ID(N'dbo') AND t.name IN ({names}) ORDER BY t.name,p.index_id,p.partition_number;")
+        db=self.own_db.name
+        raw=self.ms(label,f"SET NOCOUNT ON; SELECT CONCAT(t.name,'|',t.object_id,'|',p.index_id,'|',p.partition_id,'|',p.hobt_id) FROM [{db}].sys.tables t JOIN [{db}].sys.partitions p ON p.object_id=t.object_id JOIN [{db}].sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN ({names}) ORDER BY t.name,p.index_id,p.partition_number;")
         result={}
         for record in raw.splitlines():
             name,*values=record.split('|')

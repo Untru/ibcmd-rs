@@ -137,7 +137,7 @@ uses the non-resident inverse and cannot downgrade to the ordinal-only
 recovery format. Finalization accepts the current generation without
 rewriting later application data, with the existing sealed namespace guard.
 
-### SQL Server physical retention witness
+### SQL Server dependent generations
 
 Do not move original securables with `ALTER SCHEMA`: SQL Server documents
 that their explicit permissions would be dropped. Instead evaluate
@@ -148,6 +148,24 @@ its complete security proof remains required. The engine-only [switch witness](e
 proved that the original rowversion bytes, public object ID, partition IDs
 and HOBT IDs return unchanged after the reverse switch. The table's
 `modify_date` changes; that specific measured mutation must be accounted for
-separately, not by globally weakening the catalog proof. Integrate typed
-reference projection, complete private/public postimage and finalization
-proof before admitting SQL Server reduction.
+separately, not by globally weakening the catalog proof.
+
+Bind the same typed reference projection as the other backends and prove
+the exact preimage under the publication transaction. Only relations with
+actual matching references require a holding table. Switch into a unique
+database-owner-controlled schema that denies direct public access; preserve
+the public table's object identity and permissions. Insert the projected
+rows into the original public table, allowing SQL Server to generate its
+rowversion column, and compare the full expected non-rowversion multiset.
+Check the complete unselected catalog; for selected relations distinguish
+the unchanged structural definition from their switched allocations.
+Unsupported storage or behavior must abort without publication.
+
+Seal the private allocation and row digests, the exact public postimage,
+the generated rows and configuration services. Recovery requires that
+postimage to remain intact and switches the original allocations back into
+the public table, restoring original rowversion bytes without rebuilding
+the securable. Finalization instead verifies the private and public catalog
+and removes only the owned holding generation; later public DML is not
+reversed. Keep the no-match inverse separate from ordinal-only recovery,
+even when no private schema is needed.

@@ -36,6 +36,11 @@ const VIEWS: &[&str] = &[
     "database_principals",
 ];
 
+const TABLE_CATALOG: &str = "tables";
+const PARTITION_CATALOG: &str = "partitions";
+const ALLOCATION_CATALOG: &str = "allocation_units";
+const MODIFICATION_DATE: &str = "modify_date";
+
 #[derive(Clone, Debug)]
 struct Field {
     name: String,
@@ -81,12 +86,22 @@ fn names_xml<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
 
 /// Call only in a database whose complete core metadata is visible. No
 /// callback is disabled or removed to manufacture an admissible environment.
-pub(super) fn callback_admission(names: &[String]) -> Result<String> {
+pub(in crate::mssql_config_apply) fn callback_admission(names: &[String]) -> Result<String> {
     let xml = names_xml(names.iter().map(|n| n.as_str()));
     Ok(format!(
         "SET QUOTED_IDENTIFIER ON; IF ISNULL(HAS_PERMS_BY_NAME(NULL,NULL,N'VIEW ANY DEFINITION'),0)<>1 OR (EXISTS(SELECT 1 FROM sys.fn_builtin_permissions(N'SERVER') WHERE permission_name=N'VIEW ANY SECURITY DEFINITION') AND ISNULL(HAS_PERMS_BY_NAME(NULL,NULL,N'VIEW ANY SECURITY DEFINITION'),0)<>1) THROW 57304,'first publication requires complete server callback metadata visibility',1; DECLARE @ibcmd_callback_names xml=N'{}'; IF EXISTS(SELECT 1 FROM sys.server_triggers) OR EXISTS(SELECT 1 FROM sys.triggers tr WHERE tr.parent_class=0 OR (tr.parent_class=1 AND EXISTS(SELECT 1 FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE t.object_id=tr.parent_id AND s.name=N'dbo' AND EXISTS(SELECT 1 FROM @ibcmd_callback_names.nodes('/names/n') w(n) WHERE t.name=w.n.value('.','nvarchar(128)'))))) THROW 57304,'unrepresented core DML or global DDL callback prevents first publication or recovery',1;\n",
         quote_string(&xml)
     ))
+}
+
+/// A retained data-only switch changes the public allocation during apply
+/// and the table modification timestamp even after an exact inverse.
+/// These projections are deliberately scoped to the affected tables only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::mssql_config_apply) enum SwitchCatalog {
+    Exact,
+    Definition,
+    Restored,
 }
 
 impl Catalog {
@@ -192,17 +207,29 @@ impl Catalog {
             &[],
         )?)
     }
-    pub(super) fn read_session(session: &mut dyn SqlSession) -> Result<Self> {
+    pub(in crate::mssql_config_apply) fn read_session(
+        session: &mut dyn SqlSession,
+    ) -> Result<Self> {
         Self::parse(session.query_rows(&format!("{}{}", visibility_sql(), schema_query()), &[])?)
     }
 
     fn projection(&self, view: &str, alias: &str) -> Result<String> {
+        self.projection_mode(view, alias, SwitchCatalog::Exact)
+    }
+
+    fn projection_mode(&self, view: &str, alias: &str, mode: SwitchCatalog) -> Result<String> {
         let fields = self
             .fields
             .get(view)
             .context("catalog projection view absent")?;
         let mut out = Vec::new();
         for field in fields {
+            if mode != SwitchCatalog::Exact
+                && view == TABLE_CATALOG
+                && field.name == MODIFICATION_DATE
+            {
+                continue;
+            }
             // Approximate counts/page use and identity/ANALYZE-style data
             // progress are not persistent structural definitions.
             let volatile = match view {
@@ -263,12 +290,28 @@ impl Catalog {
         ))
     }
     pub(super) fn query(&self, names: &[String]) -> Result<String> {
-        self.query_columns(names, false)
+        self.query_columns(names, "dbo", false, SwitchCatalog::Exact)
     }
     pub(super) fn storage_query(&self, names: &[String]) -> Result<String> {
-        self.query_columns(names, true)
+        self.query_columns(names, "dbo", true, SwitchCatalog::Exact)
     }
-    fn query_columns(&self, names: &[String], identity: bool) -> Result<String> {
+    pub(in crate::mssql_config_apply) fn switch_query(
+        &self,
+        names: &[String],
+        schema: &str,
+        mode: SwitchCatalog,
+    ) -> Result<String> {
+        self.query_columns(names, schema, false, mode)
+    }
+    fn query_columns(
+        &self,
+        names: &[String],
+        schema: &str,
+        identity: bool,
+        mode: SwitchCatalog,
+    ) -> Result<String> {
+        quote_ident(schema)?;
+        let schema = quote_string(schema);
         let names = names.iter().collect::<BTreeSet<_>>();
         let xml = names_xml(names.iter().map(|n| n.as_str()));
         let mut nested = Vec::new();
@@ -463,6 +506,14 @@ impl Catalog {
                 "change_tracking",
             ),
         ] {
+            // While the original allocation is held elsewhere, its page and
+            // partition identities are independently bound. The normalized
+            // restored proof below includes both views in full again.
+            if mode == SwitchCatalog::Definition
+                && [PARTITION_CATALOG, ALLOCATION_CATALOG].contains(&view)
+            {
+                continue;
+            }
             nested.push(format!(
                 "{} AS {}",
                 self.rows(view, alias, predicate, order, element)?,
@@ -474,15 +525,17 @@ impl Catalog {
             view_list()
         );
         let result_columns = if identity {
-            "(SELECT COUNT_BIG(*) FROM dbo.IBVersion),(SELECT MIN(IBVersion) FROM dbo.IBVersion),(SELECT MIN(PlatformVersionReq) FROM dbo.IBVersion)"
+            "(SELECT COUNT_BIG(*) FROM dbo.IBVersion),(SELECT MIN(IBVersion) FROM dbo.IBVersion),(SELECT MIN(PlatformVersionReq) FROM dbo.IBVersion)".to_owned()
         } else {
-            "(SELECT COUNT_BIG(*) FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND EXISTS(SELECT 1 FROM @ibcmd_catalog_names.nodes('/names/n') w(n) WHERE t.name=w.n.value('.','nvarchar(128)')))"
+            format!(
+                "(SELECT COUNT_BIG(*) FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'{schema}' AND EXISTS(SELECT 1 FROM @ibcmd_catalog_names.nodes('/names/n') w(n) WHERE t.name=w.n.value('.','nvarchar(128)')))"
+            )
         };
         Ok(format!(
-            "SET QUOTED_IDENTIFIER ON; {}DECLARE @ibcmd_catalog_names xml=N'{}';\nIF EXISTS(SELECT 1 FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND EXISTS(SELECT 1 FROM @ibcmd_catalog_names.nodes('/names/n') w(n) WHERE t.name=w.n.value('.','nvarchar(128)')) AND ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name)+N'.'+QUOTENAME(t.name),N'OBJECT',N'VIEW DEFINITION'),0)<>1) THROW 57304,'generated table metadata is not fully visible',1;\nSELECT CONVERT(varchar(64),HASHBYTES('SHA2_256',CONVERT(varbinary(max),CONVERT(nvarchar(max),(SELECT DB_ID() AS database_id,d.create_date AS database_create_date,d.service_broker_guid,{census} AS catalog_schema,(SELECT {},s.name AS schema_name,s.principal_id AS schema_owner,{} FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND EXISTS(SELECT 1 FROM @ibcmd_catalog_names.nodes('/names/n') w(n) WHERE t.name=w.n.value('.','nvarchar(128)')) ORDER BY t.name FOR XML PATH('table'),ROOT('tables'),ELEMENTS XSINIL,TYPE) AS objects FROM sys.databases d WHERE d.database_id=DB_ID() FOR XML PATH('physical_catalog'),ELEMENTS XSINIL,TYPE)))),2),{result_columns};",
+            "SET QUOTED_IDENTIFIER ON; {}DECLARE @ibcmd_catalog_names xml=N'{}';\nIF EXISTS(SELECT 1 FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'{schema}' AND EXISTS(SELECT 1 FROM @ibcmd_catalog_names.nodes('/names/n') w(n) WHERE t.name=w.n.value('.','nvarchar(128)')) AND ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(s.name)+N'.'+QUOTENAME(t.name),N'OBJECT',N'VIEW DEFINITION'),0)<>1) THROW 57304,'generated table metadata is not fully visible',1;\nSELECT CONVERT(varchar(64),HASHBYTES('SHA2_256',CONVERT(varbinary(max),CONVERT(nvarchar(max),(SELECT DB_ID() AS database_id,d.create_date AS database_create_date,d.service_broker_guid,{census} AS catalog_schema,(SELECT {},s.name AS schema_name,s.principal_id AS schema_owner,{} FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'{schema}' AND EXISTS(SELECT 1 FROM @ibcmd_catalog_names.nodes('/names/n') w(n) WHERE t.name=w.n.value('.','nvarchar(128)')) ORDER BY t.name FOR XML PATH('table'),ROOT('tables'),ELEMENTS XSINIL,TYPE) AS objects FROM sys.databases d WHERE d.database_id=DB_ID() FOR XML PATH('physical_catalog'),ELEMENTS XSINIL,TYPE)))),2),{result_columns};",
             visibility_sql(),
             quote_string(&xml),
-            self.projection("tables", "t")?,
+            self.projection_mode("tables", "t", mode)?,
             nested.join(",")
         ))
     }
@@ -526,6 +579,16 @@ impl GeneratedProof {
     ) -> Result<Self> {
         let catalog = Catalog::read(client, database)?;
         let query = catalog.query(&names)?;
+        Self::preflight_query(client, database, names, guard, query)
+    }
+
+    pub(in crate::mssql_config_apply) fn preflight_query(
+        client: &dyn SqlClient,
+        database: &str,
+        names: Vec<String>,
+        guard: &str,
+        query: String,
+    ) -> Result<Self> {
         let sql = format!(
             "USE {}; SET XACT_ABORT ON; SET LOCK_TIMEOUT 30000; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN TRY BEGIN TRANSACTION;\n{guard}\n{query}\nROLLBACK TRANSACTION; END TRY BEGIN CATCH IF @@TRANCOUNT>0 ROLLBACK TRANSACTION; THROW; END CATCH;",
             quote_ident(database)?
@@ -533,7 +596,7 @@ impl GeneratedProof {
         Self::from_rows(names, query, client.query_rows(&sql, &[])?)
     }
 
-    fn capture_query(
+    pub(in crate::mssql_config_apply) fn capture_query(
         session: &mut dyn SqlSession,
         names: Vec<String>,
         query: String,
