@@ -55,3 +55,22 @@ All three builds report `publication_supported=false`; the two earlier
 measured writer profiles admit the package's storage dialect, while the exact
 1529 writer remains unadmitted. These checks preserve, rather than replace,
 the outstanding first-publication and live additive data-retention criteria.
+
+## Independent runtime applicability observation (attempted)
+
+All three 1.2.0.7 source trees were compiled by the own CFE bootstrap with
+their main reference context (55 source files, 54 packed entries each). A
+separate read-only runtime check was investigated through the platform's
+documented ConfigurationExtension.CheckCanApply method; it would inspect an
+in-memory object, never call Write or install an extension. Vendor syntax help
+for 8.5.4.2072 describes the method as available since 8.3.9, but this is not
+proof of behavior on the requested exact builds.
+
+The installed exact 8.3.27.2214 COM connector could not establish a session
+with the isolated laboratory cluster: the server reported that no valid
+server license was available. No CFE was given to the runtime, and neither
+CheckCanApply nor Write was reached. ConfigCAS, ConfigCASSave, and the
+extension registry still contained zero rows after the attempted connection.
+This is an environment blocker for runtime applicability and data-seeding
+evidence, separate from the still-unproven initial SQL publication contract.
+No licensing state was created, modified, or bypassed.
