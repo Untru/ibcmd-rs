@@ -23133,14 +23133,76 @@ fn parse_information_register_design_time_ref(
                 );
             };
             let qualified_key = metadata_owner_value_reference_key(&owner, &value_uuid);
-            let value = object_refs
+            if let Some(value) = object_refs
                 .get(&qualified_key)
-                .or_else(|| object_refs.get(&value_uuid))?
-                .clone();
-            information_register_reference_belongs_to_owner(&owner, &value).then_some(value)
+                .or_else(|| object_refs.get(&value_uuid))
+            {
+                return information_register_reference_belongs_to_owner(&owner, value)
+                    .then(|| value.clone());
+            }
+            // Only an external enum value is resolved here. Both stored UUIDs
+            // must be proven by the same main-configuration index; an enum's
+            // name alone is not sufficient (an unrelated configuration may
+            // declare an enum with that name).
+            if !owner.split_once('.').is_some_and(|(kind, _)| {
+                kind == GeneratedMetadataReferenceOwnerKind::Enum.reference_token()
+            }) {
+                return None;
+            }
+            let extension = extension::active()?;
+            let base = extension.base_indexes()?;
+            external_enum_design_time_value(
+                &owner,
+                &owner_uuid,
+                &value_uuid,
+                type_index,
+                object_refs,
+                base,
+            )
         }
         (true, false) => None,
     }
+}
+
+fn external_enum_design_time_value(
+    owner: &str,
+    owner_uuid: &str,
+    value_uuid: &str,
+    type_index: &BTreeMap<String, String>,
+    object_refs: &BTreeMap<String, String>,
+    base: &extension::ResolvedIndexes,
+) -> Option<String> {
+    let base_owner = parse_generated_metadata_reference_owner(base.type_index.get(owner_uuid)?)?;
+    if base_owner.kind() != GeneratedMetadataReferenceOwnerKind::Enum
+        || base_owner.owner_reference() != owner
+        || base.object_refs.contains_key(owner_uuid)
+        || type_index.contains_key(value_uuid)
+        || base.type_index.contains_key(value_uuid)
+        || object_refs.contains_key(value_uuid)
+        || object_refs.keys().any(|key| {
+            metadata_owner_value_reference_key_parts(key)
+                .is_some_and(|(_, candidate)| candidate == value_uuid)
+        })
+    {
+        return None;
+    }
+    let qualified_key = metadata_owner_value_reference_key(owner, value_uuid);
+    let qualified = base.object_refs.get(&qualified_key);
+    let bare = base.object_refs.get(value_uuid);
+    if let (Some(qualified), Some(bare)) = (qualified, bare)
+        && qualified != bare
+    {
+        return None;
+    }
+    let value = qualified.or(bare)?;
+    if base.object_refs.keys().any(|key| {
+        metadata_owner_value_reference_key_parts(key).is_some_and(|(candidate_owner, candidate)| {
+            candidate == value_uuid && candidate_owner != owner
+        })
+    }) {
+        return None;
+    }
+    information_register_reference_belongs_to_owner(owner, value).then(|| value.clone())
 }
 
 /// A design-time reference whose owner IS named by an index but whose value
@@ -23170,7 +23232,8 @@ fn dangling_value_design_time_ref(
     {
         return None;
     }
-    information_register_design_time_owner_reference(owner_uuid, type_index, object_refs)?;
+    let owner =
+        information_register_design_time_owner_reference(owner_uuid, type_index, object_refs)?;
     if object_refs.contains_key(value_uuid)
         || type_index.contains_key(value_uuid)
         || object_refs.keys().any(|key| {
@@ -23178,6 +23241,22 @@ fn dangling_value_design_time_ref(
                 .is_some_and(|(_, candidate)| candidate == value_uuid)
         })
     {
+        return None;
+    }
+    if owner.split_once('.').is_some_and(|(kind, _)| {
+        kind == GeneratedMetadataReferenceOwnerKind::Enum.reference_token()
+    }) && let Some(extension) = extension::active()
+        && let Some(base) = extension.base_indexes()
+        && (base.object_refs.contains_key(value_uuid)
+            || base.type_index.contains_key(value_uuid)
+            || base.object_refs.keys().any(|key| {
+                metadata_owner_value_reference_key_parts(key)
+                    .is_some_and(|(_, candidate)| candidate == value_uuid)
+            }))
+    {
+        // A value known to the extended configuration is not dangling.
+        // In particular, a cross-owner enum value cannot be made to look
+        // valid by printing the raw pair after exact resolution failed.
         return None;
     }
     Some(format!("{owner_uuid}.{value_uuid}"))
