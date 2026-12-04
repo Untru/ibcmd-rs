@@ -295,6 +295,48 @@ struct Leaf {
     header: RootLeafAddition,
     facts: FormServiceFacts,
     physical: BTreeSet<String>,
+    has_help: bool,
+}
+
+fn help_asset_name(id: &str) -> Result<String> {
+    let route = SourceAssetRegistry
+        .route(FORM_KIND, SourceAssetRole::Help)
+        .context("owned Form Help route missing")?;
+    Ok(format!("{id}{}", route.suffix()))
+}
+
+fn require_default_help_page(graph: &Graph, stored: &Stored<'_>, body: &[u8]) -> Result<()> {
+    let identity = &graph.facts.default_language_uuid;
+    let language_kind = ibcmd_restructure::service_cache::LANGUAGE_KIND;
+    ensure!(
+        graph
+            .facts
+            .children
+            .iter()
+            .any(|(kind, ids)| kind == language_kind && ids.contains(identity)),
+        "owned Form Help default language is unbound"
+    );
+    graph.exact_descriptor(stored, language_kind, identity)?;
+    let (header, language) = super::decoded_header(
+        language_kind,
+        stored
+            .get(identity)
+            .context("owned Form Help language descriptor missing")?,
+        &graph.export,
+    )?;
+    ensure!(
+        header.uuid == *identity,
+        "owned Form Help language identity differs"
+    );
+    let language = language.context("owned Form Help language code missing")?;
+    ensure!(
+        ibcmd_compiler_families::compiler::families::assets::has_help_language_page(
+            &inflate_complete_row(body)?,
+            &language
+        )?,
+        "owned Form Help lacks the measured default-language page"
+    );
+    Ok(())
 }
 
 fn verify_leaf(
@@ -329,17 +371,26 @@ fn verify_leaf(
     facts.header.uuid = id.to_owned();
     let suffix = owned_form_body_suffix()?;
     let body = format!("{id}.{suffix}");
+    let help = help_asset_name(id)?;
     let physical = owner_census(stored, id);
     ensure!(
         physical.contains(id)
             && physical == owner_census(&versions.entries, id)
-            && physical.iter().all(|name| name == id || name == &body),
+            && physical
+                .iter()
+                .all(|name| name == id || name == &body || name == &help),
         "owned Form physical/version census differs or has an unmeasured auxiliary asset"
     );
     if let Some(bytes) = stored.get(&body) {
         super::forms::validate_body(bytes, &graph.export)
             .context("owned Form managed bundle is not complete")?;
     }
+    let has_help = if let Some(bytes) = stored.get(&help) {
+        require_default_help_page(graph, stored, bytes)?;
+        true
+    } else {
+        false
+    };
     Ok(Leaf {
         header: RootLeafAddition {
             member: RootMember {
@@ -352,6 +403,7 @@ fn verify_leaf(
         },
         facts,
         physical,
+        has_help,
     })
 }
 
@@ -599,6 +651,7 @@ fn task_reserved_namespace(
 struct FormCacheFacts {
     role: Option<OwnedFormRole>,
     facts: FormServiceFacts,
+    has_help: bool,
 }
 
 #[derive(Default)]
@@ -619,6 +672,7 @@ fn cache_values(
                 FormCacheFacts {
                     role: roles.get(id).copied(),
                     facts: leaf.facts.clone(),
+                    has_help: leaf.has_help,
                 },
             )
         })
@@ -688,8 +742,7 @@ fn project_caches(
         let entry = |forms: &BTreeMap<String, FormCacheFacts>| {
             forms
                 .get(id)
-                .and_then(|form| form.role)
-                .map(|role| HelpProps::owned_form_entry(id, role))
+                .and_then(|form| HelpProps::retained_owned_form_entry(id, form.role, form.has_help))
         };
         ensure!(
             values.remove(id) == entry(&old.forms),
@@ -985,6 +1038,23 @@ pub fn project_existing_owned_forms(
                 let empty = BTreeSet::new();
                 let old_names = before.map_or(&empty, |leaf| &leaf.physical);
                 let new_names = after.map_or(&empty, |leaf| &leaf.physical);
+                if before.is_some_and(|leaf| leaf.has_help)
+                    || after.is_some_and(|leaf| leaf.has_help)
+                {
+                    let help = help_asset_name(&id)?;
+                    let version = old_versions
+                        .entries
+                        .get(&help)
+                        .context("active owned Form Help version missing")?;
+                    ensure!(
+                        before.is_some_and(|leaf| leaf.has_help)
+                            && after.is_some_and(|leaf| leaf.has_help)
+                            && old.get(&help) == new.get(&help)
+                            && new_versions.entries.get(&help) == Some(version)
+                            && !uuid::Uuid::parse_str(version)?.is_nil(),
+                        "owned Form Help composition requires the unchanged physical body and version"
+                    );
+                }
                 proof
                     .added_rows
                     .extend(new_names.difference(old_names).cloned());

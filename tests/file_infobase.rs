@@ -6789,6 +6789,351 @@ fn existing_file_owned_settings_storage_managed_forms_on_both_exact_profiles() {
 }
 
 #[test]
+fn existing_file_owned_form_roles_preserve_exact_retained_help_on_both_profiles() {
+    use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_restructure::{
+        brace::Brace,
+        configuration_service::{inflate_complete_row, parse_versions_plain},
+        service_cache::{
+            HELP_PAGE_UUID, HELP_REFERENCE_PROPERTY, OwnedFormRole, SI_VERSIONS, rows::HELP_PROPS,
+        },
+    };
+    use ibcmd_restructure_engine::restructure::caches::help_props::HelpProps;
+    const ID: &str = "817af981-0000-4000-8000-000000000001";
+    const OWNER: &str = "SettingsStorages/CovTemplate.xml";
+    const FORM: &str = "SettingsStorages/CovTemplate/Forms/OwnHelpForm.xml";
+    const PREFIX: &str = "SettingsStorages/CovTemplate/Forms/OwnHelpForm/";
+    const QUALIFIED: &str = "SettingsStorage.CovTemplate.Form.OwnHelpForm";
+    let help_name = format!("{ID}.1");
+    let page = ibcmd_metadata_blob::pack_help_blob_from_parts(
+        &[(
+            "ru".into(),
+            b"<html><body>Retained generated Form help</body></html>".to_vec(),
+        )],
+        &[],
+    )
+    .unwrap()
+    .blob;
+    let pointer = (
+        HELP_REFERENCE_PROPERTY.to_owned(),
+        Brace::list(vec![
+            Brace::str("S"),
+            Brace::str(format!(
+                "v8config://v8cfgHelp/mdobject/id{ID}/{HELP_PAGE_UUID}"
+            )),
+        ]),
+    );
+    let write = |root: &Path, tree: &BTreeMap<String, Vec<u8>>| {
+        for (name, bytes) in tree {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+    };
+    let physical = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let defs = db
+            .tables()
+            .map(|t| TableDefinition {
+                name: t.name.clone(),
+                fields: t.fields.clone(),
+                indexes: t.indexes.clone(),
+            })
+            .collect::<Vec<_>>();
+        let rows = defs
+            .iter()
+            .filter(|d| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&d.name.as_str()))
+            .map(|d| (d.name.clone(), db.rows(&d.name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        (defs, rows)
+    };
+    for (profile, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("retained-owned-form-help");
+        let base = dir.join("base");
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(profile)
+            .join("combined/native");
+        let mut src = files(&fixtures().join(fixture));
+        src.remove("ConfigDumpInfo.xml");
+        src.insert(
+            "Configuration.xml".into(),
+            String::from_utf8(src["Configuration.xml"].clone())
+                .unwrap()
+                .replace(
+                    "</ChildObjects>",
+                    "<SettingsStorage>CovTemplate</SettingsStorage></ChildObjects>",
+                )
+                .into_bytes(),
+        );
+        src.insert(
+            OWNER.into(),
+            fs::read_to_string(public.join(OWNER))
+                .unwrap()
+                .replace(
+                    "<ChildObjects/>",
+                    "<ChildObjects><Form>OwnHelpForm</Form></ChildObjects>",
+                )
+                .replace(
+                    "<DefaultLoadForm/>",
+                    &format!("<DefaultLoadForm>{QUALIFIED}</DefaultLoadForm>"),
+                )
+                .into_bytes(),
+        );
+        src.insert(
+            FORM.into(),
+            fs::read_to_string(
+                public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
+            )
+            .unwrap()
+            .replace("0bea80ba-0214-5714-8e41-451e8bbd69ea", ID)
+            .replace("CovOwnedScalarButtonCheck_true", "OwnHelpForm")
+            .into_bytes(),
+        );
+        src.insert(
+            format!("{PREFIX}Ext/Form.xml"),
+            fs::read(public.join("CommonForms/CovBoundButtonCheck_true/Ext/Form.xml")).unwrap(),
+        );
+        let platform: std::ffi::OsString = format!("--platform={profile}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let run = |command: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                command.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if command == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.as_os_str().to_owned());
+            }
+            run_without_platform(&args)
+        };
+        let start = dir.join("start");
+        write(&start, &src);
+        ok(&run("import", Some(&start)));
+        ok(&run("apply", None));
+        // Generated historical-shaped preimage; the limited contract is
+        // retaining, not creating, the Help asset on an existing Form.
+        let mut db = FileDb::open(&base).unwrap();
+        let mut config = db.config_rows("CONFIG").unwrap();
+        let mut params = db.config_rows("PARAMS").unwrap();
+        drop(db);
+        assert!(!config.iter().any(|row| row.file_name == help_name));
+        let mut retained = config
+            .iter()
+            .find(|row| row.file_name == format!("{ID}.0"))
+            .unwrap()
+            .clone();
+        retained.file_name = help_name.clone();
+        retained.part_no = 0;
+        retained.binary = page.clone();
+        retained.data_size = page.len() as u64;
+        let version = config
+            .iter_mut()
+            .find(|row| row.file_name.eq_ignore_ascii_case("versions"))
+            .unwrap();
+        assert_eq!(version.part_no, 0);
+        version.binary = ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+            &version.binary,
+            &[help_name.clone()],
+            true,
+        )
+        .unwrap()
+        .blob;
+        version.data_size = version.binary.len() as u64;
+        let help_version = parse_versions_plain(&inflate_complete_row(&version.binary).unwrap())
+            .unwrap()
+            .entries[&help_name]
+            .clone();
+        config.push(retained.clone());
+        let cache = params
+            .iter_mut()
+            .find(|row| row.file_name.eq_ignore_ascii_case(HELP_PROPS))
+            .unwrap();
+        assert_eq!(cache.part_no, 0);
+        let mut values = HelpProps::parse(&inflate_complete_row(&cache.binary).unwrap()).unwrap();
+        values
+            .entries
+            .iter_mut()
+            .find(|entry| entry.key == ID)
+            .unwrap()
+            .props
+            .insert(0, pointer.clone());
+        cache.binary = ibcmd_module_blob::deflate_raw(&values.render()).unwrap();
+        cache.data_size = cache.binary.len() as u64;
+        let si = params
+            .iter_mut()
+            .find(|row| row.file_name.eq_ignore_ascii_case(SI_VERSIONS))
+            .unwrap();
+        assert_eq!(si.part_no, 0);
+        si.binary = ibcmd_restructure_engine::si::set_si_version(
+            &si.binary,
+            HELP_PROPS,
+            uuid::Uuid::new_v4(),
+        )
+        .unwrap();
+        si.data_size = si.binary.len() as u64;
+        ibcmd_filedb::replace_config_table(&base, "CONFIG", &config).unwrap();
+        ibcmd_filedb::replace_config_table(&base, "PARAMS", &params).unwrap();
+        let baseline = dir.join("baseline");
+        ok(&run("export", Some(&baseline)));
+        let mut initial = files(&baseline);
+        initial.remove("ConfigDumpInfo.xml");
+        assert!(initial.contains_key(&format!("{PREFIX}Ext/Help.xml")));
+        let before_physical = physical(&base);
+        let role_source = |source: &BTreeMap<String, Vec<u8>>, role: Option<&str>| {
+            let mut tree = source.clone();
+            let mut xml = String::from_utf8(tree[OWNER].clone()).unwrap();
+            for prop in ["DefaultLoadForm", "DefaultSaveForm"] {
+                xml = xml.replace(
+                    &format!("<{prop}>{QUALIFIED}</{prop}>"),
+                    &format!("<{prop}/>"),
+                );
+            }
+            if let Some(prop) = role {
+                xml = xml.replace(
+                    &format!("<{prop}/>"),
+                    &format!("<{prop}>{QUALIFIED}</{prop}>"),
+                );
+            }
+            tree.insert(OWNER.into(), xml.into_bytes());
+            tree
+        };
+        let save = role_source(&initial, Some("DefaultSaveForm"));
+        let mut descriptor = save.clone();
+        descriptor.insert(
+            FORM.into(),
+            String::from_utf8(save[FORM].clone())
+                .unwrap()
+                .replace(
+                    "<IncludeHelpInContents>false",
+                    "<IncludeHelpInContents>true",
+                )
+                .into_bytes(),
+        );
+        assert_ne!(descriptor[FORM], save[FORM]);
+        let unassigned = role_source(&initial, None);
+        let states = [
+            (&save, Some(OwnedFormRole::SettingsSave)),
+            (&descriptor, Some(OwnedFormRole::SettingsSave)),
+            (&unassigned, None),
+            (&initial, Some(OwnedFormRole::SettingsLoad)),
+        ];
+        for (index, (expected, role)) in states.into_iter().enumerate() {
+            let src = dir.join(format!("edit-{index}"));
+            write(&src, expected);
+            let imported = run("import", Some(&src));
+            assert!(
+                imported.status.success(),
+                "{profile}/{index} import {}",
+                String::from_utf8_lossy(&imported.stderr)
+            );
+            let staged = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let applied = run("apply", None);
+            if !applied.status.success() {
+                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), staged);
+                panic!(
+                    "{profile}/{index} apply: {}",
+                    String::from_utf8_lossy(&applied.stderr)
+                );
+            }
+            let mut db = FileDb::open(&base).unwrap();
+            let config = db.config_rows("CONFIG").unwrap();
+            let params = db.config_rows("PARAMS").unwrap();
+            assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+            drop(db);
+            let help_rows = config
+                .iter()
+                .filter(|row| row.file_name == help_name)
+                .collect::<Vec<_>>();
+            let [actual_help] = help_rows.as_slice() else {
+                panic!("retained Form Help part census")
+            };
+            assert_eq!(
+                (
+                    &actual_help.file_name,
+                    actual_help.part_no,
+                    actual_help.data_size,
+                    actual_help.attributes,
+                    &actual_help.binary
+                ),
+                (
+                    &retained.file_name,
+                    retained.part_no,
+                    retained.data_size,
+                    retained.attributes,
+                    &retained.binary
+                )
+            );
+            // Creation/Modified follow the ordinary full-stage publication
+            // clock, not the Help payload/version identity contract.
+            eprintln!(
+                "{profile}/{index} Help row clock changed={}",
+                actual_help.creation != retained.creation
+                    || actual_help.modified != retained.modified
+            );
+            let version = config
+                .iter()
+                .find(|row| row.file_name.eq_ignore_ascii_case("versions"))
+                .unwrap();
+            assert_eq!(
+                parse_versions_plain(&inflate_complete_row(&version.binary).unwrap())
+                    .unwrap()
+                    .entries[&help_name],
+                help_version
+            );
+            let help = params
+                .iter()
+                .find(|row| row.file_name.eq_ignore_ascii_case(HELP_PROPS))
+                .unwrap();
+            let mut actual =
+                HelpProps::parse(&inflate_complete_row(&help.binary).unwrap()).unwrap();
+            let mut wanted = vec![pointer.clone()];
+            if let Some(role) = role {
+                wanted.extend(HelpProps::owned_form_entry(ID, role).props);
+            }
+            assert_eq!(
+                actual
+                    .entries
+                    .iter()
+                    .find(|entry| entry.key == ID)
+                    .unwrap()
+                    .props,
+                wanted
+            );
+            let mut prior = values.clone();
+            actual.entries.retain(|entry| entry.key != ID);
+            prior.entries.retain(|entry| entry.key != ID);
+            actual.entries.sort_by(|a, b| a.key.cmp(&b.key));
+            prior.entries.sort_by(|a, b| a.key.cmp(&b.key));
+            assert_eq!(actual, prior);
+            assert_eq!(physical(&base), before_physical);
+            let out = dir.join(format!("out-{index}"));
+            ok(&run("export", Some(&out)));
+            let mut actual = files(&out);
+            actual.remove("ConfigDumpInfo.xml");
+            assert_eq!(actual, *expected);
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&run("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+}
+
+#[test]
 fn existing_file_owned_filter_criterion_managed_forms_on_both_exact_profiles() {
     existing_file_specialty_form_owners(
         &[("FilterCriteria", "FilterCriterion", "CovTemplate")],

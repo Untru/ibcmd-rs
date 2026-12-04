@@ -668,3 +668,23 @@ with newly generated first-publication rows.
 - **GIVEN** a malformed stored descriptor, ambiguous record identity or inconsistent runtime relation/schema preimage
 - **WHEN** a job lifecycle is planned
 - **THEN** the engine SHALL fail before publication and preserve the original active, staged and runtime state.
+
+### Requirement: Preserve exact retained owned Form Help during role transitions
+
+The engine SHALL compose an otherwise admitted retained managed Form
+transition with its exact unchanged declared Help asset, version and
+default-language property-0 cache preimage. It SHALL not interpret this
+as permission to add, delete or replace an unrelated Help resource.
+
+#### Scenario: Retained Form remains documented while its role changes
+
+- **GIVEN** a retained managed Form with an exact valid declared default-language Help asset and its canonical property-0 entry
+- **WHEN** an admitted role or descriptor edit retains the identical Help bytes and nonnil version
+- **THEN** the engine SHALL preserve that asset and property while reconciling only the measured role/presentation entries
+- **AND** removing the role SHALL retain the Help-only entry and unrelated data.
+
+#### Scenario: Help preimage or asset differs
+
+- **GIVEN** a missing, malformed, unbound or changed Help asset, mismatched version, stale property-0 URL or unrelated deletion
+- **WHEN** the retained Form transition is planned
+- **THEN** it SHALL refuse composition before publication.

@@ -203,3 +203,17 @@ that same Form; isolated or different-identity auxiliary and distinct
 specialty-role collisions remain unmeasured. Other auxiliary roles remain
 nil-only until proven. The restructuring checker selects the exact typed
 route for measured fields, not a generic no-storage/presentation exception.
+
+### Composition with a retained Form Help page
+
+An owned managed Form may retain its separately stored Help asset during
+an otherwise admitted descriptor, role or managed-body transition. Resolve
+the asset through the Form Help route, bind the exact active/effective
+physical inventory and nonnil version, validate all Help framing and the
+configuration's declared default-language page, and require identical
+packed Help bytes and version in both generations. Rebuild the exact Form
+HelpProps entry with its canonical property-0 URL before any role properties.
+Removing a role retains the Help-only entry. Missing/stale property-0,
+changed or removed Help bodies, fresh Help versions, unbound languages,
+invalid assets and unrelated rows remain refusals. This does not admit
+initial Help creation or Help deletion/update composition.

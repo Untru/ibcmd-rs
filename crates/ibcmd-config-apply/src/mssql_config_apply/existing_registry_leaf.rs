@@ -6310,6 +6310,193 @@ mod tests {
         }
     }
 
+    #[test]
+    fn owned_retained_form_role_composes_with_exact_help_asset() {
+        use ibcmd_restructure::{
+            brace::Brace,
+            configuration_service::parse_versions_plain,
+            service_cache::{HELP_PAGE_UUID, HELP_REFERENCE_PROPERTY, rows::SYNONYMS},
+        };
+        use ibcmd_restructure_engine::restructure::{
+            bootstrap::{ExistingOwnedFormsInput, project_existing_owned_forms},
+            caches::help_props::HelpProps,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let id = uuid::Uuid::from_u128(0x817af600_0000_4000_8000_000000000000).to_string();
+            let help_name = format!("{id}.1");
+            let page = ibcmd_metadata_blob::pack_help_blob_from_parts(
+                &[(
+                    "ru".into(),
+                    b"<html><body>Retained generated help</body></html>".to_vec(),
+                )],
+                &[],
+            )
+            .unwrap()
+            .blob;
+            let owners = [("SettingsStorages", "SettingsStorage", "CovTemplate")];
+            let build = |role: &str| {
+                reference_form_stage_with_measured_role(profile, 1, false, &owners, &[], &[role])
+            };
+            let mut before = build("DefaultLoadForm");
+            let mut after = build("DefaultSaveForm");
+            let prior = first_packed(profile, before.clone());
+            let expected = first_packed(profile, after.clone());
+            let generation =
+                uuid::Uuid::from_u128(0x817af600_0000_4000_8000_000000000099).to_string();
+            let attach = |stage: &mut BTreeMap<String, Vec<u8>>, body: Vec<u8>, stamp: &str| {
+                let mut versions =
+                    parse_versions_plain(&inflate_complete_row(&stage["versions"]).unwrap())
+                        .unwrap();
+                versions.entries.insert(help_name.clone(), stamp.into());
+                let names = versions.entries.keys().cloned().collect::<Vec<_>>();
+                let mut ids =
+                    std::iter::once(versions.generation).chain(versions.entries.into_values());
+                stage.insert(
+                    "versions".into(),
+                    deflate(&crate::metadata_model::root::versions_row(&names, || {
+                        ids.next().unwrap()
+                    }))
+                    .unwrap(),
+                );
+                stage.insert(help_name.clone(), body);
+            };
+            attach(&mut before, page.clone(), &generation);
+            attach(&mut after, page.clone(), &generation);
+            let service = |base: &ConfigurationSnapshot, name| {
+                logical_stored_row("Params", &base.params, name)
+                    .unwrap()
+                    .unwrap()
+            };
+            let pointer = (
+                HELP_REFERENCE_PROPERTY.to_owned(),
+                Brace::list(vec![
+                    Brace::str("S"),
+                    Brace::str(format!(
+                        "v8config://v8cfgHelp/mdobject/id{id}/{HELP_PAGE_UUID}"
+                    )),
+                ]),
+            );
+            let with_help = |base: &ConfigurationSnapshot| {
+                let mut help =
+                    HelpProps::parse(&inflate_complete_row(&service(base, HELP_PROPS)).unwrap())
+                        .unwrap();
+                help.entries
+                    .iter_mut()
+                    .find(|entry| entry.key == id)
+                    .unwrap()
+                    .props
+                    .insert(0, pointer.clone());
+                deflate(&help.render()).unwrap()
+            };
+            let registry = service(&prior, REGISTRY);
+            let synonyms = service(&prior, SYNONYMS);
+            let help = with_help(&prior);
+            let project = |old: &BTreeMap<String, Vec<u8>>,
+                           next: &BTreeMap<String, Vec<u8>>,
+                           cache: &[u8]| {
+                project_existing_owned_forms(&ExistingOwnedFormsInput {
+                    before: old,
+                    effective: next,
+                    registry: &registry,
+                    help_props: cache,
+                    synonyms: &synonyms,
+                    profile,
+                })
+            };
+            let result = project(&before, &after, &help).unwrap();
+            assert!(result.added_rows.is_empty() && result.removed_rows.is_empty());
+            assert_eq!(
+                inflate_complete_row(
+                    &result
+                        .caches
+                        .iter()
+                        .find(|row| row.name == HELP_PROPS)
+                        .unwrap()
+                        .bytes
+                )
+                .unwrap(),
+                inflate_complete_row(&with_help(&expected)).unwrap()
+            );
+            assert!(project(&before, &after, &service(&prior, HELP_PROPS)).is_err());
+            let mut stale = HelpProps::parse(&inflate_complete_row(&help).unwrap()).unwrap();
+            stale
+                .entries
+                .iter_mut()
+                .find(|entry| entry.key == id)
+                .unwrap()
+                .props[0]
+                .1 = Brace::list(vec![Brace::str("S"), Brace::str("wrong-help-pointer")]);
+            assert!(project(&before, &after, &deflate(&stale.render()).unwrap()).is_err());
+            let mut unassigned =
+                reference_form_stage_with_measured_role(profile, 1, false, &owners, &[], &[]);
+            attach(&mut unassigned, page.clone(), &generation);
+            let removed_role = project(&before, &unassigned, &help).unwrap();
+            let only = removed_role
+                .caches
+                .iter()
+                .find(|row| row.name == HELP_PROPS)
+                .unwrap();
+            let actual = HelpProps::parse(&inflate_complete_row(&only.bytes).unwrap()).unwrap();
+            assert_eq!(
+                actual
+                    .entries
+                    .iter()
+                    .find(|entry| entry.key == id)
+                    .unwrap()
+                    .props,
+                vec![pointer.clone()]
+            );
+            let restored = project(&unassigned, &before, &only.bytes).unwrap();
+            assert_eq!(
+                inflate_complete_row(
+                    &restored
+                        .caches
+                        .iter()
+                        .find(|row| row.name == HELP_PROPS)
+                        .unwrap()
+                        .bytes
+                )
+                .unwrap(),
+                inflate_complete_row(&help).unwrap()
+            );
+            let mut dirty = after.clone();
+            let other = ibcmd_metadata_blob::pack_help_blob_from_parts(
+                &[("ru".into(), b"<html>Changed</html>".to_vec())],
+                &[],
+            )
+            .unwrap()
+            .blob;
+            attach(&mut dirty, other, &generation);
+            assert!(project(&before, &dirty, &help).is_err());
+            let mut fresh = after.clone();
+            attach(&mut fresh, page.clone(), &uuid::Uuid::new_v4().to_string());
+            assert!(project(&before, &fresh, &help).is_err());
+            assert!(project(&before, &build("DefaultSaveForm"), &help).is_err());
+            let mut missing = before.clone();
+            let mut next = after.clone();
+            let english = ibcmd_metadata_blob::pack_help_blob_from_parts(
+                &[("en".into(), b"<html>Other language</html>".to_vec())],
+                &[],
+            )
+            .unwrap()
+            .blob;
+            attach(&mut missing, english.clone(), &generation);
+            attach(&mut next, english, &generation);
+            assert!(project(&missing, &next, &help).is_err());
+            attach(&mut missing, vec![0xff], &generation);
+            attach(&mut next, vec![0xff], &generation);
+            assert!(project(&missing, &next, &help).is_err());
+            assert!(
+                project(
+                    &build("DefaultLoadForm"),
+                    &after,
+                    &service(&prior, HELP_PROPS)
+                )
+                .is_err()
+            );
+        }
+    }
+
     fn wide_reference_form_stage(
         profile: BootstrapProfile,
         state: usize,

@@ -253,6 +253,26 @@ impl HelpProps {
         }
     }
 
+    /// The complete measured retained Form property entry. An unchanged
+    /// default-language Help page may remain after its role is removed.
+    pub(crate) fn retained_owned_form_entry(
+        object: &str,
+        role: Option<ibcmd_restructure::service_cache::OwnedFormRole>,
+        has_help: bool,
+    ) -> Option<Entry> {
+        let mut props = Vec::new();
+        if has_help {
+            props.push((HELP_REFERENCE_PROPERTY.to_owned(), help_reference(object)));
+        }
+        if let Some(role) = role {
+            props.extend(Self::owned_form_entry(object, role).props);
+        }
+        (!props.is_empty()).then(|| Entry {
+            key: object.to_owned(),
+            props,
+        })
+    }
+
     /// Report/DataProcessor do not define a reference type. Their cache
     /// instead contains the actual main and auxiliary form identities; the
     /// measured Report composition property is nil without a main schema.
