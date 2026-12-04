@@ -1560,6 +1560,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     let full_name = format!("{kind}.{object_name}");
     let mut out = ObjectNames {
         type_definition: None,
+        root_reference_name: None,
         uuid: head.uuid.clone(),
         full_name: full_name.clone(),
         children: Vec::new(),

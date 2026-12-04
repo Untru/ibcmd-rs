@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as ConfigurationLayout;
 use rayon::prelude::*;
 
 use super::audit::descriptor_xmls;
@@ -292,6 +293,34 @@ impl ConfigIndex {
             .get(full_name)
             .map(|entry| entry.uuid.as_str())
             .or_else(|| self.children.get(full_name).map(String::as_str))
+    }
+
+    /// The actual root identity, distinct from its internal index key.
+    pub(crate) fn configuration_entry(&self) -> Option<&ObjectEntry> {
+        let entry = self.objects.get(ConfigurationLayout::KIND)?;
+        (entry.kind == ConfigurationLayout::KIND
+            && entry.full_name == ConfigurationLayout::KIND
+            && self.configuration_uuid.as_deref() == Some(entry.uuid.as_str())
+            && !entry.name.is_empty())
+        .then_some(entry)
+    }
+
+    /// Readable metadata-object references write the declared root name as
+    /// `Configuration.<Name>`. Do not rename the internal `Configuration`
+    /// key or accept an arbitrary alias for it.
+    pub(crate) fn metadata_reference_uuid_of(&self, full_name: &str) -> Result<Option<&str>> {
+        let ordinary = self.uuid_of(full_name);
+        if let Some(root) = self.configuration_entry()
+            && full_name.strip_prefix(ConfigurationLayout::READABLE_REFERENCE_PREFIX)
+                == Some(root.name.as_str())
+        {
+            ensure!(
+                ordinary.is_none_or(|uuid| uuid == root.uuid),
+                "ambiguous Configuration reference {full_name}"
+            );
+            return Ok(Some(root.uuid.as_str()));
+        }
+        Ok(ordinary)
     }
 
     pub fn generated_type(&self, name: &str) -> Option<&GeneratedType> {

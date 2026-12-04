@@ -37,6 +37,8 @@ pub struct ConfigurationTextPropertiesLayout;
 
 impl ConfigurationTextPropertiesLayout {
     pub const KIND: &'static str = "Configuration";
+    /// Qualified spelling used by readable metadata-object references to the root.
+    pub const READABLE_REFERENCE_PREFIX: &'static str = "Configuration.";
     pub const SOURCE_PROPERTIES: &'static str = "Properties";
     pub const SOURCE_VERSION: &'static str = "Version";
     pub const LOCALIZED_ITEM: &'static str = "item";

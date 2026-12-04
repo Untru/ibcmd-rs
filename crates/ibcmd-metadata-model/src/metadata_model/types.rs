@@ -533,6 +533,12 @@ pub fn predefined_item_id(
 
 /// `{"#",157fa490-...,{1,<uuid>}}`: a metadata object reference by full name.
 pub fn metadata_ref(full_name: &str, context: &DescriptorContext) -> Result<Brace> {
+    let full_name = full_name.trim();
+    if !is_uuid(full_name)
+        && let Some(uuid) = context.index.metadata_reference_uuid_of(full_name)?
+    {
+        return Ok(metadata_ref_uuid(uuid));
+    }
     Ok(metadata_ref_uuid(&object_uuid(full_name, context)?))
 }
 

@@ -61,6 +61,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     };
     Ok(ObjectNames {
         type_definition: None,
+        root_reference_name: None,
         uuid: head.uuid.clone(),
         full_name: format!("{kind}.{}", head.name),
         children: Vec::new(),

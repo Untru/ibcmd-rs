@@ -516,6 +516,13 @@ pub(crate) fn names(row: &Brace) -> Result<ObjectNames> {
         type_definition: None,
         uuid: row.uuid,
         full_name: "Configuration".to_string(),
+        root_reference_name: (!row.properties_header.name.is_empty()).then(|| {
+            format!(
+                "{}{}",
+                ConfigurationTextPropertiesLayout::READABLE_REFERENCE_PREFIX,
+                row.properties_header.name
+            )
+        }),
         children: Vec::new(),
         types: Vec::new(),
         string_types: Vec::new(),
@@ -1455,6 +1462,13 @@ mod tests {
         let names = object_names("Configuration", &tree).unwrap();
         assert_eq!(names.uuid, "11111111-1111-1111-1111-111111111111");
         assert_eq!(names.full_name, "Configuration");
+        let mut row_names = NameIndex::default();
+        row_names.add(&names);
+        assert_eq!(row_names.name(&names.uuid), Some("Configuration"));
+        assert_eq!(
+            row_names.metadata_reference_name(&names.uuid),
+            Some("Configuration.C")
+        );
         assert_eq!(
             top_level_objects(&tree).unwrap(),
             vec![("Language".to_string(), language_uuid.to_string())]

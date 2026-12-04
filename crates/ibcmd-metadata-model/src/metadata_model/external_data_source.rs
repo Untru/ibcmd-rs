@@ -482,6 +482,7 @@ pub fn names(row: &Brace) -> Result<ObjectNames> {
         .collect();
     Ok(ObjectNames {
         type_definition: None,
+        root_reference_name: None,
         uuid: record.head.uuid.clone(),
         full_name,
         children,

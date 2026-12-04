@@ -751,7 +751,8 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
         other => bail!("{other} is not a simple kind"),
     };
     Ok(ObjectNames {
-        type_definition: (kind == "DefinedType")
+        root_reference_name: None,
+        type_definition: (kind == DefinedTypeLayout::KIND)
             .then(|| item(fields, DefinedTypeLayout::PATTERN).cloned())
             .transpose()?,
         uuid: head.uuid.clone(),
@@ -846,5 +847,133 @@ mod tests {
             "EventSubscription",
             r##"<EventSubscription uuid="c7ffd8ab-15e9-4cf1-a7fd-d05534dff000"><Properties><Name>Подписка</Name><Synonym/><Comment/><Source><v8:Type>cfg:CatalogRef.Валюты</v8:Type><v8:TypeSet>cfg:BusinessProcessObject</v8:TypeSet><v8:TypeSet>cfg:CatalogObject</v8:TypeSet><v8:TypeSet>cfg:DocumentObject</v8:TypeSet></Source><Event>BeforeWrite</Event><Handler>CommonModule.Курсы.ПередЗаписью</Handler></Properties></EventSubscription>"##,
         );
+    }
+
+    fn functional_option_root_context(
+        version: &str,
+        declared_name: &str,
+    ) -> crate::metadata_model::DescriptorContext {
+        let mut context = context();
+        context.version = version.into();
+        for (kind, name, key, uuid) in [
+            (
+                "Configuration",
+                declared_name,
+                "Configuration",
+                "11111111-1111-4111-8111-111111111111",
+            ),
+            (
+                "Constant",
+                "CovFlag",
+                "Constant.CovFlag",
+                "22222222-2222-4222-8222-222222222222",
+            ),
+        ] {
+            context.index.objects.insert(
+                key.into(),
+                ObjectEntry {
+                    kind: kind.into(),
+                    name: name.into(),
+                    uuid: uuid.into(),
+                    full_name: key.into(),
+                    path: PathBuf::new(),
+                },
+            );
+            if kind == ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout::KIND {
+                context.index.configuration_uuid = Some(uuid.into());
+            }
+        }
+        context
+    }
+
+    fn functional_option_root_element(reference: &str) -> Element {
+        element(&format!(
+            r#"<FunctionalOption uuid="33333333-3333-4333-8333-333333333333"><Properties><Name>CovRootReference</Name><Synonym/><Comment/><Location>Constant.CovFlag</Location><PrivilegedGetMode>true</PrivilegedGetMode><Content><xr:Object>{reference}</xr:Object><xr:Object>Constant.CovFlag</xr:Object></Content></Properties></FunctionalOption>"#
+        ))
+    }
+
+    fn compile_root_option(
+        element: &Element,
+        context: &crate::metadata_model::DescriptorContext,
+    ) -> Result<Brace> {
+        compile(
+            &ObjectXml {
+                element,
+                kind: "FunctionalOption",
+                uuid: Element::attr(element, "uuid").unwrap().into(),
+                name: "CovRootReference".into(),
+                path: Path::new("FunctionalOptions/CovRootReference.xml"),
+            },
+            context,
+        )
+    }
+
+    #[test]
+    fn functional_option_root_reference_export_uses_declared_name_in_both_dialects() {
+        for (version, compat, declared_name) in [
+            ("2.20", Compat(8, 3, 27), "Конфигурация"),
+            ("2.21", Compat(8, 5, 1), "Configuration"),
+        ] {
+            let context = functional_option_root_context(version, declared_name);
+            let legacy = functional_option_root_element("Configuration");
+            let row = compile_root_option(&legacy, &context).unwrap();
+            let export = ExportContext {
+                names: NameIndex::from_config_index(&context.index),
+                version: version.into(),
+                compat,
+            };
+            let reference = format!("Configuration.{declared_name}");
+            let canonical = functional_option_root_element(&reference);
+            let decoded = decode("FunctionalOption", &row, &export).unwrap();
+            assert_eq!(
+                write_document(&decoded, version),
+                write_document(&canonical, version)
+            );
+            assert_eq!(
+                export
+                    .names
+                    .name(context.index.configuration_uuid.as_deref().unwrap()),
+                Some("Configuration")
+            );
+        }
+    }
+
+    #[test]
+    fn functional_option_compiles_only_the_declared_root_reference_alias() {
+        for (version, declared_name) in [("2.20", "Конфигурация"), ("2.21", "Configuration")]
+        {
+            let mut context = functional_option_root_context(version, declared_name);
+            let reference = format!("Configuration.{declared_name}");
+            let legacy =
+                compile_root_option(&functional_option_root_element("Configuration"), &context)
+                    .unwrap();
+            let canonical =
+                compile_root_option(&functional_option_root_element(&reference), &context).unwrap();
+            assert_eq!(canonical, legacy);
+            assert!(
+                compile_root_option(
+                    &functional_option_root_element("Configuration.OtherRoot"),
+                    &context
+                )
+                .is_err()
+            );
+            assert_eq!(
+                context.index.uuid_of("Configuration"),
+                context.index.configuration_uuid.as_deref()
+            );
+            assert_eq!(
+                context.index.uuid_of(&reference),
+                None,
+                "typed reference alias must not become a general index key"
+            );
+            context.index.children.insert(
+                reference.clone(),
+                "44444444-4444-4444-8444-444444444444".into(),
+            );
+            assert!(
+                compile_root_option(&functional_option_root_element(&reference), &context).is_err(),
+                "ambiguous alias must be refused"
+            );
+        }
     }
 }

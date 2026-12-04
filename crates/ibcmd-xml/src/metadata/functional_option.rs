@@ -11,6 +11,7 @@ use ibcmd_core::diagnostic::ObjectPath;
 use ibcmd_core::family::FamilyId;
 use ibcmd_core::model::CanonicalObject;
 use ibcmd_core::value::{CanonicalText, CanonicalValue};
+use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as ConfigurationLayout;
 
 use super::common::{
     MD_NAMESPACE, MetadataDecodeError, MetadataEnvelope, ResolvedNamespaces, XR_NAMESPACE,
@@ -25,9 +26,181 @@ use super::language::{
 use super::registry::{
     MetadataEncodeError, MetadataFamilyCodec, MetadataRegistry, MetadataRegistryError,
 };
-use crate::{AttributeKind, LexicalPolicy, XmlDocument, XmlElement, XmlNode, XmlWriter};
+use crate::{AttributeKind, LexicalPolicy, XmlDocument, XmlElement, XmlNode, XmlReader, XmlWriter};
 
 const FAMILY: &str = "FunctionalOption";
+
+/// The declared configuration identity bound by the source verifier's
+/// captured Configuration.xml. This is not a guessed global root name.
+#[derive(Debug, Clone)]
+pub struct ConfigurationReferenceContext {
+    qualified: String,
+    version: String,
+}
+
+fn unique_named_child<'a>(
+    parent: &'a XmlElement,
+    name: &str,
+    namespace: &str,
+    uris: &ResolvedNamespaces,
+) -> Option<&'a XmlElement> {
+    let mut children = parent.children().iter().filter_map(|node| match node {
+        XmlNode::Element(child) if child.name().local() == name => Some(child),
+        _ => None,
+    });
+    let child = children.next()?;
+    (children.next().is_none() && uri_of(child, uris) == Some(namespace)).then_some(child)
+}
+
+fn exact_text(element: &XmlElement) -> Option<&str> {
+    require_attributes(element, &[]).ok()?;
+    match element.children() {
+        [XmlNode::Text(text)] => Some(text.value()),
+        _ => None,
+    }
+}
+
+fn replace_child(parent: &XmlElement, child: &XmlElement, replacement: XmlElement) -> XmlElement {
+    parent.with_children(
+        parent
+            .children()
+            .iter()
+            .map(|node| match node {
+                XmlNode::Element(candidate) if std::ptr::eq(candidate, child) => {
+                    XmlNode::Element(replacement.clone())
+                }
+                _ => node.clone(),
+            })
+            .collect(),
+    )
+}
+
+/// Read a single declared root name from a canonical 2.20/2.21 metadata
+/// document. The caller must bind these bytes to its immutable source census.
+pub fn configuration_reference_context(source: &[u8]) -> Option<ConfigurationReferenceContext> {
+    let document = XmlReader::from_slice(source).ok()?;
+    let metadata = document.root();
+    let uris = resolve_namespaces(metadata).ok()?;
+    if !typed(metadata, "MetaDataObject", Some(MD_NAMESPACE), &uris)
+        || metadata
+            .children()
+            .iter()
+            .filter(|node| matches!(node, XmlNode::Element(_)))
+            .count()
+            != 1
+    {
+        return None;
+    }
+    let version = root_version(metadata).ok()?;
+    if !matches!(version, "2.20" | "2.21") {
+        return None;
+    }
+    let configuration =
+        unique_named_child(metadata, ConfigurationLayout::KIND, MD_NAMESPACE, &uris)?;
+    let mut ids =
+        configuration
+            .attributes()
+            .iter()
+            .filter_map(|attribute| match attribute.kind() {
+                AttributeKind::Ordinary(name)
+                    if name.prefix().is_none() && name.local() == "uuid" =>
+                {
+                    Some(attribute.value())
+                }
+                _ => None,
+            });
+    let uuid = ids.next()?;
+    ibcmd_core::identity::ObjectUuid::parse(&uuid.to_ascii_lowercase()).ok()?;
+    if ids.next().is_some() {
+        return None;
+    }
+    let properties = unique_named_child(configuration, "Properties", MD_NAMESPACE, &uris)?;
+    let name = exact_text(unique_named_child(properties, "Name", MD_NAMESPACE, &uris)?)?;
+    if name.is_empty() || name.trim() != name {
+        return None;
+    }
+    Some(ConfigurationReferenceContext {
+        qualified: format!("{}{name}", ConfigurationLayout::READABLE_REFERENCE_PREFIX),
+        version: version.into(),
+    })
+}
+
+/// Native import spells the legacy bare FunctionalOption Content root
+/// reference with its actual declared name. Normalize only the expected
+/// source descriptor, never a different object, namespace or alias.
+pub fn normalize_functional_option_root_reference(
+    relative: &str,
+    source: &[u8],
+    context: &ConfigurationReferenceContext,
+) -> Option<Vec<u8>> {
+    let segments = relative.split('/').collect::<Vec<_>>();
+    let [collection, file] = segments.as_slice() else {
+        return None;
+    };
+    let (name, extension) = file.rsplit_once('.')?;
+    if !collection.eq_ignore_ascii_case("FunctionalOptions")
+        || !extension.eq_ignore_ascii_case("xml")
+        || name.is_empty()
+    {
+        return None;
+    }
+    let document = XmlReader::from_slice(source).ok()?;
+    let metadata = document.root();
+    let uris = resolve_namespaces(metadata).ok()?;
+    if !typed(metadata, "MetaDataObject", Some(MD_NAMESPACE), &uris)
+        || root_version(metadata).ok()? != context.version
+    {
+        return None;
+    }
+    let projection = project(&document).ok()?;
+    if !projection
+        .content
+        .iter()
+        .any(|reference| reference == ConfigurationLayout::KIND)
+        || projection.content.contains(&context.qualified)
+    {
+        return None;
+    }
+    let object = unique_named_child(metadata, FAMILY, MD_NAMESPACE, &uris)?;
+    let properties = unique_named_child(object, "Properties", MD_NAMESPACE, &uris)?;
+    if exact_text(unique_named_child(properties, "Name", MD_NAMESPACE, &uris)?)? != name {
+        return None;
+    }
+    let content = unique_named_child(properties, "Content", MD_NAMESPACE, &uris)?;
+    if content.children().iter().any(|node| {
+        !matches!(node, XmlNode::Element(_))
+            && !matches!(node, XmlNode::Text(text) if text.value().trim().is_empty())
+    }) {
+        return None;
+    }
+    let mut matching = content.children().iter().filter_map(|node| match node {
+        XmlNode::Element(item)
+            if typed(item, "Object", Some(XR_NAMESPACE), &uris)
+                && exact_text(item) == Some(ConfigurationLayout::KIND) =>
+        {
+            Some(item)
+        }
+        _ => None,
+    });
+    let bare = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+    let rewritten = replace_child(
+        content,
+        bare,
+        bare.with_children(vec![XmlNode::text(context.qualified.clone())]),
+    );
+    let rewritten = replace_child(properties, content, rewritten);
+    let rewritten = replace_child(object, properties, rewritten);
+    let rewritten = replace_child(metadata, object, rewritten);
+    XmlWriter::to_vec_with_policy(
+        &document.with_root(rewritten),
+        LexicalPolicy::Preserve,
+        ibcmd_core::source_policy::SourceOperationPolicy::Source,
+    )
+    .ok()
+}
 
 /// Registers the exact `FunctionalOption` codec.
 pub fn register_functional_option_codec(
@@ -403,6 +576,81 @@ mod tests {
 
     fn profile(version: &str) -> ProfileId {
         ProfileId::parse(&format!("xml-{version}")).unwrap()
+    }
+
+    #[test]
+    fn legacy_root_reference_normalization_preserves_other_xml_and_requires_exact_context() {
+        const PATH: &str = "FunctionalOptions/UseFeature.xml";
+        for (version, name) in [("2.20", "Конфигурация"), ("2.21", "Configuration")] {
+            let root = format!(
+                r#"<MetaDataObject xmlns="{MD_NAMESPACE}" version="{version}"><Configuration uuid="{UUID}"><Properties><Name>{name}</Name></Properties></Configuration></MetaDataObject>"#
+            );
+            let context = configuration_reference_context(root.as_bytes()).unwrap();
+            let source = String::from_utf8(fixture(version, "")).unwrap().replace(
+                "<xr:Object>Catalog.Products</xr:Object>",
+                "<xr:Object>Configuration</xr:Object><xr:Object>Catalog.Products</xr:Object>",
+            );
+            let expected = source.replace(
+                "<xr:Object>Configuration</xr:Object>",
+                &format!("<xr:Object>Configuration.{name}</xr:Object>"),
+            );
+            assert_eq!(
+                normalize_functional_option_root_reference(PATH, source.as_bytes(), &context)
+                    .unwrap(),
+                expected.as_bytes()
+            );
+            assert!(
+                normalize_functional_option_root_reference(PATH, expected.as_bytes(), &context)
+                    .is_none()
+            );
+            for invalid in [
+                source.replace("<xr:Object>Configuration</xr:Object>", "<xr:Object>Configuration.Other</xr:Object>"),
+                source.replace("<xr:Object>Configuration</xr:Object>", "<bad:Object xmlns:bad=\"urn:foreign\">Configuration</bad:Object>"),
+                source.replace("<xr:Object>Configuration</xr:Object>", "<xr:Object flag=\"1\">Configuration</xr:Object>"),
+                source.replace("<xr:Object>Configuration</xr:Object>", "<xr:Object>Configuration<x/></xr:Object>"),
+                source.replace("<xr:Object>Configuration</xr:Object>", &format!("<xr:Object>Configuration</xr:Object><xr:Object>Configuration.{name}</xr:Object>")),
+                source.replace("<xr:Object>Configuration</xr:Object>", "stray<xr:Object>Configuration</xr:Object>"),
+            ] {
+                assert!(normalize_functional_option_root_reference(PATH, invalid.as_bytes(), &context).is_none());
+            }
+            assert!(
+                normalize_functional_option_root_reference(
+                    "CommonTemplates/UseFeature.xml",
+                    source.as_bytes(),
+                    &context
+                )
+                .is_none()
+            );
+            assert!(
+                normalize_functional_option_root_reference(
+                    "FunctionalOptions/Other.xml",
+                    source.as_bytes(),
+                    &context
+                )
+                .is_none()
+            );
+            assert!(
+                configuration_reference_context(
+                    root.replace(MD_NAMESPACE, "urn:foreign").as_bytes()
+                )
+                .is_none()
+            );
+            assert!(
+                configuration_reference_context(
+                    root.replace("</Name>", "</Name><Name>Other</Name>")
+                        .as_bytes()
+                )
+                .is_none()
+            );
+            let wrong_version = if version == "2.20" { "2.21" } else { "2.20" };
+            let other_context =
+                configuration_reference_context(root.replace(version, wrong_version).as_bytes())
+                    .unwrap();
+            assert!(
+                normalize_functional_option_root_reference(PATH, source.as_bytes(), &other_context)
+                    .is_none()
+            );
+        }
     }
 
     #[test]

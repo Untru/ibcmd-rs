@@ -481,6 +481,8 @@ struct TreeComparer {
     tree: OnceLock<std::result::Result<HashMap<String, TreeFile>, String>>,
     pending: Mutex<Option<JoinHandle<std::result::Result<HashMap<String, TreeFile>, String>>>>,
     dcs_import_context: OnceLock<Option<ibcmd_xml::dcs_parameters::ImportSourceContext>>,
+    configuration_reference_context:
+        OnceLock<Option<ibcmd_xml::metadata::ConfigurationReferenceContext>>,
     outcome: Mutex<Outcome>,
 }
 
@@ -515,6 +517,7 @@ impl TreeComparer {
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
             dcs_import_context: OnceLock::new(),
+            configuration_reference_context: OnceLock::new(),
             outcome: Mutex::new(Outcome::default()),
         }
     }
@@ -544,6 +547,7 @@ impl TreeComparer {
             tree: OnceLock::new(),
             pending: Mutex::new(Some(handle)),
             dcs_import_context: OnceLock::new(),
+            configuration_reference_context: OnceLock::new(),
             outcome: Mutex::new(Outcome::default()),
         }
     }
@@ -601,9 +605,38 @@ impl TreeComparer {
     }
 
     fn native_expected(&self, relative: &str, source: &[u8]) -> Option<Vec<u8>> {
-        self.native_dcs_expected(relative, source).or_else(|| {
-            ibcmd_xml::external_data_source_import::normalize_eds_child_import(relative, source)
-        })
+        self.native_dcs_expected(relative, source)
+            .or_else(|| {
+                ibcmd_xml::external_data_source_import::normalize_eds_child_import(relative, source)
+            })
+            .or_else(|| self.native_functional_option_expected(relative, source))
+    }
+
+    fn native_functional_option_expected(&self, relative: &str, source: &[u8]) -> Option<Vec<u8>> {
+        if !relative
+            .split('/')
+            .next()?
+            .eq_ignore_ascii_case("FunctionalOptions")
+        {
+            return None;
+        }
+        let context = self
+            .configuration_reference_context
+            .get_or_init(|| {
+                let hash = self
+                    .tree()
+                    .ok()?
+                    .get("Configuration.xml")?
+                    .sha256
+                    .as_ref()?;
+                let bytes = fs::read(self.tree_root.join("Configuration.xml")).ok()?;
+                if sha256_hex(&bytes) != *hash {
+                    return None;
+                }
+                ibcmd_xml::metadata::configuration_reference_context(&bytes)
+            })
+            .as_ref()?;
+        ibcmd_xml::metadata::normalize_functional_option_root_reference(relative, source, context)
     }
 
     /// The path of a produced file relative to the output root, `/`-separated.
@@ -1541,6 +1574,53 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn functional_option_legacy_root_reference_requires_exact_hashed_configuration_name() {
+        const PATH: &str = "FunctionalOptions/CovRootReference.xml";
+        for (dialect, name) in [("2.20", "Конфигурация"), ("2.21", "Configuration")] {
+            let configuration = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{dialect}"><Configuration uuid="11111111-1111-4111-8111-111111111111"><Properties><Name>{name}</Name></Properties></Configuration></MetaDataObject>"#
+            );
+            let source = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="{dialect}"><FunctionalOption uuid="22222222-2222-4222-8222-222222222222"><Properties><Name>CovRootReference</Name><Synonym/><Comment/><Location>Constant.CovFlag</Location><PrivilegedGetMode>true</PrivilegedGetMode><Content><xr:Object>Configuration</xr:Object><xr:Object>Constant.CovFlag</xr:Object></Content></Properties></FunctionalOption></MetaDataObject>"#
+            );
+            let canonical = source.replace(
+                "<xr:Object>Configuration</xr:Object>",
+                &format!("<xr:Object>Configuration.{name}</xr:Object>"),
+            );
+            assert!(compare_content(PATH, canonical.as_bytes(), source.as_bytes()).is_some());
+            let all = [
+                ("Configuration.xml", configuration.as_bytes()),
+                (PATH, source.as_bytes()),
+            ];
+            let (verified, _root) = comparer(&all, &[]);
+            produce(&verified, "Configuration.xml", configuration.as_bytes());
+            produce(&verified, PATH, canonical.as_bytes());
+            assert!(verified.finish().unwrap().differences.is_empty());
+            for bad in [
+                source.clone(),
+                canonical.replace(&format!("Configuration.{name}"), "Configuration.WrongRoot"),
+            ] {
+                let (refused, _root) = comparer(&all, &[]);
+                produce(&refused, "Configuration.xml", configuration.as_bytes());
+                produce(&refused, PATH, bad.as_bytes());
+                assert_eq!(refused.finish().unwrap().differences.len(), 1);
+            }
+            let (unbound, _root) = comparer(&[(PATH, source.as_bytes())], &[]);
+            produce(&unbound, PATH, canonical.as_bytes());
+            assert_eq!(unbound.finish().unwrap().differences.len(), 1);
+            let (drifted, scratch) = comparer(&all, &[]);
+            produce(&drifted, "Configuration.xml", configuration.as_bytes());
+            fs::write(
+                scratch.join("Configuration.xml"),
+                configuration.replace(&format!("<Name>{name}</Name>"), "<Name>WrongRoot</Name>"),
+            )
+            .unwrap();
+            produce(&drifted, PATH, canonical.as_bytes());
+            assert_eq!(drifted.finish().unwrap().differences.len(), 1);
+        }
     }
 
     #[test]

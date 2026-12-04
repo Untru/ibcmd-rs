@@ -26,6 +26,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as ConfigurationLayout;
 
 use super::brace::{Brace, NIL_UUID, parse_row};
 use super::index::ConfigIndex;
@@ -38,6 +39,9 @@ pub struct NameIndex {
     /// Objects and child objects: uuid -> full name (`Catalog.X`,
     /// `Catalog.X.Form.F`, `Catalog.X.TabularSection.T.Attribute.A`).
     names: HashMap<String, String>,
+    /// Root-only readable metadata reference (uuid, qualified name). The
+    /// ordinary name index keeps its stable `Configuration` key.
+    root_reference: Option<(String, String)>,
     /// Generated types: type id -> name (`CatalogRef.X`, `DefinedType.Y`).
     types: HashMap<String, String>,
     /// Generated types of a defined type whose members include a string
@@ -179,6 +183,16 @@ impl NameIndex {
         }
         Self {
             names,
+            root_reference: index.configuration_entry().map(|entry| {
+                (
+                    entry.uuid.clone(),
+                    format!(
+                        "{}{}",
+                        ConfigurationLayout::READABLE_REFERENCE_PREFIX,
+                        entry.name
+                    ),
+                )
+            }),
             types,
             string_types: HashSet::new(),
             predefined: HashMap::new(),
@@ -193,6 +207,16 @@ impl NameIndex {
     /// Full name of an object or child object.
     pub fn name(&self, uuid: &str) -> Option<&str> {
         self.names.get(uuid).map(String::as_str)
+    }
+
+    /// Canonical spelling of a typed metadata-object reference, not an
+    /// owned-object path or general name-index lookup.
+    pub(crate) fn metadata_reference_name(&self, uuid: &str) -> Option<&str> {
+        self.root_reference
+            .as_ref()
+            .filter(|(root, _)| root == uuid && self.name(uuid) == Some(ConfigurationLayout::KIND))
+            .map(|(_, name)| name.as_str())
+            .or_else(|| self.name(uuid))
     }
 
     /// Name of a generated type (`CatalogRef.X`) by its type id.
@@ -244,6 +268,14 @@ impl NameIndex {
     pub fn add(&mut self, names: &ObjectNames) {
         self.names
             .insert(names.uuid.clone(), names.full_name.clone());
+        if names.full_name == ConfigurationLayout::KIND
+            && let Some(reference) = &names.root_reference_name
+            && reference
+                .strip_prefix(ConfigurationLayout::READABLE_REFERENCE_PREFIX)
+                .is_some_and(|name| !name.is_empty())
+        {
+            self.root_reference = Some((names.uuid.clone(), reference.clone()));
+        }
         for (full_name, uuid) in &names.children {
             self.names
                 .entry(uuid.clone())
@@ -279,6 +311,15 @@ impl NameIndex {
             anyhow::ensure!(
                 seen.insert(name.to_lowercase(), id).is_none(),
                 "ambiguous logical metadata name {name}"
+            );
+        }
+        if let Some((id, reference)) = &self.root_reference {
+            anyhow::ensure!(
+                self.name(id) == Some(ConfigurationLayout::KIND)
+                    && seen
+                        .get(&reference.to_lowercase())
+                        .is_none_or(|other| *other == id),
+                "ambiguous logical metadata name {reference}"
             );
         }
         Ok(())
@@ -360,6 +401,9 @@ pub struct GeneratedTypeName {
 pub struct ObjectNames {
     pub uuid: String,
     pub full_name: String,
+    /// Only the Configuration row contributes its qualified readable
+    /// metadata-reference alias; `full_name` still uses `Configuration`.
+    pub root_reference_name: Option<String>,
     /// Child objects inside the row (attributes, tabular sections and their
     /// attributes, commands, enum values...): (full name, uuid).
     pub children: Vec<(String, String)>,
@@ -542,6 +586,7 @@ pub fn owned_object_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
                 names::own_header(row).ok_or_else(|| anyhow!("no header in the {kind} row"))?;
             Ok(ObjectNames {
                 type_definition: None,
+                root_reference_name: None,
                 full_name: format!("{owner}.{kind}.{}", head.1),
                 uuid: head.0,
                 children: Vec::new(),

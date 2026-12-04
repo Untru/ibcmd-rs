@@ -63,6 +63,10 @@ pub use external_source_graph::{
     ExternalSourceDescriptor, external_source_descriptor_graph, external_source_descriptor_kind,
 };
 pub use functional_option::register_functional_option_codec;
+pub use functional_option::{
+    ConfigurationReferenceContext, configuration_reference_context,
+    normalize_functional_option_root_reference,
+};
 pub use functional_options_parameter::register_functional_options_parameter_codec;
 pub use hierarchical_objects::{
     register_business_process_codec, register_exchange_plan_codec, register_subsystem_codec,

@@ -554,7 +554,7 @@ pub(crate) fn metadata_ref_text(node: &Brace, names: &NameIndex) -> Result<Strin
     }
     let uuid = atom(item(list(item(fields, 2)?)?, 1)?)?;
     Ok(names
-        .name(uuid)
+        .metadata_reference_name(uuid)
         .map(str::to_string)
         .unwrap_or_else(|| uuid.to_string()))
 }
