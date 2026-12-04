@@ -149,6 +149,7 @@ pub fn plan_change(
     );
     let (mut verdict, lifecycle, changed_templates) =
         check_change_with_lifecycle(source, context.profile)?;
+    let enum_order = super::enum_order::prove(source, context.profile, &verdict)?;
     let mut display = super::display::admit(source, &verdict)?;
     let job_proof = super::scheduled_jobs::prove(source, context.profile, &verdict)?;
     let retained_jobs = job_proof.is_some();
@@ -163,7 +164,7 @@ pub fn plan_change(
     let retained_rights_body = super::root_registry::retained_role_body_hint(source)?;
     let retained_fo_content =
         super::root_registry::retained_functional_option_content_hint(source)?;
-    let optional_leaf = if !retained_jobs
+    let optional_leaf = if enum_order.is_none() && !retained_jobs
         && lifecycle.is_none()
         // The copy checker also classifies retained Style and CommonTemplate
         // bodies. An isolated root cohort has already bound their exact names;
@@ -217,7 +218,8 @@ pub fn plan_change(
         Some(proof)
     } else if let Some(leaf) = optional_leaf {
         Some(leaf.proof)
-    } else if display.is_none() && lifecycle.is_none() && !changed_templates {
+    } else if enum_order.is_none() && display.is_none() && lifecycle.is_none() && !changed_templates
+    {
         match super::root_registry::admit_retained_leaves(source, context.profile, &mut verdict)? {
             Some(proof) => Some(proof),
             None => super::root_registry::admit_registry_membership(
@@ -229,7 +231,8 @@ pub fn plan_change(
     } else {
         None
     };
-    let owned_templates = if lifecycle.is_none() && registry_leaf.is_none() {
+    let owned_templates = if enum_order.is_none() && lifecycle.is_none() && registry_leaf.is_none()
+    {
         super::owned_templates::admit_owned_templates(
             source,
             context.profile,
@@ -242,7 +245,10 @@ pub fn plan_change(
     if owned_templates.is_some() {
         display = None;
     }
-    let owned_forms = if lifecycle.is_none() && registry_leaf.is_none() && owned_templates.is_none()
+    let owned_forms = if enum_order.is_none()
+        && lifecycle.is_none()
+        && registry_leaf.is_none()
+        && owned_templates.is_none()
     {
         super::owned_forms::admit_owned_forms(source, context.profile, &mut verdict)?
     } else {
@@ -379,7 +385,28 @@ pub fn plan_change(
     } else {
         Vec::new()
     };
+    if enum_order.is_some() {
+        ensure!(
+            lifecycle.is_none()
+                && !changed_templates
+                && display.is_none()
+                && !retained_jobs
+                && registry_leaf.is_none()
+                && owned_templates.is_none()
+                && owned_forms.is_none()
+                && context.configuration_registration_absent == Some(true),
+            "Enum value order requires an isolated ordinary publication without configuration registrations"
+        );
+        context
+            .structural_facts
+            .as_ref()
+            .context("Enum value order requires genuine locked backend facts")?
+            .require_enum_order_scope(source, &context.publication_binding)?;
+        verdict.reasons.clear();
+        verdict.needs_restructuring = false;
+    }
     let needs_structural = display.is_none()
+        && enum_order.is_none()
         && registry_leaf.is_none()
         && owned_templates.is_none()
         && owned_forms.is_none();
@@ -467,6 +494,7 @@ pub fn plan_change(
         );
         ensure!(
             display.is_some()
+                || enum_order.is_some()
                 || registry_leaf.is_some()
                 || owned_templates.is_some()
                 || owned_forms.is_some(),
@@ -540,6 +568,17 @@ pub fn plan_change(
     super::eds_files::publish(&mut output.files, eds.files, now)?;
     for service in eds.params {
         super::structural::replace(&mut output.params, &service.name, &service.bytes, true, now)?;
+    }
+    if let Some(proof) = &enum_order {
+        for service in &proof.params {
+            super::structural::replace(
+                &mut output.params,
+                &service.name,
+                &service.bytes,
+                true,
+                now,
+            )?;
+        }
     }
     let mut warnings = Vec::new();
     let files = Rows::new(&source.files);
@@ -647,6 +686,7 @@ pub fn plan_change(
         structural,
         scheduled_jobs,
         registration,
+        enum_order: enum_order.map(|proof| proof.tables).unwrap_or_default(),
     })
 }
 
@@ -691,7 +731,7 @@ fn plan_stopped_help(
         existing_initial_rows:Vec::new(),preserved_platform_state:vec!["application and extension records"],
         generation,context:Some(context.publication_binding.clone()),
         warnings:vec!["typed owner Help generation publication uses the backend's exclusive storage lock; connected platform-session behavior is not claimed".into()],
-        structural:None,scheduled_jobs:Vec::new(),registration:None,
+        structural:None,scheduled_jobs:Vec::new(),registration:None,enum_order:Vec::new(),
     })
 }
 

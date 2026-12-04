@@ -12,6 +12,7 @@ mod change;
 pub(crate) mod display;
 pub(crate) mod dynamic_help;
 pub(crate) mod eds_files;
+mod enum_order;
 pub(crate) mod help_props;
 pub(crate) mod help_search;
 pub(crate) mod owned_forms;
@@ -79,6 +80,7 @@ pub struct PublicationPlan {
     structural: Option<crate::restructure::plan::Plan>,
     scheduled_jobs: Vec<scheduled_jobs::Transition>,
     registration: Option<registrations::Transition>,
+    enum_order: Vec<bootstrap::EnumOrderTransition>,
 }
 
 impl PublicationPlan {
@@ -135,9 +137,13 @@ impl PublicationPlan {
         self.registration.as_ref()
     }
 
+    pub(crate) fn enum_order_transitions(&self) -> &[bootstrap::EnumOrderTransition] {
+        &self.enum_order
+    }
+
     pub fn require_no_structural_operations(&self) -> Result<()> {
         ensure!(
-            self.structural.is_none(),
+            self.structural.is_none() && self.enum_order.is_empty(),
             "backend has not consumed the complete structural publication plan"
         );
         Ok(())
@@ -268,6 +274,7 @@ pub fn plan_first(
         structural: None,
         scheduled_jobs: Vec::new(),
         registration: None,
+        enum_order: Vec::new(),
     })
 }
 

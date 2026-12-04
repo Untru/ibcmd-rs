@@ -115,7 +115,7 @@ fn value_type_line(reference: &str, name: &str) -> String {
     )
 }
 
-fn enumeration_block(definition: &InitialEnumeration<'_>) -> Result<String> {
+pub(crate) fn enumeration_block(definition: &InitialEnumeration<'_>) -> Result<String> {
     use ibcmd_1c_text::escape_xml_character_data;
 
     ensure!(

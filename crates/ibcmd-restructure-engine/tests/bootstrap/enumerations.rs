@@ -289,6 +289,99 @@ fn changed_value(
 }
 
 #[test]
+fn existing_enum_reorder_matches_independent_initial_projections() {
+    use ibcmd_restructure::service_cache::rows;
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        ExistingEnumOrderInput, project_existing_enum_order,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for mixed in [false, true] {
+            let before = generated(profile, mixed);
+            let mut after = before.clone();
+            changed_value(&mut after, |fields| fields[2..].rotate_left(1));
+            let opts = BootstrapOptions {
+                profile,
+                ..options()
+            };
+            let initial = plan(&before, &opts).unwrap();
+            let reordered = plan(&after, &opts).unwrap();
+            assert_eq!(initial.schema, reordered.schema);
+            assert_eq!(initial.names, reordered.names);
+            let params = initial
+                .params
+                .iter()
+                .map(|r| (r.name.clone(), r.bytes.clone()))
+                .collect::<BTreeMap<_, _>>();
+            let input = ExistingEnumOrderInput {
+                before: &before.staged_rows,
+                effective: &after.staged_rows,
+                params: &params,
+                schema: &initial.schema,
+                profile,
+            };
+            let projection = project_existing_enum_order(&input).unwrap();
+            assert_eq!(projection.tables.len(), 1);
+            let transition = &projection.tables[0];
+            assert_eq!(
+                transition.before,
+                *initial
+                    .initial_rows
+                    .iter()
+                    .find(|g| g.table() == transition.before.table())
+                    .unwrap()
+            );
+            assert_eq!(
+                transition.after,
+                *reordered
+                    .initial_rows
+                    .iter()
+                    .find(|g| g.table() == transition.after.table())
+                    .unwrap()
+            );
+            assert_eq!(projection.params.len(), 2);
+            for name in [rows::REGISTRY, rows::XDTO] {
+                let projected = projection.params.iter().find(|r| r.name == name).unwrap();
+                let expected = reordered.params.iter().find(|r| r.name == name).unwrap();
+                assert_eq!(
+                    inflate(&projected.bytes).unwrap(),
+                    inflate(&expected.bytes).unwrap(),
+                    "{profile:?} mixed={mixed}: {name}"
+                );
+                let mut stale = params.clone();
+                stale.insert(name.into(), expected.bytes.clone());
+                assert!(
+                    project_existing_enum_order(&ExistingEnumOrderInput {
+                        params: &stale,
+                        ..input
+                    })
+                    .is_err(),
+                    "stale {name}"
+                );
+            }
+            let next_params = reordered
+                .params
+                .iter()
+                .map(|r| (r.name.clone(), r.bytes.clone()))
+                .collect::<BTreeMap<_, _>>();
+            let inverse = project_existing_enum_order(&ExistingEnumOrderInput {
+                before: &after.staged_rows,
+                effective: &before.staged_rows,
+                params: &next_params,
+                ..input
+            })
+            .unwrap();
+            assert_eq!(inverse.tables[0].after, transition.before);
+            for service in inverse.params {
+                assert_eq!(
+                    inflate(&service.bytes).unwrap(),
+                    inflate(&params[&service.name]).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn initial_enum_values_preserve_native_non_identifier_names() {
     use ibcmd_restructure::{brace::Brace, service_cache::rows};
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {

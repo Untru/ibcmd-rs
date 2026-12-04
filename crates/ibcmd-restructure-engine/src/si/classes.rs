@@ -334,10 +334,36 @@ pub(crate) fn reorder_root_leaf_family(
     after: &[RootMember],
     family: &str,
 ) -> Result<Vec<u8>> {
+    reorder_scoped_leaf_family(text, root, root, before, after, family)
+}
+
+pub(crate) fn reorder_owned_leaf_family(
+    text: &[u8],
+    root: &str,
+    owner: &str,
+    before: &[RootMember],
+    after: &[RootMember],
+    family: &str,
+) -> Result<Vec<u8>> {
+    ensure!(
+        root != owner,
+        "owned leaf permutation requires a non-root owner"
+    );
+    reorder_scoped_leaf_family(text, root, owner, before, after, family)
+}
+
+fn reorder_scoped_leaf_family(
+    text: &[u8],
+    root: &str,
+    owner: &str,
+    before: &[RootMember],
+    after: &[RootMember],
+    family: &str,
+) -> Result<Vec<u8>> {
     let main = parse(text)?;
     ensure!(
         order(&main)? == (0..main.classes.len()).collect::<Vec<_>>()
-            && root_members(&main, root)? == before,
+            && scoped_members(&main, root, owner)? == before,
         "registry does not match ordered active root membership"
     );
     let identity = |members: &[RootMember]| -> BTreeMap<String, String> {
@@ -395,7 +421,7 @@ pub(crate) fn reorder_root_leaf_family(
     let verified = parse(&result)?;
     ensure!(
         order(&verified)? == (0..verified.classes.len()).collect::<Vec<_>>()
-            && root_members(&verified, root)? == after,
+            && scoped_members(&verified, root, owner)? == after,
         "root leaf permutation did not round-trip"
     );
     Ok(result)

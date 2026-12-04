@@ -251,6 +251,10 @@ fn attempt(
     let source = repair::planning_source(transaction.snapshot(), &preparation);
     plan.require_source(source)?;
     plan.require_context_binding(&context.binding(source)?)?;
+    ensure!(
+        plan.enum_order_transitions().is_empty(),
+        "PostgreSQL Enum order requires its separate locked ordinal-row execution and recovery plan"
+    );
     if let Some((_, pending)) = &preparation {
         pending.require_plan(&plan)?;
     }

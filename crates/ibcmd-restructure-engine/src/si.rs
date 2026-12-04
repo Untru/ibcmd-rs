@@ -35,7 +35,9 @@ pub use classes::{
     RootLeafAddition, RootMember, edit_owned_leaf_headers, edit_root_leaf_headers,
     transition_owned_leaves, transition_root_leaves,
 };
-pub(crate) use classes::{append_classes, canonical_classes, reorder_root_leaf_family};
+pub(crate) use classes::{
+    append_classes, canonical_classes, reorder_owned_leaf_family, reorder_root_leaf_family,
+};
 pub(crate) use classes::{edit_owned_leaf_headers_with_flags, edit_root_leaf_headers_with_flags};
 
 /// One record of the object list, with the byte span it occupies.

@@ -19,6 +19,7 @@ mod document_journals;
 mod enumerations;
 mod exchange_plans;
 pub use exchange_plans::{RegistrationOwner, retained_registration_owners};
+mod existing_enum_order;
 mod existing_owned_forms;
 mod existing_owned_templates;
 mod existing_root_registry;
@@ -58,6 +59,10 @@ mod subsystems;
 mod type_dependencies;
 mod websocket_clients;
 
+pub use existing_enum_order::{
+    EnumOrderTransition, ExistingEnumOrderInput, ExistingEnumOrderProjection,
+    project_existing_enum_order,
+};
 pub use existing_owned_forms::{
     ExistingOwnedFormsInput, ExistingOwnedFormsProjection, owned_form_body_suffix,
     owned_form_members, owned_form_owner_supported, owned_form_reference_changed,

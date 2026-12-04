@@ -1,0 +1,374 @@
+//! Retained enumeration order and generated relation preimages. No backend I/O.
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_metadata_model::metadata_model::export::names::root_class_kinds;
+use ibcmd_restructure::{
+    brace::Brace,
+    configuration_service::inflate_complete_row,
+    descriptor::{Coll, owner_collections},
+    initial::{InitialTableRows, enumeration},
+    names::DbNames,
+    schema::DbSchema,
+    service_cache::{DB_NAMES, ENUM_KIND, FORM_KIND, TEMPLATE_KIND, configuration_rows, rows},
+};
+use uuid::Uuid;
+
+use super::{
+    BootstrapProfile, ServiceRow,
+    closed_descriptors::Graph,
+    enumerations::{Enumeration, decode_verified},
+    normalized, owned_form_root_footer_refresh,
+};
+use crate::{
+    restructure::{
+        caches::{
+            facts::ObjectFacts,
+            xdto_types::{InitialEnumeration, XdtoModel, enumeration_block},
+        },
+        names::deflate,
+    },
+    si::{self, RootMember},
+};
+
+#[derive(Clone, Copy)]
+pub struct ExistingEnumOrderInput<'a> {
+    pub before: &'a BTreeMap<String, Vec<u8>>,
+    pub effective: &'a BTreeMap<String, Vec<u8>>,
+    pub params: &'a BTreeMap<String, Vec<u8>>,
+    pub schema: &'a DbSchema,
+    pub profile: BootstrapProfile,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumOrderTransition {
+    pub owner: String,
+    pub before: InitialTableRows,
+    pub after: InitialTableRows,
+}
+
+#[derive(Debug)]
+pub struct ExistingEnumOrderProjection {
+    pub tables: Vec<EnumOrderTransition>,
+    pub params: Vec<ServiceRow>,
+}
+
+fn decode(
+    graph: &Graph,
+    stored: &BTreeMap<String, &Vec<u8>>,
+    owner: &str,
+) -> Result<(Brace, Enumeration)> {
+    let tree = graph.exact_descriptor(stored, ENUM_KIND, owner)?;
+    let count = |kind| {
+        graph
+            .owned_descriptors
+            .iter()
+            .filter(|node| node.owner == owner && node.kind == kind)
+            .count()
+    };
+    let facts = ObjectFacts::parse(ENUM_KIND, &tree)?;
+    ensure!(facts.uuid == owner, "retained Enum owner identity differs");
+    let model = decode_verified(
+        &tree,
+        facts,
+        &graph.export,
+        count(TEMPLATE_KIND),
+        count(FORM_KIND),
+    )?;
+    Ok((tree, model))
+}
+
+fn value_members<'a>(tree: &'a Brace, model: &Enumeration) -> Result<BTreeMap<String, &'a Brace>> {
+    let collection = owner_collections(ENUM_KIND, tree)?
+        .into_iter()
+        .find(|(_, kind, _)| matches!(kind, Coll::EnumValues));
+    let (class, _, members) = collection.context("EnumValues absent")?;
+    ensure!(
+        class == model.class && members.len() == model.values.len(),
+        "EnumValues decoded/raw census differs"
+    );
+    let mut result = BTreeMap::new();
+    for (member, header) in members.iter().zip(&model.values) {
+        let id = Uuid::parse_str(&header.uuid)?;
+        ensure!(
+            !id.is_nil() && result.insert(id.to_string(), member).is_none(),
+            "nil or duplicate EnumValue identity"
+        );
+    }
+    Ok(result)
+}
+
+fn require_permutation(
+    before: &Brace,
+    after: &Brace,
+    old: &Enumeration,
+    new: &Enumeration,
+) -> Result<()> {
+    ensure!(
+        old.class == new.class && old.facts.uuid == new.facts.uuid,
+        "retained Enum class or owner differs"
+    );
+    ensure!(
+        value_members(before, old)? == value_members(after, new)?,
+        "Enum permutation changes value membership or metadata"
+    );
+    let previous = before.as_list().context("invalid old Enum")?;
+    let next = after.as_list().context("invalid new Enum")?;
+    let class = |item: &Brace| {
+        item.as_list()
+            .and_then(|fields| fields.first())
+            .and_then(Brace::as_atom)
+            .is_some_and(|name| name == old.class)
+    };
+    ensure!(
+        previous.len() == next.len()
+            && previous
+                .iter()
+                .zip(next)
+                .all(|(a, b)| (class(a) && class(b)) || a == b),
+        "Enum permutation changes a non-value descriptor token"
+    );
+    ensure!(
+        old.values
+            .iter()
+            .map(|h| &h.uuid)
+            .ne(new.values.iter().map(|h| &h.uuid)),
+        "Enum value order is unchanged"
+    );
+    Ok(())
+}
+
+fn relation(
+    input: &ExistingEnumOrderInput<'_>,
+    names: &DbNames,
+    owner: &str,
+    model: &Enumeration,
+) -> Result<InitialTableRows> {
+    let allocations = names
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == ENUM_KIND && entry.uuid.eq_ignore_ascii_case(owner))
+        .collect::<Vec<_>>();
+    let [allocation] = allocations.as_slice() else {
+        anyhow::bail!("retained Enum has missing or ambiguous DBNames allocation")
+    };
+    let number = allocation.number;
+    ensure!(
+        number > 0
+            && number <= names.max
+            && names
+                .numbers_of(ENUM_KIND)
+                .filter(|value| *value == number)
+                .count()
+                == 1,
+        "retained Enum physical allocation is ambiguous"
+    );
+    let values = model
+        .values
+        .iter()
+        .map(|h| Ok(*Uuid::parse_str(&h.uuid)?.as_bytes()))
+        .collect::<Result<Vec<_>>>()?;
+    let expected = enumeration(number, &values)?;
+    let logical = format!("{ENUM_KIND}{number}");
+    let positions = (0..input.schema.len())
+        .filter(|at| input.schema.name_at(*at).is_ok_and(|name| name == logical))
+        .collect::<Vec<_>>();
+    let [at] = positions.as_slice() else {
+        anyhow::bail!("retained Enum schema entry missing or ambiguous")
+    };
+    ensure!(
+        input.schema.tables()[*at] == expected.schema_entry,
+        "retained Enum schema differs from measured definition"
+    );
+    Ok(expected.records)
+}
+
+fn reorder_registry(
+    text: &[u8],
+    graph: &Graph,
+    old: &Enumeration,
+    new: &Enumeration,
+) -> Result<Vec<u8>> {
+    let main = si::parse(text)?;
+    let owner = &old.facts.uuid;
+    let root = &graph.facts.uuid;
+    let root_class = root_class_kinds()
+        .iter()
+        .find(|(_, kind)| *kind == ENUM_KIND)
+        .context("Enum root class missing")?
+        .0;
+    let mut classes = main.classes.clone();
+    let records = old.records(&mut classes, root, root_class)?;
+    ensure!(
+        classes == main.classes,
+        "retained Enum registry classes differ"
+    );
+    for expected in &records {
+        let at = main
+            .index_of(&expected.uuid)
+            .context("Enum or value missing from Registry")?;
+        let actual = &main.records[at];
+        ensure!(
+            &text[actual.start..actual.end] == expected.render(main.eol).as_bytes(),
+            "retained Enum registry record differs from declared metadata"
+        );
+    }
+    let index = main.index_of(owner).context("Enum owner missing")?;
+    let direct = main.records[index + 1..main.subtree_end(index)]
+        .iter()
+        .filter(|record| record.parent == *owner)
+        .map(|record| RootMember {
+            uuid: record.uuid.clone(),
+            class: main.classes[record.kind].clone(),
+        })
+        .collect::<Vec<_>>();
+    let values = direct
+        .iter()
+        .filter(|entry| entry.class == old.class)
+        .map(|entry| entry.uuid.as_str())
+        .collect::<Vec<_>>();
+    ensure!(
+        values
+            == old
+                .values
+                .iter()
+                .map(|h| h.uuid.as_str())
+                .collect::<Vec<_>>(),
+        "retained Enum registry order differs"
+    );
+    let others = direct
+        .iter()
+        .filter(|entry| entry.class != old.class)
+        .map(|entry| (entry.uuid.as_str(), entry.class.as_str()))
+        .collect::<BTreeSet<_>>();
+    let declared = graph
+        .owned_descriptors
+        .iter()
+        .filter(|node| node.owner == *owner)
+        .map(|node| (node.id.as_str(), node.class))
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        others == declared && direct.len() == values.len() + others.len(),
+        "retained Enum owned registry census differs"
+    );
+    let mut next = direct.clone();
+    let mut ids = new.values.iter();
+    for member in next.iter_mut().filter(|member| member.class == old.class) {
+        member.uuid = ids
+            .next()
+            .context("Enum value permutation census differs")?
+            .uuid
+            .clone();
+    }
+    ensure!(
+        ids.next().is_none(),
+        "Enum value permutation census differs"
+    );
+    si::reorder_owned_leaf_family(text, root, owner, &direct, &next, old.class)
+}
+
+pub fn project_existing_enum_order(
+    input: &ExistingEnumOrderInput<'_>,
+) -> Result<ExistingEnumOrderProjection> {
+    let before = normalized("active Enum", input.before)?;
+    let after = normalized("effective Enum", input.effective)?;
+    let old = Graph::bind(input.before, input.profile)?;
+    let new = Graph::bind(input.effective, input.profile)?;
+    ensure!(
+        old.facts.uuid == new.facts.uuid && old.facts.children == new.facts.children,
+        "Enum permutation changes root membership"
+    );
+    let root = &old.facts.uuid;
+    ensure!(
+        old.root == new.root || owned_form_root_footer_refresh(before[root], after[root])?,
+        "Enum permutation changes Configuration descriptor"
+    );
+    let control = [
+        configuration_rows::ROOT,
+        configuration_rows::VERSION,
+        configuration_rows::VERSIONS,
+        configuration_rows::DELETED,
+    ];
+    let enum_ids = old
+        .facts
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == ENUM_KIND)
+        .flat_map(|(_, ids)| ids.iter())
+        .collect::<BTreeSet<_>>();
+    let mut changed = Vec::new();
+    for name in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+        if control.contains(&name.as_str()) || name == root || before.get(name) == after.get(name) {
+            continue;
+        }
+        ensure!(
+            enum_ids.contains(name),
+            "Enum permutation changes unrelated row {name}"
+        );
+        changed.push(name.clone());
+    }
+    ensure!(!changed.is_empty(), "no retained Enum permutation found");
+    let params = normalized("Enum Params", input.params)?;
+    let names = DbNames::parse_row(
+        params
+            .get(&DB_NAMES.to_ascii_lowercase())
+            .context("Enum DBNames missing")?,
+    )?;
+    let mut registry = inflate_complete_row(
+        params
+            .get(rows::REGISTRY)
+            .context("Enum Registry missing")?,
+    )?;
+    let raw_xdto = inflate_complete_row(params.get(rows::XDTO).context("Enum XDTO missing")?)?;
+    let mut xdto = XdtoModel::parse(&raw_xdto)?;
+    ensure!(xdto.render() == raw_xdto, "noncanonical enum XDTO envelope");
+    let mut tables = Vec::new();
+    for owner in changed {
+        let (a, old_enum) = decode(&old, &before, &owner)?;
+        let (b, new_enum) = decode(&new, &after, &owner)?;
+        require_permutation(&a, &b, &old_enum, &new_enum)?;
+        let previous = relation(input, &names, &owner, &old_enum)?;
+        let next = relation(input, &names, &owner, &new_enum)?;
+        registry = reorder_registry(&registry, &old, &old_enum, &new_enum)?;
+        let block = |model: &Enumeration| {
+            enumeration_block(&InitialEnumeration {
+                name: &model.facts.name,
+                values: &model
+                    .values
+                    .iter()
+                    .map(|h| h.name.clone())
+                    .collect::<Vec<_>>(),
+            })
+        };
+        let old_block = block(&old_enum)?;
+        let new_block = block(&new_enum)?;
+        let mut matches = xdto.xml.match_indices(&old_block);
+        let at = matches
+            .next()
+            .context("retained Enum XDTO group differs")?
+            .0;
+        ensure!(
+            matches.next().is_none(),
+            "ambiguous retained Enum XDTO group"
+        );
+        xdto.xml.replace_range(at..at + old_block.len(), &new_block);
+        tables.push(EnumOrderTransition {
+            owner,
+            before: previous,
+            after: next,
+        });
+    }
+    Ok(ExistingEnumOrderProjection {
+        tables,
+        params: vec![
+            ServiceRow {
+                name: rows::REGISTRY.into(),
+                bytes: deflate(&registry)?,
+            },
+            ServiceRow {
+                name: rows::XDTO.into(),
+                bytes: deflate(&xdto.render())?,
+            },
+        ],
+    })
+}

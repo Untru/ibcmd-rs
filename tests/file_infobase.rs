@@ -2573,6 +2573,269 @@ fn own_file_module_change_roundtrips_on_both_profiles_without_platform_tools() {
 }
 
 #[test]
+fn own_file_existing_enum_value_order_roundtrip() {
+    use ibcmd_filedb::{Cell, FileDb, Mutation, TableDefinition};
+    use ibcmd_restructure::configuration_service::inflate_complete_row;
+    use ibcmd_restructure::service_cache::{DB_NAMES, DB_NAMES_VERSION, rows};
+    use ibcmd_xml::config_dump_info::ConfigDumpInfo;
+    const ENUM: &str = "Enums/CovTemplate.xml";
+    let write = |root: &Path, relative: &str, content: &[u8]| {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    for (profile, empty) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("existing-enum-order");
+        let db = dir.join("db");
+        let platform = std::ffi::OsString::from(format!("--platform={profile}"));
+        let mut data = std::ffi::OsString::from("--data=");
+        data.push(dir.join("data"));
+        let run = |mut args: Vec<std::ffi::OsString>| {
+            args.extend([db_path(&db), platform.clone(), data.clone()]);
+            run_without_platform(&args)
+        };
+        let import = |path: &Path| {
+            run(vec![
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                path.as_os_str().into(),
+            ])
+        };
+        let apply = || {
+            run(vec![
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                "--dynamic=disable".into(),
+                "--force".into(),
+            ])
+        };
+        let export = |path: &Path| {
+            run(vec![
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                path.as_os_str().into(),
+            ])
+        };
+        let source = dir.join("source");
+        let empty = fixtures().join(empty);
+        let root = fs::read_to_string(empty.join("Configuration.xml")).unwrap();
+        write(
+            &source,
+            "Configuration.xml",
+            root.replace("</ChildObjects>", "<Enum>CovTemplate</Enum></ChildObjects>")
+                .as_bytes(),
+        );
+        for (name, bytes) in files(&empty.join("Languages")) {
+            write(&source, &format!("Languages/{name}"), &bytes);
+        }
+        let public = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "tests/fixtures/1c-fixtures/coverage/{profile}/combined/native"
+        ));
+        let template = fs::read_to_string(public.join(ENUM)).unwrap();
+        let mut values = String::new();
+        for (name, id) in [("Третий", 3_u128), ("Первый", 1), ("Второй", 2)] {
+            values.push_str(&format!("<EnumValue uuid=\"{}\"><Properties><Name>{name}</Name><Synonym/><Comment/>{}</Properties></EnumValue>",uuid::Uuid::from_u128(0xee0+id),if profile.starts_with("8.5") {"<Color>pal:Red</Color>"} else {""}));
+        }
+        assert_eq!(template.matches("<ChildObjects/>").count(), 1);
+        write(
+            &source,
+            ENUM,
+            template
+                .replace(
+                    "<ChildObjects/>",
+                    &format!("<ChildObjects>{values}</ChildObjects>"),
+                )
+                .as_bytes(),
+        );
+        ok(&run(vec![
+            "infobase".into(),
+            "create".into(),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+        ]));
+        ok(&import(&source));
+        ok(&apply());
+        let baseline = dir.join("baseline");
+        ok(&export(&baseline));
+        let mut initial = files(&baseline);
+        initial.remove("ConfigDumpInfo.xml");
+        let xml = std::str::from_utf8(&initial[ENUM]).unwrap();
+        let positions: Vec<_> = xml
+            .match_indices("<EnumValue uuid=\"")
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(positions.len(), 3);
+        let end =
+            positions[2] + xml[positions[2]..].find("</EnumValue>").unwrap() + "</EnumValue>".len();
+        let ranges: Vec<_> = positions
+            .iter()
+            .map(|&at| at..at + xml[at..].find("</EnumValue>").unwrap() + "</EnumValue>".len())
+            .collect();
+        let gap = &xml[ranges[0].end..ranges[1].start];
+        assert_eq!(gap, &xml[ranges[1].end..ranges[2].start]);
+        let reordered = format!(
+            "{}{}{gap}{}{gap}{}{}",
+            &xml[..positions[0]],
+            &xml[ranges[1].clone()],
+            &xml[ranges[2].clone()],
+            &xml[ranges[0].clone()],
+            &xml[end..]
+        );
+        let edited = dir.join("edited");
+        let mut expected = initial.clone();
+        expected.insert(ENUM.into(), reordered.into_bytes());
+        for (name, bytes) in &expected {
+            write(&edited, name, bytes);
+        }
+        let mut reader = FileDb::open(&db).unwrap();
+        let tables: Vec<_> = reader
+            .tables()
+            .filter(|table| table.name.to_ascii_lowercase().starts_with("_enum"))
+            .map(|table| table.name.clone())
+            .collect();
+        assert_eq!(tables.len(), 1);
+        let table = &tables[0];
+        let unrelated = |reader: &mut FileDb| {
+            let definitions = reader
+                .tables()
+                .filter(|t| {
+                    t.name != *table
+                        && !matches!(
+                            t.name.as_str(),
+                            "CONFIG" | "CONFIGSAVE" | "PARAMS" | "FILES"
+                        )
+                })
+                .map(|t| TableDefinition {
+                    name: t.name.clone(),
+                    fields: t.fields.clone(),
+                    indexes: t.indexes.clone(),
+                })
+                .collect::<Vec<_>>();
+            definitions
+                .into_iter()
+                .map(|definition| {
+                    let data = reader.rows(&definition.name).unwrap();
+                    let indexes = reader.verify_table_indexes(&definition.name).unwrap();
+                    (definition.name.clone(), (definition, data, indexes))
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let identities = |root: &Path| {
+            let mut dump =
+                ConfigDumpInfo::parse(&fs::read(root.join("ConfigDumpInfo.xml")).unwrap()).unwrap();
+            for entry in &mut dump.entries {
+                entry.config_version.clear();
+                entry.children.sort_by(|a, b| a.id.cmp(&b.id));
+            }
+            dump.entries.sort_by(|a, b| a.id.cmp(&b.id));
+            dump
+        };
+        let ordered = |reader: &mut FileDb| {
+            let mut data = reader.rows(table).unwrap();
+            data.sort_by_key(|row| match &row[1] {
+                Cell::Number(n) => n.parse::<u64>().unwrap(),
+                other => panic!("unexpected ordinal {other:?}"),
+            });
+            data
+        };
+        let before = ordered(&mut reader);
+        assert_eq!(before.len(), 3);
+        reader.verify_table_indexes(table).unwrap();
+        let cache = |reader: &mut FileDb| {
+            let rows = reader.config_rows("PARAMS").unwrap();
+            [rows::REGISTRY, rows::XDTO, DB_NAMES, DB_NAMES_VERSION].map(|name| {
+                let part = rows
+                    .iter()
+                    .find(|r| r.file_name.eq_ignore_ascii_case(name))
+                    .unwrap();
+                if matches!(name, rows::REGISTRY | rows::XDTO) {
+                    inflate_complete_row(&part.binary).unwrap()
+                } else {
+                    part.binary.clone()
+                }
+            })
+        };
+        let old_cache = cache(&mut reader);
+        let old_unrelated = unrelated(&mut reader);
+        drop(reader);
+        ok(&import(&edited));
+        // One clean-room generated row with a valid physical layout but a
+        // different ordinal must reject publication before replacing either
+        // the database or the recovery file.
+        let mut stale = before.clone();
+        stale[0][1] = Cell::Number("10".into());
+        let replace = |data: &[ibcmd_filedb::Row]| {
+            ibcmd_filedb::open_for_write(&db)
+                .unwrap()
+                .mutate(&[Mutation::Rows { table, rows: data }])
+                .unwrap();
+        };
+        replace(&stale);
+        let rejected_file = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let rejected_backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+        let rejected = apply();
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("complete active preimage"),
+            "{}",
+            String::from_utf8_lossy(&rejected.stderr)
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), rejected_file);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+            rejected_backup
+        );
+        replace(&before);
+        ok(&apply());
+        let after = dir.join("reordered");
+        ok(&export(&after));
+        let mut actual = files(&after);
+        actual.remove("ConfigDumpInfo.xml");
+        assert_eq!(actual, expected);
+        assert_eq!(identities(&after), identities(&baseline));
+        let mut reader = FileDb::open(&db).unwrap();
+        let changed = ordered(&mut reader);
+        for (index, old_index) in [1_usize, 2, 0].into_iter().enumerate() {
+            assert_eq!(changed[index][0], before[old_index][0]);
+            assert_eq!(changed[index][1], before[index][1]);
+        }
+        reader.verify_table_indexes(table).unwrap();
+        let next_cache = cache(&mut reader);
+        assert_ne!(next_cache[0], old_cache[0]);
+        assert_ne!(next_cache[1], old_cache[1]);
+        assert_eq!(next_cache[2..], old_cache[2..]);
+        assert_eq!(unrelated(&mut reader), old_unrelated);
+        drop(reader);
+        ok(&import(&baseline));
+        ok(&apply());
+        let inverse = dir.join("inverse");
+        ok(&export(&inverse));
+        let mut actual = files(&inverse);
+        actual.remove("ConfigDumpInfo.xml");
+        assert_eq!(actual, initial);
+        assert_eq!(identities(&inverse), identities(&baseline));
+        let mut reader = FileDb::open(&db).unwrap();
+        assert_eq!(ordered(&mut reader), before);
+        assert_eq!(cache(&mut reader), old_cache);
+        assert_eq!(unrelated(&mut reader), old_unrelated);
+        reader.verify_table_indexes(table).unwrap();
+        drop(reader);
+        let before_repeat = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before_repeat);
+        let own = dir.0.clone();
+        drop(dir);
+        assert!(!own.exists(), "{profile}: enum case cleanup failed");
+    }
+}
+
+#[test]
 fn own_file_eds_trailing_field_append_and_inverse_preserve_complete_state() {
     use ibcmd_filedb::{ConfigRow, FileDb, Row, TableDefinition};
     use ibcmd_restructure::{

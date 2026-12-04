@@ -22,7 +22,7 @@ use crate::si::NewRecord;
 pub(super) struct Enumeration {
     pub facts: ObjectFacts,
     pub values: Vec<Header>,
-    class: &'static str,
+    pub(super) class: &'static str,
 }
 
 pub(super) fn decode(
@@ -38,9 +38,19 @@ pub(super) fn decode(
         .verify_owner(ENUM_KIND, &facts.uuid, &tree)?
         .identities
         .len();
-    let class = enumeration_values(&tree, context.compat.since_8_5_1(), bound, bound_forms)?;
+    decode_verified(&tree, facts, context, bound, bound_forms)
+}
+
+pub(super) fn decode_verified(
+    tree: &ibcmd_restructure::brace::Brace,
+    facts: ObjectFacts,
+    context: &ExportContext,
+    bound: usize,
+    bound_forms: usize,
+) -> Result<Enumeration> {
+    let class = enumeration_values(tree, context.compat.since_8_5_1(), bound, bound_forms)?;
     enum_type_slots(&facts)?;
-    let element = decode_object(ENUM_KIND, &tree, context)?;
+    let element = decode_object(ENUM_KIND, tree, context)?;
     let document = write_document(&element, &context.version);
     let document = MetadataXml::parse(document.as_bytes())?;
     let object = document.object()?;

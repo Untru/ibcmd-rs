@@ -276,11 +276,18 @@ fn compile_source_rows_offline_inner(
         let complete_functional_option = !adopted
             && properties.kind == ibcmd_restructure::service_cache::FUNCTIONAL_OPTION_KIND
             && edits.is_none_or(|edits| edits.contains(&relative(xml)));
+        // EnumValues order belongs to the complete descriptor writer. The
+        // legacy UUID-preserving header patch leaves the active collection
+        // order intact even when the authored source explicitly permutes it.
+        let complete_enum = !adopted
+            && properties.kind == ibcmd_restructure::service_cache::ENUM_KIND
+            && edits.is_none_or(|edits| edits.contains(&relative(xml)));
         if !adopted
             && (new_root_template_body
                 || retained_form_parent
                 || complete_scheduled_job
                 || complete_functional_option
+                || complete_enum
                 || (matches!(properties.kind.as_str(), ibcmd_restructure::service_cache::COMMON_FORM_KIND | ibcmd_restructure::service_cache::FORM_KIND)
                     && edits.is_some_and(|edits| edits.contains(&relative(xml))))
                 || ibcmd_restructure_engine::restructure::bootstrap::is_registry_only_root_leaf_kind(

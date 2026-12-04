@@ -475,6 +475,13 @@ and `verify-change` / `review-change` to each integrated increment.
   File/PostgreSQL/MSSQL, including unchanged exact recovery and rejection
   of missing/extra/changed data or physical identities; keep legacy
   empty-table checks. See [initial seed design](design-initial-seeded-relations.md).
+  - [ ] Existing Enum value-order publication: raw permutation proof, bound
+    initial and resulting typed ordinal rows, Registry/XDTO, physical
+    preimage and atomic write/recovery on File, PostgreSQL and MSSQL on both
+    exact profiles. [Design](design-existing-enum-order.md).
+    Shared projection and real File cycles on both profiles (including stale
+    row refusal and inverse) verified in [evidence](evidence/existing-enum-order-20261204.md).
+    The PostgreSQL and MSSQL locked row/recovery executors remain outstanding.
 - [ ] 6b2. Add initial CommonPicture and TextDocument/BinaryData CommonTemplate
   generation in a mixed configuration with common and owned managed forms.
   First observe permanent valid-family refusals, extract the existing scalar

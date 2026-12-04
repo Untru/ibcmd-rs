@@ -1,6 +1,7 @@
 //! Configuration publication in a closed File base, without platform executables.
 
 mod context;
+mod enum_order;
 mod initial;
 mod migration;
 mod registrations;
@@ -304,6 +305,7 @@ fn apply_plan_guarded(
     let application = structural::prepare(&mut session, source, plan)?;
     let job_records = scheduled_jobs::prepare(&mut session, &source.configuration, plan)?;
     let registration_records = registrations::prepare(&mut session, &source.configuration, plan)?;
+    let enum_records = enum_order::prepare(&mut session, &source.configuration, plan)?;
     ensure!(
         output.staged.is_empty(),
         "File publication plan leaves a pending stage"
@@ -388,6 +390,9 @@ fn apply_plan_guarded(
     }
     mutations.extend(job_records.mutations());
     mutations.extend(registration_records.mutations());
+    for (table, rows) in &enum_records {
+        mutations.push(Mutation::Rows { table, rows });
+    }
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());
     result.created_tables = definitions.len() + job_records.created.len();
