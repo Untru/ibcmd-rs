@@ -2792,7 +2792,57 @@ fn own_file_existing_enum_value_order_roundtrip() {
             rejected_backup
         );
         replace(&before);
+        let staged_image = fs::read(db.join("1Cv8.1CD")).unwrap();
         ok(&apply());
+        let recovery_file = ibcmd_filedb::backup_file(&db);
+        assert_eq!(fs::read(&recovery_file).unwrap(), staged_image);
+        // Restore the exact transactional backup into a separate disposable
+        // File database and replay its retained stage using our own CLI.
+        let recovery_dir = scratch("enum-order-recovery");
+        let restored = recovery_dir.join("restored-db");
+        fs::create_dir(&restored).unwrap();
+        fs::copy(&recovery_file, restored.join("1Cv8.1CD")).unwrap();
+        let mut restored_reader = FileDb::open(&restored).unwrap();
+        assert_eq!(ordered(&mut restored_reader), before);
+        assert_eq!(cache(&mut restored_reader), old_cache);
+        assert_eq!(unrelated(&mut restored_reader), old_unrelated);
+        assert!(
+            !restored_reader
+                .config_rows("CONFIGSAVE")
+                .unwrap()
+                .is_empty()
+        );
+        drop(restored_reader);
+        let mut restore_data = std::ffi::OsString::from("--data=");
+        restore_data.push(recovery_dir.join("restored-data"));
+        let run_restored = |mut args: Vec<std::ffi::OsString>| {
+            args.extend([db_path(&restored), platform.clone(), restore_data.clone()]);
+            run_without_platform(&args)
+        };
+        ok(&run_restored(vec![
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            "--dynamic=disable".into(),
+            "--force".into(),
+        ]));
+        let restored_export = recovery_dir.join("restored-export");
+        ok(&run_restored(vec![
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            restored_export.as_os_str().into(),
+        ]));
+        let mut recovered_tree = files(&restored_export);
+        recovered_tree.remove("ConfigDumpInfo.xml");
+        assert_eq!(recovered_tree, expected);
+        assert_eq!(identities(&restored_export), identities(&baseline));
+        let recovered_scratch = recovery_dir.0.clone();
+        drop(recovery_dir);
+        assert!(
+            !recovered_scratch.exists(),
+            "{profile}: recovery scratch cleanup failed"
+        );
         let after = dir.join("reordered");
         ok(&export(&after));
         let mut actual = files(&after);

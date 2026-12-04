@@ -142,3 +142,18 @@ with verified absence. `cargo clean` removed 38,443 files (44.9 GiB logical
 size), reclaiming 43,187,380,224 physical bytes on the build disk. Only the
 small evidence logs and SQL receipts remain. No shared cache, frozen input,
 user database or prior research artifact was removed.
+
+## Remaining exact-profile control replay
+
+The later sealed Enum-order candidate `1c28b00cd3d8af7633696de4f7de737f0efe9840`
+reproduces the outstanding SQL Server 8.5.1.1529 EDS Field append
+refusal with the same 29-file generated fixture. Initial own application
+and retained source staging succeed; apply still reports that
+`mssql.config.apply.existing-eds` is not declared for this exact profile.
+Every preimage and catalog record stays unchanged. No native tool is
+invoked, and the disposable database and 6,109,591 bytes of scratch are
+removed with verified absence. Receipt SHA-256
+`355f48c946ff8d5a779aeb5fbc2f7c978a55785781da9660a43277073f687c93`;
+index SHA-256 `69ef42724d40b3daef52d92b56470c7795ef7da423041a5a95c2fbe662483819`.
+The existing independent SQL-build evidence requirement is not waived by
+this replay. No new exact-profile capability is declared here.

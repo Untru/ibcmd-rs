@@ -475,7 +475,7 @@ and `verify-change` / `review-change` to each integrated increment.
   File/PostgreSQL/MSSQL, including unchanged exact recovery and rejection
   of missing/extra/changed data or physical identities; keep legacy
   empty-table checks. See [initial seed design](design-initial-seeded-relations.md).
-  - [ ] Existing Enum value-order publication: raw permutation proof, bound
+  - [x] Existing Enum value-order publication: raw permutation proof, bound
     initial and resulting typed ordinal rows, Registry/XDTO, physical
     preimage and atomic write/recovery on File, PostgreSQL and MSSQL on both
     exact profiles. [Design](design-existing-enum-order.md).
@@ -483,9 +483,17 @@ and `verify-change` / `review-change` to each integrated increment.
     row refusal and inverse) verified in [evidence](evidence/existing-enum-order-20261204.md).
     The PostgreSQL locked ordinal executor and exact recovery passed both
     profiles in [live evidence](evidence/existing-enum-order-postgres-20261204.md).
-    MSSQL locked row/recovery executor and acceptance remain outstanding;
-    [real failing-first SQL Server control](evidence/existing-enum-order-mssql-failing-first-20261204.md)
-    is available for this exact transition.
+    MSSQL locked ordinal publication and transaction-sealed exact recovery
+    pass both profiles in [live evidence](evidence/existing-enum-order-mssql-20261204.md).
+    The strengthened File test restores the exact transactional backup in
+    a fresh disposable database and replays the original pending stage.
+    All six backend/profile permutations, recovery, inverse and repeat
+    controls are verified; the complete parent family remains open.
+  - [ ] Existing Enum value membership addition and removal, including
+    generated ordinal rows, identity and reference migration, Registry/XDTO,
+    retained metadata dependencies and exact backend recovery; compose with
+    arbitrary qualified mixed descriptor changes. Prove independently on
+    both profiles and all three backends.
 - [ ] 6b2. Add initial CommonPicture and TextDocument/BinaryData CommonTemplate
   generation in a mixed configuration with common and owned managed forms.
   First observe permanent valid-family refusals, extract the existing scalar

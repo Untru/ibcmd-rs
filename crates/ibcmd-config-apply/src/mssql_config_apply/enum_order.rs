@@ -243,3 +243,50 @@ fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     file.sync_all()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_restructure::initial::enumeration;
+
+    #[test]
+    fn ordinal_dml_requires_the_exact_old_identity_and_never_replaces_the_relation() {
+        let before = enumeration(53, &[[1; 16], [2; 16], [3; 16]])
+            .unwrap()
+            .records;
+        let after = enumeration(53, &[[2; 16], [3; 16], [1; 16]])
+            .unwrap()
+            .records;
+        let transition = EnumOrderTransition {
+            owner: "synthetic".into(),
+            before,
+            after,
+        };
+        let forward = updates(std::slice::from_ref(&transition), false).unwrap();
+        let reverse = updates(std::slice::from_ref(&transition), true).unwrap();
+        for sql in [&forward, &reverse] {
+            assert_eq!(sql.matches("UPDATE dbo.").count(), 3);
+            assert_eq!(sql.matches("IF @@ROWCOUNT<>1").count(), 3);
+            assert!(sql.contains("WITH(TABLOCKX,HOLDLOCK))<>3"));
+            for forbidden in ["DELETE FROM", "DROP TABLE", "INSERT INTO", "ALTER TABLE"] {
+                assert!(!sql.contains(forbidden));
+            }
+        }
+        assert!(forward.contains(&format!(
+            "SET [_EnumOrder]=2 WHERE [_IDRRef]=0x{} AND [_EnumOrder]=0",
+            hex_upper(&[1; 16])
+        )));
+        assert!(reverse.contains(&format!(
+            "SET [_EnumOrder]=0 WHERE [_IDRRef]=0x{} AND [_EnumOrder]=2",
+            hex_upper(&[1; 16])
+        )));
+        let mut invalid = transition.clone();
+        invalid.after = invalid.before.clone();
+        assert!(updates(&[invalid], false).is_err());
+        let mut invalid = transition;
+        invalid.after = enumeration(53, &[[1; 16], [2; 16], [4; 16]])
+            .unwrap()
+            .records;
+        assert!(updates(&[invalid], false).is_err());
+    }
+}
