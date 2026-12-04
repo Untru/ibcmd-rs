@@ -2028,7 +2028,9 @@ struct MssqlDumpRowManifest {
     metadata_xml_path: Option<String>,
     source_asset_path: Option<String>,
     #[serde(skip)]
-    emitted_help: bool,
+    had_source_asset: bool,
+    #[serde(skip)]
+    resolved_source_asset_misses: &'static [&'static str],
     #[serde(skip)]
     native_source_asset_omitted: bool,
 }
@@ -6111,15 +6113,15 @@ fn dump_table_rows_streamed(
     if selected_object_export {
         // Broad indexes supply references, not extra selected candidates.
         source_assets.retain(|name, _| file_names.contains(name));
-        source_asset_diagnostics.retain(|name, _| {
-            file_names.contains(name)
-                && !name.strip_suffix(".0").is_some_and(|descriptor| {
-                    model_plan
-                        .as_ref()
-                        .is_some_and(|plan| plan.is_unowned_common_form(descriptor))
-                })
-        });
     }
+    source_asset_diagnostics.retain(|name, _| {
+        (!selected_object_export || file_names.contains(name))
+            && !name.strip_suffix(".0").is_some_and(|descriptor| {
+                model_plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.is_unowned_common_form(descriptor))
+            })
+    });
 
     for (file_name, message) in
         colliding_source_asset_paths(&source_assets, &source_asset_diagnostics)
@@ -6691,11 +6693,9 @@ fn dump_table_rows_streamed(
         );
     }
     let mut metadata_discovery_misses = selected_metadata_audit.misses.clone();
-    let mut additional_help_assets = 0;
-    if selected_object_export {
-        // Streaming discovery has headers for bodies that will be fetched later.
-        // Only an emitted help asset at the resolved path can clear its probe miss.
-        validate_selected_output_paths(manifests.iter().flat_map(|row| {
+    let mut additional_source_assets = 0;
+    if selected_object_export || source_asset_scope == SourceAssetCompletenessScope::Full {
+        validate_source_output_paths(manifests.iter().flat_map(|row| {
             [
                 row.source_asset_path.as_deref(),
                 row.metadata_xml_path.as_deref(),
@@ -6704,27 +6704,34 @@ fn dump_table_rows_streamed(
             .into_iter()
             .flatten()
         }))?;
-        for row in &manifests {
-            additional_help_assets +=
-                usize::from(row.emitted_help && !source_assets.contains_key(&row.file_name));
-            if matches!(
-                source_asset_discovery_misses
-                    .get(&row.file_name)
-                    .map(String::as_str),
-                Some(source_assets::FORM_HELP_DISCOVERY_MISS | source_assets::HELP_DISCOVERY_MISS)
-            ) && row.emitted_help
-            {
-                source_asset_discovery_misses.remove(&row.file_name);
-            }
-            // The owner graph names the template family. Require the descriptor
-            // writer to have published its exact path before clearing recognition.
-            if metadata_discovery_misses.get(&row.file_name)
-                == Some(&MetadataExtractionMissReason::Family)
-                && let Some(template) = template_refs.get(&row.file_name)
-                && row.metadata_xml_path.as_deref().map(Path::new) == Some(&template.relative_path)
-            {
-                metadata_discovery_misses.remove(&row.file_name);
-            }
+    }
+    for row in &manifests {
+        // Header-only discovery could not decode this row. Only a successful
+        // write or a typed native omission of the same kind can clear its miss.
+        if source_asset_discovery_misses
+            .get(&row.file_name)
+            .is_some_and(|reason| row.resolved_source_asset_misses.contains(&reason.as_str()))
+        {
+            source_asset_discovery_misses.remove(&row.file_name);
+        }
+        if row.had_source_asset
+            && !source_assets.contains_key(&row.file_name)
+            && !source_asset_discovery_misses.contains_key(&row.file_name)
+        {
+            additional_source_assets += 1;
+        }
+        // Nested descriptors have a family and path declared by their owner.
+        // Require the descriptor writer to have written that exact path.
+        let descriptor_path = row.metadata_xml_path.as_deref().map(Path::new);
+        if metadata_discovery_misses.get(&row.file_name)
+            == Some(&MetadataExtractionMissReason::Family)
+            && (template_refs.get(&row.file_name).is_some_and(|template| {
+                !template.orphaned && descriptor_path == Some(&template.relative_path)
+            }) || form_refs.get(&row.file_name).is_some_and(|form| {
+                form.kind == "Form" && descriptor_path == Some(&form.relative_path)
+            }))
+        {
+            metadata_discovery_misses.remove(&row.file_name);
         }
     }
     for (source_row_id, reason) in &source_asset_discovery_misses {
@@ -6763,7 +6770,7 @@ fn dump_table_rows_streamed(
             && metadata_discovery_misses.is_empty()
             && source_asset_diagnostics.is_empty(),
         source_assets.len()
-            + additional_help_assets
+            + additional_source_assets
             + source_asset_discovery_misses.len()
             + metadata_discovery_misses.len(),
     );
@@ -6991,13 +6998,13 @@ fn build_dump_file_name_batches(
     batches
 }
 
-fn validate_selected_output_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+fn validate_source_output_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut written = BTreeSet::new();
     for path in paths {
         let normalized = path.replace('\\', "/");
         anyhow::ensure!(
             written.insert(normalized),
-            "selected export emitted a duplicate path: {path}"
+            "source export emitted a duplicate path: {path}"
         );
     }
     Ok(())
@@ -7007,9 +7014,9 @@ fn validate_selected_output_paths<'a>(paths: impl IntoIterator<Item = &'a str>) 
 #[test]
 fn selected_output_rejects_two_help_rows_for_one_owner() {
     let help = "Documents/Test/Forms/Test/Ext/Help.xml";
-    assert!(validate_selected_output_paths([help, "Documents/Test/Ext/Help.xml"]).is_ok());
+    assert!(validate_source_output_paths([help, "Documents/Test/Ext/Help.xml"]).is_ok());
     let alias = help.replace('/', "\\");
-    assert!(validate_selected_output_paths([help, &alias]).is_err());
+    assert!(validate_source_output_paths([help, &alias]).is_err());
 }
 
 fn rows_for_source_indexes(
@@ -7058,7 +7065,9 @@ fn build_metadata_text_rows_audited(rows: &[ConfigRow]) -> MetadataTextRowsAudit
     let row_audits = parallel::install_memory_bound_or_inline(|| {
         rows.par_iter()
             .map(|row| {
-                if row.file_name.contains('.') {
+                if row.file_name.contains('.')
+                    || config_dump_info::MANIFEST_SERVICE_NAMES.contains(&row.file_name.as_str())
+                {
                     return None;
                 }
                 Some(match row.binary_bytes() {
@@ -7814,7 +7823,8 @@ fn dump_table_row_bytes(
     };
 
     let mut source_asset_rows = 0;
-    let mut emitted_help = false;
+    let mut had_source_asset = false;
+    let mut resolved_source_asset_misses = &[][..];
     let mut source_assets = SourceAssetCompletenessReport::default();
     let source_asset_relative = if metadata_xml_relative.is_none() {
         let started = Instant::now();
@@ -7828,6 +7838,7 @@ fn dump_table_row_bytes(
         };
         match asset {
             Some(asset) => {
+                had_source_asset = true;
                 let form_owner_reference = match &asset.kind {
                     SourceAssetKind::Form { owner_reference } => owner_reference.clone(),
                     _ => None,
@@ -7843,6 +7854,8 @@ fn dump_table_row_bytes(
                 let (emitted, primary_path, form_diagnostics, typed_rejection) = match written {
                     WrittenSourceAsset::NativeOmission => {
                         source_assets.native_omitted += 1;
+                        resolved_source_asset_misses =
+                            source_assets::resolved_discovery_misses(&asset.kind);
                         (None, asset.primary_path.clone(), Vec::new(), None)
                     }
                     WrittenSourceAsset::Emitted {
@@ -7928,7 +7941,8 @@ fn dump_table_row_bytes(
                 }
                 if emitted && diagnostics.is_empty() {
                     source_assets.record_emitted();
-                    emitted_help = matches!(asset.kind, SourceAssetKind::Help);
+                    resolved_source_asset_misses =
+                        source_assets::resolved_discovery_misses(&asset.kind);
                 } else if !diagnostics.is_empty() {
                     source_assets.record_opaque(diagnostics);
                 }
@@ -8039,7 +8053,8 @@ fn dump_table_row_bytes(
             module_text_path: module_text_relative,
             metadata_xml_path: metadata_xml_relative,
             source_asset_path: source_asset_relative,
-            emitted_help,
+            had_source_asset,
+            resolved_source_asset_misses,
             native_source_asset_omitted: source_assets.native_omitted != 0,
         },
         binary_bytes: bytes.len(),

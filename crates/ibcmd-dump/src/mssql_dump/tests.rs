@@ -579,6 +579,15 @@ fn source_asset_completeness_report_is_deterministic_and_strict() {
 }
 
 #[test]
+fn a_typed_role_export_resolves_its_early_discovery_failure() {
+    let reason = "role_rights_decoder_failed";
+    assert!(
+        source_assets::resolved_discovery_misses(&SourceAssetKind::RoleRights).contains(&reason)
+    );
+    assert!(!source_assets::resolved_discovery_misses(&SourceAssetKind::Help).contains(&reason));
+}
+
+#[test]
 fn source_asset_discovery_fails_closed_for_recognized_family_decoder_misses() {
     let root = std::env::temp_dir().join(format!(
         "ibcmd-rs-source-completeness-test-{}",
@@ -1319,6 +1328,27 @@ fn metadata_text_audit_classifies_decode_and_structure_misses() {
         }
         _ => panic!("expected an unknown-family warning"),
     }
+}
+
+#[test]
+fn metadata_text_audit_ignores_manifest_service_rows() {
+    let unknown = "11111111-1111-4111-8111-111111111111";
+    let blob = deflate_for_test(b"{1,0}");
+    let rows = ["root", "version", "versions", unknown].map(|name| ConfigRow {
+        file_name: name.to_string(),
+        part_no: 0,
+        data_size: blob.len() as i64,
+        binary_hex: encode_hex_for_test(&blob),
+    });
+    let audit = build_metadata_text_rows_audited(&rows);
+
+    assert_eq!(
+        audit.misses,
+        BTreeMap::from([(
+            unknown.to_string(),
+            MetadataExtractionMissReason::ObjectCode
+        )])
+    );
 }
 
 #[test]
@@ -55477,7 +55507,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         "{{1,{{4,{{14,{{3,{{1,0,{form_uuid}}},\"AdoptedBroken\",{{1,\"en\",\"Adopted broken\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,{{2,{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,2}}}},0}},{{0}},{{0}},0}},0}}"
     ).as_bytes());
     let body = deflate_for_test(format!(
-        "{{4,{{1,{event_id},\"Handler\",1,0,{event_id},3,1}},\"Procedure StillParsed()\r\nEndProcedure\r\n\",{{0}}}}"
+        "{{4,{{1,{event_id},\"Handler\",1,0,{event_id},4,1}},\"Procedure StillParsed()\r\nEndProcedure\r\n\",{{0}}}}"
     ).as_bytes());
     let _extension = extension::activate(extension::ExtensionContext::new([
         extension::AdoptedHeader {

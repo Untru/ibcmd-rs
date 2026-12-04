@@ -21,7 +21,7 @@ const VERSIONS_EMBEDDED_SERVICE_NAMES: [&str; 3] = ["root", "version", "versions
 /// an object with no version entry failed the whole export of every .cf the
 /// platform saves -- which is every .cf a purpose-built seed configuration
 /// can produce.
-const MANIFEST_SERVICE_NAMES: [&str; 3] = ["root", "version", "versions"];
+pub(super) const MANIFEST_SERVICE_NAMES: [&str; 3] = ["root", "version", "versions"];
 
 /// A service record that is present in some images and absent in others, so it
 /// is taken *out of* the comparison rather than required by it -- the same

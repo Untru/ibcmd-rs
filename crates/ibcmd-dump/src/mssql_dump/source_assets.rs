@@ -1199,6 +1199,22 @@ pub(super) fn source_asset_paths_with_indexes(
 pub(super) const FORM_HELP_DISCOVERY_MISS: &str = "form_help_decoder_failed";
 pub(super) const HELP_DISCOVERY_MISS: &str = "help_decoder_failed";
 
+pub(super) fn resolved_discovery_misses(kind: &SourceAssetKind) -> &'static [&'static str] {
+    match kind {
+        SourceAssetKind::RoleRights => &[ROLE_RIGHTS_DECODER_MISS],
+        SourceAssetKind::AccumulationRegisterAggregates { .. } => {
+            &[ACCUMULATION_REGISTER_AGGREGATES_DECODER_MISS]
+        }
+        SourceAssetKind::CommandInterface => &[
+            "command_interface_decoder_failed",
+            "configuration_command_interface_decoder_failed",
+        ],
+        SourceAssetKind::PredefinedData { .. } => &["predefined_data_decoder_failed"],
+        SourceAssetKind::Help => &[FORM_HELP_DISCOVERY_MISS, HELP_DISCOVERY_MISS],
+        _ => &[],
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn source_asset_discovery_misses(
     metadata_texts: &[MetadataTextRow],
