@@ -160,21 +160,38 @@ pub fn adopted_form_body(
 ) -> Result<Vec<u8>> {
     let xml = String::from_utf8(form_xml.to_vec()).context("Form.xml is not UTF-8")?;
     let (own, call_types) = without_adoption(&xml)?;
-    let compile = |xml: &str| -> Result<String> {
+    let base_plain = String::from_utf8(ibcmd_module_blob::inflate_raw(base_body)?)
+        .context("the base form body is not UTF-8")?;
+    let parsed = ibcmd_form_body::parse_form_body_plain(&base_plain)?;
+    let plain = if !crate::form::load_8_5_1::is_xml_2_21_form(own.as_bytes())
+        && ibcmd_form_body::adopted_base_record_slot(&parsed).is_some()
+    {
+        // An adopted form may omit its inherited main attribute. Its own
+        // retained root list can still identify an excluded command it had.
+        let commands =
+            ibcmd_form_body::form_body::stored_form_root_excluded_command_ids(&parsed.layout)
+                .unwrap_or_default();
+        let plain = crate::compile_native_form_body_8_3_with_retained_root_commands(
+            own.as_bytes(),
+            module_text,
+            source,
+            items_root,
+            &commands,
+        )?;
+        ibcmd_form_body::parse_form_body_plain(&plain)
+            .context("the native Form body does not parse back")?;
+        format!("\u{feff}{plain}")
+    } else {
         let packed = crate::pack_native_form_body_blob_through(
-            xml.as_bytes(),
+            own.as_bytes(),
             module_text,
             source,
             items_root,
         )?;
         String::from_utf8(ibcmd_module_blob::inflate_raw(&packed.blob)?)
-            .context("the compiled form body is not UTF-8")
+            .context("the compiled form body is not UTF-8")?
     };
-    let plain = compile(&own)?;
     let plain = with_call_type_blocks(&plain, &call_types);
-    let base_plain = String::from_utf8(ibcmd_module_blob::inflate_raw(base_body)?)
-        .context("the base form body is not UTF-8")?;
-    let parsed = ibcmd_form_body::parse_form_body_plain(&base_plain)?;
     if parsed
         .trailing
         .get(5)

@@ -3037,10 +3037,12 @@ pub(super) fn extract_form_root_group(fields: &[&str]) -> Option<&'static str> {
     }
 }
 
-pub(super) fn extract_form_command_set_excluded_commands(
-    fields: &[&str],
-    form_owner_reference: Option<&str>,
-) -> Vec<&'static str> {
+/// The validated root command-set identifiers of a stored form.
+pub fn stored_form_root_excluded_command_ids(layout: &str) -> Option<Vec<&str>> {
+    form_root_excluded_command_ids(&split_1c_braced_fields(layout.trim(), 0)?)
+}
+
+fn form_root_excluded_command_ids<'a>(fields: &[&'a str]) -> Option<Vec<&'a str>> {
     let property_bag_command_set = fields
         .get(18)
         .and_then(|value| value.trim().parse::<usize>().ok())
@@ -3051,22 +3053,25 @@ pub(super) fn extract_form_command_set_excluded_commands(
         })
         .and_then(|command_slot| fields.get(command_slot))
         .and_then(|field| parse_form_table_counted_uuid_list(field));
-    let command_set = if let Some(command_set) = property_bag_command_set {
-        command_set
-    } else {
+    property_bag_command_set.or_else(|| {
         if fields.len() != 22
             || fields.get(18).map(|field| field.trim()) != Some("{0}")
             || !form_table_child_owner_section_starts_at(fields, 20)
         {
-            return Vec::new();
+            return None;
         }
-        let Some(command_set) = fields
+        fields
             .get(19)
             .and_then(|field| parse_form_table_counted_uuid_list(field))
-        else {
-            return Vec::new();
-        };
-        command_set
+    })
+}
+
+pub(super) fn extract_form_command_set_excluded_commands(
+    fields: &[&str],
+    form_owner_reference: Option<&str>,
+) -> Vec<&'static str> {
+    let Some(command_set) = form_root_excluded_command_ids(fields) else {
+        return Vec::new();
     };
     let business_process_or_task = form_owner_reference.is_some_and(|owner| {
         matches!(
@@ -3082,6 +3087,16 @@ pub(super) fn extract_form_command_set_excluded_commands(
         form_standard_excluded_command_name(uuid, business_process_or_task)
             .or_else(|| form_root_table_excluded_command_name(uuid))
     })
+}
+
+/// Return a retained form's command name when no owner context is needed.
+pub fn unambiguous_form_root_excluded_command_name(uuid: &str) -> Option<&'static str> {
+    let ordinary = form_standard_excluded_command_name(uuid, false);
+    let as_process = form_standard_excluded_command_name(uuid, true);
+    if ordinary != as_process {
+        return None;
+    }
+    ordinary.or_else(|| form_root_table_excluded_command_name(uuid))
 }
 
 fn form_root_table_excluded_command_name(uuid: &str) -> Option<&'static str> {

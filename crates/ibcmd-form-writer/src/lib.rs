@@ -6416,6 +6416,7 @@ fn format_native_form_body(
     module_text: &str,
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
+    retained_root_command_ids: &[&str],
 ) -> Result<String> {
     let blockers = native_form_body_blockers(properties);
     if !blockers.is_empty() {
@@ -6501,10 +6502,20 @@ fn format_native_form_body(
     )
     .ok_or_else(|| anyhow!("the form names an event the writer cannot place"))?;
 
+    let retained_root_command_ids = if properties
+        .attributes
+        .iter()
+        .any(|a| a.main_attribute == Some(true))
+    {
+        &[]
+    } else {
+        retained_root_command_ids
+    };
     let command_set = format_form_command_set(
         &properties.command_set_excluded_commands,
         &form_main_attribute_class(properties),
         form_main_table_kind(properties).as_deref(),
+        retained_root_command_ids,
     )?;
     let dynamic_lists = native_dynamic_list_field_maps(properties)?;
     let data_paths = NativeDataPaths {
@@ -7028,6 +7039,22 @@ pub fn compile_native_form_body_8_3(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    compile_native_form_body_8_3_with_retained_root_commands(
+        form_xml,
+        module_text,
+        source,
+        items_root,
+        &[],
+    )
+}
+
+fn compile_native_form_body_8_3_with_retained_root_commands(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    retained_root_command_ids: &[&str],
+) -> Result<String> {
     validate_form_xml_document(form_xml)?;
     let properties = parse_form_xml_body_properties(form_xml)?;
     let module = match module_text {
@@ -7043,6 +7070,7 @@ pub fn compile_native_form_body_8_3(
         &module,
         source,
         items_root,
+        retained_root_command_ids,
     )
 }
 
@@ -7492,6 +7520,7 @@ fn format_form_base_free_template(properties: &FormXmlBodyProperties) -> Result<
         &properties.command_set_excluded_commands,
         &form_main_attribute_class(properties),
         form_main_table_kind(properties).as_deref(),
+        &[],
     )?;
     let mut fields = vec![
         "50".to_string(),
@@ -15713,7 +15742,7 @@ fn replace_form_command_set(
     };
     layout.replace_range(
         range,
-        &format_form_command_set(commands, main_attribute_class, main_table_kind)?,
+        &format_form_command_set(commands, main_attribute_class, main_table_kind, &[])?,
     );
     Ok(())
 }
@@ -16232,12 +16261,30 @@ fn format_form_command_set(
     commands: &[FormXmlExcludedCommand],
     main_attribute_class: &str,
     main_table_kind: Option<&str>,
+    retained_root_command_ids: &[&str],
 ) -> Result<String> {
     // The platform stores standard command identifiers in UUID order, not in
     // the source XML element order.  This keeps a re-packed layout canonical.
     let mut command_uuids = commands
         .iter()
-        .map(|command| form_excluded_command_uuid(command, main_attribute_class, main_table_kind))
+        .map(|command| {
+            form_excluded_command_uuid(command, main_attribute_class, main_table_kind).or_else(
+                |unresolved| {
+                    if !main_attribute_class.is_empty() {
+                        return Err(unresolved);
+                    }
+                    let mut retained = retained_root_command_ids.iter().copied().filter(|uuid| {
+                        ibcmd_form_body::form_body::unambiguous_form_root_excluded_command_name(
+                            uuid,
+                        ) == Some(command.0.as_str())
+                    });
+                    match (retained.next(), retained.next()) {
+                        (Some(uuid), None) => Ok(uuid),
+                        _ => Err(unresolved),
+                    }
+                },
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     command_uuids.sort_unstable();
     let mut output = format!("{{{}", command_uuids.len());
@@ -24345,6 +24392,62 @@ mod tests {
     );
 
     #[test]
+    fn an_adopted_form_keeps_its_stored_excluded_command_identity() -> anyhow::Result<()> {
+        let form = |command| {
+            format!(
+                "{FORM_XML_HEAD}<CommandSet><ExcludedCommand>{command}</ExcludedCommand></CommandSet><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+            )
+        };
+        let old = super::compile_native_form_body_8_3(form("Close").as_bytes(), None, None, None)?;
+        let base_form = super::compile_native_form_body_8_3(
+            format!("{FORM_XML_HEAD}<AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>")
+                .as_bytes(),
+            None,
+            None,
+            None,
+        )?;
+        let incoming = form("Post").replace("</Form>", "<BaseForm/></Form>");
+        let head = old.trim_end().strip_suffix(",0,0}").unwrap();
+        let unrelated =
+            ibcmd_module_blob::deflate_raw(format!("{head},1,{base_form},0}}").as_bytes())?;
+        let refused = super::adopted_form::adopted_form_body(
+            incoming.as_bytes(),
+            None,
+            None,
+            None,
+            &unrelated,
+        )
+        .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("no measured uuid for <ExcludedCommand>Post")
+        );
+        for retained_class in ["cfg:DocumentObject", "cfg:DynamicList"] {
+            let uuid =
+                ibcmd_form_native::form_standard_command_uuid(retained_class, "Post").unwrap();
+            let old = old.replace(
+                super::form_standard_excluded_command_uuid("Close").unwrap(),
+                uuid,
+            );
+            let head = old.trim_end().strip_suffix(",0,0}").unwrap();
+            let retained =
+                ibcmd_module_blob::deflate_raw(format!("{head},1,{base_form},0}}").as_bytes())?;
+            let packed = super::adopted_form::adopted_form_body(
+                incoming.as_bytes(),
+                None,
+                None,
+                None,
+                &retained,
+            )?;
+            let plain = String::from_utf8(ibcmd_module_blob::inflate_raw(&packed)?)?;
+            let body = super::parse_form_body_plain(&plain)?;
+            assert!(body.layout.contains(&format!("{{1,{uuid}}}")));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn binary_form_attribute_qualifiers_preserve_values_and_mixed_types() -> anyhow::Result<()> {
         for (qualifiers, length, flag, expected) in [
             ("", 0, 1, r#"{"Pattern",{"B"},{"R"}}"#),
@@ -24676,7 +24779,7 @@ mod tests {
             "{FORM_XML_HEAD}<VerticalScroll>use</VerticalScroll><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
         );
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
-        let plain = super::format_native_form_body(None, &properties, "", None, None)?;
+        let plain = super::format_native_form_body(None, &properties, "", None, None, &[])?;
         let body = super::parse_form_body_plain(&plain)?;
         let fields = super::scan_braced_fields(&body.layout, 0)?;
         let start = super::form_layout_child_items_tail_start(&body.layout, &fields).unwrap();
@@ -24697,7 +24800,7 @@ mod tests {
             "{FORM_XML_HEAD}<VerticalScroll>{value}</VerticalScroll><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
         );
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
-        let plain = super::format_native_form_body(None, &properties, "", None, None)?;
+        let plain = super::format_native_form_body(None, &properties, "", None, None, &[])?;
         Ok(super::parse_form_body_plain(&plain)?.layout)
     }
 
