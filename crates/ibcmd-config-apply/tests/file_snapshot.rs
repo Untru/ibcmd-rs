@@ -1244,9 +1244,11 @@ fn check_existing_help_fingerprint(
         let result =
             ibcmd_config_apply::file_apply::apply(&scratch.0, Some(BootstrapProfile::Platform85));
         if matches!(fingerprint, HelpFingerprint::Reused) {
+            let error = result.unwrap_err();
             assert!(
-                format!("{:#}", result.unwrap_err())
-                    .contains("Help body changed without a fresh effective version")
+                format!("{error:#}")
+                    .contains("Help body changed without a fresh effective version"),
+                "{error:#}"
             );
             assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
             return;

@@ -104,6 +104,28 @@ pub(crate) fn admit_owned_forms(
     if !has_form && !has_reference && !membership && !body_hint {
         return Ok(None);
     }
+    if !has_form && !has_reference && !membership {
+        // The checker counts compared bodies, including byte-identical rows
+        // from a full ConfigSave. Establish that this stage actually changes
+        // a declared retained Form body before asking the registry planner to
+        // bind every version. Otherwise unrelated Help/module publication
+        // must keep its own validation and diagnostic contract.
+        let old = Rows::new(&source.active);
+        let pending = Rows::new(&source.staged);
+        let names = managed_family_body_names(&old.packed_descriptor_inventory()?)?;
+        let mut changed_body = false;
+        for name in names.iter().filter(|name| pending.contains(name)) {
+            if !old.same_payload(&pending, name)
+                && old.complete_content(name)? != pending.complete_content(name)?
+            {
+                changed_body = true;
+                break;
+            }
+        }
+        if !changed_body {
+            return Ok(None);
+        }
+    }
     let inventory = ordinary_stage_inventory(source)?;
     if !has_form && !has_reference {
         let root = parse_root_plain(&inflate_complete_row(
