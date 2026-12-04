@@ -408,8 +408,15 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             if module_case:
                 expected,changed=prepare_module_edit(case,initial_source,source)
                 row['changed_source_paths']=changed
-                row['baseline_native_diff_paths']=sorted(changed_paths(tree(old/'native-export'),initial))
-                row['baseline_native_equal']=not row['baseline_native_diff_paths']
+                native_export=old/'native-export'
+                row['baseline_native_available']=(native_export/'Configuration.xml').is_file()
+                if row['baseline_native_available']:
+                    row['baseline_native_diff_paths']=sorted(changed_paths(tree(native_export),initial))
+                    row['baseline_native_equal']=not row['baseline_native_diff_paths']
+                else:
+                    row['baseline_native_equal']=False
+                authored=tree(old/'source')
+                row['authored_module_diff_paths']=sorted(p for p in changed_paths(authored,initial) if p.startswith('CommonModules/'))
             elif picture_case:
                 expected,changed=prepare_picture_edit(case,initial_source,source)
                 row['changed_source_paths']=changed

@@ -257,6 +257,11 @@ and `verify-change` / `review-change` to each integrated increment.
   reuses the common optional-body registry proof, validates the measured
   native transparency variants, and proves actual File cycles and both
   SQL plans. Exact 1529 same-stage native and live SQL execution remain open.
+  [Existing CommonModule lifecycle](evidence/existing-common-module-membership-20261204.md)
+  binds optional code bodies and retained or first/last descriptor changes
+  through the same root registry projection. Six compact native-preimage
+  File cycles are logically exact and sixteen SQL plans pass; live SQL
+  and independent native same-stage measurement remain open.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,
