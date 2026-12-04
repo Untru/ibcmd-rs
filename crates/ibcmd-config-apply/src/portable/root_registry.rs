@@ -32,9 +32,85 @@ pub struct RootRegistryStageProjection {
     pub deleted_entries: Vec<(String, DeletedEntryKind)>,
 }
 
+/// Node tables exist even for ordinary non-distributed plans. Match the
+/// complete DBNames census to the source-bound descriptor proof; the
+/// executor must independently establish physical registration absence.
+pub(crate) fn registrationless_node_scope(
+    source: &ConfigurationSnapshot,
+    expected: Option<&BTreeSet<String>>,
+) -> Result<bool> {
+    let Some(expected) = expected else {
+        return Ok(false);
+    };
+    if source.params.iter().any(|row| {
+        row.name.to_ascii_lowercase().starts_with(
+            &ibcmd_restructure::service_cache::DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase(),
+        )
+    }) {
+        return Ok(false);
+    }
+    let bytes = Rows::new(&source.params)
+        .stored(ibcmd_restructure::service_cache::DB_NAMES)
+        .context("registration-free DBNames absent")?;
+    use ibcmd_restructure::names::{CONFIG_CHANGE_REGISTER_KIND, DbNames, EXCHANGE_NODE_KIND};
+    let names =
+        DbNames::parse(&ibcmd_restructure::configuration_service::inflate_complete_row(&bytes)?)?;
+    let mut ids = BTreeSet::new();
+    let mut numbers = BTreeSet::new();
+    for entry in names.entries {
+        if entry.kind == CONFIG_CHANGE_REGISTER_KIND {
+            return Ok(false);
+        }
+        if entry.kind == EXCHANGE_NODE_KIND
+            && (entry.number == 0 || !ids.insert(entry.uuid) || !numbers.insert(entry.number))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(&ids == expected)
+}
+
 impl RootRegistryStageProjection {
     pub fn source_fingerprint(&self) -> [u8; 32] {
         self.source_fingerprint
+    }
+
+    /// An isolated replacement of an existing CommonForm body proves the
+    /// registry and cache preimages but must not change them. Do not impose
+    /// the structural extension-scope requirement on this ordinary copy.
+    fn require_retained_common_form_body_only(&self, source: &ConfigurationSnapshot) -> Result<()> {
+        let params = Rows::new(&source.params);
+        ensure!(
+            self.added_rows.is_empty()
+                && self.removed_rows.is_empty()
+                && self.deleted_entries.is_empty()
+                && !self.palette_version_changed
+                && self.registry.added.is_empty()
+                && self.registry.removed.is_empty()
+                && !self.registry.root_nonmembership_changed
+                && self.registry.default_roles.is_none()
+                && !self.registry.modified.is_empty()
+                && self.registry.modified.iter().all(|change| {
+                    change.before == change.after
+                        && change.before.kind == COMMON_FORM_KIND
+                        && change.body_changed
+                        && !change.descriptor_changed
+                        && !change.registry_header_changed
+                        && change
+                            .before
+                            .service
+                            .optional_body()
+                            .is_some_and(|(_, present)| present)
+                })
+                && params.stored(REGISTRY).as_ref() == Some(&self.registry.registry.bytes)
+                && self.common_form_caches.len() == 2
+                && self
+                    .common_form_caches
+                    .iter()
+                    .all(|row| { params.stored(&row.name).as_ref() == Some(&row.bytes) }),
+            "retained CommonForm body replacement changes registry membership or service bytes"
+        );
+        Ok(())
     }
 }
 
@@ -279,15 +355,6 @@ fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
     let after = super::check::version_entries(&staged)?;
     let old = Rows::new(&source.active);
     let pending = Rows::new(&source.staged);
-    let form_names = super::check::root_body_names_many(
-        &source.active,
-        &source.staged,
-        &[(
-            COMMON_FORM_KIND,
-            optional_root_leaf_body_suffix(COMMON_FORM_KIND)
-                .context("CommonForm body route missing")?,
-        )],
-    )?;
     for body in &names {
         let owner = body
             .split_once('.')
@@ -301,12 +368,46 @@ fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
             return Ok(true);
         }
     }
-    // A retained body replacement needs the complete form proof only when
-    // it is an isolated form transition. Existing mixed body-only routes
-    // keep their own typed validator and must not be captured by this hint.
+    retained_common_form_body_hint(source)
+}
+
+/// Select the isolated retained CommonForm body route even when the ordinary
+/// display checker sees no descriptor change. This is only a hint, never an
+/// admission in its own right. Mixed body edits keep their separate route.
+pub(crate) fn retained_common_form_body_hint(source: &ConfigurationSnapshot) -> Result<bool> {
+    let suffix = optional_root_leaf_body_suffix(COMMON_FORM_KIND)
+        .context("CommonForm body route missing")?;
+    if !source.staged.iter().any(|row| {
+        row.name
+            .split_once('.')
+            .is_some_and(|(_, tail)| tail == suffix)
+    }) {
+        return Ok(false);
+    }
+    let state = source.validate()?;
+    let ActiveConfiguration::Applied(active) = state.active else {
+        return Ok(false);
+    };
+    let Some(staged) = state.staged else {
+        return Ok(false);
+    };
+    let form_names = super::check::root_body_names_many(
+        &source.active,
+        &source.staged,
+        &[(COMMON_FORM_KIND, suffix)],
+    )?;
+    if form_names.is_empty() {
+        return Ok(false);
+    }
+    let old = Rows::new(&source.active);
+    let pending = Rows::new(&source.staged);
+    let before = super::check::version_entries(&active)?;
+    let after = super::check::version_entries(&staged)?;
     let mut replaced_form = false;
     for body in &form_names {
-        if pending.contains(body)
+        if before.contains_key(body)
+            && after.contains_key(body)
+            && pending.contains(body)
             && old.complete_content(body)? != pending.complete_content(body)?
         {
             replaced_form = true;
@@ -346,6 +447,9 @@ pub(crate) fn admit_optional_leaf_lifecycle(
         return Ok(None);
     }
     let proof = project_root_registry_stage(source, profile)?;
+    if retained_common_form_body_hint(source)? {
+        proof.require_retained_common_form_body_only(source)?;
+    }
     ensure!(
         !proof.registry.other_root_nonmembership_changed,
         "optional root leaf lifecycle also changes unrelated Configuration properties"

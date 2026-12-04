@@ -179,6 +179,10 @@ pub struct ExistingRootRegistryProjection {
     /// default Role references). It is not implicit in this cache edit.
     pub root_nonmembership_changed: bool,
     pub other_root_nonmembership_changed: bool,
+    /// Non-distributed retained ExchangePlan owners; None requires the
+    /// separate configuration registration transition. Bind this census
+    /// to physical DBNames and backend table facts before publication.
+    pub registration_free_node_ids: Option<BTreeSet<String>>,
     common_form_caches: Option<CommonFormCacheTransition>,
 }
 
@@ -849,6 +853,10 @@ pub fn project_existing_root_registry(
         added: changes,
         removed: removals,
         modified: modifications,
+        registration_free_node_ids: super::exchange_plans::registration_free_nodes(
+            &previous,
+            &old_stored,
+        )?,
         common_form_caches,
         default_roles: {
             let before = configuration_default_role_ids(&previous.root)?;

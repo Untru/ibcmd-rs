@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     configuration_service::{inflate_complete_row, parse_root_plain},
     service_cache::{
-        DATA_PROCESSOR_KIND, REPORT_KIND, TEMPLATE_KIND, configuration_rows,
+        COMMON_FORM_KIND, DATA_PROCESSOR_KIND, REPORT_KIND, TEMPLATE_KIND, configuration_rows,
         rows::{HELP_PROPS, REGISTRY},
     },
 };
@@ -24,6 +24,7 @@ use crate::{
     portable::{
         ROLE_SECURITY_RELATIONS, RoleSecurityCensus, admit_optional_leaf_lifecycle,
         admit_registry_membership, admit_retained_leaves, check_change,
+        retained_common_form_body_hint,
     },
     snapshot::{
         ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
@@ -113,20 +114,31 @@ pub(super) fn candidate(
     let template_suffix =
         ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(TEMPLATE_KIND)
             .context("owned Template body route missing")?;
-    let changed_body_owners = staged
-        .iter()
-        .filter_map(|row| {
-            let RowName::Body { owner, suffix } = classify_name(&row.name) else {
-                return None;
-            };
-            (suffix == template_suffix
-                && active
-                    .get(&row.key())
-                    .is_some_and(|old| old.sha256 != row.sha256))
-            .then(|| owner.to_ascii_lowercase())
-        })
-        .collect::<BTreeSet<_>>();
-    if changed.is_empty() && !has_deleted && !has_new_body && changed_body_owners.is_empty() {
+    let form_suffix = optional_root_leaf_body_suffix(COMMON_FORM_KIND)
+        .context("CommonForm body route missing")?;
+    let changed_owners = |body_suffix: &str| {
+        staged
+            .iter()
+            .filter_map(|row| {
+                let RowName::Body { owner, suffix } = classify_name(&row.name) else {
+                    return None;
+                };
+                (suffix == body_suffix
+                    && active
+                        .get(&row.key())
+                        .is_some_and(|old| old.sha256 != row.sha256))
+                .then(|| owner.to_ascii_lowercase())
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let changed_body_owners = changed_owners(template_suffix);
+    let changed_form_owners = changed_owners(form_suffix);
+    if changed.is_empty()
+        && !has_deleted
+        && !has_new_body
+        && changed_body_owners.is_empty()
+        && changed_form_owners.is_empty()
+    {
         return Ok(false);
     }
     let packed = |name: &str| -> Result<Vec<u8>> {
@@ -143,6 +155,14 @@ pub(super) fn candidate(
         &root.configuration_uuid,
     )?)?)?;
     let kinds = crate::metadata_model::export::names::root_kinds(&tree);
+    if changed_form_owners
+        .iter()
+        .any(|id| kinds.get(id) == Some(&COMMON_FORM_KIND))
+    {
+        // Retained CommonForm copy still needs its exact source/cache proof,
+        // even if there is no metadata descriptor or application Node edit.
+        return Ok(true);
+    }
     if changed.is_empty()
         && !has_new_body
         && !kinds
@@ -174,12 +194,6 @@ pub(super) fn candidate(
     if changed
         .iter()
         .any(|id| kinds.get(id).is_some_and(|kind| recognized(kind)))
-    {
-        return Ok(true);
-    }
-    if changed_body_owners
-        .iter()
-        .any(|id| kinds.get(id) == Some(&ibcmd_restructure::service_cache::COMMON_FORM_KIND))
     {
         return Ok(true);
     }
@@ -359,8 +373,13 @@ const EXTENSION_STATE_TABLES: &[&str] = &[
     "_ExtensionsRestructNGS",
 ];
 
+fn append_registration_absence_guard(guard: &mut String) {
+    guard.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL THROW 57316, 'retained root leaf registration preimage drifted', 1;\n");
+}
+
 fn append_empty_scope_guard(guard: &mut String) {
-    guard.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL THROW 57316, 'retained root leaf registration preimage drifted', 1;\nDECLARE @ibcmd817_leaf_scope_touch int;\n");
+    append_registration_absence_guard(guard);
+    guard.push_str("DECLARE @ibcmd817_leaf_scope_touch int;\n");
     for table in EXTENSION_STATE_TABLES {
         writeln!(guard, "IF OBJECT_ID(N'dbo.{table}',N'U') IS NULL THROW 57316, 'retained root leaf extension-state table missing', 1; SELECT TOP(1) @ibcmd817_leaf_scope_touch=NULL FROM dbo.{table} WITH(TABLOCKX,HOLDLOCK); IF EXISTS(SELECT 1 FROM dbo.{table}) THROW 57316, 'retained root leaf extension preimage drifted', 1;").unwrap();
     }
@@ -395,17 +414,24 @@ pub(super) fn plan(
     active: &HashMap<(String, i32), RowMeta>,
 ) -> Result<Option<BoundRegistryEdit>> {
     let db = quote_ident(database)?;
+    let source = mssql::read(client, database)?;
+    let retained_form_body = retained_common_form_body_hint(&source)?;
     let mut query = format!(
         "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL"
     );
-    for table in EXTENSION_STATE_TABLES {
-        write!(query, " OR EXISTS (SELECT 1 FROM {db}.dbo.{table})").unwrap();
+    if !retained_form_body {
+        for table in EXTENSION_STATE_TABLES {
+            write!(query, " OR EXISTS (SELECT 1 FROM {db}.dbo.{table})").unwrap();
+        }
     }
     query.push_str(" THEN 0 ELSE 1 END");
     if super::scalar_i64(client, &query)? != 1 {
+        ensure!(
+            !retained_form_body,
+            "retained CommonForm body does not have a registration-free preimage"
+        );
         return Ok(None);
     }
-    let source = mssql::read(client, database)?;
     let mut bound = bind(&source, profile, staged, active)?;
     if let Some(proof) = bound.as_mut().filter(|proof| proof.role_lifecycle) {
         let scope = format!("{db}.");
@@ -475,12 +501,20 @@ fn bind(
 ) -> Result<Option<BoundRegistryEdit>> {
     let mut check = check_change(source, profile)?;
     let ordinary_display = crate::portable::display::admit(source, &check)?.is_some();
-    let optional_leaf =
-        if check.stats.added_files != 0 || check.stats.removed_files != 0 || !ordinary_display {
-            admit_optional_leaf_lifecycle(source, profile, &mut check)?
-        } else {
-            None
-        };
+    let retained_form_body = retained_common_form_body_hint(source)?;
+    let optional_leaf = if retained_form_body
+        || check.stats.added_files != 0
+        || check.stats.removed_files != 0
+        || !ordinary_display
+    {
+        admit_optional_leaf_lifecycle(source, profile, &mut check)?
+    } else {
+        None
+    };
+    ensure!(
+        !retained_form_body || optional_leaf.is_some(),
+        "retained CommonForm body has no complete registry/cache proof"
+    );
     let role_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.role_lifecycle);
@@ -520,7 +554,11 @@ fn bind(
     if proof.is_none() && owned.is_none() {
         return Ok(None);
     }
-    for state in source.schema_storage.iter().filter(|state| state.id != 0) {
+    for state in source
+        .schema_storage
+        .iter()
+        .filter(|state| state.id != 0 && !retained_form_body)
+    {
         ensure!(
             state.id == 1
                 && ibcmd_restructure::schema::DbSchema::parse(&state.current_schema)?.is_empty(),
@@ -536,15 +574,25 @@ fn bind(
     let registration_free = if let Some(stage) = &owned {
         // plan() and the transactional guard independently establish
         // absence of both physical configuration-registration relations.
-        crate::portable::owned_templates::registrationless_owned_template_scope(
+        crate::portable::registrationless_node_scope(
             source,
-            &stage.proof,
+            stage.proof.registration_free_node_ids.as_ref(),
         )?
     } else {
-        ibcmd_restructure::names::DbNames::parse_row(&dbnames)?
-            .numbers_of(ibcmd_restructure::names::EXCHANGE_NODE_KIND)
-            .next()
-            .is_none()
+        let expected = proof
+            .as_ref()
+            .context("root leaf projection disappeared")?
+            .registry
+            .registration_free_node_ids
+            .as_ref();
+        if expected.is_some_and(BTreeSet::is_empty) {
+            ibcmd_restructure::names::DbNames::parse_row(&dbnames)?
+                .numbers_of(ibcmd_restructure::names::EXCHANGE_NODE_KIND)
+                .next()
+                .is_none()
+        } else {
+            crate::portable::registrationless_node_scope(source, expected)?
+        }
     };
     ensure!(
         registration_free,
@@ -728,7 +776,11 @@ fn bind(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut guard = mssql::guard_sql(source)?;
-    append_empty_scope_guard(&mut guard);
+    if retained_form_body {
+        append_registration_absence_guard(&mut guard);
+    } else {
+        append_empty_scope_guard(&mut guard);
+    }
     Ok(Some(BoundRegistryEdit {
         descriptors,
         added_rows: proof.added_rows,
@@ -1661,6 +1713,17 @@ mod tests {
         body: bool,
         changed_property: bool,
     ) -> (BTreeMap<String, Vec<u8>>, String, String) {
+        resource_stage_with_exchange(profile, leaf, member, body, changed_property, None)
+    }
+
+    fn resource_stage_with_exchange(
+        profile: BootstrapProfile,
+        leaf: FixtureLeaf,
+        member: bool,
+        body: bool,
+        changed_property: bool,
+        exchange: Option<bool>,
+    ) -> (BTreeMap<String, Vec<u8>>, String, String) {
         use ibcmd_metadata_model::metadata_model::root;
         assert!(!body || member);
         let (runtime, dialect, empty) = match profile {
@@ -1731,11 +1794,18 @@ mod tests {
         } else {
             String::new()
         };
+        let exchange_member = if exchange.is_some() {
+            "<ExchangePlan>CovTemplate</ExchangePlan>"
+        } else {
+            ""
+        };
         let root_xml = fs::read_to_string(scaffold.join("Configuration.xml"))
             .unwrap()
             .replace(
                 "</ChildObjects>",
-                &format!("<Catalog>CovTemplate</Catalog>{membership}</ChildObjects>"),
+                &format!(
+                    "<Catalog>CovTemplate</Catalog>{exchange_member}{membership}</ChildObjects>"
+                ),
             );
         let mut files = vec![
             (
@@ -1753,6 +1823,19 @@ mod tests {
         ];
         if member {
             files.push((anchor.join(descriptor), Arc::new(xml)));
+        }
+        if let Some(distributed) = exchange {
+            let path = "ExchangePlans/CovTemplate.xml";
+            let mut xml = fs::read_to_string(public.join(path)).unwrap();
+            if distributed {
+                let changed = xml.replace(
+                    "<DistributedInfoBase>false</DistributedInfoBase>",
+                    "<DistributedInfoBase>true</DistributedInfoBase>",
+                );
+                assert_ne!(xml, changed);
+                xml = changed;
+            }
+            files.push((anchor.join(path), Arc::new(xml.into_bytes())));
         }
         let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
         let catalog = compiler
@@ -1832,6 +1915,278 @@ mod tests {
     #[test]
     fn common_form_lifecycle_binds_sql_and_shared_postgres_publication() {
         resource_lifecycle_binds_sql_and_shared_postgres_publication(FixtureLeaf::Form);
+    }
+
+    #[test]
+    fn root_leaf_lifecycle_with_non_distributed_nodes_requires_physical_absence() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for leaf in [FixtureLeaf::Form, FixtureLeaf::Module] {
+                for distributed in [false, true] {
+                    let (before, _, _) = resource_stage_with_exchange(
+                        profile,
+                        leaf,
+                        false,
+                        false,
+                        false,
+                        Some(distributed),
+                    );
+                    let (after, body, _) = resource_stage_with_exchange(
+                        profile,
+                        leaf,
+                        true,
+                        true,
+                        false,
+                        Some(distributed),
+                    );
+                    for (a, b) in [
+                        (before.clone(), after.clone()),
+                        (after.clone(), before.clone()),
+                    ] {
+                        let expected = b.get(&body).cloned();
+                        let (mut source, added, removed) = transition_packed(profile, a, b);
+                        let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                        let names = staged
+                            .iter()
+                            .map(|row| row.name.as_str())
+                            .collect::<BTreeSet<_>>();
+                        let active = source
+                            .active
+                            .iter()
+                            .filter(|row| names.contains(row.name.as_str()))
+                            .map(|row| {
+                                let row = meta(row);
+                                (row.key(), row)
+                            })
+                            .collect();
+                        let bound = bind(&source, profile, &staged, &active);
+                        if distributed {
+                            assert!(
+                                bound.is_err(),
+                                "distributed root lifecycle needs registration work"
+                            );
+                        } else {
+                            let bound = bound
+                                .unwrap_or_else(|err| panic!("{profile:?}/{leaf:?}: {err:#}"))
+                                .expect("non-distributed Node proof");
+                            assert_eq!(bound.added_rows, added);
+                            assert_eq!(
+                                bound.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
+                                removed
+                            );
+                            assert!(
+                                bound
+                                    .guard
+                                    .contains("retained root leaf registration preimage drifted")
+                            );
+                            let mut stale_nodes = source.clone();
+                            let row = stale_nodes
+                                .params
+                                .iter_mut()
+                                .find(|row| {
+                                    row.name.eq_ignore_ascii_case(
+                                        ibcmd_restructure::service_cache::DB_NAMES,
+                                    )
+                                })
+                                .unwrap();
+                            let mut names =
+                                ibcmd_restructure::names::DbNames::parse_row(&row.bytes).unwrap();
+                            names
+                                .entries
+                                .iter_mut()
+                                .find(|entry| {
+                                    entry.kind == ibcmd_restructure::names::EXCHANGE_NODE_KIND
+                                })
+                                .unwrap()
+                                .uuid = uuid::Uuid::new_v4().to_string();
+                            row.bytes = names.to_row().unwrap();
+                            row.data_size = row.bytes.len() as u64;
+                            assert!(bind(&stale_nodes, profile, &staged, &active).is_err());
+                        }
+                        let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                        for row in source
+                            .active
+                            .iter_mut()
+                            .chain(&mut source.staged)
+                            .chain(&mut source.params)
+                            .chain(&mut source.files)
+                        {
+                            row.creation = stamp.clone();
+                            row.modified = stamp.clone();
+                        }
+                        let binding = "root lifecycle with existing Nodes".to_owned();
+                        let make_context = |absent: Option<bool>| {
+                            let mut context =
+                                ChangeContext::verified(&source, binding.clone(), profile, true)
+                                    .unwrap();
+                            if let Some(value) = absent {
+                                context = context.with_configuration_registration_absent(value);
+                            }
+                            let facts = StructuralFacts::verified(
+                                &source,
+                                binding.clone(),
+                                BTreeSet::new(),
+                                ExtensionInputs {
+                                    adoptions_read: true,
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                            context.with_structural_facts(&source, facts).unwrap()
+                        };
+                        for absent in [None, Some(false)] {
+                            assert!(plan_change(&source, &make_context(absent), &stamp).is_err());
+                        }
+                        let plan = plan_change(&source, &make_context(Some(true)), &stamp);
+                        if distributed {
+                            assert!(plan.is_err());
+                        } else {
+                            let plan = plan.unwrap();
+                            assert!(
+                                plan.created_tables().is_empty() && plan.output().staged.is_empty()
+                            );
+                            assert_eq!(plan.output().schema_storage, source.schema_storage);
+                            assert_eq!(
+                                logical_stored_row("Config", &plan.output().active, &body).unwrap(),
+                                expected
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_common_form_body_checks_cache_preimage_without_extension_restriction() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        use ibcmd_restructure::service_cache::rows::SYNONYMS;
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (before, body, _) = resource_stage(profile, FixtureLeaf::Form, true, true, false);
+            let mut after = before.clone();
+            let runtime = match profile {
+                BootstrapProfile::Platform83 => "8.3.27.2214",
+                BootstrapProfile::Platform85 => "8.5.1.1529",
+            };
+            let xml = fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "../../tests/fixtures/1c-fixtures/coverage/{runtime}/combined/native/CommonForms/CovManagedFormTemplate/Ext/Form.xml"
+            )))
+            .unwrap();
+            let replacement = ibcmd_metadata_blob::pack_form_body_blob_from_form_xml_base_free(
+                &xml,
+                Some(b"// changed form module\r\n"),
+                None,
+            )
+            .unwrap()
+            .blob;
+            assert_ne!(before[&body], replacement);
+            after.insert(body.clone(), replacement);
+            for (a, b) in [
+                (before.clone(), after.clone()),
+                (after.clone(), before.clone()),
+            ] {
+                let expected = b[&body].clone();
+                let (mut source, added, removed) = transition_packed(profile, a, b);
+                assert!(added.is_empty() && removed.is_empty());
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let row = meta(row);
+                        (row.key(), row)
+                    })
+                    .collect();
+                assert!(
+                    candidate(&SelectedSnapshot(&source), "synthetic", &staged, &active).unwrap(),
+                    "{profile:?}: form body replacement must bind the original cache"
+                );
+                let bound = bind(&source, profile, &staged, &active)
+                    .unwrap()
+                    .expect("form body proof");
+                assert!(
+                    bound
+                        .cache_rows_for_epoch(&source.params)
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_eq!(
+                    bound.registry_for_epoch(&source.params).unwrap().bytes,
+                    bound.old_registry
+                );
+                assert!(
+                    !bound
+                        .guard
+                        .contains("retained root leaf extension preimage drifted")
+                );
+                let at = source
+                    .params
+                    .iter()
+                    .position(|row| row.name == HELP_PROPS)
+                    .unwrap();
+                let mut invalid = source.clone();
+                invalid.params[at].bytes = deflate(b"invalid HelpProps").unwrap();
+                invalid.params[at].data_size = invalid.params[at].bytes.len() as u64;
+                assert!(bind(&invalid, profile, &staged, &active).is_err());
+
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let context = |source: &ConfigurationSnapshot| {
+                    let binding = "settled-extension body replacement".to_owned();
+                    let facts = StructuralFacts::verified(
+                        source,
+                        binding.clone(),
+                        BTreeSet::new(),
+                        ExtensionInputs {
+                            registered: 1,
+                            adoptions_read: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                    ChangeContext::verified(source, binding, profile, false)
+                        .unwrap()
+                        .with_structural_facts(source, facts)
+                        .unwrap()
+                };
+                let plan = plan_change(&source, &context(&source), &stamp).unwrap();
+                assert!(plan.created_tables().is_empty() && plan.output().staged.is_empty());
+                assert_eq!(plan.output().schema_storage, source.schema_storage);
+                assert_eq!(
+                    logical_stored_row("Config", &plan.output().active, &body).unwrap(),
+                    Some(expected)
+                );
+                for key in [REGISTRY, HELP_PROPS, SYNONYMS] {
+                    assert_eq!(
+                        logical_stored_row("Params", &plan.output().params, key).unwrap(),
+                        logical_stored_row("Params", &source.params, key).unwrap()
+                    );
+                }
+                source.params[at].bytes = deflate(b"invalid HelpProps").unwrap();
+                source.params[at].data_size = source.params[at].bytes.len() as u64;
+                assert!(plan_change(&source, &context(&source), &stamp).is_err());
+            }
+        }
     }
 
     fn report_schema_stage(

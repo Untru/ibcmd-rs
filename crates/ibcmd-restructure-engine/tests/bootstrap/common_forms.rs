@@ -318,6 +318,30 @@ fn retained_common_form_membership_matches_the_complete_registry() {
                     )
                     .is_err()
             );
+            // A CommonForm never owns ObjectPresentation. A stale key for
+            // either the future or the removed identity must not survive.
+            use ibcmd_restructure_engine::restructure::caches::synonyms::PROPERTY_SECTIONS;
+            let &(_, other_section) = PROPERTY_SECTIONS
+                .iter()
+                .find(|(name, _)| *name == "ObjectPresentation")
+                .unwrap();
+            for (proof, prior) in [(&forward, &before), (&reverse, &after)] {
+                let mut stale =
+                    Synonyms::parse(&inflate(&packed(prior, rows::SYNONYMS)).unwrap()).unwrap();
+                stale.sections[other_section].entries.push((
+                    forms.first().unwrap().clone(),
+                    Synonyms::value(&[("ru".into(), "Stale".into())]),
+                ));
+                assert!(
+                    proof
+                        .plan_common_form_caches(
+                            &packed(prior, rows::HELP_PROPS),
+                            &deflate(&stale.render()).unwrap(),
+                        )
+                        .is_err(),
+                    "{profile:?}/{cohort}: unbound CommonForm presentation key"
+                );
+            }
             let mut corrupt = new.clone();
             let member = forward.added.iter().find(|change| {
                 matches!(&change.service, RootLeafService::CommonFormResource {facts, ..} if facts.is_managed)
@@ -336,6 +360,119 @@ fn retained_common_form_membership_matches_the_complete_registry() {
                     profile,
                 })
                 .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn retained_common_form_refuses_an_owned_form_with_wrong_registry_parent_or_class() {
+    use ibcmd_restructure::descriptor::owned_forms;
+    use ibcmd_restructure_engine::{
+        restructure::bootstrap::{ExistingRootRegistryInput, project_existing_root_registry},
+        si,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let source = |common_form_descriptors| {
+            member_source_input(
+                profile,
+                false,
+                Some(1),
+                true,
+                MemberSource {
+                    common_form_descriptors,
+                    owned_forms: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let old = source(false);
+        let new = source(true);
+        let bootstrap = plan(&old, &opts).unwrap();
+        let registry = bootstrap
+            .params
+            .iter()
+            .find(|row| row.name == rows::REGISTRY)
+            .unwrap();
+        let raw = inflate(&registry.bytes).unwrap();
+        let parsed = si::parse(&raw).unwrap();
+        let record_for = |kind: &str| {
+            let owner = descriptor_names(&old, kind).remove(0);
+            let descriptor = ibcmd_restructure::brace::parse_row_strict(
+                &inflate(&old.staged_rows[&owner]).unwrap(),
+            )
+            .unwrap();
+            let id = owned_forms(kind, &descriptor).unwrap().identities.remove(0);
+            &parsed.records[parsed.index_of(&id).unwrap()]
+        };
+        let catalog = record_for("Catalog");
+        let document = record_for("Document");
+        assert_ne!(catalog.parent, document.parent);
+        assert_ne!(catalog.kind, document.kind);
+        let text = std::str::from_utf8(&raw).unwrap();
+        // Keep the complete preorder and class first-use table intact while
+        // swapping just the two declared identities. This is structurally
+        // valid as SI, but binds both form identities to the wrong owner.
+        let swapped = text
+            .replace(&catalog.uuid, "FORM_PLACEHOLDER")
+            .replace(&document.uuid, &catalog.uuid)
+            .replace("FORM_PLACEHOLDER", &document.uuid);
+        let corrupted = deflate(swapped.as_bytes()).unwrap();
+        assert!(si::parse(swapped.as_bytes()).is_ok());
+        assert!(
+            project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &old.staged_rows,
+                effective: &new.staged_rows,
+                registry: &corrupted,
+                profile,
+            })
+            .is_err(),
+            "{profile:?}: preorder-valid swapped owned form identities"
+        );
+        let wrong_classes = text
+            .replace(&parsed.classes[catalog.kind], "CLASS_PLACEHOLDER")
+            .replace(
+                &parsed.classes[document.kind],
+                &parsed.classes[catalog.kind],
+            )
+            .replace("CLASS_PLACEHOLDER", &parsed.classes[document.kind]);
+        let corrupted = deflate(wrong_classes.as_bytes()).unwrap();
+        assert!(
+            project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &old.staged_rows,
+                effective: &new.staged_rows,
+                registry: &corrupted,
+                profile,
+            })
+            .is_err(),
+            "{profile:?}: wrong class identity at the original class index"
+        );
+        let prefix = format!("{},{},{},", document.uuid, document.parent, document.kind);
+        assert!(text[document.start..document.end].starts_with(&prefix));
+        for (parent, class) in [
+            (&catalog.parent, document.kind),
+            (&document.parent, catalog.kind),
+        ] {
+            let invalid = text.replacen(
+                &prefix,
+                &format!("{},{},{class},", document.uuid, parent),
+                1,
+            );
+            assert_ne!(text, invalid);
+            let invalid = deflate(invalid.as_bytes()).unwrap();
+            assert!(
+                project_existing_root_registry(&ExistingRootRegistryInput {
+                    before: &old.staged_rows,
+                    effective: &new.staged_rows,
+                    registry: &invalid,
+                    profile,
+                })
+                .is_err(),
+                "{profile:?}: owned form registry parent/class was not bound"
             );
         }
     }

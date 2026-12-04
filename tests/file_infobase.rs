@@ -4258,15 +4258,20 @@ fn existing_file_common_picture_optional_body_cycle_on_both_profiles() {
 
 #[test]
 fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
-    existing_file_common_resource_lifecycle(false);
+    existing_file_common_resource_lifecycle(false, false);
 }
 
 #[test]
 fn existing_file_common_form_lifecycle_on_both_exact_profiles() {
-    existing_file_common_resource_lifecycle(true);
+    existing_file_common_resource_lifecycle(true, false);
 }
 
-fn existing_file_common_resource_lifecycle(form: bool) {
+#[test]
+fn existing_file_common_form_lifecycle_with_nodes_on_both_exact_profiles() {
+    existing_file_common_resource_lifecycle(true, true);
+}
+
+fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{
         configuration_service::inflate_complete_row,
@@ -4343,6 +4348,22 @@ fn existing_file_common_resource_lifecycle(form: bool) {
             .uuid;
         let mut input = files(&fixtures().join(fixture));
         input.remove("ConfigDumpInfo.xml");
+        if exchange_node {
+            let config = String::from_utf8(input["Configuration.xml"].clone()).unwrap();
+            let config = config.replace(
+                "\t\t</ChildObjects>",
+                "\t\t\t<ExchangePlan>CovTemplate</ExchangePlan>\r\n\t\t</ChildObjects>",
+            );
+            assert!(config.contains("<ExchangePlan>CovTemplate</ExchangePlan>"));
+            input.insert("Configuration.xml".into(), config.into_bytes());
+            let path = "ExchangePlans/CovTemplate.xml";
+            let xml = fs::read(public.join(path)).unwrap();
+            assert!(
+                String::from_utf8_lossy(&xml)
+                    .contains("<DistributedInfoBase>false</DistributedInfoBase>")
+            );
+            input.insert(path.into(), xml);
+        }
         let write = |root: &Path, values: &BTreeMap<String, Vec<u8>>| {
             for (relative, bytes) in values {
                 let path = root.join(relative);
@@ -4380,6 +4401,17 @@ fn existing_file_common_resource_lifecycle(form: bool) {
         ok(&run("export", Some(&baseline)));
         let old_registry = registry(&base);
         let old_physical = physical(&base);
+        if exchange_node {
+            assert!(old_physical.1.iter().any(|(name, rows)| {
+                name.to_ascii_uppercase().starts_with("_NODE") && !rows.is_empty()
+            }));
+            assert!(
+                !old_physical
+                    .0
+                    .iter()
+                    .any(|table| table.name.to_ascii_uppercase().starts_with("_CONFIGCHNGR"))
+            );
+        }
         let old_help = service(&base, HELP_PROPS);
         let old_synonyms = service(&base, SYNONYMS);
         let mut absent = files(&baseline);

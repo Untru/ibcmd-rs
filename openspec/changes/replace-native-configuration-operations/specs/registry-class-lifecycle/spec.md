@@ -479,6 +479,13 @@ publication.
 - **THEN** the engine SHALL preserve the existing node data and publish the Template registry changes without synthesizing configuration registrations
 - **AND** any distributed plan, mismatched allocation or present or unverified configuration-registration relation SHALL require the separate registration transition before publication.
 
+#### Scenario: Ordinary root-leaf edits preserve non-distributed nodes
+
+- **GIVEN** a retained root-leaf or CommonForm transition and a complete non-distributed ExchangePlan census whose allocated Node relations match DBNames
+- **WHEN** the backend proves both configuration-registration relations absent under its publication lock
+- **THEN** the engine SHALL publish the verified root-leaf registry/cache transition without modifying Node data or introducing a registration relation
+- **AND** a distributed plan or unbound physical registration state SHALL require its own registration transition before publication.
+
 ### Requirement: Reconcile retained CommonForm generations
 
 The autonomous publication engine SHALL reconcile CommonForm membership,
@@ -505,3 +512,11 @@ configuration operations.
 - **GIVEN** a duplicated, unbound or inconsistent prior CommonForm cache entry, a foreign or invalid body, or a descriptor change not represented by the service contract
 - **WHEN** publication is planned
 - **THEN** it SHALL refuse before changing the active configuration or its stage.
+
+#### Scenario: Replace only a retained CommonForm body
+
+- **GIVEN** an applied managed CommonForm, unchanged descriptor/membership, and a staged valid replacement of its existing body
+- **WHEN** publication is planned against the exact locked active and staged inventories
+- **THEN** the engine SHALL bind the previously published body, the exact parent-specific Form registry records, form-type properties and presentation keys, including absence in inapplicable sections
+- **AND** it SHALL preserve the existing packed registry and representation caches, without requiring removal of settled unrelated extensions solely for the body replacement
+- **AND** a stale selected preimage SHALL refuse before a configuration mutation.

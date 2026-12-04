@@ -1,9 +1,12 @@
 """Offline comparison/census tests; this file never connects to a database."""
 import copy
+import base64
+import hashlib
 import importlib.util
 from pathlib import Path
 import sys
 import unittest
+import zlib
 
 sys.dont_write_bytecode = True
 spec=importlib.util.spec_from_file_location('sql_leaf_oracle',Path(__file__).with_name('native-retained-registry-sql.py'))
@@ -73,6 +76,20 @@ class CensusTests(unittest.TestCase):
         first=oracle.read_json('{"value":12345678901234567890.1234567891}')
         second=oracle.read_json('{"value":12345678901234567890.1234567892}')
         self.assertNotEqual(oracle.canonical(first),oracle.canonical(second))
+
+    def test_common_form_cache_comparison_reads_all_exact_streams(self):
+        source = snapshot()
+        source['tables']['Params'] = []
+        expected = {}
+        for kind, name in oracle.common_form.CACHES.items():
+            plain = kind.encode()
+            encoder = zlib.compressobj(wbits=-15)
+            packed = encoder.compress(plain) + encoder.flush()
+            source['tables']['Params'].append(row(name, base64.b64encode(packed).decode()))
+            expected[kind] = hashlib.sha256(plain).hexdigest()
+        self.assertEqual(oracle.common_form_caches(source), expected)
+        source['tables']['Params'].pop()
+        with self.assertRaises(RuntimeError): oracle.common_form_caches(source)
 
 
 if __name__=='__main__':

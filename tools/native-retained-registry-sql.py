@@ -25,6 +25,9 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('file_lifecycle', Path(__file__).with_name('native-role-lifecycle.py'))
 fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixture)
+form_spec = importlib.util.spec_from_file_location('common_form_lifecycle', Path(__file__).with_name('native-common-form-lifecycle.py'))
+common_form = importlib.util.module_from_spec(form_spec)
+form_spec.loader.exec_module(common_form)
 GIB = 1024**3
 MIB = 1024**2
 RESERVE = 20 * GIB
@@ -41,6 +44,7 @@ SQL_HELPERS = {
 SERVICE_TABLES = frozenset(('config', 'configsave', 'params', 'files'))
 REGISTRY = '1a621f0f-5568-4183-bd9f-f6ef670e7090.si'
 ROLE_CASES = frozenset({case for case,*_ in fixture.CASES}|set(fixture.FIRST_CASES)|{fixture.RETAINED_BODY_CASE})
+COMMON_FORM_CASES = {f'common-form-{mode}-{stage}': (mode, stage) for mode in ('composition','presentation') for stage in ('body','flags','remove')}
 PG_CENSUS = r"""BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
 SELECT format('SELECT json_build_object(''kind'',''table'',''name'',%L,''rows'',coalesce(json_agg(row_to_json(r)),''[]''::json)) FROM ONLY public.%I r;',relname,relname) FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind='r' ORDER BY relname
 \gexec
@@ -128,13 +132,13 @@ def differences(left, right):
     }
 
 
-def registry_plain(snapshot):
+def param_plain(snapshot, name):
     params=[rows for name,rows in snapshot['tables'].items() if name.lower()=='params']
     require(len(params)==1,'missing or ambiguous Params table')
     parts=[]
     for row in params[0]:
         fields={k.lower():v for k,v in row.items()}
-        if fields['filename'].lower()!=REGISTRY:
+        if fields['filename'].lower()!=name:
             continue
         binary=fields['binarydata']
         if isinstance(binary,dict):
@@ -149,6 +153,14 @@ def registry_plain(snapshot):
     plain=decoder.decompress(b''.join(data for _,data in parts))+decoder.flush()
     require(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail,'invalid complete registry stream')
     return plain
+
+
+def registry_plain(snapshot):
+    return param_plain(snapshot, REGISTRY)
+
+
+def common_form_caches(snapshot):
+    return {kind: hashlib.sha256(param_plain(snapshot, name)).hexdigest() for kind, name in common_form.CACHES.items()}
 
 
 def no_assigned_users(snapshot):
@@ -308,6 +320,7 @@ class Case:
         self.config('native-export-before',src,'config','export',original_source)
         source_tree=lambda path:{n:h for n,h in fixture.tree(path).items() if n!='ConfigDumpInfo.xml'}
         role=self.case in ROLE_CASES
+        form_case=COMMON_FORM_CASES.get(self.case)
         role_source,role_entry,role_target,role_target_entry=self.source,self.entry,self.target,self.target_entry
         if role:
             self.receipt['empty_security_seed']=no_assigned_users(before)
@@ -339,6 +352,8 @@ class Case:
         membership=self.case in fixture.REGISTRY_ONLY_CASES
         if role:
             expected,changed=fixture.prepare_role_edit(self.case,role_source,role_entry,role_target,role_target_entry,self.donor,original_source,edit,self.run)
+        elif form_case:
+            expected=common_form.create_source(original_source,edit,form_case[1],self.profile)
         elif membership:
             fixture.prepare_membership_export(self.case,self.source,self.entry,self.target,self.target_entry,edit,original_source)
         else:
@@ -347,11 +362,18 @@ class Case:
             p=edit/relative
             p.write_bytes(fixture.replace_bytes_once(p.read_bytes(),old,new))
         edited=fixture.tree(edit)
-        actual_changed=fixture.verified_delta(self.case,original,source_tree(edit))
+        if form_case:
+            actual_changed=common_form.source_delta(original,source_tree(edit))
+            stage=form_case[1]
+            paths=({common_form.BODY} if stage=='body' else {common_form.BODY,common_form.DESCRIPTOR} if stage=='flags' else
+                   {'Configuration.xml'}|{name for name in original if name.startswith('CommonForms/')})
+            require(set(actual_changed)==paths and source_tree(edit)==expected,'unexpected CommonForm source delta')
+        else:
+            actual_changed=fixture.verified_delta(self.case,original,source_tree(edit))
         if role:
             require(changed==actual_changed, 'canonical Role edit changed a different path census')
         changed=actual_changed
-        if not membership and not role:
+        if not membership and not role and not form_case:
             require(changed==[relative], 'unexpected source delta')
         self.receipt['changed_source_paths']=changed
         self.receipt['edited_source']=edited
@@ -376,6 +398,8 @@ class Case:
         self.receipt['native_stage_empty']=stage_empty(native)
         if role:
             self.receipt['native_role_semantic_differences']=fixture.role_export_differences(edit,self.run/'native-export',expected,source_tree(self.run/'native-export'),changed)
+        if form_case:
+            self.receipt['native_form_caches']=common_form_caches(native)
         self.receipt['native_reference_complete']=True
         self.record()
         own=self.config('candidate-apply-edit',dst,'config','apply','--dynamic=disable','--force',own=True,accepted=None)
@@ -399,11 +423,15 @@ class Case:
             self.receipt['native_candidate_source_equal']=source_tree(self.run/'native-export')==source_tree(self.run/'candidate-export')
             self.receipt['candidate_role_semantic_differences']=fixture.role_export_differences(edit,self.run/'candidate-export',expected,source_tree(self.run/'candidate-export'),changed)
             self.receipt['registry_plain_equal']=registry_plain(native)==registry_plain(candidate)
+        if form_case:
+            self.receipt['native_candidate_source_equal']=source_tree(self.run/'native-export')==source_tree(self.run/'candidate-export')
+            self.receipt['candidate_form_caches']=common_form_caches(candidate)
+            self.receipt['form_caches_plain_equal']=self.receipt['native_form_caches']==self.receipt['candidate_form_caches']
         # Standalone own-source preparation as well as the cloned native
         # stage: reverse precisely the same property from the candidate's
         # canonical export and verify the complete initial source tree.
         reverse=self.run/'candidate-reverse-source'
-        if membership or role:
+        if membership or role or form_case:
             shutil.copytree(original_source,reverse)
         else:
             shutil.copytree(self.run/'candidate-export',reverse)
@@ -425,6 +453,11 @@ class Case:
             if role:
                 self.receipt['reverse_registry_plain_equal']=registry_plain(before)==registry_plain(reverted)
             self.receipt['own_source_roundtrip'] &= self.receipt['reverse_registry_equal'] and not restored['nonservice_tables_changed'] and restored['catalog_equal']
+        if form_case:
+            restored=differences(before,reverted)
+            self.receipt['reverse_form_caches_plain_equal']=common_form_caches(before)==common_form_caches(reverted)
+            self.receipt['reverse_registry_equal']=REGISTRY not in {name for name,_ in restored['service_payload_changes']['params']}
+            self.receipt['form_logical_pass']=(self.receipt['source_equal'] and self.receipt['own_source_roundtrip'] and self.receipt['native_stage_empty'] and self.receipt['candidate_stage_empty'] and self.receipt['form_caches_plain_equal'] and self.receipt['reverse_form_caches_plain_equal'] and self.receipt['native_transition']['catalog_equal'] and not self.receipt['native_transition']['nonservice_tables_changed'] and compare['catalog_equal'] and not compare['nonservice_tables_changed'] and not restored['nonservice_tables_changed'] and restored['catalog_equal'] and not self.receipt['candidate_repeat']['tables_changed'] and self.receipt['candidate_repeat']['catalog_equal'])
         params_changed={name for name,_ in compare['service_payload_changes']['params']}
         self.receipt['registry_equal']=REGISTRY not in params_changed
         self.receipt['dbnames_equal']=not params_changed.intersection({'dbnames','dbnamesversion-dbnames'})
@@ -460,9 +493,9 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend',choices=('mssql','postgres','all'),default='all')
     parser.add_argument('--profile',action='append',choices=fixture.PROFILES)
-    parser.add_argument('--matrix',choices=('retained','membership','roles','all'),default='retained')
+    parser.add_argument('--matrix',choices=('retained','membership','roles','common-forms','all'),default='retained')
     parser.add_argument('--controls',type=Path,help='immutable Role controls, required for roles')
-    parser.add_argument('--case',action='append',choices=sorted(set(fixture.RETAINED_DESCRIPTORS)|set(fixture.REGISTRY_ONLY_CASES)|ROLE_CASES))
+    parser.add_argument('--case',action='append',choices=sorted(set(fixture.RETAINED_DESCRIPTORS)|set(fixture.REGISTRY_ONLY_CASES)|ROLE_CASES|set(COMMON_FORM_CASES)))
     parser.add_argument('--binary',type=Path)
     parser.add_argument('--binary-sha256')
     parser.add_argument('--native27',type=Path,required=True)
@@ -492,6 +525,13 @@ def main():
         require(args.controls is not None,'Role matrix requires --controls')
         cohort=fixture.role_cohort_plans(ROOT,args.controls,valid_first=True)
         selected=ROLE_CASES
+    elif args.matrix=='common-forms':
+        selected=set(COMMON_FORM_CASES)
+        cohort=[]
+        executables=dict(zip(fixture.PROFILES,(args.native27,args.native85),strict=True))
+        for profile, mode, folder, entry in common_form.frozen_controls(ROOT):
+            require(fixture.sha(executables[profile])==entry['native_sha256'],'CommonForm native reference executable differs')
+            cohort.extend((profile,case,folder,folder,entry,entry,None) for case,(selected_mode,_) in COMMON_FORM_CASES.items() if mode==selected_mode)
     else:
         selected=set(fixture.RETAINED_DESCRIPTORS if args.matrix!='membership' else ())
         if args.matrix!='retained': selected.update(fixture.REGISTRY_ONLY_CASES)
@@ -529,7 +569,7 @@ def main():
                         job.record()
                     finally:
                         job.cleanup()
-                    summary['cases'].append({'backend':backend,'profile':profile,'case':case,'receipt_sha256':fixture.sha(job.run/'manifest.json'),'native_reference_complete':job.receipt.get('native_reference_complete',False),'candidate_apply_exit':job.receipt.get('candidate_apply_exit'),'stable_roundtrip':job.receipt.get('stable_roundtrip',False),'refusal_preserved_stage':job.receipt.get('refusal_preserved_stage'),'strict_pass':job.receipt.get('strict_pass',False),'cleanup':job.receipt['cleanup']})
+                    summary['cases'].append({'backend':backend,'profile':profile,'case':case,'receipt_sha256':fixture.sha(job.run/'manifest.json'),'native_reference_complete':job.receipt.get('native_reference_complete',False),'candidate_apply_exit':job.receipt.get('candidate_apply_exit'),'stable_roundtrip':job.receipt.get('stable_roundtrip',False),'form_logical_pass':job.receipt.get('form_logical_pass',False),'refusal_preserved_stage':job.receipt.get('refusal_preserved_stage'),'strict_pass':job.receipt.get('strict_pass',False),'cleanup':job.receipt['cleanup']})
                     save(root/'manifest.json',summary)
     summary['complete']=True
     save(root/'manifest.json',summary)

@@ -12,11 +12,12 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     common::validate_registry_identity,
-    export::{ExportContext, names::owned_objects_strict, owned_object_names},
+    export::{ExportContext, names::owned_objects_with_classes_strict, owned_object_names},
     index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
 };
 
 pub(super) struct OwnedDescriptor {
+    pub class: &'static str,
     pub kind: &'static str,
     pub id: String,
     pub path: PathBuf,
@@ -102,9 +103,9 @@ fn bind_with_loader(
     pending.reverse();
     while let Some((owner, scope, owner_path)) = pending.pop() {
         let tree = load(&owner)?.context("owner descriptor missing from staged inventory")?;
-        let children = owned_objects_strict(&tree)
+        let children = owned_objects_with_classes_strict(&tree)
             .with_context(|| format!("invalid owned descriptor collection {owner}"))?;
-        for (kind, id) in children {
+        for (class, kind, id) in children {
             ensure!(
                 seen.insert(id.clone()),
                 "owned descriptor {id} has duplicate ownership or a cycle"
@@ -140,6 +141,7 @@ fn bind_with_loader(
             }
             pending.push((id.clone(), names.full_name, path.clone()));
             result.push(OwnedDescriptor {
+                class,
                 kind,
                 id,
                 path,

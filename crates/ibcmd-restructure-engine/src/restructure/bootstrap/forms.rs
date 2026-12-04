@@ -218,13 +218,11 @@ pub(super) mod retained {
                 }
             }
             let all_owned_forms = graph
-                .compiler
-                .index
-                .objects
-                .values()
+                .owned_descriptors
+                .iter()
                 .filter(|object| object.kind == protocol::FORM_KIND)
-                .map(|object| object.uuid.clone())
-                .collect::<BTreeSet<_>>();
+                .map(|object| (object.id.as_str(), (object.owner.as_str(), object.class)))
+                .collect::<BTreeMap<_, _>>();
             let mut owned_forms = BTreeSet::new();
             let mut root_forms = BTreeSet::new();
             for record in &registry.records {
@@ -240,16 +238,17 @@ pub(super) mod retained {
                         "unbound CommonForm registry entry"
                     );
                 }
-                if all_owned_forms.contains(&record.uuid) {
+                if let Some(&(owner, expected_class)) = all_owned_forms.get(record.uuid.as_str()) {
                     ensure!(
-                        record.parent != graph.facts.uuid
+                        record.parent == owner
+                            && class == expected_class
                             && owned_forms.insert(record.uuid.clone()),
-                        "owned form cache registry parent differs"
+                        "owned form cache registry parent or declaring class differs"
                     );
                 }
             }
             ensure!(
-                root_forms.len() == forms.len() && owned_forms == all_owned_forms,
+                root_forms.len() == forms.len() && owned_forms.len() == all_owned_forms.len(),
                 "form cache registry census differs from the complete descriptor graph"
             );
             Ok(Self {
@@ -515,6 +514,22 @@ pub(super) mod retained {
                 ("ExtendedPresentation", |f| &f.extended_presentation),
                 ("Explanation", |f| &f.explanation),
             ];
+            for &(property, index) in PROPERTY_SECTIONS {
+                if presentations.iter().any(|(name, _)| *name == property) {
+                    continue;
+                }
+                let section = old_syn
+                    .sections
+                    .get(index)
+                    .context("missing unrelated presentation section")?;
+                ensure!(
+                    section
+                        .entries
+                        .iter()
+                        .all(|(id, _)| !self.changed.contains(id)),
+                    "active CommonForm has a key in an inapplicable presentation section"
+                );
+            }
             for (property, value) in presentations {
                 let &(_, index) = PROPERTY_SECTIONS
                     .iter()

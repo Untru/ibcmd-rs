@@ -8,7 +8,6 @@ use ibcmd_compiler_families::compiler::bodies::template_kind::TemplateKind;
 use ibcmd_metadata_model::metadata_model::{
     bodies_rows::body_row_suffix,
     common::owned_template_service_facts,
-    compile_descriptor,
     export::object_names,
     objects::{child_collection_kind, child_object_order},
 };
@@ -19,8 +18,7 @@ use ibcmd_restructure::{
         Coll, TEMPLATES, layout, owner_collections, validate_complete_member_collections,
     },
     service_cache::{
-        EXCHANGE_PLAN_KIND, REPORT_COMPOSITION_PROPERTY, REPORT_KIND, TEMPLATE_KIND,
-        configuration_rows, rows,
+        REPORT_COMPOSITION_PROPERTY, REPORT_KIND, TEMPLATE_KIND, configuration_rows, rows,
     },
 };
 
@@ -70,40 +68,7 @@ pub struct ExistingOwnedTemplatesProjection {
 type Stored<'a> = BTreeMap<String, &'a Vec<u8>>;
 
 fn descriptor(graph: &Graph, stored: &Stored<'_>, kind: &str, id: &str) -> Result<Brace> {
-    let tree = parse_row_strict(&inflate_complete_row(
-        stored
-            .get(id)
-            .context("owned-template descriptor missing")?,
-    )?)?;
-    let (path, xml) = graph.descriptor(id)?;
-    let compiled = compile_descriptor(kind, path, xml, &graph.compiler)?;
-    ensure!(
-        tree == parse_row_strict(&compiled)?,
-        "owned-template graph has unrepresented stored fields"
-    );
-    Ok(tree)
-}
-
-fn registration_free_nodes(graph: &Graph, stored: &Stored<'_>) -> Result<Option<BTreeSet<String>>> {
-    let mut nodes = BTreeSet::new();
-    let mut distributed = false;
-    for (_, ids) in graph
-        .facts
-        .children
-        .iter()
-        .filter(|(kind, _)| kind == EXCHANGE_PLAN_KIND)
-    {
-        for id in ids {
-            let tree = descriptor(graph, stored, EXCHANGE_PLAN_KIND, id)?;
-            let facts = ObjectFacts::parse(EXCHANGE_PLAN_KIND, &tree)?;
-            ensure!(
-                facts.uuid == *id && nodes.insert(id.clone()),
-                "exchange plan identity census differs"
-            );
-            distributed |= super::exchange_plans::is_distributed(&facts)?;
-        }
-    }
-    Ok((!distributed).then_some(nodes))
+    graph.exact_descriptor(stored, kind, id)
 }
 
 pub fn owned_template_owner_supported(kind: &str) -> bool {
@@ -395,7 +360,9 @@ pub fn project_existing_owned_templates(
         changed_templates: BTreeSet::new(),
         new_bodies: BTreeSet::new(),
         changed_bodies: BTreeSet::new(),
-        registration_free_node_ids: registration_free_nodes(&old_graph, &old)?,
+        registration_free_node_ids: super::exchange_plans::registration_free_nodes(
+            &old_graph, &old,
+        )?,
     };
     for (kind, ids) in old_graph
         .facts

@@ -12,6 +12,7 @@ use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     brace::Brace,
     common::validate_registry_identity,
+    compile_descriptor,
     export::{ObjectNames, decode_object, object_names, owned_object_names, write_document},
     index::{NESTED_COLLECTIONS, ROOT_COLLECTIONS},
     root::export::{ConfigurationServiceFacts, configuration_service_facts, stored_shape},
@@ -30,6 +31,7 @@ pub(super) struct Graph {
     /// Secondary identities from the actual raw descriptor graph, including
     /// generated identities that a derived source index can coalesce.
     pub secondary_ids: BTreeSet<String>,
+    pub owned_descriptors: Vec<super::owned_descriptors::OwnedDescriptor>,
     by_owner: BTreeMap<String, usize>,
 }
 
@@ -131,8 +133,8 @@ impl Graph {
         let mut by_owner = BTreeMap::from([(configuration, 0)]);
         for (kind, id, relative) in top.into_iter().chain(
             owned
-                .into_iter()
-                .map(|node| (node.kind.to_owned(), node.id, node.path)),
+                .iter()
+                .map(|node| (node.kind.to_owned(), node.id.clone(), node.path.clone())),
         ) {
             let tree = load(&id)?;
             let model = decode_object(&kind, &tree, &context)
@@ -156,6 +158,7 @@ impl Graph {
             compiler,
             files,
             secondary_ids,
+            owned_descriptors: owned,
             by_owner,
         })
     }
@@ -165,5 +168,23 @@ impl Graph {
             .get(id)
             .and_then(|index| self.files.get(*index))
             .context("owner is not present in complete descriptor graph")
+    }
+
+    pub(super) fn exact_descriptor(
+        &self,
+        stored: &BTreeMap<String, &Vec<u8>>,
+        kind: &str,
+        id: &str,
+    ) -> Result<Brace> {
+        let tree = parse_row_strict(&inflate_complete_row(
+            stored.get(id).context("closed descriptor row missing")?,
+        )?)?;
+        let (path, xml) = self.descriptor(id)?;
+        let compiled = compile_descriptor(kind, path, xml, &self.compiler)?;
+        ensure!(
+            tree == parse_row_strict(&compiled)?,
+            "closed {kind} descriptor graph has unrepresented stored fields"
+        );
+        Ok(tree)
     }
 }

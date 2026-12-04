@@ -17,45 +17,6 @@ pub(crate) struct OwnedTemplateStage {
     source: [u8; 32],
 }
 
-/// Node tables exist even for ordinary non-distributed plans. Match their
-/// complete DBNames census to the same descriptor proof; the executor must
-/// additionally establish physical absence of both configuration-change
-/// registration relations under its publication lock.
-pub(crate) fn registrationless_owned_template_scope(
-    source: &ConfigurationSnapshot,
-    proof: &ExistingOwnedTemplatesProjection,
-) -> Result<bool> {
-    let Some(expected) = &proof.registration_free_node_ids else {
-        return Ok(false);
-    };
-    if source.params.iter().any(|row| {
-        row.name.to_ascii_lowercase().starts_with(
-            &ibcmd_restructure::service_cache::DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase(),
-        )
-    }) {
-        return Ok(false);
-    }
-    let bytes = Rows::new(&source.params)
-        .stored(ibcmd_restructure::service_cache::DB_NAMES)
-        .context("owned Template DBNames absent")?;
-    use ibcmd_restructure::names::{CONFIG_CHANGE_REGISTER_KIND, DbNames, EXCHANGE_NODE_KIND};
-    let names =
-        DbNames::parse(&ibcmd_restructure::configuration_service::inflate_complete_row(&bytes)?)?;
-    let mut ids = BTreeSet::new();
-    let mut numbers = BTreeSet::new();
-    for entry in names.entries {
-        if entry.kind == CONFIG_CHANGE_REGISTER_KIND {
-            return Ok(false);
-        }
-        if entry.kind == EXCHANGE_NODE_KIND
-            && (entry.number == 0 || !ids.insert(entry.uuid) || !numbers.insert(entry.number))
-        {
-            return Ok(false);
-        }
-    }
-    Ok(&ids == expected)
-}
-
 impl OwnedTemplateStage {
     pub(crate) fn source_fingerprint(&self) -> [u8; 32] {
         self.source

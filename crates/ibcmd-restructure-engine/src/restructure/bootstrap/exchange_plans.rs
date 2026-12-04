@@ -13,6 +13,7 @@ use ibcmd_restructure::{
     service_cache::{EXCHANGE_PLAN_KIND, TYPE_SET_ORDER},
 };
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 use crate::restructure::caches::{
@@ -62,6 +63,29 @@ pub(super) fn is_distributed(facts: &ObjectFacts) -> Result<bool> {
         1 => Ok(true),
         _ => anyhow::bail!("invalid DistributedInfoBase flag"),
     }
+}
+
+/// Ordinary ExchangePlans allocate Node relations even when there are no
+/// configuration change registrations. A complete descriptor census is
+/// required before a separate registry/cache transition may preserve them.
+pub(super) fn registration_free_nodes(
+    graph: &super::closed_descriptors::Graph,
+    stored: &BTreeMap<String, &Vec<u8>>,
+) -> Result<Option<BTreeSet<String>>> {
+    let mut nodes = BTreeSet::new();
+    let mut distributed = false;
+    for (_, ids) in graph.facts.children.iter().filter(|(kind, _)| kind == KIND) {
+        for id in ids {
+            let tree = graph.exact_descriptor(stored, KIND, id)?;
+            let facts = ObjectFacts::parse(KIND, &tree)?;
+            ensure!(
+                facts.uuid == *id && nodes.insert(id.clone()),
+                "exchange plan identity census differs"
+            );
+            distributed |= is_distributed(&facts)?;
+        }
+    }
+    Ok((!distributed).then_some(nodes))
 }
 
 pub(super) fn decode(

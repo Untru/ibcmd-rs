@@ -421,13 +421,25 @@ pub fn owned_objects(row: &Brace) -> Vec<(&'static str, String)> {
 /// skip a list it cannot interpret; a planner must instead refuse a known
 /// owned-group class whose count or member identities are inconsistent.
 pub fn owned_objects_strict(row: &Brace) -> Result<Vec<(&'static str, String)>> {
-    static CLASSES: OnceLock<HashMap<uuid::Uuid, &'static str>> = OnceLock::new();
+    Ok(owned_objects_with_classes_strict(row)?
+        .into_iter()
+        .map(|(_, kind, id)| (kind, id))
+        .collect())
+}
+
+/// Keep the declaring collection class as well as the kind and identity.
+/// Registry planners must bind the exact parent-specific class rather than
+/// assume that every separately stored Form has the same registry class.
+pub fn owned_objects_with_classes_strict(
+    row: &Brace,
+) -> Result<Vec<(&'static str, &'static str, String)>> {
+    static CLASSES: OnceLock<HashMap<uuid::Uuid, (&'static str, &'static str)>> = OnceLock::new();
     let classes = CLASSES.get_or_init(|| {
         owned_classes()
             .map(|(class, kind)| {
                 (
                     uuid::Uuid::parse_str(class).expect("schema class UUID"),
-                    kind,
+                    (class, kind),
                 )
             })
             .collect()
@@ -443,9 +455,9 @@ pub fn owned_objects_strict(row: &Brace) -> Result<Vec<(&'static str, String)>> 
         let known = members.first().and_then(Brace::as_atom).and_then(|class| {
             classes
                 .get(&uuid::Uuid::parse_str(class).ok()?)
-                .map(|kind| (class, *kind))
+                .map(|&(declared, kind)| (class, declared, kind))
         });
-        if let Some((class, kind)) = known {
+        if let Some((class, declared, kind)) = known {
             ensure!(
                 ibcmd_1c_text::is_uuid_text(class),
                 "malformed owned metadata group class identity"
@@ -466,7 +478,7 @@ pub fn owned_objects_strict(row: &Brace) -> Result<Vec<(&'static str, String)>> 
                     !identity.is_nil(),
                     "malformed owned metadata group nil member"
                 );
-                out.push((kind, identity.to_string()));
+                out.push((declared, kind, identity.to_string()));
             }
         } else {
             pending.try_reserve(members.len())?;

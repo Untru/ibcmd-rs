@@ -106,14 +106,22 @@ pub fn plan_change(
     let (mut verdict, lifecycle, changed_templates) =
         check_change_with_lifecycle(source, context.profile)?;
     let mut display = super::display::admit(source, &verdict)?;
+    let retained_form_body = super::root_registry::retained_common_form_body_hint(source)?;
     let optional_leaf = if lifecycle.is_none()
         && !changed_templates
-        && (display.is_none() || verdict.stats.added_files != 0 || verdict.stats.removed_files != 0)
+        && (retained_form_body
+            || display.is_none()
+            || verdict.stats.added_files != 0
+            || verdict.stats.removed_files != 0)
     {
         super::root_registry::admit_optional_leaf_lifecycle(source, context.profile, &mut verdict)?
     } else {
         None
     };
+    ensure!(
+        !retained_form_body || optional_leaf.is_some(),
+        "retained CommonForm body has no complete registry/cache proof"
+    );
     let role_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.role_lifecycle);
@@ -149,10 +157,18 @@ pub fn plan_change(
     }
     let registration_free = if let Some(template) = &owned_templates {
         context.configuration_registration_absent == Some(true)
-            && super::owned_templates::registrationless_owned_template_scope(
+            && super::registrationless_node_scope(
                 source,
-                &template.proof,
+                template.proof.registration_free_node_ids.as_ref(),
             )?
+    } else if let Some(leaf) = &registry_leaf {
+        let expected = leaf.registry.registration_free_node_ids.as_ref();
+        if expected.is_some_and(BTreeSet::is_empty) {
+            !context.registration_work
+        } else {
+            context.configuration_registration_absent == Some(true)
+                && super::registrationless_node_scope(source, expected)?
+        }
     } else {
         !context.registration_work
     };
@@ -160,7 +176,7 @@ pub fn plan_change(
         registration_free,
         "existing application nodes require their shared change-registration transition"
     );
-    if registry_leaf.is_some() || owned_templates.is_some() {
+    if (registry_leaf.is_some() && !retained_form_body) || owned_templates.is_some() {
         let facts = context
             .structural_facts
             .as_ref()

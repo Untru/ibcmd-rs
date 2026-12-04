@@ -92,3 +92,62 @@ ordinary binary forms, CommonForm help attachments, arbitrary historical
 cache layouts, owned Form membership and combined runtime/security/extension
 lifecycle work remain acceptance items. New native/SQL laboratory runs were
 not launched while the F disk dropped below the existing reserve.
+
+## Exact retained-body and non-distributed Node correction
+
+The independent review identified three preimage gaps. The new tests first
+failed on all three without the corrections:
+
+- `retained_common_form_body_checks_cache_preimage_without_extension_restriction`:
+  `Platform83: form body replacement must bind the original cache`.
+- `retained_common_form_membership_matches_the_complete_registry`:
+  `Platform83/plain: unbound CommonForm presentation key`.
+- `retained_common_form_refuses_an_owned_form_with_wrong_registry_parent_or_class`:
+  `Platform83: preorder-valid swapped owned form identities`.
+
+The selected isolated managed-body replacement now validates both generations
+against the complete registry and the exact active cache rows, preserving the
+packed registry and presentations when derived values are unchanged. The
+ordinary copy does not require the extension registry to be empty solely
+because the body is a CommonForm. The two valid presentation sections are
+checked against their descriptor values and every other section must lack the
+selected CommonForm keys. Retained owned Forms bind the parent and collection
+class carried by the closed raw descriptor graph, including the negative case
+that keeps the registry traversal and class census otherwise valid.
+
+The original non-distributed Node restriction was also reproduced:
+`root_leaf_lifecycle_with_non_distributed_nodes_requires_physical_absence`
+failed at `Platform83/Form: retained root leaf requires no pending registration
+service work`. The root registry planner now shares the existing owned-Template
+ExchangePlan descriptor census and DBNames validation. The physical configuration
+registration relations must be proven absent before this new Node scope can
+publish; a distributed plan, stale Node identity, or missing/false absence
+witness refuses. No Node data or allocation is synthesized by the transition.
+
+Verification before the Node extension: bootstrap CommonForm suite **5/5**;
+SQL registry leaf suite **21/21**, including both directions of the isolated
+managed-body replacement on both profiles. The non-distributed Node regression
+then passed all 16 directed synthetic controls (8 non-distributed positive and
+8 distributed negative), on both exact profiles for CommonForm and CommonModule,
+with stale DBNames, absent/false physical facts and unchanged schema checks.
+The permanent File regression with an actual nonempty ordinary Node relation
+passed on 8.3.27.2214 and 8.5.1.1529: 20 directed stages (10 per profile),
+all unrelated definitions and physical row sets unchanged, whole source tree
+exact, staging empty and repeat file hash unchanged. The existing Node-free
+CommonForm File regression also passed. The first attempted Node test compared
+table-name case incorrectly; the positive census now checks the physical
+case-insensitive name and nonempty row set, as File and SQL do.
+
+The same-stage compact File oracle driver `tools/native-common-form-lifecycle.py`
+has verified four frozen native preimages (presentation and composition on
+both exact profiles). Its execution compares own import/apply and own application
+of an exact native stage to the native output. It records the registry,
+HelpProps, presentations, XML tree, nonconfiguration tables and unchanged
+repeat. This preflight alone is not a completed native comparison.
+`tools/native-retained-registry-sql.py --matrix common-forms --backend all`
+now plans 24 compact same-stage native/candidate SQL controls (three directed
+edits, two compositions, two profiles, two backends). The unchanged strict
+raw comparison remains distinct from the explicit logical Form checks. Six
+offline census tests, including exact unpacking and required presence of all
+three Form-derived service streams, pass; the dry-run verified frozen inputs
+and F reserve. Live executions are still required.
