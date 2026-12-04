@@ -279,7 +279,7 @@ fn verify_schema_round_trip(
     let expected = document_without_shell(source);
     let exported = export("xml-2.20")?;
     let actual = document_without_shell(&exported);
-    if expected == actual {
+    if expected == actual || ibcmd_xml::equal_ignoring_structural_line_endings(expected, actual) {
         return Ok(());
     }
     // A platform 8.5 source is written in dialect 2.21, which declares the
@@ -287,7 +287,9 @@ fn verify_schema_round_trip(
     let exported_xml_2_21 =
         ibcmd_1c_text::declare_palette_namespace_beside_style(export("xml-2.21")?);
     let actual_xml_2_21 = document_without_shell(&exported_xml_2_21);
-    if expected == actual_xml_2_21 {
+    if expected == actual_xml_2_21
+        || ibcmd_xml::equal_ignoring_structural_line_endings(expected, actual_xml_2_21)
+    {
         return Ok(());
     }
     // Diagnostic: both readings of a refused schema, beside its source.
@@ -1183,6 +1185,30 @@ mod tests {
             documents[3]
                 .windows(b"<SchemaFile".len())
                 .any(|window| window == b"<SchemaFile")
+        );
+    }
+
+    #[test]
+    fn schema_read_back_preserves_expression_text_with_mixed_structural_line_endings() {
+        let source = decode_base64_fixture(include_str!(concat!(
+            "../../../../../tests/fixtures/native-evidence/8.3.27.2214/",
+            "dcs-multi-variant-envelope/native-template.xml.b64"
+        )));
+        let profile = DcsCodecProfile::fixture();
+        let compiled = compile_dcs(&profile, DcsTemplateKind::Schema, &source).unwrap();
+        let decoded = decode_dcs(&profile, DcsTemplateKind::Schema, &compiled).unwrap();
+        let source = String::from_utf8(source).unwrap();
+        let mixed = source.replacen("\r\n\t<dataSource>", "\n\t<dataSource>", 1);
+        assert_ne!(mixed, source);
+        let types = BTreeMap::new();
+        let objects = BTreeMap::new();
+        verify_schema_round_trip(mixed.as_bytes(), &decoded, &types, &objects).unwrap();
+        let changed_expression =
+            mixed.replacen("Amount * 2</expression>", "Amount * 3</expression>", 1);
+        assert!(changed_expression != mixed);
+        assert!(
+            verify_schema_round_trip(changed_expression.as_bytes(), &decoded, &types, &objects)
+                .is_err()
         );
     }
 
