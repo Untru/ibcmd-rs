@@ -27,3 +27,18 @@ modern record arities against `FormCommandSchema`, and proves the stored
 identity is available for the retained reference resolver. The original
 root-library regression will be rerun on the merged candidate; no gate or
 native output baseline was changed.
+
+The synchronized checkpoint `6a1800474` subsequently ran the workspace
+crate gate and exposed the older metadata-blob regression
+`packs_form_body_xml_new_top_level_button_with_local_command`: its title
+assertion still expected the flat synonym list. The same original test
+passes on exact merge base `c737859d8`; the former append implementation was
+therefore the reason for that expectation, rather than proof of the correct
+native command layout. The test's retained template specifically declares
+root marker 59, so the modern revision-11 record must have 21 members. The
+corrected assertion checks the nested title, complete record arity, version,
+name/action, primary binding count, explicit DontUse, and both modern
+default members. Its existing button identity and command association checks
+remain intact. The targeted test and all 239 metadata-blob library tests
+passed; no production behavior or expected corpus output was changed by
+this test correction.
