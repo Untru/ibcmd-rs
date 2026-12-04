@@ -36,12 +36,54 @@ pub fn build_bulk_stage_apply_body(
     expected_total_rows: usize,
     require_empty_config_save: bool,
 ) -> String {
+    build_bulk_stage_apply_body_with_version(
+        database,
+        table,
+        staged_rows,
+        expected_total_rows,
+        require_empty_config_save,
+        BulkVersionRow::CopyActive,
+    )
+}
+
+/// Whether the source planner has derived a new independently stored
+/// `version` service row. The logical `versions` index is always staged
+/// separately; the root pointer is never supplied by the bulk rows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BulkVersionRow {
+    CopyActive,
+    Projected,
+}
+
+impl BulkVersionRow {
+    pub const fn copied_stable_rows(self) -> usize {
+        match self {
+            Self::CopyActive => 2,
+            Self::Projected => 1,
+        }
+    }
+}
+
+pub fn build_bulk_stage_apply_body_with_version(
+    database: &str,
+    table: &str,
+    staged_rows: usize,
+    expected_total_rows: usize,
+    require_empty_config_save: bool,
+    version: BulkVersionRow,
+) -> String {
     let stage = format!("tempdb.dbo.{}", ident(table));
     let empty_stage_guard = if require_empty_config_save {
         "IF EXISTS (SELECT 1 FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK))\n    THROW 55006, 'import files cannot replace an existing ConfigSave stage', 1;\n"
     } else {
         ""
     };
+    let stable_filter = match version {
+        BulkVersionRow::CopyActive => "FileName IN (N'root', N'version')",
+        BulkVersionRow::Projected => "FileName = N'root'",
+    };
+    let projected_count = usize::from(version == BulkVersionRow::Projected);
+    let stable_count = version.copied_stable_rows();
     format!(
         "SET NOCOUNT ON;\n\
          SET XACT_ABORT ON;\n\
@@ -52,6 +94,10 @@ pub fn build_bulk_stage_apply_body(
              THROW 55002, 'bcp loaded an unexpected number of staged rows', 1;\n\
          IF EXISTS (SELECT 1 FROM {stage} GROUP BY FileName COLLATE DATABASE_DEFAULT, DataSize HAVING SUM(DATALENGTH(BinaryData)) <> DataSize)\n\
              THROW 55003, 'A staged row lost bytes on its way in', 1;\n\
+         IF EXISTS (SELECT 1 FROM {stage} WHERE FileName COLLATE DATABASE_DEFAULT = N'root')\n\
+            OR (SELECT COUNT_BIG(*) FROM {stage} WHERE FileName COLLATE DATABASE_DEFAULT = N'version') <> {projected_count}\n\
+            OR EXISTS (SELECT 1 FROM {stage} WHERE FileName COLLATE DATABASE_DEFAULT = N'version' AND (Kind <> 1 OR PartNo <> 0))\n\
+             THROW 55008, 'Unexpected prepared root or version service row', 1;\n\
          IF EXISTS (SELECT 1 FROM {stage} s WHERE s.Kind = 1 AND NOT EXISTS\n\
                     (SELECT 1 FROM dbo.Config c WHERE c.FileName = s.FileName COLLATE DATABASE_DEFAULT AND c.PartNo = 0))\n\
              THROW 55001, 'A staged metadata row has no Config row to take its attributes from', 1;\n\
@@ -60,8 +106,8 @@ pub fn build_bulk_stage_apply_body(
          INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
          SELECT FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, DataSize, BinaryData, PartNo\n\
          FROM dbo.Config\n\
-         WHERE FileName IN (N'root', N'version') AND PartNo = 0;\n\
-         IF @@ROWCOUNT <> 2 THROW 55000, 'Unexpected number of stable Config rows copied into ConfigSave', 1;\n\
+         WHERE {stable_filter} AND PartNo = 0;\n\
+         IF @@ROWCOUNT <> {stable_count} THROW 55000, 'Unexpected number of stable Config rows copied into ConfigSave', 1;\n\
          INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
          SELECT s.FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), ISNULL(c.Attributes, 0), s.DataSize, s.BinaryData, s.PartNo\n\
          FROM {stage} s\n\
@@ -377,6 +423,32 @@ fn published_parts_sql(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bulk_stage_projected_version_must_not_copy_the_active_version() {
+        // The ordinary first/last PaletteColor stage needs one prepared
+        // version row in addition to its other parts. Only root remains a
+        // stable row copied from the active configuration.
+        let sql = build_bulk_stage_apply_body_with_version(
+            "Native db",
+            "prepared_rows",
+            6,
+            7,
+            true,
+            BulkVersionRow::Projected,
+        );
+        assert!(
+            sql.contains("WHERE FileName = N'root' AND PartNo = 0;"),
+            "a prepared version row must replace the active version, not copy it"
+        );
+        assert!(sql.contains("IF @@ROWCOUNT <> 1 THROW 55000"));
+        assert!(sql.contains("FROM dbo.ConfigSave) <> 7"));
+        assert!(sql.contains("FileName COLLATE DATABASE_DEFAULT = N'version') <> 1"));
+        assert!(sql.contains("Kind <> 1 OR PartNo <> 0"));
+        let ordinary = build_bulk_stage_apply_body("Native db", "prepared_rows", 5, 7, true);
+        assert!(ordinary.contains("WHERE FileName IN (N'root', N'version') AND PartNo = 0;"));
+        assert!(ordinary.contains("FileName COLLATE DATABASE_DEFAULT = N'version') <> 0"));
+    }
 
     #[test]
     fn incremental_bulk_stage_uses_verified_infobase_filename_collation() {

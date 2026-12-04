@@ -247,7 +247,8 @@ and `verify-change` / `review-change` to each integrated increment.
   with exact inverse/repeat and verified cleanup. The
   [populated Role File controls](evidence/retained-role-runtime-users-20261204.md)
   prove descriptive edits with assigned users, without changing any rights
-  body or user assignment. Actual assigned-user SQL and structural/rights
+  body or user assignment; all eight directions were replayed on clean
+  `541148c9` with the counts-only comparator and immediate cleanup. Actual assigned-user SQL and structural/rights
   lifecycle, independent same-stage reference and complete family
   matrix remain open.
   [Existing Style membership and body lifecycle](evidence/existing-style-membership-20261204.md)
@@ -340,7 +341,12 @@ and `verify-change` / `review-change` to each integrated increment.
   both SQL backends (46 planned), including complete ConfigDumpInfo identity
   census and exact inverse; executes no platform source operations. The
   first EventSubscription pair passed on 8.3.27.2214 after reserve recovery;
-  44 remaining actual cases are open. [Immediate scratch cleanup evidence](evidence/immediate-disposable-scratch-cleanup-20261204.md)
+  the subsequent sealed matrix is 44/46 actual SQL cases: both PostgreSQL
+  profiles and MSSQL 8.3.27 all pass, MSSQL 8.5.1 first/last PaletteColor
+  membership refuses with exact preimage because staging retains the old
+  feature-version row. File is 23/23 logical with complete identity census,
+  19/23 strict raw inverse; the four membership inverses are inflated-exact.
+  Fix and targeted MSSQL rerun remain required. [Immediate scratch cleanup evidence](evidence/immediate-disposable-scratch-cleanup-20261204.md)
   proves per-case cleanup on both SQL backends and on a safe refusal, while
   retaining compact independently verifiable source and physical receipts.
   Preserve descriptor UUIDs through source-level top-level path renames and

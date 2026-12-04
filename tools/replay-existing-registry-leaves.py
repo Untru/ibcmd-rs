@@ -1,6 +1,7 @@
 """Read-only frozen native preimages, disposable own File lifecycle per leaf."""
 from pathlib import Path
 import argparse
+from contextlib import contextmanager
 import difflib
 import hashlib
 import importlib.util
@@ -21,6 +22,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--lab-root', type=Path, required=True)
 parser.add_argument('--binary', type=Path, required=True)
 parser.add_argument('--binary-sha256', required=True)
+parser.add_argument('--commit', help='require this exact clean candidate build commit')
 parser.add_argument('--reader', type=Path, required=True)
 parser.add_argument('--reader-sha256', required=True)
 parser.add_argument('--execute', action='store_true', help='write disposable own File copies; default validates frozen inputs only')
@@ -38,9 +40,12 @@ driver = repo / 'tools/native-role-lifecycle.py'
 spec = importlib.util.spec_from_file_location('lifecycle', driver)
 native = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(native)
+owned_spec = importlib.util.spec_from_file_location('owned_registry_custody', repo / 'tools/own-retained-registry-sql.py')
+OWN = importlib.util.module_from_spec(owned_spec)
+owned_spec.loader.exec_module(OWN)
 assert native.sha(binary) == args.binary_sha256.lower()
 assert native.sha(reader) == args.reader_sha256.lower()
-reserve = 15 * 1024**3
+reserve = 20 * 1024**3
 allowance = 30 * 1024**2
 registry = '1a621f0f-5568-4183-bd9f-f6ef670e7090.si'
 style_descriptor = 'Styles/CovErpParityStyle.xml'
@@ -471,23 +476,56 @@ else:
     if args.matrix != 'retained':
         selected.update(native.REGISTRY_ONLY_CASES)
     plans = [p for p in native.registry_cohort_plans(lab) if p[1] in selected]
+build_info = subprocess.run([str(binary), 'build-info'], env=env, capture_output=True, check=True, timeout=30)
+build = json.loads(build_info.stdout)
+if args.commit is not None:
+    assert build.get('commit') == args.commit and build.get('dirty') is False, 'sealed candidate commit differs'
 if not args.execute:
     print('Validated', len(plans), 'frozen source cases; no writes')
     raise SystemExit(0)
 check_space()
 run = lab / ('own-'+args.matrix+('-from-valid' if args.role_free_from_valid else '')+'-registry-matrix-' + uuid.uuid4().hex)
 run.mkdir()
-build_info = subprocess.run([str(binary), 'build-info'], env=env, capture_output=True, check=True, timeout=30)
-receipt = {'build_info': json.loads(build_info.stdout), 'binary_sha256': native.sha(binary), 'reader_sha256': native.sha(reader), 'driver_sha256': native.sha(driver), 'replay_sha256': native.sha(Path(__file__).resolve()), 'role_free_from_valid':args.role_free_from_valid, 'fixture_cases': len(plans), 'cases': []}
+receipt = {'build_info': build, 'binary_sha256': native.sha(binary), 'reader_sha256': native.sha(reader), 'driver_sha256': native.sha(driver), 'replay_sha256': native.sha(Path(__file__).resolve()), 'own_helper_sha256': native.sha(repo / 'tools/own-retained-registry-sql.py'), 'role_free_from_valid':args.role_free_from_valid, 'fixture_cases': len(plans), 'cases': []}
 
 def save():
-    (run/'manifest.json').write_text(json.dumps(receipt,indent=2,ensure_ascii=False),encoding='utf-8')
+    OWN.SQL.save(run/'manifest.json', receipt)
+
+
+@contextmanager
+def owned_scratch(row):
+    path = Path(tempfile.mkdtemp(prefix='root-leaf-owned-', dir=lab))
+    parent_identity = OWN.path_identity(lab)
+    identity = OWN.path_identity(path)
+    assert identity[0].parent == parent_identity[0]
+    try:
+        yield path
+    finally:
+        # Preserve the result even when a refusal or cleanup error follows.
+        row['cleanup'] = {'removed': False}
+        save()
+        try:
+            assert not row.get('retain_scratch_reason'), row.get('retain_scratch_reason')
+            guard = subprocess.run([str(OWN.SQL.PS), '-NoProfile', '-NonInteractive', '-Command', OWN.scratch_process_guard_script([identity[0]])], capture_output=True, timeout=30)
+            assert guard.returncode == 0, 'owned case scratch still referenced'
+            verified, inventory = OWN.scratch_inventory(path, parent_identity)
+            assert verified == identity, 'owned scratch identity changed'
+            row['cleanup']['inventory'] = inventory
+            save()
+            OWN.remove_verified_scratch(path, parent_identity, verified)
+            row['cleanup']['removed'] = True
+            row['cleanup']['free_after'] = shutil.disk_usage(lab).free
+        except Exception as error:
+            row['cleanup']['error'] = str(error)
+            row['strict_pass'] = False
+            row['logical_pass'] = False
+        save()
 
 for profile, case, old, target, old_entry, target_entry, donor in plans:
     check_space()
-    row = {'profile': profile, 'case': case, 'input_sha256': old_entry['applied_sha256'], 'steps': []}
+    row = {'profile': profile, 'case': case, 'input_sha256': old_entry['applied_sha256'], 'steps': [], 'strict_pass': False}
     receipt['cases'].append(row)
-    with tempfile.TemporaryDirectory(prefix='root-leaf-owned-', dir=lab) as temporary:
+    with owned_scratch(row) as temporary:
         root = Path(temporary).resolve(strict=True)
         assert root.parent == lab
         base = root/'base'
@@ -505,7 +543,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             with log.open('ab') as handle:
                 handle.write((name+f': {result.returncode}\n').encode())
                 handle.write(result.stdout + result.stderr + b'\n')
-            row['steps'].append({'name':name,'exit':result.returncode,'seconds':round(time.monotonic()-st,3)})
+            row['steps'].append({'name':name,'argv':[str(a) for a in argv],'exit':result.returncode,'seconds':round(time.monotonic()-st,3)})
             if result.returncode:
                 raise RuntimeError(name+': '+(result.stderr or result.stdout).decode('utf-8','replace')[-700:])
         def config(command,*args):
@@ -544,6 +582,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 row['role_free_setup']=True
             initial=tree(initial_source)
             membership=case in native.REGISTRY_ONLY_CASES
+            retained_case=case in native.RETAINED_DESCRIPTORS
             role_case=args.matrix=='roles'
             style_case=args.matrix=='styles'
             template_case=args.matrix=='templates'
@@ -624,7 +663,14 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 path=source/relative
                 path.write_bytes(native.replace_bytes_once(path.read_bytes(),prior,next_value))
                 expected=tree(source)
-                assert native.verified_delta(case,initial,expected) == [relative]
+                changed=native.verified_delta(case,initial,expected)
+                assert changed == [relative]
+                row['changed_source_paths']=changed
+            if membership or retained_case:
+                registry_preflight=OWN.registry_preflight((profile,case,old,target,old_entry,target_entry,donor))
+                assert changed==registry_preflight['controlled_paths']
+                assert all(expected.get(path)==digest for path,digest in registry_preflight['expected_changed_hashes'].items())
+                row['registry_preflight']=registry_preflight
             config('import',source)
             staged_image=native.sha(db)
             try:
@@ -671,7 +717,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 required=['data_and_schema_exact','semantic_export_equal','stage_empty','repeat_exact']
             elif style_case:
                 required=['data_and_schema_exact',registry_check,'semantic_export_equal','stage_empty','repeat_exact']
-            if membership or role_case or style_case or template_case or picture_case or module_case or report_case or physical_template_case:
+            if membership or retained_case or role_case or style_case or template_case or picture_case or module_case or report_case or physical_template_case:
                 config('import',initial_source)
                 config('apply','--force','--dynamic=disable')
                 reverse=snapshot('reverse')
@@ -693,23 +739,31 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 config('apply','--force','--dynamic=disable')
                 row['reverse_repeat_exact']=native.sha(db)==reverse_image
                 required.extend(['reverse_data_schema_exact','reverse_registry_exact','reverse_stage_empty','reverse_xml_exact','reverse_repeat_exact'])
+                if membership or retained_case:
+                    row['dump_info_proof']=OWN.dump_info_proof(profile,registry_preflight,initial_source,initial_source,root/'readback',root/'reverse-export')
+                    row['dump_info_exact']=row['dump_info_proof']['success']
+                    required.append('dump_info_exact')
                 if report_case or physical_template_case:
                     row['reverse_help_plain_exact']=help_props_plain(reverse)==help_props_plain(before)
                     required.append('reverse_help_plain_exact')
             row['strict_pass']=all(row[name] for name in required)
-            if membership or role_case or style_case or template_case or picture_case or module_case or report_case or physical_template_case:
+            if membership or retained_case or role_case or style_case or template_case or picture_case or module_case or report_case or physical_template_case:
                 row['logical_pass']=all(row[name] for name in required if name!='reverse_registry_exact') and row['reverse_registry_plain_exact']
                 row['native_source_complete']=row['strict_pass'] and row.get('baseline_native_equal',False)
         except Exception as e:
             row['strict_pass']=False
             row['error']=str(e)
         finally:
-            assert native.sha(old/'applied.1CD')==old_entry['applied_sha256']
-            assert native.sha(target/'applied.1CD')==target_entry['applied_sha256']
-            assert native.tree(old/'source')==old_entry['source'] and native.tree(target/'source')==target_entry['source']
-            if donor is not None:
-                folder,entry=donor
-                assert native.sha(folder/'applied.1CD')==entry['applied_sha256'] and native.tree(folder/'source')==entry['source']
+            try:
+                assert native.sha(old/'applied.1CD')==old_entry['applied_sha256']
+                assert native.sha(target/'applied.1CD')==target_entry['applied_sha256']
+                assert native.tree(old/'source')==old_entry['source'] and native.tree(target/'source')==target_entry['source']
+                if donor is not None:
+                    folder,entry=donor
+                    assert native.sha(folder/'applied.1CD')==entry['applied_sha256'] and native.tree(folder/'source')==entry['source']
+            except Exception:
+                row['retain_scratch_reason']='immutable File control identity changed or could not be verified'
+                raise
     save()
     print(profile,case,'PASS' if row['strict_pass'] else 'FAIL',row.get('error','')[-250:],flush=True)
 receipt['complete']=True

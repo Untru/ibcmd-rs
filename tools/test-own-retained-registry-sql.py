@@ -14,6 +14,9 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('own_registry', Path(__file__).with_name('own-retained-registry-sql.py'))
 own = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(own)
+role_spec = importlib.util.spec_from_file_location('own_role_display', Path(__file__).with_name('own-retained-role-display-file.py'))
+role_display = importlib.util.module_from_spec(role_spec)
+role_spec.loader.exec_module(role_display)
 
 
 def digest(value):
@@ -227,6 +230,26 @@ class ScratchCleanupTests(unittest.TestCase):
             self.assertTrue(case.receipt['cleanup']['scratch']['complete'])
             self.assertEqual((case.run / 'diagnostic-failed-catalog.json').read_bytes(), b'unconverted evidence')
             self.assertEqual((case.run / 'before.snapshot.json').read_bytes(), b'normalized receipt')
+
+
+class RoleDisplayReceiptTests(unittest.TestCase):
+    def test_role_display_proves_only_role_generation_changed(self):
+        with tempfile.TemporaryDirectory(prefix='own-role-display-metadata-') as directory:
+            root = Path(directory)
+            before, after = root / 'before', root / 'after'
+            before.mkdir()
+            after.mkdir()
+            role = '<Metadata name="Role.ProbeViewer" id="00000000-0000-0000-0000-000000000003" configVersion="' + 'b' * 40 + '"/>'
+            (before / 'ConfigDumpInfo.xml').write_bytes(config_dump(CONFIGURATION + role))
+            (after / 'ConfigDumpInfo.xml').write_bytes(config_dump(CONFIGURATION + role.replace('b' * 40, 'c' * 40)))
+            (before / 'Configuration.xml').write_bytes(b'source')
+            (after / 'Configuration.xml').write_bytes(b'source')
+            profile = own.SQL.fixture.PROFILES[0]
+            self.assertEqual(role_display.source(before), role_display.source(after))
+            self.assertEqual(role_display.metadata_replay(before, after, profile)['changed_generations'], ['Role.ProbeViewer'])
+            (after / 'ConfigDumpInfo.xml').write_bytes(config_dump(CONFIGURATION.replace('a' * 40, 'd' * 40) + role))
+            with self.assertRaises(RuntimeError):
+                role_display.metadata_replay(before, after, profile)
 
 
 if __name__ == '__main__':

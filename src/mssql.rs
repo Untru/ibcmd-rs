@@ -116,6 +116,7 @@ pub(crate) use stage_guard::{
 };
 mod stage_resources;
 mod stage_timing;
+mod stage_version;
 use stage_resources::StageResources;
 
 pub use override_stage::StageOverrides;
@@ -552,6 +553,9 @@ struct StageAdditions {
     deleted_names: Vec<String>,
     /// The `deleted` row itself, when there is a name to list.
     deleted_row: Option<Vec<u8>>,
+    /// Independently stored configuration feature-version row when the
+    /// retained root changes its restricted feature membership.
+    version_row: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4345,6 +4349,13 @@ fn stage_source_objects_patch(
                 Some(override_stage::deleted_row(&removal.deleted)?)
             },
             deleted_names: removal.deleted,
+            version_row: if overriding {
+                stage_version::projected_version(&metadata_objects, resources, |name| {
+                    fetch_config_blob(&sql, &args.database, name)
+                })?
+            } else {
+                None
+            },
         };
         let overrides = overriding.then(|| StageOverrides {
             built_objects,
@@ -10280,6 +10291,13 @@ fn bulk_stage_rows<'a>(
             blob: deleted,
         });
     }
+    if let Some(version) = &additions.version_row {
+        rows.push(BulkStageRow {
+            file_name: ibcmd_restructure::service_cache::configuration_rows::VERSION,
+            requires_config_row: true,
+            blob: version,
+        });
+    }
     rows.push(BulkStageRow {
         file_name: "versions",
         requires_config_row: true,
@@ -10383,6 +10401,7 @@ fn build_bulk_stage_apply_sql(
     staged_rows: usize,
     expected_total_rows: usize,
     require_empty_config_save: bool,
+    version: ibcmd_sql::mssql_import::BulkVersionRow,
 ) -> String {
     let sql = build_bulk_stage_apply_body(
         database,
@@ -10390,6 +10409,7 @@ fn build_bulk_stage_apply_sql(
         staged_rows,
         expected_total_rows,
         require_empty_config_save,
+        version,
     );
     crate::mssql_live_continue::guard_pending_live(database, &sql)
 }
@@ -10400,13 +10420,15 @@ fn build_bulk_stage_apply_body(
     staged_rows: usize,
     expected_total_rows: usize,
     require_empty_config_save: bool,
+    version: ibcmd_sql::mssql_import::BulkVersionRow,
 ) -> String {
-    ibcmd_sql::mssql_import::build_bulk_stage_apply_body(
+    ibcmd_sql::mssql_import::build_bulk_stage_apply_body_with_version(
         database,
         table,
         staged_rows,
         expected_total_rows,
         require_empty_config_save,
+        version,
     )
 }
 
@@ -10597,9 +10619,15 @@ fn stage_source_rows_bulk(
     }
     fs::write(&prepare_path, build_bulk_stage_prepare_sql(&table))
         .with_context(|| format!("failed to write {}", prepare_path.display()))?;
-    // `root` and `version` join the staged rows in ConfigSave.
+    // Copy the root pointer and, unless independently projected, version.
+    use ibcmd_sql::mssql_import::BulkVersionRow;
+    let version = if additions.version_row.is_some() {
+        BulkVersionRow::Projected
+    } else {
+        BulkVersionRow::CopyActive
+    };
     let staged_parts = bulk_stage_part_count(&rows);
-    let expected_total_rows = staged_parts + 2;
+    let expected_total_rows = staged_parts + version.copied_stable_rows();
     let build = if snapshot.is_some() {
         build_bulk_stage_apply_body
     } else {
@@ -10611,6 +10639,7 @@ fn stage_source_rows_bulk(
         staged_parts,
         expected_total_rows,
         args.native_files.is_some(),
+        version,
     );
     fs::write(
         &apply_path,
@@ -12410,20 +12439,57 @@ mod tests {
     }
 
     #[test]
+    fn bulk_stage_projected_service_version_is_replacement_not_registry_member() {
+        use super::{StageAdditions, bulk_stage_rows, source_stage_change_ids};
+        let version = b"projected-service-version".to_vec();
+        let additions = StageAdditions {
+            version_row: Some(version.clone()),
+            ..StageAdditions::default()
+        };
+        for with_deleted in [false, true] {
+            let rows = bulk_stage_rows(
+                &[],
+                &[],
+                b"ordinary-versions-index",
+                &additions,
+                with_deleted,
+            );
+            assert_eq!(
+                rows.iter().map(|row| row.file_name).collect::<Vec<_>>(),
+                ["version", "versions"]
+            );
+            assert!(rows[0].requires_config_row);
+            assert_eq!(rows[0].blob, version);
+            assert_eq!(rows[1].blob, b"ordinary-versions-index");
+            assert_eq!(bulk_stage_part_count(&rows), 2);
+        }
+        assert!(source_stage_change_ids(&[], &[]).is_empty());
+    }
+
+    #[test]
     fn files_stage_bulk_refuses_a_stage_created_after_the_early_check() {
-        let sql = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, true);
+        let version = ibcmd_sql::mssql_import::BulkVersionRow::CopyActive;
+        let sql = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, true, version);
         let transaction = sql.find("BEGIN TRAN;").unwrap();
         let refusal = sql.find("FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK)")
             .expect("native import must check ConfigSave again while holding the write transaction lock");
         let delete = sql.find("DELETE FROM dbo.ConfigSave;").unwrap();
         assert!(transaction < refusal && refusal < delete);
-        let ordinary = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, false);
+        let ordinary =
+            build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, false, version);
         assert!(!ordinary.contains("FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK)"));
     }
 
     #[test]
     fn bulk_stage_apply_sql_keeps_the_per_row_guards() {
-        let sql = build_bulk_stage_apply_sql("Db", "ibcmd_rs_stage_Db_1", 10, 12, false);
+        let sql = build_bulk_stage_apply_sql(
+            "Db",
+            "ibcmd_rs_stage_Db_1",
+            10,
+            12,
+            false,
+            ibcmd_sql::mssql_import::BulkVersionRow::CopyActive,
+        );
         assert!(sql.contains("USE [Db];"));
         assert!(sql.contains("FROM tempdb.dbo.[ibcmd_rs_stage_Db_1]) <> 10"));
         assert!(sql.contains("WHERE FileName IN (N'root', N'version') AND PartNo = 0;"));

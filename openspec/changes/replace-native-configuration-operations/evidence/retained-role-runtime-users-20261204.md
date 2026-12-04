@@ -119,3 +119,42 @@ and both Rights bodies and all nonservice rows/index entries were retained.
 See the [integrated distributed display receipt](distributed-descriptor-display-20261204.md).
 Assigned-user structural and Rights-changing publication and actual SQL
 assigned-user preservation remain open.
+
+## Exact current assigned-user File replay with immediate cleanup
+
+The clean integrated `541148c9fcd47fd4f8596ed2cfcc77a8ea89774c`
+candidate (SHA-256 `3fb53440cfb65f645af9882b37118e398b041829fcae6da8e51fdc74cb030839`)
+and freshly built counts-only `laboratory_preserved_data` comparator
+(SHA-256 `4a681297628bd66a1783d16a17be2ed36d72aeca7cace91678ea5079cd27cfed`)
+replayed the four exact original isolated/distributed File controls through
+`tools/own-retained-role-display-file.py`. The command validates the
+candidate and comparator digests, profile, frozen File hashes and reserve;
+its default is read-only preflight. The active/source database operations
+use only ibcmd-rs with empty PATH and no platform-discovery variables.
+
+```text
+python -B tools/own-retained-role-display-file.py --binary <sealed-candidate> --binary-sha256 <sha> --commit <commit> --compare <sealed-counts-only-comparator> --compare-sha256 <sha> --execute --confirm-owned-targets
+```
+
+All **8/8** directed actual runs passed. Each profile's isolated control had
+10 canonical files/ConfigDumpInfo identities, 67 nonservice tables, 6 rows
+and 25 verified index entries; its distributed control had 12 identities,
+71 tables, 7 rows and 29 index entries. All four complete user-security
+relations and three user-table rows remained unchanged. The comparator
+emits aggregate counts only (no user/authentication values, hashes of
+individual user records or credential material). Only `Role.ProbeViewer`
+generation changed in ConfigDumpInfo, all four reverse/repeat pairs were
+exact, and all immutable originals were unchanged. No rights body or user
+assignment was edited.
+
+All four uniquely owned scratch directories were removed immediately after
+their cases, including the disposable databases and exported source trees
+(30,486,348 bytes inventoried). Compact per-file hashes, metadata identity
+proofs, commands, redacted count logs and the run manifest were retained.
+Run receipt SHA-256:
+`aadbff296fbdb4e6b88ee0c8f7ab51899f171d6214f6c4e9aeec70028092c33f`.
+The comparator and candidate are retained as small sealed executables,
+independent of the disposable build cache. The offline receipt parser tests
+also verify refusal when an unrelated generation changes. This is still
+descriptive assigned-user File publication, not evidence of assigned-user
+Role membership/Rights/administration transitions or their SQL equivalents.
