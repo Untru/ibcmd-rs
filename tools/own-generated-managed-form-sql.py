@@ -15,6 +15,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import uuid
+import xml.etree.ElementTree as ET
 
 
 HELPER = Path(__file__).with_name('own-retained-registry-sql.py')
@@ -73,7 +74,7 @@ def replace(data, old, new, label):
     return data.replace(raw, new.encode('utf8'))
 
 
-def owners(profile):
+def owners(profile, family_scope='core'):
     total = [
         ('Catalogs', 'Catalog', 'CovTemplate', 'OwnCatalogForm', 'DefaultObjectForm', 'DefaultChoiceForm'),
         ('Documents', 'Document', 'CovRecorder', 'OwnDocumentForm', 'DefaultObjectForm', 'DefaultChoiceForm'),
@@ -85,12 +86,35 @@ def owners(profile):
     total.append(('DocumentJournals', 'DocumentJournal',
                   'CovNavigationJournal' if profile == PROFILES[1] else 'CovTemplate',
                   'ListForm' if profile == PROFILES[1] else 'OwnJournalForm', None, None))
-    return total
+    reference = [
+        ('Enums', 'Enum', 'CovTemplate', 'OwnEnumForm', 'DefaultListForm', 'AuxiliaryChoiceForm'),
+        ('ExchangePlans', 'ExchangePlan', 'CovTemplate', 'OwnExchangeForm', 'DefaultObjectForm', 'AuxiliaryChoiceForm'),
+        ('ChartsOfCharacteristicTypes', 'ChartOfCharacteristicTypes', 'CovTemplate', 'OwnCharacteristicForm', 'DefaultObjectForm', 'AuxiliaryChoiceForm'),
+        ('ChartsOfAccounts', 'ChartOfAccounts', 'CovTemplate', 'OwnAccountForm', 'DefaultObjectForm', 'AuxiliaryChoiceForm'),
+        ('ChartsOfCalculationTypes', 'ChartOfCalculationTypes', 'CovCalculationTypes', 'OwnCalculationForm', 'DefaultObjectForm', 'AuxiliaryChoiceForm'),
+    ]
+    return total if family_scope == 'core' else reference if family_scope == 'reference' else total + reference
+
+
+def form_identity(source):
+    root = ET.fromstring(source)
+    require(root.tag.rsplit('}', 1)[-1] == 'MetaDataObject' and len(root) == 1, 'invalid authored Form descriptor')
+    descriptor = root[0]
+    require(descriptor.tag.rsplit('}', 1)[-1] == 'Form', 'authored descriptor is not a Form')
+    identity = uuid.UUID(descriptor.attrib['uuid'])
+    require(identity.int != 0, 'nil authored Form identity')
+    return str(identity)
+
+
+def config_names(snapshot):
+    tables = [rows for name, rows in snapshot['tables'].items() if name.lower() == 'config']
+    require(len(tables) == 1, 'missing or ambiguous Config table')
+    return {str({key.lower(): value for key, value in row.items()}['filename']).lower() for row in tables[0]}
 
 
 class Case(OWN.OwnCase):
     def __init__(self, args, root, backend, profile):
-        self.owner_list = owners(profile)
+        self.owner_list = owners(profile, args.families)
         self.public = REPO/'tests/fixtures/1c-fixtures/coverage'/profile/'combined/native'
         scaffold = REPO/'tests/fixtures/file-infobase'/('empty-xml-8.3.27' if profile == PROFILES[0] else 'empty-xml-8.5.1')
         super().__init__(args, root, backend,
@@ -198,8 +222,12 @@ class Case(OWN.OwnCase):
         seed = self.canonical_seed()
         baseline_tree = source_tree(seed)
         paths, states = self.form_states(baseline_tree)
+        identities = {kind: form_identity(states[0][1][descriptor]) for kind, (_, descriptor, _) in paths.items()}
+        require(len(set(identities.values())) == len(paths), 'authored Form identities overlap')
         self.receipt['used_public_hashes'] = dict(sorted(self.consumed.items()))
         self.receipt['family_paths'] = paths
+        self.receipt['family_scope'] = self.args.families
+        self.receipt['form_identities'] = identities
         self.receipt['lifecycle'] = []
         self.record()
         db = self.own_db
@@ -234,16 +262,22 @@ class Case(OWN.OwnCase):
                                    if name.endswith('.si') and name not in CACHE_NAMES)
             source_diff = sorted(name for name in expected.keys()|actual.keys() if expected.get(name)!=actual.get(name))
             family_scores = {}
+            physical_family = {}
+            active_names = config_names(applied)
             for kind,(parent,descriptor,body_path) in paths.items():
+                identity = identities[kind]
+                physical_family[kind] = {'descriptor': identity in active_names, 'body': identity + '.0' in active_names}
                 family_scores[kind] = (expected.get(parent)==actual.get(parent)
                     and expected.get(descriptor)==actual.get(descriptor)
                     and expected.get(body_path)==actual.get(body_path)
-                    and (descriptor in actual)==member and (body_path in actual)==body)
+                    and (descriptor in actual)==member and (body_path in actual)==body
+                    and physical_family[kind]['descriptor']==member and physical_family[kind]['body']==body)
             current_caches = {name:hashlib.sha256(SQL.param_plain(applied,name)).hexdigest() for name in CACHE_NAMES}
             self.apply(label+'-repeat', applied)
             repeated = self.capture(label+'-repeated')
             repeat = SQL.differences(applied,repeated)
             result = {'state':label,'family_scores':family_scores,'source_diff':source_diff,'delta':delta,
+                      'physical_family_presence':physical_family,
                       'stage_empty':SQL.stage_empty(applied),'dbnames_exact':OWN.dbnames(baseline)==OWN.dbnames(applied),
                       'cache_hashes':current_caches,'unexpected_si_payload_changes':unexpected_si,
                       'repeat':repeat,'changed_source_paths':sorted(changed)}
@@ -285,6 +319,8 @@ def main():
     parser.add_argument('--commit',required=True)
     parser.add_argument('--backend',choices=('postgres','mssql','all'),default='postgres')
     parser.add_argument('--profile',action='append',choices=PROFILES)
+    parser.add_argument('--families',choices=('core','reference','all'),default='core',
+                        help='core: original seven; reference: five reference-layout owners; all: all twelve')
     parser.add_argument('--sqlcmd',type=Path,default=shutil.which('sqlcmd'))
     parser.add_argument('--execute',action='store_true')
     parser.add_argument('--confirm-owned-targets',action='store_true')
@@ -313,11 +349,12 @@ def main():
     for profile in profiles:require((REPO/'tests/fixtures/1c-fixtures/coverage'/profile/'combined/native').is_dir(),'public fixture profile unavailable')
     peak=3*SQL.GIB
     free=shutil.disk_usage(LAB).free
-    print(json.dumps({'native_invocations':0,'profiles':profiles,'backends':backends,'fixture_commit':fixture_commit,'families':[kind for _,kind,_,form,_,_ in owners(PROFILES[0]) if form], 'stages_per_profile':7,'reserve_bytes':SQL.RESERVE,'peak_allowance':peak,'free_bytes':free,'eligible':free>=SQL.RESERVE+peak}),flush=True)
+    selected=[kind for _,kind,_,form,_,_ in owners(PROFILES[0], args.families) if form]
+    print(json.dumps({'native_invocations':0,'profiles':profiles,'backends':backends,'fixture_commit':fixture_commit,'family_scope':args.families,'families':selected, 'stages_per_profile':7,'reserve_bytes':SQL.RESERVE,'peak_allowance':peak,'free_bytes':free,'eligible':free>=SQL.RESERVE+peak}),flush=True)
     if not args.execute:return 0
     require(args.confirm_owned_targets and free>=SQL.RESERVE+peak,'disposable confirmation and reserve required')
     root=LAB/('own-combined-generated-managed-forms-'+uuid.uuid4().hex[:10]);root.mkdir();print(root,flush=True)
-    index={'comparison_mode':'own_generated_source_roundtrip','native_invocations':0,'build_info':build,'binary_sha256':args.binary_sha256.lower(),'fixture_commit':fixture_commit,'runner_sha256':sha(Path(__file__)),'completed':False,'cases':[]}
+    index={'comparison_mode':'own_generated_source_roundtrip','native_invocations':0,'build_info':build,'binary_sha256':args.binary_sha256.lower(),'fixture_commit':fixture_commit,'runner_sha256':sha(Path(__file__)),'family_scope':args.families,'families':selected,'completed':False,'cases':[]}
     SQL.save(root/'manifest.json',index)
     for backend in backends:
         for profile in profiles:
