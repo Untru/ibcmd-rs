@@ -300,10 +300,8 @@ fn compile_tree_edit_from_export(
     }))
 }
 
-/// A module's text as the platform stores it: no byte order mark of its own
-/// (the export writes one) and CRLF line ends. An editor may save either
-/// differently, and the load stores what the platform stores.
-fn module_text_normalized(bytes: &[u8]) -> Vec<u8> {
+/// Keep all source text except the UTF-8 byte order mark and line ending spelling.
+fn source_text_normalized(bytes: &[u8]) -> Vec<u8> {
     let body = bytes.strip_prefix(&[0xef, 0xbb, 0xbf][..]).unwrap_or(bytes);
     let mut out = Vec::with_capacity(body.len() + body.len() / 32);
     for (index, &byte) in body.iter().enumerate() {
@@ -579,11 +577,13 @@ pub(crate) fn stage_image(
     proposed_image(active, &rows, &dropped)
 }
 
-/// Two files of a tree are the same file: byte for byte, and a module
-/// (`.bsl`) also when only its byte order mark or line ends differ.
+/// Compare exact content and the measured differences in source formatting.
 fn same_content(path: &str, left: &[u8], right: &[u8]) -> bool {
     left == right
-        || (path.ends_with(".bsl") && module_text_normalized(left) == module_text_normalized(right))
+        || (path.ends_with(".bsl") && source_text_normalized(left) == source_text_normalized(right))
+        || (path.ends_with("/Ext/Template.xml")
+            && source_text_normalized(left) == source_text_normalized(right)
+            && is_dcs_schema(left))
         || (path == "Configuration.xml"
             && (ibcmd_xml::equal_ignoring_source_formatting(left, right)
                 || ibcmd_xml::extension_root::equivalent_extension_root_layout(left, right)))
@@ -591,6 +591,16 @@ fn same_content(path: &str, left: &[u8], right: &[u8]) -> bool {
             && ibcmd_xml::source_defaults::form_source_input_equal(left, right))
         || (metadata_descriptor(path, left)
             && ibcmd_xml::source_defaults::metadata_source_input_equal(left, right))
+}
+fn is_dcs_schema(bytes: &[u8]) -> bool {
+    let Ok(xml) = ibcmd_xml::XmlReader::from_slice(bytes) else {
+        return false;
+    };
+    xml.root().name().raw() == "DataCompositionSchema"
+        && xml.root().attributes().iter().any(|attribute| {
+            matches!(attribute.kind(), ibcmd_xml::AttributeKind::Namespace(None))
+                && attribute.value() == "http://v8.1c.ru/8.1/data-composition-system/schema"
+        })
 }
 fn metadata_descriptor(path: &str, bytes: &[u8]) -> bool {
     if !path.ends_with(".xml") || path.contains("/Ext/") || path.starts_with("Ext/") {
@@ -663,7 +673,7 @@ fn retained_module_descriptor(
     }
     let old = std::fs::read(old)?;
     let new = std::fs::read(new)?;
-    Ok(module_text_normalized(&old)
+    Ok(source_text_normalized(&old)
         .iter()
         .any(|byte| !byte.is_ascii_whitespace())
         && same_content(&body, &old, &new))
@@ -1374,6 +1384,22 @@ mod tests {
         assert!(!same_content("М/Ext/Module.bsl", stored, other));
         // Only a module is compared by its text.
         assert!(!same_content("М/Ext/Form.xml", stored, lf));
+    }
+
+    #[test]
+    fn dcs_source_with_a_different_bom_and_line_endings_is_unchanged() {
+        let path = "Reports/Example/Templates/Layout/Ext/Template.xml";
+        let source = "<DataCompositionSchema xmlns='http://v8.1c.ru/8.1/data-composition-system/schema'>\n\t<dataSet><query>SELECT 1</query></dataSet>\n</DataCompositionSchema>";
+        let native = format!("\u{feff}{}", source.replace('\n', "\r\n"));
+        assert!(same_content(path, native.as_bytes(), source.as_bytes()));
+        let changed = source.replace("SELECT 1", "SELECT 2");
+        assert!(!same_content(path, native.as_bytes(), changed.as_bytes()));
+        let wrong_root = source.replace("DataCompositionSchema", "SpreadsheetDocument");
+        assert!(!same_content(
+            path,
+            &source_text_normalized(wrong_root.as_bytes()),
+            wrong_root.as_bytes()
+        ));
     }
 
     #[test]

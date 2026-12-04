@@ -89,3 +89,9 @@ The source comparison SHALL accept the measured EDT 2.20 placement of ObjectBelo
 - **THEN** the loader preserves the active descriptor and body.
 - **AND** the proposed export must retain the active descriptor and match the source body text.
 - **AND** a missing or changed body, a different explicit state or a changed descriptor property remains a difference.
+
+#### Scenario: An unchanged data composition schema uses different line endings
+
+- **GIVEN** a source and an active data composition schema whose UTF-8 text differs only by BOM and line ending spelling
+- **WHEN** the loader compares the template bodies
+- **THEN** the body requires no compilation and query text changes remain differences.
