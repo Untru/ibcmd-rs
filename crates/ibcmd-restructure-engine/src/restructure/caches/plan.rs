@@ -158,22 +158,14 @@ pub fn new_object(input: &NewObject<'_>) -> Result<Vec<CacheRow>> {
     } else {
         HelpProps::document_entry(&facts, input.has_help)?
     };
-    let help_exact = if let Some(order) = help_order::verified_order(
-        &registry_before,
-        &registry_after,
-        &help.entries,
-        &help_entry,
-    ) {
-        help.entries.push(help_entry);
-        help.entries = order
-            .into_iter()
-            .map(|index| help.entries[index].clone())
-            .collect();
-        true
-    } else {
-        help.add_entry_approximately(help_entry)?;
-        false
-    };
+    let help_exact =
+        if let Some(rebuilt) = help_order::reconstruct(&registry_after, &help, &help_entry) {
+            help = rebuilt;
+            true
+        } else {
+            help.add_entry_approximately(help_entry)?;
+            false
+        };
     out.push(CacheRow {
         name: rows::REGISTRY,
         text: registry_after,

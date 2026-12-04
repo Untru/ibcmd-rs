@@ -17,8 +17,8 @@
 //! | 24 | `{"#",9cd510d6-...,{0,N,{"#",157fa490-...,{1,<set>}}...}}` | the type sets that mention the object; an object nothing refers to has none |
 //!
 //! **Order.** The entries are in the iteration order of the map. The planner
-//! reconstructs the insertion order from the metadata registry and type binding
-//! properties when it can reproduce the baseline. For other baselines,
+//! reconstructs the insertion order and the nil entry's aggregates from the
+//! metadata registry and type binding properties. For unclassified cases,
 //! [`HelpProps::add_entry_approximately`] retains the previous last-inserted
 //! placement. The platform rewrites the row at the next structural apply.
 

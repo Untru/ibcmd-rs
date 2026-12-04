@@ -115,7 +115,9 @@ fn run_inside(connection: &mut TdsConnection, plan: &Plan, report: &mut ExecRepo
         .tables()
         .filter(|table| table.copies_predefined_state())
     {
-        verify_structure(connection, &table.table, "", true)?;
+        let mut guard = String::new();
+        crate::restructure::script::guard_predefined_state(&mut guard, &table.table);
+        connection.run_batch(&guard)?;
     }
     let statements = plan.statements();
     let mut previous: Option<Phase> = None;

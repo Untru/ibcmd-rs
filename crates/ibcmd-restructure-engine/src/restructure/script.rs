@@ -142,6 +142,25 @@ fn assert_structure(sql: &mut String, table: &PhysicalTable, suffix: &str) {
     );
 }
 
+/// A predefined-state heap is copied with its platform-owned columns and rows.
+/// Refuse physical catalog entries that a drop and recreate would discard.
+pub(super) fn guard_predefined_state(sql: &mut String, table: &PhysicalTable) {
+    assert_structure(sql, table, "");
+    let object = format!("OBJECT_ID(N'dbo.{}', N'U')", table.name);
+    assert_that(
+        sql,
+        &format!(
+            "EXISTS (SELECT 1 FROM sys.objects WHERE parent_object_id = {object}) OR \
+             EXISTS (SELECT 1 FROM sys.columns WHERE object_id = {object} AND \
+               (is_identity = 1 OR is_computed = 1 OR default_object_id <> 0 OR rule_object_id <> 0)) OR \
+             EXISTS (SELECT 1 FROM sys.stats WHERE object_id = {object} AND user_created = 1) OR \
+             EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND major_id = {object})"
+        ),
+        code::STRUCTURE,
+        &format!("{} has unsupported dependent schema entries", table.name),
+    );
+}
+
 /// T-SQL that assigns to `@ext_<which>` the fingerprint of everything the extensions keep (S1-I,
 /// `restructure::extensions::fingerprint` in T-SQL): the `SchemaStorage` rows but the main one, the
 /// `Params` rows `DBNames*-Ext-*`, count and checksum of `_ExtensionsInfo`, `_ExtensionsRestruct` and
@@ -252,7 +271,7 @@ impl Plan {
                 &format!("the table {name} is missing or {name}NG is left over"),
             );
             if table.copies_predefined_state() {
-                assert_structure(&mut sql, &table.table, "");
+                guard_predefined_state(&mut sql, &table.table);
             }
         }
 
