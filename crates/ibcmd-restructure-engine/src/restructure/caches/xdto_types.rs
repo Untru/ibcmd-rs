@@ -22,13 +22,13 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::metadata_model::brace::Brace;
-use crate::module_blob::{decode_base64_mime, encode_base64};
+use crate::module_blob::decode_base64_mime;
 use crate::restructure::caches::names_tables::{NamesTables, kind_names};
 use crate::restructure::names::{deflate, inflate};
+use crate::restructure::xdto::render_xml_row;
 
 const PREFIX: &str = "{2,1,\r\n{\r\n{#base64:";
 const SUFFIX: &str = "}\r\n}\r\n}";
-const LINE: usize = 64;
 const SEPARATOR: &str = "\r\r\n";
 
 const CURRENT_CONFIG: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
@@ -95,23 +95,7 @@ impl XdtoModel {
         let mut xml = Vec::with_capacity(self.xml.len() + 3);
         xml.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
         xml.extend_from_slice(self.xml.as_bytes());
-        let encoded = encode_base64(&xml);
-        let mut text = String::with_capacity(encoded.len() + encoded.len() / LINE * 3 + 64);
-        text.push_str(PREFIX);
-        let mut lines = encoded.as_bytes().chunks(LINE).peekable();
-        while let Some(line) = lines.next() {
-            text.push_str(std::str::from_utf8(line).unwrap_or_default());
-            if lines.peek().is_some() {
-                text.push_str(SEPARATOR);
-            }
-        }
-        text.push_str(SUFFIX);
-        let mut out = Vec::with_capacity(text.len() + 3);
-        if self.bom {
-            out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-        }
-        out.extend_from_slice(text.as_bytes());
-        out
+        render_xml_row(&xml, self.bom)
     }
 
     /// The stored (deflated) row.
