@@ -1,17 +1,39 @@
 //! Retained generated enumeration ordinals, written in the same exclusive
 //! transaction as configuration/cache publication and recovery.
 use anyhow::{Result, ensure};
-use ibcmd_restructure::postgres::Renderer;
+use ibcmd_restructure::{postgres::Renderer, schema::DbSchema};
 use ibcmd_restructure_engine::restructure::bootstrap::EnumOrderTransition;
 
 use super::{PgConnection, context::PhysicalContext, physical, query_on};
-use crate::{portable::PublicationPlan, snapshot::ConfigurationSnapshot, sql::SqlParam};
+use crate::{
+    portable::{PublicationPlan, enum_reference},
+    snapshot::ConfigurationSnapshot,
+    sql::SqlParam,
+};
 
 pub(super) fn changed_names(changes: &[EnumOrderTransition]) -> Vec<String> {
     changes
         .iter()
         .map(|change| change.before.table().to_ascii_lowercase())
         .collect()
+}
+
+pub(super) fn has_reduction(changes: &[EnumOrderTransition]) -> Result<bool> {
+    let mut reduced = false;
+    for change in changes {
+        reduced |= !change.removed_references()?.is_empty();
+    }
+    Ok(reduced)
+}
+
+pub(super) fn reference_tables(
+    schema: &[u8],
+    changes: &[EnumOrderTransition],
+) -> Result<Vec<enum_reference::ReferenceTable>> {
+    if !has_reduction(changes)? {
+        return Ok(Vec::new());
+    }
+    enum_reference::plan(&DbSchema::parse(schema)?, changes)
 }
 
 pub(super) fn verify(
@@ -24,10 +46,6 @@ pub(super) fn verify(
     physical::verify_metadata(connection, &context.enum_order_preimages(changes)?)?;
     for change in changes {
         change.ordinal_maps()?;
-        ensure!(
-            change.removed_references()?.is_empty(),
-            "PostgreSQL Enum reduction requires the dependent reference migration executor and recovery proof"
-        );
         let group = if postimage {
             &change.after
         } else {
@@ -67,7 +85,8 @@ pub(super) fn prepare(
 
 /// The ByOrder uniqueness key includes the reference identity. Update only
 /// the changed ordinal for that exact old reference/ordinal pair. Insert new
-/// identities; remove them only in recovery after the full postimage guard.
+/// identities and remove only the proved missing ones. Dependent tables are
+/// admitted and migrated before this executor; recovery validates both sides.
 pub(super) fn execute(
     connection: &mut PgConnection,
     changes: &[EnumOrderTransition],
@@ -111,7 +130,6 @@ pub(super) fn execute(
                     ],
                 )
             } else {
-                ensure!(reverse, "forward Enum transition cannot remove an identity");
                 (
                     delete.as_str(),
                     vec![SqlParam::Binary(reference), SqlParam::Text(&old)],
@@ -132,10 +150,6 @@ pub(super) fn execute(
         }
         for (reference, ordinal) in after.iter().filter(|(id, _)| !before.contains_key(*id)) {
             crate::cancel::check()?;
-            ensure!(
-                !reverse,
-                "Enum addition recovery cannot introduce an identity"
-            );
             let ordinal = ordinal.to_string();
             let mut count = 0;
             query_on(

@@ -127,6 +127,30 @@ const SCHEDULED_JOBS_FORMAT: &str = "ibcmd-postgres-retained-jobs-recovery-v1";
 const SCHEDULED_JOB_MEMBERSHIP_FORMAT: &str = "ibcmd-postgres-job-membership-recovery-v1";
 const REGISTRATION_FORMAT: &str = "ibcmd-postgres-retained-registration-recovery-v1";
 const ENUM_ORDER_FORMAT: &str = "ibcmd-postgres-retained-enum-order-recovery-v1";
+const ENUM_REDUCTION_FORMAT: &str = "ibcmd-postgres-retained-enum-reduction-recovery-v1";
+const ENUM_REDUCTION_RESIDENT_FORMAT: &str =
+    "ibcmd-postgres-retained-enum-reduction-resident-recovery-v1";
+
+fn require_enum_dependents(
+    schema: &[u8],
+    changes: &[EnumOrderTransition],
+    resident: Option<&populated::Recovery>,
+) -> Result<()> {
+    if let Some(resident) = resident {
+        let candidates = super::enum_order::reference_tables(schema, changes)?
+            .into_iter()
+            .map(|table| table.definition.name.to_ascii_lowercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        let names = resident.names();
+        ensure!(
+            !names.is_empty()
+                && resident.created.is_empty()
+                && names.iter().all(|name| candidates.contains(name)),
+            "retained Enum reduction recovery generation contains an unrelated table"
+        );
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -265,6 +289,7 @@ pub(super) fn save(
         .registration_transition()
         .filter(|transition| transition.changed());
     let enum_order = !plan.enum_order_transitions().is_empty();
+    let enum_reduction = super::enum_order::has_reduction(plan.enum_order_transitions())?;
     let preparation = super::repair::project_settled(source)?;
     let planning_source = super::repair::planning_source(source, &preparation);
     if let Some((_, pending)) = &preparation {
@@ -312,7 +337,7 @@ pub(super) fn save(
         !enum_order
             || (!planning_source.validate()?.is_first_application()
                 && structural.is_none()
-                && populated.is_none()
+                && (populated.is_none() || enum_reduction)
                 && !seeded
                 && !core_seeded
                 && !scheduled_jobs
@@ -322,8 +347,19 @@ pub(super) fn save(
                 && planning_source.published_schema == plan.output().published_schema),
         "retained Enum recovery cannot mix an unrelated physical transition"
     );
+    if enum_order {
+        require_enum_dependents(
+            &planning_source.published_schema,
+            plan.enum_order_transitions(),
+            populated.map(|plan| &plan.recovery),
+        )?;
+    }
     let manifest = Manifest {
-        format: if enum_order {
+        format: if enum_reduction && populated.is_some() {
+            ENUM_REDUCTION_RESIDENT_FORMAT
+        } else if enum_reduction {
+            ENUM_REDUCTION_FORMAT
+        } else if enum_order {
             ENUM_ORDER_FORMAT
         } else if registration.is_some() {
             REGISTRATION_FORMAT
@@ -529,12 +565,14 @@ fn unpack_rows(file: &mut File, source: Vec<Row>) -> Result<Vec<StoredRow>> {
 pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let manifest: Manifest = serde_json::from_reader(File::open(dir.join("manifest.json"))?)?;
     let legacy = manifest.format == LEGACY_FIRST_FORMAT;
-    let resident = manifest.format == RESIDENT_FORMAT;
+    let enum_reduction_resident = manifest.format == ENUM_REDUCTION_RESIDENT_FORMAT;
+    let resident = manifest.format == RESIDENT_FORMAT || enum_reduction_resident;
     let core_seeded = manifest.format == CORE_SEEDED_FIRST_FORMAT;
     let job_membership = manifest.format == SCHEDULED_JOB_MEMBERSHIP_FORMAT;
     let scheduled_jobs = manifest.format == SCHEDULED_JOBS_FORMAT || job_membership;
     let registration_format = manifest.format == REGISTRATION_FORMAT;
-    let enum_order_format = manifest.format == ENUM_ORDER_FORMAT;
+    let enum_reduction_format = manifest.format == ENUM_REDUCTION_FORMAT || enum_reduction_resident;
+    let enum_order_format = manifest.format == ENUM_ORDER_FORMAT || enum_reduction_format;
     let node_seeded = manifest.format == NODE_SEEDED_FIRST_FORMAT || core_seeded;
     let seeded = if core_seeded {
         manifest.initial_rows.is_some()
@@ -718,7 +756,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
             !source_state.is_first_application()
                 && preparation.is_none()
                 && manifest.structural.is_none()
-                && manifest.populated.is_none()
+                && (manifest.populated.is_none() || enum_reduction_resident)
                 && manifest.created.is_empty()
                 && source.published_schema == output_schema
                 && !seeded
@@ -734,6 +772,15 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
             !expected.is_empty() && proof.tables == expected,
             "Enum recovery rows differ from original staged projection"
         );
+        ensure!(
+            super::enum_order::has_reduction(&proof.tables)? == enum_reduction_format,
+            "Enum reduction recovery proof differs from its format"
+        );
+        require_enum_dependents(
+            &source.published_schema,
+            &proof.tables,
+            manifest.populated.as_ref(),
+        )?;
         ensure!(
             super::physical::enum_order_preimages(&manifest.preserved, &proof.tables)?
                 == context.enum_order_preimages(&proof.tables)?,

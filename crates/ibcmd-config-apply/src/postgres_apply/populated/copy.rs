@@ -1,13 +1,14 @@
 //! PostgreSQL lowering of the shared typed table-copy model.
 use super::super::physical;
 use crate::{
+    portable::enum_reference::{ReferenceField, ReferenceTable},
     snapshot::postgres::RelationName,
     sql::postgres::{PgConnection, query_on},
 };
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_restructure::{
     postgres::{Renderer, Value},
-    schema::{PhysicalTable, SqlType},
+    schema::{Column, PhysicalTable, REFERENCE_DISCRIMINATOR, SqlType, UNDEFINED_DISCRIMINATOR},
 };
 use ibcmd_restructure_engine::restructure::plan::{
     TablePlan,
@@ -18,6 +19,89 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Copy {
     insert: Vec<(String, String)>,
     projection: Vec<(String, String)>,
+    reduction: Option<ReductionGuard>,
+}
+
+struct ReductionGuard {
+    matched: String,
+    invalid: String,
+}
+
+fn source_column(renderer: &Renderer, column: &Column) -> Result<String> {
+    Ok(format!("source.{}", renderer.identifier(&column.name)?))
+}
+
+/// Compare an inactive component to its typed empty value. NULL is admissible
+/// only where the published field layout actually permits it.
+fn inactive_default(renderer: &Renderer, column: &Column) -> Result<String> {
+    let value = match column.sql_type {
+        SqlType::Binary(size) => renderer.value(column, Value::Binary(&vec![0; size as usize]))?,
+        SqlType::VarBinary(_) | SqlType::VarBinaryMax => {
+            renderer.value(column, Value::Binary(&[]))?
+        }
+        SqlType::Boolean => renderer.value(column, Value::Boolean(false))?,
+        SqlType::Numeric(..) | SqlType::Int | SqlType::BigInt => {
+            renderer.value(column, Value::Integer(0))?
+        }
+        SqlType::NChar(_) | SqlType::NVarChar(_) | SqlType::NVarCharMax => {
+            renderer.value(column, Value::Text(""))?
+        }
+        SqlType::DateTime2 => renderer.value(
+            column,
+            Value::DateTime {
+                year: 1,
+                month: 1,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                second: 0,
+                year_offset: 0,
+            },
+        )?,
+        _ => bail!(
+            "unsupported inactive Enum reference component {}",
+            column.name
+        ),
+    };
+    let read = source_column(renderer, column)?;
+    let equal = format!("{read} IS NOT DISTINCT FROM {value}");
+    Ok(if column.nullable {
+        format!("({read} IS NULL OR {equal})")
+    } else {
+        format!("({equal})")
+    })
+}
+
+fn reference_predicate(renderer: &Renderer, field: &ReferenceField) -> Result<String> {
+    let layout = &field.layout;
+    let id = source_column(renderer, &layout.id)?;
+    let mut groups = Vec::new();
+    for (number, removed) in &field.removed {
+        ensure!(!removed.is_empty(), "empty Enum reference match group");
+        let ids = removed
+            .iter()
+            .map(|value| renderer.value(&layout.id, Value::Binary(value)))
+            .collect::<Result<Vec<_>>>()?
+            .join(",");
+        let predicate = format!("{id} IN ({ids})");
+        groups.push(if let Some(table) = &layout.table_type {
+            let read = source_column(renderer, table)?;
+            let value = renderer.value(table, Value::Binary(number))?;
+            format!("({read}={value} AND {predicate})")
+        } else {
+            ensure!(layout.target.is_some(), "unbound Enum reference type");
+            format!("({predicate})")
+        });
+    }
+    ensure!(!groups.is_empty(), "empty Enum reference predicate");
+    let matches = groups.join(" OR ");
+    Ok(if let Some(discriminator) = &layout.discriminator {
+        let read = source_column(renderer, discriminator)?;
+        let value = renderer.value(discriminator, Value::Binary(&REFERENCE_DISCRIMINATOR))?;
+        format!("({read}={value} AND ({matches}))")
+    } else {
+        format!("({matches})")
+    })
 }
 
 impl Copy {
@@ -172,7 +256,135 @@ impl Copy {
                 ))
             })
             .collect::<Result<_>>()?;
-        Ok(Self { insert, projection })
+        Ok(Self {
+            insert,
+            projection,
+            reduction: None,
+        })
+    }
+
+    /// Data-only copy: same canonical physical definition, with changes
+    /// confined to the exact active reference's tuple. Unlike ordinary NG
+    /// schema conversion, this preserves even the stored version column.
+    pub(super) fn reference_reduction(
+        table: &ReferenceTable,
+        model: &PhysicalTable,
+        renderer: &Renderer,
+    ) -> Result<Self> {
+        ensure!(
+            table.definition.name == model.name
+                && table.definition.columns == model.columns
+                && table.definition.inline_pk == model.inline_pk
+                && table.definition.implicit_prefix == model.implicit_prefix,
+            "Enum dependent relation differs from canonical PostgreSQL schema"
+        );
+        let mut assignments = BTreeMap::new();
+        let mut matched = Vec::new();
+        let mut invalid = Vec::new();
+        for field in &table.fields {
+            let layout = &field.layout;
+            let predicate = reference_predicate(renderer, field)?;
+            matched.push(predicate.clone());
+            if layout.table_type.is_some() && layout.discriminator.is_none() {
+                invalid.push(predicate.clone());
+            } else if !layout.inactive.is_empty() {
+                let defaults = layout
+                    .inactive
+                    .iter()
+                    .map(|column| inactive_default(renderer, column))
+                    .collect::<Result<Vec<_>>>()?
+                    .join(" AND ");
+                invalid.push(format!("({predicate} AND NOT ({defaults}))"));
+            }
+            let mut changes = vec![(
+                &layout.id,
+                renderer.value(&layout.id, Value::Binary(&[0; 16]))?,
+            )];
+            if let Some(table) = &layout.table_type {
+                changes.push((table, renderer.value(table, Value::Binary(&[0; 4]))?));
+            }
+            if let Some(tag) = &layout.discriminator {
+                changes.push((
+                    tag,
+                    renderer.value(tag, Value::Binary(&UNDEFINED_DISCRIMINATOR))?,
+                ));
+            }
+            for (column, value) in changes {
+                let read = source_column(renderer, column)?;
+                ensure!(
+                    assignments
+                        .insert(
+                            column.name.clone(),
+                            format!("CASE WHEN {predicate} THEN {value} ELSE {read} END")
+                        )
+                        .is_none(),
+                    "overlapping Enum dependent reference components"
+                );
+            }
+        }
+        ensure!(!matched.is_empty(), "empty PostgreSQL Enum reduction table");
+        let projection = model
+            .columns
+            .iter()
+            .map(|column| {
+                Ok((
+                    renderer.identifier(&column.name)?,
+                    assignments
+                        .remove(&column.name)
+                        .unwrap_or(source_column(renderer, column)?),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            assignments.is_empty(),
+            "unbound PostgreSQL Enum reduction components"
+        );
+        Ok(Self {
+            insert: projection.clone(),
+            projection,
+            reduction: Some(ReductionGuard {
+                matched: matched.join(" OR "),
+                invalid: if invalid.is_empty() {
+                    "FALSE".into()
+                } else {
+                    invalid.join(" OR ")
+                },
+            }),
+        })
+    }
+
+    pub(super) fn has_reference_matches(
+        &self,
+        connection: &mut PgConnection,
+        source: &RelationName,
+    ) -> Result<bool> {
+        let guard = self
+            .reduction
+            .as_ref()
+            .context("missing Enum reference reduction guard")?;
+        let mut counts = Vec::new();
+        query_on(
+            connection,
+            &format!(
+                "SELECT count(*) FILTER (WHERE {}),count(*) FILTER (WHERE {}) FROM {} source",
+                guard.matched,
+                guard.invalid,
+                source.quoted()?
+            ),
+            &[],
+            &mut |row| {
+                counts.push((row.i64(0)?, row.i64(1)?));
+                Ok(())
+            },
+        )?;
+        let [(matched, invalid)] = counts.as_slice() else {
+            bail!("missing PostgreSQL Enum reference match census");
+        };
+        ensure!(
+            *invalid == 0,
+            "active Enum reference has invalid inactive union components or lacks a discriminator"
+        );
+        Ok(*matched > 0)
     }
 
     pub(super) fn expected(

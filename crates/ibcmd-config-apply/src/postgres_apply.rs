@@ -296,8 +296,11 @@ fn attempt(
     if structural.is_none() && populated.is_none() && plan.enum_order_transitions().is_empty() {
         plan.require_no_structural_operations()?;
     }
+    // A data-only reduction can acquire the same retained-generation DDL
+    // strategy as a schema rebuild even though DBSchema stays unchanged.
+    let needs_ddl = catalog::required(&plan) || populated.is_some();
 
-    if !strict && (catalog::required(&plan) || preparation.is_some()) {
+    if !strict && (needs_ddl || preparation.is_some()) {
         let structural_binding = populated
             .as_ref()
             .map(|p| p.binding())
@@ -328,7 +331,7 @@ fn attempt(
         );
     }
 
-    if strict && (catalog::required(&plan) || preparation.is_some()) {
+    if strict && (needs_ddl || preparation.is_some()) {
         catalog::require_ddl_admission(&mut transaction, &strict_catalogs)?;
         populated::require_resolved_generation(transaction.connection())?;
     }
@@ -341,7 +344,7 @@ fn attempt(
         );
         renderer.create_table(table, "NG")?;
     }
-    if catalog::required(&plan) {
+    if needs_ddl {
         let tables = populated
             .as_ref()
             .map(|p| p.tables.as_slice())
@@ -600,6 +603,12 @@ fn verify(
         renderer,
         true,
     )?;
+    populated::require_reference_absence(
+        connection,
+        &plan.output().published_schema,
+        plan.enum_order_transitions(),
+        renderer,
+    )?;
     context.verify_seeds(connection, plan.existing_initial_rows())?;
     for group in plan.existing_initial_rows() {
         physical::verify_created_definition(connection, group.definition(), renderer)?;
@@ -733,6 +742,12 @@ fn recover_on(
                 .context("Enum recovery missing physical context")?,
             &renderer,
             true,
+        )?;
+        populated::require_reference_absence(
+            transaction.connection(),
+            &recovery.output_schema,
+            enum_changes,
+            &renderer,
         )?;
     }
     // Reject missing or changed destructive-target proofs before a typed
@@ -883,8 +898,16 @@ fn resident_on(
         .as_ref()
         .context("resident recovery physical context missing")?;
     let renderer = Renderer::new(physical::identifier_bound(tx.connection())?)?;
+    let enum_changes = recovery
+        .enum_order
+        .as_ref()
+        .map(|proof| proof.tables.as_slice())
+        .unwrap_or_default();
+    let mut replaced = structure.names();
+    replaced.extend(enum_order::changed_names(enum_changes));
+    enum_order::verify(tx.connection(), enum_changes, context, &renderer, true)?;
     if finalize {
-        context.verify_finalization(tx.connection(), &recovery.created, &structure.names())?;
+        context.verify_finalization(tx.connection(), &recovery.created, &replaced)?;
         physical::verify_metadata(tx.connection(), &recovery.created_states)?;
         let post = structure.finalization_image(
             tx.connection(),
@@ -892,22 +915,43 @@ fn resident_on(
             &recovery.source,
             &recovery.output_schema,
         )?;
+        populated::require_reference_originals(
+            tx.connection(),
+            &recovery.source.published_schema,
+            enum_changes,
+            &renderer,
+            &private,
+        )?;
         let current = populated::FinalizationImage::read(tx.connection())?;
         structure.finalize(tx.connection(), &post, &renderer)?;
         tx.commit(|c, _| {
-            context.verify_finalization(c, &recovery.created, &structure.names())?;
+            context.verify_finalization(c, &recovery.created, &replaced)?;
             current.require_current(c)
         })
     } else {
-        context.verify_transition(tx.connection(), &recovery.created, &structure.names())?;
+        context.verify_transition(tx.connection(), &recovery.created, &replaced)?;
         physical::verify_preserved(tx.connection(), &recovery.created_states)?;
+        populated::require_reference_absence(
+            tx.connection(),
+            &recovery.output_schema,
+            enum_changes,
+            &renderer,
+        )?;
         let post = structure.postimage(
             tx.connection(),
             artifact,
             &recovery.source,
             &recovery.output_schema,
         )?;
+        populated::require_reference_originals(
+            tx.connection(),
+            &recovery.source.published_schema,
+            enum_changes,
+            &renderer,
+            &private,
+        )?;
         structure.restore(tx.connection(), &post, &recovery.source, &renderer)?;
+        enum_order::execute(tx.connection(), enum_changes, &renderer, true)?;
         physical::write(tx.connection(), &recovery.source)?;
         tx.commit(|c, _| {
             ensure!(
@@ -915,6 +959,7 @@ fn resident_on(
                 "resident PostgreSQL recovery did not restore complete source"
             );
             context.verify(c, &[])?;
+            enum_order::verify(c, enum_changes, context, &renderer, false)?;
             physical::verify_preserved(c, &recovery.preserved)
         })
     }

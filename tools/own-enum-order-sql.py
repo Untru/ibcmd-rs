@@ -27,6 +27,7 @@ ENUM = 'Enums/CovTemplate.xml'
 XDTO = 'ea13a2c9-0c2f-40fa-b855-710387e3271d.si'
 IDS = tuple(uuid.UUID(int=0xee0 + number) for number in (3, 1, 2))
 ADDED_ID = uuid.UUID(int=0xee4)
+PRIMARY_ENUM_ID = uuid.UUID(int=0xf000)
 OTHER_ENUM_ID = uuid.UUID(int=0xf100)
 OTHER_VALUE_ID = uuid.UUID(int=0xf110)
 CONSTANT_NAMES = ('Simple','Union','Multiple','Keep','OtherType','Scalar')
@@ -63,6 +64,7 @@ def cloned_descriptor(data, kind, old, new, identity):
 
 def reduction_source(profile):
     result = initial_source(profile)
+    result[ENUM] = cloned_descriptor(result[ENUM],'Enum','CovTemplate','CovTemplate',PRIMARY_ENUM_ID)
     fixture = REPO / f'tests/fixtures/1c-fixtures/coverage/{profile}/combined/native'
     donor = (fixture/ENUM).read_bytes()
     other = cloned_descriptor(donor,'Enum','CovTemplate','OtherEnum',OTHER_ENUM_ID)
@@ -313,8 +315,7 @@ class ReductionCase(Case):
         self.import_source('initial-import',authored)
         self.apply('initial-apply',self.capture('initial-staged'))
         initial = self.capture('initial-applied')
-        primary = re.search(rb'<Enum uuid="([0-9a-f-]{36})">',reduction_source(self.profile)[ENUM])[1].decode()
-        enum = allocation(initial,primary,'Enum')
+        enum = allocation(initial,PRIMARY_ENUM_ID,'Enum')
         other = allocation(initial,OTHER_ENUM_ID,'Enum')
         enum_table = f'_enum{enum}'
         tables = {name:f'_const{allocation(initial,identity,"Const")}' for name,identity in CONSTANT_IDS.items()}

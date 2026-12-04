@@ -1,5 +1,5 @@
 //! Retain the exact old generation, copy typed values and seal both sides.
-use super::super::{physical, shape};
+use super::super::{empty, enum_order, physical, shape};
 use super::{
     copy::Copy,
     index_types::{self, IndexType, Rename},
@@ -14,6 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{postgres::Renderer, schema::PhysicalTable};
+use ibcmd_restructure_engine::restructure::bootstrap::EnumOrderTransition;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -61,6 +62,169 @@ pub(in crate::postgres_apply) struct Prepared {
     copy: BTreeMap<String, Copy>,
     expected: BTreeMap<String, (u64, [u8; 32])>,
     pub post: Option<Postimage>,
+}
+
+struct Candidate {
+    old: Option<PhysicalTable>,
+    new: PhysicalTable,
+    projection: Option<Copy>,
+}
+
+fn reference_projections(
+    schema: &[u8],
+    changes: &[EnumOrderTransition],
+    renderer: &Renderer,
+) -> Result<Vec<(PhysicalTable, Copy)>> {
+    let references = enum_order::reference_tables(schema, changes)?;
+    if references.is_empty() {
+        return Ok(Vec::new());
+    }
+    let models = empty::models(schema)?;
+    let enum_names = enum_order::changed_names(changes);
+    references
+        .into_iter()
+        .map(|table| {
+            let name = table.definition.name.to_ascii_lowercase();
+            ensure!(
+                !enum_names.contains(&name),
+                "dependent reference aliases generated Enum table"
+            );
+            let model = models
+                .get(&name)
+                .context("Enum dependent table absent from canonical schema")?;
+            let projection = Copy::reference_reduction(&table, model, renderer)?;
+            Ok((model.clone(), projection))
+        })
+        .collect()
+}
+
+/// Recheck the complete candidate census under the publication locks. A
+/// data-only reduction may not leave a matching active reference behind.
+pub(in crate::postgres_apply) fn require_reference_absence(
+    c: &mut PgConnection,
+    schema: &[u8],
+    changes: &[EnumOrderTransition],
+    renderer: &Renderer,
+) -> Result<()> {
+    for (model, projection) in reference_projections(schema, changes, renderer)? {
+        crate::cancel::check()?;
+        let relation = RelationName::public(&model.name.to_ascii_lowercase())?;
+        physical::verify_structure_at(c, &model, renderer, &relation)?;
+        ensure!(
+            !projection.has_reference_matches(c, &relation)?,
+            "removed Enum reference remains in PostgreSQL relation"
+        );
+    }
+    Ok(())
+}
+
+/// A resident reduction artifact must retain exactly schema-bound relations
+/// that actually contained an active matching reference. The caller has
+/// already verified the complete sealed private postimage and its catalog.
+pub(in crate::postgres_apply) fn require_reference_originals(
+    c: &mut PgConnection,
+    schema: &[u8],
+    changes: &[EnumOrderTransition],
+    renderer: &Renderer,
+    private: &[RelationName],
+) -> Result<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut originals = private
+        .iter()
+        .map(|relation| (relation.name(), relation))
+        .collect::<BTreeMap<_, _>>();
+    ensure!(
+        originals.len() == private.len(),
+        "duplicate retained Enum reference relation"
+    );
+    for (model, projection) in reference_projections(schema, changes, renderer)? {
+        let name = model.name.to_ascii_lowercase();
+        if let Some(relation) = originals.remove(name.as_str()) {
+            ensure!(
+                projection.has_reference_matches(c, relation)?,
+                "retained Enum original has no matching active reference"
+            );
+        }
+    }
+    ensure!(
+        originals.is_empty(),
+        "unbound retained Enum original relation"
+    );
+    Ok(())
+}
+
+fn candidates(
+    c: &mut PgConnection,
+    source: &ConfigurationSnapshot,
+    plan: &PublicationPlan,
+    inventory: &BTreeSet<String>,
+    renderer: &Renderer,
+) -> Result<(Vec<Candidate>, Vec<String>)> {
+    if let Some(layout) = Layout::prepare(source, plan, inventory, renderer)? {
+        let mut has_data = false;
+        let mut tables = Vec::new();
+        for table in layout.tables {
+            let projection = if let Some(old) = &table.old {
+                if physical::row_count(c, &old.name.to_ascii_lowercase())? > 0 {
+                    has_data = true;
+                    Some(Copy::new(&table.operation, old, &table.new, renderer)?)
+                } else {
+                    None
+                }
+            } else {
+                ensure!(
+                    table.operation.insert_columns.is_empty()
+                        && table.operation.copy_values.is_empty(),
+                    "created table has an unconsumed data mapping"
+                );
+                None
+            };
+            tables.push(Candidate {
+                old: table.old,
+                new: table.new,
+                projection,
+            });
+        }
+        return Ok(if has_data {
+            (tables, layout.created)
+        } else {
+            (Vec::new(), Vec::new())
+        });
+    }
+    let mut tables = Vec::new();
+    for (model, projection) in reference_projections(
+        &source.published_schema,
+        plan.enum_order_transitions(),
+        renderer,
+    )? {
+        crate::cancel::check()?;
+        let name = model.name.to_ascii_lowercase();
+        ensure!(
+            inventory.contains(&name),
+            "missing PostgreSQL Enum dependent relation"
+        );
+        let relation = RelationName::public(&name)?;
+        physical::verify_structure_at(c, &model, renderer, &relation)?;
+        if projection.has_reference_matches(c, &relation)? {
+            ensure!(
+                !inventory.contains(&format!("{name}ng")),
+                "PostgreSQL Enum dependent new generation already exists"
+            );
+            ensure!(
+                model.columns.iter().all(|column| !column.identity),
+                "populated identity state requires a measured PostgreSQL Enum reduction policy"
+            );
+            renderer.create_table(&model, "NG")?;
+            tables.push(Candidate {
+                old: Some(model.clone()),
+                new: model,
+                projection: Some(projection),
+            });
+        }
+    }
+    Ok((tables, Vec::new()))
 }
 
 impl Recovery {
@@ -124,16 +288,8 @@ impl Prepared {
         inventory: &BTreeSet<String>,
         renderer: &Renderer,
     ) -> Result<Option<Self>> {
-        let Some(layout) = Layout::prepare(source, plan, inventory, renderer)? else {
-            return Ok(None);
-        };
-        let mut has_data = false;
-        for table in &layout.tables {
-            if let Some(old) = &table.old {
-                has_data |= physical::row_count(c, &old.name.to_ascii_lowercase())? > 0;
-            }
-        }
-        if !has_data {
+        let (candidates, created) = candidates(c, source, plan, inventory, renderer)?;
+        if candidates.is_empty() {
             return Ok(None);
         }
         let mut before = Vec::new();
@@ -142,7 +298,7 @@ impl Prepared {
         let mut expected = BTreeMap::new();
         let mut tables = Vec::new();
         let mut index_renames = Vec::new();
-        for table in layout.tables {
+        for table in candidates {
             let name = table.new.name.to_ascii_lowercase();
             if let Some(original) = table.old {
                 let relation = RelationName::public(&name)?;
@@ -158,9 +314,14 @@ impl Prepared {
                     renderer,
                 )?);
                 if state.rows > 0 {
-                    let projection = Copy::new(&table.operation, &original, &table.new, renderer)?;
+                    let projection = table.projection.context("missing populated typed copy")?;
                     expected.insert(name.clone(), projection.expected(c, &relation)?);
                     copy.insert(name.clone(), projection);
+                } else {
+                    ensure!(
+                        table.projection.is_none(),
+                        "populated source unexpectedly became empty"
+                    );
                 }
                 before.push(Image {
                     model: name.clone(),
@@ -171,8 +332,7 @@ impl Prepared {
                 old.insert(name.clone(), original);
             } else {
                 ensure!(
-                    table.operation.insert_columns.is_empty()
-                        && table.operation.copy_values.is_empty(),
+                    table.projection.is_none(),
                     "created table has an unconsumed data mapping"
                 );
             }
@@ -187,14 +347,8 @@ impl Prepared {
             .map(|t| t.name.to_ascii_lowercase())
             .collect::<Vec<_>>();
         let output = plan.output().fingerprint()?;
-        let digest = Recovery::digest(
-            binding,
-            &before,
-            &layout.created,
-            &touched,
-            output,
-            &index_renames,
-        )?;
+        let digest =
+            Recovery::digest(binding, &before, &created, &touched, output, &index_renames)?;
         let lease = Lease::new(
             c,
             plan.generation(),
@@ -206,7 +360,7 @@ impl Prepared {
             lease,
             public_oid: namespace::oid(c, "public")?,
             before,
-            created: layout.created,
+            created,
             touched,
             output,
             index_renames,
