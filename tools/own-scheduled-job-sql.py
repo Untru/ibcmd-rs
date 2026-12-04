@@ -113,6 +113,85 @@ def rows(snapshot):
     return table, values
 
 
+def job_inventory(snapshot, sql):
+    result = {}
+    for table, values in snapshot['tables'].items():
+        if re.fullmatch(r'_scheduledjobs[0-9]+', table, re.I):
+            for row in values:
+                fields(row)
+            result[table] = sorted(map(sql.canonical, values))
+    return result
+
+
+def ledger(snapshot, sql):
+    text = sql.param_plain(snapshot, 'dbnames').decode('utf-8-sig')
+    compact = re.sub(r'\s+', '', text)
+    match = re.fullmatch(r'\{(\d+),\{(\d+)(.*)\}\}', compact)
+    require(match is not None, 'invalid DBNames ledger')
+    entry = r',\{([0-9a-fA-F-]{36}),"([^"{}]+)",(\d+)\}'
+    records = re.findall(entry, match[3])
+    require(len(records) == int(match[2]) and not re.sub(entry, '', match[3]), 'incomplete DBNames ledger')
+    result = {(str(uuid.UUID(owner)), kind): int(number) for owner, kind, number in records}
+    require(len(result) == len(records), 'duplicate DBNames identity')
+    return int(match[1]), result
+
+
+def metadata_identity(path):
+    matches = re.findall(rb'<ScheduledJob uuid="([0-9a-fA-F-]{36})">', path.read_bytes())
+    require(len(matches) == 1, 'incomplete generated ScheduledJob identity')
+    return str(uuid.UUID(matches[0].decode()))
+
+
+def storage_identity(identity):
+    octets = uuid.UUID(identity).bytes
+    return octets[8:] + octets[6:8] + octets[4:6] + octets[:4]
+
+
+def split_brace(text):
+    require(text.startswith('{') and text.endswith('}'), 'invalid brace list')
+    items, start, depth, quoted, i = [], 1, 0, False, 1
+    while i < len(text)-1:
+        char = text[i]
+        if char == '"':
+            if quoted and i + 1 < len(text) and text[i+1] == '"':
+                i += 2
+                continue
+            quoted = not quoted
+        elif not quoted:
+            if char == '{':
+                depth += 1
+            elif char == '}':
+                depth -= 1
+                require(depth >= 0, 'unbalanced brace list')
+            elif char == ',' and depth == 0:
+                items.append(text[start:i].strip())
+                start = i+1
+        i += 1
+    require(depth == 0 and not quoted, 'incomplete brace list')
+    items.append(text[start:-1].strip())
+    return items
+
+
+def schema_generation(snapshot):
+    def table(name):
+        matches = [rows for key, rows in snapshot['tables'].items() if key.lower() == name]
+        require(len(matches) == 1 and len(matches[0]) == 1, 'incomplete physical schema generation')
+        return {key.lower():value for key,value in matches[0][0].items()}
+    old, current = table('dbschema'), table('schemastorage')
+    require(set(old) == {'serializeddata'} and binary(old['serializeddata']) == binary(current['currentschema']), 'published schema and schema storage differ')
+    schema = split_brace(binary(old['serializeddata']).decode('utf-8-sig'))
+    require(len(schema) == 2 and schema[0] == '0', 'unexpected active DBSchema header')
+    relations = split_brace(schema[1])
+    require(int(relations[0]) == len(relations)-1, 'DBSchema count differs')
+    named = {}
+    for relation in relations[1:]:
+        fields = split_brace(relation)
+        require(fields[0].startswith('"') and fields[0].endswith('"') and fields[0] not in named, 'invalid DBSchema relation name')
+        named[fields[0][1:-1].lower()] = relation
+    del current['currentschema']
+    return named, current
+
+
 def unique(values, want):
     found = [row for row in values if predefined(row) is want]
     require(len(found) == 1, 'unexpected predefined/ordinary runtime cardinality')
@@ -129,7 +208,7 @@ def field_replace(xml, name, value):
     return changed
 
 
-def case_type(own):
+def case_type(own, definition_membership=False):
     sql = own.SQL
 
     class Case(own.OwnCase):
@@ -305,7 +384,7 @@ def case_type(own):
                 self.equivalent(staged, self.capture(label + '-restored-backup'), label + '-backup-rollback')
                 self.config(label + '-reapply', db, 'config', 'apply', '--dynamic=disable', '--force', '--i-have-a-backup')
                 reapplied = self.capture(label + '-reapplied')
-                require(rows(reapplied)[1] == rows(applied)[1] or sorted(map(sql.canonical, rows(reapplied)[1])) == sorted(map(sql.canonical, rows(applied)[1])), 'replayed runtime identity/value differs')
+                require(job_inventory(reapplied, sql) == job_inventory(applied, sql), 'replayed runtime identity/value differs')
                 applied = reapplied
             elif self.backend == 'postgres':
                 created = set(recovery_root.iterdir()) - previous
@@ -319,7 +398,7 @@ def case_type(own):
                 self.equivalent(staged, self.capture(label + '-recovered'), label + '-recovery-exact')
                 self.config(label + '-reapply', db, 'config', 'apply', '--dynamic=disable', '--force')
                 reapplied = self.capture(label + '-reapplied')
-                require(sorted(map(sql.canonical, rows(reapplied)[1])) == sorted(map(sql.canonical, rows(applied)[1])), 'PG replan changed runtime value/identity')
+                require(job_inventory(reapplied, sql) == job_inventory(applied, sql), 'PG replan changed runtime value/identity')
                 applied = reapplied
             return applied
 
@@ -396,7 +475,189 @@ def case_type(own):
             self.receipt['success'] = True
             self.record()
 
-    return Case
+    class Membership(Case):
+        ordinary_name = 'CovTemplate'
+        first_name = 'CovPredefined_true'
+
+        def membership_tree(self, source, target, name, descriptor):
+            shutil.copytree(source, target)
+            (target / 'ConfigDumpInfo.xml').unlink(missing_ok=True)
+            config = target / 'Configuration.xml'
+            path = target / 'ScheduledJobs' / (name + '.xml')
+            raw = config.read_bytes()
+            child = b'<ScheduledJob>' + name.encode() + b'</ScheduledJob>'
+            if descriptor is None:
+                require(raw.count(child) == 1 and path.is_file(), 'source ScheduledJob member absent')
+                # Preserve canonical source whitespace around all other children.
+                raw, n = re.subn(rb'(?m)^\t+?' + re.escape(child) + rb'\r?\n', b'', raw)
+                require(n == 1, 'unexpected ScheduledJob child formatting')
+                path.unlink()
+                if not any(path.parent.iterdir()):
+                    path.parent.rmdir()
+            else:
+                require(raw.count(child) == 0 and not path.exists(), 'defined ScheduledJob member collision')
+                newline = b'\r\n' if b'\r\n' in raw else b'\n'
+                suffix = b'\t\t</ChildObjects>'
+                require(raw.count(suffix) == 1, 'unexpected child summary formatting')
+                raw = raw.replace(suffix, b'\t\t\t' + child + newline + suffix)
+                path.parent.mkdir(exist_ok=True)
+                path.write_bytes(descriptor)
+            config.write_bytes(raw)
+
+        def canonical(self, label, source):
+            archive = self.run / (label + '.cf')
+            target = self.run / (label + '-canonical')
+            self.call(label + '-bootstrap', [self.args.binary, 'cf', 'bootstrap', '--base-free',
+                      '--platform=' + self.profile, source, archive], own=True)
+            self.call(label + '-canonical-export', [self.args.binary, 'cf', 'export',
+                      '--platform=' + self.profile, archive, target], own=True)
+            return target
+
+        def relation_name(self, snapshot, owner):
+            _, entries = ledger(snapshot, sql)
+            number = entries.get((owner, 'ScheduledJobs'))
+            require(number is not None, 'owner allocation missing')
+            relation = '_scheduledjobs' + str(number)
+            matching = [table for table in job_inventory(snapshot, sql) if table.lower() == relation]
+            require(len(matching) <= 1, 'duplicate physical ScheduledJob relation')
+            return matching[0] if matching else None
+
+        def verify_membership(self, before, after, *, owner, added, seeded, allocation_new):
+            old_max, old = ledger(before, sql)
+            new_max, new = ledger(after, sql)
+            require(all(new.get(key) == value for key, value in old.items()), 'existing DBNames allocation changed')
+            change = new.keys() - old.keys()
+            if allocation_new:
+                require((owner, 'ScheduledJobs') in change and change <= {(owner, 'ScheduledJobs'), ('00000000-0000-0000-0000-000000000000', 'Consts')}, 'unexpected new DBNames identities')
+                require(sorted(new[key] for key in change) == list(range(old_max + 1, old_max + len(change) + 1)) and new_max == old_max + len(change), 'nonmonotonic ScheduledJob allocation')
+            else:
+                require(not change and new_max == old_max and own.dbnames(before) == own.dbnames(after), 'retained allocation ledger changed')
+            old_jobs, new_jobs = job_inventory(before, sql), job_inventory(after, sql)
+            named = self.relation_name(after if added else before, owner)
+            require(named is not None and (named in new_jobs) == added and (named in old_jobs) != added, 'physical membership differs')
+            require({name: value for name, value in old_jobs.items() if name != named} ==
+                    {name: value for name, value in new_jobs.items() if name != named}, 'unrelated runtime inventory changed')
+            delta = sql.differences(before, after)
+            require({name.lower() for name in delta['nonservice_tables_changed']} == {named.lower(), 'dbschema', 'schemastorage'}, 'unrelated application data changed')
+            old_schema, old_storage = schema_generation(before)
+            new_schema, new_storage = schema_generation(after)
+            logical = named[1:].lower()
+            require((logical in new_schema) == added and (logical in old_schema) != added and
+                    {key:value for key,value in old_schema.items() if key != logical} ==
+                    {key:value for key,value in new_schema.items() if key != logical} and old_storage == new_storage, 'unrelated published schema changed')
+            def relation_of(row):
+                candidates = [row[key] for key in ('table','table_name','tablename') if key in row]
+                require(len(candidates) == 1, 'unrecognized catalog row shape')
+                return candidates[0].lower()
+            def unrelated(catalog):
+                return {kind: [row for row in records if relation_of(row) != named.lower()]
+                        for kind, records in catalog.items()}
+            require(unrelated(before['catalog']) == unrelated(after['catalog']), 'unrelated physical schema changed')
+            if added:
+                table_fields = split_brace(split_brace(new_schema[logical])[4])
+                require(int(table_fields[0]) == len(FIELDS) and
+                        {'_' + split_brace(value)[0][1:-1].lower() for value in table_fields[1:]} == set(FIELDS), 'published job schema field census differs')
+                physical_columns = [row for row in after['catalog']['columns'] if relation_of(row) == named.lower()]
+                require(len(physical_columns) == len(FIELDS) and
+                        {row.get('column',row.get('column_name')).lower() for row in physical_columns} == set(FIELDS), 'physical job column census differs')
+                values = after['tables'][named]
+                require(len(values) == int(seeded), 'wrong first runtime instance census')
+                if seeded:
+                    row = fields(values[0])
+                    require(predefined(values[0]) and binary(row['_metadataid']) == storage_identity(owner), 'new predefined row owner differs')
+            registry_before = sql.registry_plain(before).lower()
+            registry_after = sql.registry_plain(after).lower()
+            identity = owner.encode()
+            require((identity in registry_after) == added and (identity in registry_before) != added, 'registry membership differs')
+            return named, delta
+
+        def fill_ordinary(self, snapshot, first, ordinary):
+            table = self.relation_name(snapshot, first)
+            target = self.relation_name(snapshot, ordinary)
+            require(table is not None and target is not None and not snapshot['tables'][target], 'ordinary setup census differs')
+            self.relation({'tables': {table:snapshot['tables'][table]}})
+            identifier = lambda name: ('[' + name + ']') if self.backend == 'mssql' else ('"' + name + '"')
+            require(re.fullmatch(r'_[A-Za-z0-9]+', target), 'invalid ordinary relation identifier')
+            qualified = ('dbo.' if self.backend == 'mssql' else 'public.') + identifier(target)
+            columns = ','.join(self.cols[name] for name in FIELDS)
+            values = ','.join(self.literal(bytes.fromhex('81781234567849ab8cdef01234567890')) if name == '_id' else
+                              self.literal(storage_identity(ordinary)) if name == '_metadataid' else
+                              self.flag(False) if name == '_predefined' else self.cols[name] for name in FIELDS)
+            self.write_runtime('populate-unrelated-ordinary', f'INSERT INTO {qualified} ({columns}) SELECT {values} FROM {self.job_table}')
+            prepared = self.capture('ordinary-populated')
+            delta = sql.differences(snapshot, prepared)
+            require(delta['catalog_equal'] and delta['tables_changed'] == [target] and len(prepared['tables'][target]) == 1 and not predefined(prepared['tables'][target][0]), 'ordinary fixture write not exact')
+            return prepared
+
+        def reject_wrong_retained_owner(self, staged, ordinary):
+            table = self.relation_name(staged, ordinary)
+            values = staged['tables'][table]
+            require(len(values) == 1 and not predefined(values[0]), 'retained ordinary instance missing')
+            self.relation({'tables': {table:values}})
+            row = fields(values[0])
+            identity = binary(row['_id'])
+            self.update('negative-retained-owner-corrupt', identity, '_metadataid', self.literal(bytes([0x77])*16))
+            failed = self.capture('negative-retained-owner-before')
+            result = self.config('negative-retained-owner-apply', self.own_db, 'config', 'apply', '--dynamic=disable', '--force', accepted=None)
+            require(result.returncode != 0 and 'ScheduledJob runtime record belongs to a different metadata identity' in result.stderr.decode('utf8','replace'), 'retained wrong owner not explicitly refused')
+            self.equivalent(failed, self.capture('negative-retained-owner-refused'), 'negative-retained-owner-exact')
+            self.update('negative-retained-owner-restore', identity, '_metadataid', self.literal(binary(row['_metadataid'])))
+            self.equivalent(staged, self.capture('negative-retained-owner-restored'), 'negative-retained-owner-restored-exact')
+
+        def run_case(self):
+            db = self.own_db
+            donor = self.seed()
+            first_path = donor / JOB
+            first = metadata_identity(first_path)
+            fixture = (Path(__file__).resolve().parents[1] / 'tests' / 'fixtures' / '1c-fixtures' / 'coverage' /
+                       self.profile / 'combined' / 'native' / 'ScheduledJobs' / (self.ordinary_name + '.xml'))
+            ordinary = metadata_identity(fixture)
+            require(first != ordinary, 'generated owner collision')
+            seed = self.run / 'job-free-source'
+            self.membership_tree(donor, seed, self.first_name, None)
+            seed = self.canonical('job-free', seed)
+            self.create(db)
+            self.config('own-create', db, 'create', '--locale=en_US')
+            self.import_source('baseline-import', seed)
+            self.apply('baseline-apply', self.capture('baseline-staged'))
+            current = self.capture('baseline')
+            require(not job_inventory(current, sql), 'job-free seed contains runtime relation')
+            source = self.run / 'baseline-export'
+            self.export('baseline-export', source)
+            self.receipt['lifecycle'] = []
+            for label, name, owner, body, new, seed_row in [
+                ('first-add', self.first_name, first, first_path.read_bytes(), True, True),
+                ('ordinary-add', self.ordinary_name, ordinary, fixture.read_bytes(), True, False),
+                ('populated-drop', self.first_name, first, None, False, False),
+                ('same-owner-readd', self.first_name, first, first_path.read_bytes(), False, True),
+                ('ordinary-drop', self.ordinary_name, ordinary, None, False, False),
+                ('last-drop', self.first_name, first, None, False, False),
+            ]:
+                target = self.run / (label + '-source')
+                self.membership_tree(source, target, name, body)
+                target = self.canonical(label, target)
+                self.import_source(label + '-import', target)
+                staged = self.capture(label + '-staged')
+                self.stage_change(label + '-source-stage', current, staged)
+                if label == 'populated-drop':
+                    self.reject_wrong_retained_owner(staged, ordinary)
+                applied = self.apply_stage(label, staged, membership=True)
+                relation, delta = self.verify_membership(current, applied, owner=owner, added=body is not None, seeded=seed_row, allocation_new=new)
+                source = self.run / (label + '-export')
+                self.export(label + '-export', source)
+                require(self.tree(source) == self.tree(target), 'published source differs from own canonical source')
+                self.apply(label + '-repeat', applied)
+                repeat = self.capture(label + '-repeated')
+                self.equivalent(applied, repeat, label + '-repeat-exact')
+                current = self.fill_ordinary(repeat, first, ordinary) if label == 'ordinary-add' else repeat
+                self.receipt['lifecycle'].append({'stage':label, 'physical':relation, 'source_exact':True, 'repeat_exact':True, 'delta':delta})
+                self.record()
+            require(not job_inventory(current, sql) and self.tree(source) == self.tree(seed), 'inverse definition membership differs')
+            frozen(self.profile)
+            self.receipt['success'] = True
+            self.record()
+
+    return Membership if definition_membership else Case
 
 
 def main():
@@ -408,10 +669,12 @@ def main():
     parser.add_argument('--backend', required=True, choices=('mssql', 'postgres'))
     parser.add_argument('--profile', required=True, choices=PROFILES)
     parser.add_argument('--combined-disable', action='store_true', help='test measured Use true->false with Predefined false->true; inverse only metadata defaults')
+    parser.add_argument('--definition-membership', action='store_true', help='test physical definition add/drop and retained allocation')
     parser.add_argument('--sqlcmd', type=Path, default=shutil.which('sqlcmd'))
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
     args = parser.parse_args()
+    require(not (args.combined_disable and args.definition_membership), 'choose a single lifecycle')
     own = helper(args.custody_dir)
     sql = own.SQL
     require(os.name == 'nt' and LAB.resolve(strict=True).drive.upper() == 'F:', 'owned F lab required')
@@ -444,9 +707,10 @@ def main():
     root.mkdir()
     print(root, flush=True)
     index = {'native_invocations': 0, 'build_info': build, 'binary_sha256': args.binary_sha256.lower(),
-             'script_sha256': sha(Path(__file__)), 'backend': args.backend, 'profile': args.profile, 'combined_disable': args.combined_disable, 'complete': False}
+             'script_sha256': sha(Path(__file__)), 'backend': args.backend, 'profile': args.profile, 'combined_disable': args.combined_disable,
+             'definition_membership': args.definition_membership, 'complete': False}
     sql.save(root / 'manifest.json', index)
-    case = case_type(own)(args, root, args.backend, args.profile)
+    case = case_type(own, args.definition_membership)(args, root, args.backend, args.profile)
     try:
         case.run_case()
     except Exception as error:
