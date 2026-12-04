@@ -5,6 +5,7 @@
 - [x] Implement and white-box test pure first-install identity/registry preflight, including duplicates and malformed identity (4/4 focused tests, physical-adapter guard PASS; no SQL writes).
 - [x] Implement the standalone CFE/CAS graph validator and strict own-source proof adapter, sharing graph validation with the existing extension activation path; keep publication explicitly unadmitted.
 - [x] Expose and verify the read-only first-install diagnostic: nine strict package checks and three live exact-build read-only registry observations; preserve the distinction between an unlocked observation and an admitted publication preimage.
+- [x] Independently verify runtime applicability of original and updated own CFE packages on the three exact licensed servers: 9/9 in-memory checks including retained controls, explicit InfoBase scope, no persistent installation.
 - [ ] Reuse the existing descriptor factory and complete CFE/CAS proposal, verify exact profile and all required initial registry/service fields with evidence.
 - [ ] Implement guarded first registry/manifest publication, with atomic rollback and no modification of unrelated/opaque licensing state.
 - [ ] Implement and expose first-install command, with explicit error before writes when exact profile or lifecycle evidence is absent.

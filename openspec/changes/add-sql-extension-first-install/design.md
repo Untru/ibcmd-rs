@@ -16,6 +16,13 @@ include opaque descriptor bytes and service transitions; never fabricate those
 as a substitute for demonstrated semantics. Unknown required values or an
 unproven publication profile cause a refusal before any write.
 
+Read-only licensed runtime applicability is now independently measured on all
+three exact builds: the original and updated own packages pass the platform's
+transient extension check in whole-infobase scope. This closes the parser and
+applicability question only. The first persistent registry/service lifecycle,
+including first structural publication and exact write admission on 1529,
+remains a separate requirement; do not infer it from applicability.
+
 Acceptance uses the generated Coverage main tree and CovCombined 1.2.0.7, then
 Version 1.2.0.8 with new own catalog/register and added document attribute.
 Verify actual stored IDs, references, values, data types, metadata, inactive

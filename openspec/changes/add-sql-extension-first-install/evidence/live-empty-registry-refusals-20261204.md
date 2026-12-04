@@ -74,3 +74,36 @@ extension registry still contained zero rows after the attempted connection.
 This is an environment blocker for runtime applicability and data-seeding
 evidence, separate from the still-unproven initial SQL publication contract.
 No licensing state was created, modified, or bypassed.
+
+## Licensed runtime applicability (successful repeat)
+
+The previously inaccessible runtime environment was repaired by provisioning a
+dedicated SQL login with access to only the three disposable synthetic user
+databases. All three existing exact-build clusters registered their matching
+lab database using normal SQL authentication. A direct connection as the new
+login verified access to three user databases and none unrelated; it has no
+server role membership. No platform license or authentication behavior was
+altered.
+
+Exact installed COM clients connected to all three matching licensed servers.
+For each build, the documented runtime constructed a transient object from
+the retained 1.2.0.7 CFE, the own 1.2.0.7 CFE, and the own 1.2.0.8 update CFE.
+With explicit whole-infobase scope on the non-separated test base, every
+`CheckCanApply` returned zero issues and the expected name/version:
+
+| Exact client/server | Retained 1.2.0.7 | Own 1.2.0.7 | Own 1.2.0.8 |
+|---|---:|---:|---:|
+| 8.3.27.2214 | 0 | 0 | 0 |
+| 8.5.1.1150 | 0 | 0 | 0 |
+| 8.5.1.1529 | 0 | 0 | 0 |
+
+The own original CFE SHA-256 is `3f460a4cf3e9b5e7a6d2d0f17b52d785aa3f3276aafb168b67685d2af1d1fece`
+for 27 and `cbfd8584b2a5de3943dacb7ac5e8e780181395c08ddceb2d343f7760b274648e`
+for the two 8.5 builds. The own update CFE SHA-256 is
+`1da0d70b3e71d8ed368875d5ea6559d22a7a6c411345f319abe404924ca69aa3`
+for 27 and `5cf850baca95accf6e92210a013e73cf0baebca81e4587b8b7df6d3d09a573e5`
+for 8.5. Scope was set only on the transient object; no Write call or native
+source load occurred. ConfigCAS, ConfigCASSave, and the extension registry
+each remained empty on all three databases. This confirms parser and
+applicability acceptance of the own artifacts, not persistent installation,
+activation, schema publication, a locked registry preimage or data retention.
