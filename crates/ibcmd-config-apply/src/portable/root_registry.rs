@@ -822,7 +822,7 @@ pub(crate) fn retained_root_resource_body_hint(source: &ConfigurationSnapshot) -
         return Ok(false);
     };
     let resource_names =
-        super::check::root_body_names_many(&source.active, &source.staged, &routes)?;
+        super::check::root_body_kinds_many(&source.active, &source.staged, &routes)?;
     if resource_names.is_empty() {
         return Ok(false);
     }
@@ -831,13 +831,15 @@ pub(crate) fn retained_root_resource_body_hint(source: &ConfigurationSnapshot) -
     let before = super::check::version_entries(&active)?;
     let after = super::check::version_entries(&staged)?;
     let mut replaced_resource = false;
-    for body in &resource_names {
-        if before.contains_key(body)
-            && after.contains_key(body)
-            && pending.contains(body)
-            && old.complete_content(body)? != pending.complete_content(body)?
-        {
-            replaced_resource = true;
+    for (body, family) in &resource_names {
+        if before.contains_key(body) && after.contains_key(body) && pending.contains(body) {
+            let prior = old
+                .complete_content(body)
+                .with_context(|| format!("retained {family} body {body}: active frame"))?;
+            let next = pending
+                .complete_content(body)
+                .with_context(|| format!("retained {family} body {body}: staged frame"))?;
+            replaced_resource |= prior != next;
         }
     }
     let control = [rows::ROOT, rows::VERSION, rows::VERSIONS, rows::DELETED];
@@ -845,7 +847,7 @@ pub(crate) fn retained_root_resource_body_hint(source: &ConfigurationSnapshot) -
         && before.keys().eq(after.keys())
         && pending.names().all(|name| {
             control.contains(&name.as_str())
-                || resource_names.contains(name)
+                || resource_names.contains_key(name)
                 || old.same_payload(&pending, name)
         }))
 }

@@ -244,18 +244,36 @@ pub(super) fn root_body_names_many(
     staged: &[StoredRow],
     routes: &[(&str, &str)],
 ) -> Result<BTreeSet<String>> {
+    Ok(root_body_kinds_many(active, staged, routes)?
+        .into_keys()
+        .collect())
+}
+
+/// Preserve the declaring family as well as the selected row name, so an
+/// early packed-body refusal can distinguish format-identical suffixes.
+pub(super) fn root_body_kinds_many<'a>(
+    active: &[StoredRow],
+    staged: &[StoredRow],
+    routes: &[(&'a str, &str)],
+) -> Result<BTreeMap<String, &'a str>> {
     let old = Rows::new(active);
     let pending = Rows::new(staged);
     let effective = old.overlay(&pending, &BTreeSet::new());
-    let mut names = BTreeSet::new();
+    let mut names = BTreeMap::new();
     for config in [&old, &effective] {
         let facts = super::help_props::configuration_facts(config)?;
         for (kind, ids) in &facts.children {
-            let Some((_, suffix)) = routes.iter().find(|(family, _)| kind == family) else {
+            let Some((family, suffix)) = routes.iter().find(|(family, _)| kind == family) else {
                 continue;
             };
             for id in ids {
-                names.insert(format!("{}.{suffix}", id.to_ascii_lowercase()));
+                let name = format!("{}.{suffix}", id.to_ascii_lowercase());
+                ensure!(
+                    names
+                        .insert(name.clone(), *family)
+                        .is_none_or(|prior| prior == *family),
+                    "declared body {name} has inconsistent owner families"
+                );
             }
         }
     }
