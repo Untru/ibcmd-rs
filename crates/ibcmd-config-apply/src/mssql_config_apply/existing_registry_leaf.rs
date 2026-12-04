@@ -102,12 +102,40 @@ impl BoundRegistryEdit {
 /// Recognize at least one changed root leaf using only the root descriptor
 /// and the caller's row digests. Mixed changes are rejected by the real
 /// planner, not guessed from this optimization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RegistryCandidate {
+    None,
+    Optional,
+    RequiredScheduledJob,
+}
+
+impl RegistryCandidate {
+    pub(super) fn selected(self) -> bool {
+        self != Self::None
+    }
+    pub(super) fn requires_scheduled_job(self) -> bool {
+        self == Self::RequiredScheduledJob
+    }
+}
+
+#[cfg(test)]
 pub(super) fn candidate(
     client: &dyn SqlClient,
     database: &str,
     staged: &[RowMeta],
     active: &HashMap<(String, i32), RowMeta>,
 ) -> Result<bool> {
+    Ok(candidate_scope(client, database, staged, active, true)?.selected())
+}
+
+pub(super) fn candidate_scope(
+    client: &dyn SqlClient,
+    database: &str,
+    staged: &[RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+    ordinary: bool,
+) -> Result<RegistryCandidate> {
+    use ibcmd_restructure::{scheduled_jobs::JobLayout, service_cache::SCHEDULED_JOB_KIND};
     let changed = staged
         .iter()
         .filter(|row| {
@@ -147,14 +175,34 @@ pub(super) fn candidate(
     let changed_body_owners = changed_owners(template_suffix);
     let changed_form_owners = changed_owners(form_suffix);
     let changed_role_owners = changed_owners(RoleLayout::BODY_SUFFIX);
+    let changed_schedule_owners = staged
+        .iter()
+        .filter_map(|row| {
+            let RowName::Body { owner, suffix } = classify_name(&row.name) else {
+                return None;
+            };
+            (suffix == JobLayout::SCHEDULE_BODY_SUFFIX
+                && active.get(&row.key()).is_none_or(|old| {
+                    old.sha256 != row.sha256
+                        || old.attributes != row.attributes
+                        || old.data_size != row.data_size
+                        || old.byte_len != row.byte_len
+                }))
+            .then(|| owner.to_ascii_lowercase())
+        })
+        .collect::<BTreeSet<_>>();
+    if !ordinary && changed_schedule_owners.is_empty() && !has_deleted {
+        return Ok(RegistryCandidate::None);
+    }
     if changed.is_empty()
         && !has_deleted
         && !has_new_body
         && changed_body_owners.is_empty()
         && changed_form_owners.is_empty()
         && changed_role_owners.is_empty()
+        && changed_schedule_owners.is_empty()
     {
-        return Ok(false);
+        return Ok(RegistryCandidate::None);
     }
     let packed = |name: &str| -> Result<Vec<u8>> {
         let rows = mssql::read_named_rows(
@@ -170,6 +218,37 @@ pub(super) fn candidate(
         &root.configuration_uuid,
     )?)?)?;
     let kinds = crate::metadata_model::export::names::root_kinds(&tree);
+    if changed_schedule_owners
+        .iter()
+        .any(|owner| kinds.get(owner) == Some(&SCHEDULED_JOB_KIND))
+    {
+        return Ok(RegistryCandidate::RequiredScheduledJob);
+    }
+    if has_deleted && kinds.values().any(|kind| *kind == SCHEDULED_JOB_KIND) {
+        let deleted = mssql::read_named_rows(
+            client,
+            database,
+            SelectedTable::ConfigSave,
+            &BTreeSet::from([configuration_rows::DELETED.to_owned()]),
+        )?;
+        let bytes = logical_stored_row("ConfigSave", &deleted, configuration_rows::DELETED)?
+            .context("ScheduledJob routing deletion marker missing")?;
+        let entries = ibcmd_module_blob::parse_deleted_plain(&inflate_complete_row(&bytes)?)?;
+        if entries.iter().any(|(name, _)| {
+            let (owner, suffix) = name
+                .split_once('.')
+                .map_or((name.as_str(), None), |(owner, suffix)| {
+                    (owner, Some(suffix))
+                });
+            kinds.get(&owner.to_ascii_lowercase()) == Some(&SCHEDULED_JOB_KIND)
+                && suffix.is_none_or(|suffix| suffix == JobLayout::SCHEDULE_BODY_SUFFIX)
+        }) {
+            return Ok(RegistryCandidate::RequiredScheduledJob);
+        }
+    }
+    if !ordinary {
+        return Ok(RegistryCandidate::None);
+    }
     if changed_role_owners
         .iter()
         .any(|id| kinds.get(id) == Some(&RoleLayout::KIND))
@@ -177,7 +256,7 @@ pub(super) fn candidate(
         // A retained Rights body is a Role transition even if neither its
         // descriptor nor Configuration changed. The complete root-leaf
         // proof and locked security census still grant (or refuse) admission.
-        return Ok(true);
+        return Ok(RegistryCandidate::Optional);
     }
     if changed_form_owners
         .iter()
@@ -185,7 +264,7 @@ pub(super) fn candidate(
     {
         // Retained CommonForm copy still needs its exact source/cache proof,
         // even if there is no metadata descriptor or application Node edit.
-        return Ok(true);
+        return Ok(RegistryCandidate::Optional);
     }
     // A separately stored Form is bound through its actual retained parent.
     // Select only a hinted cohort here; the complete proof below binds the
@@ -284,13 +363,13 @@ pub(super) fn candidate(
             if parent_changes.contains(&parent) {
                 let next = members("ConfigSave", &after)?;
                 if !prior.is_empty() || !next.is_empty() {
-                    return Ok(true);
+                    return Ok(RegistryCandidate::Optional);
                 }
             }
             selected_forms.extend(prior);
         }
         if !selected_forms.is_disjoint(&selected) {
-            return Ok(true);
+            return Ok(RegistryCandidate::Optional);
         }
     }
     if changed.is_empty()
@@ -315,7 +394,7 @@ pub(super) fn candidate(
         if empty_deletion {
             // A body-only copy with no declared application nodes has its
             // existing typed route. Do not read the complete descriptor graph.
-            return Ok(false);
+            return Ok(RegistryCandidate::None);
         }
     }
     let recognized = |kind: &str| {
@@ -328,7 +407,7 @@ pub(super) fn candidate(
         .iter()
         .any(|id| kinds.get(id).is_some_and(|kind| recognized(kind)))
     {
-        return Ok(true);
+        return Ok(RegistryCandidate::Optional);
     }
     // A retained physical or nonpersistent owner can have a separate Template.
     // This is just a routing hint; the full proof must still bind the owner
@@ -343,7 +422,7 @@ pub(super) fn candidate(
             .get(id)
             .is_some_and(|kind| matches!(*kind, REPORT_KIND | DATA_PROCESSOR_KIND))
     }) {
-        return Ok(true);
+        return Ok(RegistryCandidate::Optional);
     }
     let physical_changed = changed
         .intersection(&owners)
@@ -372,7 +451,7 @@ pub(super) fn candidate(
         };
         for owner in physical_changed {
             if members("Config", &before, &owner)? != members("ConfigSave", &after, &owner)? {
-                return Ok(true);
+                return Ok(RegistryCandidate::Optional);
             }
         }
     }
@@ -388,7 +467,7 @@ pub(super) fn candidate(
             optional_suffix == Some(suffix) && !active.contains_key(&row.key())
         })
     {
-        return Ok(true);
+        return Ok(RegistryCandidate::Optional);
     }
     if has_deleted
         && kinds
@@ -416,7 +495,7 @@ pub(super) fn candidate(
                     .is_some()
             })
         {
-            return Ok(true);
+            return Ok(RegistryCandidate::Optional);
         }
     }
     if !changed.contains(&root.configuration_uuid.to_ascii_lowercase()) {
@@ -467,12 +546,12 @@ pub(super) fn candidate(
                         .iter()
                         .any(|(kind, id)| *kind == TEMPLATE_KIND && selected.contains(id))
                     {
-                        return Ok(true);
+                        return Ok(RegistryCandidate::Optional);
                     }
                 }
             }
         }
-        return Ok(false);
+        return Ok(RegistryCandidate::None);
     }
     let stage = mssql::read_named_rows(
         client,
@@ -481,20 +560,25 @@ pub(super) fn candidate(
         &BTreeSet::from([root.configuration_uuid.clone()]),
     )?;
     let Some(next) = logical_stored_row("ConfigSave", &stage, &root.configuration_uuid)? else {
-        return Ok(false);
+        return Ok(RegistryCandidate::None);
     };
     let next_tree = ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(&next)?)?;
     use ibcmd_metadata_model::metadata_model::root::export::configuration_default_role_ids;
     if configuration_default_role_ids(&tree)? != configuration_default_role_ids(&next_tree)? {
-        return Ok(true);
+        return Ok(RegistryCandidate::Optional);
     }
     let next = crate::metadata_model::export::names::root_kinds(&next_tree);
-    Ok(kinds
+    let membership = kinds
         .iter()
         .any(|(id, kind)| !next.contains_key(id) && recognized(kind))
         || next
             .iter()
-            .any(|(id, kind)| !kinds.contains_key(id) && recognized(kind)))
+            .any(|(id, kind)| !kinds.contains_key(id) && recognized(kind));
+    Ok(if membership {
+        RegistryCandidate::Optional
+    } else {
+        RegistryCandidate::None
+    })
 }
 
 const EXTENSION_STATE_TABLES: &[&str] = &[
@@ -2168,6 +2252,26 @@ mod tests {
                         (metadata.key(), metadata)
                     })
                     .collect();
+                assert!(
+                    candidate(&SelectedSnapshot(&source), "synthetic", &staged, &active).unwrap(),
+                    "retained Schedule body must select complete MSSQL runtime proof: {before:?} -> {after:?}"
+                );
+                assert!(
+                    candidate_scope(
+                        &SelectedSnapshot(&source),
+                        "synthetic",
+                        &staged,
+                        &active,
+                        false
+                    )
+                    .unwrap()
+                    .requires_scheduled_job(),
+                    "nonordinary dispatch must still recognize and refuse required Schedule body scope"
+                );
+                assert!(
+                    bind_with_node_relations(&source, profile, &staged, &active, Some(&nodes))
+                        .is_err()
+                );
                 let bound = bind_with_runtime(
                     &source,
                     profile,

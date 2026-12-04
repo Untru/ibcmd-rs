@@ -27,7 +27,7 @@ use ibcmd_restructure_engine::restructure::bootstrap::{
 use uuid::Uuid;
 
 use super::{RootRegistryStageProjection, check::Rows, project_root_registry_stage};
-use crate::snapshot::ConfigurationSnapshot;
+use crate::snapshot::{ActiveConfiguration, ConfigurationSnapshot};
 
 pub(crate) fn candidate(verdict: &Verdict) -> bool {
     let changed = || verdict.objects.iter().filter(|o| o.changes != 0);
@@ -452,6 +452,13 @@ fn schedule_body_hint(source: &ConfigurationSnapshot) -> Result<bool> {
     }) {
         return Ok(false);
     }
+    let state = source.validate()?;
+    if !matches!(state.active, ActiveConfiguration::Applied(_)) {
+        return Ok(false);
+    }
+    let Some(versions) = state.staged else {
+        return Ok(false);
+    };
     let root = ibcmd_restructure::configuration_service::parse_root_plain(
         &old.complete_content(configuration_rows::ROOT)?
             .context("ScheduledJob root missing")?,
@@ -462,10 +469,6 @@ fn schedule_body_hint(source: &ConfigurationSnapshot) -> Result<bool> {
             .context("ScheduledJob root descriptor missing")?,
     )?;
     let kinds = ibcmd_metadata_model::metadata_model::export::names::root_kinds(&tree);
-    let versions = source
-        .validate()?
-        .staged
-        .context("ScheduledJob stage missing")?;
     let effective = versions
         .entries
         .iter()
@@ -487,13 +490,7 @@ pub(crate) fn prove(
     verdict: &Verdict,
 ) -> Result<Option<RootRegistryStageProjection>> {
     let descriptor_candidate = candidate(verdict);
-    let schedule_hint = (verdict
-        .stats
-        .body_rows_by_role
-        .contains_key(JobLayout::SCHEDULE_ROLE)
-        || verdict.stats.removed_files != 0
-        || verdict.stats.added_files != 0)
-        && schedule_body_hint(source)?;
+    let schedule_hint = schedule_body_hint(source)?;
     if schedule_hint {
         ensure!(
             descriptor_candidate

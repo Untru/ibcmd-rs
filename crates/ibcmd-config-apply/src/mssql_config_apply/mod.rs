@@ -1134,15 +1134,25 @@ pub fn plan_with_gate(
     // Prove ordinary root membership before the legacy form/template removal
     // and insertion analyzers. Only the complete shared projection can
     // account for a root leaf; the hint alone never grants admission.
-    let registry_leaf = if matches!(
+    let registry_ordinary = matches!(
         options.platform_profile,
         MssqlNativePlatformProfile::Platform8_3_27_2214
             | MssqlNativePlatformProfile::Platform8_5_1_1529
     ) && special.is_empty()
         && config_marker.is_none()
-        && params_marker.is_none()
-        && existing_registry_leaf::candidate(client, database, &staged, &active)?
-    {
+        && params_marker.is_none();
+    let registry_candidate = existing_registry_leaf::candidate_scope(
+        client,
+        database,
+        &staged,
+        &active,
+        registry_ordinary,
+    )?;
+    anyhow::ensure!(
+        !registry_candidate.requires_scheduled_job() || registry_ordinary,
+        "ScheduledJob Schedule or definition removal requires the exact ordinary publication scope"
+    );
+    let registry_leaf = if registry_ordinary && registry_candidate.selected() {
         let proof =
             existing_registry_leaf::plan(client, database, bootstrap_profile, &staged, &active)?;
         if proof.is_some() && limited_existing {
@@ -1154,6 +1164,13 @@ pub fn plan_with_gate(
     } else {
         None
     };
+    anyhow::ensure!(
+        !registry_candidate.requires_scheduled_job()
+            || registry_leaf
+                .as_ref()
+                .is_some_and(|proof| proof.scheduled_jobs.is_some()),
+        "ScheduledJob Schedule or definition removal lacks its complete held runtime proof"
+    );
 
     // The stage's list of removals (`deleted`). The native apply never deletes a row that a staged
     // row does not replace; a removal travels in this list. The list is answered name by name:
