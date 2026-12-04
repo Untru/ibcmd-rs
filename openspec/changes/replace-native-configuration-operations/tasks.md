@@ -517,6 +517,14 @@ and `verify-change` / `review-change` to each integrated increment.
   last inverse-cache membership, reject stale references and unsafe drift;
   prove own-only lifecycle across File/PostgreSQL/MSSQL on both profiles.
   [Design](design-functional-option-membership-location.md).
+- [ ] 6-fo-order. Prove exact retained PrivilegedGetMode and same-family
+  option permutation in the root descriptor, SI and complete inverse
+  cache, on all three backends and both exact profiles.
+- [ ] 6-fo-programmatic. Bind measured direct Catalog.Attribute Boolean
+  visibility locations and exact scalar programmatic no-Content locations
+  for first and retained publication, preserving physical store state and
+  refusing unproved type/location combinations.
+  [Design](design-functional-option-order-privilege-programmatic.md).
 - [ ] 9a. Run affected tests, staged corpus/policy guards and required CI;
   obtain independent review and audit the full objective against the
   manifests from 8a before closing any parent task or #817.

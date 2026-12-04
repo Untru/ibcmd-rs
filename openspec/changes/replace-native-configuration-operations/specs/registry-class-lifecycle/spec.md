@@ -614,6 +614,30 @@ store data merely because an option changes Location.
 - **WHEN** membership or Location publication is attempted
 - **THEN** the engine SHALL refuse before mutation and SHALL NOT relax the Content-only, registration, extension or transaction guards.
 
+### Requirement: Preserve measured FunctionalOption programmatic locations and order
+
+The autonomous initial and retained option publication SHALL bind the
+measured exact Location type and owner. Boolean Constant,
+InformationRegister.Resource and direct Catalog.Attribute may participate
+in visibility Content; measured scalar programmatic string, datetime,
+numeric and EnumRef locations SHALL be supported for empty Content without
+coercing their stored application values. Retained property or order changes
+SHALL preserve every unrelated record and physical relation.
+
+#### Scenario: Change privilege or reorder the option cohort
+
+- **GIVEN** a complete previous/effective metadata and SI registry inventory with retained options of the same identities
+- **WHEN** the stage changes their exact PrivilegedGetMode slot or permutes their root-family order
+- **THEN** the engine SHALL preserve all unrelated descriptor and SI record bytes, apply the exact ordered option cohort and complete inverse-cache transition, and retain the held backend preimages
+- **AND** no unrelated user/security or application data change SHALL be admitted by this scope.
+
+#### Scenario: A programmatic option refers to an existing measured non-Boolean store
+
+- **GIVEN** a declared exact scalar programmatic location in Constant, InformationRegister.Resource or direct Catalog.Attribute with empty Content
+- **WHEN** initial or retained publication validates the option and its physical type
+- **THEN** it SHALL bind the actual stored field and preserve retained application values without adding a FunctionalOption-specific physical relation
+- **AND** an unmeasured store/member family, ambiguous binding, non-Boolean visibility Content, or unset/disabled location SHALL NOT be implicitly admitted.
+
 ### Requirement: Reconcile existing ScheduledJob definitions and runtime instances
 
 The autonomous configuration publication engine SHALL bind the complete
