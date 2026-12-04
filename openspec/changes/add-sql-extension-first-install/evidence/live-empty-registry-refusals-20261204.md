@@ -43,10 +43,11 @@ The original package has 54 complete packed graph rows and the update has 56.
 No publication capability is asserted.
 
 An additional live run on each of the three synthetic targets verified the
-exact RAS build, independently observed SQL schema fingerprint, a whole-registry
-census of zero rows and a non-colliding proposed identity; all returned exit 0.
-The read-only observation is not an exclusive preimage, nor does the command
-claim to establish a physical database binding or idle generation. Independent
+exact RAS build, independently observed SQL schema fingerprint, a visible registry
+census of zero rows and no visible conflict with the proposed identity; all returned exit 0.
+The read-only observation is neither proof of complete visibility nor an
+exclusive preimage; the command does not establish physical database binding
+or idle generation. Independent
 administrative registration readback was consistent with all three target SQL
 names. 1529's measured read fingerprint must not admit its writer.
 

@@ -197,7 +197,7 @@ impl VerifiedFirstInstallPackage {
 }
 
 /// Compile an extension's own source with the existing CFE bootstrap and its
-/// mandatory strict byte-for-byte export proof, then bind the resulting graph.
+/// mandatory strict source equivalence gate, then bind the resulting graph.
 pub fn compile_source(
     root: &Path,
     version: InfobaseConfigSourceVersion,

@@ -52,8 +52,10 @@ pub struct LiveRegistryObservation {
     pub storage_schema_sha256: String,
     pub identity_source: &'static str,
     pub physical_database_binding_verified: bool,
-    pub registry_rows: usize,
-    pub proposed_identity_checked: bool,
+    /// Rows visible to the caller; their count is not proof of full visibility.
+    pub visible_registry_rows: usize,
+    pub visible_proposed_identity_checked: bool,
+    pub registry_visibility_verified: bool,
     /// A separate, unlocked read cannot prove stable idle generations.
     pub idle_generation_verified: bool,
     pub locked_preimage_verified: bool,
@@ -189,8 +191,9 @@ fn observe_registry(
             sqlcmd_trust_cert: args.sqlcmd_trust_cert,
         },
     )?;
-    // list_extensions checks a whole-registry census and transport bounds
-    // independently before decoding all rows (including inactive entries).
+    // list_extensions checks a visible-row census and transport bounds
+    // independently before decoding the visible rows (including inactive
+    // entries). It does not establish full visibility under the SQL login.
     let registry = list_extensions(&MssqlExtensionListArgs {
         sqlcmd: args.sqlcmd.clone(),
         server: args.server.clone(),
@@ -201,7 +204,7 @@ fn observe_registry(
         database: database.to_owned(),
         format: MssqlExtensionListFormat::Json,
     })?;
-    let registry_rows = registry.extensions.len();
+    let visible_registry_rows = registry.extensions.len();
     if let Some(id) = &args.proposed_registry_id {
         let name = name.context("registry identity check requires verified source name")?;
         if Uuid::parse_str(id)? == configuration_id {
@@ -228,7 +231,12 @@ fn observe_registry(
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        validate_registry_inventory_identity(&identities, Some(registry_rows as u64), id, name)?;
+        validate_registry_inventory_identity(
+            &identities,
+            Some(visible_registry_rows as u64),
+            id,
+            name,
+        )?;
     }
     Ok(LiveRegistryObservation {
         database: database.to_owned(),
@@ -236,8 +244,9 @@ fn observe_registry(
         storage_schema_sha256: profile.storage_schema_sha256,
         identity_source: profile.identity_source,
         physical_database_binding_verified: profile.physical_database_binding_verified,
-        registry_rows,
-        proposed_identity_checked: args.proposed_registry_id.is_some(),
+        visible_registry_rows,
+        visible_proposed_identity_checked: args.proposed_registry_id.is_some(),
+        registry_visibility_verified: false,
         idle_generation_verified: false,
         locked_preimage_verified: false,
     })

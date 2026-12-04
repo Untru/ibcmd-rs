@@ -1785,7 +1785,8 @@ pub struct MssqlExtensionFirstInstallCheckArgs {
     /// Inspect this standalone extension package (optionally verify its source).
     #[arg(long, required_unless_present = "source_dir")]
     pub cfe: Option<PathBuf>,
-    /// Compile source with ibcmd-rs, or prove byte-for-byte equality with --cfe.
+    /// Compile source with ibcmd-rs, or compare with --cfe using the strict
+    /// source equivalence gate (only explicitly evidenced XML normalizations).
     #[arg(long, required_unless_present = "cfe")]
     pub source_dir: Option<PathBuf>,
     /// Lookup-only XML tree of the main configuration for adopted/base references.
