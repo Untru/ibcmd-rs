@@ -47,8 +47,8 @@ pub use fields::{
     base64_value, decode_base64_mime, decode_base64_mime_lenient, encode_base64,
     extract_base64_payload, format_1c_date_time, is_uuid_like_ascii, is_uuid_text,
     parse_1c_bool_field, parse_1c_bool_field_or_default, parse_1c_bool_flag, parse_1c_u32_field,
-    parse_non_zero_uuid, parse_uuid_field, platform_base64_token, uuid_like_values,
-    uuid_like_values_in_text_order,
+    parse_non_zero_uuid, parse_uuid_field, platform_base64, platform_base64_token,
+    uuid_like_values, uuid_like_values_in_text_order,
 };
 pub use namespaces::{PALETTE_COLORS_NS, declare_palette_namespace_beside_style};
 pub use paths::sanitize_source_path_segment;

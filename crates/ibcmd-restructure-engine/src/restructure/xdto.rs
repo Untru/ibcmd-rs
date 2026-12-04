@@ -66,7 +66,11 @@ fn split(row_text: &[u8]) -> Result<Parts> {
 }
 
 fn join(parts: &Parts) -> Vec<u8> {
-    let encoded = encode_base64(&parts.xml);
+    render_xml_row(&parts.xml, parts.bom)
+}
+
+pub(super) fn render_xml_row(xml: &[u8], bom: bool) -> Vec<u8> {
+    let encoded = encode_base64(xml);
     let mut text =
         String::with_capacity(encoded.len() + encoded.len() / LINE * SEPARATOR.len() + 64);
     text.push_str(PREFIX);
@@ -81,7 +85,7 @@ fn join(parts: &Parts) -> Vec<u8> {
     }
     text.push_str(SUFFIX);
     let mut out = Vec::with_capacity(text.len() + 3);
-    if parts.bom {
+    if bom {
         out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
     }
     out.extend_from_slice(text.as_bytes());

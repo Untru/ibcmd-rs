@@ -1061,7 +1061,11 @@ match of `S1Operation` and one more set in the agreement of the two decoders; `a
 appears). Each sub-issue starts with the corpus test of its case (`tests_corpus.rs`: the plan made offline from the staged
 snapshot against the native result), which is the quick loop; the twin run of 12.6 closes it.
 
-Not in S1 and not filed: types by reference and composite types (need the map from type ids to tables), predefined data, registers.
+S1-G adds the case h combinations to S1. Own unindexed attributes can use a resolved single reference or the
+measured number/string/single-reference composite. The type-to-table map comes from `a07b62f0`. When a catalog with
+a populated `RefSInf` gains only own attributes, rebuild its measured companion heap after the catalog with the old
+definition and rows. Other composite layouts and changes to predefined items remain outside S1, as do registers.
+See the [case h twin evidence](evidence/derived-caches/issue403-2342.md#through-apply-controls).
 
 ### 12.8 The first step: attributes of every primitive type on catalogs and documents
 

@@ -1316,6 +1316,35 @@ fn emit_1c(node: &Node, out: &mut String) {
     }
 }
 
+/// Lays out the generated 8.3 body before it is written to storage.
+pub(crate) fn format_8_3_form_storage(body: &str) -> Result<String> {
+    let mut node = parse_raw(body)?;
+    normalize_8_3_storage_leaves(&mut node)?;
+    let mut out = String::with_capacity(body.len());
+    emit_1c(&node, &mut out);
+    Ok(out)
+}
+
+fn normalize_8_3_storage_leaves(node: &mut Node) -> Result<()> {
+    match node {
+        Node::List(members) => {
+            for member in members {
+                normalize_8_3_storage_leaves(member)?;
+            }
+        }
+        Node::Leaf(text) => {
+            if text.starts_with('"') && text.contains('\n') {
+                *text = crlf_line_breaks(text);
+            } else if let Some(payload) = text.strip_prefix("#base64:") {
+                let bytes = ibcmd_1c_text::decode_base64_mime(payload)
+                    .ok_or_else(|| anyhow!("the generated form contains invalid base64"))?;
+                *text = format!("#base64:{}", ibcmd_1c_text::platform_base64(&bytes));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn leaf(node: &Node) -> Option<&str> {
     match node {
         Node::Leaf(text) => Some(text),
