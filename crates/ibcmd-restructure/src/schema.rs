@@ -98,6 +98,15 @@ impl DbSchema {
             .position(|table| table_name(table) == Some(name))
     }
 
+    /// Top-level logical relation name without interpreting its unrelated
+    /// field and index layout.
+    pub fn name_at(&self, position: usize) -> Result<&str> {
+        self.tables
+            .get(position)
+            .and_then(table_name)
+            .context("missing logical table name")
+    }
+
     pub fn view(&self, position: usize) -> Result<TableView<'_>> {
         TableView::new(
             self.tables
@@ -404,6 +413,12 @@ impl<'a> TableView<'a> {
 
     pub fn is_subtable(&self) -> bool {
         self.kind() == "I"
+    }
+
+    /// The main object relation, as opposed to an owned sub-table or a
+    /// different native logical table class.
+    pub fn is_object_table(&self) -> bool {
+        self.kind() == "N"
     }
 
     pub fn fields(&self) -> Result<Vec<FieldEntry>> {

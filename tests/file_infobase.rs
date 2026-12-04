@@ -4352,7 +4352,7 @@ fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
             let config = String::from_utf8(input["Configuration.xml"].clone()).unwrap();
             let config = config.replace(
                 "\t\t</ChildObjects>",
-                "\t\t\t<ExchangePlan>CovTemplate</ExchangePlan>\r\n\t\t</ChildObjects>",
+                "\t\t\t<ExchangePlan>CovTemplate</ExchangePlan>\r\n\t\t\t<ExchangePlan>CovCodeLength_36</ExchangePlan>\r\n\t\t</ChildObjects>",
             );
             assert!(config.contains("<ExchangePlan>CovTemplate</ExchangePlan>"));
             input.insert("Configuration.xml".into(), config.into_bytes());
@@ -4363,6 +4363,8 @@ fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
                     .contains("<DistributedInfoBase>false</DistributedInfoBase>")
             );
             input.insert(path.into(), xml);
+            let second = "ExchangePlans/CovCodeLength_36.xml";
+            input.insert(second.into(), fs::read(public.join(second)).unwrap());
         }
         let write = |root: &Path, values: &BTreeMap<String, Vec<u8>>| {
             for (relative, bytes) in values {
@@ -4401,10 +4403,28 @@ fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
         ok(&run("export", Some(&baseline)));
         let old_registry = registry(&base);
         let old_physical = physical(&base);
+        let old_node_books = exchange_node.then(|| {
+            use ibcmd_restructure::service_cache::{DB_NAMES, rows::NAMES_TABLES};
+            (service(&base, DB_NAMES), service(&base, NAMES_TABLES))
+        });
         if exchange_node {
-            assert!(old_physical.1.iter().any(|(name, rows)| {
-                name.to_ascii_uppercase().starts_with("_NODE") && !rows.is_empty()
-            }));
+            use ibcmd_restructure::names::{DbNames, EXCHANGE_NODE_KIND};
+            let book = DbNames::parse(&old_node_books.as_ref().unwrap().0).unwrap();
+            let names = book
+                .numbers_of(EXCHANGE_NODE_KIND)
+                .map(|n| format!("_{}{n}", EXCHANGE_NODE_KIND.to_ascii_lowercase()))
+                .collect::<BTreeSet<_>>();
+            assert_eq!(names.len(), 2);
+            let physical_names = old_physical
+                .1
+                .iter()
+                .filter(|(name, _)| name.to_ascii_lowercase().starts_with("_node"))
+                .map(|(name, rows)| {
+                    assert!(!rows.is_empty());
+                    name.to_ascii_lowercase()
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(physical_names, names);
             assert!(
                 !old_physical
                     .0
@@ -4507,6 +4527,11 @@ fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
             assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
             drop(db);
             assert_eq!(physical(&base), old_physical);
+            if let Some((dbnames, names_tables)) = &old_node_books {
+                use ibcmd_restructure::service_cache::{DB_NAMES, rows::NAMES_TABLES};
+                assert_eq!(&service(&base, DB_NAMES), dbnames);
+                assert_eq!(&service(&base, NAMES_TABLES), names_tables);
+            }
             assert_eq!(registry(&base) == old_registry, !member);
             if form {
                 assert_eq!(service(&base, HELP_PROPS) == old_help, !member);

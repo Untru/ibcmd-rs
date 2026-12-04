@@ -6,9 +6,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::{ObjectOp, RuleId, Verdict};
 use ibcmd_module_blob::DeletedEntryKind;
+use ibcmd_restructure::names::EXCHANGE_NODE_KIND;
 use ibcmd_restructure::service_cache::{
     COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
-    CONFIGURATION_KIND, configuration_rows as rows,
+    CONFIGURATION_KIND, EXCHANGE_PLAN_KIND, configuration_rows as rows,
     rows::{HELP_PROPS, REGISTRY, SYNONYMS},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
@@ -32,12 +33,97 @@ pub struct RootRegistryStageProjection {
     pub deleted_entries: Vec<(String, DeletedEntryKind)>,
 }
 
-/// Node tables exist even for ordinary non-distributed plans. Match the
-/// complete DBNames census to the source-bound descriptor proof; the
-/// executor must independently establish physical registration absence.
+/// The physical relation namespace of an allocated exchange-plan Node.
+/// Include every suffix of a numbered main relation so stale subtables
+/// cannot disappear from the inventory by having an unexpected name.
+fn numbered_node_name(name: &str) -> bool {
+    name.to_ascii_lowercase()
+        .strip_prefix(&EXCHANGE_NODE_KIND.to_ascii_lowercase())
+        .is_some_and(|tail| tail.as_bytes().first().is_some_and(u8::is_ascii_digit))
+}
+
+pub(crate) fn is_node_relation(name: &str) -> bool {
+    name.strip_prefix('_').is_some_and(numbered_node_name)
+}
+
+/// Complete held backend census of the physical Node relation namespace;
+/// preserve the observed spelling for SQL Server transaction locks.
+#[derive(Clone, Debug)]
+pub(crate) struct NodeRelationCensus(BTreeMap<String, String>);
+
+impl NodeRelationCensus {
+    pub(crate) fn read<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Self> {
+        let mut relations = BTreeMap::new();
+        for name in names.into_iter().filter(|name| is_node_relation(name)) {
+            ensure!(
+                relations
+                    .insert(name.to_ascii_lowercase(), name.to_owned())
+                    .is_none(),
+                "ambiguous case-insensitive physical Node relation: {name}"
+            );
+        }
+        Ok(Self(relations))
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.values().map(String::as_str)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_fixture_schema(source: &ConfigurationSnapshot) -> Result<Self> {
+        let relations = node_schema_relations(source)?;
+        Self::read(relations.values().flatten().map(String::as_str))
+    }
+}
+
+/// Read only the relation identities from the published logical schema.
+/// Ordinary registry/cache transitions preserve the existing physical
+/// field layout; they need not reconstruct unmodified field/index types.
+fn node_schema_relations(
+    source: &ConfigurationSnapshot,
+) -> Result<BTreeMap<u64, BTreeSet<String>>> {
+    use ibcmd_restructure::schema::DbSchema;
+    ibcmd_restructure::brace::parse_row_strict(&source.published_schema)?;
+    let schema = DbSchema::parse(&source.published_schema)?;
+    let mut nodes = BTreeMap::new();
+    for position in 0..schema.len() {
+        if !numbered_node_name(schema.name_at(position)?) {
+            continue;
+        }
+        let view = schema.view(position)?;
+        let number = view.number()?;
+        ensure!(
+            number > 0
+                && view.name() == format!("{EXCHANGE_NODE_KIND}{number}")
+                && view.is_object_table()
+                && view.owner_name().is_empty(),
+            "DBSchema Node main relation name, number or type differs"
+        );
+        let mut relations = BTreeSet::from([format!("_{}", view.name())]);
+        for sub in view.subtables()? {
+            ensure!(
+                sub.is_subtable()
+                    && sub.owner_name() == view.name()
+                    && relations.insert(format!("_{}_{}", view.name(), sub.name())),
+                "DBSchema Node subtable is duplicated or has a different owner or type"
+            );
+        }
+        ensure!(
+            nodes.insert(number, relations).is_none(),
+            "duplicate DBSchema Node number"
+        );
+    }
+    Ok(nodes)
+}
+
+/// Bind the descriptor's complete non-distributed ExchangePlan census to
+/// DBNames, the owner-specific NamesTables entries, the published schema,
+/// and the exact held physical relation inventory. Configuration change
+/// registration absence is a separate backend observation.
 pub(crate) fn registrationless_node_scope(
     source: &ConfigurationSnapshot,
     expected: Option<&BTreeSet<String>>,
+    physical: Option<&NodeRelationCensus>,
 ) -> Result<bool> {
     let Some(expected) = expected else {
         return Ok(false);
@@ -52,22 +138,79 @@ pub(crate) fn registrationless_node_scope(
     let bytes = Rows::new(&source.params)
         .stored(ibcmd_restructure::service_cache::DB_NAMES)
         .context("registration-free DBNames absent")?;
-    use ibcmd_restructure::names::{CONFIG_CHANGE_REGISTER_KIND, DbNames, EXCHANGE_NODE_KIND};
-    let names =
-        DbNames::parse(&ibcmd_restructure::configuration_service::inflate_complete_row(&bytes)?)?;
-    let mut ids = BTreeSet::new();
+    use ibcmd_restructure::{
+        brace::parse_row_strict,
+        configuration_service::inflate_complete_row,
+        names::{CONFIG_CHANGE_REGISTER_KIND, DbNames},
+        service_cache::rows::NAMES_TABLES,
+    };
+    use ibcmd_restructure_engine::restructure::caches::names_tables::NamesTables;
+    let plain = inflate_complete_row(&bytes)?;
+    parse_row_strict(&plain)?;
+    let names = DbNames::parse(&plain)?;
+    let mut allocated = BTreeMap::new();
     let mut numbers = BTreeSet::new();
     for entry in names.entries {
         if entry.kind == CONFIG_CHANGE_REGISTER_KIND {
             return Ok(false);
         }
         if entry.kind == EXCHANGE_NODE_KIND
-            && (entry.number == 0 || !ids.insert(entry.uuid) || !numbers.insert(entry.number))
+            && (entry.number == 0
+                || entry.number > names.max
+                || allocated.insert(entry.uuid, entry.number).is_some()
+                || !numbers.insert(entry.number))
         {
             return Ok(false);
         }
     }
-    Ok(&ids == expected)
+    if allocated.keys().ne(expected.iter()) {
+        return Ok(false);
+    }
+    if physical.is_none() {
+        // The original no-Node synthetic checks have no backend table
+        // inventory. Never infer absence for an actual Node scope.
+        return Ok(allocated.is_empty());
+    }
+
+    let bytes = Rows::new(&source.params)
+        .stored(NAMES_TABLES)
+        .context("registration-free NamesTables absent")?;
+    let plain = inflate_complete_row(&bytes)?;
+    parse_row_strict(&plain)?;
+    let names_tables = NamesTables::parse(&plain)?;
+    let mut table_allocations = BTreeMap::new();
+    let owner_prefix = format!("{EXCHANGE_PLAN_KIND}.");
+    for entry in names_tables.entries {
+        if !(entry.name.starts_with(&owner_prefix)
+            || entry
+                .table
+                .as_ref()
+                .is_some_and(|table| numbered_node_name(&table.sql))
+            || allocated.contains_key(&entry.object))
+        {
+            continue;
+        }
+        let Some(table) = entry.table else {
+            return Ok(false);
+        };
+        if !entry.name.starts_with(&owner_prefix)
+            || table.sql != format!("{EXCHANGE_NODE_KIND}{}", table.number)
+            || table_allocations
+                .insert(entry.object, table.number)
+                .is_some()
+        {
+            return Ok(false);
+        }
+    }
+    if table_allocations != allocated {
+        return Ok(false);
+    }
+    let schema = node_schema_relations(source)?;
+    if schema.keys().ne(numbers.iter()) {
+        return Ok(false);
+    }
+    let declared = NodeRelationCensus::read(schema.values().flatten().map(String::as_str))?;
+    Ok(physical.is_some_and(|actual| actual.0.keys().eq(declared.0.keys())))
 }
 
 impl RootRegistryStageProjection {

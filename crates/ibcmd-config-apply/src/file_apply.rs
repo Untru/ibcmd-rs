@@ -178,6 +178,9 @@ pub fn read_change_context(
         }
     }
     let facts = context::read(session, source)?;
+    let node_relations = crate::portable::NodeRelationCensus::read(
+        session.tables().map(|table| table.name.as_str()),
+    )?;
     ChangeContext::verified(
         &source.configuration,
         source.source_identity().to_owned(),
@@ -185,6 +188,7 @@ pub fn read_change_context(
         registration_work,
     )?
     .with_configuration_registration_absent(config_registration_absent)
+    .with_node_relations(node_relations)
     .with_structural_facts(&source.configuration, facts)
 }
 

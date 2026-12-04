@@ -29,6 +29,7 @@ pub struct ChangeContext {
     name_allocation: NameAllocation,
     registration_work: bool,
     configuration_registration_absent: Option<bool>,
+    node_relations: Option<super::NodeRelationCensus>,
     mobile_generation: Uuid,
     structural_facts: Option<super::StructuralFacts>,
 }
@@ -47,6 +48,7 @@ impl ChangeContext {
             name_allocation: NameAllocation::default(),
             registration_work,
             configuration_registration_absent: None,
+            node_relations: None,
             mobile_generation: Uuid::new_v4(),
             structural_facts: None,
         })
@@ -60,6 +62,11 @@ impl ChangeContext {
     /// configuration change registration relations.
     pub(crate) fn with_configuration_registration_absent(mut self, absent: bool) -> Self {
         self.configuration_registration_absent = Some(absent);
+        self
+    }
+
+    pub(crate) fn with_node_relations(mut self, relations: super::NodeRelationCensus) -> Self {
+        self.node_relations = Some(relations);
         self
     }
     pub(crate) fn with_structural_facts(
@@ -160,14 +167,26 @@ pub fn plan_change(
             && super::registrationless_node_scope(
                 source,
                 template.proof.registration_free_node_ids.as_ref(),
+                context.node_relations.as_ref(),
             )?
     } else if let Some(leaf) = &registry_leaf {
         let expected = leaf.registry.registration_free_node_ids.as_ref();
         if expected.is_some_and(BTreeSet::is_empty) {
             !context.registration_work
+                && (retained_form_body
+                    || (context.configuration_registration_absent != Some(false)
+                        && super::registrationless_node_scope(
+                            source,
+                            expected,
+                            context.node_relations.as_ref(),
+                        )?))
         } else {
             context.configuration_registration_absent == Some(true)
-                && super::registrationless_node_scope(source, expected)?
+                && super::registrationless_node_scope(
+                    source,
+                    expected,
+                    context.node_relations.as_ref(),
+                )?
         }
     } else {
         !context.registration_work

@@ -19,12 +19,12 @@ use ibcmd_restructure_engine::restructure::bootstrap::{
 };
 use sha2::{Digest, Sha256};
 
-use super::model::{RowMeta, RowName, classify_name, hex_lower, quote_ident};
+use super::model::{RowMeta, RowName, classify_name, hex_lower, quote_ident, quote_string};
 use crate::{
     portable::{
-        ROLE_SECURITY_RELATIONS, RoleSecurityCensus, admit_optional_leaf_lifecycle,
-        admit_registry_membership, admit_retained_leaves, check_change,
-        retained_common_form_body_hint,
+        NodeRelationCensus, ROLE_SECURITY_RELATIONS, RoleSecurityCensus,
+        admit_optional_leaf_lifecycle, admit_registry_membership, admit_retained_leaves,
+        check_change, is_node_relation, retained_common_form_body_hint,
     },
     snapshot::{
         ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
@@ -377,6 +377,53 @@ fn append_registration_absence_guard(guard: &mut String) {
     guard.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL THROW 57316, 'retained root leaf registration preimage drifted', 1;\n");
 }
 
+fn node_relation_predicate() -> String {
+    format!(
+        "LOWER(s.name COLLATE Latin1_General_100_BIN2)=N'dbo' AND LOWER(t.name COLLATE Latin1_General_100_BIN2) LIKE N'[_]{}[0-9]%'",
+        ibcmd_restructure::names::EXCHANGE_NODE_KIND.to_ascii_lowercase()
+    )
+}
+
+fn read_node_relations(client: &dyn SqlClient, database: &str) -> Result<NodeRelationCensus> {
+    let db = quote_ident(database)?;
+    let mut names = Vec::new();
+    client.read_rows(&format!(
+        "SELECT t.name,s.name FROM {db}.sys.tables t JOIN {db}.sys.schemas s ON s.schema_id=t.schema_id WHERE {}",
+        node_relation_predicate()), &[], &mut |row| {
+        let name = row.text(0)?;
+        ensure!(is_node_relation(name) && row.text(1)?.eq_ignore_ascii_case("dbo"),
+            "unclassified SQL Server physical Node relation: {name}");
+        names.push(name.to_owned());
+        Ok(())
+    })?;
+    NodeRelationCensus::read(names.iter().map(String::as_str))
+}
+
+fn append_node_relation_guard(guard: &mut String, census: &NodeRelationCensus) -> Result<()> {
+    let predicate = node_relation_predicate();
+    let tables = "sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id";
+    let names = census.names().collect::<Vec<_>>();
+    let mut exact = format!(
+        "IF (SELECT COUNT_BIG(*) FROM {tables} WHERE {predicate}) <> {} THROW 57316, 'retained root leaf Node relation census drifted', 1;\n",
+        names.len()
+    );
+    for name in &names {
+        writeln!(exact, "IF NOT EXISTS (SELECT 1 FROM {tables} WHERE {predicate} AND t.name COLLATE Latin1_General_100_BIN2=N'{}') THROW 57316, 'retained root leaf Node relation missing', 1;", quote_string(name)).unwrap();
+    }
+    guard.push_str(&exact);
+    guard.push_str("DECLARE @ibcmd817_node_scope_touch int;\n");
+    for name in names {
+        writeln!(
+            guard,
+            "SELECT TOP(1) @ibcmd817_node_scope_touch=NULL FROM dbo.{} WITH(TABLOCKX,HOLDLOCK);",
+            quote_ident(name)?
+        )
+        .unwrap();
+    }
+    guard.push_str(&exact);
+    Ok(())
+}
+
 fn append_empty_scope_guard(guard: &mut String) {
     append_registration_absence_guard(guard);
     guard.push_str("DECLARE @ibcmd817_leaf_scope_touch int;\n");
@@ -432,7 +479,9 @@ pub(super) fn plan(
         );
         return Ok(None);
     }
-    let mut bound = bind(&source, profile, staged, active)?;
+    let node_relations = read_node_relations(client, database)?;
+    let mut bound =
+        bind_with_node_relations(&source, profile, staged, active, Some(&node_relations))?;
     if let Some(proof) = bound.as_mut().filter(|proof| proof.role_lifecycle) {
         let scope = format!("{db}.");
         RoleSecurityCensus::read(|name, columns| {
@@ -493,11 +542,12 @@ fn bind_row(row: &StoredRow, meta: &RowMeta) -> Result<()> {
     Ok(())
 }
 
-fn bind(
+fn bind_with_node_relations(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
     staged: &[RowMeta],
     active: &HashMap<(String, i32), RowMeta>,
+    node_relations: Option<&NodeRelationCensus>,
 ) -> Result<Option<BoundRegistryEdit>> {
     let mut check = check_change(source, profile)?;
     let ordinary_display = crate::portable::display::admit(source, &check)?.is_some();
@@ -577,6 +627,7 @@ fn bind(
         crate::portable::registrationless_node_scope(
             source,
             stage.proof.registration_free_node_ids.as_ref(),
+            node_relations,
         )?
     } else {
         let expected = proof
@@ -585,13 +636,13 @@ fn bind(
             .registry
             .registration_free_node_ids
             .as_ref();
-        if expected.is_some_and(BTreeSet::is_empty) {
+        if expected.is_some_and(BTreeSet::is_empty) && retained_form_body {
             ibcmd_restructure::names::DbNames::parse_row(&dbnames)?
                 .numbers_of(ibcmd_restructure::names::EXCHANGE_NODE_KIND)
                 .next()
                 .is_none()
         } else {
-            crate::portable::registrationless_node_scope(source, expected)?
+            crate::portable::registrationless_node_scope(source, expected, node_relations)?
         }
     };
     ensure!(
@@ -680,6 +731,9 @@ fn bind(
             .context("owned Template HelpProps absent")?;
         let mut guard = mssql::guard_sql(source)?;
         append_empty_scope_guard(&mut guard);
+        if let Some(census) = node_relations {
+            append_node_relation_guard(&mut guard, census)?;
+        }
         return Ok(Some(BoundRegistryEdit {
             descriptors,
             added_rows: proof.added_rows,
@@ -781,6 +835,16 @@ fn bind(
     } else {
         append_empty_scope_guard(&mut guard);
     }
+    if !(retained_form_body
+        && proof
+            .registry
+            .registration_free_node_ids
+            .as_ref()
+            .is_some_and(BTreeSet::is_empty))
+        && let Some(census) = node_relations
+    {
+        append_node_relation_guard(&mut guard, census)?;
+    }
     Ok(Some(BoundRegistryEdit {
         descriptors,
         added_rows: proof.added_rows,
@@ -818,6 +882,18 @@ mod tests {
     use ibcmd_restructure_engine::restructure::bootstrap::BootstrapOptions;
     use sha2::{Digest, Sha256};
     use std::{collections::BTreeMap, fs, io::Read, path::PathBuf, sync::Arc};
+
+    // Synthetic physical-catalog observation, independently derived from
+    // the fixture's unchanged schema, not its challenged DBNames/NamesTables.
+    fn bind(
+        source: &ConfigurationSnapshot,
+        profile: BootstrapProfile,
+        staged: &[RowMeta],
+        active: &HashMap<(String, i32), RowMeta>,
+    ) -> Result<Option<BoundRegistryEdit>> {
+        let physical = NodeRelationCensus::from_fixture_schema(source)?;
+        bind_with_node_relations(source, profile, staged, active, Some(&physical))
+    }
 
     fn first_packed(
         profile: BootstrapProfile,
@@ -1795,7 +1871,7 @@ mod tests {
             String::new()
         };
         let exchange_member = if exchange.is_some() {
-            "<ExchangePlan>CovTemplate</ExchangePlan>"
+            "<ExchangePlan>CovTemplate</ExchangePlan><ExchangePlan>CovCodeLength_36</ExchangePlan>"
         } else {
             ""
         };
@@ -1827,6 +1903,13 @@ mod tests {
         if let Some(distributed) = exchange {
             let path = "ExchangePlans/CovTemplate.xml";
             let mut xml = fs::read_to_string(public.join(path)).unwrap();
+            let section = r#"<TabularSection uuid="817b0000-0000-4000-8000-000000000001"><InternalInfo><xr:GeneratedType name="ExchangePlanTabularSection.CovTemplate.Rows" category="TabularSection"><xr:TypeId>817b0000-0000-4000-8000-000000000002</xr:TypeId><xr:ValueId>817b0000-0000-4000-8000-000000000003</xr:ValueId></xr:GeneratedType><xr:GeneratedType name="ExchangePlanTabularSectionRow.CovTemplate.Rows" category="TabularSectionRow"><xr:TypeId>817b0000-0000-4000-8000-000000000004</xr:TypeId><xr:ValueId>817b0000-0000-4000-8000-000000000005</xr:ValueId></xr:GeneratedType></InternalInfo><Properties><Name>Rows</Name><Synonym/><Comment/><ToolTip/><FillChecking>DontCheck</FillChecking><StandardAttributes/><LineNumberLength>5</LineNumberLength></Properties><ChildObjects/></TabularSection>"#;
+            let with_section = xml.replace(
+                "<ChildObjects/>",
+                &format!("<ChildObjects>{section}</ChildObjects>"),
+            );
+            assert_ne!(xml, with_section);
+            xml = with_section;
             if distributed {
                 let changed = xml.replace(
                     "<DistributedInfoBase>false</DistributedInfoBase>",
@@ -1836,6 +1919,11 @@ mod tests {
                 xml = changed;
             }
             files.push((anchor.join(path), Arc::new(xml.into_bytes())));
+            let second = "ExchangePlans/CovCodeLength_36.xml";
+            files.push((
+                anchor.join(second),
+                Arc::new(fs::read(public.join(second)).unwrap()),
+            ));
         }
         let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
         let catalog = compiler
@@ -1917,6 +2005,26 @@ mod tests {
         resource_lifecycle_binds_sql_and_shared_postgres_publication(FixtureLeaf::Form);
     }
 
+    fn with_changed_dbnames(
+        source: &ConfigurationSnapshot,
+        edit: impl FnOnce(&mut ibcmd_restructure::names::DbNames),
+    ) -> ConfigurationSnapshot {
+        let mut source = source.clone();
+        let row = source
+            .params
+            .iter_mut()
+            .find(|row| {
+                row.name
+                    .eq_ignore_ascii_case(ibcmd_restructure::service_cache::DB_NAMES)
+            })
+            .unwrap();
+        let mut names = ibcmd_restructure::names::DbNames::parse_row(&row.bytes).unwrap();
+        edit(&mut names);
+        row.bytes = names.to_row().unwrap();
+        row.data_size = row.bytes.len() as u64;
+        source
+    }
+
     #[test]
     fn root_leaf_lifecycle_with_non_distributed_nodes_requires_physical_absence() {
         use crate::{
@@ -1948,6 +2056,32 @@ mod tests {
                     ] {
                         let expected = b.get(&body).cloned();
                         let (mut source, added, removed) = transition_packed(profile, a, b);
+                        let relations = NodeRelationCensus::from_fixture_schema(&source).unwrap();
+                        assert_eq!(
+                            relations.names().count(),
+                            3,
+                            "two main Node relations and one declared subtable"
+                        );
+                        let missing = NodeRelationCensus::read(relations.names().skip(1)).unwrap();
+                        let missing_subtable = NodeRelationCensus::read(
+                            relations
+                                .names()
+                                .filter(|name| !name.trim_start_matches('_').contains('_')),
+                        )
+                        .unwrap();
+                        assert_eq!(missing_subtable.names().count(), 2);
+                        let extra = NodeRelationCensus::read(
+                            relations.names().chain(std::iter::once("_Node999999")),
+                        )
+                        .unwrap();
+                        let lower_names = relations
+                            .names()
+                            .map(str::to_ascii_lowercase)
+                            .collect::<Vec<_>>();
+                        let lower =
+                            NodeRelationCensus::read(lower_names.iter().map(String::as_str))
+                                .unwrap();
+                        assert!(NodeRelationCensus::read(["_Node53", "_NODE53"]).is_err());
                         let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
                         let names = staged
                             .iter()
@@ -1982,29 +2116,149 @@ mod tests {
                                     .guard
                                     .contains("retained root leaf registration preimage drifted")
                             );
-                            let mut stale_nodes = source.clone();
-                            let row = stale_nodes
+                            assert_eq!(
+                                bound
+                                    .guard
+                                    .matches("retained root leaf Node relation census drifted")
+                                    .count(),
+                                2
+                            );
+                            assert_eq!(
+                                bound
+                                    .guard
+                                    .matches("@ibcmd817_node_scope_touch=NULL")
+                                    .count(),
+                                3
+                            );
+                            for name in relations.names() {
+                                assert!(bound.guard.contains(&format!(
+                                    "FROM dbo.{} WITH(TABLOCKX,HOLDLOCK)",
+                                    quote_ident(name).unwrap()
+                                )));
+                            }
+                            for physical in
+                                [None, Some(&missing), Some(&missing_subtable), Some(&extra)]
+                            {
+                                assert!(
+                                    bind_with_node_relations(
+                                        &source, profile, &staged, &active, physical
+                                    )
+                                    .is_err()
+                                );
+                            }
+                            assert!(
+                                bind_with_node_relations(
+                                    &source,
+                                    profile,
+                                    &staged,
+                                    &active,
+                                    Some(&lower)
+                                )
+                                .unwrap()
+                                .is_some()
+                            );
+                            use ibcmd_restructure::names::EXCHANGE_NODE_KIND;
+                            let stale_nodes = with_changed_dbnames(&source, |names| {
+                                names
+                                    .entries
+                                    .iter_mut()
+                                    .find(|entry| entry.kind == EXCHANGE_NODE_KIND)
+                                    .unwrap()
+                                    .uuid = uuid::Uuid::new_v4().to_string();
+                            });
+                            assert!(bind(&stale_nodes, profile, &staged, &active).is_err());
+                            // Failing-first: the preceding binder admitted this
+                            // positive but unallocated number with the true UUID.
+                            let stale_number = with_changed_dbnames(&source, |names| {
+                                names.max += 1;
+                                names
+                                    .entries
+                                    .iter_mut()
+                                    .find(|entry| entry.kind == EXCHANGE_NODE_KIND)
+                                    .unwrap()
+                                    .number = names.max;
+                            });
+                            assert!(
+                                bind(&stale_number, profile, &staged, &active).is_err(),
+                                "stale positive Node number"
+                            );
+                            let swapped = with_changed_dbnames(&source, |names| {
+                                let mut nodes = names
+                                    .entries
+                                    .iter_mut()
+                                    .filter(|entry| entry.kind == EXCHANGE_NODE_KIND);
+                                let a = nodes.next().unwrap();
+                                let b = nodes.next().unwrap();
+                                assert!(nodes.next().is_none());
+                                std::mem::swap(&mut a.number, &mut b.number);
+                            });
+                            assert!(
+                                bind(&swapped, profile, &staged, &active).is_err(),
+                                "swapped Node owner allocations"
+                            );
+                            let mut swapped_cache = source.clone();
+                            let row = swapped_cache
                                 .params
                                 .iter_mut()
                                 .find(|row| {
                                     row.name.eq_ignore_ascii_case(
-                                        ibcmd_restructure::service_cache::DB_NAMES,
+                                        ibcmd_restructure::service_cache::rows::NAMES_TABLES,
                                     )
                                 })
                                 .unwrap();
-                            let mut names =
-                                ibcmd_restructure::names::DbNames::parse_row(&row.bytes).unwrap();
-                            names
-                                .entries
-                                .iter_mut()
-                                .find(|entry| {
-                                    entry.kind == ibcmd_restructure::names::EXCHANGE_NODE_KIND
-                                })
-                                .unwrap()
-                                .uuid = uuid::Uuid::new_v4().to_string();
-                            row.bytes = names.to_row().unwrap();
+                            let mut table_names = ibcmd_restructure_engine::restructure::caches::names_tables::NamesTables::parse(&inflate_complete_row(&row.bytes).unwrap()).unwrap();
+                            let mut nodes = table_names.entries.iter_mut().filter_map(|entry| {
+                                entry
+                                    .table
+                                    .as_mut()
+                                    .filter(|table| table.sql.starts_with(EXCHANGE_NODE_KIND))
+                            });
+                            let a = nodes.next().unwrap();
+                            let b = nodes.next().unwrap();
+                            assert!(nodes.next().is_none());
+                            std::mem::swap(&mut a.number, &mut b.number);
+                            std::mem::swap(&mut a.sql, &mut b.sql);
+                            row.bytes = deflate(&table_names.render()).unwrap();
                             row.data_size = row.bytes.len() as u64;
-                            assert!(bind(&stale_nodes, profile, &staged, &active).is_err());
+                            assert!(
+                                bind(&swapped_cache, profile, &staged, &active).is_err(),
+                                "swapped NamesTables allocations"
+                            );
+                            use ibcmd_restructure::schema::DbSchema;
+                            for corrupt_type in [false, true] {
+                                let mut inconsistent = source.clone();
+                                let schema = DbSchema::parse(&source.published_schema).unwrap();
+                                let at = (0..schema.len())
+                                    .find(|&i| {
+                                        schema.name_at(i).unwrap().starts_with(EXCHANGE_NODE_KIND)
+                                    })
+                                    .unwrap();
+                                let mut tables = schema.tables().to_vec();
+                                let fields = tables[at].as_list_mut().unwrap();
+                                if corrupt_type {
+                                    fields[1] = ibcmd_restructure::brace::Brace::str("I");
+                                } else {
+                                    fields[2] = ibcmd_restructure::brace::Brace::atom(999999);
+                                }
+                                inconsistent.published_schema =
+                                    DbSchema::from_tables(tables).to_text();
+                                inconsistent
+                                    .schema_storage
+                                    .iter_mut()
+                                    .find(|row| row.id == 0)
+                                    .unwrap()
+                                    .current_schema = inconsistent.published_schema.clone();
+                                assert!(
+                                    bind_with_node_relations(
+                                        &inconsistent,
+                                        profile,
+                                        &staged,
+                                        &active,
+                                        Some(&relations)
+                                    )
+                                    .is_err()
+                                );
+                            }
                         }
                         let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
                         for row in source
@@ -2018,29 +2272,79 @@ mod tests {
                             row.modified = stamp.clone();
                         }
                         let binding = "root lifecycle with existing Nodes".to_owned();
-                        let make_context = |absent: Option<bool>| {
-                            let mut context =
-                                ChangeContext::verified(&source, binding.clone(), profile, true)
-                                    .unwrap();
-                            if let Some(value) = absent {
-                                context = context.with_configuration_registration_absent(value);
-                            }
-                            let facts = StructuralFacts::verified(
-                                &source,
-                                binding.clone(),
-                                BTreeSet::new(),
-                                ExtensionInputs {
-                                    adoptions_read: true,
-                                    ..Default::default()
-                                },
-                            )
-                            .unwrap();
-                            context.with_structural_facts(&source, facts).unwrap()
-                        };
+                        let make_context =
+                            |input: &ConfigurationSnapshot,
+                             absent: Option<bool>,
+                             physical: Option<&NodeRelationCensus>| {
+                                let mut context =
+                                    ChangeContext::verified(input, binding.clone(), profile, true)
+                                        .unwrap();
+                                if let Some(value) = absent {
+                                    context = context.with_configuration_registration_absent(value);
+                                }
+                                if let Some(value) = physical {
+                                    context = context.with_node_relations(value.clone());
+                                }
+                                let facts = StructuralFacts::verified(
+                                    input,
+                                    binding.clone(),
+                                    BTreeSet::new(),
+                                    ExtensionInputs {
+                                        adoptions_read: true,
+                                        ..Default::default()
+                                    },
+                                )
+                                .unwrap();
+                                context.with_structural_facts(input, facts).unwrap()
+                            };
                         for absent in [None, Some(false)] {
-                            assert!(plan_change(&source, &make_context(absent), &stamp).is_err());
+                            assert!(
+                                plan_change(
+                                    &source,
+                                    &make_context(&source, absent, Some(&relations)),
+                                    &stamp
+                                )
+                                .is_err()
+                            );
                         }
-                        let plan = plan_change(&source, &make_context(Some(true)), &stamp);
+                        for physical in
+                            [None, Some(&missing), Some(&missing_subtable), Some(&extra)]
+                        {
+                            assert!(
+                                plan_change(
+                                    &source,
+                                    &make_context(&source, Some(true), physical),
+                                    &stamp
+                                )
+                                .is_err()
+                            );
+                        }
+                        if !distributed {
+                            let stale_number = with_changed_dbnames(&source, |names| {
+                                names.max += 1;
+                                names
+                                    .entries
+                                    .iter_mut()
+                                    .find(|entry| {
+                                        entry.kind == ibcmd_restructure::names::EXCHANGE_NODE_KIND
+                                    })
+                                    .unwrap()
+                                    .number = names.max;
+                            });
+                            assert!(
+                                plan_change(
+                                    &stale_number,
+                                    &make_context(&stale_number, Some(true), Some(&relations)),
+                                    &stamp
+                                )
+                                .is_err()
+                            );
+                        }
+                        let plan = plan_change(
+                            &source,
+                            &make_context(&source, Some(true), Some(&relations)),
+                            &stamp,
+                        );
                         if distributed {
                             assert!(plan.is_err());
                         } else {
@@ -2734,7 +3038,8 @@ mod tests {
             let binding = "distributed plan with inconsistent absent table observation".to_owned();
             let context = ChangeContext::verified(&source, binding.clone(), profile, true)
                 .unwrap()
-                .with_configuration_registration_absent(true);
+                .with_configuration_registration_absent(true)
+                .with_node_relations(NodeRelationCensus::from_fixture_schema(&source).unwrap());
             let facts = StructuralFacts::verified(
                 &source,
                 binding,
@@ -2926,6 +3231,11 @@ mod tests {
                     );
                 }
                 let context = context.with_configuration_registration_absent(true);
+                if wide {
+                    assert!(plan_change(&source, &context, &stamp).is_err());
+                }
+                let context = context
+                    .with_node_relations(NodeRelationCensus::from_fixture_schema(&source).unwrap());
                 let applied = plan_change(&source, &context, &stamp).unwrap();
                 assert!(applied.output().staged.is_empty() && applied.created_tables().is_empty());
                 assert_eq!(applied.output().schema_storage, source.schema_storage);
