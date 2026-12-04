@@ -2,15 +2,49 @@
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
-    brace::{Brace, serialize_row},
+    brace::{Brace, parse_row_strict, serialize_row},
     common::Header,
     xml::MetadataXml,
 };
 use ibcmd_restructure::service_cache::FUNCTIONAL_OPTION_KIND;
+use ibcmd_restructure::service_cache::functional_option_cache::DescriptorLayout;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 pub(super) const KIND: &str = FUNCTIONAL_OPTION_KIND;
+
+fn content(tree: &Brace) -> Result<&Brace> {
+    tree.at(DescriptorLayout::CONTENT_PATH)
+        .context("FunctionalOption descriptor lacks its measured Content slot")
+}
+
+/// A routing hint over complete descriptor plaintext; never publication
+/// admission. The closed graph verifier must still classify every field.
+pub fn functional_option_content_changed(before: &[u8], after: &[u8]) -> Result<bool> {
+    let prior = parse_row_strict(before)?;
+    let next = parse_row_strict(after)?;
+    Ok(content(&prior)? != content(&next)?)
+}
+
+pub(super) fn require_content_only(before: &Brace, after: &Brace) -> Result<()> {
+    let next = content(after)?;
+    ensure!(
+        content(before)? != next,
+        "FunctionalOption Content did not change"
+    );
+    let mut projected = before.clone();
+    *projected
+        .as_list_mut()
+        .and_then(|row| row.get_mut(DescriptorLayout::PAYLOAD_SLOT))
+        .and_then(Brace::as_list_mut)
+        .and_then(|payload| payload.get_mut(DescriptorLayout::CONTENT_SLOT))
+        .context("FunctionalOption Content path is incomplete")? = next.clone();
+    ensure!(
+        &projected == after,
+        "FunctionalOption also changes a non-Content field"
+    );
+    Ok(())
+}
 
 pub(super) struct FunctionalOption {
     pub uuid: String,

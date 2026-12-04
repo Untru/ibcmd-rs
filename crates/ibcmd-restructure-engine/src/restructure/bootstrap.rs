@@ -27,6 +27,7 @@ mod external_sources;
 mod filter_criteria;
 mod forms;
 mod functional_options;
+pub use functional_options::functional_option_content_changed;
 mod generated_types;
 mod information_registers;
 mod nested_external_sources;

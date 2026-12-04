@@ -25,7 +25,8 @@ use crate::{
     portable::{
         NodeRelationCensus, ROLE_SECURITY_RELATIONS, RoleSecurityCensus,
         admit_optional_leaf_lifecycle, admit_registry_membership, admit_retained_leaves,
-        check_change, is_node_relation, retained_common_form_body_hint, retained_role_body_hint,
+        check_change, is_node_relation, retained_common_form_body_hint,
+        retained_functional_option_content_hint, retained_role_body_hint,
     },
     snapshot::{
         ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
@@ -319,6 +320,7 @@ pub(super) fn candidate(
         is_registry_only_root_leaf_kind(kind)
             || optional_root_leaf_body_suffix(kind).is_some()
             || kind == ibcmd_restructure::service_cache::SCHEDULED_JOB_KIND
+            || kind == ibcmd_restructure::service_cache::FUNCTIONAL_OPTION_KIND
     };
     if changed
         .iter()
@@ -757,6 +759,7 @@ fn bind_with_registration(
     let ordinary_display = crate::portable::display::admit(source, &check)?.is_some();
     let retained_form_body = retained_common_form_body_hint(source)?;
     let retained_rights_body = retained_role_body_hint(source)?;
+    let retained_fo_content = retained_functional_option_content_hint(source)?;
     let job_proof = crate::portable::scheduled_jobs::prove(source, profile, &check)?;
     ensure!(
         job_proof.is_some() == scheduled_jobs.is_some(),
@@ -768,6 +771,7 @@ fn bind_with_registration(
     let optional_leaf = if job_proof.is_none()
         && (retained_form_body
             || retained_rights_body
+            || retained_fo_content
             || check.stats.added_files != 0
             || check.stats.removed_files != 0
             || !ordinary_display)
@@ -786,6 +790,13 @@ fn bind_with_registration(
                 .as_ref()
                 .is_some_and(|leaf| leaf.role_lifecycle),
         "retained Role Rights body has no complete registry/security proof"
+    );
+    ensure!(
+        !retained_fo_content
+            || optional_leaf
+                .as_ref()
+                .is_some_and(|leaf| leaf.functional_option_lifecycle),
+        "retained FunctionalOption Content has no complete inverse-cache proof"
     );
     let role_lifecycle = optional_leaf
         .as_ref()
@@ -1163,9 +1174,10 @@ fn bind_with_registration(
     let cache_preimages = proof
         .common_form_caches
         .into_iter()
+        .chain(proof.functional_option_cache)
         .map(|row| {
             let before = logical_stored_row("Params", &source.params, &row.name)?
-                .context("root Form cache preimage absent")?;
+                .context("root leaf cache preimage absent")?;
             Ok((before, row))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -2912,6 +2924,26 @@ mod tests {
         changed_property: bool,
         exchange: Option<bool>,
     ) -> (BTreeMap<String, Vec<u8>>, String, String) {
+        resource_stage_with_option(
+            profile,
+            leaf,
+            member,
+            body,
+            changed_property,
+            exchange,
+            None,
+        )
+    }
+
+    fn resource_stage_with_option(
+        profile: BootstrapProfile,
+        leaf: FixtureLeaf,
+        member: bool,
+        body: bool,
+        changed_property: bool,
+        exchange: Option<bool>,
+        option_content: Option<(&str, bool)>,
+    ) -> (BTreeMap<String, Vec<u8>>, String, String) {
         use ibcmd_metadata_model::metadata_model::root;
         assert!(!body || member);
         let (runtime, dialect, empty) = match profile {
@@ -2987,12 +3019,17 @@ mod tests {
         } else {
             ""
         };
+        let option_members = if option_content.is_some() {
+            "<Constant>CovFlag</Constant><FunctionalOption>CovTemplate_FO</FunctionalOption><FunctionalOption>CovPrivilegedGetMode_false_FO</FunctionalOption>"
+        } else {
+            ""
+        };
         let root_xml = fs::read_to_string(scaffold.join("Configuration.xml"))
             .unwrap()
             .replace(
                 "</ChildObjects>",
                 &format!(
-                    "<Catalog>CovTemplate</Catalog>{exchange_member}{membership}</ChildObjects>"
+                    "<Catalog>CovTemplate</Catalog>{exchange_member}{membership}{option_members}</ChildObjects>"
                 ),
             );
         let mut files = vec![
@@ -3011,6 +3048,42 @@ mod tests {
         ];
         if member {
             files.push((anchor.join(descriptor), Arc::new(xml)));
+        }
+        if let Some((content, change_privileged)) = option_content {
+            assert!(matches!(leaf, FixtureLeaf::Form));
+            let constant = "Constants/CovFlag.xml";
+            files.push((
+                anchor.join(constant),
+                Arc::new(fs::read(public.join(constant)).unwrap()),
+            ));
+            let path = "FunctionalOptions/CovTemplate_FO.xml";
+            let xml = fs::read_to_string(public.join(path)).unwrap();
+            assert_eq!(xml.matches("<Content/>").count(), 1);
+            let mut xml = xml.replace("<Content/>", &format!("<Content>{content}</Content>"));
+            if change_privileged {
+                assert_eq!(
+                    xml.matches("<PrivilegedGetMode>true</PrivilegedGetMode>")
+                        .count(),
+                    1
+                );
+                xml = xml.replace(
+                    "<PrivilegedGetMode>true</PrivilegedGetMode>",
+                    "<PrivilegedGetMode>false</PrivilegedGetMode>",
+                );
+            }
+            files.push((anchor.join(path), Arc::new(xml.into_bytes())));
+            // A second option owns the same visible targets. Recomputing
+            // only the selected option would discard its current entries.
+            let path = "FunctionalOptions/CovPrivilegedGetMode_false_FO.xml";
+            let xml = fs::read_to_string(public.join(path)).unwrap();
+            let content = if member {
+                "<xr:Object>Catalog.CovTemplate</xr:Object><xr:Object>CommonForm.CovFormType_Managed</xr:Object>"
+            } else {
+                "<xr:Object>Catalog.CovTemplate</xr:Object>"
+            };
+            assert_eq!(xml.matches("<Content/>").count(), 1);
+            let xml = xml.replace("<Content/>", &format!("<Content>{content}</Content>"));
+            files.push((anchor.join(path), Arc::new(xml.into_bytes())));
         }
         if let Some(distributed) = exchange {
             let path = "ExchangePlans/CovTemplate.xml";
@@ -3115,6 +3188,182 @@ mod tests {
     #[test]
     fn common_form_lifecycle_binds_sql_and_shared_postgres_publication() {
         resource_lifecycle_binds_sql_and_shared_postgres_publication(FixtureLeaf::Form);
+    }
+
+    #[test]
+    fn retained_functional_option_content_binds_exact_inverse_cache_and_form_removal() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        use ibcmd_restructure::service_cache::CACHE_CF8B5E0F;
+        let base = "<xr:Object>Configuration</xr:Object><xr:Object>Catalog.CovTemplate</xr:Object>";
+        let with_form = format!("{base}<xr:Object>CommonForm.CovFormType_Managed</xr:Object>");
+        let cache = |source: &ConfigurationSnapshot| {
+            logical_stored_row("Params", &source.params, CACHE_CF8B5E0F)
+                .unwrap()
+                .unwrap()
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let stage = |member, content, change_privileged| {
+                resource_stage_with_option(
+                    profile,
+                    FixtureLeaf::Form,
+                    member,
+                    member,
+                    false,
+                    None,
+                    Some((content, change_privileged)),
+                )
+                .0
+            };
+            let catalog_only = "<xr:Object>Catalog.CovTemplate</xr:Object>";
+            for (from, to, before_content, after_content, visible_change) in [
+                (true, true, base, with_form.as_str(), true),
+                (true, true, with_form.as_str(), base, true),
+                (true, false, with_form.as_str(), base, true),
+                (false, true, base, with_form.as_str(), true),
+                (true, true, catalog_only, base, false),
+                (true, true, base, catalog_only, false),
+            ] {
+                let before = stage(from, before_content, false);
+                let after = stage(to, after_content, false);
+                let expected = first_packed(profile, after.clone());
+                let (mut source, added, removed) = transition_packed(profile, before, after);
+                let pending = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = pending
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let meta = meta(row);
+                        (meta.key(), meta)
+                    })
+                    .collect();
+                assert!(
+                    candidate(&SelectedSnapshot(&source), "synthetic", &pending, &active).unwrap(),
+                    "{profile:?} {from}->{to}: retained FO scope was not selected, checker reasons {:?}",
+                    check_change(&source, profile).unwrap().reasons
+                );
+                let proof = bind(&source, profile, &pending, &active)
+                    .unwrap_or_else(|error| panic!("{profile:?} {from}->{to}: {error:#}"))
+                    .expect("retained FO Content proof");
+                assert_eq!(proof.added_rows, added);
+                assert_eq!(
+                    proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
+                    removed
+                );
+                let prior = cache(&source);
+                let next = cache(&expected);
+                assert_eq!(
+                    inflate_complete_row(&prior).unwrap() != inflate_complete_row(&next).unwrap(),
+                    visible_change
+                );
+                let projected = proof
+                    .cache_rows_for_epoch(&source.params)
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.name == CACHE_CF8B5E0F);
+                assert_eq!(projected.is_some(), visible_change);
+                let projected = projected.map_or_else(|| prior.clone(), |row| row.bytes);
+                assert_eq!(
+                    inflate_complete_row(&projected).unwrap(),
+                    inflate_complete_row(&next).unwrap()
+                );
+                let mut bad = source.clone();
+                let row = bad
+                    .params
+                    .iter_mut()
+                    .find(|row| row.name == CACHE_CF8B5E0F)
+                    .unwrap();
+                row.bytes = deflate(b"{0,\r\n{0}\r\n}").unwrap();
+                row.data_size = row.bytes.len() as u64;
+                assert!(bind(&bad, profile, &pending, &active).is_err());
+                if visible_change {
+                    assert!(proof.cache_rows_for_epoch(&bad.params).is_err());
+                }
+                let mut stale = pending.clone();
+                stale[0].sha256.clear();
+                assert!(bind(&source, profile, &stale, &active).is_err());
+
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic locked retained functional option Content".to_owned();
+                let context =
+                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                let facts = StructuralFacts::verified(
+                    &source,
+                    binding,
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context = context.with_structural_facts(&source, facts).unwrap();
+                let plan = plan_change(&source, &context, &stamp).unwrap();
+                assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
+                assert_eq!(plan.output().published_schema, source.published_schema);
+                assert_eq!(plan.output().schema_storage, source.schema_storage);
+                assert_eq!(cache(plan.output()), projected);
+            }
+
+            let runtime = match profile {
+                BootstrapProfile::Platform83 => "8.3.27.2214",
+                BootstrapProfile::Platform85 => "8.5.1.1529",
+            };
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/fixtures/1c-fixtures/coverage/{runtime}/combined/native/FunctionalOptions/CovTemplate_FO.xml"));
+            let fo =
+                ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&fs::read(path).unwrap())
+                    .unwrap()
+                    .uuid;
+            let mut stale_target = stage(false, base, false);
+            let prior = stage(true, with_form.as_str(), false);
+            stale_target.insert(fo.clone(), prior[&fo].clone());
+            let duplicate = format!("{base}<xr:Object>Catalog.CovTemplate</xr:Object>");
+            for (before, after) in [
+                (prior, stale_target),
+                (stage(true, base, false), stage(true, &duplicate, false)),
+                (
+                    stage(true, base, false),
+                    stage(true, with_form.as_str(), true),
+                ),
+            ] {
+                let (source, _, _) = transition_packed(profile, before, after);
+                let pending = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = pending
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let meta = meta(row);
+                        (meta.key(), meta)
+                    })
+                    .collect();
+                assert!(
+                    bind(&source, profile, &pending, &active).is_err(),
+                    "unbound/duplicate/non-Content FO edit admitted"
+                );
+            }
+        }
     }
 
     fn with_changed_dbnames(

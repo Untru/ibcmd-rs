@@ -6,6 +6,17 @@
 //! supplemented with owned members and the configuration root. These are
 //! metadata registry class identities, not application-object identities.
 
+/// Stored FunctionalOption descriptor envelope from the shared XML writer
+/// and reader: `{1,{2,<header>,<Location>,<Content>,<PrivilegedGetMode>},0}`.
+/// Keep Content-only replacement separate from other metadata properties.
+pub struct DescriptorLayout;
+
+impl DescriptorLayout {
+    pub const PAYLOAD_SLOT: usize = 1;
+    pub const CONTENT_SLOT: usize = 3;
+    pub const CONTENT_PATH: &'static [usize] = &[Self::PAYLOAD_SLOT, Self::CONTENT_SLOT];
+}
+
 const VISIBLE: &[&str] = &[
     "0195e80c-b157-11d4-9435-004095e12fc7", // Constant
     "061d872a-5787-460e-95ac-ed74ea3a3e84", // Document

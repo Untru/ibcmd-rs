@@ -73,6 +73,9 @@ pub enum RootLeafService {
     RoleSecurity {
         has_body: bool,
     },
+    /// A retained FunctionalOption owns a distinct inverse cache, even
+    /// when its exact descriptor comparison is storage-structure neutral.
+    FunctionalOptionContent,
     WebSocketRuntime {
         predefined: bool,
     },
@@ -197,6 +200,13 @@ pub struct ExistingRootRegistryProjection {
     /// bound to the active root cohort. Empty for a first member addition.
     pub scheduled_jobs: Vec<super::scheduled_jobs::Job>,
     common_form_caches: Option<CommonFormCacheTransition>,
+    functional_option_cache: Option<FunctionalOptionCacheTransition>,
+}
+
+#[derive(Debug)]
+struct FunctionalOptionCacheTransition {
+    before: Vec<u8>,
+    after: Vec<u8>,
 }
 
 fn uuid_atoms(tree: &Brace) -> Vec<uuid::Uuid> {
@@ -289,6 +299,29 @@ impl ExistingRootRegistryProjection {
         self.common_form_caches
             .as_ref()
             .map_or_else(|| Ok(Vec::new()), |plan| plan.plan(help_props, synonyms))
+    }
+
+    pub fn has_functional_option_cache_transition(&self) -> bool {
+        self.functional_option_cache.is_some()
+    }
+
+    /// Prove the complete pre-existing inverse map before selecting its
+    /// replacement. Retain the original stored stream when unchanged.
+    pub fn plan_functional_option_cache(&self, active: &[u8]) -> Result<Option<ServiceRow>> {
+        let Some(transition) = &self.functional_option_cache else {
+            return Ok(None);
+        };
+        ensure!(
+            inflate_complete_row(active)? == transition.before,
+            "active FunctionalOption inverse cache differs from its complete registry/descriptor graph"
+        );
+        if transition.before == transition.after {
+            return Ok(None);
+        }
+        Ok(Some(ServiceRow {
+            name: ibcmd_restructure::service_cache::CACHE_CF8B5E0F.to_owned(),
+            bytes: deflate(&transition.after)?,
+        }))
     }
 }
 
@@ -470,6 +503,7 @@ fn supported_root_leaf_kind(kind: &str) -> bool {
         || optional_root_leaf_body_suffix(kind).is_some()
         || kind == COMMON_FORM_KIND
         || kind == super::scheduled_jobs::KIND
+        || kind == super::functional_options::KIND
 }
 
 fn verify_leaf(
@@ -639,6 +673,9 @@ fn verify_leaf(
                     &graph.compiler,
                 )?),
             }
+        } else if kind == super::functional_options::KIND {
+            super::functional_options::decode(xml, &header, &graph.compiler)?;
+            RootLeafService::FunctionalOptionContent
         } else {
             RootLeafService::RegistryOnly
         }
@@ -660,6 +697,70 @@ fn verify_leaf(
             service,
         },
     ))
+}
+
+/// Bind all declared options and all referenced target identities through
+/// the complete closed descriptor graph and actual registry preorder. A
+/// removed target cannot vanish silently behind an unchanged option row.
+fn functional_option_cache_from_graph(
+    graph: &Graph,
+    stored: &BTreeMap<String, &Vec<u8>>,
+    versions: &ConfigurationVersions,
+    members: &[RootMember],
+    roles: &BTreeMap<String, bool>,
+    registry: &[u8],
+) -> Result<Vec<u8>> {
+    let registry = si::parse(registry)?;
+    let classes = registry
+        .records
+        .iter()
+        .enumerate()
+        .map(|(position, record)| {
+            Ok((
+                uuid::Uuid::parse_str(&record.uuid)?,
+                (
+                    registry
+                        .classes
+                        .get(record.kind)
+                        .context("FunctionalOption registry class missing")?
+                        .as_str(),
+                    position,
+                ),
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    ensure!(
+        classes.len() == registry.records.len(),
+        "duplicate FunctionalOption registry identity"
+    );
+    let mut options = Vec::new();
+    for member in members
+        .iter()
+        .filter(|member| kind_of_class(&member.class) == Some(super::functional_options::KIND))
+    {
+        let (_, change) = verify_leaf(graph, stored, versions, member, roles)?;
+        ensure!(
+            change.service == RootLeafService::FunctionalOptionContent,
+            "FunctionalOption route mismatch"
+        );
+        let (_, xml) = graph.descriptor(&member.uuid)?;
+        let document = MetadataXml::parse(xml)?;
+        let object = document.object()?;
+        let header = Header::from_properties(
+            object
+                .attr("uuid")
+                .context("FunctionalOption UUID missing")?,
+            object
+                .child("Properties")
+                .context("FunctionalOption properties absent")?,
+        );
+        options.push(super::functional_options::decode(
+            xml,
+            &header,
+            &graph.compiler,
+        )?);
+    }
+    super::functional_options::content_cache(&options, &classes)
 }
 
 fn hidden_identity_alias(graph: &Graph, selected: &BTreeSet<&str>) -> Result<()> {
@@ -830,6 +931,10 @@ pub fn project_existing_root_registry(
         .iter()
         .filter(|member| removed.contains(member.uuid.as_str()))
     {
+        ensure!(
+            kind_of_class(&member.class) != Some(super::functional_options::KIND),
+            "FunctionalOption membership removal requires its own store/cache transition"
+        );
         owner_absent(&new_stored, &new_versions, &member.uuid)?;
         let (leaf, change) =
             verify_leaf(&previous, &old_stored, &old_versions, member, &old_roles)?;
@@ -857,6 +962,10 @@ pub fn project_existing_root_registry(
         .iter()
         .filter(|member| added.contains(member.uuid.as_str()))
     {
+        ensure!(
+            kind_of_class(&member.class) != Some(super::functional_options::KIND),
+            "FunctionalOption membership addition requires its own store/cache transition"
+        );
         owner_absent(&old_stored, &old_versions, &member.uuid)?;
         let (leaf, change) =
             verify_leaf(&effective, &new_stored, &new_versions, member, &new_roles)?;
@@ -882,6 +991,19 @@ pub fn project_existing_root_registry(
         } else {
             false
         };
+        if old_change.kind == super::functional_options::KIND {
+            let stored_tree = |inventory: &BTreeMap<String, &Vec<u8>>| -> Result<_> {
+                parse_row_strict(&inflate_complete_row(inventory[&member.uuid])?)
+            };
+            ensure!(
+                descriptor_changed && !body_changed,
+                "FunctionalOption must change its retained Content descriptor only"
+            );
+            super::functional_options::require_content_only(
+                &stored_tree(&old_stored)?,
+                &stored_tree(&new_stored)?,
+            )?;
+        }
         if old_change.kind == super::scheduled_jobs::KIND {
             let stored_tree = |inventory: &BTreeMap<String, &Vec<u8>>| -> Result<_> {
                 parse_row_strict(&inflate_complete_row(inventory[&member.uuid])?)
@@ -947,6 +1069,36 @@ pub fn project_existing_root_registry(
             after: CommonFormCacheGraph::bind(&effective, &result)?,
             changed: changed_forms,
         })
+    };
+    let functional_option_changed = modifications
+        .iter()
+        .any(|change| change.before.kind == super::functional_options::KIND);
+    let has_functional_options = before
+        .iter()
+        .any(|member| kind_of_class(&member.class) == Some(super::functional_options::KIND));
+    let functional_option_cache = if functional_option_changed
+        || (has_functional_options && (!added.is_empty() || !removed.is_empty()))
+    {
+        Some(FunctionalOptionCacheTransition {
+            before: functional_option_cache_from_graph(
+                &previous,
+                &old_stored,
+                &old_versions,
+                &before,
+                &old_roles,
+                &registry,
+            )?,
+            after: functional_option_cache_from_graph(
+                &effective,
+                &new_stored,
+                &new_versions,
+                &after,
+                &new_roles,
+                &result,
+            )?,
+        })
+    } else {
+        None
     };
     let bytes = if result == registry {
         input.registry.to_vec()
@@ -1023,6 +1175,7 @@ pub fn project_existing_root_registry(
             &old_stored,
         )?,
         common_form_caches,
+        functional_option_cache,
         default_roles: {
             let before = configuration_default_role_ids(&previous.root)?;
             let after = configuration_default_role_ids(&effective.root)?;

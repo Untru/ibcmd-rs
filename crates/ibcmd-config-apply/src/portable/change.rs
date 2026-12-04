@@ -142,11 +142,14 @@ pub fn plan_change(
     );
     let retained_form_body = super::root_registry::retained_common_form_body_hint(source)?;
     let retained_rights_body = super::root_registry::retained_role_body_hint(source)?;
+    let retained_fo_content =
+        super::root_registry::retained_functional_option_content_hint(source)?;
     let optional_leaf = if !retained_jobs
         && lifecycle.is_none()
         && !changed_templates
         && (retained_form_body
             || retained_rights_body
+            || retained_fo_content
             || display.is_none()
             || verdict.stats.added_files != 0
             || verdict.stats.removed_files != 0)
@@ -165,6 +168,13 @@ pub fn plan_change(
                 .as_ref()
                 .is_some_and(|leaf| leaf.role_lifecycle),
         "retained Role Rights body has no complete registry/security proof"
+    );
+    ensure!(
+        !retained_fo_content
+            || optional_leaf
+                .as_ref()
+                .is_some_and(|leaf| leaf.functional_option_lifecycle),
+        "retained FunctionalOption Content has no complete inverse-cache proof"
     );
     let role_lifecycle = optional_leaf
         .as_ref()
@@ -491,7 +501,10 @@ pub fn plan_change(
             proof.source_fingerprint() == context.source,
             "root leaf proof is stale"
         );
-        for service in std::iter::once(&proof.registry.registry).chain(&proof.common_form_caches) {
+        for service in std::iter::once(&proof.registry.registry)
+            .chain(&proof.common_form_caches)
+            .chain(proof.functional_option_cache.iter())
+        {
             if params.stored(&service.name).as_ref() != Some(&service.bytes) {
                 super::structural::replace(
                     &mut output.params,

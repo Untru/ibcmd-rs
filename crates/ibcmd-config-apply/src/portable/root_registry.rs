@@ -9,7 +9,7 @@ use ibcmd_module_blob::DeletedEntryKind;
 use ibcmd_restructure::names::EXCHANGE_NODE_KIND;
 use ibcmd_restructure::service_cache::{
     COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
-    CONFIGURATION_KIND, EXCHANGE_PLAN_KIND, configuration_rows as rows,
+    CONFIGURATION_KIND, EXCHANGE_PLAN_KIND, FUNCTIONAL_OPTION_KIND, configuration_rows as rows,
     rows::{HELP_PROPS, REGISTRY, SYNONYMS},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
@@ -26,6 +26,7 @@ pub struct RootRegistryStageProjection {
     source_fingerprint: [u8; 32],
     pub registry: ExistingRootRegistryProjection,
     pub common_form_caches: Vec<ServiceRow>,
+    pub functional_option_cache: Option<ServiceRow>,
     pub added_rows: BTreeSet<String>,
     pub removed_rows: BTreeSet<String>,
     pub palette_version_changed: bool,
@@ -632,6 +633,38 @@ pub(crate) struct OptionalLeafLifecycle {
     pub(crate) proof: RootRegistryStageProjection,
     pub(crate) role_lifecycle: bool,
     pub(crate) resource_lifecycle: bool,
+    pub(crate) functional_option_lifecycle: bool,
+}
+
+/// Source-bound routing only: a retained FunctionalOption Content row can
+/// change even though the generic checker regards its family as harmless.
+pub(crate) fn retained_functional_option_content_hint(
+    source: &ConfigurationSnapshot,
+) -> Result<bool> {
+    let old = Rows::new(&source.active);
+    let pending = Rows::new(&source.staged);
+    let facts = super::help_props::configuration_facts(&old)?;
+    for identity in facts
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == FUNCTIONAL_OPTION_KIND)
+        .flat_map(|(_, ids)| ids)
+    {
+        if pending.contains(identity) {
+            let prior = old
+                .complete_content(identity)?
+                .context("active FunctionalOption descriptor absent")?;
+            let next = pending
+                .complete_content(identity)?
+                .context("staged FunctionalOption descriptor absent")?;
+            if ibcmd_restructure_engine::restructure::bootstrap::functional_option_content_changed(
+                &prior, &next,
+            )? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
@@ -754,7 +787,8 @@ pub(crate) fn admit_optional_leaf_lifecycle(
     }
     let role_hint = role_lifecycle_hint(source)?;
     let resource_hint = resource_lifecycle_hint(source)?;
-    if !(role_hint || resource_hint) {
+    let functional_option_hint = retained_functional_option_content_hint(source)?;
+    if !(role_hint || resource_hint || functional_option_hint) {
         return Ok(None);
     }
     let proof = project_root_registry_stage(source, profile)?;
@@ -778,6 +812,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
     let mut projected = BTreeMap::new();
     let mut role_change = proof.registry.default_roles.is_some();
     let mut resource_change = false;
+    let mut functional_option_change = false;
     for (changes, op, rows) in [
         (&proof.registry.added, ObjectOp::Added, &mut expected_added),
         (
@@ -824,6 +859,19 @@ pub(crate) fn admit_optional_leaf_lifecycle(
                 change.before == change.after && change.descriptor_changed && !change.body_changed,
                 "optional root leaf lifecycle mixes a distinct leaf transition"
             ),
+            (
+                RootLeafService::FunctionalOptionContent,
+                RootLeafService::FunctionalOptionContent,
+            ) => {
+                ensure!(
+                    change.before == change.after
+                        && change.descriptor_changed
+                        && !change.body_changed
+                        && change.before_name == change.after_name,
+                    "retained FunctionalOption changed a non-Content identity or body"
+                );
+                functional_option_change = true;
+            }
             (RootLeafService::RoleSecurity { .. }, RootLeafService::RoleSecurity { .. })
             | (RootLeafService::StyleResource { .. }, RootLeafService::StyleResource { .. })
             | (
@@ -901,8 +949,11 @@ pub(crate) fn admit_optional_leaf_lifecycle(
         }
     }
     ensure!(
-        (role_change || resource_change)
+        (role_change || resource_change || functional_option_change)
             && (!role_change || role_hint)
+            && (!functional_option_change
+                || (functional_option_hint
+                    && proof.registry.has_functional_option_cache_transition()))
             && proof.added_rows == expected_added
             && proof.removed_rows == expected_removed,
         "optional root leaf lifecycle does not bind its complete physical delta or locked security scope"
@@ -964,6 +1015,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
         proof,
         role_lifecycle: role_change,
         resource_lifecycle: resource_change,
+        functional_option_lifecycle: functional_option_change,
     }))
 }
 
@@ -1234,6 +1286,15 @@ pub fn project_root_registry_stage(
     } else {
         Vec::new()
     };
+    let functional_option_cache = if registry.has_functional_option_cache_transition() {
+        registry.plan_functional_option_cache(
+            &params
+                .stored(ibcmd_restructure::service_cache::CACHE_CF8B5E0F)
+                .context("active FunctionalOption inverse cache missing")?,
+        )?
+    } else {
+        None
+    };
     let palette_version_changed = {
         use ibcmd_metadata_model::metadata_model::root::project_palette_version;
         use ibcmd_restructure::{
@@ -1330,6 +1391,7 @@ pub fn project_root_registry_stage(
         source_fingerprint: source.fingerprint()?,
         registry,
         common_form_caches,
+        functional_option_cache,
         added_rows,
         removed_rows,
         palette_version_changed,
