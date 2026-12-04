@@ -76,6 +76,11 @@ pub enum RootLeafService {
     WebSocketRuntime {
         predefined: bool,
     },
+    /// A retained-only ScheduledJob edit has a separate physical instance
+    /// census and transition obligation; it is never registry-only.
+    ScheduledJobRuntime {
+        defaults: Box<super::scheduled_jobs::Job>,
+    },
 }
 
 impl RootLeafService {
@@ -183,6 +188,9 @@ pub struct ExistingRootRegistryProjection {
     /// separate configuration registration transition. Bind this census
     /// to physical DBNames and backend table facts before publication.
     pub registration_free_node_ids: Option<BTreeSet<String>>,
+    /// Every retained ScheduledJob definition, bound to the active root
+    /// cohort. Empty unless the selected edit is a retained job transition.
+    pub scheduled_jobs: Vec<super::scheduled_jobs::Job>,
     common_form_caches: Option<CommonFormCacheTransition>,
 }
 
@@ -380,6 +388,7 @@ fn supported_root_leaf_kind(kind: &str) -> bool {
     super::registry_only::admitted(kind)
         || optional_root_leaf_body_suffix(kind).is_some()
         || kind == COMMON_FORM_KIND
+        || kind == super::scheduled_jobs::KIND
 }
 
 fn verify_leaf(
@@ -540,6 +549,15 @@ fn verify_leaf(
             RootLeafService::WebSocketRuntime {
                 predefined: WebSocketClient::from_brace(&tree)?.predefined,
             }
+        } else if kind == super::scheduled_jobs::KIND {
+            RootLeafService::ScheduledJobRuntime {
+                defaults: Box::new(super::scheduled_jobs::decode(
+                    &tree,
+                    xml,
+                    &header,
+                    &graph.compiler,
+                )?),
+            }
         } else {
             RootLeafService::RegistryOnly
         }
@@ -626,6 +644,17 @@ pub fn project_existing_root_registry(
         .iter()
         .map(|member| (member.uuid.as_str(), member))
         .collect::<BTreeMap<_, _>>();
+    // Membership is a different schema lifecycle and remains unadmitted.
+    ensure!(
+        added
+            .iter()
+            .all(|id| kind_of_class(&after_members[id].class) != Some(super::scheduled_jobs::KIND))
+            && removed
+                .iter()
+                .all(|id| kind_of_class(&before_members[id].class)
+                    != Some(super::scheduled_jobs::KIND)),
+        "ScheduledJob membership requires a separate structural transition"
+    );
     let mut modified = BTreeSet::new();
     // Root leaves with independently verified descriptor/body changes may
     // retain their identity. All other changed rows still require another
@@ -783,6 +812,15 @@ pub fn project_existing_root_registry(
         } else {
             false
         };
+        if old_change.kind == super::scheduled_jobs::KIND {
+            let stored_tree = |inventory: &BTreeMap<String, &Vec<u8>>| -> Result<_> {
+                parse_row_strict(&inflate_complete_row(inventory[&member.uuid])?)
+            };
+            super::scheduled_jobs::require_retained_defaults_only(
+                &stored_tree(&old_stored)?,
+                &stored_tree(&new_stored)?,
+            )?;
+        }
         ensure!(
             descriptor_changed || body_changed,
             "retained root leaf change has no verified descriptor or body delta"
@@ -845,6 +883,55 @@ pub fn project_existing_root_registry(
     } else {
         deflate(&result)?
     };
+    let mut scheduled_jobs = Vec::new();
+    if modifications
+        .iter()
+        .any(|change| change.before.kind == super::scheduled_jobs::KIND)
+    {
+        ensure!(
+            modifications
+                .iter()
+                .all(|change| change.before.kind == super::scheduled_jobs::KIND)
+                && changes.is_empty()
+                && removals.is_empty()
+                && configuration_nonmembership_unchanged(&previous.root, &effective.root)?,
+            "retained ScheduledJob edit mixes another configuration lifecycle"
+        );
+        let cohort = before
+            .iter()
+            .filter(|member| kind_of_class(&member.class) == Some(super::scheduled_jobs::KIND))
+            .collect::<Vec<_>>();
+        let identities = cohort
+            .iter()
+            .map(|member| member.uuid.as_str())
+            .collect::<BTreeSet<_>>();
+        hidden_identity_alias(&previous, &identities)?;
+        hidden_identity_alias(&effective, &identities)?;
+        for member in cohort {
+            let (leaf, change) =
+                verify_leaf(&previous, &old_stored, &old_versions, member, &old_roles)?;
+            let index = main
+                .index_of(&member.uuid)
+                .context("retained ScheduledJob missing from active registry")?;
+            let record = &main.records[index];
+            let expected = NewRecord {
+                uuid: member.uuid.clone(),
+                parent: previous.facts.uuid.clone(),
+                kind: record.kind,
+                name: leaf.name,
+                synonyms: leaf.synonyms,
+                flags: leaf.flags,
+            };
+            ensure!(
+                &registry[record.start..record.end] == expected.render(main.eol).as_bytes(),
+                "retained ScheduledJob registry record differs from its verified descriptor"
+            );
+            let RootLeafService::ScheduledJobRuntime { defaults } = change.service else {
+                anyhow::bail!("missing retained ScheduledJob defaults");
+            };
+            scheduled_jobs.push(*defaults);
+        }
+    }
     Ok(ExistingRootRegistryProjection {
         registry: ServiceRow {
             name: REGISTRY_ROW.to_owned(),
@@ -853,6 +940,7 @@ pub fn project_existing_root_registry(
         added: changes,
         removed: removals,
         modified: modifications,
+        scheduled_jobs,
         registration_free_node_ids: super::exchange_plans::registration_free_nodes(
             &previous,
             &old_stored,

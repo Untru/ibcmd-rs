@@ -21,8 +21,8 @@ use crate::restructure::names::DbNames;
 pub(super) const KIND: &str = SCHEDULED_JOB_KIND;
 pub(super) const TABLE_KIND: &str = JobLayout::TABLE_KIND;
 
-#[derive(Debug)]
-pub(super) struct Job {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
     pub uuid: String,
     predefined: bool,
     description: String,
@@ -99,7 +99,13 @@ fn activation() -> Result<Vec<u8>> {
 }
 
 impl Job {
-    fn records(
+    pub fn predefined(&self) -> bool {
+        self.predefined
+    }
+
+    /// Allocated identity and default instance are both bound by the
+    /// caller's retained relation proof, not inferred from runtime values.
+    pub fn records(
         &self,
         definition: &PhysicalTable,
         generation: Uuid,
@@ -140,6 +146,37 @@ impl Job {
         ];
         Ok(Some(InitialTableRows::new(definition, vec![row])?))
     }
+}
+
+/// The caller has independently reconstructed both complete descriptors.
+/// Match every remaining stored field exactly after projecting only the
+/// measured mutable defaults; decoded XML equality alone is insufficient.
+pub(super) fn require_retained_defaults_only(before: &Brace, after: &Brace) -> Result<()> {
+    use ibcmd_restructure::scheduled_jobs::DescriptorLayout as L;
+    let mut effective = after.clone();
+    let old_fields = before
+        .as_list()
+        .and_then(|items| items.get(L::PAYLOAD))
+        .and_then(Brace::as_list)
+        .context("active ScheduledJob payload absent")?;
+    let new_fields = effective
+        .as_list_mut()
+        .and_then(|items| items.get_mut(L::PAYLOAD))
+        .and_then(Brace::as_list_mut)
+        .context("effective ScheduledJob payload absent")?;
+    for slot in L::MUTABLE_DEFAULTS {
+        *new_fields
+            .get_mut(*slot)
+            .context("effective ScheduledJob default absent")? = old_fields
+            .get(*slot)
+            .context("active ScheduledJob default absent")?
+            .clone();
+    }
+    ensure!(
+        &effective == before,
+        "retained ScheduledJob changes a field outside the measured defaults"
+    );
+    Ok(())
 }
 
 pub(super) fn append_tables(

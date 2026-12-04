@@ -296,6 +296,7 @@ pub struct ScriptInputs {
     /// the bound descriptor planner, under the transaction's table locks.
     pub params_marker_guard_sql: String,
     pub(crate) help_services_guard_sql: String,
+    pub(crate) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
     pub(crate) help_service_rewrites: Vec<LogicalServiceRewrite>,
     /// Complete, typed Params SI aliases bound by the Help fold proof.
     pub(crate) help_fold_aliases: Vec<String>,
@@ -439,6 +440,17 @@ fn assert_fingerprint(
 /// The whole apply as one T-SQL batch: one transaction that either leaves the
 /// database exactly as it was or moves every staged row into `Config`.
 pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
+    ensure!(
+        input.scheduled_jobs.is_none()
+            || (input.identical_generation.is_none()
+                && input.generations.is_empty()
+                && !input.reset_change_registrations
+                && input.structure_sql.is_none()
+                && input.removed_rows.is_empty()
+                && input.dropped_rows.is_empty()
+                && !input.help_services_guard_sql.is_empty()),
+        "retained ScheduledJob runtime SQL requires the complete ordinary exclusive publication scope"
+    );
     if let Some(proof) = &input.identical_generation {
         proof.require_script(input)?;
     }
@@ -612,6 +624,9 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
     // publication, marker cleanup, or ConfigSave consumption (including no-op).
     sql.push_str(&input.params_marker_guard_sql);
     sql.push_str(&input.help_services_guard_sql);
+    if let Some(runtime) = &input.scheduled_jobs {
+        sql.push_str(&runtime.guard);
+    }
     if let Some(proof) = &input.identical_generation {
         sql.push_str(&proof.guard_sql()?);
     }
@@ -836,6 +851,11 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
         );
     }
 
+    // Runtime data changes join the same transaction, after ordinary
+    // configuration writes and before the stage is consumed.
+    if let Some(runtime) = &input.scheduled_jobs {
+        sql.push_str(&runtime.publish);
+    }
     // ConfigSave is consumed.
     writeln!(sql, "DELETE FROM dbo.ConfigSave;").unwrap();
     throw(
@@ -1412,6 +1432,7 @@ mod tests {
             clear_params_marker: true,
             params_marker_guard_sql: String::new(),
             help_services_guard_sql: String::new(),
+            scheduled_jobs: None,
             help_service_rewrites: Vec::new(),
             help_fold_aliases: Vec::new(),
             generations: Vec::new(),

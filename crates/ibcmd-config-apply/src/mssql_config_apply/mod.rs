@@ -41,6 +41,7 @@ pub mod registrations;
 pub mod removals;
 pub mod repair;
 mod same_generation;
+mod scheduled_jobs;
 pub mod si;
 pub mod sqlgen;
 pub mod synonyms;
@@ -2199,6 +2200,16 @@ pub fn plan_with_gate(
             "the pre-image of the rebuilt tables: the old tables are dropped inside the transaction, so a committed restructuring is taken back from a SQL Server backup (the recovery artifact keeps the Config rows and the cache rows only)".to_owned(),
         );
     }
+    if registry_leaf
+        .as_ref()
+        .and_then(|proof| proof.scheduled_jobs.as_ref())
+        .is_some_and(scheduled_jobs::BoundRuntime::changed)
+    {
+        if options.backup == BackupPolicy::None {
+            report.warnings.push("the stage changes a retained ScheduledJob runtime instance: a real run needs --recovery-backup (recommended) or --i-have-a-backup".to_owned());
+        }
+        report.not_written.push("a committed ScheduledJob runtime membership change is taken back from the coordinated SQL Server backup; the immutable recovery journal records complete before/after job rows".to_owned());
+    }
     if help.guard.is_empty() {
         report.not_written.push(
             "the complete Params .si service epoch for this nonordinary transition".to_owned(),
@@ -2286,6 +2297,9 @@ pub fn plan_with_gate(
         clear_params_marker: marker_decision.clear,
         params_marker_guard_sql: marker_decision.guard_sql,
         help_services_guard_sql: help.guard,
+        scheduled_jobs: registry_leaf
+            .as_ref()
+            .and_then(|proof| proof.scheduled_jobs.clone()),
         help_service_rewrites: help.rewrites,
         help_fold_aliases: help.fold_aliases,
         generations: history.generations.clone(),
@@ -2382,7 +2396,12 @@ pub fn apply_with_gate(
     // nothing that stays).
     require_backup(
         &options.backup,
-        plan.report.structure.is_some(),
+        plan.report.structure.is_some()
+            || plan
+                .inputs
+                .as_ref()
+                .and_then(|input| input.scheduled_jobs.as_ref())
+                .is_some_and(scheduled_jobs::BoundRuntime::changed),
         !options.rehearse,
     )?;
     let mut backup = None;
@@ -2477,6 +2496,13 @@ pub fn apply_with_gate(
                 appended_existing_rows: &[],
             },
         )?;
+        if let Some(runtime) = plan
+            .inputs
+            .as_ref()
+            .and_then(|input| input.scheduled_jobs.as_ref())
+        {
+            runtime.write_journal(&dir)?;
+        }
     }
     plan.report.recovery_dir = Some(dir.clone());
     plan.report.timings.recovery_ms = ms(started);

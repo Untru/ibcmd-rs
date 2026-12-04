@@ -32,6 +32,7 @@ pub struct ChangeContext {
     node_relations: Option<super::NodeRelationCensus>,
     mobile_generation: Uuid,
     structural_facts: Option<super::StructuralFacts>,
+    scheduled_jobs: Option<super::scheduled_jobs::Census>,
 }
 
 impl ChangeContext {
@@ -51,6 +52,7 @@ impl ChangeContext {
             node_relations: None,
             mobile_generation: Uuid::new_v4(),
             structural_facts: None,
+            scheduled_jobs: None,
         })
     }
     pub(crate) fn with_name_allocation(mut self, name_allocation: NameAllocation) -> Self {
@@ -67,6 +69,13 @@ impl ChangeContext {
 
     pub(crate) fn with_node_relations(mut self, relations: super::NodeRelationCensus) -> Self {
         self.node_relations = Some(relations);
+        self
+    }
+    pub(crate) fn with_scheduled_jobs(
+        mut self,
+        census: Option<super::scheduled_jobs::Census>,
+    ) -> Self {
+        self.scheduled_jobs = census;
         self
     }
     pub(crate) fn with_structural_facts(
@@ -113,8 +122,15 @@ pub fn plan_change(
     let (mut verdict, lifecycle, changed_templates) =
         check_change_with_lifecycle(source, context.profile)?;
     let mut display = super::display::admit(source, &verdict)?;
+    let job_proof = super::scheduled_jobs::prove(source, context.profile, &verdict)?;
+    let retained_jobs = job_proof.is_some();
+    ensure!(
+        !retained_jobs || (lifecycle.is_none() && !changed_templates),
+        "ScheduledJob transition mixes an independent lifecycle"
+    );
     let retained_form_body = super::root_registry::retained_common_form_body_hint(source)?;
-    let optional_leaf = if lifecycle.is_none()
+    let optional_leaf = if !retained_jobs
+        && lifecycle.is_none()
         && !changed_templates
         && (retained_form_body
             || display.is_none()
@@ -135,7 +151,9 @@ pub fn plan_change(
     if optional_leaf.is_some() {
         display = None;
     }
-    let registry_leaf = if let Some(leaf) = optional_leaf {
+    let registry_leaf = if let Some(proof) = job_proof {
+        Some(proof)
+    } else if let Some(leaf) = optional_leaf {
         Some(leaf.proof)
     } else if display.is_none() && lifecycle.is_none() && !changed_templates {
         match super::root_registry::admit_retained_leaves(source, context.profile, &verdict)? {
@@ -237,6 +255,25 @@ pub fn plan_change(
             facts.require_retained_root_leaf_scope(source, &context.publication_binding)?;
         }
     }
+    let scheduled_jobs = if retained_jobs {
+        ensure!(
+            context.configuration_registration_absent == Some(true),
+            "ScheduledJob publication requires genuine absence of configuration-registration relations"
+        );
+        let proof = registry_leaf
+            .as_ref()
+            .context("ScheduledJob descriptor proof absent")?;
+        let transitions = context
+            .scheduled_jobs
+            .as_ref()
+            .context("ScheduledJob transition requires a complete locked runtime census")?
+            .plan(source, proof, staged.generation)?;
+        verdict.reasons.clear();
+        verdict.needs_restructuring = false;
+        transitions
+    } else {
+        Vec::new()
+    };
     let needs_structural = display.is_none()
         && registry_leaf.is_none()
         && owned_templates.is_none()
@@ -491,6 +528,7 @@ pub fn plan_change(
         context: Some(context.publication_binding.clone()),
         warnings,
         structural,
+        scheduled_jobs,
     })
 }
 
@@ -535,7 +573,7 @@ fn plan_stopped_help(
         existing_initial_rows:Vec::new(),preserved_platform_state:vec!["application and extension records"],
         generation,context:Some(context.publication_binding.clone()),
         warnings:vec!["typed owner Help generation publication uses the backend's exclusive storage lock; connected platform-session behavior is not claimed".into()],
-        structural:None,
+        structural:None,scheduled_jobs:Vec::new(),
     })
 }
 

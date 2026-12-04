@@ -103,6 +103,8 @@ struct Manifest {
     initial_rows: Option<Vec<InitialTableRows>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     existing_initial_rows: Option<Vec<InitialTableRows>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduled_jobs: Option<Vec<super::scheduled_jobs::Preimage>>,
     /// Clock and generation needed to replan the generated Node identities.
     /// Both are bound to the exact live configuration postimage at recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +117,7 @@ const RESIDENT_FORMAT: &str = "ibcmd-postgres-retained-recovery-v3";
 const SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v1";
 const NODE_SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v2";
 const CORE_SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v3";
+const SCHEDULED_JOBS_FORMAT: &str = "ibcmd-postgres-retained-jobs-recovery-v1";
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -248,6 +251,7 @@ pub(super) fn save(
     pack.file.sync_all()?;
     let seeded = !plan.initial_rows().is_empty();
     let core_seeded = !plan.existing_initial_rows().is_empty();
+    let scheduled_jobs = !plan.scheduled_job_transitions().is_empty();
     let preparation = super::repair::project_settled(source)?;
     let planning_source = super::repair::planning_source(source, &preparation);
     if let Some((_, pending)) = &preparation {
@@ -267,8 +271,21 @@ pub(super) fn save(
         structural.is_none() || populated.is_none(),
         "multiple PostgreSQL physical publication strategies"
     );
+    ensure!(
+        !scheduled_jobs
+            || (!planning_source.validate()?.is_first_application()
+                && structural.is_none()
+                && populated.is_none()
+                && !seeded
+                && !core_seeded
+                && preparation.is_none()
+                && plan.created_tables().is_empty()),
+        "retained ScheduledJob recovery cannot mix a separate physical publication strategy"
+    );
     let manifest = Manifest {
-        format: if populated.is_some() {
+        format: if scheduled_jobs {
+            SCHEDULED_JOBS_FORMAT
+        } else if populated.is_some() {
             RESIDENT_FORMAT
         } else if core_seeded {
             CORE_SEEDED_FIRST_FORMAT
@@ -305,6 +322,8 @@ pub(super) fn save(
         populated: populated.map(|plan| plan.recovery.clone()),
         initial_rows: seeded.then(|| plan.initial_rows().to_vec()),
         existing_initial_rows: core_seeded.then(|| plan.existing_initial_rows().to_vec()),
+        scheduled_jobs: scheduled_jobs
+            .then(|| super::scheduled_jobs::preimages(plan.scheduled_job_transitions())),
         node_seed_parameters,
     };
     // A recovery directory is complete only when this file exists and all
@@ -331,6 +350,7 @@ pub(super) struct Recovery {
     pub populated: Option<populated::Recovery>,
     pub initial_rows: Vec<InitialTableRows>,
     pub existing_initial_rows: Vec<InitialTableRows>,
+    pub scheduled_jobs: Vec<crate::portable::scheduled_jobs::Transition>,
     node_seed_parameters: Option<NodeSeedParameters>,
 }
 
@@ -404,6 +424,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let legacy = manifest.format == LEGACY_FIRST_FORMAT;
     let resident = manifest.format == RESIDENT_FORMAT;
     let core_seeded = manifest.format == CORE_SEEDED_FIRST_FORMAT;
+    let scheduled_jobs = manifest.format == SCHEDULED_JOBS_FORMAT;
     let node_seeded = manifest.format == NODE_SEEDED_FIRST_FORMAT || core_seeded;
     let seeded = if core_seeded {
         manifest.initial_rows.is_some()
@@ -411,7 +432,12 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         manifest.format == SEEDED_FIRST_FORMAT || node_seeded
     };
     ensure!(
-        legacy || resident || seeded || core_seeded || manifest.format == PUBLICATION_FORMAT,
+        legacy
+            || resident
+            || seeded
+            || core_seeded
+            || scheduled_jobs
+            || manifest.format == PUBLICATION_FORMAT,
         "unsupported PostgreSQL recovery format"
     );
     ensure!(
@@ -421,6 +447,10 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     ensure!(
         manifest.existing_initial_rows.is_some() == core_seeded,
         "existing core record proof does not match PostgreSQL recovery format"
+    );
+    ensure!(
+        manifest.scheduled_jobs.is_some() == scheduled_jobs,
+        "retained ScheduledJob preimages do not match PostgreSQL recovery format"
     );
     ensure!(
         manifest.node_seed_parameters.is_some() == node_seeded,
@@ -499,6 +529,29 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     }
     let initial_rows = manifest.initial_rows.unwrap_or_default();
     let existing_initial_rows = manifest.existing_initial_rows.unwrap_or_default();
+    let scheduled_jobs = if let Some(preimages) = manifest.scheduled_jobs {
+        let context = manifest
+            .physical_context
+            .as_ref()
+            .context("ScheduledJob recovery lacks its physical context")?;
+        ensure!(
+            !source_state.is_first_application()
+                && preparation.is_none()
+                && manifest.structural.is_none()
+                && manifest.populated.is_none()
+                && manifest.created.is_empty()
+                && source.published_schema == output_schema,
+            "ScheduledJob recovery mixes an unrelated physical transition"
+        );
+        super::scheduled_jobs::replan(
+            &source,
+            context.bootstrap_profile(),
+            context.inventory(),
+            &preimages,
+        )?
+    } else {
+        Vec::new()
+    };
     ensure!(
         (needs_node_parameters(&initial_rows) || core_seeded) == node_seeded,
         "Node seed rows differ from recovery version"
@@ -585,6 +638,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
                 })
                 .unwrap_or_default(),
         )
+        .chain(super::scheduled_jobs::changed_names(&scheduled_jobs))
         .collect::<std::collections::BTreeSet<_>>();
     ensure!(
         created_states.len() == expected.len()
@@ -607,6 +661,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         populated: manifest.populated,
         initial_rows,
         existing_initial_rows,
+        scheduled_jobs,
         node_seed_parameters: manifest.node_seed_parameters,
     })
 }

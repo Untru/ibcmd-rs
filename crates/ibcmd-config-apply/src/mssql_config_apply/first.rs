@@ -272,7 +272,7 @@ fn initial_value(sql: &mut String, value: &InitialValue, year_offset: i64) -> Re
     Ok(())
 }
 
-fn insert_initial_records(
+pub(super) fn insert_initial_records(
     sql: &mut String,
     group: &InitialTableRows,
     year_offset: i64,
@@ -314,7 +314,7 @@ fn insert_initial_records(
 
 /// Keep exact physical definitions and complete row postimages under the
 /// same transaction-held lock, including the empty legacy first plan.
-fn assert_initial_records(
+pub(super) fn assert_initial_records(
     sql: &mut String,
     table: &PhysicalTable,
     group: Option<&InitialTableRows>,

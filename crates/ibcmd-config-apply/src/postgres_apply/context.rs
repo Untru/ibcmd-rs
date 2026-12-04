@@ -86,6 +86,29 @@ impl PhysicalContext {
         self.profile.into()
     }
 
+    pub(super) fn inventory(&self) -> &BTreeSet<String> {
+        &self.inventory
+    }
+
+    pub(super) fn verify_job_definitions(
+        &self,
+        connection: &mut PgConnection,
+        transitions: &[crate::portable::scheduled_jobs::Transition],
+    ) -> Result<()> {
+        let names = super::scheduled_jobs::changed_names(transitions);
+        let before = self
+            .preserved
+            .iter()
+            .filter(|state| names.contains(&state.name))
+            .cloned()
+            .collect::<Vec<_>>();
+        ensure!(
+            before.len() == names.len(),
+            "missing original ScheduledJob physical definitions"
+        );
+        physical::verify_metadata(connection, &before)
+    }
+
     pub(super) fn read(
         connection: &mut PgConnection,
         profile: BootstrapProfile,
@@ -216,11 +239,14 @@ impl PhysicalContext {
             "existing PostgreSQL context has no main DBNames"
         );
         let mut work = false;
+        let mut has_jobs = false;
         for name in names {
             let bytes = logical_stored_row("Params", &source.params, &name)?
                 .context("context DBNames vanished")?;
-            work |= DbNames::parse_row(&bytes)?
-                .numbers_of("Node")
+            let names = DbNames::parse_row(&bytes)?;
+            work |= names.numbers_of("Node").next().is_some();
+            has_jobs |= names
+                .numbers_of(ibcmd_restructure::scheduled_jobs::JobLayout::TABLE_KIND)
                 .next()
                 .is_some();
         }
@@ -289,11 +315,17 @@ impl PhysicalContext {
             })?;
             facts = facts.with_role_security(census);
         }
+        let jobs = if has_jobs {
+            super::scheduled_jobs::read(connection, source, self.profile.into(), &self.inventory)?
+        } else {
+            None
+        };
         ChangeContext::verified(source, binding, self.profile.into(), work)?
             .with_configuration_registration_absent(config_registration_absent)
             .with_node_relations(crate::portable::NodeRelationCensus::read(
                 self.inventory.iter().map(String::as_str),
             )?)
+            .with_scheduled_jobs(jobs)
             .with_structural_facts(source, facts)
     }
 }

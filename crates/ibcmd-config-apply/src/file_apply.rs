@@ -5,6 +5,7 @@ mod initial;
 mod migration;
 mod repair;
 mod resume;
+mod scheduled_jobs;
 mod structural;
 mod tables;
 
@@ -160,11 +161,16 @@ pub fn read_change_context(
         "existing File context has no main DBNames"
     );
     let mut registration_work = false;
+    let mut has_jobs = false;
     for name in books {
         let bytes =
             logical(&source.configuration.params, &name).context("context DBNames vanished")?;
         let names = DbNames::parse_row(&bytes)?;
         registration_work |= names.numbers_of("Node").next().is_some();
+        has_jobs |= names
+            .numbers_of(ibcmd_restructure::scheduled_jobs::JobLayout::TABLE_KIND)
+            .next()
+            .is_some();
     }
     let mut config_registration_absent = true;
     for logical_name in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
@@ -181,6 +187,11 @@ pub fn read_change_context(
     let node_relations = crate::portable::NodeRelationCensus::read(
         session.tables().map(|table| table.name.as_str()),
     )?;
+    let jobs = if has_jobs {
+        scheduled_jobs::read(session, &source.configuration, profile)?
+    } else {
+        None
+    };
     ChangeContext::verified(
         &source.configuration,
         source.source_identity().to_owned(),
@@ -189,6 +200,7 @@ pub fn read_change_context(
     )?
     .with_configuration_registration_absent(config_registration_absent)
     .with_node_relations(node_relations)
+    .with_scheduled_jobs(jobs)
     .with_structural_facts(&source.configuration, facts)
 }
 
@@ -256,6 +268,7 @@ fn apply_plan_guarded(
     let output = plan.output();
     output.validate()?;
     let application = structural::prepare(&mut session, source, plan)?;
+    let job_records = scheduled_jobs::prepare(&mut session, &source.configuration, plan)?;
     ensure!(
         output.staged.is_empty(),
         "File publication plan leaves a pending stage"
@@ -336,6 +349,9 @@ fn apply_plan_guarded(
         mutations.extend(application.mutations());
     }
     for (table, rows) in &existing_records {
+        mutations.push(Mutation::Rows { table, rows });
+    }
+    for (table, rows) in &job_records {
         mutations.push(Mutation::Rows { table, rows });
     }
     let mut result = report(output);

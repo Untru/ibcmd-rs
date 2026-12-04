@@ -8,6 +8,7 @@ use ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout as L;
 use std::collections::BTreeSet;
 
 pub use ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout as JobLayout;
+pub use ibcmd_schema::extension_schema::RetainedScheduledJobDescriptorLayout as DescriptorLayout;
 
 /// Logical default schedule for a newly instantiated predefined base job.
 /// The outer V8 element framing is written by the existing container writer.

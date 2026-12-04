@@ -9,6 +9,9 @@ mod physical;
 mod populated;
 mod recovery;
 mod repair;
+mod scheduled_jobs;
+#[cfg(test)]
+pub(crate) use scheduled_jobs::prove_recovery_roundtrip;
 mod shape;
 
 pub use repair::{PostgresRepairReport, repair};
@@ -412,6 +415,11 @@ fn attempt(
     for group in plan.existing_initial_rows() {
         physical::insert_initial_records(transaction.connection(), group, &renderer, "")?;
     }
+    scheduled_jobs::execute(
+        transaction.connection(),
+        plan.scheduled_job_transitions(),
+        &renderer,
+    )?;
     physical::write(transaction.connection(), plan.output())?;
     verify(
         transaction.connection(),
@@ -421,7 +429,7 @@ fn attempt(
         structural.as_ref(),
         populated.as_ref(),
     )?;
-    let touched = populated
+    let mut touched = populated
         .as_ref()
         .map(|p| p.recovery.touched.clone())
         .or_else(|| structural.as_ref().map(|plan| plan.touched()))
@@ -431,6 +439,9 @@ fn attempt(
                 .map(|table| table.name.to_ascii_lowercase())
                 .collect()
         });
+    touched.extend(scheduled_jobs::changed_names(
+        plan.scheduled_job_transitions(),
+    ));
     let created = touched
         .iter()
         .map(|name| physical::state(transaction.connection(), name))
@@ -516,7 +527,12 @@ fn verify(
         .or_else(|| structural.map(|p| p.replaced()))
         .unwrap_or_default();
     replaced.extend(physical::seed_names(plan.existing_initial_rows()));
+    replaced.extend(scheduled_jobs::changed_names(
+        plan.scheduled_job_transitions(),
+    ));
     context.verify_transition(connection, &names, &replaced)?;
+    context.verify_job_definitions(connection, plan.scheduled_job_transitions())?;
+    scheduled_jobs::verify(connection, plan.scheduled_job_transitions(), renderer)?;
     context.verify_seeds(connection, plan.existing_initial_rows())?;
     for group in plan.existing_initial_rows() {
         physical::verify_created_definition(connection, group.definition(), renderer)?;
@@ -585,10 +601,16 @@ fn recover_on(
         .unwrap_or_default();
     physical::require_recreation_proofs(&recovery.preserved, &replaced)?;
     let seeded = physical::seed_names(&recovery.existing_initial_rows);
-    let changed = replaced.iter().cloned().chain(seeded).collect::<Vec<_>>();
+    let changed = replaced
+        .iter()
+        .cloned()
+        .chain(seeded)
+        .chain(scheduled_jobs::changed_names(&recovery.scheduled_jobs))
+        .collect::<Vec<_>>();
     if let Some(context) = &recovery.physical_context {
         context.verify_transition(transaction.connection(), &recovery.created, &changed)?;
         context.verify_seeds(transaction.connection(), &recovery.existing_initial_rows)?;
+        context.verify_job_definitions(transaction.connection(), &recovery.scheduled_jobs)?;
     }
     let retained = recovery
         .preserved
@@ -598,6 +620,11 @@ fn recover_on(
         .collect::<Vec<_>>();
     physical::verify_untouched(transaction.connection(), &retained)?;
     let renderer = Renderer::new(physical::identifier_bound(transaction.connection())?)?;
+    scheduled_jobs::verify(
+        transaction.connection(),
+        &recovery.scheduled_jobs,
+        &renderer,
+    )?;
     // Reject missing or changed destructive-target proofs before a typed
     // recovery witness can create even its disposable probe relation.
     physical::verify_preserved(transaction.connection(), &recovery.created_states)?;
@@ -666,6 +693,11 @@ fn recover_on(
     if let Some(structure) = &recovery.structural {
         structure.restore(transaction.connection(), &recovery.source, &renderer)?;
     }
+    scheduled_jobs::restore(
+        transaction.connection(),
+        &recovery.scheduled_jobs,
+        &renderer,
+    )?;
     physical::write(transaction.connection(), &recovery.source)?;
     transaction.commit(|connection, _| {
         let current = read(connection)?;

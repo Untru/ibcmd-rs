@@ -17,6 +17,7 @@ pub(crate) mod help_search;
 pub(crate) mod owned_forms;
 pub(crate) mod owned_templates;
 mod root_registry;
+pub(crate) mod scheduled_jobs;
 mod structural;
 pub use change::{ChangeContext, plan_change, plan_dynamic_help};
 pub(crate) use root_registry::{
@@ -73,6 +74,7 @@ pub struct PublicationPlan {
     context: Option<String>,
     warnings: Vec<String>,
     structural: Option<crate::restructure::plan::Plan>,
+    scheduled_jobs: Vec<scheduled_jobs::Transition>,
 }
 
 impl PublicationPlan {
@@ -119,6 +121,10 @@ impl PublicationPlan {
     /// operation or refuse before any publication mutation.
     pub fn structural_plan(&self) -> Option<&crate::restructure::plan::Plan> {
         self.structural.as_ref()
+    }
+
+    pub(crate) fn scheduled_job_transitions(&self) -> &[scheduled_jobs::Transition] {
+        &self.scheduled_jobs
     }
 
     pub fn require_no_structural_operations(&self) -> Result<()> {
@@ -252,6 +258,7 @@ pub fn plan_first(
         context: None,
         warnings: Vec::new(),
         structural: None,
+        scheduled_jobs: Vec::new(),
     })
 }
 

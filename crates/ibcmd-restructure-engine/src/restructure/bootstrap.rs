@@ -71,6 +71,7 @@ pub use nested_external_sources::existing_eds::{
 };
 pub use resources::{ExistingResourceInventory, ExistingTemplateInventory};
 pub use roles::ExistingRoleRightsInventory;
+pub use scheduled_jobs::Job as ScheduledJobDefaults;
 
 use std::collections::{BTreeMap, BTreeSet};
 

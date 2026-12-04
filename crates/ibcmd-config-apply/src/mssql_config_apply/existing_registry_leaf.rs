@@ -49,6 +49,7 @@ pub(super) struct BoundRegistryEdit {
     cache_preimages: Vec<(Vec<u8>, ServiceRow)>,
     pub(super) header_changes: usize,
     pub(super) guard: String,
+    pub(super) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
 }
 
 impl BoundRegistryEdit {
@@ -290,7 +291,9 @@ pub(super) fn candidate(
         }
     }
     let recognized = |kind: &str| {
-        is_registry_only_root_leaf_kind(kind) || optional_root_leaf_body_suffix(kind).is_some()
+        is_registry_only_root_leaf_kind(kind)
+            || optional_root_leaf_body_suffix(kind).is_some()
+            || kind == ibcmd_restructure::service_cache::SCHEDULED_JOB_KIND
     };
     if changed
         .iter()
@@ -581,8 +584,15 @@ pub(super) fn plan(
         return Ok(None);
     }
     let node_relations = read_node_relations(client, database)?;
-    let mut bound =
-        bind_with_node_relations(&source, profile, staged, active, Some(&node_relations))?;
+    let scheduled_jobs = super::scheduled_jobs::plan(client, database, &source, profile)?;
+    let mut bound = bind_with_runtime(
+        &source,
+        profile,
+        staged,
+        active,
+        Some(&node_relations),
+        scheduled_jobs,
+    )?;
     if let Some(proof) = bound.as_mut().filter(|proof| proof.role_lifecycle) {
         let scope = format!("{db}.");
         RoleSecurityCensus::read(|name, columns| {
@@ -643,6 +653,7 @@ fn bind_row(row: &StoredRow, meta: &RowMeta) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn bind_with_node_relations(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
@@ -650,13 +661,33 @@ fn bind_with_node_relations(
     active: &HashMap<(String, i32), RowMeta>,
     node_relations: Option<&NodeRelationCensus>,
 ) -> Result<Option<BoundRegistryEdit>> {
+    bind_with_runtime(source, profile, staged, active, node_relations, None)
+}
+
+fn bind_with_runtime(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    staged: &[RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+    node_relations: Option<&NodeRelationCensus>,
+    scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
+) -> Result<Option<BoundRegistryEdit>> {
     let mut check = check_change(source, profile)?;
     let ordinary_display = crate::portable::display::admit(source, &check)?.is_some();
     let retained_form_body = retained_common_form_body_hint(source)?;
-    let optional_leaf = if retained_form_body
-        || check.stats.added_files != 0
-        || check.stats.removed_files != 0
-        || !ordinary_display
+    let job_proof = crate::portable::scheduled_jobs::prove(source, profile, &check)?;
+    ensure!(
+        job_proof.is_some() == scheduled_jobs.is_some(),
+        "SQL Server ScheduledJob publication lacks its complete runtime proof"
+    );
+    if let Some(scope) = &scheduled_jobs {
+        scope.require_source(source)?;
+    }
+    let optional_leaf = if job_proof.is_none()
+        && (retained_form_body
+            || check.stats.added_files != 0
+            || check.stats.removed_files != 0
+            || !ordinary_display)
     {
         admit_optional_leaf_lifecycle(source, profile, &mut check)?
     } else {
@@ -672,7 +703,9 @@ fn bind_with_node_relations(
     let resource_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.resource_lifecycle);
-    let proof = if let Some(leaf) = optional_leaf {
+    let proof = if let Some(proof) = job_proof {
+        Some(proof)
+    } else if let Some(leaf) = optional_leaf {
         Some(leaf.proof)
     } else {
         match admit_retained_leaves(source, profile, &check)? {
@@ -936,6 +969,7 @@ fn bind_with_node_relations(
             cache_preimages: vec![(before_help, proof.help_props)],
             header_changes: proof.changed_templates.len(),
             guard,
+            scheduled_jobs: None,
         }));
     }
     let proof = proof.context("root registry projection disappeared")?;
@@ -1047,6 +1081,7 @@ fn bind_with_node_relations(
         cache_preimages,
         header_changes,
         guard,
+        scheduled_jobs,
     }))
 }
 
@@ -1517,6 +1552,293 @@ mod tests {
             row.modified = clock.clone();
         }
         (source, added, removed)
+    }
+
+    /// A compact closed graph compiled from the public synthetic job and
+    /// its declared CommonModule, never a saved application descriptor.
+    fn scheduled_job_stage(
+        profile: BootstrapProfile,
+        predefined: bool,
+        edited: bool,
+    ) -> BTreeMap<String, Vec<u8>> {
+        use ibcmd_metadata_model::metadata_model::root;
+        let (runtime, dialect, empty) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        };
+        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let scaffold = repo.join("file-infobase").join(empty);
+        let public = repo.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
+        let anchor = PathBuf::from("existing-scheduled-job");
+        let configuration = fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace("</ChildObjects>","<CommonModule>CovHandlers</CommonModule><ScheduledJob>CovPredefined_true</ScheduledJob></ChildObjects>");
+        let descriptor = "ScheduledJobs/CovPredefined_true.xml";
+        let mut xml = fs::read_to_string(public.join(descriptor)).unwrap();
+        if !predefined {
+            xml = xml.replace(
+                "<Predefined>true</Predefined>",
+                "<Predefined>false</Predefined>",
+            );
+        }
+        if edited {
+            xml = xml
+                .replace("<Description/>", "<Description>New defaults</Description>")
+                .replace("<Key/>", "<Key>new-key</Key>");
+        }
+        let files = [
+            (
+                anchor.join("Configuration.xml"),
+                Arc::new(configuration.as_bytes().to_vec()),
+            ),
+            (
+                anchor.join("Languages/Русский.xml"),
+                Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+            ),
+            (
+                anchor.join("CommonModules/CovHandlers.xml"),
+                Arc::new(fs::read(public.join("CommonModules/CovHandlers.xml")).unwrap()),
+            ),
+            (anchor.join(descriptor), Arc::new(xml.into_bytes())),
+        ];
+        let context = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+        let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
+        let mut packed = BTreeMap::from([
+            ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
+            (
+                "version".into(),
+                deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            ),
+        ]);
+        for entry in context.index.objects.values() {
+            let xml = &files
+                .iter()
+                .find(|(path, _)| path == &entry.path)
+                .unwrap()
+                .1;
+            packed.insert(
+                entry.uuid.clone(),
+                deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap())
+                    .unwrap(),
+            );
+        }
+        let names = packed.keys().cloned().collect::<Vec<_>>();
+        packed.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || {
+                uuid::Uuid::new_v4().to_string()
+            }))
+            .unwrap(),
+        );
+        packed
+    }
+
+    #[test]
+    fn scheduled_jobs_bind_runtime_census_and_atomic_sql_on_both_profiles() {
+        use crate::portable::{
+            ChangeContext, StructuralFacts, plan_change, scheduled_jobs as jobs,
+        };
+        use crate::restructure::extensions::ExtensionInputs;
+        use ibcmd_restructure::{initial::InitialValue as V, scheduled_jobs::JobLayout};
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (before, after) in [(true, true), (true, false), (false, true), (false, false)] {
+                let (source, added, removed) = transition_packed(
+                    profile,
+                    scheduled_job_stage(profile, before, false),
+                    scheduled_job_stage(profile, after, true),
+                );
+                assert!(added.is_empty() && removed.is_empty());
+                let verdict = check_change(&source, profile).unwrap();
+                assert!(
+                    jobs::candidate(&verdict),
+                    "ScheduledJob checker {verdict:?}"
+                );
+                let proof = jobs::prove(&source, profile, &verdict).unwrap().unwrap();
+                let tables = jobs::tables(&source, &proof).unwrap();
+                let [table] = tables.as_slice() else {
+                    panic!("one job table")
+                };
+                let defaults = if before {
+                    &proof.registry.scheduled_jobs[0]
+                } else {
+                    let before = &proof.registry.modified[0].after.service;
+                    let ibcmd_restructure_engine::restructure::bootstrap::RootLeafService::ScheduledJobRuntime{defaults} = before else { panic!("typed job") };
+                    defaults.as_ref()
+                };
+                // For ordinary->ordinary derive a clean-room ordinary row
+                // from the exact typed true-predefined writer of the same UUID.
+                let generated_defaults;
+                let defaults = if defaults.predefined() {
+                    defaults
+                } else {
+                    let (other, _, _) = transition_packed(
+                        profile,
+                        scheduled_job_stage(profile, true, false),
+                        scheduled_job_stage(profile, true, true),
+                    );
+                    generated_defaults =
+                        jobs::prove(&other, profile, &check_change(&other, profile).unwrap())
+                            .unwrap()
+                            .unwrap();
+                    &generated_defaults.registry.scheduled_jobs[0]
+                };
+                let seed = defaults
+                    .records(&table.definition, uuid::Uuid::new_v4())
+                    .unwrap()
+                    .unwrap();
+                let mut custom = seed.rows()[0].clone();
+                for value in &mut custom {
+                    match value {
+                        V::GeneratedBinary16(bytes) => *value = V::Binary16(*bytes),
+                        V::EmptyString => *value = V::Text(String::new()),
+                        _ => {}
+                    }
+                }
+                let description = table.column("Description").unwrap();
+                custom[description] = V::Text("user override  ".into());
+                let mut ordinary = custom.clone();
+                ordinary[table.column(JobLayout::PREDEFINED).unwrap()] = V::Boolean(false);
+                ordinary[table.column(JobLayout::ID).unwrap()] = V::Binary16([0x55; 16]);
+                let mut rows = vec![ordinary.clone()];
+                if before {
+                    rows.push(custom.clone());
+                }
+                let physical = BTreeMap::from([(
+                    table.definition.name.to_ascii_lowercase(),
+                    table.definition.name.clone(),
+                )]);
+                let populate = |rows: Vec<Vec<V>>| {
+                    jobs::Census::read(
+                        &source,
+                        tables.clone(),
+                        physical.values().map(String::as_str),
+                        |_| Ok(rows.clone()),
+                    )
+                };
+                let census = populate(rows.clone()).unwrap();
+                assert!(
+                    jobs::Census::read(&source, tables.clone(), std::iter::empty(), |_| Ok(
+                        rows.clone()
+                    ))
+                    .is_err()
+                );
+                assert!(
+                    jobs::Census::read(
+                        &source,
+                        tables.clone(),
+                        physical
+                            .values()
+                            .map(String::as_str)
+                            .chain(std::iter::once("_ScheduledJobs999")),
+                        |_| Ok(rows.clone())
+                    )
+                    .is_err()
+                );
+                let mut wrong = rows.clone();
+                wrong[0][table.column(JobLayout::METADATA_ID).unwrap()] = V::Binary16([0x66; 16]);
+                assert!(populate(wrong).is_err());
+                let mut wrong = rows.clone();
+                wrong[0][table.column(JobLayout::ACTIVATION_CONDITION).unwrap()] =
+                    V::Blob(vec![1, 2, 3]);
+                assert!(populate(wrong).is_err());
+                let mut wrong = rows.clone();
+                wrong[0][table.column(JobLayout::PREDEFINED).unwrap()] = V::Boolean(true);
+                assert!(populate(wrong).is_err());
+                let generation = source.validate().unwrap().staged.unwrap().generation;
+                let transitions = census.plan(&source, &proof, generation).unwrap();
+                let [transition] = transitions.as_slice() else {
+                    panic!("one runtime transition")
+                };
+                assert_eq!(transition.changed(), before != after);
+                assert!(transition.after.contains(&ordinary));
+                assert_eq!(transition.after.len(), 1 + usize::from(after));
+                if before && after {
+                    assert!(transition.after.contains(&custom));
+                }
+                let mut drift = rows.clone();
+                drift[0][description] = V::Text("stale".into());
+                assert!(transition.require_preimage(drift).is_err());
+                crate::postgres_apply::prove_recovery_roundtrip(&source, profile, &transitions)
+                    .unwrap();
+                let scope =
+                    super::super::scheduled_jobs::bind(&source, transitions, &physical, Some(2000))
+                        .unwrap();
+                assert!(
+                    scope.guard.contains("TABLOCKX,HOLDLOCK")
+                        && scope.guard.contains("ScheduledJob table census drifted")
+                        && scope.guard.contains("DATALENGTH(_Description)")
+                );
+                assert_eq!(scope.publish.contains("DELETE FROM dbo."), before && !after);
+                assert_eq!(scope.publish.contains("INSERT INTO dbo."), !before && after);
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| staged.iter().any(|other| other.name == row.name))
+                    .map(|row| {
+                        let metadata = meta(row);
+                        (metadata.key(), metadata)
+                    })
+                    .collect();
+                assert!(
+                    bind_with_node_relations(&source, profile, &staged, &active, None).is_err()
+                );
+                let node_relations = NodeRelationCensus::from_fixture_schema(&source).unwrap();
+                let bound = bind_with_runtime(
+                    &source,
+                    profile,
+                    &staged,
+                    &active,
+                    Some(&node_relations),
+                    Some(scope),
+                )
+                .unwrap()
+                .unwrap();
+                let script = super::super::sqlgen::render_apply_script(
+                    &super::super::sqlgen::ScriptInputs {
+                        database: "lab".into(),
+                        help_services_guard_sql: bound.guard.clone(),
+                        scheduled_jobs: bound.scheduled_jobs.clone(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert!(
+                    script.find("ScheduledJob table census drifted").unwrap()
+                        < script.find("DELETE FROM dbo.Config WHERE").unwrap()
+                );
+                assert!(
+                    script.rfind("ScheduledJob table census drifted").unwrap()
+                        < script.find("COMMIT TRANSACTION;").unwrap()
+                );
+                let facts = StructuralFacts::verified(
+                    &source,
+                    "job-test".into(),
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context = ChangeContext::verified(&source, "job-test".into(), profile, false)
+                    .unwrap()
+                    .with_configuration_registration_absent(true)
+                    .with_node_relations(node_relations)
+                    .with_structural_facts(&source, facts)
+                    .unwrap();
+                let clock = source.active[0].modified.clone();
+                assert!(plan_change(&source, &context, &clock).is_err());
+                let portable =
+                    plan_change(&source, &context.with_scheduled_jobs(Some(census)), &clock)
+                        .unwrap();
+                assert_eq!(
+                    portable.scheduled_job_transitions()[0].changed(),
+                    before != after
+                );
+                assert!(
+                    portable.output().staged.is_empty() && portable.created_tables().is_empty()
+                );
+            }
+        }
     }
 
     #[test]

@@ -4697,6 +4697,277 @@ fn existing_file_owned_managed_forms(nonpersistent: bool) {
     }
 }
 
+#[test]
+fn retained_file_scheduled_job_runtime_lifecycle_on_both_exact_profiles() {
+    use ibcmd_filedb::{Cell, FileDb, Mutation, Row, open_for_write};
+    use ibcmd_restructure::scheduled_jobs::JobLayout;
+    use sha2::{Digest, Sha256};
+
+    let binary = Path::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    let binary_hash = Sha256::digest(fs::read(binary).unwrap());
+    let receipt = run_without_platform(&["build-info".into()]);
+    ok(&receipt);
+    let compiled: serde_json::Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    assert_eq!(compiled["package"], "ibcmd-rs");
+    if let Some(expected) = option_env!("IBCMD_BUILD_COMMIT") {
+        assert_eq!(compiled["commit"], expected);
+    }
+    if let Some(expected) = option_env!("IBCMD_BUILD_DIRTY") {
+        assert_eq!(compiled["dirty"], expected.parse::<bool>().unwrap());
+    }
+    eprintln!(
+        "ScheduledJob CLI receipt {} sha256={binary_hash:x}",
+        String::from_utf8_lossy(&receipt.stdout)
+    );
+    let descriptor = "ScheduledJobs/CovPredefined_true.xml";
+    let module = "CommonModules/CovHandlers.xml";
+    for (version, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("retained-scheduled-job");
+        let base = dir.join("base");
+        let source = dir.join("source");
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native");
+        let mut input = files(&fixtures().join(fixture));
+        input.remove("ConfigDumpInfo.xml");
+        let config = String::from_utf8(input["Configuration.xml"].clone()).unwrap().replace("</ChildObjects>","<CommonModule>CovHandlers</CommonModule><ScheduledJob>CovPredefined_true</ScheduledJob></ChildObjects>");
+        input.insert("Configuration.xml".into(), config.into_bytes());
+        input.insert(module.into(), fs::read(public.join(module)).unwrap());
+        input.insert(
+            descriptor.into(),
+            fs::read(public.join(descriptor)).unwrap(),
+        );
+        for (relative, bytes) in &input {
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let platform: std::ffi::OsString = format!("--platform={version}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let cli = |operation: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                operation.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if operation == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.as_os_str().to_owned());
+            }
+            run_without_platform(&args)
+        };
+        // Canonicalize the public descriptor with our own CF writer/reader;
+        // the XML import gate checks byte-level readable spelling as well.
+        let cf = dir.join("initial.cf");
+        let canonical = dir.join("canonical");
+        ok(&run_without_platform(&[
+            "cf".into(),
+            "bootstrap".into(),
+            "--base-free".into(),
+            platform.clone(),
+            source.clone().into_os_string(),
+            cf.clone().into_os_string(),
+        ]));
+        ok(&run_without_platform(&[
+            "cf".into(),
+            "export".into(),
+            platform.clone(),
+            cf.into_os_string(),
+            canonical.clone().into_os_string(),
+        ]));
+        eprintln!("{version}: importing canonically exported own ScheduledJob source");
+        ok(&cli("import", Some(&canonical)));
+        ok(&cli("apply", None));
+        let baseline = dir.join("baseline");
+        ok(&cli("export", Some(&baseline)));
+        let mut db = FileDb::open(&base).unwrap();
+        let jobs = db
+            .tables()
+            .filter(|table| {
+                table
+                    .name
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("_{}", JobLayout::TABLE_KIND.to_ascii_lowercase()))
+            })
+            .map(|table| (table.name.clone(), table.fields.clone()))
+            .collect::<Vec<_>>();
+        let [(table, fields)] = jobs.as_slice() else {
+            panic!("unexpected ScheduledJob table census {version}");
+        };
+        let column = |name: &str| {
+            fields
+                .iter()
+                .position(|field| field.name.eq_ignore_ascii_case(&format!("_{name}")))
+                .unwrap()
+        };
+        let original = db.rows(table).unwrap();
+        drop(db);
+        let [predefined] = original.as_slice() else {
+            panic!("initial seed {version}");
+        };
+        let mut custom = predefined.clone();
+        custom[column("Description")] = Cell::String("User choice".into());
+        custom[column("JobKey")] = Cell::String("user-key".into());
+        custom[column("UserName")] = Cell::String("Operator".into());
+        custom[column("RestartCount")] = Cell::Number("13".into());
+        custom[column("RestartPeriod")] = Cell::Number("61".into());
+        let mut ordinary = custom.clone();
+        ordinary[column(JobLayout::ID)] = Cell::Binary(vec![0x88; 16]);
+        ordinary[column(JobLayout::PREDEFINED)] = Cell::Bool(false);
+        ordinary[column("Description")] = Cell::String("Ordinary runtime job".into());
+        let write_rows = |rows: &[Row]| {
+            let mut held = open_for_write(&base).unwrap();
+            let snapshot = held.snapshot().unwrap();
+            held.mutate_at_snapshot(&snapshot, &[Mutation::Rows { table, rows }])
+                .unwrap();
+        };
+        let read_rows = || {
+            let mut db = FileDb::open(&base).unwrap();
+            let rows = db.rows(table).unwrap();
+            assert_eq!(db.verify_table_indexes(table).unwrap(), rows.len());
+            rows
+        };
+        write_rows(&[custom.clone(), ordinary.clone()]);
+        let same_rows = |expected: &[Row]| {
+            let actual = read_rows();
+            assert_eq!(actual.len(), expected.len(), "{version} runtime count");
+            assert!(
+                expected.iter().all(|row| actual.contains(row)),
+                "{version} runtime row changed"
+            );
+        };
+        same_rows(&[custom.clone(), ordinary.clone()]);
+        let mut stage = files(&baseline);
+        stage.remove("ConfigDumpInfo.xml");
+        let before = String::from_utf8(stage[descriptor].clone()).unwrap();
+        let changed = before
+            .replace(
+                "<Description/>",
+                "<Description>Metadata description</Description>",
+            )
+            .replace("<Key/>", "<Key>metadata-key</Key>")
+            .replace(
+                "<RestartCountOnFailure>3</RestartCountOnFailure>",
+                "<RestartCountOnFailure>9</RestartCountOnFailure>",
+            )
+            .replace(
+                "<RestartIntervalOnFailure>10</RestartIntervalOnFailure>",
+                "<RestartIntervalOnFailure>50</RestartIntervalOnFailure>",
+            );
+        assert_ne!(changed, before);
+        let stage_root = dir.join("stage");
+        let sequence = std::cell::Cell::new(0usize);
+        let write_stage = |descriptor_xml: &str| {
+            for (relative, bytes) in &stage {
+                let path = stage_root.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(
+                    path,
+                    if relative == descriptor {
+                        descriptor_xml.as_bytes()
+                    } else {
+                        bytes
+                    },
+                )
+                .unwrap();
+            }
+            // Exercise the exact retained publication over a complete CF
+            // produced by this same own compiler. The raw source overlay's
+            // separate XML roundtrip gate is not bypassed or weakened.
+            let number = sequence.get();
+            sequence.set(number + 1);
+            let stage_cf = dir.join(format!("job-stage-{number}.cf"));
+            ok(&run_without_platform(&[
+                "cf".into(),
+                "bootstrap".into(),
+                "--base-free".into(),
+                platform.clone(),
+                stage_root.clone().into_os_string(),
+                stage_cf.clone().into_os_string(),
+            ]));
+            eprintln!("{version}: load own retained ScheduledJob CF stage {number}");
+            ok(&cli("load", Some(&stage_cf)));
+        };
+        write_stage(&changed);
+        // Stale metadata, missing designated instance, and malformed
+        // activation all refuse the same stage without changing a byte.
+        let mut wrong_owner = custom.clone();
+        wrong_owner[column(JobLayout::METADATA_ID)] = Cell::Binary(vec![0x77; 16]);
+        let mut malformed = custom.clone();
+        malformed[column(JobLayout::ACTIVATION_CONDITION)] = Cell::Binary(vec![1, 2, 3]);
+        for rows in [
+            vec![wrong_owner, ordinary.clone()],
+            vec![ordinary.clone()],
+            vec![malformed, ordinary.clone()],
+        ] {
+            write_rows(&rows);
+            let physical = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let refusal = cli("apply", None);
+            assert!(
+                !refusal.status.success(),
+                "{version} admitted malformed runtime preimage"
+            );
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), physical);
+        }
+        write_rows(&[custom.clone(), ordinary.clone()]);
+        ok(&cli("apply", None));
+        same_rows(&[custom.clone(), ordinary.clone()]);
+        let off = changed.replace(
+            "<Predefined>true</Predefined>",
+            "<Predefined>false</Predefined>",
+        );
+        assert_ne!(off, changed);
+        write_stage(&off);
+        ok(&cli("apply", None));
+        same_rows(std::slice::from_ref(&ordinary));
+        write_stage(&changed);
+        ok(&cli("apply", None));
+        let actual = read_rows();
+        assert_eq!(actual.len(), 2);
+        assert!(actual.contains(&ordinary));
+        let seeded = actual
+            .iter()
+            .find(|row| row[column(JobLayout::PREDEFINED)] == Cell::Bool(true))
+            .unwrap();
+        assert_ne!(seeded[column(JobLayout::ID)], custom[column(JobLayout::ID)]);
+        assert_eq!(
+            seeded[column("Description")],
+            Cell::String("Metadata description".into())
+        );
+        assert_eq!(
+            seeded[column("JobKey")],
+            Cell::String("metadata-key".into())
+        );
+        assert_eq!(seeded[column("RestartCount")], Cell::Number("9".into()));
+        assert_eq!(seeded[column("RestartPeriod")], Cell::Number("50".into()));
+        let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+        ok(&cli("apply", None));
+        assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        let exported = dir.join("final");
+        ok(&cli("export", Some(&exported)));
+        let final_xml = fs::read_to_string(exported.join(descriptor)).unwrap();
+        assert!(
+            final_xml.contains("<Description>Metadata description</Description>")
+                && final_xml.contains("<Predefined>true</Predefined>")
+        );
+    }
+    assert_eq!(Sha256::digest(fs::read(binary).unwrap()), binary_hash);
+}
+
 fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{

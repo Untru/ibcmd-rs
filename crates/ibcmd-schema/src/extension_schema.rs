@@ -4,6 +4,27 @@
 /// The scheduled-job service record and the table definition it names.
 pub struct ExtensionScheduledJobsLayout;
 
+/// Stored ScheduledJob descriptor's version-2 payload. These slots are the
+/// independently measured defaults that are mutable without changing the
+/// retained job identity or the unmeasured MethodName/Use transition.
+pub struct RetainedScheduledJobDescriptorLayout;
+
+impl RetainedScheduledJobDescriptorLayout {
+    pub const PAYLOAD: usize = 1;
+    pub const KEY: usize = 2;
+    pub const DESCRIPTION: usize = 3;
+    pub const PREDEFINED: usize = 5;
+    pub const RESTART_COUNT: usize = 8;
+    pub const RESTART_PERIOD: usize = 9;
+    pub const MUTABLE_DEFAULTS: &[usize] = &[
+        Self::KEY,
+        Self::DESCRIPTION,
+        Self::PREDEFINED,
+        Self::RESTART_COUNT,
+        Self::RESTART_PERIOD,
+    ];
+}
+
 impl ExtensionScheduledJobsLayout {
     pub const SERVICE_ID: &str = "b5156fba-6391-4a93-8888-7c063a551319";
     pub const PAYLOAD_TYPE: &str = "dc25cb71-037a-4e2a-a4fd-12362b81a772";
@@ -13,7 +34,13 @@ impl ExtensionScheduledJobsLayout {
     /// of container allocation pages or their unused padding.
     pub const DEFAULT_ACTIVATION_TYPE: &str = "28193e3e-c6a3-4d30-b4e7-9f8ff23b3931";
     pub const ACTIVATION_STREAM_NAME: &str = "$Stream$";
+    pub const ACTIVATION_DATE_FIELDS: usize = 5;
+    pub const ACTIVATION_FIELD_COUNT: usize = 15;
     pub const EMPTY_PARAMETERS: &[u8] = &[0x41, 0x20];
+    pub const ID: &str = "ID";
+    pub const METADATA_ID: &str = "MetadataID";
+    pub const PREDEFINED: &str = "Predefined";
+    pub const ACTIVATION_CONDITION: &str = "ActivationCondition";
     pub const FIELDS: &[(&str, &str, u64, u64)] = &[
         ("ID", "B", 16, 0),
         ("Description", "S", 0x8000_0080, 0),
