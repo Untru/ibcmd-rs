@@ -11680,9 +11680,9 @@ mod tests {
     }
 
     #[test]
-    fn prepares_evidenced_marker_50_form_without_fetching_base_blob() {
+    fn prepares_evidenced_marker_50_form_in_base_free_import() {
         let root = std::env::temp_dir().join(format!(
-            "ibcmd-rs-form-no-fetch-{}",
+            "ibcmd-rs-form-base-free-{}",
             uuid::Uuid::new_v4().hyphenated()
         ));
         let _scratch = crate::test_scratch::TestScratch::adopt(&root);
@@ -11705,7 +11705,7 @@ mod tests {
         );
 
         let rows = super::prepare_form_body_row(
-            &test_sql(),
+            &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
             "missing-database",
             &metadata_xml,
             &properties,
