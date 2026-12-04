@@ -12645,7 +12645,20 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
             &parsed.trailing[2][command_identity_fields[1].clone()],
             command_uuid
         );
-        assert!(parsed.trailing[2].contains(r#""Do",{1,"en","Run"}"#));
+        // This retained marker-59 layout requires the complete revision-11
+        // command (including its two modern defaults). Its title uses a typed
+        // localized value, not the former flat metadata synonym list.
+        let command_member =
+            |index: usize| &parsed.trailing[2][command_entry_fields[index].clone()];
+        assert_eq!(command_entry_fields.len(), 21);
+        assert_eq!(command_member(0), "11");
+        assert_eq!(command_member(2), r#""Do""#);
+        assert_eq!(command_member(3), r#"{1,1,{"en","Run"}}"#);
+        assert_eq!(command_member(8), r#""Do""#);
+        assert_eq!(command_member(15), "1"); // primary action binding count
+        assert_eq!(command_member(18), "1"); // CurrentRowUse=DontUse
+        assert_eq!(command_member(19), "0"); // default ActionPurpose
+        assert_eq!(command_member(20), "0"); // default SelectedRowsUse
         assert!(parsed.trailing[2].contains(r#""Do",3,0,0,{0,0}"#));
         assert_eq!(parsed.module_text, "Old module");
 
