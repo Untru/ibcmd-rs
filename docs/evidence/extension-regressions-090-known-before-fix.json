@@ -1,0 +1,34 @@
+{
+  "issue": "#577",
+  "bootstrap_native": {
+    "Catalogs/Cov_ExternalRefs.xml": "no generated type CatalogRef.CovExternalCatalog",
+    "Constants/CovAdoptedConstant.xml": "Constant property DefaultForm has no evidenced extension property identifier",
+    "InformationRegisters/CovAdoptedRegister.xml": "InformationRegister property DefaultListForm has no evidenced extension property identifier"
+  },
+  "bootstrap_raw_additional": {
+    "Documents/Cov_AliasDocument.xml": "unknown type d5p1:CatalogRef.CovAdoptedType",
+    "InformationRegisters/Cov_ReductionMissing.xml": "unsupported <TypeReductionMode> value \"\""
+  },
+  "storage": {
+    "2a1dbf90-78a8-5c52-aa27-8d15a57ae844": "opaque: no legacy family decoder recognized this storage entry: metadata_source.constant.unknown.legacy_option_none (family Constant, stage legacy_option_none, signature legacy_option_none)",
+    "40aa9273-1663-5472-bf8e-4a242a292504": "opaque: no legacy family decoder recognized this storage entry: metadata_source.constant.unknown.legacy_option_none (family Constant, stage legacy_option_none, signature legacy_option_none)",
+    "6870251d-a0c7-5c8a-8806-0b99db4dd4a1": "failed: failed to project Constants/CovAdoptedConstant.xml: adopted Constant 6870251d-a0c7-5c8a-8806-0b99db4dd4a1 lists property 3e8c558e-64b4-405d-8ad3-7faf63b866ba, which the extension export does not know",
+    "c36aa0e4-19e6-5d24-814f-4a2973380ed0": "failed: failed to project InformationRegisters/CovAdoptedRegister.xml: adopted InformationRegister c36aa0e4-19e6-5d24-814f-4a2973380ed0 lists property b69601f5-4cf6-11d4-9415-008048da11f9, which the extension export does not know"
+  },
+  "missing": {
+    "Constants/Cov_OpaqueCatalog.xml": "missing",
+    "Constants/Cov_OpaqueEnum.xml": "missing",
+    "Constants/CovAdoptedConstant.xml": "missing",
+    "InformationRegisters/CovAdoptedRegister.xml": "missing"
+  },
+  "different": {
+    "2.20": {
+      "Catalogs/Cov_ExternalRefs.xml": "0093087bd2e38a8afc94e79289082aa20bec6fb63a49f63d2d9cd10f092b9651",
+      "CommonForms/Cov_TreeFilter/Ext/Form.xml": "906830205806f2ab5dd0877f3101f23b0b06647f163c136ae994a0c873455a58"
+    },
+    "2.21": {
+      "Catalogs/Cov_ExternalRefs.xml": "85e87646722450d2f83d1d851aed505574e32197ea88207e476a653b663e715d",
+      "CommonForms/Cov_TreeFilter/Ext/Form.xml": "ab70d18143a49b243288ab9738529d7d3ed631d44ee3e59f18ed544d93f872d8"
+    }
+  }
+}

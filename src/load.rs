@@ -377,10 +377,28 @@ pub(crate) fn export_base(
     output_dir: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
+    export_base_with_reference_index(base, output_dir, source_version, None)
+}
+
+fn export_base_with_reference_index(
+    base: &Path,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+) -> Result<StorageImageSourceExportReport> {
     let limits = ResourceLimits::for_input_bytes(fs::metadata(base)?.len());
     let profile = StorageProfileId::parse("storage:cf-cli").expect("static profile id is valid");
     let archive = decode_packed_archive(fs::File::open(base)?, limits, profile)
         .map_err(|error| anyhow::anyhow!("failed to read base `{}`: {error}", base.display()))?;
+    if main.is_some() {
+        return crate::extension::export_packed_cf_archive_with_reference_index(
+            archive,
+            output_dir,
+            true,
+            source_version,
+            main,
+        );
+    }
     if let Some(report) =
         export_if_external(&archive, output_dir, true, source_version).context("external base")?
     {
@@ -407,6 +425,7 @@ fn verify_loaded(
     diff: &TreeDiff,
     report: &LoadReport,
     external: bool,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> std::result::Result<BTreeMap<String, String>, LoadError> {
     let scratch = Scratch(std::env::temp_dir().join(format!(
         "ibcmd-load-verify-{}-{}",
@@ -416,11 +435,18 @@ fn verify_loaded(
             .map(|d| d.as_nanos())
             .unwrap_or_default()
     )));
-    let exported = export_base(output, &scratch.0, source_version)
+    let exported = export_base_with_reference_index(output, &scratch.0, source_version, main)
         .context("failed to export the loaded file")?;
+    if main.is_some() && (exported.storage.failed != 0 || exported.storage.opaque != 0) {
+        return Err(anyhow::anyhow!(
+            "contextual extension verification could not export the complete CFE"
+        )
+        .into());
+    }
     let in_scope = |path: &str| {
         path != CONFIG_DUMP_INFO
             && (external
+                || main.is_some()
                 || diff
                     .changed
                     .iter()
@@ -538,6 +564,29 @@ pub fn load_onto_base(
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> std::result::Result<LoadReport, LoadError> {
+    load_onto_base_with_main_source(edited, base, output, source_version, None)
+}
+
+/// Context-aware extension load. The base reference index is read once and
+/// reused for both exports and descriptor compilation, so the comparison
+/// cannot silently switch its names between the input and output files.
+pub(crate) fn load_onto_base_with_main_source(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    main_source: Option<&Path>,
+) -> std::result::Result<LoadReport, LoadError> {
+    let main = if let Some(source) = main_source {
+        crate::extension::base_context::require_separate_destination(source, output)?;
+        Some(crate::extension::base_context::read(
+            source,
+            source_version,
+        )?)
+    } else {
+        None
+    };
+    let main = main.as_ref();
     if index::update_interrupted(edited) {
         return Err(LoadError::Failed(anyhow::anyhow!(
             "an update of `{}` was interrupted: the tree mixes two files; export it again with \
@@ -562,7 +611,12 @@ pub fn load_onto_base(
     // A tree exported with `--index` from this very file needs no re-export:
     // its index holds the export's digests and storage keys.
     let base_sha256 = index::file_sha256(base)?;
-    let tree_index = index::read_tree_index(edited)
+    // An index describes one standalone export; it cannot vouch for naming
+    // with a different main configuration. Contextual loads re-export.
+    let tree_index = main
+        .is_none()
+        .then(|| index::read_tree_index(edited))
+        .flatten()
         .filter(|found| found.base == base_sha256 && found.dialect == source_version.as_str());
     let (diff, keys, base_versions, base_export) = if let Some(found) = &tree_index {
         (
@@ -572,7 +626,7 @@ pub fn load_onto_base(
             "index",
         )
     } else {
-        let (diff, keys, base_versions) = export_and_diff(base, edited, source_version)?;
+        let (diff, keys, base_versions) = export_and_diff(base, edited, source_version, main)?;
         (diff, keys, base_versions, "full")
     };
     let plan = classify(&diff, &keys);
@@ -595,21 +649,36 @@ pub fn load_onto_base(
             &base_versions,
             &mut report,
         )?;
+        if main.is_some()
+            && let Err(error) =
+                verify_loaded(edited, output, source_version, &diff, &report, false, main)
+        {
+            let _ = fs::remove_file(output);
+            return Err(error);
+        }
     } else {
         let external =
             external::load_external(edited, base, output, source_version, &diff, &mut report)?
                 .is_some();
         if !external {
-            compiled::load_compiled(edited, base, output, &diff, &keys, &mut report)?;
+            compiled::load_compiled(edited, base, output, &diff, &keys, &mut report, main)?;
         }
         // A compile the file does not export back from is refused, the file
         // removed: the compiler does not write every property of every body
         // yet, and a load must never lose an edit or a neighbour quietly.
         // IBCMD_RS_LOAD_NO_VERIFY=1 keeps an unverified file, for diagnosing
         // what the compiler misses; never for real use.
-        let verify = std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
+        let verify = main.is_some() || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
         if verify {
-            match verify_loaded(edited, output, source_version, &diff, &report, external) {
+            match verify_loaded(
+                edited,
+                output,
+                source_version,
+                &diff,
+                &report,
+                external,
+                main,
+            ) {
                 Ok(keys) => compiled_keys = Some(keys),
                 Err(error) => {
                     let _ = fs::remove_file(output);
@@ -645,6 +714,7 @@ fn export_and_diff(
     base: &Path,
     edited: &Path,
     source_version: InfobaseConfigSourceVersion,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> std::result::Result<(TreeDiff, BTreeMap<String, String>, BTreeMap<String, String>), LoadError>
 {
     let scratch = Scratch(std::env::temp_dir().join(format!(
@@ -656,7 +726,12 @@ fn export_and_diff(
             .unwrap_or_default()
     )));
     let result = (|| {
-        let report = export_base(base, &scratch, source_version)?;
+        let report = export_base_with_reference_index(base, &scratch, source_version, main)?;
+        if main.is_some() && (report.storage.failed != 0 || report.storage.opaque != 0) {
+            anyhow::bail!(
+                "the supplied CFE cannot be exported completely with its main-configuration reference context"
+            );
+        }
         let diff = diff_trees(&scratch, edited)?;
         let mut base_versions = config_versions(&scratch.join(CONFIG_DUMP_INFO));
         // Native CFE file export has no ConfigDumpInfo. The archive still

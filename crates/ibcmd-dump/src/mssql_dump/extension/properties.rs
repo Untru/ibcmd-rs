@@ -10,6 +10,8 @@
 //! assignment inside it follows the order of the XML properties and is
 //! confirmed by the native round trip only as far as the corpus reaches.
 
+use ibcmd_schema::extension_schema::ExtensionControlledFormPropertyIds;
+
 /// What an id in an adopted header stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Meaning {
@@ -41,6 +43,18 @@ const SYNONYM_PROPERTY: &str = "cf4abea3-37b2-11d4-940f-008048da11f9";
 /// (`Catalog`, `Attribute`, `CommonModule`, ...), if it is known.
 pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
     use Meaning::{Block, ExtendedObject, Group, Multi, Property};
+    // combined-real-world (#577): these form references are controlled
+    // by the adoption header even when their value is empty.
+    match (element, guid) {
+        ("Constant", ExtensionControlledFormPropertyIds::CONSTANT_DEFAULT_FORM) => {
+            return Some(Property("DefaultForm"));
+        }
+        (
+            "InformationRegister",
+            ExtensionControlledFormPropertyIds::INFORMATION_REGISTER_DEFAULT_LIST_FORM,
+        ) => return Some(Property("DefaultListForm")),
+        _ => {}
+    }
     match guid {
         "9595ddd6-e72c-47ad-a156-672db811628c" => return Some(ExtendedObject),
         // `Type` of an attribute, resource, dimension, defined type, ...
@@ -166,6 +180,29 @@ pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adopted_default_form_properties_have_class_specific_bidirectional_ids() {
+        for (kind, property, id, other) in [
+            (
+                "Constant",
+                "DefaultForm",
+                "3e8c558e-64b4-405d-8ad3-7faf63b866ba",
+                "InformationRegister",
+            ),
+            (
+                "InformationRegister",
+                "DefaultListForm",
+                "b69601f5-4cf6-11d4-9415-008048da11f9",
+                "Constant",
+            ),
+        ] {
+            assert_eq!(meaning(kind, id), Some(Meaning::Property(property)));
+            assert_eq!(guid_for(kind, property), Some(id));
+            assert_eq!(meaning(other, id), None);
+            assert_eq!(guid_for(other, property), None);
+        }
+    }
 
     #[test]
     fn known_ids_resolve_by_element() {
@@ -356,13 +393,20 @@ pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
         "ee705b5d-dd16-46e4-b613-3a7edba5ba84",
         "f440939a-f130-413b-9c9a-2b18c4af69c6",
     ];
-    IDS.iter().copied().find(|id| match meaning(element, id) {
-        Some(Meaning::Property(value) | Meaning::Block(value) | Meaning::Multi(value)) => {
-            value == name
-        }
-        Some(Meaning::ExtendedObject) => name == "ExtendedConfigurationObject",
-        _ => false,
-    })
+    const CONTROLLED_FORM_IDS: &[&str] = &[
+        ExtensionControlledFormPropertyIds::CONSTANT_DEFAULT_FORM,
+        ExtensionControlledFormPropertyIds::INFORMATION_REGISTER_DEFAULT_LIST_FORM,
+    ];
+    IDS.iter()
+        .chain(CONTROLLED_FORM_IDS)
+        .copied()
+        .find(|id| match meaning(element, id) {
+            Some(Meaning::Property(value) | Meaning::Block(value) | Meaning::Multi(value)) => {
+                value == name
+            }
+            Some(Meaning::ExtendedObject) => name == "ExtendedConfigurationObject",
+            _ => false,
+        })
 }
 
 #[cfg(test)]

@@ -586,6 +586,47 @@ mod tests {
 
     const EXTENDED_OBJECT: (&str, u8) = ("9595ddd6-e72c-47ad-a156-672db811628c", 2);
 
+    #[test]
+    fn adopted_default_form_properties_preserve_empty_and_named_references() {
+        const ID: &str = "e3000000-0000-4000-8000-000000000008";
+        for (kind, name, property, guid, target, child_objects) in [
+            (
+                "Constant",
+                "C",
+                "DefaultForm",
+                "3e8c558e-64b4-405d-8ad3-7faf63b866ba",
+                "CommonForm.Constants",
+                "",
+            ),
+            (
+                "InformationRegister",
+                "R",
+                "DefaultListForm",
+                "b69601f5-4cf6-11d4-9415-008048da11f9",
+                "InformationRegister.R.Form.List",
+                "\r\n\t\t<ChildObjects/>",
+            ),
+        ] {
+            for controlled in [
+                format!("<{property}/>"),
+                format!("<{property}>{target}</{property}>"),
+            ] {
+                let xml = format!(
+                    "<MetaDataObject>\r\n\t<{kind} uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>{name}</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Synonym/>\r\n\t\t\t{controlled}\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+                );
+                let projected =
+                    project_object_xml(&xml, &context(header(ID, &[EXTENDED_OBJECT, (guid, 2)])))
+                        .unwrap();
+                assert_eq!(
+                    projected,
+                    format!(
+                        "<MetaDataObject>\r\n\t<{kind} uuid=\"{ID}\">\r\n\t\t<InternalInfo/>\r\n\t\t<Properties>\r\n\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n\t\t\t<Name>{name}</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<ExtendedConfigurationObject>640d7486-8abd-40aa-a244-2ed899b7225a</ExtendedConfigurationObject>\r\n\t\t\t{controlled}\r\n\t\t</Properties>{child_objects}\r\n\t</{kind}>\r\n</MetaDataObject>"
+                    )
+                );
+            }
+        }
+    }
+
     /// A register with no children of its own still prints `<ChildObjects/>`
     /// when adopted (`external/adopted/props_b2`); a subsystem prints its
     /// (empty) `<Content/>` whether the extension controls it or not.
