@@ -3,7 +3,8 @@
 //!
 //! An event block stores every handler of every event:
 //! `{N,(event,"first handler")xN,1,0,(event,code,n,("handler",code)x(n-1))xN}`;
-//! code `0` is `Before`, `1` `After`, `2` `Override`. A configuration's form
+//! codes are `0` for `Before`, `1` for `After`, `2` for `Override`, and `3`
+//! for `ChangeAndValidate` as the first handler. A configuration's form
 //! stores the same block with one handler per event and writes no call type;
 //! an adopted form (and the base form inside it) writes one on every event
 //! (fixture `adopted/form_events`: `Before`/`After`/`Override` interceptors,
@@ -192,7 +193,7 @@ mod tests {
     #[test]
     fn a_malformed_interceptor_block_without_a_base_record_is_refused() {
         const EVENT: &str = "9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b";
-        for tail in ["3,1", "0,2,\"Handler\",3", "0,0", "0,2", "0,1,extra"] {
+        for tail in ["4,1", "0,2,\"Handler\",3", "0,0", "0,2", "0,1,extra"] {
             let block = format!("{{1,{EVENT},\"Handler\",1,0,{EVENT},{tail}}}");
             assert!(adoption_without_base_form(&block).is_err(), "{block}");
         }
