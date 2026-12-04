@@ -235,8 +235,12 @@ impl Projector<'_> {
             })?;
             match meaning {
                 Meaning::ExtendedObject => extended_object = true,
-                Meaning::Property(name) => {
+                Meaning::Property(name) | Meaning::PropertyWithState(name) => {
                     printed.insert(name);
+                    if matches!(meaning, Meaning::PropertyWithState(_)) && *state == STATE_EXTENDED
+                    {
+                        states.push((name, "Extended"));
+                    }
                 }
                 Meaning::Block(name) => {
                     if *state == STATE_EXTENDED {
@@ -513,12 +517,17 @@ fn always_printed(element: &str) -> &'static [&'static str] {
 /// and forms in, whatever the order of the header list (upstream PR 387,
 /// `src/extension/adopted.rs`; `RecordSetModule` sits before the manager module
 /// as it does in the two registers of the БСП 8.3.27 extension).
-const BLOCK_STATE_ORDER: [&str; 11] = [
+const BLOCK_STATE_ORDER: [&str; 16] = [
     "Predefined",
     "Module",
     "ObjectModule",
     "RecordSetModule",
+    "DefaultForm",
     "ManagerModule",
+    "DefaultObjectForm",
+    "DefaultRecordForm",
+    "DefaultListForm",
+    "DefaultChoiceForm",
     "Form",
     "CommandInterface",
     "CommandModule",
@@ -701,6 +710,100 @@ mod tests {
                     assert!(!projected.contains("<v8:Type>xs:string</v8:Type>\r\n\t\t\t</Type>"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn adopted_functional_option_keeps_its_location_and_extended_content() {
+        const ID: &str = "81390000-0000-4000-8000-000000000001";
+        let xml = format!(
+            "<MetaDataObject>\r\n\t<FunctionalOption uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Feature</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Location>Constant.Enabled</Location>\r\n\t\t\t<Content/>\r\n\t\t</Properties>\r\n\t</FunctionalOption>\r\n</MetaDataObject>"
+        );
+        let base = header(
+            ID,
+            &[
+                EXTENDED_OBJECT,
+                ("98eafc16-765b-49e5-95c7-1f2a20625a01", 2),
+                ("93a0e223-71ec-4c9d-8020-a62842ce0560", 3),
+            ],
+        );
+        let projected = project_object_xml(&xml, &context(base)).unwrap();
+        assert!(projected.contains("<Location>Constant.Enabled</Location>"));
+        assert!(projected.contains("<Content/>"));
+        assert!(projected.contains("<xr:Property>Content</xr:Property>"));
+        assert!(!projected.contains("<xr:Property>Location</xr:Property>"));
+    }
+
+    #[test]
+    fn adopted_register_exports_selected_forms_after_manager_module() {
+        const ID: &str = "81390000-0000-4000-8000-000000000002";
+        let xml = format!(
+            "<MetaDataObject>\r\n\t<InformationRegister uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Example</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<DefaultRecordForm>InformationRegister.Example.Form.Record</DefaultRecordForm>\r\n\t\t\t<DefaultListForm>InformationRegister.Example.Form.Rows</DefaultListForm>\r\n\t\t</Properties>\r\n\t</InformationRegister>\r\n</MetaDataObject>"
+        );
+        let adopted = header(
+            ID,
+            &[
+                EXTENDED_OBJECT,
+                ("b69601f5-4cf6-11d4-9415-008048da11f9", 3),
+                ("d1b64a2c-8078-4982-8190-8f81aefda192", 3),
+                ("353c5ce0-0b3c-11d6-a3c7-0050bae0a776", 3),
+            ],
+        );
+        let projected = project_object_xml(&xml, &context(adopted)).unwrap();
+        let manager = projected
+            .find("<xr:Property>ManagerModule</xr:Property>")
+            .unwrap();
+        let record = projected
+            .find("<xr:Property>DefaultRecordForm</xr:Property>")
+            .unwrap();
+        let list = projected
+            .find("<xr:Property>DefaultListForm</xr:Property>")
+            .unwrap();
+        assert!(manager < record && record < list);
+        assert!(projected.contains(
+            "<DefaultRecordForm>InformationRegister.Example.Form.Record</DefaultRecordForm>"
+        ));
+        assert!(
+            projected.contains(
+                "<DefaultListForm>InformationRegister.Example.Form.Rows</DefaultListForm>"
+            )
+        );
+    }
+
+    #[test]
+    fn adopted_module_blocks_are_scoped_to_their_metadata_classes() {
+        use crate::mssql_dump::extension::properties::{Meaning, meaning};
+        let manager = "d1b64a2c-8078-4982-8190-8f81aefda192";
+        for kind in [
+            "Document",
+            "Report",
+            "DataProcessor",
+            "Enum",
+            "Constant",
+            "AccumulationRegister",
+        ] {
+            assert_eq!(
+                meaning(kind, manager),
+                Some(Meaning::Block("ManagerModule")),
+                "{kind}"
+            );
+        }
+        assert_eq!(meaning("FunctionalOption", manager), None);
+        let object = "a637f77f-3840-441d-a1c3-699c8c5cb7e0";
+        for kind in ["Report", "DataProcessor", "ExchangePlan"] {
+            assert_eq!(
+                meaning(kind, object),
+                Some(Meaning::Block("ObjectModule")),
+                "{kind}"
+            );
+        }
+        let command = "078a6af8-d22c-4248-9c33-7e90075a3d2c";
+        for kind in ["CommonCommand", "Command"] {
+            assert_eq!(
+                meaning(kind, command),
+                Some(Meaning::Block("CommandModule")),
+                "{kind}"
+            );
         }
     }
 
