@@ -302,8 +302,13 @@ and `verify-change` / `review-change` to each integrated increment.
   passed all twelve frozen File stage comparisons and fourteen own-only live
   PostgreSQL states across both profiles; the complete integrated SQL binder
   suite passed 24/24, including [held Node relation census](evidence/retained-node-relation-preimage-20261204.md).
-  Remaining form owners, live MSSQL, distributed registration and mixed
-  stages still require acceptance evidence.
+  [Expanded managed Form matrix](evidence/expanded-owned-form-sql-matrix-preflight-20261204.md)
+  now passes all 18 measured managed Form family classes / 21 individual
+  owners: File 420/420 owner scores, live MSSQL and PostgreSQL on both exact
+  profiles 840/840 owner scores plus 84/84 unchanged-preimage refusals.
+  CommonForm, EDS Table/Cube/DimensionTable, other layouts/role variants,
+  distributed registration and mixed structural stages remain separate
+  acceptance scopes.
   - [ ] Retained distributed registration row transition: shared typed census,
     historical file-list and node-pair decision; atomic File/PG/MSSQL
     publication and exact recovery; actual positive and refusal cases on
@@ -346,7 +351,12 @@ and `verify-change` / `review-change` to each integrated increment.
   membership refuses with exact preimage because staging retains the old
   feature-version row. File is 23/23 logical with complete identity census,
   19/23 strict raw inverse; the four membership inverses are inflated-exact.
-  Fix and targeted MSSQL rerun remain required. [Immediate scratch cleanup evidence](evidence/immediate-disposable-scratch-cleanup-20261204.md)
+  The shared feature-version staging correction and targeted clean
+  `0c8b470d5` MSSQL replay subsequently passed 5/5, including both failed
+  cases, both 8.3.27 membership regressions and retained PaletteColor;
+  all five ConfigDumpInfo and packed/inflated registry proofs are exact.
+  Other #817 scopes and final same-build full acceptance remain open.
+  [Immediate scratch cleanup evidence](evidence/immediate-disposable-scratch-cleanup-20261204.md)
   proves per-case cleanup on both SQL backends and on a safe refusal, while
   retaining compact independently verifiable source and physical receipts.
   Preserve descriptor UUIDs through source-level top-level path renames and

@@ -56,6 +56,46 @@ disk reserve are available add `--execute --confirm-owned-targets`:
 python -B tools/own-generated-managed-form-sql.py --binary <sealed-ibcmd-rs.exe> --binary-sha256 <sha256> --commit <exact-commit> --families expanded --backend all
 ```
 
-`specialty` is available for a narrower run. The actual new SQL matrix
-and retained `.1` Help composition remain separate from the File
-preflight; no fresh SQL pass is claimed here.
+`specialty` is available for a narrower run. Retained `.1` Help composition
+is a separate acceptance scope.
+
+## Executed expanded matrix (2026-12-04)
+
+The sealed clean `541148c9fcd47fd4f8596ed2cfcc77a8ea89774c` executable
+(SHA-256 `3fb53440cfb65f645af9882b37118e398b041829fcae6da8e51fdc74cb030839`)
+completed `--families expanded --backend all --execute --confirm-owned-targets`
+against the pinned public fixtures above. All four live SQL/backend/profile
+cases passed, with zero native invocations.
+
+| Backend | Profile | States | Per-owner positive scores | Malformed-source refusals preserving complete preimage |
+| --- | --- | ---: | ---: | ---: |
+| PostgreSQL | 8.3.27.2214 | 10/10 | 210/210 | 21/21 |
+| PostgreSQL | 8.5.1.1529 | 10/10 | 210/210 | 21/21 |
+| MSSQL | 8.3.27.2214 | 10/10 | 210/210 | 21/21 |
+| MSSQL | 8.5.1.1529 | 10/10 | 210/210 | 21/21 |
+| **Total** | | **40/40** | **840/840** | **84/84** |
+
+For each positive state the complete own File-canonical XML export, form
+descriptor/body membership and measured HelpProps role score, catalog,
+nonservice data, DBNames, unrelated cache and no-stage repeat checks
+all passed. Each negative control refused before stage mutation and the
+full database census stayed unchanged. The 18 family classes include 21
+individual owners (not 840 distinct families). The earlier File preflight
+adds 420/420 owner scores on both File profiles; these are complementary
+receipts, not a new independent native SQL XML comparison.
+
+Aggregate manifest SHA-256:
+`7d08a117f088d5cc55106b3a5b1ee9d0d1e6db2a68041597b206d99471c454ae`.
+Individual receipt SHA-256 (PG27, PG85, MSSQL27, MSSQL85 respectively):
+
+- `af2ee6d53fa9c9c51060c8f800eb44b8162f14f42da5fc891bc4ef919fd3af6d`
+- `17d4cc6910f5b6e08faa2270fd64669884523788006d9aeaea3cc8367329579b`
+- `57579856963971f1e5db89b3d91a09d8b12a2425cd8a9468eda0b3a85995b5f3`
+- `d54df4f6f3e569d1f075766ffc53ea260aa2c930b55bf5ee99c7871ccabf3489`
+
+All four scoped databases were dropped and absence verified; all four
+owned scratch cleanup receipts completed, removing 318,825,219 bytes.
+Only compact local verification evidence is retained. Separate CommonForm
+and EDS Table/Cube/DimensionTable forms, unmeasured roles or body types,
+retained distributed registration and arbitrary mixed structural stages
+are not certified by this matrix.

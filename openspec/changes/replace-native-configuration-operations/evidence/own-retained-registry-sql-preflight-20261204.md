@@ -141,5 +141,37 @@ Local verification (no native executable):
   Windows symlink capability skip, zero failures.
 - Physical-adapter policy guard and strict OpenSpec validation both passed.
 
-Actual SQL retest of the two failing cases and ordinary-stage regressions is
-required on a new clean sealed build before claiming live resolution.
+The exact clean `0c8b470d5625b362b4c8a9dba25940da4d14edfd` candidate was
+then built with the `iter` profile and sealed (SHA-256
+`edf34855a1e85dd7c1821dbb48504d80817ca5d3133b0bf3772b4273580f877a`). The
+targeted native-free MSSQL matrix passed **5/5**:
+
+| Profile | Case | Result |
+| --- | --- | --- |
+| 8.3.27.2214 | `root-leaf-registry-only-add` | pass |
+| 8.3.27.2214 | `root-leaf-registry-only-remove` | pass |
+| 8.5.1.1529 | `root-leaf-registry-only-add` (previous refusal) | pass |
+| 8.5.1.1529 | `root-leaf-registry-only-remove` (previous refusal) | pass |
+| 8.5.1.1529 | `retain-palette-change` (unchanged membership control) | pass |
+
+All five include forward and reverse full source/metadata identity, exact
+DBNames and preserved schema/nonservice data, successful no-op repeat, exact
+inflated and packed inverse registry bytes, and complete ConfigDumpInfo
+identity proof. No native process was selected. Immutable retest manifest
+SHA-256: `bfaf70e7ce6473d32c3d767ef99f3c24aae0241c9e06d6d29bb19535cb554234`.
+All five candidate databases were dropped and absence verified; scratch
+cleanup completed for all five, removing 40,146,422 bytes. The old two
+refusals remain immutable evidence, not overwritten by the successful rerun.
+Together the baseline and targeted retest provide passing evidence for all
+46 planned SQL scenarios across the two explicitly identified commits;
+this is not a claim that all 46 were freshly rerun on the later commit.
+All eight applicable PR checks passed on `0c8b470d5` (five conditional jobs
+skipped). No gate was changed.
+
+The development and iteration build profiles were cleaned independently
+once their immediate validation/rebuild cycles ended. With the exact owned
+target, no reparse points and no active consumers verified, Cargo removed
+42.7 GiB (dev) and 9.0 GiB (iter) of build artifacts; observed free space
+increased by 34.60 GiB and 8.22 GiB respectively. The sealed candidate is
+outside that target and its SHA-256 was rechecked after cleanup. Subsequent
+lab cases use the sealed executable, not the removed build cache.
