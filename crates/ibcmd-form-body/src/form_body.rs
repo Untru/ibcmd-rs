@@ -4719,6 +4719,27 @@ pub fn form_body_attribute_records(trailing: &[String]) -> Option<RawFormAttribu
     })
 }
 
+/// The single native reference type of the main form attribute, when it is
+/// unambiguously present in the declared attribute collection.
+#[doc(hidden)]
+pub fn form_body_main_attribute_type_id(trailing: &[String]) -> Option<String> {
+    let raw = form_body_attribute_records(trailing)?;
+    if raw.records().len() != raw.declared_count() {
+        return None;
+    }
+    let attributes = raw
+        .into_records()
+        .into_iter()
+        .map(form_attribute_raw_view)
+        .collect::<Option<Vec<_>>>()?;
+    let mut main = attributes.iter().filter(|attribute| attribute.is_main());
+    let attribute = main.next()?;
+    if main.next().is_some() {
+        return None;
+    }
+    parse_form_exact_single_type_uuid(attribute.pattern()?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_form_body_attributes_with_dcs_type_index(
     trailing: &[String],
@@ -4943,6 +4964,10 @@ pub struct RawFormAttributeView<'a> {
     settings_bag: Option<&'a str>,
 }
 impl<'a> RawFormAttributeView<'a> {
+    fn is_main(&self) -> bool {
+        self.fields.get(10).map(|value| value.trim()) == Some("1")
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -4981,13 +5006,15 @@ fn parse_form_attribute_with_dcs_type_index(
     foreign_types: Option<&BTreeSet<String>>,
     extension_export: bool,
 ) -> Option<FormAttribute> {
+    let view = form_attribute_raw_view(field)?;
+    let main_attribute = view.is_main();
     let RawFormAttributeView {
         fields,
         id,
         name,
         pattern,
         settings_bag,
-    } = form_attribute_raw_view(field)?;
+    } = view;
     let title = fields
         .get(4)
         .map(|field| parse_form_localized_strings(field))
@@ -5027,7 +5054,6 @@ fn parse_form_attribute_with_dcs_type_index(
         .get(7)
         .and_then(|field| parse_form_rights_setting(field, object_refs))
         .flatten();
-    let main_attribute = fields.get(10).map(|value| value.trim()) == Some("1");
     let saved_data = fields.get(11).map(|value| value.trim()) == Some("1");
     let fill_check =
         matches!(fields.get(12).map(|value| value.trim()), Some("1")).then_some("ShowError");

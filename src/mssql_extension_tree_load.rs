@@ -21,12 +21,14 @@ use ibcmd_core::limits::ResourceLimits;
 use ibcmd_core::storage::{StorageEntry, StorageImage};
 
 use crate::legacy_version::InfobaseConfigSourceVersion;
-use crate::load::compiled::{compile_edit, is_dropped, new_entry, with_payload};
+use crate::load::compiled::{compile_edit_with_body_sources, is_dropped, new_entry, with_payload};
 use crate::load::{TreeDiff, keys_by_output, relative_files};
 use crate::mssql_extension_stage::ExtensionStageRow;
 use crate::sql::SqlExec;
 
+mod inherited_form_events;
 mod retained_rights;
+use inherited_form_events::InheritedFormEvents;
 use retained_rights::{RetainedRights, retained_role_bodies};
 
 const CONFIG_DUMP_INFO: &str = "ConfigDumpInfo.xml";
@@ -114,15 +116,16 @@ pub(crate) fn compile_tree_edit_for_restructure(
     prefixes: &[String],
 ) -> Result<Option<TreeEdit>> {
     let base_export = Scratch::new("base");
+    let read_indexes =
+        crate::mssql_dump::extension::base_index_provider(sql, database, source_version);
+    let saved_indexes = std::sync::OnceLock::new();
+    let indexes: crate::mssql_dump::extension::BaseIndexProvider =
+        std::sync::Arc::new(move || saved_indexes.get_or_init(|| read_indexes()).clone());
     let report = crate::mssql_dump::extension::export_extension_image_to_source(
         active,
         &base_export.0,
         source_version,
-        Some(crate::mssql_dump::extension::base_index_provider(
-            sql,
-            database,
-            source_version,
-        )),
+        Some(indexes.clone()),
     )
     .context("failed to export the active extension image for comparison")?;
     if report.storage.failed > 0 || report.storage.opaque > 0 {
@@ -139,18 +142,17 @@ pub(crate) fn compile_tree_edit_for_restructure(
         prefixes,
         &base_export.0,
         keys_by_output(&report),
-        |image, expected| {
-            verify_export(
-                image,
-                expected,
-                source_version,
-                Some(crate::mssql_dump::extension::base_index_provider(
-                    sql,
-                    database,
-                    source_version,
-                )),
+        |changed| {
+            inherited_form_events::resolve_changed_forms(
+                sql,
+                database,
+                &indexes,
+                input_dir,
+                &base_export.0,
+                changed,
             )
         },
+        |image, expected| verify_export(image, expected, source_version, Some(indexes.clone())),
     );
     if compiled.is_err() && base_export.keep_if_asked() {
         return compiled.with_context(|| {
@@ -169,6 +171,7 @@ fn compile_tree_edit_from_export(
     prefixes: &[String],
     base_export: &Path,
     mut keys: BTreeMap<String, String>,
+    resolve_form_events: impl FnOnce(&[String]) -> Result<BTreeMap<String, InheritedFormEvents>>,
     verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<()>,
 ) -> Result<Option<TreeEdit>> {
     let mut diff = diff_trees_normalized(base_export, input_dir)?;
@@ -230,6 +233,7 @@ fn compile_tree_edit_from_export(
         added: diff.added.clone(),
         removed: diff.removed.clone(),
     };
+    let inherited_form_events = resolve_form_events(&compile_diff.changed)?;
     let root_row = if edits_root_properties {
         let key = keys
             .get("Configuration.xml")
@@ -244,20 +248,26 @@ fn compile_tree_edit_from_export(
     } else {
         None
     };
-    let mut edit = compile_edit(input_dir, base_rows, &compile_diff, &keys)
-        .map_err(|error| {
-            let text = error.to_string();
-            if text.contains("has already run in this process") {
-                anyhow!(
-                    "the staging compiler reads its base rows from a process-wide table, so one \
+    let mut edit = compile_edit_with_body_sources(
+        input_dir,
+        base_rows,
+        &compile_diff,
+        &keys,
+        inherited_form_events::compiler_sources(input_dir, &inherited_form_events),
+    )
+    .map_err(|error| {
+        let text = error.to_string();
+        if text.contains("has already run in this process") {
+            anyhow!(
+                "the staging compiler reads its base rows from a process-wide table, so one \
                      process compiles one extension's tree; load each changed extension with its \
                      own --extension"
-                )
-            } else {
-                anyhow!("{text}")
-            }
-        })
-        .context("failed to compile the changed objects")?;
+            )
+        } else {
+            anyhow!("{text}")
+        }
+    })
+    .context("failed to compile the changed objects")?;
     if let Some((key, base)) = root_row {
         let mut packed = edit.rows.remove(&key).unwrap_or(base);
         if let Some((old, new)) = version_edit {
@@ -279,6 +289,7 @@ fn compile_tree_edit_from_export(
             prefixes: &prefixes,
             roles_extended: roles_extended && root_default_roles_are_extended(&image, root_key),
             retained_role_rights: &retained_role_rights,
+            inherited_form_events: &inherited_form_events,
         },
     )?;
 
@@ -803,6 +814,7 @@ struct Expected<'a> {
     prefixes: &'a [String],
     roles_extended: bool,
     retained_role_rights: &'a BTreeMap<String, RetainedRights<'a>>,
+    inherited_form_events: &'a BTreeMap<String, InheritedFormEvents>,
 }
 
 impl Expected<'_> {
@@ -864,6 +876,12 @@ fn verify_export(
                     retained.matches(image, &want, &back)
                 } else {
                     same_content(path, &want, &back)
+                        || expected
+                            .inherited_form_events
+                            .get(path)
+                            .is_some_and(|form| {
+                                form.original == want && same_content(path, &form.resolved, &back)
+                            })
                         || (expected.roles_extended
                             && path == "Configuration.xml"
                             && equivalent_root_with_extended_default_roles(&back, &want))
@@ -1330,9 +1348,15 @@ mod tests {
         std::fs::write(target.0.join(ROLE_PATH), unsupported)?;
         assert!(retained_role_bodies(&image, &target.0, &base.0, &keys, &changed)?.is_empty());
         std::fs::write(target.0.join(ROLE_PATH), edited_xml)?;
-        let edit = compile_tree_edit_from_export(&target.0, &image, &[], &base.0, keys, |_, _| {
-            bail!("an unchanged role must not produce a stage")
-        })?;
+        let edit = compile_tree_edit_from_export(
+            &target.0,
+            &image,
+            &[],
+            &base.0,
+            keys,
+            |_| Ok(BTreeMap::new()),
+            |_, _| bail!("an unchanged role must not produce a stage"),
+        )?;
         assert!(edit.is_none());
         Ok(())
     }
@@ -2013,6 +2037,7 @@ mod tests {
             &[],
             &base.0,
             keys_by_output(&report),
+            |_| Ok(BTreeMap::new()),
             |image, expected| {
                 verify_export(image, expected, version, None)?;
                 let native_check = Scratch::new("dialog-native-compare");

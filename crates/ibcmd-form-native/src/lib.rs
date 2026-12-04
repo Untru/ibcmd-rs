@@ -248,7 +248,7 @@ pub fn format_native_events(
 }
 
 /// The uuid of one event, by the kind that declares it.
-fn form_event_uuid<'a>(
+pub fn form_event_uuid<'a>(
     owner_tag: &str,
     main_attribute_class: &str,
     name: &'a str,

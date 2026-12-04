@@ -121,6 +121,7 @@ pub use stage_guard::{StageRefused, StageVerification};
 pub use empty_stage::{
     EmptyStageAuditOptions, EmptyStageAuditReport, audit_empty_stage, empty_stage_summary,
 };
+pub(crate) use offline_compile::compile_source_rows_offline_with_body_sources;
 pub use offline_compile::{
     CompiledContainerRows, compile_source_rows_offline, pack_module_text, skipped_bodies,
 };

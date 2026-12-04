@@ -11,6 +11,7 @@
 
 use super::*;
 use crate::extension::borrowed_members::BorrowedMembers;
+use std::collections::HashMap;
 
 /// The name the prefetched rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
@@ -39,6 +40,22 @@ pub fn compile_source_rows_offline(
     base: std::collections::HashMap<String, Vec<u8>>,
     prefixes: &[String],
     fresh: &[String],
+) -> Result<CompiledContainerRows> {
+    compile_source_rows_offline_with_body_sources(
+        source_root,
+        base,
+        prefixes,
+        fresh,
+        HashMap::new(),
+    )
+}
+
+pub(crate) fn compile_source_rows_offline_with_body_sources(
+    source_root: &Path,
+    base: HashMap<String, Vec<u8>>,
+    prefixes: &[String],
+    fresh: &[String],
+    body_sources: HashMap<PathBuf, std::sync::Arc<Vec<u8>>>,
 ) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
     // The object rows' texts, to see whether a changed object's children
@@ -160,7 +177,10 @@ pub fn compile_source_rows_offline(
         }
     }
     let (metadata_xmls, common_module_xmls) = (metadata_xmls_in_base, common_module_xmls_in_base);
-    let source = MetadataSourceContext::new(source_root.to_path_buf());
+    let source = MetadataSourceContext::with_preloaded(
+        source_root.to_path_buf(),
+        std::sync::Arc::new(body_sources),
+    );
     // Every row comes from PREFETCHED_BASE_ROWS; a request that reaches
     // the database is a bug and fails.
     let sql = SqlExec::detached("an offline compile reads no database");
