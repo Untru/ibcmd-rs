@@ -31,6 +31,7 @@ use anyhow::{Result, anyhow, bail, ensure};
 use uuid::Uuid;
 
 mod classes;
+pub(crate) use classes::edit_root_leaf_headers_with_flags;
 pub use classes::{
     RootLeafAddition, RootMember, edit_owned_leaf_headers, edit_root_leaf_headers,
     transition_owned_leaves, transition_root_leaves,

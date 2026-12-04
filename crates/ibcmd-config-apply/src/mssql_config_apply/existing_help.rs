@@ -319,7 +319,7 @@ pub(super) fn compose_cache_epoch_with_projection(
     let mut typed = BTreeMap::new();
     for row in projection {
         ensure!(
-            [rows::REGISTRY, rows::XDTO].contains(&row.name.as_str())
+            [rows::REGISTRY, rows::XDTO, rows::SYNONYMS].contains(&row.name.as_str())
                 && typed.insert(row.name.clone(), row.bytes).is_none(),
             "unclassified or duplicate typed cache update"
         );
@@ -728,7 +728,7 @@ pub(super) fn plan(
         ..HelpPublication::default()
     };
     let mut registry_projection = None;
-    let mut owned_help_projection = None;
+    let mut root_cache_projection = Vec::new();
     match scope {
         Some(OrdinaryScope::Help(scope)) => admit_scope(
             &scope,
@@ -743,7 +743,7 @@ pub(super) fn plan(
         Some(OrdinaryScope::RegistryLeaf(scope)) => {
             publication.guard.push_str(&scope.guard);
             registry_projection = Some(scope.registry_for_epoch(&snapshot.params)?);
-            owned_help_projection = scope.owned_help_for_epoch(&snapshot.params)?;
+            root_cache_projection = scope.cache_rows_for_epoch(&snapshot.params)?;
         }
         None => {}
     }
@@ -757,10 +757,14 @@ pub(super) fn plan(
         } else {
             logical_stored_row("Params", &snapshot.params, rows::HELP_PROPS)?
         };
+    let owned_help_projection = root_cache_projection
+        .iter()
+        .position(|row| row.name == rows::HELP_PROPS)
+        .map(|index| root_cache_projection.remove(index));
     if owned_help_projection.is_some() {
         ensure!(
             !logical_params.contains_key(&rows::HELP_PROPS.to_ascii_lowercase()),
-            "owned Template HelpProps cannot mix an independent property rewrite"
+            "root leaf HelpProps cannot mix an independent property rewrite"
         );
     }
     let owned_help = owned_help_projection.map(|service| service.bytes);
@@ -788,6 +792,7 @@ pub(super) fn plan(
             "retained root leaf cannot mix a distinct EDS service projection"
         );
         typed_projection.push(registry);
+        typed_projection.extend(root_cache_projection);
     }
     // Native ordinary publications recreate every known SI cache header,
     // including unchanged payloads; siVersions only renews Modified.

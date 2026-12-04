@@ -258,12 +258,14 @@ fn compile_source_rows_offline_inner(
             };
         if !adopted
             && (new_root_template_body
+                || (properties.kind == ibcmd_restructure::service_cache::COMMON_FORM_KIND
+                    && edits.is_some_and(|edits| edits.contains(&relative(xml))))
                 || ibcmd_restructure_engine::restructure::bootstrap::is_registry_only_root_leaf_kind(
                     &properties.kind,
                 ))
         {
             // The legacy header patch cannot express the complete properties
-            // of descriptor-only leaves (e.g. EventSubscription.Event).
+            // of descriptor-only leaves or CommonForm's flags/presentations.
             // Recompile only where the entire old AST can be reconstructed;
             // an unrepresented native field still belongs to the base.
             use crate::metadata_model::{compile_descriptor, export};

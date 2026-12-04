@@ -284,6 +284,12 @@ and `verify-change` / `review-change` to each integrated increment.
   reference graph (the compressed inverse registry is still different).
   Real distributed registrations, live SQL, independent native same-stage
   evidence and other structural/runtime families remain open.
+  [Existing CommonForm lifecycle](evidence/existing-common-form-lifecycle-20261204.md)
+  binds common-form membership, retained flags and presentations, managed
+  optional bodies, complete registry and exact active HelpProps/Synonyms
+  to the portable and SQL Server plans on both profiles. The real File
+  cycles and offline SQL plans pass; live same-stage SQL/native, ordinary
+  body/help assets and general owned Form transitions remain open.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,

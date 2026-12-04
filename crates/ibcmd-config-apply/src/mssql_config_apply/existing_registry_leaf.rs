@@ -45,7 +45,7 @@ pub(super) struct BoundRegistryEdit {
     pub(super) new_leaf_kinds: HashMap<String, &'static str>,
     pub(super) registry: ServiceRow,
     pub(super) old_registry: Vec<u8>,
-    owned_help_props: Option<(Vec<u8>, ServiceRow)>,
+    cache_preimages: Vec<(Vec<u8>, ServiceRow)>,
     pub(super) header_changes: usize,
     pub(super) guard: String,
 }
@@ -61,15 +61,27 @@ impl BoundRegistryEdit {
         Ok(self.registry.clone())
     }
 
-    pub(super) fn owned_help_for_epoch(&self, params: &[StoredRow]) -> Result<Option<ServiceRow>> {
-        let Some((before, after)) = &self.owned_help_props else {
-            return Ok(None);
-        };
-        ensure!(
-            logical_stored_row("Params", params, HELP_PROPS)?.as_ref() == Some(before),
-            "owned Template HelpProps preimage changed after the complete snapshot"
-        );
-        Ok((before != &after.bytes).then(|| after.clone()))
+    pub(super) fn cache_rows_for_epoch(&self, params: &[StoredRow]) -> Result<Vec<ServiceRow>> {
+        let mut rows = Vec::new();
+        for (before, after) in &self.cache_preimages {
+            ensure!(
+                logical_stored_row("Params", params, &after.name)?.as_ref() == Some(before),
+                "root leaf cache preimage changed after the complete snapshot: {}",
+                after.name
+            );
+            if before != &after.bytes {
+                rows.push(after.clone());
+            }
+        }
+        Ok(rows)
+    }
+
+    #[cfg(test)]
+    fn owned_help_for_epoch(&self, params: &[StoredRow]) -> Result<Option<ServiceRow>> {
+        Ok(self
+            .cache_rows_for_epoch(params)?
+            .into_iter()
+            .find(|row| row.name == HELP_PROPS))
     }
 }
 
@@ -131,12 +143,43 @@ pub(super) fn candidate(
         &root.configuration_uuid,
     )?)?)?;
     let kinds = crate::metadata_model::export::names::root_kinds(&tree);
+    if changed.is_empty()
+        && !has_new_body
+        && !kinds
+            .values()
+            .any(|kind| *kind == ibcmd_restructure::service_cache::EXCHANGE_PLAN_KIND)
+    {
+        let empty_deletion = if has_deleted {
+            let rows = mssql::read_named_rows(
+                client,
+                database,
+                SelectedTable::ConfigSave,
+                &BTreeSet::from([configuration_rows::DELETED.to_owned()]),
+            )?;
+            let marker = logical_stored_row("ConfigSave", &rows, configuration_rows::DELETED)?
+                .context("root leaf routing deletion marker missing")?;
+            ibcmd_module_blob::parse_deleted_plain(&inflate_complete_row(&marker)?)?.is_empty()
+        } else {
+            true
+        };
+        if empty_deletion {
+            // A body-only copy with no declared application nodes has its
+            // existing typed route. Do not read the complete descriptor graph.
+            return Ok(false);
+        }
+    }
     let recognized = |kind: &str| {
         is_registry_only_root_leaf_kind(kind) || optional_root_leaf_body_suffix(kind).is_some()
     };
     if changed
         .iter()
         .any(|id| kinds.get(id).is_some_and(|kind| recognized(kind)))
+    {
+        return Ok(true);
+    }
+    if changed_body_owners
+        .iter()
+        .any(|id| kinds.get(id) == Some(&ibcmd_restructure::service_cache::COMMON_FORM_KIND))
     {
         return Ok(true);
     }
@@ -431,14 +474,13 @@ fn bind(
     active: &HashMap<(String, i32), RowMeta>,
 ) -> Result<Option<BoundRegistryEdit>> {
     let mut check = check_change(source, profile)?;
-    let optional_leaf = if check.stats.added_files != 0
-        || check.stats.removed_files != 0
-        || crate::portable::display::admit(source, &check)?.is_none()
-    {
-        admit_optional_leaf_lifecycle(source, profile, &mut check)?
-    } else {
-        None
-    };
+    let ordinary_display = crate::portable::display::admit(source, &check)?.is_some();
+    let optional_leaf =
+        if check.stats.added_files != 0 || check.stats.removed_files != 0 || !ordinary_display {
+            admit_optional_leaf_lifecycle(source, profile, &mut check)?
+        } else {
+            None
+        };
     let role_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.role_lifecycle);
@@ -454,7 +496,24 @@ fn bind(
         }
     };
     let owned = if proof.is_none() {
-        crate::portable::owned_templates::admit_owned_templates(source, profile, &mut check)?
+        use ibcmd_restructure::{
+            names::{DbNames, EXCHANGE_NODE_KIND},
+            service_cache::DB_NAMES,
+        };
+        let require_body_proof = !ordinary_display || {
+            let dbnames = logical_stored_row("Params", &source.params, DB_NAMES)?
+                .context("root leaf routing DBNames missing")?;
+            DbNames::parse_row(&dbnames)?
+                .numbers_of(EXCHANGE_NODE_KIND)
+                .next()
+                .is_some()
+        };
+        crate::portable::owned_templates::admit_owned_templates(
+            source,
+            profile,
+            &mut check,
+            require_body_proof,
+        )?
     } else {
         None
     };
@@ -586,7 +645,7 @@ fn bind(
             new_leaf_kinds,
             registry: proof.registry,
             old_registry,
-            owned_help_props: Some((before_help, proof.help_props)),
+            cache_preimages: vec![(before_help, proof.help_props)],
             header_changes: proof.changed_templates.len(),
             guard,
         }));
@@ -659,6 +718,15 @@ fn bind(
         .iter()
         .filter(|change| change.registry_header_changed)
         .count();
+    let cache_preimages = proof
+        .common_form_caches
+        .into_iter()
+        .map(|row| {
+            let before = logical_stored_row("Params", &source.params, &row.name)?
+                .context("root Form cache preimage absent")?;
+            Ok((before, row))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut guard = mssql::guard_sql(source)?;
     append_empty_scope_guard(&mut guard);
     Ok(Some(BoundRegistryEdit {
@@ -674,7 +742,7 @@ fn bind(
         new_leaf_kinds,
         registry: proof.registry.registry,
         old_registry,
-        owned_help_props: None,
+        cache_preimages,
         header_changes,
         guard,
     }))
@@ -1583,6 +1651,7 @@ mod tests {
     enum FixtureLeaf {
         Picture,
         Module,
+        Form,
     }
 
     fn resource_stage(
@@ -1613,15 +1682,42 @@ mod tests {
                 "CovHandlers",
                 "CommonModules/CovHandlers.xml",
             ),
+            FixtureLeaf::Form => (
+                "CommonForm",
+                "CovFormType_Managed",
+                "CommonForms/CovFormType_Managed.xml",
+            ),
         };
         let mut xml = fs::read(public.join(descriptor)).unwrap();
-        if changed_property {
-            assert!(matches!(leaf, FixtureLeaf::Module));
+        if matches!(leaf, FixtureLeaf::Form) {
+            let value = if changed_property {
+                "Edited caption"
+            } else {
+                "Initial caption"
+            };
             let prior = String::from_utf8(xml).unwrap();
-            let next = prior.replace(
-                "<ClientManagedApplication>false</ClientManagedApplication>",
-                "<ClientManagedApplication>true</ClientManagedApplication>",
-            );
+            let next = prior.replace("<ExtendedPresentation/>", &format!("<ExtendedPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>{value}</v8:content></v8:item></ExtendedPresentation>"));
+            assert_ne!(prior, next);
+            xml = next.into_bytes();
+        }
+        if changed_property {
+            let prior = String::from_utf8(xml).unwrap();
+            let next = match leaf {
+                FixtureLeaf::Module => prior.replace(
+                    "<ClientManagedApplication>false</ClientManagedApplication>",
+                    "<ClientManagedApplication>true</ClientManagedApplication>",
+                ),
+                FixtureLeaf::Form => prior
+                    .replace(
+                        "<UseStandardCommands>true</UseStandardCommands>",
+                        "<UseStandardCommands>false</UseStandardCommands>",
+                    )
+                    .replace(
+                        "<IncludeHelpInContents>false</IncludeHelpInContents>",
+                        "<IncludeHelpInContents>true</IncludeHelpInContents>",
+                    ),
+                FixtureLeaf::Picture => panic!("no Picture property edit in this fixture"),
+            };
             assert_ne!(prior, next);
             xml = next.into_bytes();
         }
@@ -1699,6 +1795,16 @@ mod tests {
                         .unwrap()
                         .blob
                 }
+                FixtureLeaf::Form => {
+                    let xml =
+                        fs::read(public.join("CommonForms/CovManagedFormTemplate/Ext/Form.xml"))
+                            .unwrap();
+                    ibcmd_metadata_blob::pack_form_body_blob_from_form_xml_base_free(
+                        &xml, None, None,
+                    )
+                    .unwrap()
+                    .blob
+                }
             };
             packed.insert(body_name.clone(), bytes);
         }
@@ -1721,6 +1827,11 @@ mod tests {
     #[test]
     fn common_module_lifecycle_binds_sql_and_shared_postgres_publication() {
         resource_lifecycle_binds_sql_and_shared_postgres_publication(FixtureLeaf::Module);
+    }
+
+    #[test]
+    fn common_form_lifecycle_binds_sql_and_shared_postgres_publication() {
+        resource_lifecycle_binds_sql_and_shared_postgres_publication(FixtureLeaf::Form);
     }
 
     fn report_schema_stage(
@@ -1921,8 +2032,9 @@ mod tests {
                     row.modified = stamp.clone();
                 }
                 let binding = "synthetic retained Report schema facts".to_owned();
-                let context =
-                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                let context = ChangeContext::verified(&source, binding.clone(), profile, false)
+                    .unwrap()
+                    .with_configuration_registration_absent(true);
                 let facts = StructuralFacts::verified(
                     &source,
                     binding,
@@ -2324,15 +2436,23 @@ mod tests {
                         (meta.key(), meta)
                     })
                     .collect();
-                assert!(
+                let ordinary_body_only = !wide && from >= 2 && to >= 2;
+                assert_eq!(
                     candidate(&SelectedSnapshot(&source), "synthetic", &staged, &active)
                         .unwrap_or_else(|err| panic!(
                             "SQL routing {profile:?}/{from}->{to}: {err:#}"
-                        ))
+                        )),
+                    !ordinary_body_only
                 );
-                let proof = bind(&source, profile, &staged, &active)
-                    .unwrap_or_else(|err| panic!("{profile:?}/{from}->{to}: {err:#}"))
-                    .expect("physical owned Template plan");
+                let bound = bind(&source, profile, &staged, &active)
+                    .unwrap_or_else(|err| panic!("{profile:?}/{from}->{to}: {err:#}"));
+                if ordinary_body_only {
+                    assert!(bound.is_none());
+                    // Both directions and nonempty settled extension facts
+                    // are covered by the ordinary-route regression below.
+                    continue;
+                }
+                let proof = bound.expect("physical owned Template plan");
                 assert!(proof.resource_lifecycle && !proof.role_lifecycle);
                 assert_eq!(proof.added_rows, added);
                 assert_eq!(
@@ -2437,7 +2557,7 @@ mod tests {
                 )
                 .unwrap();
                 let context = context.with_structural_facts(&source, facts).unwrap();
-                if wide {
+                {
                     assert!(plan_change(&source, &context, &stamp).is_err());
                     assert!(
                         plan_change(
@@ -2471,6 +2591,82 @@ mod tests {
                 }
                 for name in &removed {
                     assert!(!applied.output().active.iter().any(|row| &row.name == name));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_owned_template_body_without_nodes_preserves_the_ordinary_route() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (from, to) in [(2, 3), (3, 2)] {
+                let (before, _) = physical_template_stage_for(profile, from, false);
+                let (after, _) = physical_template_stage_for(profile, to, false);
+                let expected = after.clone();
+                let (mut source, added, removed) = transition_packed(profile, before, after);
+                assert!(added.is_empty() && removed.is_empty());
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let m = meta(row);
+                        (m.key(), m)
+                    })
+                    .collect();
+                // No membership or service delta needs the new structural route.
+                assert!(bind(&source, profile, &staged, &active).unwrap().is_none());
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "ordinary body-only edit with a settled extension".to_owned();
+                let context =
+                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                let facts = StructuralFacts::verified(
+                    &source,
+                    binding,
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        registered: 1,
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context = context.with_structural_facts(&source, facts).unwrap();
+                let plan = plan_change(&source, &context, &stamp).unwrap();
+                assert!(plan.created_tables().is_empty() && plan.output().staged.is_empty());
+                assert_eq!(plan.output().schema_storage, source.schema_storage);
+                for name in [REGISTRY, HELP_PROPS] {
+                    assert_eq!(
+                        logical_stored_row("Params", &source.params, name).unwrap(),
+                        logical_stored_row("Params", &plan.output().params, name).unwrap()
+                    );
+                }
+                for (name, bytes) in expected.iter().filter(|(name, _)| name.ends_with(".0")) {
+                    assert_eq!(
+                        logical_stored_row("Config", &plan.output().active, name)
+                            .unwrap()
+                            .as_ref(),
+                        Some(bytes)
+                    );
                 }
             }
         }
@@ -2547,13 +2743,15 @@ mod tests {
         };
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
             let mut transitions = vec![(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)];
-            if matches!(leaf, FixtureLeaf::Module) {
+            if matches!(leaf, FixtureLeaf::Module | FixtureLeaf::Form) {
                 transitions.extend([(2, 3), (3, 2)]);
             }
             for (from, to) in transitions {
                 let (before, _, _) = resource_stage(profile, leaf, from > 0, from >= 2, from == 3);
                 let (after, body, catalog) =
                     resource_stage(profile, leaf, to > 0, to >= 2, to == 3);
+                let expected =
+                    matches!(leaf, FixtureLeaf::Form).then(|| first_packed(profile, after.clone()));
                 let (mut source, added, removed) = transition_packed(profile, before, after);
                 let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
                 let names = staged
@@ -2587,11 +2785,33 @@ mod tests {
                         == logical_stored_row("Params", &source.params, REGISTRY)
                             .unwrap()
                             .unwrap(),
-                    from != 0 && to != 0
+                    from != 0
+                        && to != 0
+                        && !(matches!(leaf, FixtureLeaf::Form) && (from == 3 || to == 3))
                 );
                 let mut drifted = staged.clone();
                 drifted[0].sha256.clear();
                 assert!(bind(&source, profile, &drifted, &active).is_err());
+                let epoch = if expected.is_some() {
+                    let mut cache_rows = proof.cache_rows_for_epoch(&source.params).unwrap();
+                    let help = cache_rows
+                        .iter()
+                        .position(|row| row.name == HELP_PROPS)
+                        .map(|at| cache_rows.remove(at).bytes);
+                    cache_rows.push(proof.registry_for_epoch(&source.params).unwrap());
+                    let mut earlier = Vec::new();
+                    let epoch = super::super::existing_help::compose_cache_epoch_with_projection(
+                        &source.params,
+                        &mut earlier,
+                        help,
+                        cache_rows,
+                    )
+                    .unwrap();
+                    assert!(earlier.is_empty());
+                    Some(epoch)
+                } else {
+                    None
+                };
                 let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
                 for row in source
                     .active
@@ -2627,6 +2847,43 @@ mod tests {
                         .unwrap(),
                     proof.registry.bytes
                 );
+                if let (Some(expected), Some(epoch)) = (&expected, &epoch) {
+                    for name in [HELP_PROPS, ibcmd_restructure::service_cache::rows::SYNONYMS] {
+                        let prior = logical_stored_row("Params", &source.params, name)
+                            .unwrap()
+                            .unwrap();
+                        let expected = logical_stored_row("Params", &expected.params, name)
+                            .unwrap()
+                            .unwrap();
+                        let actual = logical_stored_row("Params", &plan.output().params, name)
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(
+                            inflate_complete_row(&actual).unwrap(),
+                            inflate_complete_row(&expected).unwrap(),
+                            "{profile:?} {from}->{to} {name}"
+                        );
+                        let projected = proof
+                            .cache_rows_for_epoch(&source.params)
+                            .unwrap()
+                            .into_iter()
+                            .find(|row| row.name == name)
+                            .map_or(prior, |row| row.bytes);
+                        assert_eq!(actual, projected);
+                        let rewrite = epoch
+                            .iter()
+                            .find(|row| row.before[0].name.eq_ignore_ascii_case(name))
+                            .unwrap();
+                        assert_eq!(rewrite.new_bytes, actual);
+                        let mut drifted = source.params.clone();
+                        drifted
+                            .iter_mut()
+                            .find(|r| r.name.eq_ignore_ascii_case(name))
+                            .unwrap()
+                            .bytes[0] ^= 1;
+                        assert!(proof.cache_rows_for_epoch(&drifted).is_err());
+                    }
+                }
                 assert_eq!(
                     logical_stored_row("Config", &plan.output().active, &catalog).unwrap(),
                     logical_stored_row("Config", &source.active, &catalog).unwrap()

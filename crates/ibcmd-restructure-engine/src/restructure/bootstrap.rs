@@ -713,10 +713,7 @@ pub fn plan_with_clock(
                     }
                     let mut flags = (0, 0);
                     if let Some(form) = verified.common_form {
-                        flags = (
-                            u8::from(form.include_help_in_contents),
-                            u8::from(form.use_standard_commands),
-                        );
+                        flags = forms::registry_flags(&form);
                         common_forms.push(form);
                     }
                     if let Some(constant) = verified.constant {

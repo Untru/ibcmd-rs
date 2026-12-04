@@ -73,6 +73,7 @@ pub(crate) fn admit_owned_templates(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
     verdict: &mut Verdict,
+    require_retained_body_proof: bool,
 ) -> Result<Option<OwnedTemplateStage>> {
     if verdict.incomplete
         || verdict.stats.unreadable != 0
@@ -104,6 +105,11 @@ pub(crate) fn admit_owned_templates(
             })
             .is_some_and(|role| verdict.stats.body_rows_by_role.contains_key(role.name));
     let retained_body_only = body_hint && changed.is_empty() && !membership_delta;
+    if retained_body_only && !require_retained_body_proof {
+        // Existing typed copy has no registry or node side effect. Do not
+        // impose a structural/empty-extension scope where it is not needed.
+        return Ok(None);
+    }
     if !has_template && !schema_reference && !membership_delta && !retained_body_only {
         return Ok(None);
     }

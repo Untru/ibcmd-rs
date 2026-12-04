@@ -173,6 +173,37 @@ strict criterion. The preimage is a native-created database, but the new
 same-stage native XML oracle has not been run, and this is not a live SQL
 measurement. No equality baseline was weakened to admit the replay.
 
+The complete local `cargo xtask check` at the sealed implementation
+checkpoint `14ec97e87` later completed all 37 steps, including the entire
+root integration suite, Coverage round-trip target and affected crates.
+The three required GitHub checks at evidence-only head `1003be086` also
+passed (Quality, OpenSpec strict and Offline matrix Windows; Actions run
+`47261808703`). These results do not stand in for the final release gate
+or independent same-stage database measurements.
+
+## Independent review correction
+
+The independent reviewer reran the targeted engine, SQL, dump, XML and File
+suites and the derived functional-option Coverage case. It identified two
+portable admission issues: a no-Node pure retained Template body replacement
+was being captured by the new structural proof (unnecessarily requiring an
+empty extension state), and absent physical registration evidence was
+implicitly accepted for a false registration-work flag.
+
+The new regression
+`retained_owned_template_body_without_nodes_preserves_the_ordinary_route`
+first failed at the SQL binder's expected `None` (ordinary typed-copy route).
+After correction it passes both replacement directions on both profiles,
+including a settled registered-extension fact in the portable plan. The
+ordinary route copies the exact validated body and preserves schema, registry
+and HelpProps. The new structural proof is required for actual membership,
+descriptor or otherwise unhandled body transitions and non-distributed Node
+scope; it now requires **explicit** positive physical registration-absence
+evidence on File/PG. The SQL routing hint does not fetch a closed graph for a
+no-node retained-only body copy with an empty deletion marker. All 20
+`existing_registry_leaf::` tests pass, including wide-Node membership and
+body replacements and the negative controls for missing or false absence.
+
 The remaining native same-stage comparisons of the added child variants,
 live SQL transactions, additional structural owner variants, combined
 registration/security/runtime migrations and the rest of the command suite

@@ -166,7 +166,18 @@ pub fn edit_root_leaf_headers(
     root: &str,
     changes: &[(RootLeafAddition, RootLeafAddition)],
 ) -> Result<Vec<u8>> {
-    edit_scoped_leaf_headers(text, root, root, changes)
+    edit_scoped_leaf_headers(text, root, root, changes, &BTreeSet::new())
+}
+
+/// Both flags have independently verified descriptor meanings for the
+/// selected root form identities. No other header edit may change flags.
+pub(crate) fn edit_root_leaf_headers_with_flags(
+    text: &[u8],
+    root: &str,
+    changes: &[(RootLeafAddition, RootLeafAddition)],
+    verified_flags: &BTreeSet<String>,
+) -> Result<Vec<u8>> {
+    edit_scoped_leaf_headers(text, root, root, changes, verified_flags)
 }
 
 pub fn edit_owned_leaf_headers(
@@ -176,7 +187,7 @@ pub fn edit_owned_leaf_headers(
     changes: &[(RootLeafAddition, RootLeafAddition)],
 ) -> Result<Vec<u8>> {
     ensure!(owner != root, "owned leaf requires a non-root owner");
-    edit_scoped_leaf_headers(text, root, owner, changes)
+    edit_scoped_leaf_headers(text, root, owner, changes, &BTreeSet::new())
 }
 
 fn edit_scoped_leaf_headers(
@@ -184,6 +195,7 @@ fn edit_scoped_leaf_headers(
     root: &str,
     owner: &str,
     changes: &[(RootLeafAddition, RootLeafAddition)],
+    verified_flags: &BTreeSet<String>,
 ) -> Result<Vec<u8>> {
     let original = parse(text)?;
     ensure!(
@@ -192,14 +204,18 @@ fn edit_scoped_leaf_headers(
     );
     let membership = scoped_members(&original, root, owner)?;
     let mut seen = BTreeSet::new();
+    let mut flag_changes = BTreeSet::new();
     let mut edits = Vec::new();
     for (before, after) in changes {
         ensure!(
             before.member == after.member
-                && before.flags == after.flags
+                && (before.flags == after.flags || verified_flags.contains(&before.member.uuid))
                 && seen.insert(before.member.uuid.as_str()),
             "root leaf header edit changes identity, class or flags, or repeats an owner"
         );
+        if before.flags != after.flags {
+            flag_changes.insert(before.member.uuid.clone());
+        }
         let index = original
             .index_of(&before.member.uuid)
             .context("retained root leaf header missing")?;
@@ -220,6 +236,10 @@ fn edit_scoped_leaf_headers(
             edits.push((record.start, record.end, new.into_bytes()));
         }
     }
+    ensure!(
+        flag_changes == *verified_flags,
+        "flag transition does not match its verified owner census"
+    );
     let result = replace(text, edits)?;
     let verified = parse(&result)?;
     ensure!(

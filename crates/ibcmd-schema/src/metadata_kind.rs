@@ -9,6 +9,7 @@ pub const COMMON_TEMPLATE_KIND: &str = "CommonTemplate";
 pub const COMMON_PICTURE_KIND: &str = "CommonPicture";
 pub const CONFIGURATION_KIND: &str = "Configuration";
 pub const COMMON_FORM_KIND: &str = "CommonForm";
+pub const FORM_KIND: &str = "Form";
 pub const CATALOG_KIND: &str = "Catalog";
 pub const DOCUMENT_KIND: &str = "Document";
 pub const REPORT_KIND: &str = "Report";

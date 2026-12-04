@@ -7,12 +7,13 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::{ObjectOp, RuleId, Verdict};
 use ibcmd_module_blob::DeletedEntryKind;
 use ibcmd_restructure::service_cache::{
-    COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, CONFIGURATION_KIND,
-    configuration_rows as rows, rows::REGISTRY,
+    COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
+    CONFIGURATION_KIND, configuration_rows as rows,
+    rows::{HELP_PROPS, REGISTRY, SYNONYMS},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ExistingRootRegistryInput, ExistingRootRegistryProjection, RootLeafService,
-    is_registry_only_root_leaf_kind, optional_root_leaf_body_suffix,
+    ServiceRow, is_registry_only_root_leaf_kind, optional_root_leaf_body_suffix,
     project_existing_root_registry,
 };
 
@@ -23,6 +24,7 @@ use crate::snapshot::{ActiveConfiguration, ConfigurationSnapshot};
 pub struct RootRegistryStageProjection {
     source_fingerprint: [u8; 32],
     pub registry: ExistingRootRegistryProjection,
+    pub common_form_caches: Vec<ServiceRow>,
     pub added_rows: BTreeSet<String>,
     pub removed_rows: BTreeSet<String>,
     pub palette_version_changed: bool,
@@ -259,6 +261,7 @@ fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
         COMMON_TEMPLATE_KIND,
         COMMON_PICTURE_KIND,
         COMMON_MODULE_KIND,
+        COMMON_FORM_KIND,
     ]
     .into_iter()
     .map(|kind| {
@@ -276,6 +279,15 @@ fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
     let after = super::check::version_entries(&staged)?;
     let old = Rows::new(&source.active);
     let pending = Rows::new(&source.staged);
+    let form_names = super::check::root_body_names_many(
+        &source.active,
+        &source.staged,
+        &[(
+            COMMON_FORM_KIND,
+            optional_root_leaf_body_suffix(COMMON_FORM_KIND)
+                .context("CommonForm body route missing")?,
+        )],
+    )?;
     for body in &names {
         let owner = body
             .split_once('.')
@@ -289,7 +301,25 @@ fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
             return Ok(true);
         }
     }
-    Ok(false)
+    // A retained body replacement needs the complete form proof only when
+    // it is an isolated form transition. Existing mixed body-only routes
+    // keep their own typed validator and must not be captured by this hint.
+    let mut replaced_form = false;
+    for body in &form_names {
+        if pending.contains(body)
+            && old.complete_content(body)? != pending.complete_content(body)?
+        {
+            replaced_form = true;
+        }
+    }
+    let control = [rows::ROOT, rows::VERSION, rows::VERSIONS, rows::DELETED];
+    Ok(replaced_form
+        && before.keys().eq(after.keys())
+        && pending.names().all(|name| {
+            control.contains(&name.as_str())
+                || form_names.contains(name)
+                || old.same_payload(&pending, name)
+        }))
 }
 
 pub(crate) fn admit_optional_leaf_lifecycle(
@@ -352,7 +382,8 @@ pub(crate) fn admit_optional_leaf_lifecycle(
                 RootLeafService::StyleResource { .. }
                 | RootLeafService::CommonTemplateResource { .. }
                 | RootLeafService::CommonPictureResource { .. }
-                | RootLeafService::CommonModuleResource { .. } => resource_change = true,
+                | RootLeafService::CommonModuleResource { .. }
+                | RootLeafService::CommonFormResource { .. } => resource_change = true,
                 _ => anyhow::bail!(
                     "optional root leaf lifecycle mixes a distinct runtime transition"
                 ),
@@ -391,6 +422,10 @@ pub(crate) fn admit_optional_leaf_lifecycle(
             | (
                 RootLeafService::CommonModuleResource { .. },
                 RootLeafService::CommonModuleResource { .. },
+            )
+            | (
+                RootLeafService::CommonFormResource { .. },
+                RootLeafService::CommonFormResource { .. },
             ) => {
                 ensure!(
                     change.before.uuid == change.after.uuid
@@ -405,6 +440,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
                         | RootLeafService::CommonTemplateResource { .. }
                         | RootLeafService::CommonPictureResource { .. }
                         | RootLeafService::CommonModuleResource { .. }
+                        | RootLeafService::CommonFormResource { .. }
                 );
                 renamed |= change.before_name != change.after_name;
                 let (suffix, before) = change
@@ -771,6 +807,18 @@ pub fn project_root_registry_stage(
         registry: &active_registry,
         profile,
     })?;
+    let common_form_caches = if registry.has_common_form_cache_transition() {
+        registry.plan_common_form_caches(
+            &params
+                .stored(HELP_PROPS)
+                .context("active CommonForm HelpProps row missing")?,
+            &params
+                .stored(SYNONYMS)
+                .context("active CommonForm presentation row missing")?,
+        )?
+    } else {
+        Vec::new()
+    };
     let palette_version_changed = {
         use ibcmd_metadata_model::metadata_model::root::project_palette_version;
         use ibcmd_restructure::{
@@ -866,6 +914,7 @@ pub fn project_root_registry_stage(
     Ok(RootRegistryStageProjection {
         source_fingerprint: source.fingerprint()?,
         registry,
+        common_form_caches,
         added_rows,
         removed_rows,
         palette_version_changed,

@@ -1,0 +1,94 @@
+# Existing CommonForm lifecycle (#817)
+
+The existing first-publication model already has exact native-created
+bodyless Ordinary/Managed and managed-body cohorts on both profiles; see
+[initial bodyless CommonForms](initial-bodyless-common-forms-20261203.md).
+Existing configurations did not have the corresponding membership, retained
+property and optional-body transition. This change uses the complete closed
+descriptor graph, exact stored ASTs, versions and asset census; it does not
+reinterpret a bodyless object as one with an invented body.
+
+## Failing-first evidence and shared rules
+
+The public generated CommonForm cohort regression first refused with
+`root member CommonForm has no measured leaf registry projection`.
+The complete registry comparison next exposed the two flags already measured
+and emitted by the first-publication builder: IncludeHelpInContents and
+UseStandardCommands. The first and retained generators now use one typed
+flag function. A retained registry header edit may change flags only for
+explicitly verified CommonForm identities; the exact prior record and class,
+parent, membership and unrelated bytes remain bound.
+
+The closed CommonForm owner carries its form type, header and localized
+presentation facts. Present managed bundles use the existing complete form
+container validator with the closed source names. Unexpected auxiliary rows,
+present ordinary bundles without a measured validator, corrupt bodies and
+inconsistent versions/descriptor identity do not enter this transition.
+
+The prior property/presentation caches are checked as complete collections:
+the exact selected values must agree with the descriptor. Inserting or
+removing a property key uses the measured initial registry traversal phases,
+including the dependency-map insertion sequences already stored in the global
+HelpProps properties. Presentation keys use the existing root class order
+and the owned-form traversal under their respective owners. Active ordering
+must match the model whenever a map changes; unrelated property values are
+retained, not recompiled. A map that does not change preserves the exact
+packed payload, including a historical order. Duplicate keys or properties,
+unbound owners and stale cache preimages are rejected.
+
+The actual File CLI regression passed initial managed bodies and optional
+body removal/restoration, then the source overlay refused the retained
+flag/caption edit (step 3) at `CommonForms/CovFormType_Managed.xml`. The same
+edited XML compiled base-free and exported exactly. The legacy header patch
+was still used when the descriptor identity was retained. The overlay now
+uses the existing complete typed descriptor route for an edited CommonForm
+only when the **entire old AST** can be reconstructed. The normal source
+verification remains mandatory; no unverified candidate is applied.
+
+## Verification
+
+```text
+cargo test --locked -p ibcmd-restructure-engine --test bootstrap common_forms:: -- --nocapture
+cargo test --locked -p ibcmd-config-apply --lib common_form_lifecycle_binds_sql_and_shared_postgres_publication -- --nocapture
+cargo test --locked -p ibcmd-rs --test integration existing_file_common_form_lifecycle_on_both_exact_profiles --no-default-features -- --nocapture
+```
+
+- Eight two-way CommonForm cohorts (four compositions per exact profile),
+  with seven bodyless forms per cohort: ordinary/managed, flag values,
+  localized caption/explanation, other physical owners, existing owned
+  forms and deliberately colliding type-dependency keys. Forward and reverse
+  registry, HelpProps and presentation payloads equal the complete
+  first-publication model. Duplicate property/presentation cache and
+  corrupt-body negatives refuse. The retained managed geographical form
+  test independently binds insertion/removal of its exact validated body.
+- Sixteen directed SQL binder/portable PostgreSQL planner transitions (eight
+  per platform): absent, descriptor-only, populated and edited caption/flags.
+  The SQL Server epoch consumes both exact held cache preimages and agrees
+  with the portable planner and independently regenerated first-publication
+  payloads. Corrupted selected preimages are refused before the epoch.
+- Actual File CLI on 8.3.27.2214 and 8.5.1.1529: two first base creations and
+  twenty subsequent directed edits (ten per platform). The two native
+  Coverage managed button bodies are added, removed, replaced and restored;
+  membership and localized/flag properties change and restore. Every stage
+  exports exactly the complete input tree, preserves every non-configuration
+  physical relation and its records, empties staging, and repeats apply
+  without changing the file. Removing the form restores the preceding
+  complete inflated registry, HelpProps and presentation payload.
+- Required native-free CLI subprocesses are invoked with the existing
+  empty-PATH helper. No baseline, policy exception or vendor adaptation was
+  used to admit the changes.
+- Full engine bootstrap target: 207 passed, 0 failed. Full config-apply
+  unit suite: 362 passed, 0 failed, 15 existing opt-in/ignored cases.
+  Scoped Clippy for both crates with `-D warnings`, the physical-adapter
+  policy guard and strict OpenSpec validation passed.
+- At the integrated correction checkpoint, all four existing root Common
+  resource File tests (Template, Picture, Module, Form) and all four physical
+  and wide owned-Template File regression tests passed. The two profiles
+  were exercised inside each test; no existing corpus expectation changed.
+
+These are permanent generated compact tests and the shared SQL planner,
+not a new live SQL or same-stage native measurement. Existing present
+ordinary binary forms, CommonForm help attachments, arbitrary historical
+cache layouts, owned Form membership and combined runtime/security/extension
+lifecycle work remain acceptance items. New native/SQL laboratory runs were
+not launched while the F disk dropped below the existing reserve.

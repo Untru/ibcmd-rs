@@ -135,7 +135,12 @@ pub fn plan_change(
         None
     };
     let owned_templates = if lifecycle.is_none() && registry_leaf.is_none() {
-        super::owned_templates::admit_owned_templates(source, context.profile, &mut verdict)?
+        super::owned_templates::admit_owned_templates(
+            source,
+            context.profile,
+            &mut verdict,
+            context.registration_work || display.is_none(),
+        )?
     } else {
         None
     };
@@ -143,9 +148,7 @@ pub fn plan_change(
         display = None;
     }
     let registration_free = if let Some(template) = &owned_templates {
-        context
-            .configuration_registration_absent
-            .unwrap_or(!context.registration_work)
+        context.configuration_registration_absent == Some(true)
             && super::owned_templates::registrationless_owned_template_scope(
                 source,
                 &template.proof,
@@ -337,15 +340,16 @@ pub fn plan_change(
             proof.source_fingerprint() == context.source,
             "root leaf proof is stale"
         );
-        let service = &proof.registry.registry;
-        if params.stored(&service.name).as_ref() != Some(&service.bytes) {
-            super::structural::replace(
-                &mut output.params,
-                &service.name,
-                &service.bytes,
-                true,
-                now,
-            )?;
+        for service in std::iter::once(&proof.registry.registry).chain(&proof.common_form_caches) {
+            if params.stored(&service.name).as_ref() != Some(&service.bytes) {
+                super::structural::replace(
+                    &mut output.params,
+                    &service.name,
+                    &service.bytes,
+                    true,
+                    now,
+                )?;
+            }
         }
     }
     if let Some(plan) = &owned_templates {

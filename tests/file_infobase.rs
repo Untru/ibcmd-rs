@@ -4258,12 +4258,37 @@ fn existing_file_common_picture_optional_body_cycle_on_both_profiles() {
 
 #[test]
 fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
+    existing_file_common_resource_lifecycle(false);
+}
+
+#[test]
+fn existing_file_common_form_lifecycle_on_both_exact_profiles() {
+    existing_file_common_resource_lifecycle(true);
+}
+
+fn existing_file_common_resource_lifecycle(form: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{
-        configuration_service::inflate_complete_row, service_cache::rows::REGISTRY,
+        configuration_service::inflate_complete_row,
+        service_cache::rows::{HELP_PROPS, REGISTRY, SYNONYMS},
     };
-    const DESC: &str = "CommonModules/CovHandlers.xml";
-    const BODY: &str = "CommonModules/CovHandlers/Ext/Module.bsl";
+    let (kind, name, descriptor, body, donor) = if form {
+        (
+            "CommonForm",
+            "CovFormType_Managed",
+            "CommonForms/CovFormType_Managed.xml",
+            "CommonForms/CovFormType_Managed/Ext/Form.xml",
+            "CommonForms/CovBoundButtonCheck_true/Ext/Form.xml",
+        )
+    } else {
+        (
+            "CommonModule",
+            "CovHandlers",
+            "CommonModules/CovHandlers.xml",
+            "CommonModules/CovHandlers/Ext/Module.bsl",
+            "CommonModules/CovHandlers/Ext/Module.bsl",
+        )
+    };
     let physical = |base: &Path| {
         let mut db = FileDb::open(base).unwrap();
         let defs = db
@@ -4281,23 +4306,24 @@ fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
             .collect::<BTreeMap<_, _>>();
         (defs, rows)
     };
-    let registry = |base: &Path| {
+    let service = |base: &Path, name: &str| {
         let mut db = FileDb::open(base).unwrap();
         let mut rows = db
             .config_rows("PARAMS")
             .unwrap()
             .into_iter()
-            .filter(|r| r.file_name.eq_ignore_ascii_case(REGISTRY))
+            .filter(|r| r.file_name.eq_ignore_ascii_case(name))
             .collect::<Vec<_>>();
         rows.sort_by_key(|r| r.part_no);
         inflate_complete_row(&rows.into_iter().flat_map(|r| r.binary).collect::<Vec<_>>()).unwrap()
     };
+    let registry = |base: &Path| service(base, REGISTRY);
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     for (version, fixture) in [
         ("8.3.27.2214", "empty-xml-8.3.27"),
         ("8.5.1.1529", "empty-xml-8.5.1"),
     ] {
-        let dir = scratch("own-common-module-membership");
+        let dir = scratch("own-common-resource-membership");
         let base = dir.join("base");
         let source = dir.join("source");
         let platform: std::ffi::OsString = format!("--platform={version}").into();
@@ -4305,7 +4331,13 @@ fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
             .join("tests/fixtures/1c-fixtures/coverage")
             .join(version)
             .join("combined/native");
-        let desc = fs::read(public.join(DESC)).unwrap();
+        let mut desc = fs::read(public.join(descriptor)).unwrap();
+        if form {
+            let xml = String::from_utf8(desc).unwrap();
+            let changed = xml.replace("<ExtendedPresentation/>", "<ExtendedPresentation>\r\n\t\t\t\t<v8:item>\r\n\t\t\t\t\t<v8:lang>ru</v8:lang>\r\n\t\t\t\t\t<v8:content>Initial caption</v8:content>\r\n\t\t\t\t</v8:item>\r\n\t\t\t</ExtendedPresentation>");
+            assert_ne!(xml, changed);
+            desc = changed.into_bytes();
+        }
         let owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&desc)
             .unwrap()
             .uuid;
@@ -4348,11 +4380,13 @@ fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
         ok(&run("export", Some(&baseline)));
         let old_registry = registry(&base);
         let old_physical = physical(&base);
+        let old_help = service(&base, HELP_PROPS);
+        let old_synonyms = service(&base, SYNONYMS);
         let mut absent = files(&baseline);
         absent.remove("ConfigDumpInfo.xml");
         let mut empty = absent.clone();
         let config = String::from_utf8(absent["Configuration.xml"].clone()).unwrap();
-        let member = "\t\t\t<CommonModule>CovHandlers</CommonModule>\r\n";
+        let member = format!("\t\t\t<{kind}>{name}</{kind}>\r\n");
         empty.insert(
             "Configuration.xml".into(),
             config
@@ -4362,21 +4396,39 @@ fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
                 )
                 .into_bytes(),
         );
-        empty.insert(DESC.into(), desc);
+        empty.insert(descriptor.into(), desc);
         let mut populated = empty.clone();
-        populated.insert(BODY.into(), fs::read(public.join(BODY)).unwrap());
+        populated.insert(body.into(), fs::read(public.join(donor)).unwrap());
         let mut property = populated.clone();
-        property.insert(
-            DESC.into(),
-            String::from_utf8(populated[DESC].clone())
-                .unwrap()
+        let prior_descriptor = String::from_utf8(populated[descriptor].clone()).unwrap();
+        let edited_descriptor = if form {
+            prior_descriptor
                 .replace(
-                    "<ClientManagedApplication>false</ClientManagedApplication>",
-                    "<ClientManagedApplication>true</ClientManagedApplication>",
+                    "<UseStandardCommands>true</UseStandardCommands>",
+                    "<UseStandardCommands>false</UseStandardCommands>",
                 )
-                .into_bytes(),
-        );
-        for (i, (expected, member, body)) in [
+                .replace(
+                    "<IncludeHelpInContents>false</IncludeHelpInContents>",
+                    "<IncludeHelpInContents>true</IncludeHelpInContents>",
+                )
+                .replace("Initial caption", "Edited caption")
+        } else {
+            prior_descriptor.replace(
+                "<ClientManagedApplication>false</ClientManagedApplication>",
+                "<ClientManagedApplication>true</ClientManagedApplication>",
+            )
+        };
+        assert_ne!(prior_descriptor, edited_descriptor);
+        property.insert(descriptor.into(), edited_descriptor.into_bytes());
+        let mut changed_body = property.clone();
+        if form {
+            let changed =
+                fs::read(public.join("CommonForms/CovBoundButtonEnabled_false/Ext/Form.xml"))
+                    .unwrap();
+            assert_ne!(changed_body[body], changed);
+            changed_body.insert(body.into(), changed);
+        }
+        let mut stages = vec![
             (&populated, true, true),
             (&empty, true, false),
             (&populated, true, true),
@@ -4385,19 +4437,26 @@ fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
             (&empty, true, false),
             (&populated, true, true),
             (&absent, false, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        if form {
+            stages.insert(4, (&changed_body, true, true));
+            stages.insert(5, (&property, true, true));
+        }
+        for (i, (expected, member, body)) in stages.into_iter().enumerate() {
             let edit = dir.join(format!("edit-{i}"));
             write(&edit, expected);
-            ok(&run("import", Some(&edit)));
+            let import = run("import", Some(&edit));
+            assert!(
+                import.status.success(),
+                "{version} {kind} import step {i}: {}",
+                String::from_utf8_lossy(&import.stderr)
+            );
             let staged = fs::read(base.join("1Cv8.1CD")).unwrap();
             let apply = run("apply", None);
             if !apply.status.success() {
                 assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), staged);
                 panic!(
-                    "{version} CommonModule step {i}: {}",
+                    "{version} {kind} step {i}: {}",
                     String::from_utf8_lossy(&apply.stderr)
                 );
             }
@@ -4417,11 +4476,20 @@ fn existing_file_common_module_lifecycle_on_both_exact_profiles() {
             drop(db);
             assert_eq!(physical(&base), old_physical);
             assert_eq!(registry(&base) == old_registry, !member);
+            if form {
+                assert_eq!(service(&base, HELP_PROPS) == old_help, !member);
+                assert_eq!(service(&base, SYNONYMS) == old_synonyms, !member);
+            }
             let out = dir.join(format!("readback-{i}"));
             ok(&run("export", Some(&out)));
             let mut actual = files(&out);
             actual.remove("ConfigDumpInfo.xml");
-            assert_eq!(&actual, expected, "{version} CommonModule XML step {i}");
+            let delta = expected
+                .keys()
+                .chain(actual.keys())
+                .filter(|path| expected.get(*path) != actual.get(*path))
+                .collect::<BTreeSet<_>>();
+            assert!(delta.is_empty(), "{version} {kind} XML step {i}: {delta:?}");
             let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
             ok(&run("apply", None));
             assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);

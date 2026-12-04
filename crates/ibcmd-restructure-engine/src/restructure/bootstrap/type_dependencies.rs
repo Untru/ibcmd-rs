@@ -304,6 +304,41 @@ fn property<'a>(identities: impl Iterator<Item = &'a str>) -> Brace {
     ])
 }
 
+/// The global properties preserve the exact insertion order of the two
+/// dependency maps. An existing service projection can consume that order
+/// without inferring unrelated type semantics or changing any type values.
+pub(super) fn global_property_ids(value: &Brace) -> Result<Vec<String>> {
+    let [_, _, body] = value.as_list().context("type property envelope")? else {
+        anyhow::bail!("type property envelope differs");
+    };
+    let [_, _, references @ ..] = body.as_list().context("type property list")? else {
+        anyhow::bail!("type property list differs");
+    };
+    let mut ids = Vec::with_capacity(references.len());
+    let mut seen = BTreeSet::new();
+    for reference in references {
+        let [_, _, identity] = reference.as_list().context("type property reference")? else {
+            anyhow::bail!("type property reference differs");
+        };
+        let [_, id] = identity.as_list().context("type property identity")? else {
+            anyhow::bail!("type property identity differs");
+        };
+        let id = id
+            .as_atom()
+            .context("type property identity is not an atom")?;
+        ensure!(
+            Uuid::parse_str(id)?.to_string() == id && seen.insert(id),
+            "duplicate or noncanonical global type property key"
+        );
+        ids.push(id.to_owned());
+    }
+    ensure!(
+        property(ids.iter().map(String::as_str)) == *value,
+        "unrepresented global type property encoding"
+    );
+    Ok(ids)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

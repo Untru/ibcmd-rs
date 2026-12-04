@@ -9,9 +9,9 @@ use ibcmd_compiler_families::compiler::families::assets::{
 };
 use ibcmd_metadata_model::metadata_model::{
     bodies_rows::body_row_suffix,
-    common::{Header, validate_registry_identity},
+    common::{CommonFormServiceFacts, Header, validate_registry_identity},
     compile_descriptor,
-    export::object_names,
+    export::{ExportContext, object_names},
     root::export::{
         configuration_default_role_ids, configuration_nonmembership_except_default_roles_unchanged,
         configuration_nonmembership_unchanged,
@@ -23,12 +23,16 @@ use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::{ConfigurationVersions, inflate_complete_row, parse_versions_plain},
     service_cache::{
-        COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND, WebSocketClientLayout,
-        configuration_rows,
+        COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
+        WebSocketClientLayout, configuration_rows,
     },
 };
 
-use super::{BootstrapProfile, ServiceRow, closed_descriptors::Graph};
+use super::{
+    BootstrapProfile, ServiceRow,
+    closed_descriptors::Graph,
+    forms::retained::{CommonFormCacheGraph, CommonFormCacheTransition},
+};
 use crate::{
     restructure::{
         caches::{
@@ -60,6 +64,12 @@ pub enum RootLeafService {
     CommonModuleResource {
         has_body: bool,
     },
+    /// Unlike a plain resource, membership and retained descriptor changes
+    /// have a distinct form-type/presentation service obligation.
+    CommonFormResource {
+        has_body: bool,
+        facts: Box<CommonFormServiceFacts>,
+    },
     RoleSecurity {
         has_body: bool,
     },
@@ -75,6 +85,7 @@ impl RootLeafService {
             Self::CommonTemplateResource { .. } => Some(COMMON_TEMPLATE_KIND),
             Self::CommonPictureResource { .. } => Some(COMMON_PICTURE_KIND),
             Self::CommonModuleResource { .. } => Some(COMMON_MODULE_KIND),
+            Self::CommonFormResource { .. } => Some(COMMON_FORM_KIND),
             Self::RoleSecurity { .. } => Some(Role::KIND),
             _ => None,
         }
@@ -86,6 +97,7 @@ impl RootLeafService {
             | Self::CommonTemplateResource { has_body }
             | Self::CommonPictureResource { has_body }
             | Self::CommonModuleResource { has_body }
+            | Self::CommonFormResource { has_body, .. }
             | Self::RoleSecurity { has_body } => *has_body,
             _ => return None,
         };
@@ -109,8 +121,16 @@ pub fn optional_root_leaf_body_suffix(kind: &str) -> Option<&'static str> {
             .route(kind, SourceAssetRole::Module)?
             .suffix()
             .strip_prefix('.'),
+        COMMON_FORM_KIND => common_form_body_suffix(),
         _ => None,
     }
+}
+
+fn common_form_body_suffix() -> Option<&'static str> {
+    SourceAssetRegistry
+        .route(COMMON_FORM_KIND, SourceAssetRole::FormModule)?
+        .suffix()
+        .strip_prefix('.')
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,6 +179,24 @@ pub struct ExistingRootRegistryProjection {
     /// default Role references). It is not implicit in this cache edit.
     pub root_nonmembership_changed: bool,
     pub other_root_nonmembership_changed: bool,
+    common_form_caches: Option<CommonFormCacheTransition>,
+}
+
+impl ExistingRootRegistryProjection {
+    pub fn has_common_form_cache_transition(&self) -> bool {
+        self.common_form_caches.is_some()
+    }
+    /// Bind the exact active cache preimages to any CommonForm transition.
+    /// No SQL or File storage mutations are performed by this projection.
+    pub fn plan_common_form_caches(
+        &self,
+        help_props: &[u8],
+        synonyms: &[u8],
+    ) -> Result<Vec<ServiceRow>> {
+        self.common_form_caches
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), |plan| plan.plan(help_props, synonyms))
+    }
 }
 
 fn memberships(graph: &Graph) -> Result<Vec<RootMember>> {
@@ -335,7 +373,9 @@ pub(super) fn same_row(left: Option<&&Vec<u8>>, right: Option<&&Vec<u8>>) -> Res
 }
 
 fn supported_root_leaf_kind(kind: &str) -> bool {
-    super::registry_only::admitted(kind) || optional_root_leaf_body_suffix(kind).is_some()
+    super::registry_only::admitted(kind)
+        || optional_root_leaf_body_suffix(kind).is_some()
+        || kind == COMMON_FORM_KIND
 }
 
 fn verify_leaf(
@@ -462,6 +502,31 @@ fn verify_leaf(
         RootLeafService::CommonModuleResource {
             has_body: physical.contains(&body),
         }
+    } else if kind == COMMON_FORM_KIND {
+        let suffix =
+            common_form_body_suffix().context("CommonForm family has no declared form route")?;
+        let body = format!("{}.{suffix}", member.uuid);
+        let facts = super::forms::decode(xml)?;
+        ensure!(
+            physical
+                .iter()
+                .all(|name| name == &member.uuid || name == &body),
+            "CommonForm leaf owns an unmeasured auxiliary body"
+        );
+        if let Some(bytes) = stored.get(&body) {
+            // The same first-publication reader validates the complete
+            // managed-form payload against the closed descriptor graph.
+            ensure!(
+                facts.is_managed,
+                "ordinary CommonForm body validation is not implemented"
+            );
+            super::forms::validate_body(bytes, &ExportContext::from_descriptors(&graph.compiler))
+                .context("CommonForm body does not match its declared bundle")?;
+        }
+        RootLeafService::CommonFormResource {
+            has_body: physical.contains(&body),
+            facts: Box::new(facts),
+        }
     } else {
         ensure!(
             physical.len() == 1,
@@ -475,12 +540,16 @@ fn verify_leaf(
             RootLeafService::RegistryOnly
         }
     };
+    let flags = match &service {
+        RootLeafService::CommonFormResource { facts, .. } => super::forms::registry_flags(facts),
+        _ => (0, 0),
+    };
     Ok((
         RootLeafAddition {
             member: member.clone(),
             name: header.name,
             synonyms: super::escaped_synonyms(header.synonym),
-            flags: (0, 0),
+            flags,
         },
         RootLeafChange {
             uuid: member.uuid.clone(),
@@ -693,6 +762,7 @@ pub fn project_existing_root_registry(
     }
     let mut modifications = Vec::new();
     let mut headers = Vec::new();
+    let mut verified_flag_changes = BTreeSet::new();
     for member in after
         .iter()
         .filter(|member| modified.contains(member.uuid.as_str()))
@@ -713,6 +783,20 @@ pub fn project_existing_root_registry(
             descriptor_changed || body_changed,
             "retained root leaf change has no verified descriptor or body delta"
         );
+        if old_leaf.flags != new_leaf.flags {
+            let common_form = matches!(
+                old_change.service,
+                RootLeafService::CommonFormResource { .. }
+            ) && matches!(
+                new_change.service,
+                RootLeafService::CommonFormResource { .. }
+            );
+            ensure!(
+                common_form,
+                "root leaf flags changed without verified CommonForm facts"
+            );
+            verified_flag_changes.insert(member.uuid.clone());
+        }
         modifications.push(RootLeafModification {
             before: old_change,
             after: new_change,
@@ -727,10 +811,31 @@ pub fn project_existing_root_registry(
     let edited = if headers.is_empty() {
         registry.clone()
     } else {
-        si::edit_root_leaf_headers(&registry, &previous.facts.uuid, &headers)?
+        si::edit_root_leaf_headers_with_flags(
+            &registry,
+            &previous.facts.uuid,
+            &headers,
+            &verified_flag_changes,
+        )?
     };
     let result =
         si::transition_root_leaves(&edited, &previous.facts.uuid, &before, &after, &additions)?;
+    let changed_forms = changes
+        .iter()
+        .chain(&removals)
+        .chain(modifications.iter().map(|change| &change.after))
+        .filter(|change| change.kind == COMMON_FORM_KIND)
+        .map(|change| change.uuid.clone())
+        .collect::<BTreeSet<_>>();
+    let common_form_caches = if changed_forms.is_empty() {
+        None
+    } else {
+        Some(CommonFormCacheTransition {
+            before: CommonFormCacheGraph::bind(&previous, &registry)?,
+            after: CommonFormCacheGraph::bind(&effective, &result)?,
+            changed: changed_forms,
+        })
+    };
     let bytes = if result == registry {
         input.registry.to_vec()
     } else {
@@ -744,6 +849,7 @@ pub fn project_existing_root_registry(
         added: changes,
         removed: removals,
         modified: modifications,
+        common_form_caches,
         default_roles: {
             let before = configuration_default_role_ids(&previous.root)?;
             let after = configuration_default_role_ids(&effective.root)?;

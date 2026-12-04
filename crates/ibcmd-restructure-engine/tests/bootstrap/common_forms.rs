@@ -147,6 +147,201 @@ fn native_bodyless_common_forms_publish_registry_and_presentation_caches() {
 }
 
 #[test]
+fn retained_common_form_membership_matches_the_complete_registry() {
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        BootstrapPlan, ExistingRootRegistryInput, RootLeafService, project_existing_root_registry,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let opts = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let owned = |common_form_descriptors| {
+            member_source_input(
+                profile,
+                false,
+                Some(1),
+                true,
+                MemberSource {
+                    common_form_descriptors,
+                    own_attributes: true,
+                    owned_forms: true,
+                    ..Default::default()
+                },
+            )
+        };
+        let typed = |common_form_descriptors| {
+            member_source_input(
+                profile,
+                false,
+                None,
+                false,
+                MemberSource {
+                    common_form_descriptors,
+                    physical_help_dependencies: true,
+                    ..Default::default()
+                },
+            )
+        };
+        for (cohort, old, new) in [
+            (
+                "plain",
+                input(profile, false, false),
+                input(profile, false, true),
+            ),
+            (
+                "mixed",
+                input(profile, true, false),
+                input(profile, true, true),
+            ),
+            ("owned forms", owned(false), owned(true)),
+            ("type dependencies", typed(false), typed(true)),
+        ] {
+            let before = plan(&old, &opts).unwrap();
+            let after = plan(&new, &opts).unwrap();
+            let registry = |plan: &BootstrapPlan| {
+                plan.params
+                    .iter()
+                    .find(|row| row.name == rows::REGISTRY)
+                    .unwrap()
+                    .bytes
+                    .clone()
+            };
+            assert_eq!(before.names.to_text(), after.names.to_text());
+            assert_eq!(before.schema.to_text(), after.schema.to_text());
+            let old_registry = registry(&before);
+            let new_registry = registry(&after);
+            let forward = project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &old.staged_rows,
+                effective: &new.staged_rows,
+                registry: &old_registry,
+                profile,
+            })
+            .unwrap();
+            let forms = descriptor_names(&new, "CommonForm");
+            assert_eq!(forms.len(), 7);
+            assert_eq!(forward.added.len(), forms.len());
+            assert!(forward.removed.is_empty());
+            assert!(forward.modified.is_empty());
+            for member in &forward.added {
+                assert_eq!(member.kind, "CommonForm");
+                assert!(forms.contains(&member.uuid));
+                let RootLeafService::CommonFormResource { has_body, facts } = &member.service
+                else {
+                    panic!("Form membership must carry its service facts");
+                };
+                assert!(!has_body);
+                assert_eq!(facts.header.uuid, member.uuid);
+                assert_eq!(facts.is_managed, facts.header.name == "CovFormType_Managed");
+            }
+            assert_eq!(
+                inflate(&forward.registry.bytes).unwrap(),
+                inflate(&new_registry).unwrap()
+            );
+            let reverse = project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &new.staged_rows,
+                effective: &old.staged_rows,
+                registry: &new_registry,
+                profile,
+            })
+            .unwrap();
+            assert_eq!(reverse.removed, forward.added);
+            assert!(reverse.added.is_empty());
+            assert!(reverse.modified.is_empty());
+            assert_eq!(
+                inflate(&reverse.registry.bytes).unwrap(),
+                inflate(&old_registry).unwrap()
+            );
+            let packed = |plan: &BootstrapPlan, key: &str| {
+                plan.params
+                    .iter()
+                    .find(|row| row.name == key)
+                    .unwrap()
+                    .bytes
+                    .clone()
+            };
+            for (proof, prior, expected) in
+                [(&forward, &before, &after), (&reverse, &after, &before)]
+            {
+                let caches = proof
+                    .plan_common_form_caches(
+                        &packed(prior, rows::HELP_PROPS),
+                        &packed(prior, rows::SYNONYMS),
+                    )
+                    .unwrap();
+                assert_eq!(caches.len(), 2);
+                for cache in caches {
+                    assert_eq!(
+                        inflate(&cache.bytes).unwrap(),
+                        inflate(&packed(expected, &cache.name)).unwrap(),
+                        "{profile:?}/{cohort}: {}",
+                        cache.name
+                    );
+                }
+            }
+            let mut invalid =
+                HelpProps::parse(&inflate(&packed(&after, rows::HELP_PROPS)).unwrap()).unwrap();
+            let at = invalid
+                .entries
+                .iter()
+                .position(|entry| forms.contains(&entry.key))
+                .unwrap();
+            let duplicate = invalid.entries[at].clone();
+            invalid.entries.push(duplicate);
+            assert!(
+                reverse
+                    .plan_common_form_caches(
+                        &deflate(&invalid.render()).unwrap(),
+                        &packed(&after, rows::SYNONYMS)
+                    )
+                    .is_err()
+            );
+            let mut invalid =
+                Synonyms::parse(&inflate(&packed(&after, rows::SYNONYMS)).unwrap()).unwrap();
+            let section = invalid
+                .sections
+                .iter_mut()
+                .find(|section| section.entries.iter().any(|(id, _)| forms.contains(id)))
+                .unwrap();
+            let entry = section
+                .entries
+                .iter()
+                .find(|(id, _)| forms.contains(id))
+                .unwrap()
+                .clone();
+            section.entries.push(entry);
+            assert!(
+                reverse
+                    .plan_common_form_caches(
+                        &packed(&after, rows::HELP_PROPS),
+                        &deflate(&invalid.render()).unwrap()
+                    )
+                    .is_err()
+            );
+            let mut corrupt = new.clone();
+            let member = forward.added.iter().find(|change| {
+                matches!(&change.service, RootLeafService::CommonFormResource {facts, ..} if facts.is_managed)
+            }).unwrap();
+            let (suffix, _) = member.service.optional_body().unwrap();
+            corrupt.staged_rows.insert(
+                format!("{}.{suffix}", member.uuid),
+                deflate(b"not a form bundle").unwrap(),
+            );
+            regenerate_versions(&mut corrupt);
+            assert!(
+                project_existing_root_registry(&ExistingRootRegistryInput {
+                    before: &old.staged_rows,
+                    effective: &corrupt.staged_rows,
+                    registry: &old_registry,
+                    profile,
+                })
+                .is_err()
+            );
+        }
+    }
+}
+
+#[test]
 fn present_common_form_bodies_and_descriptor_envelopes_are_not_guessed() {
     use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
@@ -215,6 +410,7 @@ fn geographical_schema_field_preserves_the_native_managed_form_bundle() {
         ..options()
     };
     let baseline = plan(&source, &opts).unwrap();
+    let bodyless = source.staged_rows.clone();
     let owner = descriptor_names(&source, "CommonForm")
         .into_iter()
         .find(|id| {
@@ -275,6 +471,43 @@ fn geographical_schema_field_preserves_the_native_managed_form_bundle() {
         assert_eq!(source.staged_rows, staged);
         assert_eq!(result.schema, baseline.schema);
         assert_eq!(result.names, baseline.names);
+        let registry = &baseline
+            .params
+            .iter()
+            .find(|row| row.name == rows::REGISTRY)
+            .unwrap()
+            .bytes;
+        use ibcmd_restructure_engine::restructure::bootstrap::{
+            ExistingRootRegistryInput, RootLeafService, project_existing_root_registry,
+        };
+        for (before, effective, had_body) in [
+            (&bodyless, &source.staged_rows, false),
+            (&source.staged_rows, &bodyless, true),
+        ] {
+            let proof = project_existing_root_registry(&ExistingRootRegistryInput {
+                before,
+                effective,
+                registry,
+                profile: BootstrapProfile::Platform85,
+            })
+            .unwrap();
+            assert!(proof.added.is_empty() && proof.removed.is_empty());
+            assert_eq!(proof.modified.len(), 1);
+            let change = &proof.modified[0];
+            assert_eq!(change.before.uuid, owner);
+            assert!(
+                change.body_changed
+                    && !change.descriptor_changed
+                    && !change.registry_header_changed
+            );
+            assert!(
+                matches!(change.before.service, RootLeafService::CommonFormResource { has_body, .. } if has_body == had_body)
+            );
+            assert!(
+                matches!(change.after.service, RootLeafService::CommonFormResource { has_body, .. } if has_body != had_body)
+            );
+            assert_eq!(proof.registry.bytes, *registry);
+        }
         for row in result.params.iter().filter(|row| row.name.ends_with(".si")) {
             let old = baseline
                 .params

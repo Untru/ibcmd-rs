@@ -478,3 +478,30 @@ publication.
 - **WHEN** an otherwise verified ordinary Template membership or body transition is published
 - **THEN** the engine SHALL preserve the existing node data and publish the Template registry changes without synthesizing configuration registrations
 - **AND** any distributed plan, mismatched allocation or present or unverified configuration-registration relation SHALL require the separate registration transition before publication.
+
+### Requirement: Reconcile retained CommonForm generations
+
+The autonomous publication engine SHALL reconcile CommonForm membership,
+retained descriptors, validated ordinary or managed form bodies, and the
+complete versions census. The active registry, form-type properties and
+localized presentation caches SHALL be reconciled from the closed active
+and effective descriptor graphs in the same atomic publication on File,
+PostgreSQL and MSSQL. The transition SHALL preserve unrelated metadata,
+application data and physical schema, including other owners' cache entries.
+It SHALL verify cache preimages, membership and asset ownership before
+publication, and SHALL NOT regenerate unrelated state or invoke native
+configuration operations.
+
+#### Scenario: Add or remove managed and ordinary CommonForm members
+
+- **GIVEN** an applied configuration with existing root objects and valid CommonForm descriptors with their declared assets
+- **WHEN** an ordinary stage adds, changes or removes CommonForm members, bodies or localized presentations
+- **THEN** the exact registry, owned asset census, form-type properties and presentation entries change together
+- **AND** reversing the stage restores the preceding logical configuration and unrelated physical data
+- **AND** a no-stage repeat remains unchanged.
+
+#### Scenario: CommonForm cache or asset preimage is inconsistent
+
+- **GIVEN** a duplicated, unbound or inconsistent prior CommonForm cache entry, a foreign or invalid body, or a descriptor change not represented by the service contract
+- **WHEN** publication is planned
+- **THEN** it SHALL refuse before changing the active configuration or its stage.
