@@ -502,6 +502,7 @@ ibcmd-rs cf load F:\src\MyExtension-edit F:\cf\MyExtension-new.cfe --base F:\cf\
 ```text
 ibcmd-rs cf bootstrap F:\src\Extension F:\cf\Extension.cfe --platform 8.5.1.1150 --base-source F:\src\MainConfiguration
 ibcmd-rs cf export F:\cf\Extension.cfe F:\src\Extension-export --platform 8.5.1.1150 --fail-on-opaque --base-source F:\src\MainConfiguration
+ibcmd-rs cf load F:\src\Extension-export F:\cf\Extension-new.cfe --base F:\cf\Extension.cfe --platform 8.5.1.1150 --base-source F:\src\MainConfiguration
 ```
 
 `--base-source` читает только идентификаторы и имена основной конфигурации,
@@ -510,6 +511,9 @@ ibcmd-rs cf export F:\cf\Extension.cfe F:\src\Extension-export --platform 8.5.1.
 может отобразить такую ссылку как пару UUID, так как имена типов извне в CFE
 не записаны. Контекстная выгрузка пока не совмещается с `--index` или
 `--update`: эти режимы требуют отдельного учёта идентичности контекста.
+Контекстная загрузка `cf load` повторно выгружает исходный CFE, применяет
+правки с тем же индексом ссылок и проверяет полное дерево нового CFE; старый
+автономный индекс дерева не используется для такого сравнения.
 
 Файловая выгрузка CFE, как у штатного `ibcmd config export --file`,
 не содержит `ConfigDumpInfo.xml`; SQL-выгрузка расширения содержит его.

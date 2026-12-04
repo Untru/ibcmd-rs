@@ -336,6 +336,7 @@ pub(crate) fn load_compiled(
     diff: &TreeDiff,
     keys: &BTreeMap<String, String>,
     report: &mut LoadReport,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> std::result::Result<(), LoadError> {
     let (archive, limits) = decode_base(base)?;
     let base_rows = archive
@@ -349,7 +350,7 @@ pub(crate) fn load_compiled(
             )
         })
         .collect::<HashMap<_, _>>();
-    let edit = compile_edit(edited, base_rows, diff, keys)?;
+    let edit = compile_edit_with_base_references(edited, base_rows, diff, keys, main)?;
     write_edit(&archive, edit.rows, &edit.dropped, output, limits)?;
     report.compiled_objects = edit.prefixes.into_iter().collect();
     report.removed_objects = edit.removed.into_iter().collect();

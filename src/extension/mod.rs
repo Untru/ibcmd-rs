@@ -54,8 +54,27 @@ pub(crate) fn export_packed_cf_archive_with_base(
     source_version: InfobaseConfigSourceVersion,
     base_source: Option<&Path>,
 ) -> Result<StorageImageSourceExportReport> {
+    let base = base_source
+        .map(|root| base_context::read(root, source_version))
+        .transpose()?;
+    export_packed_cf_archive_with_reference_index(
+        archive,
+        output_dir,
+        overwrite,
+        source_version,
+        base.as_ref(),
+    )
+}
+
+pub(crate) fn export_packed_cf_archive_with_reference_index(
+    archive: PackedCfArchive,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    base: Option<&mssql_dump::extension::ResolvedIndexes>,
+) -> Result<StorageImageSourceExportReport> {
     if !is_extension(&archive) {
-        if base_source.is_some() {
+        if base.is_some() {
             anyhow::bail!("--base-source is only supported for extension (.cfe) export");
         }
         return mssql_dump::export_packed_cf_archive_to_source(
@@ -66,9 +85,6 @@ pub(crate) fn export_packed_cf_archive_with_base(
         );
     }
     let (_, source_profile, entries) = archive.into_parts();
-    let base = base_source
-        .map(|root| base_context::read(root, source_version))
-        .transpose()?;
     mssql_dump::extension::export_extension_entries_with_base_to_source(
         source_profile.as_str(),
         entries
@@ -78,7 +94,7 @@ pub(crate) fn export_packed_cf_archive_with_base(
         output_dir,
         overwrite,
         source_version,
-        base.as_ref().map(base_context::provider),
+        base.map(base_context::provider),
     )
 }
 

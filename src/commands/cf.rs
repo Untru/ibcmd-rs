@@ -436,11 +436,12 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             report: Box::new(CfCommandReport::Load(report)),
         });
     }
-    match crate::load::load_onto_base(
+    match crate::load::load_onto_base_with_main_source(
         &args.source_dir,
         &args.base,
         &args.output,
         args.source_version,
+        args.base_source.as_deref(),
     ) {
         Ok(loaded) => {
             report.ok = true;

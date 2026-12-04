@@ -2,7 +2,7 @@
 
 ### Requirement: Explicit extension reference context
 
-The extension CFE compiler and exporter SHALL accept a read-only hierarchical source dump of the extended configuration as an explicit `--base-source` reference context and SHALL NOT add unrelated main-configuration rows to the extension.
+The extension CFE compiler, exporter and load command SHALL accept a read-only hierarchical source dump of the extended configuration as an explicit `--base-source` reference context and SHALL NOT add unrelated main-configuration rows to the extension.
 
 #### Scenario: Compile an external reference
 
@@ -21,6 +21,12 @@ The extension CFE compiler and exporter SHALL accept a read-only hierarchical so
 - **GIVEN** a native CFE with an external fill value and the matching main configuration XML
 - **WHEN** `cf export` receives `--base-source`
 - **THEN** the exporter writes the native symbolic fill value using the supplied index, and the foreign type description remains its stored TypeId where native export preserves that identity.
+
+#### Scenario: Load an edited extension containing external references
+
+- **GIVEN** a contextual source export of a CFE with a metadata edit and a matching main-configuration XML tree
+- **WHEN** `cf load --base <CFE> --base-source <main tree>` applies the edit
+- **THEN** it uses that same reference index for the initial export, the descriptor compilation and the complete verification export; an autonomous source index cannot substitute for the contextual comparison.
 
 ### Requirement: Namespace-aware type names
 

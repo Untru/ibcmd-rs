@@ -629,6 +629,10 @@ pub struct CfLoadArgs {
     /// The .cf/.cfe/.epf/.erf the tree was exported from.
     #[arg(long)]
     pub base: PathBuf,
+    /// Read-only native XML dump of the main configuration an extension
+    /// extends. Used on both exports and while compiling edited descriptors.
+    #[arg(long, value_name = "DIR")]
+    pub base_source: Option<PathBuf>,
     /// Platform the tree's XML is for: a release (8.3.27, 8.5.1) or an exact
     /// build; 8.3.x reads XML 2.20, 8.5.x 2.21.
     #[arg(

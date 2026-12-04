@@ -16,7 +16,7 @@ use crate::metadata_model::{
 };
 use crate::mssql_dump::extension::{BaseIndexProvider, ResolvedIndexes};
 
-pub(super) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<ResolvedIndexes> {
+pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<ResolvedIndexes> {
     let path = root.join("Configuration.xml");
     let bytes = std::fs::read(&path)
         .with_context(|| format!("read main configuration {}", path.display()))?;
