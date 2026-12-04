@@ -163,6 +163,17 @@ fn canonical_type_qname(child: &Element, parent: &Element) -> Result<Option<Stri
         "http://v8.1c.ru/8.1/data/core" => "v8",
         "http://v8.1c.ru/8.1/data/ui" => "v8ui",
         "http://v8.1c.ru/8.1/data/enterprise" => "ent",
+        "http://v8.1c.ru/8.1/data-composition-system/core" => "dcscor",
+        "http://v8.1c.ru/8.1/data-composition-system/settings" => "dcsset",
+        "http://v8.1c.ru/8.2/data/spreadsheet" => "mxl",
+        "http://v8.1c.ru/8.2/data/formatted-document" => "fd",
+        "http://v8.1c.ru/8.3/data/pdf" => "pdfdoc",
+        "http://v8.1c.ru/8.3/data/planner" => "pl",
+        "http://v8.1c.ru/8.3/data/entext" if local == "ConditionalAppearance" => "d0p1",
+        // The chart, graph, geographic, and data-analysis namespaces use
+        // the platform's generated prefix. Its depth is lexical; consult
+        // the schema-owned type/namespace association for the local name.
+        other if ibcmd_schema::metadata_storage_facts::data_processor_builtin_type_namespace_uri_ignoring_prefix(&format!("d0p1:{local}")) == Some(other) => "d0p1",
         _ => bail!("unknown type namespace {namespace} for {raw}"),
     };
     Ok(Some(format!("{canonical}:{local}")))
@@ -1052,6 +1063,28 @@ pub(crate) mod tests {
                 .to_string()
                 .contains("unknown type namespace urn:not-config")
         );
+        for (uri, spelling, canonical) in [
+            ("http://v8.1c.ru/8.2/data/chart", "Chart", "d0p1:Chart"),
+            (
+                "http://v8.1c.ru/8.2/data/formatted-document",
+                "FormattedDocument",
+                "fd:FormattedDocument",
+            ),
+            (
+                "http://v8.1c.ru/8.1/data-composition-system/settings",
+                "SettingsComposer",
+                "dcsset:SettingsComposer",
+            ),
+        ] {
+            let description = element(&format!(
+                r#"<Type><v8:Type xmlns:alias="{uri}">alias:{spelling}</v8:Type></Type>"#
+            ));
+            let id = builtin_type_id(canonical).unwrap();
+            assert_eq!(
+                text(type_pattern(Some(&description), &context)),
+                format!(r##"{{"Pattern",{{"#",{id}}}}}"##)
+            );
+        }
     }
 
     #[test]
