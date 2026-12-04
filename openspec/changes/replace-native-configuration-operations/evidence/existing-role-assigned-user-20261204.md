@@ -130,3 +130,15 @@ All four owned DBs were dropped and their absence independently verified.
 Only the PostgreSQL 27 result is a complete logical own roundtrip; this is
 not a new native parity result, and the other three outcomes remain explicit
 frontiers. No capability declarations or security guards have changed.
+
+After coordinating exclusive access to the disposable PostgreSQL cluster,
+the 8.5.1.1529 add-rights case was repeated with the same sealed executable
+and strengthened refusal-census driver. It passed the complete own-only
+cycle, including exact reverse XML, inflated Role registry, DBNames,
+nonservice data, table definitions, empty user/extension censuses and raw
+repeat. The owned database was dropped and its absence verified. Receipt
+`own-retained-registry-sql-f96e1dca4cbd4399b8c8bddbc880f840/manifest.json`,
+SHA-256 `f156954e37e659f3f90ab5b41ca9b806e40c5d757f117a8cc118c808d2723406`.
+The prior `55P03` refusal was lock contention, not a reason to weaken the
+catalog lock protocol. Both PostgreSQL exact profiles therefore now have
+an actual complete add-rights own roundtrip.

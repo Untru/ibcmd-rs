@@ -127,6 +127,11 @@ class OwnCase(SQL.Case):
         frozen = self.source / 'applied.1CD'
         identity = self.entry['applied_sha256']
         SQL.require(SQL.fixture.sha(frozen) == identity, 'frozen generated File seed differs')
+        rows = self.source / 'applied-rows.json'
+        SQL.require(SQL.fixture.sha(rows) == self.entry['readback_sha256'], 'frozen File census differs')
+        census = SQL.fixture.security_census(rows)
+        empty = ('V8USERS', 'V8USERPWDPLCS', 'V8USERSMATKEYS', '_USERSWORKHISTORY', '_EXTENSIONSINFO', '_EXTENSIONSINFONGS', '_EXTENSIONSRESTRUCT', '_EXTENSIONSRESTRUCTNGS')
+        SQL.require(all(census.get(name, {}).get('rows') == 0 for name in empty), 'frozen File seed does not have a complete empty-user/extension census')
         folder = self.run / 'seed-file'
         folder.mkdir()
         copy = folder / '1Cv8.1CD'
@@ -270,7 +275,7 @@ class OwnCase(SQL.Case):
         frozen = [(self.source, self.entry), (self.target, self.target_entry)]
         if self.donor is not None:
             frozen.append(self.donor)
-        self.receipt['frozen_sources_unchanged'] = all(SQL.fixture.tree(folder / 'source') == entry['source'] for folder, entry in frozen)
+        self.receipt['frozen_sources_unchanged'] = all(SQL.fixture.tree(folder / 'source') == entry['source'] and SQL.fixture.sha(folder / 'applied.1CD') == entry['applied_sha256'] and SQL.fixture.sha(folder / 'applied-rows.json') == entry['readback_sha256'] for folder, entry in frozen)
         self.receipt['success'] = (self.receipt['stage_empty'] and not self.receipt['semantic_differences'] and self.receipt['reverse_xml_exact'] and cache_restored and self.receipt['reverse_stage_empty'] and self.receipt['dbnames_exact'] and self.receipt['frozen_sources_unchanged'] and all(self.receipt[k]['catalog_equal'] and not self.receipt[k]['nonservice_tables_changed'] for k in ('applied_delta', 'reverse_delta', 'repeat_delta', 'reverse_stage_delta')) and not self.receipt['repeat_delta']['tables_changed'])
         self.record()
 
