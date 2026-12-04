@@ -182,6 +182,7 @@ fn form_facts(lines: &[&str]) -> FormFacts {
 const DYNAMIC_LIST: &str = "cfg:DynamicList";
 const VALUE_LIST: &str = "v8:ValueListType";
 const VALUE_TREE: &str = "v8:ValueTree";
+const SETTINGS_COMPOSER: &str = "dcsset:SettingsComposer";
 
 /// The properties a dynamic-list table always writes, in the order it writes
 /// them (between its own properties and its context menu).
@@ -328,7 +329,7 @@ impl<'a> Upgrade<'a> {
         // The native three-build Coverage CFE and a census of 205 directly
         // bound value-tree tables (173 forms) all omit the nil RowFilter.
         let source_type = data_path
-            .filter(|path| !path.contains('.'))
+            .and_then(|path| path.split('.').next())
             .and_then(|path| {
                 self.facts
                     .attribute_types
@@ -339,7 +340,7 @@ impl<'a> Upgrade<'a> {
         let is_dynamic_list = source_type == Some(DYNAMIC_LIST);
         let supports_row_filter = match data_path {
             None => false,
-            Some(path) if path.contains('.') => true,
+            Some(path) if path.contains('.') => source_type != Some(SETTINGS_COMPOSER),
             Some(_) => source_type
                 .is_some_and(|name| !matches!(name, DYNAMIC_LIST | VALUE_LIST | VALUE_TREE)),
         };
@@ -489,6 +490,15 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    #[test]
+    fn settings_composer_tables_do_not_gain_row_filter() {
+        let xml = crlf(
+            "<Form>\n\t<ChildItems>\n\t\t<Table name=\"Grid\" id=\"1\">\n\t\t\t<DataPath>Composer.Settings.Filter</DataPath>\n\t\t\t<ContextMenu name=\"Menu\" id=\"2\"/>\n\t\t\t<AutoCommandBar name=\"Bar\" id=\"3\"/>\n\t\t</Table>\n\t</ChildItems>\n\t<Attributes>\n\t\t<Attribute name=\"Composer\" id=\"1\">\n\t\t\t<Type>\n\t\t\t\t<v8:Type>dcsset:SettingsComposer</v8:Type>\n\t\t\t</Type>\n\t\t</Attribute>\n\t</Attributes>\n</Form>",
+        );
+        let upgraded = upgrade_items(&xml).unwrap();
+        assert!(!upgraded.contains("<RowFilter"), "{upgraded}");
     }
 
     #[test]

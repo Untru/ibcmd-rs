@@ -53,6 +53,12 @@ pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
             "InformationRegister",
             ExtensionControlledFormPropertyIds::INFORMATION_REGISTER_DEFAULT_LIST_FORM,
         ) => return Some(Property("DefaultListForm")),
+        ("Configuration", ibcmd_schema::EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY) => {
+            return Some(Property("DefaultSearchForm"));
+        }
+        ("Configuration", ibcmd_schema::EXTENSION_DEFAULT_STYLE_PROPERTY) => {
+            return Some(Property("DefaultStyle"));
+        }
         _ => {}
     }
     match guid {
@@ -396,6 +402,8 @@ pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
     const CONTROLLED_FORM_IDS: &[&str] = &[
         ExtensionControlledFormPropertyIds::CONSTANT_DEFAULT_FORM,
         ExtensionControlledFormPropertyIds::INFORMATION_REGISTER_DEFAULT_LIST_FORM,
+        ibcmd_schema::EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY,
+        ibcmd_schema::EXTENSION_DEFAULT_STYLE_PROPERTY,
     ];
     IDS.iter()
         .chain(CONTROLLED_FORM_IDS)

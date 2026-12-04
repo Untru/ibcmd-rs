@@ -16,7 +16,7 @@ use ibcmd_core::storage::{
 use std::collections::BTreeMap;
 use std::path::Path;
 
-mod source_equivalence;
+pub(crate) mod source_equivalence;
 
 pub(crate) struct Compilation {
     pub patch: StoragePatch,
@@ -328,6 +328,11 @@ fn collect_headers(
                             }
                         }
                         "Controlled" | "Checked" => 2,
+                        "Notify"
+                            if e.name == "Attribute" && name == "ExtendedConfigurationObject" =>
+                        {
+                            4
+                        }
                         other => bail!("unsupported extension property state {other}"),
                     };
                     states.insert(id.into(), code);
@@ -440,6 +445,20 @@ fn fill_uncontrolled(e: &mut Element) {
                         ..Default::default()
                     });
                 }
+            }
+            if e.name == "StyleItem" && p.child("Type").is_none() && p.child("Value").is_none() {
+                // An unmodified adopted style item stores the platform's black
+                // colour placeholder; these fields remain uncontrolled.
+                p.children.push(Element {
+                    name: "Type".into(),
+                    text: "Color".into(),
+                    ..Default::default()
+                });
+                p.children.push(Element {
+                    name: "Value".into(),
+                    text: "#000000".into(),
+                    ..Default::default()
+                });
             }
             if e.name == "StyleItem" && p.child("Value").is_none() {
                 let value = match p.child_text("Type") {
@@ -582,6 +601,41 @@ fn verify_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_form_and_style_are_controlled_when_present() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.21").unwrap();
+        let xml = "<MetaDataObject><Configuration uuid=\"10000000-0000-4000-8000-000000000001\"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Test</Name><Comment/><DefaultSearchForm/><DefaultStyle/></Properties></Configuration></MetaDataObject>";
+        let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object().unwrap(), &context, &mut headers).unwrap();
+        let header = headers.values().next().unwrap();
+        let encoded = format!("{header:?}");
+        assert!(encoded.contains("5e3c8a23-7453-4785-a338-2c0d78700e74"));
+        assert!(encoded.contains("ac8f7099-e6c4-4a11-aa97-26105d03cfbc"));
+    }
+
+    #[test]
+    fn adopted_style_item_without_type_uses_native_uncontrolled_default() {
+        let xml = "<MetaDataObject><StyleItem uuid=\"10000000-0000-4000-8000-000000000001\"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Style</Name><Comment/></Properties></StyleItem></MetaDataObject>";
+        let document = MetadataXml::parse(xml.as_bytes()).unwrap();
+        let mut element = document.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        assert_eq!(
+            element
+                .path(&["Properties", "Type"])
+                .map(|x| x.text.as_str()),
+            Some("Color")
+        );
+        assert_eq!(
+            element
+                .path(&["Properties", "Value"])
+                .map(|x| x.text.as_str()),
+            Some("#000000")
+        );
+    }
+
     fn source_fixture() -> ExportScratch {
         let root = ExportScratch(
             std::env::temp_dir().join(format!("ibcmd-cfe-builder-test-{}", uuid::Uuid::new_v4())),

@@ -60,6 +60,7 @@ const WHITESPACE: [char; 4] = ['\r', '\n', '\t', ' '];
 /// `<xr:State>` values of the stored state codes.
 const STATE_RECORDED: u8 = 2;
 const STATE_EXTENDED: u8 = 3;
+const STATE_NOTIFY: u8 = 4;
 
 /// Property id every adopted object lists when the platform prints
 /// `ExtendedConfigurationObject` for it.
@@ -224,7 +225,11 @@ fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<A
                 field(index + 1)
             )
         })?;
-        if !is_uuid(guid) || !matches!(state, STATE_RECORDED | STATE_EXTENDED) {
+        if !is_uuid(guid)
+            || !(matches!(state, STATE_RECORDED | STATE_EXTENDED)
+                || (guid.eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)
+                    && state == STATE_NOTIFY))
+        {
             bail!("adopted header {uuid} has an unknown property entry {guid},{state}");
         }
         properties.push((guid.to_ascii_lowercase(), state));
@@ -1357,6 +1362,39 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn notify_state_is_accepted_only_for_the_extended_object() {
+        let text = ADOPTED_MODULE.replacen(
+            &format!("{EXTENDED_OBJECT_PROPERTY},{STATE_RECORDED}"),
+            &format!("{EXTENDED_OBJECT_PROPERTY},{STATE_NOTIFY}"),
+            1,
+        );
+        let header = normalize_descriptor(&text).unwrap().adopted.remove(0);
+        assert!(
+            header
+                .properties
+                .contains(&(EXTENDED_OBJECT_PROPERTY.to_owned(), STATE_NOTIFY))
+        );
+
+        let baseline = normalize_descriptor(ADOPTED_MODULE)
+            .unwrap()
+            .adopted
+            .remove(0);
+        let other = baseline
+            .properties
+            .iter()
+            .find(|(id, state)| id != EXTENDED_OBJECT_PROPERTY && *state == STATE_RECORDED)
+            .unwrap()
+            .0
+            .as_str();
+        let invalid = ADOPTED_MODULE.replacen(
+            &format!("{other},{STATE_RECORDED}"),
+            &format!("{other},{STATE_NOTIFY}"),
+            1,
+        );
+        assert!(normalize_descriptor(&invalid).is_err());
     }
 
     #[test]

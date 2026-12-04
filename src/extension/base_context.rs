@@ -1,7 +1,7 @@
 //! Reference context of an extension's main configuration. Context names are
 //! lookup-only: no object from the main configuration becomes a CFE row.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -151,16 +151,18 @@ pub(crate) fn install(index: &mut ConfigIndex, base: &ResolvedIndexes) -> Result
             bail!("ambiguous main-configuration type {name}");
         }
     }
+    let mut ambiguous = BTreeSet::new();
     for (id, name) in &base.object_refs {
-        // SQL's export index also has owner-qualified synthetic keys for
-        // predefined values. They are not metadata-object identities.
-        if !is_uuid(id) {
+        // SQL also reports non-unique short names for nested metadata objects.
+        // Exclude those names instead of selecting an arbitrary identifier.
+        if !is_uuid(id) || ambiguous.contains(name) {
             continue;
         }
         if let Some(previous) = index.external_objects.insert(name.clone(), id.clone())
             && previous != *id
         {
-            bail!("ambiguous main-configuration object {name}");
+            index.external_objects.remove(name);
+            ambiguous.insert(name.clone());
         }
     }
     Ok(())
@@ -191,4 +193,37 @@ pub(crate) fn install_descriptor(
 pub(super) fn provider(base: &ResolvedIndexes) -> BaseIndexProvider {
     let base = base.clone();
     Arc::new(move || Some(base.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ambiguous_base_names_do_not_prevent_unambiguous_lookups() {
+        let base = ResolvedIndexes {
+            object_refs: BTreeMap::from([
+                (
+                    "10000000-0000-4000-8000-000000000001".to_owned(),
+                    "Form.Choice".to_owned(),
+                ),
+                (
+                    "10000000-0000-4000-8000-000000000002".to_owned(),
+                    "Form.Choice".to_owned(),
+                ),
+                (
+                    "10000000-0000-4000-8000-000000000003".to_owned(),
+                    "Catalog.Item".to_owned(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let mut index = ConfigIndex::default();
+        install(&mut index, &base).unwrap();
+        assert_eq!(
+            index.uuid_of("Catalog.Item"),
+            Some("10000000-0000-4000-8000-000000000003")
+        );
+        assert_eq!(index.uuid_of("Form.Choice"), None);
+    }
 }

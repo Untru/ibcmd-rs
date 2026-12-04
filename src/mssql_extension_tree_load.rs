@@ -150,6 +150,7 @@ pub(crate) fn compile_tree_edit_for_restructure(
                     database,
                     source_version,
                 )),
+                main.as_ref(),
             )
         },
     )
@@ -753,6 +754,7 @@ fn verify_export(
     expected: &Expected<'_>,
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<crate::mssql_dump::extension::BaseIndexProvider>,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<()> {
     let scratch = Scratch::new("proposed");
     crate::mssql_dump::extension::export_extension_image_to_source(
@@ -769,17 +771,36 @@ fn verify_export(
         paths.extend(relative_files(expected.active_export)?);
     }
     let mut differ = Vec::new();
+    let mut source_context = None;
     for path in &paths {
         if path == CONFIG_DUMP_INFO {
             continue;
         }
         let want = expected.root_of(path).join(path);
         let same = match (want.is_file(), back.contains(path)) {
-            (true, true) => same_content(
-                path,
-                &std::fs::read(&want).context("expected file")?,
-                &std::fs::read(scratch.0.join(path)).context("exported file")?,
-            ),
+            (true, true) => {
+                let left = std::fs::read(&want).context("expected file")?;
+                let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
+                if same_content(path, &left, &right) {
+                    true
+                } else if main.is_some() && path.ends_with(".xml") {
+                    if source_context.is_none() {
+                        source_context = Some(crate::metadata_model::DescriptorContext::new(
+                            expected.tree,
+                            source_version.as_str(),
+                        )?);
+                    }
+                    let context = source_context.as_ref().expect("source context initialized");
+                    crate::extension::build::source_equivalence::native_normalization(
+                        &left,
+                        &right,
+                        main,
+                        |name| context.index.generated_types.contains_key(name),
+                    )
+                } else {
+                    false
+                }
+            }
             (false, false) => true,
             _ => false,
         };
@@ -1574,7 +1595,7 @@ mod tests {
             keys_by_output(&report),
             None,
             |image, expected| {
-                verify_export(image, expected, version, None)?;
+                verify_export(image, expected, version, None, None)?;
                 let native_check = Scratch::new("dialog-native-compare");
                 let report = crate::mssql_dump::extension::export_extension_image_to_source(
                     image,
