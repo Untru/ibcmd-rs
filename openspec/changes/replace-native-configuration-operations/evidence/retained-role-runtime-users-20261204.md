@@ -105,3 +105,17 @@ are under `role-runtime-isolated-20261204/<profile>/canonical-role-comment-contr
 This proves a descriptive edit, not assigned-user membership, default-role,
 or administration-changing transitions. The SQL assigned-user preservation
 and mixed distributed-registration composition remain separate open tasks.
+
+## Integrated clean candidate replay
+
+The clean integrated `858749f322ed0f61a247ff5e579790f807acc750`
+candidate (SHA256 `e901be4ef1bba67c1d56038744a5bc35bc36c6981737984e33672774f566b5d8`)
+contains no redundant Role header change. It completed all eight directed
+own File runs on the original isolated and distributed fixtures, both exact
+profiles, with zero native invocations. All ConfigDumpInfo names and
+identities remained exact; only the edited Role's generation changed.
+Every repeat was byte-identical, all original File hashes were unchanged,
+and both Rights bodies and all nonservice rows/index entries were retained.
+See the [integrated distributed display receipt](distributed-descriptor-display-20261204.md).
+Assigned-user structural and Rights-changing publication and actual SQL
+assigned-user preservation remain open.

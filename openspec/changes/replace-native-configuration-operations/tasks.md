@@ -241,13 +241,15 @@ and `verify-change` / `review-change` to each integrated increment.
   binds no-assigned-user Role membership, optional Rights and default-role
   stages through the actual locked File path and both SQL planners; 16
   backend-plan transitions across the two profiles and the real File
-  removal/restoration regression pass. Live same-stage SQL and a measured
-  assigned-user security transition remain open. The [own-only role SQL
-  replay](evidence/existing-role-assigned-user-20261204.md) now verifies the
-  complete add-rights and inverse cycle on PostgreSQL on both exact builds;
-  MSSQL27 exposed a duplicate temporary-guard namespace, fixed test-first.
-  Live MSSQL replay, assigned-user lifecycle and the complete family matrix
-  remain open.
+  removal/restoration regression pass. The completed live own SQL matrix
+  adds 16/16 cases (MSSQL/PG, both profiles; retained rename, remove last,
+  add first with Rights, retained Rights edit) and 974 successful steps,
+  with exact inverse/repeat and verified cleanup. The
+  [populated Role File controls](evidence/retained-role-runtime-users-20261204.md)
+  prove descriptive edits with assigned users, without changing any rights
+  body or user assignment. Actual assigned-user SQL and structural/rights
+  lifecycle, independent same-stage reference and complete family
+  matrix remain open.
   [Existing Style membership and body lifecycle](evidence/existing-style-membership-20261204.md)
   now binds typed Style additions/removals through the shared root leaf
   transaction, with both exact File profile cycles, sixteen SQL plan
@@ -309,6 +311,10 @@ and `verify-change` / `review-change` to each integrated increment.
     locked empty/live distributed registration decision, including populated
     user and application data preservation. Verify File, PostgreSQL and
     MSSQL on both profiles, including inverse and repeat (#817).
+    [Both-profile actual populated File replay](evidence/distributed-descriptor-display-20261204.md)
+    has 8/8 complete directed cases (including the isolated controls), exact
+    source identities, nonservice rows/index verification and repeat; live
+    remote and SQL cases still require execution.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,
