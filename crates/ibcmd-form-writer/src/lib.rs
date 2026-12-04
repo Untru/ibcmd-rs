@@ -24101,6 +24101,11 @@ pub fn pack_native_form_body_blob_through(
     items_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
     let body = compile_native_form_body_through(form_xml, module_text, source, items_root)?;
+    let body = if form::load_8_5_1::is_xml_2_21_form(form_xml) {
+        body
+    } else {
+        form::load_8_5_1::format_8_3_form_storage(&body)?
+    };
     // What the exporter cannot read back would load as a form nobody can open.
     parse_form_body_plain(&body).context("the native Form body does not parse back")?;
     let plain = format!("\u{feff}{body}");
@@ -25014,6 +25019,20 @@ mod tests {
         assert_eq!(parsed.module_text, "module");
         assert_eq!(parsed.trailing_fields, 7);
 
+        Ok(())
+    }
+
+    #[test]
+    fn packs_form_with_native_brace_and_module_line_breaks() -> anyhow::Result<()> {
+        let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+</Form>"#;
+        let module = b"// first\n// second\r\n";
+        let packed = super::pack_native_form_body_blob_through(xml, Some(module), None, None)?;
+        let plain = super::inflate_raw(&packed.blob)?;
+        let plain = std::str::from_utf8(&plain)?;
+        assert!(plain.starts_with("\u{feff}{4,\r\n{"));
+        assert!(plain.contains("\"// first\r\n// second\r\n\""));
         Ok(())
     }
 
