@@ -3117,10 +3117,9 @@ fn native_root_property_bag(
         };
     match main_attribute_class {
         "cfg:DynamicList" => {
-            bag.push((
-                "1",
-                format!("{{\"N\",{}}}", item_id(properties.group_list.as_deref())?),
-            ));
+            if let Some(group) = properties.group_list.as_deref() {
+                bag.push(("1", format!("{{\"N\",{}}}", item_id(Some(group))?)));
+            }
         }
         "cfg:DocumentObject" => {
             let auto_time = match properties.auto_time {
@@ -3152,23 +3151,24 @@ fn native_root_property_bag(
         }
         "cfg:CatalogObject" | "cfg:ChartOfCharacteristicTypesObject" => {
             if let Some(folders) = properties.use_for_folders_and_items {
-                let code = match folders {
-                    FormXmlUseForFoldersAndItems::Items => "0",
-                    FormXmlUseForFoldersAndItems::Folders => "1",
-                    FormXmlUseForFoldersAndItems::FoldersAndItems => {
-                        return Err(anyhow!(
-                            "<UseForFoldersAndItems>FoldersAndItems</UseForFoldersAndItems> is not measured"
-                        ));
-                    }
-                };
+                if main_attribute_class == "cfg:ChartOfCharacteristicTypesObject"
+                    && folders == FormXmlUseForFoldersAndItems::FoldersAndItems
+                {
+                    return Err(anyhow!(
+                        "FoldersAndItems is not measured on a chart of characteristic types form"
+                    ));
+                }
+                let code = form_use_for_folders_and_items_code(folders);
                 bag.push((
                     "0",
-                    format!("{{\"#\",59ef2b80-c86b-11d5-a3c1-0050bae0a776,{code}}}"),
+                    format!("{{\"#\",{FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID},{code}}}"),
                 ));
             }
-            bag.push(("24", "{\"B\",0}".to_string()));
-            bag.push(("25", "{\"U\"}".to_string()));
-            bag.push(("26", "{\"B\",1}".to_string()));
+            if main_attribute_class == "cfg:ChartOfCharacteristicTypesObject" {
+                bag.push(("24", "{\"B\",0}".to_string()));
+                bag.push(("25", "{\"U\"}".to_string()));
+                bag.push(("26", "{\"B\",1}".to_string()));
+            }
         }
         "cfg:TaskObject"
         | "cfg:ExchangePlanObject"
@@ -25033,6 +25033,42 @@ mod tests {
         let plain = std::str::from_utf8(&plain)?;
         assert!(plain.starts_with("\u{feff}{4,\r\n{"));
         assert!(plain.contains("\"// first\r\n// second\r\n\""));
+        Ok(())
+    }
+
+    #[test]
+    fn writes_only_observed_catalog_and_list_root_properties() -> anyhow::Result<()> {
+        use super::{FormXmlBodyProperties, FormXmlUseForFoldersAndItems};
+        let items = std::collections::BTreeMap::new();
+        let mut properties = FormXmlBodyProperties::default();
+        assert!(
+            super::native_root_property_bag(&properties, &items, "cfg:CatalogObject")?.is_empty()
+        );
+        assert!(
+            super::native_root_property_bag(&properties, &items, "cfg:DynamicList")?.is_empty()
+        );
+        for (folders, code) in [
+            (FormXmlUseForFoldersAndItems::Items, "0"),
+            (FormXmlUseForFoldersAndItems::Folders, "1"),
+            (FormXmlUseForFoldersAndItems::FoldersAndItems, "2"),
+        ] {
+            properties.use_for_folders_and_items = Some(folders);
+            assert_eq!(
+                super::native_root_property_bag(&properties, &items, "cfg:CatalogObject")?,
+                [(
+                    "0",
+                    format!(
+                        "{{\"#\",{},{code}}}",
+                        super::FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID
+                    )
+                )]
+            );
+        }
+        properties.group_list = Some("17:02023637-7868-4a5f-8576-835a76e0c9ba".to_owned());
+        assert_eq!(
+            super::native_root_property_bag(&properties, &items, "cfg:DynamicList")?,
+            [("1", "{\"N\",17}".to_owned())]
+        );
         Ok(())
     }
 
