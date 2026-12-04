@@ -366,3 +366,19 @@ relation refusals, exact shared plan, SQL transaction DDL, and PostgreSQL
 artifact replan. This does not yet claim actual native or live SQL physical
 membership parity; the separate own File and real-backend controls are
 required before a broader acceptance statement.
+
+The first sealed File control on `48d67558` completed the first definition
+addition, but its reader test used an assumed uppercase physical name.
+`c3c3aec3` corrected the test to bind the exact spelling from the complete
+case-insensitive table inventory; it confirmed successful first allocation.
+The next real addition, retaining the first job and adding another ordinary
+job, then exposed a distinct typed checker reason on
+`ChildObjects/ScheduledJob[CovTemplate]`: the previous planner accepted
+only unlabelled singleton membership reasons and refused the stage through
+S1. That RED is not counted as acceptance. The fix binds this optional
+label to the exact verified added/removed job name (and binds old/new names
+for one-to-one replacement); an arbitrary nonempty label cannot be accepted.
+The new directed two-job checker controls on both profiles accept genuine
+named additions/removals and refuse a substituted unmatched label. Config
+apply ScheduledJob tests pass 4/4 including that control and the prior
+physical/runtime/atomicity matrix.

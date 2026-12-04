@@ -79,7 +79,13 @@ pub(crate) fn membership_reason(reason: &Reason) -> bool {
             && matches!(reason.op, Some(ChangeOp::Added | ChangeOp::Removed)))
             || (reason.kind == CONFIGURATION_KIND
                 && reason.path_names() == [DescriptorLayout::MEMBERSHIP_ROOT, SCHEDULED_JOB_KIND]
-                && reason.path.iter().all(|segment| segment.label.is_none())
+                && reason
+                    .path
+                    .first()
+                    .is_some_and(|segment| segment.label.is_none())
+                && reason.path.last().is_some_and(|segment| {
+                    segment.label.as_ref().is_none_or(|label| !label.is_empty())
+                })
                 && matches!(
                     reason.op,
                     Some(ChangeOp::Added | ChangeOp::Removed | ChangeOp::Modified { .. })
@@ -542,7 +548,9 @@ pub(crate) fn prove(
             .context("unproved ScheduledJob checker reason owner")?;
         let operation_matches = runtime_reason(reason) && *op == ObjectOp::Changed
             || membership_reason(reason)
-                && (*kind == CONFIGURATION_KIND && membership
+                && (*kind == CONFIGURATION_KIND
+                    && membership
+                    && root_membership_reason_bound(&proof, reason)
                     || matches!(
                         (op, &reason.op),
                         (ObjectOp::Added, Some(ChangeOp::Added))
@@ -562,6 +570,28 @@ pub(crate) fn prove(
         );
     }
     Ok(Some(proof))
+}
+
+fn root_membership_reason_bound(proof: &RootRegistryStageProjection, reason: &Reason) -> bool {
+    let contains =
+        |changes: &[ibcmd_restructure_engine::restructure::bootstrap::RootLeafChange],
+         label: Option<&str>| {
+            changes.iter().any(|change|matches!(&change.service,RootLeafService::ScheduledJobRuntime{defaults} if label.is_none_or(|label|label==defaults.name())))
+        };
+    let label = reason
+        .path
+        .last()
+        .and_then(|segment| segment.label.as_deref());
+    match &reason.op {
+        Some(ChangeOp::Added) => contains(&proof.registry.added, label),
+        Some(ChangeOp::Removed) => contains(&proof.registry.removed, label),
+        Some(ChangeOp::Modified { old, new }) => {
+            label.is_none()
+                && contains(&proof.registry.removed, Some(old))
+                && contains(&proof.registry.added, Some(new))
+        }
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug)]

@@ -24,6 +24,7 @@ pub(super) const TABLE_KIND: &str = JobLayout::TABLE_KIND;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Job {
     pub uuid: String,
+    name: String,
     predefined: bool,
     description: String,
     key: String,
@@ -79,6 +80,7 @@ pub(super) fn decode(
     );
     Ok(Job {
         uuid: header.uuid.clone(),
+        name: header.name.clone(),
         predefined: text("Predefined")?.parse::<bool>()?,
         description,
         key,
@@ -99,6 +101,9 @@ fn activation() -> Result<Vec<u8>> {
 }
 
 impl Job {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
     pub fn predefined(&self) -> bool {
         self.predefined
     }

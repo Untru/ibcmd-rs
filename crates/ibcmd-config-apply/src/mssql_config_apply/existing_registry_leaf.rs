@@ -1771,6 +1771,7 @@ mod tests {
     #[derive(Clone, Copy, Debug)]
     enum JobEdit {
         Absent,
+        WithSecond,
         None,
         Rename,
         Handler,
@@ -1813,6 +1814,7 @@ mod tests {
         let mut target = descriptor.to_owned();
         match variant {
             JobEdit::Absent => configuration = configuration.replace("<ScheduledJob>CovPredefined_true</ScheduledJob>", ""),
+            JobEdit::WithSecond => configuration=configuration.replace("</ChildObjects>","<ScheduledJob>CovTemplate</ScheduledJob></ChildObjects>"),
             JobEdit::None => {}
             JobEdit::Rename => {
                 configuration = configuration.replace("<ScheduledJob>CovPredefined_true</ScheduledJob>", "<ScheduledJob>RenamedJob</ScheduledJob>");
@@ -1838,6 +1840,13 @@ mod tests {
         ];
         if !matches!(variant, JobEdit::Absent) {
             files.push((anchor.join(target), Arc::new(xml.into_bytes())));
+        }
+        if matches!(variant, JobEdit::WithSecond) {
+            let second = "ScheduledJobs/CovTemplate.xml";
+            files.push((
+                anchor.join(second),
+                Arc::new(fs::read(public.join(second)).unwrap()),
+            ));
         }
         let context = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
         let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
@@ -1869,6 +1878,53 @@ mod tests {
             .unwrap(),
         );
         packed
+    }
+
+    #[test]
+    fn scheduled_jobs_membership_binds_named_configuration_reason() {
+        use crate::{apply_check::RuleId, portable::scheduled_jobs as jobs};
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (before, after) in [
+                (JobEdit::None, JobEdit::WithSecond),
+                (JobEdit::WithSecond, JobEdit::None),
+            ] {
+                let (source, _, _) = transition_packed(
+                    profile,
+                    scheduled_job_stage_variant(profile, true, false, true, before),
+                    scheduled_job_stage_variant(profile, true, false, true, after),
+                );
+                let verdict = check_change(&source, profile).unwrap();
+                assert!(jobs::candidate(&verdict), "{verdict:#?}");
+                let proof = jobs::prove(&source, profile, &verdict).unwrap().unwrap();
+                assert_eq!(jobs::tables(&source, &proof).unwrap().len(), 2);
+                let reason = verdict
+                    .reasons
+                    .iter()
+                    .find(|reason| {
+                        reason.kind == "Configuration"
+                            && reason.rule == RuleId::ObjectWithStorageAddedOrDropped
+                    })
+                    .unwrap();
+                assert_eq!(
+                    reason.path.last().unwrap().label.as_deref(),
+                    Some("CovTemplate")
+                );
+                let mut wrong = verdict.clone();
+                wrong
+                    .reasons
+                    .iter_mut()
+                    .find(|reason| {
+                        reason.kind == "Configuration"
+                            && reason.rule == RuleId::ObjectWithStorageAddedOrDropped
+                    })
+                    .unwrap()
+                    .path
+                    .last_mut()
+                    .unwrap()
+                    .label = Some("Unproved".into());
+                assert!(jobs::prove(&source, profile, &wrong).is_err());
+            }
+        }
     }
 
     #[test]
