@@ -124,9 +124,13 @@ pub(crate) struct BoundRuntime {
     pub(super) publish: String,
     changed: bool,
     journal: Vec<Journal>,
+    reasons: super::check_gate::RegistryReasonProof,
 }
 
 impl BoundRuntime {
+    pub(super) fn gate_reasons(&self) -> &super::check_gate::RegistryReasonProof {
+        &self.reasons
+    }
     pub(super) fn changed(&self) -> bool {
         self.changed
     }
@@ -135,6 +139,7 @@ impl BoundRuntime {
             source.fingerprint()? == self.source,
             "SQL Server ScheduledJob runtime proof is stale"
         );
+        self.reasons.require_source(source)?;
         Ok(())
     }
     pub(super) fn write_journal(&self, dir: &Path) -> Result<()> {
@@ -246,15 +251,30 @@ pub(super) fn plan(
         .context("ScheduledJob stage absent")?
         .generation;
     let transitions = census.plan(source, &proof, generation)?;
-    Ok(Some(bind(source, transitions, &names, offset)?))
+    Ok(Some(bind(
+        source,
+        proof.source_fingerprint(),
+        transitions,
+        &names,
+        offset,
+        verdict.reasons,
+    )?))
 }
 
 pub(super) fn bind(
     source: &ConfigurationSnapshot,
+    proof_source: [u8; 32],
     transitions: Vec<jobs::Transition>,
     names: &BTreeMap<String, String>,
     offset: Option<i64>,
+    reasons: Vec<crate::apply_check::Reason>,
 ) -> Result<BoundRuntime> {
+    let reasons = super::check_gate::RegistryReasonProof::verified(
+        source,
+        proof_source,
+        reasons,
+        jobs::runtime_reason,
+    )?;
     let year_offset = offset.unwrap_or(0);
     let mut guard = scope_guard(names, offset)?;
     let mut publish = String::new();
@@ -299,5 +319,6 @@ pub(super) fn bind(
         publish,
         changed,
         journal,
+        reasons,
     })
 }

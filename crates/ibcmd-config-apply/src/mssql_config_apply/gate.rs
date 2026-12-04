@@ -145,6 +145,10 @@ pub struct GateInput<'a> {
     pub accepted_optional_leaf_bodies: &'a HashSet<String>,
     /// Default-role property independently proved by the Role projection.
     pub accepted_default_role_root: Option<&'a str>,
+    /// Sealed exact typed reasons of a complete source-bound registry plan.
+    /// The live checker must re-observe the same reasons; a matching owner
+    /// UUID alone does not authorize a descriptor transition.
+    pub accepted_registry_reasons: Option<&'a super::check_gate::RegistryReasonProof>,
     /// The kind of every accepted new object, by uuid, for the role check of
     /// its bodies.
     pub new_object_kinds: &'a HashMap<String, &'static str>,

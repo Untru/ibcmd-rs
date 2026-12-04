@@ -1683,6 +1683,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             accepted_palette_version: false,
             accepted_optional_leaf_bodies: &none_names,
             accepted_default_role_root: None,
+            accepted_registry_reasons: None,
             new_object_kinds: &none_kinds,
             // a list of removals that passed is no row the check judges
             consumed_rows: &consumed_names,

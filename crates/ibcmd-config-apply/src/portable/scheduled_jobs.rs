@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_apply_check::apply_check::{ObjectOp, RuleId, Verdict};
+use ibcmd_apply_check::apply_check::{ChangeOp, ObjectOp, Reason, ReasonClass, RuleId, Verdict};
 use ibcmd_module_blob::v8_container::{make_v8_element_header, parse_v8_container};
 use ibcmd_restructure::{
     brace::parse_row_strict,
@@ -27,10 +27,7 @@ pub(crate) fn candidate(verdict: &Verdict) -> bool {
     !verdict.incomplete
         && verdict.needs_restructuring
         && !verdict.reasons.is_empty()
-        && verdict
-            .reasons
-            .iter()
-            .all(|r| r.rule == RuleId::ScheduledJobStored && r.kind == SCHEDULED_JOB_KIND)
+        && verdict.reasons.iter().all(runtime_reason)
         && verdict.stats.unreadable == 0
         && verdict.stats.format_upgrades == 0
         && verdict.stats.eds_service_changes == 0
@@ -41,6 +38,19 @@ pub(crate) fn candidate(verdict: &Verdict) -> bool {
             .iter()
             .filter(|o| o.changes != 0)
             .all(|o| o.op == ObjectOp::Changed && o.kind == SCHEDULED_JOB_KIND)
+}
+
+/// Only the measured typed property path, not a generic data-class reason.
+/// The raw descriptor and complete runtime proof remain a separate obligation.
+pub(crate) fn runtime_reason(reason: &Reason) -> bool {
+    use ibcmd_restructure::scheduled_jobs::DescriptorLayout;
+    let path = reason.path_names();
+    reason.class == ReasonClass::Data
+        && reason.rule == RuleId::ScheduledJobStored
+        && reason.kind == SCHEDULED_JOB_KIND
+        && matches!(reason.op, Some(ChangeOp::Modified { .. }))
+        && reason.path.iter().all(|segment| segment.label.is_none())
+        && matches!(path.as_slice(),[DescriptorLayout::PROPERTY_ROOT,property] if DescriptorLayout::MUTABLE_PROPERTY_NAMES.contains(property))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

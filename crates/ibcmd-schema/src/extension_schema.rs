@@ -23,6 +23,14 @@ impl RetainedScheduledJobDescriptorLayout {
         Self::RESTART_COUNT,
         Self::RESTART_PERIOD,
     ];
+    pub const MUTABLE_PROPERTY_NAMES: &[&str] = &[
+        "Key",
+        "Description",
+        "Predefined",
+        "RestartCountOnFailure",
+        "RestartIntervalOnFailure",
+    ];
+    pub const PROPERTY_ROOT: &str = "Properties";
 }
 
 impl ExtensionScheduledJobsLayout {

@@ -108,3 +108,75 @@ unrepresented old stored field refuses the edit; no header-patch fallback
 can silently lose a default. This does not designate the job registry-only,
 admit new lifecycle semantics at apply, or disable the own readable-roundtrip
 gate. A body-only edit does not acquire this descriptor-replacement route.
+
+GREEN: sealed `63f646e90727e979caf3ef02eb3074c70914bad7`, `dirty=false`,
+binary SHA-256 `1c41feb27484d6fffceae7a7736cf917f20696fefb85ffb52c54024fc8f316f8`:
+`cargo test --locked -p ibcmd-rs --test integration
+file_infobase::retained_file_scheduled_job_ --no-default-features --
+--test-threads=1 --nocapture` passed 2/2 (38.10 s). The prior CF and new XML
+route each ran the complete generated retained lifecycle on both exact File
+profiles, including malformed runtime refusals and exact final own export.
+
+## Real SQL Server gate witness
+
+The reviewed own-only custody runner was extended by
+`tools/own-scheduled-job-sql.py` to create one fresh disposable SQL database,
+export frozen File seed copies exclusively with the sealed own binary,
+customize two synthetic runtime rows and verify complete physical snapshots.
+Its first 8.3.27.2214 run on the sealed `63f646e` binary passed fresh SQL
+initialization, own XML import, own first apply and baseline export. All three
+runtime-negative controls (wrong metadata ID, malformed activation, missing
+predefined designation) refused for their distinct expected reasons and kept
+the entire challenged database unchanged; the correct preimages were then
+restored exactly. The *valid* retained rehearsal failed at the separate
+MSSQL `ApplyCheckGate`: data reasons were not yet resolved by the bound job
+proof. All disposable databases were dropped and absence verified. Immutable
+matrix receipt SHA-256:
+`4b315ed169cbb2316e962107c5d06c46bb358f68c7d8a4474f6f656698726aa9`.
+
+The correction retains the bound check's typed data reasons beside the locked
+runtime plan in a sealed `RegistryReasonProof`, reusable only by another
+source-bound producer with its own typed eligibility predicate. The
+independently re-judged SQL checker must have exactly one
+matching reason per proof (owner, rule, class, kind, property path, old/new
+operation); only the five schema-owned measured default paths are eligible.
+Unproved reasons, unrelated owners, stale values and unmeasured Use/MethodName
+are not discharged. Neither the general checker nor other gate routes become
+permissive. This live RED is not a successful SQL publication receipt.
+
+After the correction, `cargo test --locked -p ibcmd-config-apply --lib
+scheduled_jobs -- --nocapture` passes 2/2, including exact live-check reason
+matching and refusal of unproved owner/path/value, duplicate reason, stale
+proof fingerprint, unknown reason, and the eight-case runtime matrix. A
+separately eligible structural reason can use the sealed generic proof;
+unknown reasons cannot be granted even by a caller predicate. Scoped
+`cargo clippy --locked -p ibcmd-config-apply --all-targets -- -D warnings`
+passed.
+
+## Real PostgreSQL exact recovery (both exact profiles)
+
+The sealed `63f646e` own binary and the own-only SQL custody runner completed
+all four retained XML stages (defaults, predefined off, predefined on,
+inverse metadata defaults) on a freshly created, disposable PostgreSQL base.
+All three directed malformed runtime preimages refused for their expected
+reasons; complete challenged snapshots were unchanged. Each successful stage
+was recovered through the own `postgres-config-recover` command from its
+immutable recovery artifact: the complete staged source, database catalog
+and runtime rows matched the exact preimage. Applying that exact stage again
+reproduced the runtime identities and values. The ordinary customized row,
+complete packed activation and every retained runtime cell were preserved;
+only the designated predefined instance changed during toggles. The schema,
+allocation book and registry remained unchanged; own applied XML and the
+no-stage repeat were exact for every stage. Inverse metadata restored the
+original XML while preserving the freshly seeded runtime instance. The
+created databases were dropped and absence verified. Both exact profiles
+8.3.27.2214 and 8.5.1.1529 independently completed the four-stage matrix,
+with 2/1/2/2 runtime rows and three directed negative controls per profile.
+
+| Own SQL matrix | Immutable manifest SHA-256 |
+| --- | --- |
+| PostgreSQL 8.3.27.2214 | `be1f3cae1143435c5abb11c8d4eecccd9e9e975d7f75c7760ef22ac04ab953bc` |
+| PostgreSQL 8.5.1.1529 | `cda648f592fae5342c0104dd691c9b98211f29b9ed0784a6db7c11f4c9107a9e` |
+
+These are own-runtime and own-source SQL proofs on generated fixtures,
+not additional native observations on customized 8.5 SQL runtime data.

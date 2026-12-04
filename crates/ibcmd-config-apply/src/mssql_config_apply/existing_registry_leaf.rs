@@ -1655,6 +1655,15 @@ mod tests {
                     "ScheduledJob checker {verdict:?}"
                 );
                 let proof = jobs::prove(&source, profile, &verdict).unwrap().unwrap();
+                assert!(
+                    super::super::check_gate::RegistryReasonProof::verified(
+                        &source,
+                        [0; 32],
+                        verdict.reasons.clone(),
+                        jobs::runtime_reason
+                    )
+                    .is_err()
+                );
                 let tables = jobs::tables(&source, &proof).unwrap();
                 let [table] = tables.as_slice() else {
                     panic!("one job table")
@@ -1761,9 +1770,15 @@ mod tests {
                 assert!(transition.require_preimage(drift).is_err());
                 crate::postgres_apply::prove_recovery_roundtrip(&source, profile, &transitions)
                     .unwrap();
-                let scope =
-                    super::super::scheduled_jobs::bind(&source, transitions, &physical, Some(2000))
-                        .unwrap();
+                let scope = super::super::scheduled_jobs::bind(
+                    &source,
+                    proof.source_fingerprint(),
+                    transitions,
+                    &physical,
+                    Some(2000),
+                    verdict.reasons.clone(),
+                )
+                .unwrap();
                 assert!(
                     scope.guard.contains("TABLOCKX,HOLDLOCK")
                         && scope.guard.contains("ScheduledJob table census drifted")

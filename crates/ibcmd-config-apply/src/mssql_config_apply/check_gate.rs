@@ -16,9 +16,10 @@
 
 use std::collections::HashSet;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 
-use crate::apply_check::{ReasonClass, Verdict, check_staged};
+use crate::apply_check::{Reason, ReasonClass, RuleId, Verdict, check_staged};
+use crate::snapshot::ConfigurationSnapshot;
 use crate::sql::SqlExec;
 
 use super::gate::{
@@ -63,8 +64,114 @@ impl StructuralGate for ApplyCheckGate<'_> {
             });
             verdict.needs_restructuring = !verdict.reasons.is_empty();
         }
+        resolve_registry_reasons(&mut verdict, input.accepted_registry_reasons)?;
         Ok(gate_verdict(verdict, input.consumed_rows))
     }
+}
+
+/// Sealed source-bound proof of the exact typed descriptor reasons already
+/// resolved by a complete registry/runtime/structural plan. Each producing
+/// route supplies its own independently checked eligibility predicate.
+/// Only the internal typed planners can construct it.
+#[derive(Clone, Debug)]
+pub struct RegistryReasonProof {
+    source: [u8; 32],
+    reasons: Vec<Reason>,
+}
+
+fn typed_descriptor_reason(reason: &Reason) -> bool {
+    reason.class != ReasonClass::Unknown
+        && reason.rule != RuleId::Unspecified
+        && !reason.kind.is_empty()
+        && !reason.path.is_empty()
+        && reason.op.is_some()
+        && uuid::Uuid::parse_str(&reason.file_name).is_ok_and(|id| !id.is_nil())
+}
+
+fn same_reason(expected: &Reason, observed: &Reason) -> bool {
+    typed_descriptor_reason(expected)
+        && typed_descriptor_reason(observed)
+        && expected.class == observed.class
+        && expected.rule == observed.rule
+        && expected.kind == observed.kind
+        && expected.file_name.eq_ignore_ascii_case(&observed.file_name)
+        && expected.path == observed.path
+        && expected.op == observed.op
+}
+
+impl RegistryReasonProof {
+    pub(crate) fn verified(
+        source: &ConfigurationSnapshot,
+        proof_source: [u8; 32],
+        reasons: Vec<Reason>,
+        eligible: impl Fn(&Reason) -> bool,
+    ) -> Result<Self> {
+        ensure!(
+            source.fingerprint()? == proof_source,
+            "registry reason proof belongs to a different source snapshot"
+        );
+        Self::from_fingerprint(proof_source, reasons, eligible)
+    }
+
+    fn from_fingerprint(
+        source: [u8; 32],
+        reasons: Vec<Reason>,
+        eligible: impl Fn(&Reason) -> bool,
+    ) -> Result<Self> {
+        ensure!(
+            !reasons.is_empty()
+                && reasons
+                    .iter()
+                    .all(|reason| typed_descriptor_reason(reason) && eligible(reason))
+                && reasons.iter().all(|expected| reasons
+                    .iter()
+                    .filter(|other| same_reason(expected, other))
+                    .count()
+                    == 1),
+            "registry reason proof includes an unsupported or ambiguous descriptor reason"
+        );
+        Ok(Self { source, reasons })
+    }
+
+    pub(crate) fn require_source(&self, source: &ConfigurationSnapshot) -> Result<()> {
+        ensure!(
+            source.fingerprint()? == self.source,
+            "registry reason proof is stale"
+        );
+        Ok(())
+    }
+}
+
+fn resolve_registry_reasons(
+    verdict: &mut Verdict,
+    proof: Option<&RegistryReasonProof>,
+) -> Result<()> {
+    let Some(proof) = proof else {
+        return Ok(());
+    };
+    let proven = &proof.reasons;
+    ensure!(
+        proven.iter().all(typed_descriptor_reason)
+            && proven.iter().all(|expected| proven
+                .iter()
+                .filter(|other| same_reason(expected, other))
+                .count()
+                == 1
+                && verdict
+                    .reasons
+                    .iter()
+                    .filter(|observed| same_reason(expected, observed))
+                    .count()
+                    == 1),
+        "live checker differs from the complete bound registry descriptor transition"
+    );
+    verdict.reasons.retain(|observed| {
+        !proven
+            .iter()
+            .any(|expected| same_reason(expected, observed))
+    });
+    verdict.needs_restructuring = !verdict.reasons.is_empty();
+    Ok(())
 }
 
 /// The gate's answer for a verdict of the restructure check. The reasons that
@@ -233,6 +340,88 @@ mod tests {
         assert!(gate.restructuring_required);
         assert_eq!(gate.blockers.len(), 1);
         assert_eq!(gate.blockers[0].row, "cccc");
+    }
+
+    #[test]
+    fn scheduled_jobs_resolve_only_exact_proven_live_checker_reasons() {
+        use crate::apply_check::{ChangeOp, RuleId, Seg};
+        use crate::portable::scheduled_jobs::runtime_reason;
+        let first = uuid::Uuid::from_u128(17).to_string();
+        let second = uuid::Uuid::from_u128(18).to_string();
+        let make = |owner: &str, property: &str, next: &str| Reason {
+            class: ReasonClass::Data,
+            rule: RuleId::ScheduledJobStored,
+            file_name: owner.into(),
+            kind: "ScheduledJob".into(),
+            path: vec![
+                Seg {
+                    name: "Properties".into(),
+                    label: None,
+                },
+                Seg {
+                    name: property.into(),
+                    label: None,
+                },
+            ],
+            op: Some(ChangeOp::Modified {
+                old: "old".into(),
+                new: next.into(),
+            }),
+            ..Reason::default()
+        };
+        let reason = make(&first, "Description", "new");
+        let proof =
+            RegistryReasonProof::from_fingerprint([1; 32], vec![reason.clone()], runtime_reason)
+                .unwrap();
+        assert!(
+            RegistryReasonProof::from_fingerprint(
+                [1; 32],
+                vec![reason.clone(), reason.clone()],
+                runtime_reason
+            )
+            .is_err()
+        );
+        let mut verdict = Verdict::new("rows");
+        verdict.push_reason(reason.clone());
+        assert!(gate_verdict(verdict.clone(), &none()).restructuring_required);
+        resolve_registry_reasons(&mut verdict, Some(&proof)).unwrap();
+        assert!(!gate_verdict(verdict, &none()).restructuring_required);
+
+        for unproved in [
+            make(&first, "Use", "new"),
+            make(&second, "Description", "new"),
+            make(&first, "Description", "other"),
+        ] {
+            let mut verdict = Verdict::new("rows");
+            verdict.push_reason(reason.clone());
+            verdict.push_reason(unproved.clone());
+            resolve_registry_reasons(&mut verdict, Some(&proof)).unwrap();
+            assert_eq!(verdict.reasons, vec![unproved]);
+            assert!(gate_verdict(verdict, &none()).restructuring_required);
+        }
+        let mut stale = Verdict::new("rows");
+        stale.push_reason(make(&first, "Description", "different"));
+        assert!(resolve_registry_reasons(&mut stale, Some(&proof)).is_err());
+        assert!(gate_verdict(stale, &none()).restructuring_required);
+        let unknown = make(&first, "Use", "new");
+        assert!(
+            RegistryReasonProof::from_fingerprint([1; 32], vec![unknown], runtime_reason).is_err()
+        );
+        let mut typed = make(&first, "Type", "new");
+        typed.kind = "SessionParameter".into();
+        typed.rule = RuleId::PropertyNotCovered;
+        typed.class = ReasonClass::Structure;
+        let structural =
+            RegistryReasonProof::from_fingerprint([1; 32], vec![typed.clone()], |reason| {
+                reason.rule == RuleId::PropertyNotCovered && reason.kind == "SessionParameter"
+            })
+            .unwrap();
+        let mut verdict = Verdict::new("rows");
+        verdict.push_reason(typed.clone());
+        resolve_registry_reasons(&mut verdict, Some(&structural)).unwrap();
+        assert!(verdict.reasons.is_empty());
+        typed.class = ReasonClass::Unknown;
+        assert!(RegistryReasonProof::from_fingerprint([1; 32], vec![typed], |_| true).is_err());
     }
 
     #[test]

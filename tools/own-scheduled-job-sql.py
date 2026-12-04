@@ -1,0 +1,438 @@
+"""Own-only retained ScheduledJob SQL controls in the disposable #817 lab.
+
+Dry-run is read-only. All configuration I/O uses exactly the clean, sha-bound
+ibcmd-rs binary. The frozen native File data is only a read-only seed donor;
+the reviewed own custody helper never calls native configuration executables.
+"""
+
+import argparse
+import base64
+from decimal import Decimal
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+
+sys.dont_write_bytecode = True
+LAB = Path('F:/ibcmd-autonomy-817')
+FROZEN = LAB / 'native-existing-scheduledjob-2c906c4f78b8475f9cb1257766687f7a'
+FROZEN_HASH = '27cb23fc61f506340d81b507c3046d271edb9f008228a28fdb9aed244c8c190e'
+HELPERS = {
+    'own-retained-registry-sql.py': 'dedf1fae6b01f973d311828a45a608b0dcc33c307c7271e257e4696e99d4f658',
+    'native-retained-registry-sql.py': '3d03151f4eda620f955f081b13ccc545e7c798952c58923d6dcdc2be703f7f0a',
+    'native-role-lifecycle.py': '0efea399f10b246a8d1b06bcdb614331c9bc505f2c75aa3309235c202fa3d9ad',
+    'native-common-form-lifecycle.py': 'a087ebac4db56003c329784dcf676d97bdad9f762347b855b7f6e691d8cc8294',
+}
+PROFILES = ('8.3.27.2214', '8.5.1.1529')
+DONOR = 'description-key-multiline'
+JOB = 'ScheduledJobs/CovPredefined_true.xml'
+FIELDS = ('_id', '_description', '_jobkey', '_metadataid', '_predefined', '_parameters',
+          '_username', '_activationcondition', '_use', '_restartcount', '_restartperiod',
+          '_restartattemptnumber', '_state', '_starttime', '_finishtime', '_version')
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def sha(path):
+    with path.open('rb') as handle:
+        return hashlib.file_digest(handle, 'sha256').hexdigest()
+
+
+def helper(directory):
+    directory = directory.resolve(strict=True)
+    for name, digest in HELPERS.items():
+        path = directory / name
+        require(path.is_file() and not path.is_symlink() and
+                hashlib.sha256(path.read_bytes().replace(b'\r\n', b'\n')).hexdigest() == digest,
+                'reviewed custody helper has drifted')
+    spec = importlib.util.spec_from_file_location('own_job_custody', directory / 'own-retained-registry-sql.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def frozen(profile):
+    require(sha(FROZEN / 'manifest.json') == FROZEN_HASH, 'frozen ScheduledJob manifest drift')
+    manifest = json.loads((FROZEN / 'manifest.json').read_bytes())
+    entries = [x for x in manifest['cases'] if x['profile'] == profile and x['case'] == DONOR]
+    require(len(entries) == 1 and entries[0]['status'] == 'completed_native_observation', 'missing frozen donor')
+    entry = entries[0]
+    folder = FROZEN / profile / DONOR
+    require(sha(folder / 'before.1CD') == entry['before']['file_sha256'] and
+            sha(folder / 'before-rows.json') == entry['before']['rows_sha256'], 'frozen donor differs')
+    return folder, entry
+
+
+def fields(row):
+    result = {name.lower(): value for name, value in row.items()}
+    require(set(result) == set(FIELDS) and len(row) == len(FIELDS), 'unexpected ScheduledJob row shape')
+    return result
+
+
+def binary(value):
+    if isinstance(value, dict):
+        return base64.b64decode(value['binary'], validate=True)
+    require(isinstance(value, str) and value.startswith('\\x'), 'unexpected bytea representation')
+    return bytes.fromhex(value[2:])
+
+
+def predefined(row):
+    flag = fields(row)['_predefined']
+    return flag is True if isinstance(flag, bool) else binary(flag) == b'\x01'
+
+
+def numeric(value):
+    if isinstance(value, dict):
+        value = value['$exact_decimal']
+    return Decimal(value)
+
+
+def rows(snapshot):
+    matches = [(name, values) for name, values in snapshot['tables'].items()
+               if re.fullmatch(r'_scheduledjobs[0-9]+', name, re.I)]
+    require(len(matches) == 1, 'unexpected live ScheduledJob relation census')
+    table, values = matches[0]
+    for row in values:
+        fields(row)
+    return table, values
+
+
+def unique(values, want):
+    found = [row for row in values if predefined(row) is want]
+    require(len(found) == 1, 'unexpected predefined/ordinary runtime cardinality')
+    return found[0]
+
+
+def field_replace(xml, name, value):
+    # Preserve the exact readable namespace, EOLs and all unrelated content.
+    tag = name.encode('ascii')
+    pattern = rb'<' + tag + rb'(?:/>|>.*?</' + tag + rb'>)'
+    replacement = b'<' + tag + b'>' + value.encode('ascii') + b'</' + tag + b'>'
+    changed, count = re.subn(pattern, lambda _: replacement, xml, flags=re.S)
+    require(count == 1, 'ScheduledJob source field absent or ambiguous: ' + name)
+    return changed
+
+
+def case_type(own):
+    sql = own.SQL
+
+    class Case(own.OwnCase):
+        def __init__(self, args, root, backend, profile):
+            folder, entry = frozen(profile)
+            self.frozen_entry = entry
+            identity = {'source': {'before.1CD': entry['before']['file_sha256'],
+                                   'before-rows.json': entry['before']['rows_sha256']}}
+            super().__init__(args, root, backend, (profile, 'scheduled-job', folder, folder, identity, identity, None))
+
+        def seed(self):
+            original = self.source / 'before.1CD'
+            identity = self.frozen_entry['before']['file_sha256']
+            folder = self.run / 'seed-file'
+            folder.mkdir()
+            copy = folder / '1Cv8.1CD'
+            shutil.copyfile(original, copy)
+            require(sha(copy) == sha(original) == identity, 'frozen seed copy differs')
+            target = self.run / 'own-file-source'
+            self.call('own-file-seed-export', [self.args.binary, 'infobase', 'config', 'export',
+                      '--db-path=' + str(folder), '--platform=' + self.profile,
+                      '--data=' + str(self.run / 'seed-export-data'), target], own=True)
+            require(sha(copy) == sha(original) == identity and (target / JOB).is_file(), 'seed export changed donor or lost job')
+            return target
+
+        def tree(self, folder):
+            return {name: digest for name, digest in sql.fixture.tree(folder).items() if name != 'ConfigDumpInfo.xml'}
+
+        def equivalent(self, a, b, label):
+            delta = sql.differences(a, b)
+            self.receipt[label] = delta
+            self.record()
+            require(delta['catalog_equal'] and not delta['tables_changed'], label + ' changed exact database preimage')
+
+        def relation(self, snapshot):
+            table, values = rows(snapshot)
+            require(values, 'initial predefined instance absent')
+            actual = {name.lower(): name for name in values[0]}
+            require(set(actual) == set(FIELDS), 'runtime relation columns differ')
+            identifier = lambda name: ('[' + name + ']') if self.backend == 'mssql' else ('"' + name + '"')
+            require(all(re.fullmatch(r'_[A-Za-z0-9]+', name) for name in [table, *actual.values()]), 'invalid measured physical identifier')
+            self.job_table = ('dbo.' if self.backend == 'mssql' else 'public.') + identifier(table)
+            self.cols = {name: identifier(actual[name]) for name in FIELDS}
+            return table, values
+
+        def literal(self, data):
+            require(isinstance(data, bytes), 'runtime binary literal must be bytes')
+            return '0x' + data.hex() if self.backend == 'mssql' else "decode('" + data.hex() + "','hex')"
+
+        def flag(self, value):
+            return self.literal(bytes([value])) if self.backend == 'mssql' else ('TRUE' if value else 'FALSE')
+
+        def write_runtime(self, label, statement):
+            db = self.own_db
+            self.custody(label + '-custody', db)
+            if self.backend == 'mssql':
+                self.ms(label, f"USE [{db.name}]; SET NOCOUNT ON; SET XACT_ABORT ON; BEGIN TRANSACTION; {statement}; COMMIT TRANSACTION;")
+            else:
+                self.pg(label, db.name, f'BEGIN; {statement}; COMMIT;')
+
+        def update(self, label, identity, column, value):
+            id_col, target = self.cols['_id'], self.cols[column]
+            statement = f'UPDATE {self.job_table} SET {target}={value} WHERE {id_col}={self.literal(identity)}'
+            if self.backend == 'mssql':
+                statement += "; IF @@ROWCOUNT<>1 THROW 50000,'unexpected runtime test write count',1"
+            else:
+                statement = "DO $$ BEGIN " + statement + "; IF NOT FOUND THEN RAISE EXCEPTION 'missing runtime test row'; END IF; END $$"
+            self.write_runtime(label, statement)
+
+        def customize(self, baseline):
+            _, initial = self.relation(baseline)
+            require(len(initial) == 1, 'unexpected first runtime census')
+            self.initial = unique(initial, True)
+            self.original_id = binary(fields(self.initial)['_id'])
+            self.ordinary_id = bytes.fromhex('81701234567849ab8cdef01234567890')
+            require(self.ordinary_id != self.original_id, 'synthetic instance ID collided')
+            c = self.cols
+            prefix = 'N' if self.backend == 'mssql' else ''
+            expression = f"{c['_description']}={prefix}'User override  ', {c['_jobkey']}={prefix}'user-key ', {c['_username']}={prefix}'Operator', {c['_restartcount']}=13, {c['_restartperiod']}=61"
+            statement = f"UPDATE {self.job_table} SET {expression} WHERE {c['_id']}={self.literal(self.original_id)};"
+            columns = ','.join(c[name] for name in FIELDS)
+            values = ','.join(self.literal(self.ordinary_id) if name == '_id' else
+                              self.flag(False) if name == '_predefined' else c[name] for name in FIELDS)
+            statement += f" INSERT INTO {self.job_table} ({columns}) SELECT {values} FROM {self.job_table} WHERE {c['_id']}={self.literal(self.original_id)}"
+            self.write_runtime('own-customize-runtime-test-rows', statement)
+            prepared = self.capture('customized')
+            table, observed = rows(prepared)
+            require(len(observed) == 2, 'custom runtime census incomplete')
+            self.custom = unique(observed, True)
+            self.ordinary = unique(observed, False)
+            require(binary(fields(self.custom)['_id']) == self.original_id and
+                    binary(fields(self.ordinary)['_id']) == self.ordinary_id and
+                    fields(self.custom)['_description'] == 'User override  ' and fields(self.custom)['_jobkey'] == 'user-key ',
+                    'custom runtime setup failed exact readback')
+            delta = sql.differences(baseline, prepared)
+            require(delta['catalog_equal'] and delta['tables_changed'] == [table], 'runtime setup changed unrelated state')
+            return prepared
+
+        def make_source(self, baseline, label, edited, on):
+            target = self.run / (label + '-source')
+            shutil.copytree(baseline, target)
+            index = target / 'ConfigDumpInfo.xml'
+            if index.exists():
+                index.unlink()
+            path = target / JOB
+            xml = path.read_bytes()
+            if edited:
+                for name, value in [('Description', 'Metadata description'), ('Key', 'metadata-key'),
+                                    ('RestartCountOnFailure', '9'), ('RestartIntervalOnFailure', '50')]:
+                    xml = field_replace(xml, name, value)
+            xml = field_replace(xml, 'Predefined', 'true' if on else 'false')
+            path.write_bytes(xml)
+            return target
+
+        def check_negative_preimages(self, staged):
+            before = fields(self.custom)
+            challenges = [('_metadataid', self.literal(bytes([0x77]) * 16), self.literal(binary(before['_metadataid'])), 'ScheduledJob runtime record belongs to a different metadata identity'),
+                          ('_activationcondition', self.literal(b'\x01\x02\x03'), self.literal(binary(before['_activationcondition'])), 'container is too short'),
+                          ('_predefined', self.flag(False), self.flag(True), 'ScheduledJob predefined-instance census differs')]
+            for number, (column, bad, good, expected) in enumerate(challenges):
+                label = 'negative-' + str(number)
+                self.update(label + '-corrupt', self.original_id, column, bad)
+                pre = self.capture(label + '-preimage')
+                result = self.config(label + '-apply', self.own_db, 'config', 'apply', '--dynamic=disable', '--force', accepted=None)
+                require(result.returncode != 0 and expected in result.stderr.decode('utf8', 'replace'), 'malformed runtime preimage was not refused for the expected reason')
+                self.equivalent(pre, self.capture(label + '-refused'), label + '-unchanged')
+                self.update(label + '-restore', self.original_id, column, good)
+                self.equivalent(staged, self.capture(label + '-restored'), label + '-source-restored')
+
+        def apply_stage(self, label, staged, *, membership=False):
+            db = self.own_db
+            extra = []
+            backup = None
+            if self.backend == 'mssql':
+                self.custody(label + '-rehearsal-custody', db)
+                rehearsal = self.call(label + '-rehearse', [self.args.binary, 'mssql-config-apply',
+                          '--platform-profile=platform-' + self.profile, '--server=localhost',
+                          '--database=' + db.name, '--allow-non-lab', '--rehearse',
+                          '--recovery-dir=' + str(self.run / (label+'-rehearsal-recovery'))], own=True, accepted=None)
+                self.equivalent(staged, self.capture(label + '-rehearsed'), label + '-rollback')
+                require(rehearsal.returncode == 0, label + ' rehearsal refused unchanged; inspect local receipt')
+                if membership:
+                    backup = db.directory / (label + '.bak')
+                    require(not backup.exists(), 'backup path already exists')
+                    extra = ['--recovery-backup=' + str(backup)]
+            recovery_root = self.run / 'candidate-data' / 'config-apply-recovery'
+            previous = set(recovery_root.iterdir()) if recovery_root.is_dir() else set()
+            result = self.config(label + '-apply', db, 'config', 'apply', '--dynamic=disable', '--force', *extra, accepted=None)
+            if result.returncode:
+                self.equivalent(staged, self.capture(label + '-refused'), label + '-refusal')
+                raise RuntimeError(label + ' refused unchanged; inspect local receipt')
+            applied = self.capture(label + '-applied')
+            require(sql.stage_empty(applied), 'stage not consumed')
+            if backup is not None:
+                # A complete backup is produced by the candidate. Recovery
+                # is restricted to this exact owned DB and its original files.
+                require(backup.is_file() and backup.resolve(strict=True).parent == db.directory.resolve(strict=True), 'backup outside owned DB directory')
+                self.receipt[label + '-backup-sha256'] = sha(backup)
+                self.custody(label + '-restore-custody', db)
+                q = str(backup).replace("'", "''")
+                self.ms(label + '-verify-backup', f"RESTORE VERIFYONLY FROM DISK=N'{q}';")
+                require(self.ms(label + '-restore-no-clients', f"SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sys.dm_exec_sessions WHERE database_id=DB_ID(N'{db.name}');") == '0', 'owned restore target still has clients')
+                self.ms(label + '-restore', f"RESTORE DATABASE [{db.name}] FROM DISK=N'{q}' WITH REPLACE, RECOVERY;")
+                self.equivalent(staged, self.capture(label + '-restored-backup'), label + '-backup-rollback')
+                self.config(label + '-reapply', db, 'config', 'apply', '--dynamic=disable', '--force', '--i-have-a-backup')
+                reapplied = self.capture(label + '-reapplied')
+                require(rows(reapplied)[1] == rows(applied)[1] or sorted(map(sql.canonical, rows(reapplied)[1])) == sorted(map(sql.canonical, rows(applied)[1])), 'replayed runtime identity/value differs')
+                applied = reapplied
+            elif self.backend == 'postgres':
+                created = set(recovery_root.iterdir()) - previous
+                require(len(created) == 1, 'ambiguous retained recovery artifact')
+                artifact = created.pop().resolve(strict=True)
+                require(artifact.parent == recovery_root.resolve(strict=True) and (artifact/'manifest.json').is_file(), 'recovery artifact outside owned root')
+                self.receipt[label + '-recovery-sha256'] = sha(artifact/'manifest.json')
+                self.custody(label + '-recover-custody', db)
+                self.call(label + '-recover', [self.args.binary, 'postgres-config-recover', artifact,
+                          '--db-server=127.0.0.1:' + sql.PG_PORT, '--db-name=' + db.name, '--db-user=postgres'], own=True)
+                self.equivalent(staged, self.capture(label + '-recovered'), label + '-recovery-exact')
+                self.config(label + '-reapply', db, 'config', 'apply', '--dynamic=disable', '--force')
+                reapplied = self.capture(label + '-reapplied')
+                require(sorted(map(sql.canonical, rows(reapplied)[1])) == sorted(map(sql.canonical, rows(applied)[1])), 'PG replan changed runtime value/identity')
+                applied = reapplied
+            return applied
+
+        def run_case(self):
+            db = self.own_db
+            seed = self.seed()
+            self.create(db)
+            self.config('own-create', db, 'create', '--create-database', '--locale=en_US')
+            self.import_source('baseline-import', seed)
+            self.apply('baseline-apply', self.capture('baseline-staged'))
+            baseline = self.capture('baseline')
+            source = self.run / 'baseline-export'
+            self.export('baseline-export', source)
+            original = self.tree(source)
+            old_registry = sql.registry_plain(baseline)
+            current = self.customize(baseline)
+            custom_rows = sorted(map(sql.canonical, rows(current)[1]))
+            self.receipt['lifecycle'] = []
+            for label, edit, on in [('defaults', True, True), ('off', True, False), ('on', True, True), ('inverse-defaults', False, True)]:
+                target = self.make_source(source, label, edit, on)
+                expected = self.tree(target)
+                require({name for name in original.keys() | expected.keys() if original.get(name) != expected.get(name)} <= {JOB}, 'source edit changed unrelated paths')
+                self.import_source(label + '-import', target)
+                staged = self.capture(label + '-staged')
+                self.stage_change(label + '-source-stage', current, staged)
+                if label == 'defaults':
+                    self.check_negative_preimages(staged)
+                applied = self.apply_stage(label, staged, membership=label in ('off', 'on'))
+                delta = sql.differences(current, applied)
+                table, actual = rows(applied)
+                expected_tables = [table] if label in ('off', 'on') else []
+                require(delta['catalog_equal'] and delta['nonservice_tables_changed'] == expected_tables and
+                        own.dbnames(baseline) == own.dbnames(applied) and sql.registry_plain(applied) == old_registry,
+                        'publication changed unrelated schema/runtime/cache allocation')
+                require(self.ordinary in actual, 'ordinary customized runtime row changed')
+                if label == 'defaults':
+                    require(sorted(map(sql.canonical, actual)) == custom_rows, 'retained runtime values changed')
+                elif label == 'off':
+                    require(actual == [self.ordinary], 'predefined-off removed more or less than designated instance')
+                elif label == 'on':
+                    new = unique(actual, True)
+                    value = fields(new)
+                    require(len(actual) == 2 and binary(value['_id']) not in (self.ordinary_id, self.original_id) and
+                            value['_description'] == 'Metadata description' and value['_jobkey'] == 'metadata-key' and
+                            numeric(value['_restartcount']) == 9 and numeric(value['_restartperiod']) == 50 and
+                            binary(value['_metadataid']) == binary(fields(self.initial)['_metadataid']) and
+                            binary(value['_activationcondition']) == binary(fields(self.initial)['_activationcondition']),
+                            'predefined seed does not bind the exact effective defaults')
+                    self.new_runtime = sorted(map(sql.canonical, actual))
+                else:
+                    require(sorted(map(sql.canonical, actual)) == self.new_runtime, 'inverse metadata defaults changed runtime values')
+                exported = self.run / (label + '-export')
+                self.export(label + '-export', exported)
+                actual_tree = self.tree(exported)
+                require(actual_tree == expected, 'own applied SQL XML export differs from edited source')
+                self.apply(label + '-repeat', applied)
+                repeat = self.capture(label + '-repeated')
+                self.equivalent(applied, repeat, label + '-repeat-exact')
+                self.receipt['lifecycle'].append({'stage': label, 'delta': delta, 'runtime_rows': len(actual), 'source_exact': True, 'repeat_exact': True})
+                self.record()
+                current = repeat
+            require(self.tree(self.run / 'inverse-defaults-export') == original, 'inverse source differs')
+            frozen(self.profile)
+            self.receipt['success'] = True
+            self.record()
+
+    return Case
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--custody-dir', type=Path, default=Path(__file__).parent)
+    parser.add_argument('--binary', type=Path, required=True)
+    parser.add_argument('--binary-sha256', required=True)
+    parser.add_argument('--commit', required=True)
+    parser.add_argument('--backend', required=True, choices=('mssql', 'postgres'))
+    parser.add_argument('--profile', required=True, choices=PROFILES)
+    parser.add_argument('--sqlcmd', type=Path, default=shutil.which('sqlcmd'))
+    parser.add_argument('--execute', action='store_true')
+    parser.add_argument('--confirm-owned-targets', action='store_true')
+    args = parser.parse_args()
+    own = helper(args.custody_dir)
+    sql = own.SQL
+    require(os.name == 'nt' and LAB.resolve(strict=True).drive.upper() == 'F:', 'owned F lab required')
+    args.binary = args.binary.resolve(strict=True)
+    require(args.binary.name.lower().startswith('ibcmd-rs') and args.binary.suffix.lower() == '.exe' and
+            sha(args.binary) == args.binary_sha256.lower(), 'sealed candidate binary required')
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('IBCMD_', 'V8', 'ONEC', 'JAVA_', 'JDK_', 'EDT_'))}
+    env['PATH'] = ''
+    build = json.loads(subprocess.check_output([str(args.binary), 'build-info'], timeout=30, env=env))
+    require(build.get('commit') == args.commit and build.get('dirty') is False, 'candidate build-info differs')
+    frozen(args.profile)
+    if args.backend == 'mssql':
+        require(args.sqlcmd is not None and args.sqlcmd.is_file() and sql.PS.is_file(), 'MSSQL custody tools unavailable')
+        args.sqlcmd = args.sqlcmd.resolve(strict=True)
+        for name, digest in sql.SQL_HELPERS.items():
+            require(sha(LAB / name) == digest, 'SQL helper drift')
+    else:
+        args.sqlcmd = None
+        require(sql.PG.is_file() and sql.PG_ROOT.resolve(strict=True).is_relative_to(LAB.resolve()), 'owned PG cluster unavailable')
+    free = shutil.disk_usage(LAB).free
+    peak = 4 * sql.GIB
+    print(json.dumps({'native_invocations': 0, 'backend': args.backend, 'profile': args.profile,
+                      'reserve_bytes': sql.RESERVE, 'peak_allowance': peak, 'free_bytes': free,
+                      'eligible': free >= sql.RESERVE + peak}), flush=True)
+    if not args.execute:
+        return 0
+    require(args.confirm_owned_targets and free >= sql.RESERVE + peak, 'owned targets and reserve required')
+    args.native27 = args.native85 = args.binary
+    root = LAB / ('own-scheduled-job-sql-' + uuid.uuid4().hex)
+    root.mkdir()
+    print(root, flush=True)
+    index = {'native_invocations': 0, 'build_info': build, 'binary_sha256': args.binary_sha256.lower(),
+             'script_sha256': sha(Path(__file__)), 'backend': args.backend, 'profile': args.profile, 'complete': False}
+    sql.save(root / 'manifest.json', index)
+    case = case_type(own)(args, root, args.backend, args.profile)
+    try:
+        case.run_case()
+    except Exception as error:
+        case.receipt.update(error=str(error), success=False)
+        case.record()
+    finally:
+        case.cleanup()
+    index.update(complete=True, success=case.receipt.get('success', False), cleanup=case.receipt['cleanup'],
+                 receipt_sha256=sha(case.run/'manifest.json'), error=case.receipt.get('error'))
+    sql.save(root/'manifest.json', index)
+    print('manifest', root/'manifest.json', sha(root/'manifest.json'), flush=True)
+    return 0 if index['success'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
