@@ -305,7 +305,7 @@ fn size_reasons(size: StageSize) -> Vec<String> {
     let mut reasons = Vec::new();
     if size.rows > MAX_ROWS as i64 {
         reasons.push(format!(
-            "the stage holds {} rows and a dynamic update takes at most {MAX_ROWS} (the rows of a few objects and the service rows); a whole-tree stage of `config import` is not one (#395)",
+            "the stage holds {} rows and a dynamic update takes at most {MAX_ROWS} (a bounded delta with service rows); a whole-tree stage of `config import` is not one (#395)",
             size.rows
         ));
     }
@@ -3679,16 +3679,19 @@ mod tests {
         let reasons = size_reasons(tree);
         assert_eq!(reasons.len(), 2, "{reasons:?}");
         assert!(reasons[0].contains("9521 rows"), "{reasons:?}");
-        assert!(reasons[0].contains("at most 128"), "{reasons:?}");
+        assert!(
+            reasons[0].contains(&format!("at most {MAX_ROWS}")),
+            "{reasons:?}"
+        );
         assert!(reasons[0].contains("#395"), "{reasons:?}");
         let edge = StageSize {
-            rows: 128,
+            rows: MAX_ROWS as i64,
             bytes: MAX_PLAN_BYTES as i64,
             largest: MAX_ROW_BYTES as i64,
         };
         assert!(size_reasons(edge).is_empty());
         let over = StageSize {
-            rows: 129,
+            rows: MAX_ROWS as i64 + 1,
             bytes: MAX_PLAN_BYTES as i64 + 1,
             largest: MAX_ROW_BYTES as i64 + 1,
         };
@@ -3696,18 +3699,19 @@ mod tests {
     }
 
     #[test]
-    fn a_small_complete_cohort_over_128_is_not_admitted_by_byte_budget_alone() {
+    fn a_small_complete_cohort_over_the_measured_limit_is_refused() {
+        let count = MAX_ROWS + 1;
         let reasons = size_reasons(StageSize {
-            rows: 129,
+            rows: count as i64,
             bytes: 4096,
             largest: 512,
         });
         assert_eq!(reasons.len(), 1);
-        assert!(reasons[0].contains("129 rows"));
-        assert!(reasons[0].contains("at most 128"));
+        assert!(reasons[0].contains(&format!("{count} rows")));
+        assert!(reasons[0].contains(&format!("at most {MAX_ROWS}")));
         assert!(
             size_reasons(StageSize {
-                rows: 128,
+                rows: MAX_ROWS as i64,
                 bytes: 4096,
                 largest: 512
             })

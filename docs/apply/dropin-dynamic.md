@@ -164,7 +164,9 @@ The platform's `force` publishes whatever `ConfigSave` holds as an overlay, a re
 (`evidence/dropin-dynamic/acceptance.md`, section 6). This apply publishes a **small delta stage** and refuses the rest,
 with the reasons named:
 
-1. **Size:** at most 128 rows, 32 MiB, 16 MiB a row, one part each (the online engine's limits, `mssql_main_activation`).
+1. **Size:** at most 509 rows, 32 MiB, 16 MiB a row, one part each (the online engine's limits, `mssql_main_activation`).
+   The native 8.3.27.2342 control published 253 changed module bodies, their 253 unchanged descriptors, and three
+   service rows in one generation.
    The stage of this program's own `infobase config import` is a delta since #395 (4 rows for a one-line change of a module
    on a clean base, 7 on a base with a pending online update), as is a stage made by the source-driven route
    (`mssql-stage-source-objects --per-row`) or by the platform's partial import. A whole-tree stage (9 521 rows) is refused
@@ -173,11 +175,11 @@ with the reasons named:
    carries is accepted only for the exact measured pending inventory above. Unknown or structural
    removals remain refused; the September refusal in `acceptance.md`, section 7 is historical.
 2. **A generation is made of** `root`, `version` and `versions`; `root` and `version` must have the text of the active rows.
-3. **Every other row** is the descriptor or the `.0` body of a **common module or common form** that already exists (the
-   kinds a session was measured with, `online-activation.md` section 4; the kind is read from the configuration row the
-   `root` row names). Only unchanged-text CommonForm `.1` HELP may accompany the body. A row of another kind,
-   a new object, a changed `.1` body, a structural `deleted` list, a name that is not an object's:
-   refused. More kinds are #345's, after they are measured with sessions.
+3. **Every other row** belongs to an existing, admitted body role. This includes common modules and common forms,
+   the measured object and manager modules, managed catalog forms, and the measured text, spreadsheet and HTML
+   templates. The configuration root and existing parent descriptor establish ownership of nested forms and templates.
+   An unchanged help row may accompany an admitted form. A changed help row, a new object, an unknown body role or
+   a structural `deleted` list refuses the stage.
 4. **A descriptor is published only unchanged in text** (compared with the row the configuration is read from now: an
    alias of an earlier generation counts). A change of an object's properties is not dynamic here.
 5. **The restructure check** (`ApplyCheckGate`) finds no restructuring. It is asked last, only for a stage nothing else
@@ -237,9 +239,9 @@ it writes no row itself.
   is open keeps its generation (measured for both), a new one reads the new generation.
 * **8.5 outside the exact initial CommonModule cohort above**, and **8.3.27.1989**.
 * **A stage of the platform's own import** (removals, structure): `требуется штатный config apply`.
-* **The overlay grows** with every generation. Stage and service inventories retain strict 128-row/32-MiB bounds;
-  this checkpoint does not promise an unlimited number of pending generations. The historical growth warning remains.
-  Native exclusive apply is the settlement route; this binary's exclusive guard still refuses collected Params aliases.
+* **The overlay grows** with every generation. The stage and pending `Config` inventory are limited to 509 rows and
+  32 MiB. The `Params` inventory retains its separate 128-row limit. The historical growth warning remains.
+  Native exclusive apply settles databases with collected `Params` aliases.
 
 ## 5. Findings for the apply track
 

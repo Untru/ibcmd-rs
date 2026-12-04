@@ -20,7 +20,9 @@ pub const MAX_ROW_BYTES: usize = 16 * 1024 * 1024;
 #[doc(hidden)]
 pub const MAX_PLAN_BYTES: usize = 32 * 1024 * 1024;
 #[doc(hidden)]
-pub const MAX_ROWS: usize = 128;
+// Native 8.3.27.2342 published 253 existing module bodies, their 253 unchanged
+// descriptors, and three service rows in one online generation (#345).
+pub const MAX_ROWS: usize = 509;
 const MAX_INFLATED_VERSIONS_BYTES: usize = 16 * 1024 * 1024;
 const SERVICE_NAMES: [&str; 3] = ["root", "version", "versions"];
 
@@ -1719,11 +1721,10 @@ mod tests {
     }
 
     #[test]
-    fn complete_129_row_body_cohort_remains_refused_until_native_measurement() {
-        // A structurally valid body-only cohort, with every original preimage
-        // and all three service rows. Its small byte size must not silently
-        // promote an unmeasured >128 publication to runtime support (#345).
-        for count in [128, 129] {
+    fn stage_admission_enforces_the_measured_row_limit_in_every_mode() {
+        // All ordinary rows exist and the byte budget fits at either count.
+        // The row bound applies independently to the publication and recovery.
+        for count in [MAX_ROWS, MAX_ROWS + 1] {
             for mode in [
                 MainActivationMode::Online,
                 MainActivationMode::Exclusive,
@@ -1761,11 +1762,11 @@ mod tests {
                     &allowed,
                     true,
                 );
-                if count == 128 {
+                if count == MAX_ROWS {
                     assert_eq!(result.unwrap().dry_run_report().staged_rows, count);
                 } else {
                     assert!(matches!(result, Err(MainActivationError::Limit(ref detail))
-                        if detail.contains("129 staged rows exceeds 128")));
+                        if detail.contains(&format!("{count} staged rows exceeds {MAX_ROWS}"))));
                 }
             }
         }
