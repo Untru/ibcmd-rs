@@ -244,11 +244,11 @@ fn a_load_is_checked_against_its_tree() {
 
 #[test]
 fn a_platform_profile_names_the_xml_format_of_its_build() {
-    let load = |extra: &[&str]| {
+    let load = |profile: &str, extra: &[&str]| {
         let mut arguments = vec![
             "mssql-load-extension",
             "--platform-profile",
-            "platform-8.3.27.2214",
+            profile,
             "--cluster-id",
             "5c1b0ca0-7e8b-4e2d-9a44-2f2f3ad3f6a1",
             "--infobase-id",
@@ -266,16 +266,26 @@ fn a_platform_profile_names_the_xml_format_of_its_build() {
         };
         prepare_load_extension(&mut args, &matches).map(|()| args.source_version)
     };
-    assert_eq!(load(&[]).unwrap(), InfobaseConfigSourceVersion::V2_20);
     assert_eq!(
-        load(&["--platform", "8.3.27"]).unwrap(),
+        load("platform-8.5.1.1150", &[]).unwrap(),
+        InfobaseConfigSourceVersion::V2_21
+    );
+    assert_eq!(
+        load("platform-8.3.27.2214", &[]).unwrap(),
         InfobaseConfigSourceVersion::V2_20
     );
     assert_eq!(
-        load(&["--source-version", "2.21"]).unwrap(),
+        load("platform-8.3.27.2214", &["--platform", "8.3.27"]).unwrap(),
+        InfobaseConfigSourceVersion::V2_20
+    );
+    assert_eq!(
+        load("platform-8.3.27.2214", &["--source-version", "2.21"]).unwrap(),
         InfobaseConfigSourceVersion::V2_21
     );
-    let error = format!("{:#}", load(&["--platform", "8.5.1"]).unwrap_err());
+    let error = format!(
+        "{:#}",
+        load("platform-8.3.27.2214", &["--platform", "8.5.1"]).unwrap_err()
+    );
     assert!(
         error.contains(
             "--platform 8.5.1 is not the build of --platform-profile platform-8.3.27.2214"

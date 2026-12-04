@@ -1061,7 +1061,8 @@ fn bootstrap_external(
             modern
                 && args
                     .platform
-                    .is_some_and(|p| p.is_exact_build() && p.display() != "8.5.1.1150"),
+                    .and_then(|spec| spec.platform().profile())
+                    .is_some_and(|profile| profile.id.as_str() != target),
             "--platform",
         ),
         (
