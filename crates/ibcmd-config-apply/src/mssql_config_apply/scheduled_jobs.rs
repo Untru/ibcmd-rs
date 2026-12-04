@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
     initial::{InitialDateTime, InitialTableRows, InitialValue},
     scheduled_jobs::JobLayout,
-    schema::{PhysicalTable, SqlType},
+    schema::{PhysicalTable, SqlType, create_first_publication_table_sql, create_index_sql},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile;
 use serde::Serialize;
@@ -113,6 +113,8 @@ struct Journal {
     definition: PhysicalTable,
     before: Vec<Vec<InitialValue>>,
     after: Vec<Vec<InitialValue>>,
+    created: bool,
+    dropped: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -269,8 +271,14 @@ pub(super) fn bind(
     transitions: Vec<jobs::Transition>,
     names: &BTreeMap<String, String>,
     offset: Option<i64>,
-    reasons: Vec<crate::apply_check::Reason>,
+    mut reasons: Vec<crate::apply_check::Reason>,
 ) -> Result<BoundRuntime> {
+    if transitions
+        .iter()
+        .any(|transition| transition.table.dropped())
+    {
+        reasons.retain(|reason| !jobs::deletion_reason(reason));
+    }
     ensure!(
         jobs::runtime_reasons(&reasons),
         "ScheduledJob checker names a field outside the closed descriptor"
@@ -286,7 +294,7 @@ pub(super) fn bind(
             source,
             proof_source,
             reasons,
-            jobs::runtime_reason,
+            |reason| jobs::runtime_reason(reason) || jobs::membership_reason(reason),
         )?)
     };
     let year_offset = offset.unwrap_or(0);
@@ -294,14 +302,56 @@ pub(super) fn bind(
     let mut publish = String::new();
     let mut journal = Vec::new();
     let changed = transitions.iter().any(jobs::Transition::changed);
+    let definitions = jobs::definition_changes(source, &transitions)?;
+    let mut after_names = names.clone();
+    if definitions.is_some() {
+        guard.push_str("IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_class=0 AND is_disabled=0) THROW 57316,'ScheduledJob DDL has an unrepresented database trigger',1;\n");
+    }
     // First bind the complete before census, including any ordinary rows.
     for transition in transitions {
         let mut definition = transition.table.definition.clone();
-        definition.name = names
-            .get(&definition.name.to_ascii_lowercase())
-            .context("missing bound ScheduledJob physical table")?
-            .clone();
-        exact_rows(&mut guard, &definition, &transition.before, year_offset)?;
+        let created = transition.table.created();
+        let dropped = transition.table.dropped();
+        if created {
+            ensure!(
+                !after_names.contains_key(&definition.name.to_ascii_lowercase()),
+                "new ScheduledJob relation already in census"
+            );
+            writeln!(
+                publish,
+                "IF OBJECT_ID(N'dbo.{}') IS NOT NULL THROW 57316, 'new ScheduledJob relation already exists',1;",
+                quote_string(&definition.name)
+            )?;
+            publish.push_str(&create_first_publication_table_sql(&definition, ""));
+            publish.push('\n');
+            for index in &definition.indexes {
+                publish.push_str(&create_index_sql(&definition.name, index, ""));
+                publish.push('\n');
+            }
+            after_names.insert(
+                definition.name.to_ascii_lowercase(),
+                definition.name.clone(),
+            );
+        } else {
+            definition.name = names
+                .get(&definition.name.to_ascii_lowercase())
+                .context("missing bound ScheduledJob physical table")?
+                .clone();
+            exact_rows(&mut guard, &definition, &transition.before, year_offset)?;
+        }
+        if dropped {
+            writeln!(
+                guard,
+                "IF EXISTS(SELECT 1 FROM sys.sql_expression_dependencies WHERE referenced_id=OBJECT_ID(N'dbo.{}',N'U')) THROW 57316,'ScheduledJob removal has an unrepresented dependent SQL object',1;",
+                quote_string(&definition.name)
+            )?;
+            writeln!(
+                publish,
+                "DROP TABLE dbo.{};",
+                quote_ident(&definition.name)?
+            )?;
+            after_names.remove(&definition.name.to_ascii_lowercase());
+        }
         if let Some(id) = transition.removed {
             let column = &definition.columns[transition.table.column(JobLayout::ID)?].name;
             writeln!(
@@ -320,13 +370,57 @@ pub(super) fn bind(
             definition,
             before: transition.before,
             after: transition.after,
+            created,
+            dropped,
         });
     }
     // Verify all relations after all DML, not only the inserted/removed row.
     for entry in &journal {
-        exact_rows(&mut publish, &entry.definition, &entry.after, year_offset)?;
+        if entry.dropped {
+            writeln!(
+                publish,
+                "IF OBJECT_ID(N'dbo.{}') IS NOT NULL THROW 57316, 'removed ScheduledJob relation remains',1;",
+                quote_string(&entry.definition.name)
+            )?;
+        } else {
+            exact_rows(&mut publish, &entry.definition, &entry.after, year_offset)?;
+        }
     }
-    publish.push_str(&census_guard(names)?);
+    if let Some(definitions) = definitions {
+        let schema = hex_upper(&definitions.schema);
+        writeln!(
+            publish,
+            "UPDATE dbo.DBSchema SET SerializedData=0x{schema}; IF @@ROWCOUNT<>1 THROW 57316,'ScheduledJob DBSchema cardinality changed',1;\nUPDATE dbo.SchemaStorage SET CurrentSchema=0x{schema} WHERE SchemaID=0; IF @@ROWCOUNT<>1 THROW 57316,'ScheduledJob SchemaStorage cardinality changed',1;\nIF NOT EXISTS(SELECT 1 FROM dbo.DBSchema WHERE SerializedData=0x{schema}) OR NOT EXISTS(SELECT 1 FROM dbo.SchemaStorage WHERE SchemaID=0 AND CurrentSchema=0x{schema}) THROW 57316,'ScheduledJob schema postimage differs',1;"
+        )?;
+        if let Some((names, version)) = definitions.names {
+            use super::sqlgen::{LogicalServiceRewrite, LogicalServiceTable, ScriptInputs};
+            use ibcmd_restructure::service_cache::{DB_NAMES, DB_NAMES_VERSION};
+            let rewrites = [(DB_NAMES, names), (DB_NAMES_VERSION, version)]
+                .into_iter()
+                .map(|(name, bytes)| {
+                    LogicalServiceRewrite::new(
+                        LogicalServiceTable::Params,
+                        source
+                            .params
+                            .iter()
+                            .filter(|row| row.name.eq_ignore_ascii_case(name))
+                            .cloned()
+                            .collect(),
+                        bytes,
+                        false,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            super::sqlgen::render_help_service_rewrites(
+                &mut publish,
+                &ScriptInputs {
+                    help_service_rewrites: rewrites,
+                    ..Default::default()
+                },
+            )?;
+        }
+    }
+    publish.push_str(&census_guard(&after_names)?);
     Ok(BoundRuntime {
         source: source.fingerprint()?,
         guard,

@@ -346,6 +346,17 @@ fn attempt(
             .or_else(|| structural.as_ref().map(|prepared| prepared.replaced()))
             .unwrap_or_default();
         catalog::reserve_types(transaction.connection(), tables, &replaced, true)?;
+        let job_created = plan
+            .scheduled_job_transitions()
+            .iter()
+            .filter(|transition| transition.table.created())
+            .map(|transition| transition.table.definition.clone())
+            .collect::<Vec<_>>();
+        if !job_created.is_empty() {
+            catalog::reserve_types(transaction.connection(), &job_created, &[], true)?;
+        }
+        let job_dropped = scheduled_jobs::dropped_names(plan.scheduled_job_transitions());
+        physical::require_recreation_proofs(&preserved, &job_dropped)?;
     }
     let current = read(transaction.connection())?;
     ensure!(
@@ -383,7 +394,10 @@ fn attempt(
         .as_ref()
         .map(|p| p.recovery.created.len())
         .or_else(|| structural.as_ref().map(|plan| plan.created.len()))
-        .unwrap_or(plan.created_tables().len());
+        .unwrap_or(
+            plan.created_tables().len()
+                + scheduled_jobs::created_names(plan.scheduled_job_transitions()).len(),
+        );
     report.rebuilt_tables = populated
         .as_ref()
         .map(|p| p.recovery.before.len())
@@ -519,19 +533,27 @@ fn verify(
         .iter()
         .map(|table| table.name.to_ascii_lowercase())
         .collect::<Vec<_>>();
-    let names = populated
+    let mut names = populated
         .map(|p| p.recovery.created.clone())
         .or_else(|| structural.map(|p| p.created.clone()))
         .unwrap_or(names);
+    names.extend(scheduled_jobs::created_names(
+        plan.scheduled_job_transitions(),
+    ));
     let mut replaced = populated
         .map(|p| p.recovery.names())
         .or_else(|| structural.map(|p| p.replaced()))
         .unwrap_or_default();
     replaced.extend(physical::seed_names(plan.existing_initial_rows()));
-    replaced.extend(scheduled_jobs::changed_names(
+    replaced.extend(scheduled_jobs::retained_changed_names(
         plan.scheduled_job_transitions(),
     ));
-    context.verify_transition(connection, &names, &replaced)?;
+    context.verify_membership_transition(
+        connection,
+        &names,
+        &replaced,
+        &scheduled_jobs::dropped_names(plan.scheduled_job_transitions()),
+    )?;
     context.verify_job_definitions(connection, plan.scheduled_job_transitions())?;
     scheduled_jobs::verify(connection, plan.scheduled_job_transitions(), renderer)?;
     context.verify_seeds(connection, plan.existing_initial_rows())?;
@@ -576,6 +598,7 @@ fn recover_on(
     let names = physical::relations(connection)?;
     let refs = names.iter().map(String::as_str).collect::<Vec<_>>();
     let destructive = !recovery.created.is_empty()
+        || scheduled_jobs::has_membership(&recovery.scheduled_jobs)
         || recovery
             .structural
             .as_ref()
@@ -595,11 +618,13 @@ fn recover_on(
     physical::canonical_output(transaction.connection())?;
     recovery.require_postimage(transaction.snapshot())?;
     physical::require_core_layout(transaction.connection())?;
-    let replaced = recovery
+    let mut replaced = recovery
         .structural
         .as_ref()
         .map(|plan| plan.names())
         .unwrap_or_default();
+    let job_dropped = scheduled_jobs::dropped_names(&recovery.scheduled_jobs);
+    replaced.extend(job_dropped.iter().cloned());
     physical::require_recreation_proofs(&recovery.preserved, &replaced)?;
     let seeded = physical::seed_names(&recovery.existing_initial_rows);
     let changed = replaced
@@ -609,7 +634,12 @@ fn recover_on(
         .chain(scheduled_jobs::changed_names(&recovery.scheduled_jobs))
         .collect::<Vec<_>>();
     if let Some(context) = &recovery.physical_context {
-        context.verify_transition(transaction.connection(), &recovery.created, &changed)?;
+        context.verify_membership_transition(
+            transaction.connection(),
+            &recovery.created,
+            &changed,
+            &job_dropped,
+        )?;
         context.verify_seeds(transaction.connection(), &recovery.existing_initial_rows)?;
         context.verify_job_definitions(transaction.connection(), &recovery.scheduled_jobs)?;
     }
@@ -621,6 +651,15 @@ fn recover_on(
         .collect::<Vec<_>>();
     physical::verify_untouched(transaction.connection(), &retained)?;
     let renderer = Renderer::new(physical::identifier_bound(transaction.connection())?)?;
+    if !job_dropped.is_empty() {
+        let definitions = recovery
+            .scheduled_jobs
+            .iter()
+            .filter(|transition| transition.table.dropped())
+            .map(|transition| transition.table.definition.clone())
+            .collect::<Vec<_>>();
+        catalog::reserve_types(transaction.connection(), &definitions, &[], true)?;
+    }
     scheduled_jobs::verify(
         transaction.connection(),
         &recovery.scheduled_jobs,
@@ -657,7 +696,12 @@ fn recover_on(
         structure.preflight(transaction.connection(), &recovery.source, &renderer)?;
     }
 
-    for table in &recovery.created {
+    let job_created = scheduled_jobs::created_names(&recovery.scheduled_jobs);
+    for table in recovery
+        .created
+        .iter()
+        .filter(|table| !job_created.contains(table))
+    {
         if let Some(group) = recovery
             .initial_rows
             .iter()
@@ -676,7 +720,11 @@ fn recover_on(
             );
         }
     }
-    for table in &recovery.created {
+    for table in recovery
+        .created
+        .iter()
+        .filter(|table| !job_created.contains(table))
+    {
         transaction.connection().query(
             &format!("DROP TABLE {}", physical::qualified(table)?),
             &mut |_| Ok(()),

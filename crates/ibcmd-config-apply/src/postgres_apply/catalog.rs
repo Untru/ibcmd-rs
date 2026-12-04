@@ -37,6 +37,7 @@ pub(crate) const PERSISTENT: &[&str] = &[
 
 pub(super) fn required(plan: &PublicationPlan) -> bool {
     !plan.created_tables().is_empty()
+        || super::scheduled_jobs::has_membership(plan.scheduled_job_transitions())
         || plan.structural_plan().is_some_and(|structure| {
             structure.tables().next().is_some()
                 || structure

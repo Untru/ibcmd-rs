@@ -76,7 +76,7 @@ pub enum RootLeafService {
     WebSocketRuntime {
         predefined: bool,
     },
-    /// A retained-only ScheduledJob edit has a separate physical instance
+    /// A ScheduledJob edit has a separate physical instance and definition
     /// census and transition obligation; it is never registry-only.
     ScheduledJobRuntime {
         defaults: Box<super::scheduled_jobs::Job>,
@@ -193,8 +193,8 @@ pub struct ExistingRootRegistryProjection {
     /// separate configuration registration transition. Bind this census
     /// to physical DBNames and backend table facts before publication.
     pub registration_free_node_ids: Option<BTreeSet<String>>,
-    /// Every retained ScheduledJob definition, bound to the active root
-    /// cohort. Empty unless the selected edit is a retained job transition.
+    /// Every active ScheduledJob definition, including removed owners,
+    /// bound to the active root cohort. Empty for a first member addition.
     pub scheduled_jobs: Vec<super::scheduled_jobs::Job>,
     common_form_caches: Option<CommonFormCacheTransition>,
 }
@@ -725,17 +725,6 @@ pub fn project_existing_root_registry(
         .iter()
         .map(|member| (member.uuid.as_str(), member))
         .collect::<BTreeMap<_, _>>();
-    // Membership is a different schema lifecycle and remains unadmitted.
-    ensure!(
-        added
-            .iter()
-            .all(|id| kind_of_class(&after_members[id].class) != Some(super::scheduled_jobs::KIND))
-            && removed
-                .iter()
-                .all(|id| kind_of_class(&before_members[id].class)
-                    != Some(super::scheduled_jobs::KIND)),
-        "ScheduledJob membership requires a separate structural transition"
-    );
     let mut modified = BTreeSet::new();
     // Root leaves with independently verified descriptor/body changes may
     // retain their identity. All other changed rows still require another
@@ -965,18 +954,17 @@ pub fn project_existing_root_registry(
         deflate(&result)?
     };
     let mut scheduled_jobs = Vec::new();
-    if modifications
-        .iter()
-        .any(|change| change.before.kind == super::scheduled_jobs::KIND)
-    {
+    let job_edits = || {
+        changes
+            .iter()
+            .chain(&removals)
+            .chain(modifications.iter().map(|change| &change.before))
+    };
+    if job_edits().any(|change| change.kind == super::scheduled_jobs::KIND) {
         ensure!(
-            modifications
-                .iter()
-                .all(|change| change.before.kind == super::scheduled_jobs::KIND)
-                && changes.is_empty()
-                && removals.is_empty()
+            job_edits().all(|change| change.kind == super::scheduled_jobs::KIND)
                 && configuration_nonmembership_unchanged(&previous.root, &effective.root)?,
-            "retained ScheduledJob edit mixes another configuration lifecycle"
+            "ScheduledJob edit mixes another configuration lifecycle"
         );
         let cohort = before
             .iter()

@@ -95,7 +95,7 @@ impl PhysicalContext {
         connection: &mut PgConnection,
         transitions: &[crate::portable::scheduled_jobs::Transition],
     ) -> Result<()> {
-        let names = super::scheduled_jobs::changed_names(transitions);
+        let names = super::scheduled_jobs::retained_changed_names(transitions);
         let before = self
             .preserved
             .iter()
@@ -152,12 +152,28 @@ impl PhysicalContext {
         created: &[String],
         replaced: &[String],
     ) -> Result<()> {
+        self.verify_membership_transition(connection, created, replaced, &[])
+    }
+
+    pub(super) fn verify_membership_transition(
+        &self,
+        connection: &mut PgConnection,
+        created: &[String],
+        replaced: &[String],
+        dropped: &[String],
+    ) -> Result<()> {
         crate::cancel::check()?;
         ensure!(
             database(connection)? == self.database,
             "PostgreSQL publication belongs to a different database"
         );
         let mut expected = self.inventory.clone();
+        for name in dropped {
+            ensure!(
+                expected.remove(name),
+                "PostgreSQL removed relation was not in preimage"
+            );
+        }
         expected.extend(created.iter().cloned());
         ensure!(
             physical::relations(connection)? == expected,
@@ -168,7 +184,9 @@ impl PhysicalContext {
         let retained = self
             .preserved
             .iter()
-            .filter(|table| !replaced.contains(table.name.as_str()))
+            .filter(|table| {
+                !replaced.contains(table.name.as_str()) && !dropped.contains(&table.name)
+            })
             .cloned()
             .collect::<Vec<_>>();
         physical::verify_untouched(connection, &retained)
@@ -315,7 +333,7 @@ impl PhysicalContext {
             })?;
             facts = facts.with_role_security(census);
         }
-        let jobs = if has_jobs {
+        let jobs = if has_jobs || crate::portable::scheduled_jobs::may_add_definition(source) {
             super::scheduled_jobs::read(connection, source, self.profile.into(), &self.inventory)?
         } else {
             None

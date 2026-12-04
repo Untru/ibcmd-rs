@@ -4712,6 +4712,297 @@ fn retained_file_scheduled_job_xml_overlay_on_both_exact_profiles() {
     retained_scheduled_job_lifecycle(true);
 }
 
+#[test]
+fn scheduled_job_definition_file_lifecycle_on_both_exact_profiles_and_sources() {
+    use ibcmd_filedb::{Cell, FileDb, Mutation, Row, open_for_write};
+    use ibcmd_metadata_model::metadata_model::xml::MetadataXml;
+    use ibcmd_restructure::{
+        initial::reference_storage_bytes, names::DbNames, scheduled_jobs::JobLayout,
+        service_cache::DB_NAMES,
+    };
+    use sha2::{Digest, Sha256};
+    let binary = Path::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    let hash = Sha256::digest(fs::read(binary).unwrap());
+    let receipt = run_without_platform(&["build-info".into()]);
+    ok(&receipt);
+    let compiled: serde_json::Value = serde_json::from_slice(&receipt.stdout).unwrap();
+    if let Some(expected) = option_env!("IBCMD_BUILD_COMMIT") {
+        assert_eq!(compiled["commit"], expected);
+    }
+    if let Some(expected) = option_env!("IBCMD_BUILD_DIRTY") {
+        assert_eq!(compiled["dirty"], expected.parse::<bool>().unwrap());
+    }
+    eprintln!(
+        "ScheduledJob membership CLI {} sha256={hash:x}",
+        String::from_utf8_lossy(&receipt.stdout)
+    );
+    let predefined = "ScheduledJobs/CovPredefined_true.xml";
+    let ordinary = "ScheduledJobs/CovTemplate.xml";
+    let module = "CommonModules/CovHandlers.xml";
+    for (version, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native");
+        let predefined_xml = fs::read(public.join(predefined)).unwrap();
+        let ordinary_xml = fs::read(public.join(ordinary)).unwrap();
+        let identity = |xml: &[u8]| {
+            uuid::Uuid::parse_str(
+                MetadataXml::parse(xml)
+                    .unwrap()
+                    .object()
+                    .unwrap()
+                    .attr("uuid")
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        let predefined_id = identity(&predefined_xml);
+        let ordinary_id = identity(&ordinary_xml);
+        for xml_overlay in [false, true] {
+            let dir = scratch("scheduled-job-definition-membership");
+            let base = dir.join("base");
+            let platform: std::ffi::OsString = format!("--platform={version}").into();
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "create".into(),
+                db_path(&base),
+                platform.clone(),
+                "--create-database".into(),
+            ]));
+            let cli = |operation: &str, path: Option<&Path>| {
+                let mut args = vec![
+                    "infobase".into(),
+                    "config".into(),
+                    operation.into(),
+                    db_path(&base),
+                    platform.clone(),
+                ];
+                if operation == "apply" {
+                    args.extend(["--dynamic=disable".into(), "--force".into()]);
+                }
+                if let Some(path) = path {
+                    args.push(path.as_os_str().to_owned());
+                }
+                run_without_platform(&args)
+            };
+            let mut source = files(&fixtures().join(fixture));
+            source.remove("ConfigDumpInfo.xml");
+            let config = String::from_utf8(source["Configuration.xml"].clone())
+                .unwrap()
+                .replace(
+                    "</ChildObjects>",
+                    "<CommonModule>CovHandlers</CommonModule></ChildObjects>",
+                );
+            source.insert("Configuration.xml".into(), config.into_bytes());
+            source.insert(module.into(), fs::read(public.join(module)).unwrap());
+            let sequence = std::cell::Cell::new(0usize);
+            let stage = |source: &std::collections::BTreeMap<String, Vec<u8>>| {
+                let number = sequence.get();
+                sequence.set(number + 1);
+                let folder = dir.join(format!("source-{number}"));
+                for (name, bytes) in source {
+                    let path = folder.join(name);
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, bytes).unwrap();
+                }
+                let cf = dir.join(format!("stage-{number}.cf"));
+                ok(&run_without_platform(&[
+                    "cf".into(),
+                    "bootstrap".into(),
+                    "--base-free".into(),
+                    platform.clone(),
+                    folder.into_os_string(),
+                    cf.clone().into_os_string(),
+                ]));
+                eprintln!("{version}/XML={xml_overlay}: definition stage {number}");
+                if xml_overlay {
+                    let canonical = dir.join(format!("canonical-{number}"));
+                    ok(&run_without_platform(&[
+                        "cf".into(),
+                        "export".into(),
+                        platform.clone(),
+                        cf.into_os_string(),
+                        canonical.clone().into_os_string(),
+                    ]));
+                    ok(&cli("import", Some(&canonical)));
+                } else {
+                    ok(&cli("load", Some(&cf)));
+                }
+            };
+            let set_member = |source: &mut std::collections::BTreeMap<String, Vec<u8>>,
+                              path: &str,
+                              name: &str,
+                              xml: Option<&Vec<u8>>| {
+                let config = String::from_utf8(source["Configuration.xml"].clone()).unwrap();
+                let child = format!("<ScheduledJob>{name}</ScheduledJob>");
+                let config = if let Some(bytes) = xml {
+                    assert!(source.insert(path.into(), bytes.clone()).is_none());
+                    config.replace("</ChildObjects>", &format!("{child}</ChildObjects>"))
+                } else {
+                    assert!(source.remove(path).is_some());
+                    config.replace(&child, "")
+                };
+                source.insert("Configuration.xml".into(), config.into_bytes());
+            };
+            let ledger = || {
+                let mut db = FileDb::open(&base).unwrap();
+                let mut rows = db
+                    .config_rows("PARAMS")
+                    .unwrap()
+                    .into_iter()
+                    .filter(|row| row.file_name.eq_ignore_ascii_case(DB_NAMES))
+                    .collect::<Vec<_>>();
+                rows.sort_by_key(|row| row.part_no);
+                DbNames::parse_row(
+                    &rows
+                        .into_iter()
+                        .flat_map(|row| row.binary)
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap()
+            };
+            let relation = |names: &DbNames, id: uuid::Uuid| {
+                format!(
+                    "_{}{}",
+                    JobLayout::TABLE_KIND.to_ascii_uppercase(),
+                    names
+                        .number_of(&id.to_string(), JobLayout::TABLE_KIND)
+                        .unwrap()
+                )
+            };
+            let read = |relation: &str| {
+                let mut db = FileDb::open(&base).unwrap();
+                db.rows(relation).unwrap()
+            };
+            let write = |relation: &str, rows: &[Row]| {
+                let held = open_for_write(&base).unwrap();
+                let fingerprint = held.snapshot().unwrap();
+                held.mutate_at_snapshot(
+                    &fingerprint,
+                    &[Mutation::Rows {
+                        table: relation,
+                        rows,
+                    }],
+                )
+                .unwrap();
+            };
+
+            stage(&source);
+            ok(&cli("apply", None));
+            let empty_names = ledger();
+            assert!(
+                empty_names
+                    .numbers_of(JobLayout::TABLE_KIND)
+                    .next()
+                    .is_none()
+            );
+            set_member(
+                &mut source,
+                predefined,
+                "CovPredefined_true",
+                Some(&predefined_xml),
+            );
+            stage(&source);
+            ok(&cli("apply", None));
+            let first_names = ledger();
+            assert_eq!(
+                first_names.number_of(&predefined_id.to_string(), JobLayout::TABLE_KIND),
+                Some(empty_names.max + 1)
+            );
+            let first_table = relation(&first_names, predefined_id);
+            let first = read(&first_table);
+            assert_eq!(first.len(), 1);
+            let db = FileDb::open(&base).unwrap();
+            let fields = db.table(&first_table).unwrap().fields.clone();
+            drop(db);
+            let col = |name: &str| {
+                fields
+                    .iter()
+                    .position(|field| field.name.eq_ignore_ascii_case(&format!("_{name}")))
+                    .unwrap()
+            };
+            let mut owned_ordinary = first[0].clone();
+            owned_ordinary[col(JobLayout::ID)] = Cell::Binary(vec![0x71; 16]);
+            owned_ordinary[col(JobLayout::PREDEFINED)] = Cell::Bool(false);
+            owned_ordinary[col("Description")] = Cell::String("Owned ordinary runtime".into());
+            write(&first_table, &[first[0].clone(), owned_ordinary.clone()]);
+
+            set_member(&mut source, ordinary, "CovTemplate", Some(&ordinary_xml));
+            stage(&source);
+            ok(&cli("apply", None));
+            let both_names = ledger();
+            let second_table = relation(&both_names, ordinary_id);
+            assert_ne!(first_table, second_table);
+            assert_eq!(
+                both_names.number_of(&ordinary_id.to_string(), JobLayout::TABLE_KIND),
+                Some(first_names.max + 1)
+            );
+            assert!(read(&second_table).is_empty());
+            assert_eq!(read(&first_table).len(), 2);
+            assert!(read(&first_table).contains(&owned_ordinary));
+            let mut unrelated = owned_ordinary;
+            unrelated[col(JobLayout::METADATA_ID)] =
+                Cell::Binary(reference_storage_bytes(ordinary_id.as_bytes()).to_vec());
+            unrelated[col(JobLayout::ID)] = Cell::Binary(vec![0x72; 16]);
+            unrelated[col("Description")] = Cell::String("Unrelated ordinary runtime".into());
+            write(&second_table, std::slice::from_ref(&unrelated));
+
+            set_member(&mut source, predefined, "CovPredefined_true", None);
+            stage(&source);
+            let mut wrong = unrelated.clone();
+            wrong[col(JobLayout::METADATA_ID)] = Cell::Binary(vec![0x73; 16]);
+            write(&second_table, &[wrong]);
+            let bytes = fs::read(base.join("1Cv8.1CD")).unwrap();
+            assert!(!cli("apply", None).status.success());
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), bytes);
+            write(&second_table, std::slice::from_ref(&unrelated));
+            ok(&cli("apply", None));
+            assert!(FileDb::open(&base).unwrap().table(&first_table).is_none());
+            assert_eq!(read(&second_table), vec![unrelated.clone()]);
+            assert_eq!(ledger(), both_names);
+
+            set_member(
+                &mut source,
+                predefined,
+                "CovPredefined_true",
+                Some(&predefined_xml),
+            );
+            stage(&source);
+            ok(&cli("apply", None));
+            assert_eq!(
+                ledger(),
+                both_names,
+                "reintroduced owner must keep retired allocation"
+            );
+            assert_eq!(read(&second_table), vec![unrelated.clone()]);
+            let new = read(&first_table);
+            assert_eq!(new.len(), 1);
+            assert_ne!(new[0][col(JobLayout::ID)], first[0][col(JobLayout::ID)]);
+            assert_eq!(new[0][col(JobLayout::PREDEFINED)], Cell::Bool(true));
+
+            set_member(&mut source, ordinary, "CovTemplate", None);
+            stage(&source);
+            ok(&cli("apply", None));
+            assert!(FileDb::open(&base).unwrap().table(&second_table).is_none());
+            assert_eq!(read(&first_table), new);
+            assert_eq!(ledger(), both_names);
+            let final_source = dir.join("final");
+            ok(&cli("export", Some(&final_source)));
+            assert!(
+                final_source.join(predefined).is_file() && !final_source.join(ordinary).exists()
+            );
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&cli("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+    assert_eq!(Sha256::digest(fs::read(binary).unwrap()), hash);
+}
+
 fn retained_scheduled_job_lifecycle(xml_overlay: bool) {
     use ibcmd_filedb::{Cell, FileDb, Mutation, Row, open_for_write};
     use ibcmd_restructure::scheduled_jobs::JobLayout;

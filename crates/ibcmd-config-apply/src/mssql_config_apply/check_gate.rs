@@ -83,7 +83,7 @@ fn typed_descriptor_reason(reason: &Reason) -> bool {
     reason.class != ReasonClass::Unknown
         && reason.rule != RuleId::Unspecified
         && !reason.kind.is_empty()
-        && !reason.path.is_empty()
+        && (!reason.path.is_empty() || crate::portable::scheduled_jobs::membership_reason(reason))
         && reason.op.is_some()
         && uuid::Uuid::parse_str(&reason.file_name).is_ok_and(|id| !id.is_nil())
 }

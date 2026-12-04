@@ -319,3 +319,50 @@ runner SHA-256
 This candidate excludes the subsequent standalone Use/rename/method and
 paired Use extension; their SQL live controls remain separate, as does
 actual SQL Server 8.5.1.1529 on the exact profile capability.
+
+## Physical ScheduledJob definition membership planner
+
+The first-add/remove engine regression was RED on `0aa287561`: the
+registry projection refused because ScheduledJob membership required its
+separate structural transition. The added checker regression was also RED:
+it had an exact `ObjectWithStorageAddedOrDropped` reason for the Job owner
+and the Configuration `ChildObjects/ScheduledJob` transition, outside the
+retained-only admission. The corrected projector binds all active jobs
+(including owners to be removed), every selected added/removed/retained
+definition, the exact checker object/reason inventory, and the old registry.
+No other metadata, extension, registration or physical namespace change is
+inferred from these reasons.
+
+The shared table plan binds every allocated job UUID and number and the
+complete active DBSchema and held backend relation census. A genuinely new
+owner allocates the next DBNames number (and the first physical traversal's
+Constants singleton reservation when absent). Removal drops only the
+relation belonging to the removed definition, after validating every row's
+metadata UUID and full instance identity/type; unrelated job relations and
+rows are retained. The old DBNames allocation remains retired, as with the
+existing monotonic allocation ledger. Reintroducing the same UUID uses its
+own old allocation; it never consumes another retired owner's number. New
+predefined definitions seed from the effective typed descriptor; new ordinary
+definitions start empty. The exact Config/Params/DBSchema/SchemaStorage
+projection and the runtime/schema changes are published in one generation.
+
+File consumes the table Define/Drop and row edits in the private generation.
+PostgreSQL takes its protected DDL catalog lockset and requires exact
+recreation proofs of a removed relation; its distinct membership recovery
+artifact rederives both the original and effective definition inventories
+and exact DBNames/schema from the stage, validates every saved row, and
+recreates the removed relation or removes the newly introduced one. SQL
+Server locks the full held source, verifies the existing relation behavior
+and exact rows, rejects unrepresented dependent objects/DDL triggers, and
+uses transactional DDL and an immutable runtime journal. Existing mandatory
+backup handling covers these destructive membership changes. All three
+executors verify their complete postimages.
+
+Narrow bootstrap 7/7, config-apply ScheduledJob tests 3/3, and Clippy all
+targets on both affected crates passed on the exact production diff. The
+new matrix covers six ordinary/predefined add/drop/reintroduction cases per
+exact profile, populated removed-owner rows, missing/extra/occupied physical
+relation refusals, exact shared plan, SQL transaction DDL, and PostgreSQL
+artifact replan. This does not yet claim actual native or live SQL physical
+membership parity; the separate own File and real-backend controls are
+required before a broader acceptance statement.

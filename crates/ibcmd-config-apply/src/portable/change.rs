@@ -478,6 +478,9 @@ pub fn plan_change(
     if let Some(structure) = &structural {
         super::structural::publish(&mut output, structure, now)?;
     }
+    if let Some(changes) = super::scheduled_jobs::definition_changes(source, &scheduled_jobs)? {
+        super::scheduled_jobs::publish_definitions(&mut output, &changes, now)?;
+    }
     if let Some(changes) = &display {
         super::display::publish(&mut output, changes, now)?;
     }

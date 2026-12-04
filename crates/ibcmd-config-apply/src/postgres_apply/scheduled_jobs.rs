@@ -106,9 +106,65 @@ pub(super) fn read(
 pub(super) fn changed_names(transitions: &[jobs::Transition]) -> Vec<String> {
     transitions
         .iter()
-        .filter(|transition| transition.changed())
+        .filter(|transition| transition.changed() && !transition.table.dropped())
         .map(|transition| transition.table.definition.name.to_ascii_lowercase())
         .collect()
+}
+
+pub(super) fn retained_changed_names(transitions: &[jobs::Transition]) -> Vec<String> {
+    transitions
+        .iter()
+        .filter(|transition| {
+            transition.changed() && !transition.table.created() && !transition.table.dropped()
+        })
+        .map(|transition| transition.table.definition.name.to_ascii_lowercase())
+        .collect()
+}
+pub(super) fn created_names(transitions: &[jobs::Transition]) -> Vec<String> {
+    transitions
+        .iter()
+        .filter(|transition| transition.table.created())
+        .map(|transition| transition.table.definition.name.to_ascii_lowercase())
+        .collect()
+}
+pub(super) fn dropped_names(transitions: &[jobs::Transition]) -> Vec<String> {
+    transitions
+        .iter()
+        .filter(|transition| transition.table.dropped())
+        .map(|transition| transition.table.definition.name.to_ascii_lowercase())
+        .collect()
+}
+pub(super) fn has_membership(transitions: &[jobs::Transition]) -> bool {
+    transitions
+        .iter()
+        .any(|transition| transition.table.created() || transition.table.dropped())
+}
+
+fn create(
+    connection: &mut PgConnection,
+    table: &jobs::Table,
+    records: Option<&InitialTableRows>,
+    renderer: &Renderer,
+) -> Result<()> {
+    for statement in renderer.create_table(&table.definition, "NG")? {
+        connection.query(&statement, &mut |_| Ok(()))?;
+    }
+    if let Some(records) = records {
+        physical::insert_initial_records(connection, records, renderer, "NG")?;
+    }
+    for statement in renderer.publish_generation(&table.definition, "NG")? {
+        connection.query(&statement, &mut |_| Ok(()))?;
+    }
+    Ok(())
+}
+fn drop_table(connection: &mut PgConnection, table: &jobs::Table) -> Result<()> {
+    connection.query(
+        &format!(
+            "DROP TABLE {}",
+            physical::qualified(&table.definition.name.to_ascii_lowercase())?
+        ),
+        &mut |_| Ok(()),
+    )
 }
 
 fn delete(
@@ -147,9 +203,31 @@ pub(super) fn execute(
     renderer: &Renderer,
 ) -> Result<()> {
     for transition in transitions {
-        transition.require_preimage(rows(connection, &transition.table, renderer)?)?;
+        if transition.table.created() {
+            ensure!(
+                !physical::relations(connection)?
+                    .contains(&transition.table.definition.name.to_ascii_lowercase()),
+                "new ScheduledJob relation already exists"
+            );
+            transition.require_preimage(Vec::new())?;
+        } else {
+            transition.require_preimage(rows(connection, &transition.table, renderer)?)?;
+        }
     }
     for transition in transitions {
+        if transition.table.created() {
+            create(
+                connection,
+                &transition.table,
+                transition.seed.as_ref(),
+                renderer,
+            )?;
+            continue;
+        }
+        if transition.table.dropped() {
+            drop_table(connection, &transition.table)?;
+            continue;
+        }
         if let Some(id) = transition.removed {
             delete(connection, &transition.table, &id, renderer)?;
         }
@@ -166,7 +244,16 @@ pub(super) fn verify(
     renderer: &Renderer,
 ) -> Result<()> {
     for transition in transitions {
-        transition.require_postimage(rows(connection, &transition.table, renderer)?)?;
+        if transition.table.dropped() {
+            ensure!(
+                !physical::relations(connection)?
+                    .contains(&transition.table.definition.name.to_ascii_lowercase()),
+                "removed ScheduledJob relation remains"
+            );
+            transition.require_postimage(Vec::new())?;
+        } else {
+            transition.require_postimage(rows(connection, &transition.table, renderer)?)?;
+        }
     }
     Ok(())
 }
@@ -178,6 +265,24 @@ pub(super) fn restore(
 ) -> Result<()> {
     verify(connection, transitions, renderer)?;
     for transition in transitions {
+        if transition.table.created() {
+            drop_table(connection, &transition.table)?;
+            transition.require_preimage(Vec::new())?;
+            continue;
+        }
+        if transition.table.dropped() {
+            let records = if transition.before.is_empty() {
+                None
+            } else {
+                Some(InitialTableRows::new(
+                    &transition.table.definition,
+                    transition.before.clone(),
+                )?)
+            };
+            create(connection, &transition.table, records.as_ref(), renderer)?;
+            transition.require_preimage(rows(connection, &transition.table, renderer)?)?;
+            continue;
+        }
         if transition.seed.is_some() {
             let new = transition
                 .after
@@ -245,6 +350,19 @@ pub(super) fn replan(
         preimages.len() == tables.len(),
         "ScheduledJob recovery table census differs"
     );
+    for table in &tables {
+        let matching = preimages
+            .iter()
+            .filter(|entry| entry.table == table.definition.name.to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let [entry] = matching.as_slice() else {
+            anyhow::bail!("ScheduledJob recovery table preimage missing or ambiguous")
+        };
+        ensure!(
+            !table.created() || entry.rows.is_empty(),
+            "new ScheduledJob recovery has unexpected preimage rows"
+        );
+    }
     let census = jobs::Census::read(
         source,
         tables,
@@ -276,6 +394,7 @@ pub(crate) fn prove_recovery_roundtrip(
 ) -> Result<()> {
     let inventory = transitions
         .iter()
+        .filter(|transition| !transition.table.created())
         .map(|transition| transition.table.definition.name.to_ascii_lowercase())
         .collect();
     let packed = serde_json::to_vec(&preimages(transitions))?;

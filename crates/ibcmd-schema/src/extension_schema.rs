@@ -51,6 +51,7 @@ impl RetainedScheduledJobDescriptorLayout {
         "RestartIntervalOnFailure",
     ];
     pub const PROPERTY_ROOT: &str = "Properties";
+    pub const MEMBERSHIP_ROOT: &str = "ChildObjects";
     pub const USE_PROPERTY: &str = "Use";
     pub const PREDEFINED_PROPERTY: &str = "Predefined";
     pub const XML_TRUE: &str = "true";

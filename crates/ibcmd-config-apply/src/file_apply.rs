@@ -188,11 +188,12 @@ pub fn read_change_context(
     let node_relations = crate::portable::NodeRelationCensus::read(
         session.tables().map(|table| table.name.as_str()),
     )?;
-    let jobs = if has_jobs {
-        scheduled_jobs::read(session, &source.configuration, profile)?
-    } else {
-        None
-    };
+    let jobs =
+        if has_jobs || crate::portable::scheduled_jobs::may_add_definition(&source.configuration) {
+            scheduled_jobs::read(session, &source.configuration, profile)?
+        } else {
+            None
+        };
     let empty_registration = if config_registration_absent {
         None
     } else {
@@ -358,12 +359,10 @@ fn apply_plan_guarded(
     for (table, rows) in &existing_records {
         mutations.push(Mutation::Rows { table, rows });
     }
-    for (table, rows) in &job_records {
-        mutations.push(Mutation::Rows { table, rows });
-    }
+    mutations.extend(job_records.mutations());
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());
-    result.created_tables = definitions.len();
+    result.created_tables = definitions.len() + job_records.created.len();
     if let Some(structural) = plan.structural_plan() {
         result.created_tables += structural.tables().filter(|table| table.create).count();
         result.restructured_tables = structural.tables().filter(|table| !table.create).count();

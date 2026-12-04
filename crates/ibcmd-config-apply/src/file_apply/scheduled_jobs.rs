@@ -1,7 +1,7 @@
 //! Runtime census and one-row edits held by the same File write session.
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_filedb::{Cell, Row, WriteSession};
+use ibcmd_filedb::{Cell, Mutation, Row, TableDefinition, WriteSession};
 use ibcmd_restructure::{
     initial::{InitialDateTime, InitialValue},
     schema::{DbSchema, SqlType},
@@ -102,15 +102,20 @@ pub(super) fn prepare(
     session: &mut WriteSession,
     source: &ConfigurationSnapshot,
     plan: &PublicationPlan,
-) -> Result<Vec<(String, Vec<Row>)>> {
+) -> Result<JobMutations> {
     let transitions = plan.scheduled_job_transitions();
     if transitions.is_empty() {
-        return Ok(Vec::new());
+        return Ok(JobMutations::default());
     }
     let schema = DbSchema::parse(&source.published_schema)?;
+    let changed = jobs::definition_changes(source, transitions)?;
+    let after_schema = DbSchema::parse(&plan.output().published_schema)?;
     ensure!(
-        source.published_schema == plan.output().published_schema,
-        "retained ScheduledJob publication changed logical schema"
+        changed
+            .as_ref()
+            .map_or(&source.published_schema, |changes| &changes.schema)
+            == &plan.output().published_schema,
+        "ScheduledJob logical schema postimage differs"
     );
     let mut actual = session
         .tables()
@@ -119,6 +124,7 @@ pub(super) fn prepare(
         .collect::<Vec<_>>();
     let mut expected = transitions
         .iter()
+        .filter(|transition| !transition.table.created())
         .map(|transition| transition.table.definition.name.to_ascii_lowercase())
         .collect::<Vec<_>>();
     actual.sort();
@@ -127,12 +133,25 @@ pub(super) fn prepare(
         actual == expected,
         "File ScheduledJob relation census changed"
     );
-    let mut mutations = Vec::new();
+    let mut mutations = JobMutations::default();
     for transition in transitions {
         let table = &transition.table;
+        if table.created() {
+            let definition = super::tables::definition(&after_schema, &table.definition)?;
+            let rows = super::tables::initial_records(&definition, transition.seed.as_ref())?;
+            transition.require_preimage(Vec::new())?;
+            transition.require_postimage(typed(table, &rows)?)?;
+            mutations.created.push((definition, rows));
+            continue;
+        }
         let (name, mut original) = rows(session, &schema, table)?;
         let preimage = typed(table, &original)?;
         transition.require_preimage(preimage.clone())?;
+        if table.dropped() {
+            transition.require_postimage(Vec::new())?;
+            mutations.dropped.push(name);
+            continue;
+        }
         if let Some(id) = transition.removed {
             let mut matching =
                 preimage
@@ -161,8 +180,29 @@ pub(super) fn prepare(
         }
         transition.require_postimage(typed(table, &original)?)?;
         if transition.changed() {
-            mutations.push((name, original));
+            mutations.retained.push((name, original));
         }
     }
     Ok(mutations)
+}
+
+#[derive(Default)]
+pub(super) struct JobMutations {
+    pub(super) created: Vec<(TableDefinition, Vec<Row>)>,
+    retained: Vec<(String, Vec<Row>)>,
+    dropped: Vec<String>,
+}
+impl JobMutations {
+    pub(super) fn mutations(&self) -> Vec<Mutation<'_>> {
+        self.created
+            .iter()
+            .map(|(definition, rows)| Mutation::Define { definition, rows })
+            .chain(
+                self.retained
+                    .iter()
+                    .map(|(table, rows)| Mutation::Rows { table, rows }),
+            )
+            .chain(self.dropped.iter().map(|table| Mutation::Drop { table }))
+            .collect()
+    }
 }

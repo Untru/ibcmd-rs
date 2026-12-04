@@ -3,6 +3,7 @@ use super::*;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Mode {
+    Absent,
     Ordinary,
     Predefined,
     Multiline,
@@ -34,6 +35,7 @@ pub(super) fn extend_source(
     }
     let jobs = public.join("ScheduledJobs");
     let mut entries = match mode {
+        Mode::Absent => Vec::new(),
         Mode::Ordinary => vec![jobs.join("CovTemplate.xml")],
         Mode::Predefined | Mode::Multiline => vec![jobs.join("CovPredefined_true.xml")],
         Mode::All => std::fs::read_dir(&jobs)
@@ -78,6 +80,62 @@ pub(super) fn extend_source(
         .unwrap()
         .replace("</ChildObjects>", &(children + "</ChildObjects>"))
         .into_bytes();
+}
+
+#[test]
+fn scheduled_job_definition_membership_projects_only_the_bound_cohort() {
+    use ibcmd_restructure::service_cache::rows;
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        ExistingRootRegistryInput, RootLeafService, project_existing_root_registry,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let stage = |mode| {
+            member_source_input(
+                profile,
+                false,
+                None,
+                false,
+                MemberSource {
+                    scheduled_jobs: Some(mode),
+                    ..Default::default()
+                },
+            )
+        };
+        for (before, after, n_before, n_after) in [
+            (Mode::Absent, Mode::Predefined, 0, 1),
+            (Mode::Predefined, Mode::Absent, 1, 0),
+        ] {
+            let old = stage(before);
+            let effective = stage(after);
+            let before_plan = plan(
+                &old,
+                &BootstrapOptions {
+                    profile,
+                    ..options()
+                },
+            )
+            .unwrap();
+            let registry = &before_plan
+                .params
+                .iter()
+                .find(|row| row.name == rows::REGISTRY)
+                .unwrap()
+                .bytes;
+            let proof = project_existing_root_registry(&ExistingRootRegistryInput {
+                before: &old.staged_rows,
+                effective: &effective.staged_rows,
+                registry,
+                profile,
+            })
+            .unwrap();
+            assert_eq!(proof.scheduled_jobs.len(), n_before);
+            assert_eq!(proof.added.len(), n_after);
+            assert_eq!(proof.removed.len(), n_before);
+            assert!(proof.modified.is_empty());
+            assert!(proof.added.iter().chain(&proof.removed).all(|change|matches!(&change.service,RootLeafService::ScheduledJobRuntime{defaults} if defaults.predefined())));
+            assert_ne!(&proof.registry.bytes, registry);
+        }
+    }
 }
 
 #[test]

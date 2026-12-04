@@ -1,7 +1,7 @@
 //! Source-bound retained ScheduledJob runtime instance transitions. This is
 //! deliberately not a first-publication seed or a registry-only leaf.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::{ChangeOp, ObjectOp, Reason, ReasonClass, RuleId, Verdict};
@@ -13,7 +13,10 @@ use ibcmd_restructure::{
     names::DbNames,
     scheduled_jobs::{DescriptorLayout, JobLayout, default_activation_payload, table_entry},
     schema::{DbSchema, PhysicalTable, TableView, physical_tables},
-    service_cache::{DB_NAMES, DB_NAMES_EXTENSION_PREFIX, SCHEDULED_JOB_KIND, configuration_rows},
+    service_cache::{
+        CONFIGURATION_KIND, DB_NAMES, DB_NAMES_EXTENSION_PREFIX, SCHEDULED_JOB_KIND,
+        configuration_rows,
+    },
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, RootLeafService, ScheduledJobDefaults,
@@ -25,16 +28,62 @@ use crate::snapshot::ConfigurationSnapshot;
 
 pub(crate) fn candidate(verdict: &Verdict) -> bool {
     let changed = || verdict.objects.iter().filter(|o| o.changes != 0);
+    let membership = changed().any(|o| o.kind == SCHEDULED_JOB_KIND && o.op != ObjectOp::Changed);
+    let removal = changed().any(|o| o.kind == SCHEDULED_JOB_KIND && o.op == ObjectOp::Removed);
     !verdict.incomplete
         && verdict.needs_restructuring != verdict.reasons.is_empty()
-        && runtime_reasons(&verdict.reasons)
+        && verdict.reasons.iter().all(|reason| {
+            runtime_reason(reason)
+                || membership && membership_reason(reason)
+                || removal && deletion_reason(reason)
+        })
         && verdict.stats.unreadable == 0
         && verdict.stats.format_upgrades == 0
         && verdict.stats.eds_service_changes == 0
-        && verdict.stats.added_files == 0
-        && verdict.stats.removed_files == 0
-        && changed().next().is_some()
-        && changed().all(|o| o.op == ObjectOp::Changed && o.kind == SCHEDULED_JOB_KIND)
+        && (membership || verdict.stats.added_files == 0 && verdict.stats.removed_files == 0)
+        && changed().any(|o| o.kind == SCHEDULED_JOB_KIND)
+        && changed().all(|o| {
+            o.kind == SCHEDULED_JOB_KIND
+                || membership && o.kind == CONFIGURATION_KIND && o.op == ObjectOp::Changed
+        })
+}
+
+/// Cheap routing hint when the active ledger has never allocated jobs.
+/// The full typed checker/projection, never the hint, admits membership.
+pub(crate) fn may_add_definition(source: &ConfigurationSnapshot) -> bool {
+    let active = source
+        .active
+        .iter()
+        .filter(|row| row.part == 0)
+        .map(|row| row.name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    source.staged.iter().any(|row| {
+        row.part == 0
+            && Uuid::parse_str(&row.name).is_ok()
+            && !active.contains(&row.name.to_ascii_lowercase())
+    })
+}
+
+pub(crate) fn deletion_reason(reason: &Reason) -> bool {
+    reason.rule == RuleId::DeletedRowNotEmpty
+        && reason
+            .file_name
+            .eq_ignore_ascii_case(configuration_rows::DELETED)
+}
+
+pub(crate) fn membership_reason(reason: &Reason) -> bool {
+    reason.class == ReasonClass::Structure
+        && reason.rule == RuleId::ObjectWithStorageAddedOrDropped
+        && ((reason.kind == SCHEDULED_JOB_KIND
+            && reason.path.is_empty()
+            && matches!(reason.op, Some(ChangeOp::Added | ChangeOp::Removed)))
+            || (reason.kind == CONFIGURATION_KIND
+                && reason.path_names() == [DescriptorLayout::MEMBERSHIP_ROOT, SCHEDULED_JOB_KIND]
+                && reason.path.iter().all(|segment| segment.label.is_none())
+                && matches!(
+                    reason.op,
+                    Some(ChangeOp::Added | ChangeOp::Removed | ChangeOp::Modified { .. })
+                )))
 }
 
 /// Only a typed closed descriptor property path, not a generic data-class reason.
@@ -73,15 +122,18 @@ fn property_transition(reason: &Reason, property: &str, old: &str, new: &str) ->
 }
 
 pub(crate) fn runtime_reasons(reasons: &[Reason]) -> bool {
-    reasons.iter().all(runtime_reason)
+    reasons
+        .iter()
+        .all(|reason| runtime_reason(reason) || membership_reason(reason))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Table {
     pub(crate) definition: PhysicalTable,
     metadata: [u8; 16],
-    before: ScheduledJobDefaults,
-    after: ScheduledJobDefaults,
+    number: u64,
+    before: Option<ScheduledJobDefaults>,
+    after: Option<ScheduledJobDefaults>,
 }
 
 pub(crate) fn is_job_relation(name: &str) -> bool {
@@ -91,6 +143,44 @@ pub(crate) fn is_job_relation(name: &str) -> bool {
 }
 
 impl Table {
+    pub(crate) fn created(&self) -> bool {
+        self.before.is_none()
+    }
+    pub(crate) fn dropped(&self) -> bool {
+        self.after.is_none()
+    }
+    fn new(
+        number: u64,
+        before: Option<ScheduledJobDefaults>,
+        after: Option<ScheduledJobDefaults>,
+    ) -> Result<Self> {
+        let owner = &before
+            .as_ref()
+            .or(after.as_ref())
+            .context("missing ScheduledJob owner")?
+            .uuid;
+        let id = Uuid::parse_str(owner)?;
+        ensure!(
+            !id.is_nil()
+                && before
+                    .as_ref()
+                    .zip(after.as_ref())
+                    .is_none_or(|(before, after)| before.uuid == after.uuid),
+            "ScheduledJob definition identity changed"
+        );
+        let mut physical = physical_tables(&TableView::new(&table_entry(number))?)?;
+        ensure!(
+            physical.len() == 1,
+            "ScheduledJob must have exactly one relation"
+        );
+        Ok(Self {
+            definition: physical.remove(0),
+            metadata: reference_storage_bytes(id.as_bytes()),
+            number,
+            before,
+            after,
+        })
+    }
     pub(crate) fn column(&self, logical: &str) -> Result<usize> {
         let physical = format!("_{logical}");
         self.definition
@@ -220,10 +310,6 @@ pub(crate) fn tables(
         "ScheduledJob descriptor proof is stale"
     );
     ensure!(
-        !proof.registry.scheduled_jobs.is_empty(),
-        "retained ScheduledJob proof has no active cohort"
-    );
-    ensure!(
         source.params.iter().all(|row| !row
             .name
             .to_ascii_lowercase()
@@ -235,25 +321,25 @@ pub(crate) fn tables(
         .context("ScheduledJob DBNames absent")?;
     let names_plain = inflate_complete_row(&stored)?;
     parse_row_strict(&names_plain)?;
-    let names = DbNames::parse(&names_plain)?;
+    let mut names = DbNames::parse(&names_plain)?;
     parse_row_strict(&source.published_schema)?;
     let schema = DbSchema::parse(&source.published_schema)?;
     let mut result = Vec::new();
     let mut allocated = BTreeSet::new();
-    let mut expected_schema = BTreeSet::new();
-    for before in &proof.registry.scheduled_jobs {
-        let mut entries = names
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == JobLayout::TABLE_KIND && entry.uuid == before.uuid);
-        let entry = entries
-            .next()
-            .context("ScheduledJob DBNames owner allocation absent")?;
+    let mut allocations = BTreeMap::new();
+    for entry in names
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == JobLayout::TABLE_KIND)
+    {
         ensure!(
-            entries.next().is_none()
+            Uuid::parse_str(&entry.uuid).is_ok_and(|id| !id.is_nil())
                 && entry.number > 0
                 && entry.number <= names.max
                 && allocated.insert(entry.number)
+                && allocations
+                    .insert(entry.uuid.to_ascii_lowercase(), entry.number)
+                    .is_none()
                 && names
                     .entries
                     .iter()
@@ -262,8 +348,14 @@ pub(crate) fn tables(
                     == 1,
             "ambiguous ScheduledJob DBNames allocation"
         );
-        let logical = format!("{}{number}", JobLayout::TABLE_KIND, number = entry.number);
-        let expected = table_entry(entry.number);
+    }
+    let mut expected_schema = BTreeSet::new();
+    for before in &proof.registry.scheduled_jobs {
+        let number = *allocations
+            .get(&before.uuid)
+            .context("ScheduledJob DBNames owner allocation absent")?;
+        let logical = format!("{}{number}", JobLayout::TABLE_KIND);
+        let expected = table_entry(number);
         let mut positions = (0..schema.len()).filter(|&index| {
             schema
                 .name_at(index)
@@ -278,11 +370,6 @@ pub(crate) fn tables(
                 && expected_schema.insert(logical.to_ascii_lowercase()),
             "ScheduledJob DBSchema definition differs from measured relation"
         );
-        let mut physical = physical_tables(&TableView::new(&expected)?)?;
-        ensure!(
-            physical.len() == 1,
-            "ScheduledJob must have exactly one relation"
-        );
         let after = proof
             .registry
             .modified
@@ -294,17 +381,16 @@ pub(crate) fn tables(
             })
             .transpose()?
             .unwrap_or(before);
-        let metadata = Uuid::parse_str(&before.uuid)?;
-        ensure!(
-            !metadata.is_nil() && after.uuid == before.uuid,
-            "ScheduledJob metadata identity changed"
-        );
-        result.push(Table {
-            definition: physical.remove(0),
-            metadata: reference_storage_bytes(metadata.as_bytes()),
-            before: before.clone(),
-            after: after.clone(),
-        });
+        let retained = !proof
+            .registry
+            .removed
+            .iter()
+            .any(|change| change.uuid == before.uuid);
+        result.push(Table::new(
+            number,
+            Some(before.clone()),
+            retained.then(|| after.clone()),
+        )?);
     }
     let observed_schema = (0..schema.len())
         .map(|position| schema.name_at(position))
@@ -314,8 +400,36 @@ pub(crate) fn tables(
         .map(str::to_ascii_lowercase)
         .collect::<BTreeSet<_>>();
     ensure!(
-        expected_schema == observed_schema,
+        expected_schema == observed_schema && result.len() == expected_schema.len(),
         "ScheduledJob published relation census differs from retained metadata"
+    );
+    // DBNames is a monotonic identity ledger: removed owners keep their
+    // allocation but must have no physical/schema relation. A reintroduced
+    // same UUID resumes its own allocation, never another retired number.
+    for change in &proof.registry.added {
+        let RootLeafService::ScheduledJobRuntime { defaults } = &change.service else {
+            anyhow::bail!("added ScheduledJob defaults absent")
+        };
+        let number = if let Some(number) = allocations.get(&defaults.uuid) {
+            *number
+        } else {
+            ensure!(
+                names.entries_of(&defaults.uuid).next().is_none(),
+                "new ScheduledJob aliases allocated metadata identity"
+            );
+            let next = names
+                .max
+                .checked_add(1)
+                .filter(|number| *number <= i64::MAX as u64)
+                .context("ScheduledJob allocation exhausted")?;
+            names.append(&defaults.uuid, JobLayout::TABLE_KIND, next)?;
+            next
+        };
+        result.push(Table::new(number, None, Some(defaults.as_ref().clone()))?);
+    }
+    ensure!(
+        !result.is_empty(),
+        "ScheduledJob proof has no definition cohort"
     );
     Ok(result)
 }
@@ -329,49 +443,116 @@ pub(crate) fn prove(
         return Ok(None);
     }
     let proof = project_root_registry_stage(source, profile)?;
-    ensure!(
-        proof.added_rows.is_empty()
-            && proof.removed_rows.is_empty()
-            && proof.deleted_entries.is_empty()
-            && proof.registry.added.is_empty()
-            && proof.registry.removed.is_empty()
-            && proof.registry.default_roles.is_none()
-            && !proof.registry.root_nonmembership_changed,
-        "ScheduledJob edit requires a separate membership transition"
-    );
-    let checked = verdict
-        .objects
-        .iter()
-        .filter(|o| o.changes != 0)
-        .map(|o| o.file_name.to_ascii_lowercase())
-        .collect::<BTreeSet<_>>();
-    let owners = proof
-        .registry
-        .modified
-        .iter()
-        .map(|change| {
+    let membership = !(proof.registry.added.is_empty() && proof.registry.removed.is_empty());
+    let mut projected = BTreeMap::new();
+    for (changes, op, rows) in [
+        (&proof.registry.added, ObjectOp::Added, &proof.added_rows),
+        (
+            &proof.registry.removed,
+            ObjectOp::Removed,
+            &proof.removed_rows,
+        ),
+    ] {
+        let owners = changes
+            .iter()
+            .map(|change| change.uuid.clone())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            &owners == rows,
+            "ScheduledJob definition membership has unproved source rows"
+        );
+        for change in changes {
             ensure!(
-                change.before.kind == SCHEDULED_JOB_KIND
-                    && change.before.uuid == change.after.uuid
-                    && change.descriptor_changed
-                    && !change.body_changed
-                    && matches!(
-                        change.before.service,
-                        RootLeafService::ScheduledJobRuntime { .. }
-                    )
-                    && matches!(
-                        change.after.service,
-                        RootLeafService::ScheduledJobRuntime { .. }
-                    ),
-                "unmeasured ScheduledJob lifecycle"
+                change.kind == SCHEDULED_JOB_KIND
+                    && matches!(&change.service, RootLeafService::ScheduledJobRuntime { .. })
+                    && projected
+                        .insert(change.uuid.clone(), (SCHEDULED_JOB_KIND, op))
+                        .is_none(),
+                "ScheduledJob membership mixes another lifecycle"
             );
-            Ok(change.before.uuid.clone())
-        })
-        .collect::<Result<BTreeSet<_>>>()?;
+        }
+    }
+    if membership {
+        let root = ibcmd_restructure::configuration_service::parse_root_plain(
+            &Rows::new(&source.active)
+                .complete_content(configuration_rows::ROOT)?
+                .context("ScheduledJob root missing")?,
+        )?
+        .configuration_uuid
+        .to_ascii_lowercase();
+        ensure!(
+            projected
+                .insert(root, (CONFIGURATION_KIND, ObjectOp::Changed))
+                .is_none(),
+            "ScheduledJob root aliases job"
+        );
+    }
     ensure!(
-        !checked.is_empty() && checked == owners,
+        proof.registry.default_roles.is_none() && !proof.registry.root_nonmembership_changed,
+        "ScheduledJob edit mixes a Configuration property transition"
+    );
+    for change in &proof.registry.modified {
+        ensure!(
+            change.before.kind == SCHEDULED_JOB_KIND
+                && change.before.uuid == change.after.uuid
+                && change.descriptor_changed
+                && !change.body_changed
+                && matches!(
+                    change.before.service,
+                    RootLeafService::ScheduledJobRuntime { .. }
+                )
+                && matches!(
+                    change.after.service,
+                    RootLeafService::ScheduledJobRuntime { .. }
+                ),
+            "unmeasured ScheduledJob lifecycle"
+        );
+        ensure!(
+            projected
+                .insert(
+                    change.before.uuid.clone(),
+                    (SCHEDULED_JOB_KIND, ObjectOp::Changed)
+                )
+                .is_none(),
+            "duplicate changed ScheduledJob identity"
+        );
+    }
+    let expected = projected.clone();
+    for object in verdict.objects.iter().filter(|object| object.changes != 0) {
+        ensure!(
+            projected.remove(&object.file_name.to_ascii_lowercase())
+                == Some((object.kind.as_str(), object.op)),
+            "ScheduledJob checker names an unproved object"
+        );
+    }
+    ensure!(
+        !expected.is_empty() && projected.is_empty(),
         "ScheduledJob checker and raw projection inventories differ"
     );
+    for reason in &verdict.reasons {
+        if deletion_reason(reason) {
+            ensure!(
+                !proof.removed_rows.is_empty(),
+                "unproved ScheduledJob deletion marker"
+            );
+            continue;
+        }
+        let (kind, op) = expected
+            .get(&reason.file_name.to_ascii_lowercase())
+            .context("unproved ScheduledJob checker reason owner")?;
+        let operation_matches = runtime_reason(reason) && *op == ObjectOp::Changed
+            || membership_reason(reason)
+                && (*kind == CONFIGURATION_KIND && membership
+                    || matches!(
+                        (op, &reason.op),
+                        (ObjectOp::Added, Some(ChangeOp::Added))
+                            | (ObjectOp::Removed, Some(ChangeOp::Removed))
+                    ));
+        ensure!(
+            *kind == reason.kind && operation_matches,
+            "unproved ScheduledJob checker reason operation"
+        );
+    }
     let old = Rows::new(&source.active);
     let staged = Rows::new(&source.staged);
     for name in [configuration_rows::ROOT, configuration_rows::VERSION] {
@@ -405,6 +586,7 @@ impl Census {
         }
         let expected = tables
             .iter()
+            .filter(|table| !table.created())
             .map(|table| table.definition.name.to_ascii_lowercase())
             .collect::<BTreeSet<_>>();
         ensure!(
@@ -414,8 +596,13 @@ impl Census {
         let mut all_ids = BTreeSet::new();
         let mut result = Vec::new();
         for table in tables {
-            let mut rows = read(&table)?;
-            table.validate_rows(&rows, table.before.predefined())?;
+            let mut rows = if let Some(before) = &table.before {
+                let rows = read(&table)?;
+                table.validate_rows(&rows, before.predefined())?;
+                rows
+            } else {
+                Vec::new()
+            };
             for row in &rows {
                 ensure!(
                     all_ids.insert(table.id(row)?),
@@ -467,40 +654,56 @@ impl Census {
             let mut after = before.clone();
             let mut seed = None;
             let mut removed = None;
-            match (table.before.predefined(), table.after.predefined()) {
-                (false, true) => {
-                    let group = table
-                        .after
-                        .records(&table.definition, generation)?
-                        .context("missing ScheduledJob predefined seed")?;
-                    let [row] = group.rows() else {
-                        anyhow::bail!("ScheduledJob predefined seed must be exactly one row");
-                    };
-                    let mut row = row.clone();
-                    normalize_seed(&mut row);
-                    ensure!(
-                        !preimage_ids.contains(&table.id(&row)?),
-                        "new predefined ScheduledJob identity already exists in the held preimage"
-                    );
-                    after.push(row);
-                    seed = Some(group);
+            let before_flag = table
+                .before
+                .as_ref()
+                .is_some_and(ScheduledJobDefaults::predefined);
+            let after_flag = table
+                .after
+                .as_ref()
+                .is_some_and(ScheduledJobDefaults::predefined);
+            if table.dropped() {
+                // All rows belong to the removed metadata identity (proved
+                // at census). A definition removal owns that entire relation.
+                after.clear();
+            } else {
+                match (before_flag, after_flag) {
+                    (false, true) => {
+                        let group = table
+                            .after
+                            .as_ref()
+                            .context("missing effective ScheduledJob definition")?
+                            .records(&table.definition, generation)?
+                            .context("missing ScheduledJob predefined seed")?;
+                        let [row] = group.rows() else {
+                            anyhow::bail!("ScheduledJob predefined seed must be exactly one row");
+                        };
+                        let mut row = row.clone();
+                        normalize_seed(&mut row);
+                        ensure!(
+                            !preimage_ids.contains(&table.id(&row)?),
+                            "new predefined ScheduledJob identity already exists in the held preimage"
+                        );
+                        after.push(row);
+                        seed = Some(group);
+                    }
+                    (true, false) => {
+                        let index = before
+                            .iter()
+                            .enumerate()
+                            .find_map(|(index, row)| match table.predefined(row) {
+                                Ok(true) => Some(Ok(index)),
+                                Ok(false) => None,
+                                Err(error) => Some(Err(error)),
+                            })
+                            .transpose()?
+                            .context("missing designated ScheduledJob predefined instance")?;
+                        removed = Some(table.id(&after.remove(index))?);
+                    }
+                    _ => {}
                 }
-                (true, false) => {
-                    let index = before
-                        .iter()
-                        .enumerate()
-                        .find_map(|(index, row)| match table.predefined(row) {
-                            Ok(true) => Some(Ok(index)),
-                            Ok(false) => None,
-                            Err(error) => Some(Err(error)),
-                        })
-                        .transpose()?
-                        .context("missing designated ScheduledJob predefined instance")?;
-                    removed = Some(table.id(&after.remove(index))?);
-                }
-                _ => {}
             }
-            table.validate_rows(&after, table.after.predefined())?;
+            table.validate_rows(&after, after_flag)?;
             for row in &after {
                 ensure!(
                     all_ids.insert(table.id(row)?),
@@ -541,7 +744,10 @@ pub(crate) struct Transition {
 
 impl Transition {
     pub(crate) fn changed(&self) -> bool {
-        self.seed.is_some() || self.removed.is_some()
+        self.table.created()
+            || self.table.dropped()
+            || self.seed.is_some()
+            || self.removed.is_some()
     }
     pub(crate) fn require_preimage(&self, mut rows: Vec<Vec<InitialValue>>) -> Result<()> {
         rows.sort();
@@ -559,4 +765,119 @@ impl Transition {
         );
         Ok(())
     }
+}
+
+/// Shared definition-membership postimage. All adapters consume exactly
+/// these schema/ledger changes in the same atomic generation as the rows.
+pub(crate) struct DefinitionChanges {
+    pub(crate) schema: Vec<u8>,
+    pub(crate) names: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+pub(crate) fn definition_changes(
+    source: &ConfigurationSnapshot,
+    transitions: &[Transition],
+) -> Result<Option<DefinitionChanges>> {
+    if !transitions
+        .iter()
+        .any(|transition| transition.table.created() || transition.table.dropped())
+    {
+        return Ok(None);
+    }
+    use ibcmd_restructure::{
+        brace::NIL_UUID, names::version_row, service_cache::CONSTANTS_GROUP_KIND,
+    };
+    let mut schema = DbSchema::parse(&source.published_schema)?;
+    let mut names = DbNames::parse_row(
+        &Rows::new(&source.params)
+            .stored(DB_NAMES)
+            .context("ScheduledJob ledger missing")?,
+    )?;
+    let original_names = names.clone();
+    for transition in transitions
+        .iter()
+        .filter(|transition| transition.table.dropped())
+    {
+        let logical = format!("{}{}", JobLayout::TABLE_KIND, transition.table.number);
+        ensure!(
+            schema.remove(&logical)? == table_entry(transition.table.number),
+            "removed ScheduledJob logical relation differs"
+        );
+    }
+    let created = transitions
+        .iter()
+        .filter(|transition| transition.table.created())
+        .collect::<Vec<_>>();
+    for transition in created {
+        let table = &transition.table;
+        let owner = &table
+            .after
+            .as_ref()
+            .context("new job definition absent")?
+            .uuid;
+        if let Some(number) = names.number_of(owner, JobLayout::TABLE_KIND) {
+            ensure!(
+                number == table.number,
+                "reintroduced ScheduledJob allocation differs"
+            );
+        } else {
+            ensure!(
+                names.max.checked_add(1) == Some(table.number),
+                "ScheduledJob allocation is not the next ledger number"
+            );
+            names.append(owner, JobLayout::TABLE_KIND, table.number)?;
+        }
+        let entry = table_entry(table.number);
+        ensure!(
+            schema.position(TableView::new(&entry)?.name()).is_none(),
+            "new ScheduledJob relation already exists in schema"
+        );
+        schema.insert_rebuilt(entry);
+    }
+    if transitions
+        .iter()
+        .any(|transition| transition.table.created())
+        && names.number_of(NIL_UUID, CONSTANTS_GROUP_KIND).is_none()
+    {
+        let next = names
+            .max
+            .checked_add(1)
+            .filter(|number| *number <= i64::MAX as u64)
+            .context("constants singleton allocation exhausted")?;
+        names.append(NIL_UUID, CONSTANTS_GROUP_KIND, next)?;
+    }
+    let names = if names != original_names {
+        let generation = source
+            .validate()?
+            .staged
+            .context("ScheduledJob definition stage missing")?
+            .generation;
+        Some((names.to_row()?, version_row(&generation.to_string())))
+    } else {
+        None
+    };
+    Ok(Some(DefinitionChanges {
+        schema: schema.to_text(),
+        names,
+    }))
+}
+
+pub(crate) fn publish_definitions(
+    output: &mut ConfigurationSnapshot,
+    changes: &DefinitionChanges,
+    now: &crate::snapshot::StoredTimestamp,
+) -> Result<()> {
+    use ibcmd_restructure::service_cache::DB_NAMES_VERSION;
+    if let Some((names, version)) = &changes.names {
+        super::structural::replace(&mut output.params, DB_NAMES, names, false, now)?;
+        super::structural::replace(&mut output.params, DB_NAMES_VERSION, version, false, now)?;
+    }
+    output.published_schema = changes.schema.clone();
+    output
+        .schema_storage
+        .iter_mut()
+        .find(|row| row.id == 0)
+        .context("ScheduledJob main schema missing")?
+        .current_schema = changes.schema.clone();
+    Ok(())
 }

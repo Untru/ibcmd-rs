@@ -118,6 +118,7 @@ const SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v1";
 const NODE_SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v2";
 const CORE_SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v3";
 const SCHEDULED_JOBS_FORMAT: &str = "ibcmd-postgres-retained-jobs-recovery-v1";
+const SCHEDULED_JOB_MEMBERSHIP_FORMAT: &str = "ibcmd-postgres-job-membership-recovery-v1";
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -283,7 +284,9 @@ pub(super) fn save(
         "retained ScheduledJob recovery cannot mix a separate physical publication strategy"
     );
     let manifest = Manifest {
-        format: if scheduled_jobs {
+        format: if super::scheduled_jobs::has_membership(plan.scheduled_job_transitions()) {
+            SCHEDULED_JOB_MEMBERSHIP_FORMAT
+        } else if scheduled_jobs {
             SCHEDULED_JOBS_FORMAT
         } else if populated.is_some() {
             RESIDENT_FORMAT
@@ -313,6 +316,9 @@ pub(super) fn save(
                 plan.created_tables()
                     .iter()
                     .map(|t| t.name.to_ascii_lowercase())
+                    .chain(super::scheduled_jobs::created_names(
+                        plan.scheduled_job_transitions(),
+                    ))
                     .collect()
             }),
         preserved: preserved.to_vec(),
@@ -378,6 +384,31 @@ impl Recovery {
                 "generated Node seed parameters differ from the live configuration postimage"
             );
         }
+        if let Some(changes) =
+            crate::portable::scheduled_jobs::definition_changes(&self.source, &self.scheduled_jobs)?
+        {
+            use ibcmd_restructure::service_cache::{DB_NAMES, DB_NAMES_VERSION};
+            ensure!(
+                current.published_schema == changes.schema,
+                "ScheduledJob recovery live schema differs from derived membership"
+            );
+            for (name, expected) in [
+                (DB_NAMES, changes.names.as_ref().map(|(names, _)| names)),
+                (
+                    DB_NAMES_VERSION,
+                    changes.names.as_ref().map(|(_, version)| version),
+                ),
+            ] {
+                let before =
+                    crate::snapshot::logical_stored_row("Params", &self.source.params, name)?
+                        .context("ScheduledJob recovery source ledger missing")?;
+                ensure!(
+                    crate::snapshot::logical_stored_row("Params", &current.params, name)?.as_ref()
+                        == Some(expected.unwrap_or(&before)),
+                    "ScheduledJob recovery live ledger differs from derived membership"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -424,7 +455,8 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let legacy = manifest.format == LEGACY_FIRST_FORMAT;
     let resident = manifest.format == RESIDENT_FORMAT;
     let core_seeded = manifest.format == CORE_SEEDED_FIRST_FORMAT;
-    let scheduled_jobs = manifest.format == SCHEDULED_JOBS_FORMAT;
+    let job_membership = manifest.format == SCHEDULED_JOB_MEMBERSHIP_FORMAT;
+    let scheduled_jobs = manifest.format == SCHEDULED_JOBS_FORMAT || job_membership;
     let node_seeded = manifest.format == NODE_SEEDED_FIRST_FORMAT || core_seeded;
     let seeded = if core_seeded {
         manifest.initial_rows.is_some()
@@ -539,16 +571,34 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
                 && preparation.is_none()
                 && manifest.structural.is_none()
                 && manifest.populated.is_none()
-                && manifest.created.is_empty()
-                && source.published_schema == output_schema,
+                && (job_membership
+                    || manifest.created.is_empty() && source.published_schema == output_schema),
             "ScheduledJob recovery mixes an unrelated physical transition"
         );
-        super::scheduled_jobs::replan(
+        let transitions = super::scheduled_jobs::replan(
             &source,
             context.bootstrap_profile(),
             context.inventory(),
             &preimages,
-        )?
+        )?;
+        ensure!(
+            super::scheduled_jobs::has_membership(&transitions) == job_membership,
+            "ScheduledJob recovery membership differs from format"
+        );
+        if job_membership {
+            let changes =
+                crate::portable::scheduled_jobs::definition_changes(&source, &transitions)?
+                    .context("ScheduledJob recovery membership proof absent")?;
+            ensure!(
+                changes.schema == output_schema
+                    && super::scheduled_jobs::created_names(&transitions)
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        == manifest.created.iter().collect(),
+                "ScheduledJob recovery derived schema or creation census differs"
+            );
+        }
+        transitions
     } else {
         Vec::new()
     };
@@ -619,6 +669,17 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
                 .collect::<std::collections::BTreeSet<_>>(),
         "recovery new-table inventory differs from schema transition"
     );
+    if job_membership {
+        ensure!(
+            old.difference(&new)
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                == super::scheduled_jobs::dropped_names(&scheduled_jobs)
+                    .into_iter()
+                    .collect(),
+            "ScheduledJob recovery removed-table inventory differs from schema transition"
+        );
+    }
     let created_states: Vec<TableState> =
         serde_json::from_reader(File::open(dir.join("postimage.json"))?)?;
     let expected = manifest
