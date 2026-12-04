@@ -295,10 +295,10 @@ fn bind_retained_cf_service_versions(
     };
     if !pending.contains(VERSIONS)
         || old_versions.get(VERSIONS) == new_versions.get(VERSIONS)
-        || !new_versions
+        || new_versions
             .get(VERSIONS)
             .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .is_some_and(|id| !id.is_nil())
+            .is_none_or(|id| id.is_nil())
     {
         return Ok(());
     }

@@ -139,10 +139,10 @@ pub(crate) fn admit_owned_forms(
                 // Native XML stages restamp the unsigned root descriptor.
                 continue;
             } else if !membership
-                && !inflate_complete_row(old)
+                && inflate_complete_row(old)
                     .ok()
                     .zip(inflate_complete_row(next).ok())
-                    .is_some_and(|(a, b)| a == b)
+                    .is_none_or(|(a, b)| a != b)
             {
                 // Mixed legacy body-copy operations keep their previous
                 // route. This projection owns an isolated form cohort only.
