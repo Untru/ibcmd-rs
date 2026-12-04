@@ -35,6 +35,7 @@ const READABLE_CONFIGINFO_STORAGE_FORMATS_85: [u32; 2] = [80_327, 80_501];
 const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 3] = [80_318, 80_319, 80_322];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONFIGINFO_DESCRIPTOR_BYTES: usize = 64 * 1024;
+const CONFIGINFO_LOGICAL_NAME: &str = "configinfo";
 const MAX_EXTENSION_ZIPPED_INFO_BYTES: usize = 4_000;
 const MAX_AGGREGATE_LOGICAL_NAME_UNITS: usize = 16 * 1024 * 1024;
 const MAX_STAGE_SQL_SCRIPT_BYTES: usize = 32 * 1024 * 1024;
@@ -185,7 +186,7 @@ impl ExtensionStagePlan {
                 )));
             }
         }
-        if !names.contains("configinfo") {
+        if !names.contains(CONFIGINFO_LOGICAL_NAME) {
             return Err(ExtensionStageError::InvalidRow(
                 "complete extension stage has no configinfo".to_owned(),
             ));
@@ -281,7 +282,10 @@ pub fn generate_container_configinfo_manifest(
     validate_readable_storage_format(identity.storage_format)?;
     validate_descriptor(&identity.descriptor)?;
     validate_content_rows(rows)?;
-    if rows.iter().any(|row| row.logical_name == "configinfo") {
+    if rows
+        .iter()
+        .any(|row| row.logical_name == CONFIGINFO_LOGICAL_NAME)
+    {
         return Err(ExtensionStageError::InvalidRow(
             "configinfo is generated and must not be supplied as a content row".to_owned(),
         ));
@@ -502,7 +506,10 @@ pub fn prepare_extension_stage(
     let configinfo_plain = generate_configinfo_manifest(identity, &content_rows)?;
     let configinfo_packed = deflate_raw(&configinfo_plain)?;
     content_rows.sort_by(|left, right| left.logical_name.cmp(&right.logical_name));
-    content_rows.push(ExtensionStageRow::new("configinfo", configinfo_packed));
+    content_rows.push(ExtensionStageRow::new(
+        CONFIGINFO_LOGICAL_NAME,
+        configinfo_packed,
+    ));
     validate_content_rows(&content_rows)?;
     let namespace_prefix = extension_namespace_prefix(extension_id);
     validate_namespaced_lengths(&namespace_prefix, &content_rows)?;
@@ -658,7 +665,7 @@ pub fn validate_complete_extension_graph(
     }
     let configinfo_rows = rows
         .iter()
-        .filter(|row| row.logical_name == "configinfo")
+        .filter(|row| row.logical_name == CONFIGINFO_LOGICAL_NAME)
         .collect::<Vec<_>>();
     if configinfo_rows.len() != 1 {
         return Err(ExtensionStageError::InvalidConfigInfo(format!(
@@ -679,7 +686,7 @@ pub fn validate_complete_extension_graph(
     }
     let mut content = rows
         .iter()
-        .filter(|row| row.logical_name != "configinfo")
+        .filter(|row| row.logical_name != CONFIGINFO_LOGICAL_NAME)
         .collect::<Vec<_>>();
     content.sort_by(|left, right| left.logical_name.cmp(&right.logical_name));
     if manifest.entries.len() != content.len() {
@@ -1364,11 +1371,13 @@ mod tests {
 
     #[test]
     fn complete_graph_distinguishes_readable_container_from_sql_format() {
-        let mut legacy = identity();
-        legacy.storage_format = 80_318;
         let mut rows = content_rows();
-        let packed =
-            deflate_raw(&generate_container_configinfo_manifest(&legacy, &rows).unwrap()).unwrap();
+        // Legacy formats are readable but deliberately not writable, even
+        // for a standalone CFE. Model the observed old manifest dialect
+        // without exercising an unsupported generation path.
+        let plain = generate_container_configinfo_manifest(&identity(), &rows).unwrap();
+        let legacy = String::from_utf8(plain).unwrap().replace("80321", "80318");
+        let packed = deflate_raw(legacy.as_bytes()).unwrap();
         rows.push(ExtensionStageRow::new("configinfo", packed));
         assert!(validate_complete_extension_graph(&rows, ExtensionGraphFormat::Container).is_ok());
         assert!(validate_complete_extension_graph(&rows, ExtensionGraphFormat::Sql).is_err());
