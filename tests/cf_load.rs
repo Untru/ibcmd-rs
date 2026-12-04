@@ -93,6 +93,54 @@ fn load_without_changes_is_refused() {
 }
 
 #[test]
+fn adopted_form_event_edit_preserves_base_form_events() {
+    let (base, tree) = exported(
+        "adopted/form_events_shared",
+        "input.cfe",
+        "load-adopted-events",
+    );
+    let form = tree.join("Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form.xml");
+    let original = fs::read_to_string(&form).unwrap();
+    let edited = original.replacen(
+        "<Event name=\"BeforeClose\" callType=\"After\">",
+        "<Event name=\"BeforeClose\" callType=\"Before\">",
+        1,
+    );
+    assert_ne!(original, edited);
+    fs::write(&form, &edited).unwrap();
+
+    let output = fresh_output("load-adopted-events-out", "cfe");
+    let result = load(&tree, &output, &base);
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let back = common::temp_dir("load-adopted-events-back");
+    let result = common::export(&output, &back);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let round_trip =
+        fs::read_to_string(back.join("Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form.xml"))
+            .unwrap();
+    let base_form = |xml: &str| {
+        let (_, rest) = xml.split_once("<BaseForm").unwrap();
+        rest.split_once("</BaseForm>").unwrap().0.to_owned()
+    };
+    assert_eq!(base_form(&original), base_form(&round_trip));
+    assert!(round_trip.contains(
+        "<Event name=\"OnCreateAtServer\" callType=\"Before\">ПриСозданииНаСервере</Event>"
+    ));
+    assert!(
+        round_trip.contains("<Event name=\"BeforeClose\" callType=\"Before\">Расш_Общий</Event>")
+    );
+}
+
+#[test]
 fn extension_module_edit_round_trips() {
     // A .cfe container has no `versions` entry; the edit must still load.
     let (base, tree) = exported("test_extension", "input.cfe", "load-cfe");
