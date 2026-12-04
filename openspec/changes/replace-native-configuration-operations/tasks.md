@@ -262,6 +262,11 @@ and `verify-change` / `review-change` to each integrated increment.
   through the same root registry projection. Six compact native-preimage
   File cycles are logically exact and sixteen SQL plans pass; live SQL
   and independent native same-stage measurement remain open.
+  [Report-owned Template and MainDataCompositionSchema](evidence/existing-owned-report-schema-20261204.md)
+  extends ordered registry edits to retained owner subtrees; the four
+  native-preimage File cycles match complete native registry/HelpProps and
+  physical table data/definitions, with four SQL/portable plans passing.
+  Other owner classes, live SQL and mixed security/structural scopes are open.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,

@@ -462,6 +462,14 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 assert native.sha(donor_db/'1Cv8.1CD')==target_entry['applied_sha256']
                 donor_source=root/'donor-source'
                 call('export-donor',[binary,'infobase','config','export',f'--platform={profile}',f'--db-path={donor_db}',f'--data={root/"donor-data"}',donor_source])
+                donor_snapshot=root/'donor-snapshot.json'
+                call('snapshot-donor',[reader,donor_db/'1Cv8.1CD',donor_snapshot])
+                oracle=json.loads((target/'applied-rows.json').read_bytes())
+                oracle_current=json.loads(donor_snapshot.read_bytes())
+                row['donor_snapshot_sha256']=native.sha(donor_snapshot)
+                row['frozen_oracle_cache_exact']=registry_plain(oracle_current)==registry_plain(oracle) and help_props_plain(oracle_current)==help_props_plain(oracle)
+                frozen_tables,fresh_tables=tables(oracle),tables(oracle_current)
+                row['oracle_snapshot_reader_difference_tables']={name:sorted(k for k in frozen_tables.get(name,{}).keys()|fresh_tables.get(name,{}).keys() if frozen_tables.get(name,{}).get(k)!=fresh_tables.get(name,{}).get(k)) for name in sorted(frozen_tables.keys()|fresh_tables.keys()) if frozen_tables.get(name)!=fresh_tables.get(name)}
                 expected,changed=prepare_report_schema_edit(initial_source,donor_source,source)
                 row['changed_source_paths']=changed
                 row['donor_export_sha256']=hashlib.sha256(json.dumps(tree(donor_source),sort_keys=True).encode()).hexdigest()
@@ -531,10 +539,12 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             row[registry_check]=registry_plain(before)!=registry_plain(after) if changed_membership else registry_bytes(before)==registry_bytes(after)
             row['stage_empty']=not after['services']['CONFIGSAVE']
             if report_case:
-                oracle=json.loads((target/'applied-rows.json').read_bytes())
                 row['native_forward_registry_plain_exact']=registry_plain(after)==registry_plain(oracle)
                 row['native_forward_help_plain_exact']=help_props_plain(after)==help_props_plain(oracle)
-                row['native_forward_data_schema_exact']=tables(after)==tables(oracle)
+                # Read both images with the same pinned independent reader.
+                # Frozen snapshots from earlier readers retain their original
+                # representation; compare their two measured cache rows too.
+                row['native_forward_data_schema_exact']=tables(after)==tables(oracle_current)
             config('export',root/'readback')
             actual=tree(root/'readback')
             row['xml_exact']=actual==expected
@@ -550,7 +560,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             row['repeat_exact']=native.sha(db)==applied_image
             required=['data_and_schema_exact',registry_check,'stage_empty','xml_exact','repeat_exact']
             if report_case:
-                required.extend(['native_forward_registry_plain_exact','native_forward_help_plain_exact','native_forward_data_schema_exact'])
+                required.extend(['frozen_oracle_cache_exact','native_forward_registry_plain_exact','native_forward_help_plain_exact','native_forward_data_schema_exact'])
             if role_case:
                 # The authored controls are not canonical native exports.
                 # Record byte differences and separately compare semantics.
