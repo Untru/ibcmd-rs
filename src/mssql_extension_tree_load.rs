@@ -26,6 +26,9 @@ use crate::load::{TreeDiff, keys_by_output, relative_files};
 use crate::mssql_extension_stage::ExtensionStageRow;
 use crate::sql::SqlExec;
 
+mod retained_rights;
+use retained_rights::{RetainedRights, retained_role_bodies};
+
 const CONFIG_DUMP_INFO: &str = "ConfigDumpInfo.xml";
 
 /// Families whose objects own no database table -- (source directory, the tag
@@ -182,6 +185,10 @@ fn compile_tree_edit_from_export(
         &mut keys,
         diff.changed.iter().chain(&diff.added).chain(&diff.removed),
     );
+    let retained_role_rights =
+        retained_role_bodies(active, input_dir, base_export, &keys, &diff.changed)?;
+    diff.changed
+        .retain(|path| !retained_role_rights.contains_key(path));
     let root_key = keys.get("Configuration.xml").map(String::as_str);
     let roles_extended = diff.changed.iter().any(|path| path == "Configuration.xml")
         && root_default_roles_are_extended(active, root_key);
@@ -271,6 +278,7 @@ fn compile_tree_edit_from_export(
             active_export: base_export,
             prefixes: &prefixes,
             roles_extended: roles_extended && root_default_roles_are_extended(&image, root_key),
+            retained_role_rights: &retained_role_rights,
         },
     )?;
 
@@ -794,6 +802,7 @@ struct Expected<'a> {
     active_export: &'a Path,
     prefixes: &'a [String],
     roles_extended: bool,
+    retained_role_rights: &'a BTreeMap<String, RetainedRights<'a>>,
 }
 
 impl Expected<'_> {
@@ -851,17 +860,21 @@ fn verify_export(
             (true, true) => {
                 let want = std::fs::read(&want).context("expected file")?;
                 let back = std::fs::read(scratch.0.join(path)).context("exported file")?;
-                same_content(path, &want, &back)
-                    || (expected.roles_extended
-                        && path == "Configuration.xml"
-                        && equivalent_root_with_extended_default_roles(&back, &want))
-                    || retained_module_descriptor(
-                        path,
-                        expected.active_export,
-                        expected_root,
-                        &want,
-                        Some(&back),
-                    )?
+                if let Some(retained) = expected.retained_role_rights.get(path) {
+                    retained.matches(image, &want, &back)
+                } else {
+                    same_content(path, &want, &back)
+                        || (expected.roles_extended
+                            && path == "Configuration.xml"
+                            && equivalent_root_with_extended_default_roles(&back, &want))
+                        || retained_module_descriptor(
+                            path,
+                            expected.active_export,
+                            expected_root,
+                            &want,
+                            Some(&back),
+                        )?
+                }
             }
             (false, false) => true,
             _ => false,
@@ -1224,6 +1237,105 @@ pub(crate) fn stored_root_version(packed: &[u8], key: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explicit_edt_false_right_does_not_rewrite_the_retained_role() -> Result<()> {
+        use crate::compiler::bodies::role_rights_writer::write_role_rights;
+        use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
+        use crate::module_blob::{MetadataSourceContext, deflate_raw};
+        use ibcmd_core::artifact::StorageProfileId;
+        use ibcmd_core::storage::{
+            CompressionKind, MultipartIdentity, OpaqueStorageMetadata, StorageKey, StorageName,
+            StorageOrigin, StoragePayloads, StorageProvenance,
+        };
+
+        const ROLE_PATH: &str = "Roles/Example/Ext/Rights.xml";
+        const KEY: &str = "b6e6d158-e348-4748-b58a-4e0b38d76a6a.0";
+        const ACTIVE_XML: &str = concat!(
+            "<Rights xmlns='http://v8.1c.ru/8.2/roles' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance' xsi:type='Rights' version='2.20'>",
+            "<setForNewObjects>false</setForNewObjects>",
+            "<setForAttributesByDefault>false</setForAttributesByDefault>",
+            "<independentRightsOfChildObjects>false</independentRightsOfChildObjects>",
+            "<object><name>Catalog.Example</name><right><name>View</name><value>true</value></right></object></Rights>"
+        );
+        let edited_xml = ACTIVE_XML.replace(
+            "</object>",
+            "<right><name>Edit</name><value>false</value></right></object>",
+        );
+        let base = Scratch::new("role-test-active");
+        let target = Scratch::new("role-test-edited");
+        for (dir, xml) in [(&base.0, ACTIVE_XML), (&target.0, &edited_xml)] {
+            std::fs::create_dir_all(dir.join("Roles/Example/Ext"))?;
+            std::fs::create_dir_all(dir.join("Catalogs"))?;
+            std::fs::write(
+                dir.join("Configuration.xml"),
+                "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='2.20'><Configuration uuid='e5027243-9a83-4db6-bb1b-7c5ae43e0799'><Properties><Version>1.2.0.0</Version></Properties><ChildObjects><Role>Example</Role><Catalog>Example</Catalog></ChildObjects></Configuration></MetaDataObject>",
+            )?;
+            std::fs::write(dir.join(ROLE_PATH), xml)?;
+            for (folder, kind, uuid) in [
+                ("Roles", "Role", KEY.strip_suffix(".0").unwrap()),
+                (
+                    "Catalogs",
+                    "Catalog",
+                    "815f6b65-fbc7-47fa-b57f-4acde2298000",
+                ),
+            ] {
+                std::fs::write(
+                    dir.join(folder).join("Example.xml"),
+                    format!(
+                        "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='2.20'><{kind} uuid='{uuid}'><Properties><Name>Example</Name><ObjectBelonging>Adopted</ObjectBelonging></Properties></{kind}></MetaDataObject>"
+                    ),
+                )?;
+            }
+        }
+        let source = MetadataSourceContext::new(target.0.clone());
+        let written = write_role_rights(edited_xml.as_bytes(), source.role_rights_source())?;
+        let mut active = parse_row(&written.plain)?;
+        active.as_list_mut().unwrap()[4] = Brace::num(2);
+        let row = serialize_row(&active);
+        let image = StorageImage::new(vec![StorageEntry::new(
+            StorageName::new(KEY)?,
+            StorageKey::new(KEY)?,
+            MultipartIdentity::single(),
+            OpaqueStorageMetadata::empty(),
+            StoragePayloads::new(deflate_raw(&row)?, row)?,
+            CompressionKind::raw_deflate(),
+            StorageOrigin::new(
+                StorageProfileId::parse("provider:mssql-legacy")?,
+                StorageProvenance::new("fixture:adopted-role")?,
+            ),
+        )?])?;
+        let keys = BTreeMap::from([(ROLE_PATH.to_owned(), KEY.to_owned())]);
+        let changed = [ROLE_PATH.to_owned()];
+        let retained = retained_role_bodies(&image, &target.0, &base.0, &keys, &changed)?;
+        assert!(retained[ROLE_PATH].matches(&image, edited_xml.as_bytes(), ACTIVE_XML.as_bytes()));
+        assert!(!retained[ROLE_PATH].matches(&image, edited_xml.as_bytes(), edited_xml.as_bytes()));
+        let rewritten = StorageImage::new(vec![with_payload(
+            &image.entries()[0],
+            &deflate_raw(&written.plain)?,
+        )?])?;
+        assert!(!retained[ROLE_PATH].matches(
+            &rewritten,
+            edited_xml.as_bytes(),
+            ACTIVE_XML.as_bytes()
+        ));
+        let grant = edited_xml.replace(
+            "<value>false</value></right>",
+            "<value>true</value></right>",
+        );
+        std::fs::write(target.0.join(ROLE_PATH), &grant)?;
+        assert!(!retained[ROLE_PATH].matches(&image, grant.as_bytes(), ACTIVE_XML.as_bytes()));
+        assert!(retained_role_bodies(&image, &target.0, &base.0, &keys, &changed)?.is_empty());
+        let unsupported = edited_xml.replace("version='2.20'", "version='2.20' unsupported='true'");
+        std::fs::write(target.0.join(ROLE_PATH), unsupported)?;
+        assert!(retained_role_bodies(&image, &target.0, &base.0, &keys, &changed)?.is_empty());
+        std::fs::write(target.0.join(ROLE_PATH), edited_xml)?;
+        let edit = compile_tree_edit_from_export(&target.0, &image, &[], &base.0, keys, |_, _| {
+            bail!("an unchanged role must not produce a stage")
+        })?;
+        assert!(edit.is_none());
+        Ok(())
+    }
 
     #[test]
     fn native_roles_marker_projection_checks_the_stored_control_state() {
