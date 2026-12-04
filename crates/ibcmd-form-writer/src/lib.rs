@@ -1213,12 +1213,22 @@ pub fn pack_form_body_blob_from_form_xml_through(
         if properties.commands_present {
             let container = FormBodyContainer::parse(&plain)?;
             if let Some(commands_range) = container.trailing_ranges.get(2).cloned() {
+                let layout = &plain[container.layout_range.clone()];
+                let modern = scan_braced_fields(layout, 0)?.first().is_some_and(|range| {
+                    layout[range.clone()].trim()
+                        == ibcmd_form_body::layout_8_5_1::FORM_ROOT_REVISION_8_5_1
+                });
                 let mut commands = plain[commands_range.clone()].trim().to_string();
                 patch_form_body_commands(
                     &mut commands,
                     &properties.commands,
                     &form_command_uuids,
-                    source,
+                    FormCommandAppendContext {
+                        source,
+                        items_root: form_item_assets_root,
+                        items: &properties.child_items,
+                        modern,
+                    },
                 )
                 .context("failed to patch Form body commands")?;
                 plain.replace_range(commands_range, &commands);
@@ -16484,8 +16494,11 @@ fn form_command_uuids_for_pack(
         collect_form_command_uuids(&plain[commands_range.clone()], &mut uuids)?;
     }
     for command in commands {
-        let deterministic = deterministic_form_local_uuid("command", &command.id, &command.name);
-        uuids.entry(command.name.clone()).or_insert(deterministic);
+        // New commands use the measured common namespace plus their local
+        // numeric id. Retained commands keep the actual stored identity.
+        uuids
+            .entry(command.name.clone())
+            .or_insert_with(|| ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID.to_owned());
     }
     Ok(uuids)
 }
@@ -16507,11 +16520,14 @@ fn deterministic_form_local_uuid(kind: &str, id: &str, name: &str) -> String {
 }
 
 fn collect_form_command_uuids(text: &str, uuids: &mut BTreeMap<String, String>) -> Result<()> {
+    use ibcmd_form_schema::FormCommandSchema;
     let fields = scan_braced_fields(text, 0)?;
-    if fields.first().map(|range| text[range.clone()].trim()) == Some("11")
-        && let Some(name) = fields
-            .get(2)
-            .and_then(|range| parse_1c_quoted_string(&text[range.clone()]).ok())
+    if matches!(
+        fields.first().map(|range| text[range.clone()].trim()),
+        Some(FormCommandSchema::LEGACY_REVISION | FormCommandSchema::MODERN_REVISION)
+    ) && let Some(name) = fields
+        .get(2)
+        .and_then(|range| parse_1c_quoted_string(&text[range.clone()]).ok())
         && let Some(uuid) = fields
             .get(1)
             .and_then(|range| scan_braced_fields(text, range.start).ok())
@@ -21329,17 +21345,25 @@ fn form_enter_key_behavior_code(value: FormXmlEnterKeyBehavior) -> &'static str 
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct FormCommandAppendContext<'a> {
+    source: Option<&'a dyn MetadataSource>,
+    items_root: Option<&'a Path>,
+    items: &'a [FormXmlChildItem],
+    modern: bool,
+}
+
 fn patch_form_body_commands(
     text: &mut String,
     commands: &[FormXmlCommand],
     command_uuids: &BTreeMap<String, String>,
-    source: Option<&dyn MetadataSource>,
+    context: FormCommandAppendContext<'_>,
 ) -> Result<()> {
     retain_form_body_commands(text, commands)?;
     for command in commands {
-        let patched = patch_form_body_command(text, command, source)?;
+        let patched = patch_form_body_command(text, command, context.source)?;
         if !patched {
-            let _ = append_form_body_command(text, command, command_uuids, source)?;
+            let _ = append_form_body_command(text, command, command_uuids, context)?;
         }
     }
     Ok(())
@@ -23134,7 +23158,7 @@ fn append_form_body_command(
     text: &mut String,
     command: &FormXmlCommand,
     command_uuids: &BTreeMap<String, String>,
-    source: Option<&dyn MetadataSource>,
+    context: FormCommandAppendContext<'_>,
 ) -> Result<bool> {
     let fields = scan_braced_fields(text, 0)?;
     if fields.first().map(|range| text[range.clone()].trim()) != Some("0") {
@@ -23152,7 +23176,7 @@ fn append_form_body_command(
     let Some(uuid) = command_uuids.get(&command.name) else {
         return Ok(false);
     };
-    let entry = format_form_body_new_command(command, uuid, source)?;
+    let entry = format_form_body_new_command(command, uuid, context)?;
     text.replace_range(count_range, &(count + 1).to_string());
     let insert_at = text
         .rfind('}')
@@ -23164,45 +23188,96 @@ fn append_form_body_command(
 fn format_form_body_new_command(
     command: &FormXmlCommand,
     uuid: &str,
-    source: Option<&dyn MetadataSource>,
+    context: FormCommandAppendContext<'_>,
 ) -> Result<String> {
+    use ibcmd_form_native as native;
+    use ibcmd_form_schema::FormCommandSchema;
     if !command.extra_actions.is_empty() {
         anyhow::bail!(
             "the form template patcher cannot add multiple actions for command {}",
             command.name
         );
     }
-    let action = command.action.as_deref().unwrap_or("");
-    let current_row_use = if command.current_row_use == Some(FormXmlCommandCurrentRowUse::DontUse) {
-        "1"
-    } else {
-        "2"
-    };
-    let modifies_saved_data = if command.modifies_saved_data == Some(true) {
-        "1"
-    } else {
-        "0"
-    };
+    anyhow::ensure!(
+        parse_non_zero_uuid(uuid).is_some(),
+        "invalid appended Form command identity"
+    );
     let functional_options = if command.functional_options.is_empty() {
         "{0,0}".to_string()
-    } else if let Some(source) = source {
+    } else if let Some(source) = context.source {
         format_form_reference_list(source, &command.functional_options)?
     } else {
-        "{0,0}".to_string()
+        anyhow::bail!("a command names functional options without a configuration resolver")
     };
-
-    Ok(format!(
-        "{{11,{{{},{}}},{},{},{},0,0,{{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},{},3,{},0,{},1,0,1,0,0,{}}}",
-        command.id,
-        uuid,
-        format_1c_string(&command.name),
-        format_1c_synonyms(&command.title),
-        format_1c_synonyms(&command.tooltip),
-        format_1c_string(action),
-        modifies_saved_data,
-        functional_options,
-        current_row_use
-    ))
+    let title = format_form_title_value(&command.title);
+    let tooltip = format_form_title_value(&command.tooltip);
+    let rights = match command.use_rights.as_ref() {
+        Some(rights) => native_rights(rights, "Form command Use rights", context.source)?,
+        None => native::NativeFormCommand::default().use_always.to_owned(),
+    };
+    let shortcut = match command.shortcut.as_deref() {
+        Some(text) => {
+            native::format_native_shortcut(text).context("unmeasured Form command shortcut")?
+        }
+        None => native::NativeFormCommand::default()
+            .picture_index
+            .to_owned(),
+    };
+    let picture = native_picture_of(
+        "Command",
+        &command.name,
+        command.picture.as_ref(),
+        command.picture_present,
+        context.source,
+        context.items_root,
+    )?;
+    let associated = match command.associated_table_element_id.as_deref() {
+        Some(name) => form_xml_child_item_ids_by_name(context.items)
+            .get(name)
+            .cloned()
+            .or_else(|| {
+                name.split_once(':')
+                    .filter(|(id, class)| {
+                        *class == native::FORM_ITEM_NAMESPACE_UUID && id.parse::<u64>().is_ok()
+                    })
+                    .map(|(id, _)| id.to_owned())
+            })
+            .context("appended Form command has an unbound associated item")?,
+        None => "0".to_owned(),
+    };
+    let mut record = native::format_form_command(&native::NativeFormCommand {
+        id: &command.id,
+        name: &command.name,
+        title: &title,
+        tooltip: &tooltip,
+        action: command.action.as_deref().unwrap_or(""),
+        extra_actions: &command.extra_actions,
+        representation: command.representation.as_deref(),
+        picture: &picture,
+        functional_options: &functional_options,
+        modifies_saved_data: command.modifies_saved_data.unwrap_or(false),
+        current_row_use: command.current_row_use.map(|value| match value {
+            FormXmlCommandCurrentRowUse::DontUse => "DontUse",
+            FormXmlCommandCurrentRowUse::Use => "Use",
+        }),
+        use_always: &rights,
+        picture_index: &shortcut,
+        fourteenth: &associated,
+    })
+    .context("cannot produce a measured appended Form command")?;
+    record = record.replacen(native::FORM_COMMAND_NAMESPACE_UUID, uuid, 1);
+    if context.modern {
+        // The dedicated 2.21 writer owns modern source properties. A
+        // compatibility template appends the default modern tail to the
+        // complete legacy record, never a truncated revision-11 record.
+        let prefix = format!("{{{},", FormCommandSchema::LEGACY_REVISION);
+        let content = record
+            .strip_prefix(&prefix)
+            .and_then(|body| body.strip_suffix('}'))
+            .context("not a measured legacy command record")?;
+        record = format!("{{{},{content},0,0}}", FormCommandSchema::MODERN_REVISION);
+    }
+    Ok(record)
 }
 
 /// The template compiler's own code for a command's `<CurrentRowUse>`, which
@@ -24399,6 +24474,95 @@ mod tests {
     }
 
     #[test]
+    fn appended_base_free_command_matches_the_declared_legacy_record() -> anyhow::Result<()> {
+        use ibcmd_form_schema::FormCommandSchema;
+        let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Commands><Command name="Do" id="1"/></Commands><ChildItems><Button name="Run" id="2"><CommandName>Form.Command.Do</CommandName></Button></ChildItems></Form>"#;
+        let packed = super::pack_form_body_blob_from_form_xml_base_free_through(xml, None, None)?;
+        let body = super::parse_form_body_blob(&packed.blob)?;
+        let section = &body.trailing[2];
+        let fields = super::scan_braced_fields(section, 0)?;
+        assert_eq!(fields.len(), 3);
+        let record = &section[fields[2].clone()];
+        let split = |record: &str| -> anyhow::Result<Vec<std::ops::Range<usize>>> {
+            super::scan_braced_fields(record, 0)
+        };
+        let ranges = split(record)?;
+        let members = ranges
+            .iter()
+            .map(|range| &record[range.clone()])
+            .collect::<Vec<_>>();
+        let picture = members[7];
+        let picture_ranges = split(picture)?;
+        let picture_members = picture_ranges
+            .iter()
+            .map(|range| &picture[range.clone()])
+            .collect::<Vec<_>>();
+        let reference = picture_members[2];
+        let reference_ranges = split(reference)?;
+        let reference_members = reference_ranges
+            .iter()
+            .map(|range| &reference[range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            members[0], "9",
+            "legacy root must not carry a modern command revision: {record}"
+        );
+        assert!(
+            FormCommandSchema::from_raw_layout(&members, &picture_members, &reference_members)
+                .is_some(),
+            "invalid declared command record: {record}"
+        );
+        let mut identities = std::collections::BTreeMap::new();
+        super::collect_form_command_uuids(section, &mut identities)?;
+        assert!(
+            identities.contains_key("Do"),
+            "the template patcher must bind the retained legacy identity"
+        );
+        assert_eq!(
+            identities["Do"],
+            ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID
+        );
+        let properties = super::parse_form_xml_body_properties(xml)?;
+        let modern = super::format_form_body_new_command(
+            &properties.commands[0],
+            ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID,
+            super::FormCommandAppendContext {
+                modern: true,
+                ..Default::default()
+            },
+        )?;
+        let modern_ranges = split(&modern)?;
+        let modern_members = modern_ranges
+            .iter()
+            .map(|range| &modern[range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(modern_members[0], FormCommandSchema::MODERN_REVISION);
+        assert_eq!(modern_members.len(), members.len() + 2);
+        assert_eq!(&modern_members[modern_members.len() - 2..], &["0", "0"]);
+        let modern_picture = modern_members[7];
+        let modern_picture_ranges = split(modern_picture)?;
+        let modern_picture_members = modern_picture_ranges
+            .iter()
+            .map(|range| &modern_picture[range.clone()])
+            .collect::<Vec<_>>();
+        let modern_reference = modern_picture_members[2];
+        let modern_reference_ranges = split(modern_reference)?;
+        let modern_reference_members = modern_reference_ranges
+            .iter()
+            .map(|range| &modern_reference[range.clone()])
+            .collect::<Vec<_>>();
+        assert!(
+            FormCommandSchema::from_raw_layout(
+                &modern_members,
+                &modern_picture_members,
+                &modern_reference_members
+            )
+            .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn review_empty_command_actions_are_counted_in_both_xml_spellings() -> anyhow::Result<()> {
         for actions in [
             "<Action>First</Action><Action/>",
@@ -24420,7 +24584,7 @@ mod tests {
                 super::format_form_body_new_command(
                     command,
                     "409b9a53-7f7e-4178-86c1-33176c7c7a7a",
-                    None
+                    super::FormCommandAppendContext::default()
                 )
                 .is_err()
             );
@@ -24442,7 +24606,7 @@ mod tests {
             super::format_form_body_new_command(
                 command,
                 "409b9a53-7f7e-4178-86c1-33176c7c7a7a",
-                None
+                super::FormCommandAppendContext::default()
             )
             .is_err()
         );

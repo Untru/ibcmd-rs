@@ -2012,6 +2012,8 @@ pub struct FormCommandSchema<'a> {
 
 impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
+    pub const LEGACY_REVISION: &'static str = "9";
+    pub const MODERN_REVISION: &'static str = "11";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
@@ -2045,14 +2047,15 @@ impl<'a> FormCommandSchema<'a> {
             .filter(|bindings| *bindings >= 1)?;
         let member_count = Self::member_count_8_3_27(bindings)?;
         match revision {
-            "9" if fields.len() == member_count => {}
+            Self::LEGACY_REVISION if fields.len() == member_count => {}
             // Platform 8.5 adds ActionPurpose and SelectedRowsUse after
             // every legacy action binding and CurrentRowUse. The writer
             // maps each of these typed choices to the codes 0, 1, 2.
-            "11" if fields.len() == member_count.checked_add(2)?
-                && fields[member_count..]
-                    .iter()
-                    .all(|field| matches!(field.trim(), "0" | "1" | "2")) => {}
+            Self::MODERN_REVISION
+                if fields.len() == member_count.checked_add(2)?
+                    && fields[member_count..]
+                        .iter()
+                        .all(|field| matches!(field.trim(), "0" | "1" | "2")) => {}
             _ => return None,
         }
         for index in 0..bindings.checked_sub(1)? {
