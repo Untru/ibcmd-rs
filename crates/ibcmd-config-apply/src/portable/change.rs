@@ -129,10 +129,12 @@ pub fn plan_change(
         "ScheduledJob transition mixes an independent lifecycle"
     );
     let retained_form_body = super::root_registry::retained_common_form_body_hint(source)?;
+    let retained_rights_body = super::root_registry::retained_role_body_hint(source)?;
     let optional_leaf = if !retained_jobs
         && lifecycle.is_none()
         && !changed_templates
         && (retained_form_body
+            || retained_rights_body
             || display.is_none()
             || verdict.stats.added_files != 0
             || verdict.stats.removed_files != 0)
@@ -144,6 +146,13 @@ pub fn plan_change(
     ensure!(
         !retained_form_body || optional_leaf.is_some(),
         "retained CommonForm body has no complete registry/cache proof"
+    );
+    ensure!(
+        !retained_rights_body
+            || optional_leaf
+                .as_ref()
+                .is_some_and(|leaf| leaf.role_lifecycle),
+        "retained Role Rights body has no complete registry/security proof"
     );
     let role_lifecycle = optional_leaf
         .as_ref()

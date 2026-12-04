@@ -6,6 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as RoleLayout;
 use ibcmd_restructure::{
     configuration_service::{inflate_complete_row, parse_root_plain},
     service_cache::{
@@ -24,7 +25,7 @@ use crate::{
     portable::{
         NodeRelationCensus, ROLE_SECURITY_RELATIONS, RoleSecurityCensus,
         admit_optional_leaf_lifecycle, admit_registry_membership, admit_retained_leaves,
-        check_change, is_node_relation, retained_common_form_body_hint,
+        check_change, is_node_relation, retained_common_form_body_hint, retained_role_body_hint,
     },
     snapshot::{
         ConfigurationSnapshot, StoredRow, StoredTimestamp, logical_stored_row,
@@ -141,11 +142,13 @@ pub(super) fn candidate(
     };
     let changed_body_owners = changed_owners(template_suffix);
     let changed_form_owners = changed_owners(form_suffix);
+    let changed_role_owners = changed_owners(RoleLayout::BODY_SUFFIX);
     if changed.is_empty()
         && !has_deleted
         && !has_new_body
         && changed_body_owners.is_empty()
         && changed_form_owners.is_empty()
+        && changed_role_owners.is_empty()
     {
         return Ok(false);
     }
@@ -163,6 +166,15 @@ pub(super) fn candidate(
         &root.configuration_uuid,
     )?)?)?;
     let kinds = crate::metadata_model::export::names::root_kinds(&tree);
+    if changed_role_owners
+        .iter()
+        .any(|id| kinds.get(id) == Some(&RoleLayout::KIND))
+    {
+        // A retained Rights body is a Role transition even if neither its
+        // descriptor nor Configuration changed. The complete root-leaf
+        // proof and locked security census still grant (or refuse) admission.
+        return Ok(true);
+    }
     if changed_form_owners
         .iter()
         .any(|id| kinds.get(id) == Some(&COMMON_FORM_KIND))
@@ -687,6 +699,7 @@ fn bind_with_runtime(
     let mut check = check_change(source, profile)?;
     let ordinary_display = crate::portable::display::admit(source, &check)?.is_some();
     let retained_form_body = retained_common_form_body_hint(source)?;
+    let retained_rights_body = retained_role_body_hint(source)?;
     let job_proof = crate::portable::scheduled_jobs::prove(source, profile, &check)?;
     ensure!(
         job_proof.is_some() == scheduled_jobs.is_some(),
@@ -697,6 +710,7 @@ fn bind_with_runtime(
     }
     let optional_leaf = if job_proof.is_none()
         && (retained_form_body
+            || retained_rights_body
             || check.stats.added_files != 0
             || check.stats.removed_files != 0
             || !ordinary_display)
@@ -708,6 +722,13 @@ fn bind_with_runtime(
     ensure!(
         !retained_form_body || optional_leaf.is_some(),
         "retained CommonForm body has no complete registry/cache proof"
+    );
+    ensure!(
+        !retained_rights_body
+            || optional_leaf
+                .as_ref()
+                .is_some_and(|leaf| leaf.role_lifecycle),
+        "retained Role Rights body has no complete registry/security proof"
     );
     let role_lifecycle = optional_leaf
         .as_ref()
@@ -1509,6 +1530,90 @@ mod tests {
         assert_eq!(before.catalog, after.catalog);
         assert_eq!(before.changed, after.changed);
         transition_packed(profile, before.packed, after.packed)
+    }
+
+    #[test]
+    fn retained_role_rights_body_selects_locked_optional_leaf_proof() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = role_fixture::role_stage(profile);
+            let mut after = before.packed.clone();
+            let body = before.row.clone();
+            after.insert(body.clone(), before.changed.clone());
+            let (mut source, added, removed) = transition_packed(profile, before.packed, after);
+            assert!(added.is_empty() && removed.is_empty());
+            let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+            let names = staged
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let active = source
+                .active
+                .iter()
+                .filter(|row| names.contains(row.name.as_str()))
+                .map(|row| {
+                    let meta = meta(row);
+                    (meta.key(), meta)
+                })
+                .collect();
+            assert!(candidate(&SelectedSnapshot(&source), "synthetic", &staged, &active).unwrap());
+            assert!(crate::portable::role_lifecycle_hint(&source).unwrap());
+            let proof = bind(&source, profile, &staged, &active)
+                .unwrap()
+                .expect("retained Role Rights publication proof");
+            assert!(proof.role_lifecycle && !proof.resource_lifecycle);
+            assert!(proof.optional_leaf_bodies.contains(&body));
+            assert!(proof.added_rows.is_empty() && proof.removed_rows.is_empty());
+            assert!(proof.role_default_root.is_none());
+            assert_eq!(proof.old_registry, proof.registry.bytes);
+            let mut drifted = staged.clone();
+            drifted[0].sha256.clear();
+            assert!(bind(&source, profile, &drifted, &active).is_err());
+            use crate::portable::{ChangeContext, StructuralFacts, plan_change};
+            use crate::restructure::extensions::ExtensionInputs;
+            let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+            for row in source
+                .active
+                .iter_mut()
+                .chain(&mut source.staged)
+                .chain(&mut source.params)
+                .chain(&mut source.files)
+            {
+                row.creation = stamp.clone();
+                row.modified = stamp.clone();
+            }
+            let binding = "retained Role body synthetic locked facts".to_owned();
+            let context =
+                ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+            let facts = StructuralFacts::verified(
+                &source,
+                binding,
+                BTreeSet::new(),
+                ExtensionInputs {
+                    adoptions_read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let missing = context
+                .clone()
+                .with_structural_facts(&source, facts.clone())
+                .unwrap();
+            assert!(plan_change(&source, &missing, &stamp).is_err());
+            let occupied = RoleSecurityCensus::read(|_, _| Ok(1)).unwrap();
+            let occupied = context
+                .clone()
+                .with_structural_facts(&source, facts.clone().with_role_security(occupied))
+                .unwrap();
+            assert!(plan_change(&source, &occupied, &stamp).is_err());
+            let empty = RoleSecurityCensus::read(|_, _| Ok(0)).unwrap();
+            let context = context
+                .with_structural_facts(&source, facts.with_role_security(empty))
+                .unwrap();
+            let plan = plan_change(&source, &context, &stamp).unwrap();
+            assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
+            assert_eq!(plan.output().published_schema, source.published_schema);
+            assert_eq!(plan.output().schema_storage, source.schema_storage);
+        }
     }
 
     fn transition_packed(

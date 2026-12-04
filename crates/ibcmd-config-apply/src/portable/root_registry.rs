@@ -519,9 +519,28 @@ pub(crate) fn default_role_reason(reason: &ibcmd_apply_check::apply_check::Reaso
         && reason.path_names().starts_with(DEFAULT_ROLES_PROPERTY_PATH)
 }
 
+/// Retained Rights content can change with an identical Role descriptor.
+/// Select the typed Role projection by registered owner, not by the suffix
+/// `.0`, which also identifies unrelated module and form bodies.
+pub(crate) fn retained_role_body_hint(source: &ConfigurationSnapshot) -> Result<bool> {
+    let names = super::check::role_body_names(&source.active, &source.staged)?;
+    let old = Rows::new(&source.active);
+    let pending = Rows::new(&source.staged);
+    for name in names {
+        if old.contains(&name)
+            && pending.contains(&name)
+            && old.complete_content(&name)? != pending.complete_content(&name)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A small source-bound hint for selecting the full Role graph and the
 /// locked user-security census. Descriptor identity changes, optional body
-/// membership and default references are distinguished from unrelated edits.
+/// membership, retained Rights body changes and default references are
+/// distinguished from unrelated edits.
 pub(crate) fn role_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
     let state = source.validate()?;
     let ActiveConfiguration::Applied(active) = state.active else {
@@ -545,6 +564,8 @@ pub(crate) fn role_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool
             .context("Role body name has no owner")?;
         if before.contains_key(owner) != after.contains_key(owner)
             || before.contains_key(body) != after.contains_key(body)
+            || (pending.contains(body)
+                && old.complete_content(body)? != pending.complete_content(body)?)
             || (pending.contains(owner)
                 && old.complete_content(owner)? != pending.complete_content(owner)?)
         {

@@ -24,7 +24,7 @@ pub(crate) use root_registry::{
     NodeRelationCensus, admit_optional_leaf_lifecycle, admit_registry_membership,
     admit_retained_leaves, default_role_reason, is_node_relation, registrationless_node_scope,
     registry_membership_candidate, retained_common_form_body_hint, retained_leaf_candidate,
-    role_lifecycle_hint, storage_neutral_property_reason,
+    retained_role_body_hint, role_lifecycle_hint, storage_neutral_property_reason,
 };
 pub use root_registry::{RootRegistryStageProjection, project_root_registry_stage};
 pub(crate) use structural::{ROLE_SECURITY_RELATIONS, RoleSecurityCensus, StructuralFacts};
