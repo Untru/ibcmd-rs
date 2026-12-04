@@ -13,7 +13,9 @@
 //! - a descriptor row that exists in `Config` and inflates to the same text
 //!   (only the compression differs);
 //! - a body row whose owner kind and suffix the source-asset registry names as
-//!   a module, a form, a template, a picture or a help page.
+//!   a module, a form, a template, a picture or a help page;
+//! - the generated root caption of a recognized predefined-item rowset,
+//!   when its schema and every item are equal.
 //!
 //! Every other change -- a descriptor whose text differs, a new object, a
 //! predefined-data, rights, interface or package body, an unknown row name --
@@ -24,6 +26,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::apply_check::predefined_root_captions_equivalent;
 use crate::metadata_model::brace::parse_row;
 use crate::metadata_model::export::names::{
     may_own_objects, own_header, owned_objects, root_kinds,
@@ -683,10 +686,10 @@ fn classify_bodies(
                 row,
                 format!("a {kind} body of role {:?}: not a module, form, template, picture or help page", route.role()),
                 // The standalone content lists ids; the importer sorts them.
-                if route.role() == SourceAssetRole::StandaloneContent {
-                    Comparator::UnorderedUuids
-                } else {
-                    Comparator::Inflated
+                match route.role() {
+                    SourceAssetRole::StandaloneContent => Comparator::UnorderedUuids,
+                    SourceAssetRole::Predefined => Comparator::Predefined(kind),
+                    _ => Comparator::Inflated,
                 },
             )),
             None => to_compare.push((
@@ -720,6 +723,8 @@ enum Comparator {
     /// The same text with its uuids blanked out, and the same uuids in any
     /// order.
     UnorderedUuids,
+    /// Only the generated caption of a supported predefined root may differ.
+    Predefined(&'static str),
 }
 
 /// Two texts equal but for the order of their uuids.
@@ -823,6 +828,10 @@ fn compare_bodies(
                 },
                 Some(Comparator::UnorderedUuids) => match (inflate_row(&staged), inflate_row(&active)) {
                     (Ok(staged), Ok(active)) => uuid_sets_equal(&staged, &active),
+                    _ => false,
+                },
+                Some(Comparator::Predefined(kind)) => match (inflate_row(&staged), inflate_row(&active)) {
+                    (Ok(staged), Ok(active)) => staged == active || predefined_root_captions_equivalent(kind, &active, &staged),
                     _ => false,
                 },
                 _ => matches!((inflate_row(&staged), inflate_row(&active)), (Ok(staged), Ok(active)) if staged == active),

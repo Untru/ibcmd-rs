@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 
-use crate::metadata_model::brace::parse_row;
+use crate::metadata_model::brace::{Brace, parse_row};
 use crate::metadata_model::objects::parts::Compat;
 use crate::metadata_model::xml::Element;
 
@@ -559,19 +559,22 @@ pub(crate) fn check_planned(
                 ));
                 continue;
             };
-            match old_rows.get(name) {
-                Some(old) if old == staged => {}
-                Some(old) if content_relation(&role_name, old, staged).is_some() => {
+            let old = old_rows.get(name);
+            if old.is_some_and(|old| old == staged) {
+                continue;
+            }
+            let relation =
+                old.and_then(|old| content_relation(&role_name, owner_kind_of(owner), old, staged));
+            match (old, relation) {
+                (_, Some(change)) => {
                     verdict.push_note(Note {
                         object: label.clone(),
                         file_name: name.clone(),
                         property: role_name.clone(),
-                        change: content_relation(&role_name, old, staged)
-                            .unwrap_or_default()
-                            .to_string(),
+                        change: change.to_string(),
                     });
                 }
-                Some(old) => verdict.push_reason(reason(
+                (Some(old), None) => verdict.push_reason(reason(
                     class,
                     RuleId::BodyContentChanged,
                     &label,
@@ -579,7 +582,7 @@ pub(crate) fn check_planned(
                     &role_name,
                     &format!("content changed ({} -> {} bytes)", old.len(), staged.len()),
                 )),
-                None => verdict.push_reason(reason(
+                (None, None) => verdict.push_reason(reason(
                     class,
                     RuleId::BodyRowAdded,
                     &label,
@@ -749,7 +752,16 @@ pub(super) fn items_relation(
 
 /// Whether two rows of a role that is compared by content differ in a way
 /// that changes no table.
-fn content_relation(role_name: &str, old: &[u8], staged: &[u8]) -> Option<&'static str> {
+fn content_relation(
+    role_name: &str,
+    owner_kind: Option<&str>,
+    old: &[u8],
+    staged: &[u8],
+) -> Option<&'static str> {
+    if role_name == "Predefined" {
+        return predefined_root_captions_equivalent(owner_kind?, old, staged)
+            .then_some("only the generated predefined root caption changed");
+    }
     if role_name != "Content" {
         return None;
     }
@@ -758,6 +770,90 @@ fn content_relation(role_name: &str, old: &[u8], staged: &[u8]) -> Option<&'stat
         return None;
     }
     items_relation(&old.1, &staged.1)
+}
+
+/// Whether the only semantic difference is the generated root caption of a
+/// supported native predefined rowset.
+pub fn predefined_root_captions_equivalent(kind: &str, old: &[u8], staged: &[u8]) -> bool {
+    match (
+        predefined_without_generated_root_caption(kind, old),
+        predefined_without_generated_root_caption(kind, staged),
+    ) {
+        (Some(old), Some(staged)) => old == staged,
+        _ => false,
+    }
+}
+
+/// The synthetic root of these two predefined-item rowsets carries a platform
+/// caption that is omitted from the source representation. Normalize only the
+/// two measured translations, leaving the schema, mappings and items intact.
+fn predefined_without_generated_root_caption(kind: &str, bytes: &[u8]) -> Option<Brace> {
+    let (tag, first_column, root_value_counts, caption_offset, en, ru) = match kind {
+        "Catalog" => ("0", 0, 4..=5, 3, "Elements", "Элементы"),
+        "ChartOfCharacteristicTypes" => ("1", 1, 6..=6, 2, "Characteristics", "Характеристики"),
+        _ => return None,
+    };
+    let mut tree = parse_row(bytes).ok()?;
+    let [tag_field, table] = tree.as_list_mut()?.as_mut_slice() else {
+        return None;
+    };
+    let [table_tag, _, rowset] = table.as_list_mut()?.as_mut_slice() else {
+        return None;
+    };
+    let [rowset_tag, count, mappings @ .., items, _, _] = rowset.as_list_mut()?.as_mut_slice()
+    else {
+        return None;
+    };
+    if tag_field.as_atom()? != tag
+        || table_tag.as_atom()? != "1"
+        || rowset_tag.as_atom()? != "2"
+        || count.as_atom()? != "7"
+        || mappings.len() != 14
+        || !mappings.chunks_exact(2).enumerate().all(|(offset, pair)| {
+            let number = |field: &Brace| field.as_atom().and_then(|v| v.parse::<usize>().ok());
+            number(&pair[0]) == Some(offset) && number(&pair[1]) == Some(first_column + offset)
+        })
+    {
+        return None;
+    }
+    let [items_tag, item_count, root] = items.as_list_mut()?.as_mut_slice() else {
+        return None;
+    };
+    let [
+        root_tag,
+        root_index,
+        value_count,
+        values @ ..,
+        has_children,
+        children,
+    ] = root.as_list_mut()?.as_mut_slice()
+    else {
+        return None;
+    };
+    if items_tag.as_atom()? != "1"
+        || item_count.as_atom()? != "1"
+        || root_tag.as_atom()? != "2"
+        || root_index.as_atom()? != "0"
+        || !root_value_counts.contains(&values.len())
+        || value_count.as_atom()?.parse::<usize>().ok()? != values.len()
+        || has_children.as_atom()? != "1"
+        || children.as_list().is_none()
+    {
+        return None;
+    }
+    let [value_type, caption] = values
+        .get_mut(caption_offset)?
+        .as_list_mut()?
+        .as_mut_slice()
+    else {
+        return None;
+    };
+    let value = caption.as_str()?;
+    if value_type.as_str()? != "S" || (value != en && value != ru) {
+        return None;
+    }
+    *caption = Brace::str(en);
+    Some(tree)
 }
 
 /// An object nobody could place, listed by its row name.
@@ -1086,6 +1182,78 @@ mod tests {
         // The same content is no change.
         rows.staged.insert(name.clone(), b"{old}".to_vec());
         assert!(!run(&inputs, &rows).needs_restructuring);
+    }
+
+    #[test]
+    fn the_generated_predefined_root_caption_does_not_change_items() {
+        use crate::metadata_model::brace::{Brace, serialize_row};
+
+        fn row(kind: &str, root_values: usize, root_caption: &str, item_caption: &str) -> Vec<u8> {
+            let (tag, first_column, caption_offset) = match kind {
+                "Catalog" => (0, 0, 3),
+                "ChartOfCharacteristicTypes" => (1, 1, 2),
+                _ => unreachable!(),
+            };
+            let text = |value| Brace::list(vec![Brace::str("S"), Brace::str(value)]);
+            let mut mapping = vec![Brace::num(2), Brace::num(7)];
+            for offset in 0..7 {
+                mapping.extend([Brace::num(offset), Brace::num(first_column + offset)]);
+            }
+            let mut container = vec![Brace::num(2), Brace::num(0), Brace::atom(root_values)];
+            let mut values = vec![Brace::num(0); root_values];
+            values[caption_offset] = text(root_caption);
+            container.extend(values);
+            container.extend([
+                Brace::num(1),
+                Brace::list(vec![Brace::num(1), text(item_caption)]),
+            ]);
+            mapping.extend([
+                Brace::list(vec![Brace::num(1), Brace::num(1), Brace::list(container)]),
+                Brace::num(0),
+                Brace::num(0),
+            ]);
+            serialize_row(&Brace::list(vec![
+                Brace::num(tag),
+                Brace::list(vec![
+                    Brace::num(1),
+                    Brace::list(vec![]),
+                    Brace::list(mapping),
+                ]),
+            ]))
+        }
+
+        let mut inputs = base_inputs();
+        let name = format!("{CATALOG}.1c");
+        stage(&mut inputs, &name);
+        let mut rows = Rows::default();
+        rows.old
+            .insert(name.clone(), row("Catalog", 5, "Элементы", "Example"));
+        rows.staged
+            .insert(name.clone(), row("Catalog", 5, "Elements", "Example"));
+        let verdict = run(&inputs, &rows);
+        assert!(!verdict.needs_restructuring, "{:?}", verdict.reasons);
+        assert_eq!(verdict.notes[0].property, "Predefined");
+
+        rows.staged
+            .insert(name, row("Catalog", 5, "Elements", "Changed item"));
+        assert!(run(&inputs, &rows).needs_restructuring);
+
+        let old = row("Catalog", 4, "Элементы", "Example");
+        let new = row("Catalog", 4, "Elements", "Example");
+        assert!(predefined_root_captions_equivalent("Catalog", &old, &new));
+
+        let old = row("ChartOfCharacteristicTypes", 6, "Характеристики", "Example");
+        let new = row(
+            "ChartOfCharacteristicTypes",
+            6,
+            "Characteristics",
+            "Example",
+        );
+        assert!(
+            content_relation("Predefined", Some("ChartOfCharacteristicTypes"), &new, &old)
+                .is_some()
+        );
+        assert!(content_relation("Predefined", Some("Catalog"), &old, &new).is_none());
     }
 
     #[test]

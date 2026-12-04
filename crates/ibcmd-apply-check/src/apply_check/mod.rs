@@ -57,7 +57,7 @@ mod s1_matrix_tests;
 #[cfg(test)]
 mod s1h_corpus_tests;
 
-pub use check::{Inputs, RowProvider, check};
+pub use check::{Inputs, RowProvider, check, predefined_root_captions_equivalent};
 pub use dbtree::check_tree_against_db;
 pub use model::{Note, ObjectChange, ObjectOp, Reason, ReasonClass, Stats, Verdict};
 pub use rule_id::RuleId;
