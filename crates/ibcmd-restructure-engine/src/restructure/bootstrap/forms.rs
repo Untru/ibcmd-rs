@@ -263,7 +263,10 @@ pub(super) mod retained {
         /// Reconstruct the complete ordinary insertion order using the same
         /// registry-order phases as first publication, followed by the exact
         /// dependency insertion sequence in the active global properties.
-        fn order_help(&self, mut values: BTreeMap<String, Entry>) -> Result<HelpProps> {
+        pub(in crate::restructure::bootstrap) fn order_help(
+            &self,
+            mut values: BTreeMap<String, Entry>,
+        ) -> Result<HelpProps> {
             let global = values
                 .remove(NIL_UUID)
                 .context("missing global HelpProps entry")?;
@@ -369,7 +372,10 @@ pub(super) mod retained {
             Ok(HelpProps { entries })
         }
 
-        fn order_presentation(&self, mut values: BTreeMap<String, Brace>) -> Result<Section> {
+        pub(in crate::restructure::bootstrap) fn order_presentation(
+            &self,
+            mut values: BTreeMap<String, Brace>,
+        ) -> Result<Section> {
             let root_members = self
                 .collections
                 .iter()
@@ -424,7 +430,9 @@ pub(super) mod retained {
         }
     }
 
-    fn entry_map(entries: Vec<Entry>) -> Result<BTreeMap<String, Entry>> {
+    pub(in crate::restructure::bootstrap) fn entry_map(
+        entries: Vec<Entry>,
+    ) -> Result<BTreeMap<String, Entry>> {
         let mut values = BTreeMap::new();
         for entry in entries {
             let mut properties = BTreeSet::new();
@@ -440,7 +448,9 @@ pub(super) mod retained {
         Ok(values)
     }
 
-    fn presentation_map(section: &Section) -> Result<BTreeMap<String, Brace>> {
+    pub(in crate::restructure::bootstrap) fn presentation_map(
+        section: &Section,
+    ) -> Result<BTreeMap<String, Brace>> {
         let mut values = BTreeMap::new();
         for (key, value) in &section.entries {
             ensure!(

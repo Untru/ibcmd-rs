@@ -190,6 +190,19 @@ pub fn edit_owned_leaf_headers(
     edit_scoped_leaf_headers(text, root, owner, changes, &BTreeSet::new())
 }
 
+/// Owned Form flags have the same exact-header contract as CommonForm.
+/// Only selected, independently verified descriptor identities may change.
+pub(crate) fn edit_owned_leaf_headers_with_flags(
+    text: &[u8],
+    root: &str,
+    owner: &str,
+    changes: &[(RootLeafAddition, RootLeafAddition)],
+    verified_flags: &BTreeSet<String>,
+) -> Result<Vec<u8>> {
+    ensure!(owner != root, "owned leaf requires a non-root owner");
+    edit_scoped_leaf_headers(text, root, owner, changes, verified_flags)
+}
+
 fn edit_scoped_leaf_headers(
     text: &[u8],
     root: &str,

@@ -163,6 +163,107 @@ pub(super) fn candidate(
         // even if there is no metadata descriptor or application Node edit.
         return Ok(true);
     }
+    // A separately stored Form is bound through its actual retained parent.
+    // Select only a hinted cohort here; the complete proof below binds the
+    // descriptor, references, registry and cache services under the SQL lock.
+    let form_parents = kinds
+        .iter()
+        .filter(|(_, kind)| {
+            ibcmd_restructure_engine::restructure::bootstrap::owned_form_owner_supported(kind)
+        })
+        .map(|(id, _)| id.clone())
+        .collect::<BTreeSet<_>>();
+    if !form_parents.is_empty() {
+        let parent_changes = changed
+            .intersection(&form_parents)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        // A root module's changed .0 cannot be an owned Form. Avoid fetching
+        // the entire physical-parent descriptor census for those common
+        // edits. Only unknown child identities or an actually edited parent
+        // can select this route.
+        let unknown = |id: &str| id != root.configuration_uuid && !kinds.contains_key(id);
+        let mut selected = changed
+            .iter()
+            .chain(&changed_form_owners)
+            .filter(|id| unknown(id))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        selected.extend(
+            staged
+                .iter()
+                .filter(|row| !active.contains_key(&row.key()))
+                .filter_map(|row| match classify_name(&row.name) {
+                    RowName::Body { owner, suffix } if suffix == form_suffix => {
+                        let id = owner.to_ascii_lowercase();
+                        unknown(&id).then_some(id)
+                    }
+                    _ => None,
+                }),
+        );
+        if has_deleted {
+            let marker = mssql::read_named_rows(
+                client,
+                database,
+                SelectedTable::ConfigSave,
+                &BTreeSet::from([configuration_rows::DELETED.to_owned()]),
+            )?;
+            if let Some(bytes) =
+                logical_stored_row("ConfigSave", &marker, configuration_rows::DELETED)?
+            {
+                for (name, _) in
+                    ibcmd_module_blob::parse_deleted_plain(&inflate_complete_row(&bytes)?)?
+                {
+                    let id = name
+                        .split_once('.')
+                        .map_or(name.as_str(), |(owner, _)| owner)
+                        .to_ascii_lowercase();
+                    if unknown(&id) {
+                        selected.insert(id);
+                    }
+                }
+            }
+        }
+        let form_parents = if selected.is_empty() {
+            parent_changes.clone()
+        } else {
+            form_parents
+        };
+        let before = if form_parents.is_empty() {
+            Vec::new()
+        } else {
+            mssql::read_named_rows(client, database, SelectedTable::Config, &form_parents)?
+        };
+        let after = if parent_changes.is_empty() {
+            Vec::new()
+        } else {
+            mssql::read_named_rows(client, database, SelectedTable::ConfigSave, &parent_changes)?
+        };
+        let mut selected_forms = BTreeSet::new();
+        for parent in form_parents {
+            let kind = kinds
+                .get(&parent)
+                .context("owned Form parent family missing")?;
+            let members = |table, physical: &[StoredRow]| -> Result<Vec<String>> {
+                let bytes = logical_stored_row(table, physical, &parent)?
+                    .context("owned Form routing parent missing")?;
+                let tree =
+                    ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(&bytes)?)?;
+                Ok(ibcmd_restructure::descriptor::owned_forms(kind, &tree)?.identities)
+            };
+            let prior = members("Config", &before)?;
+            if parent_changes.contains(&parent) {
+                let next = members("ConfigSave", &after)?;
+                if !prior.is_empty() || !next.is_empty() {
+                    return Ok(true);
+                }
+            }
+            selected_forms.extend(prior);
+        }
+        if !selected_forms.is_disjoint(&selected) {
+            return Ok(true);
+        }
+    }
     if changed.is_empty()
         && !has_new_body
         && !kinds
@@ -601,13 +702,21 @@ fn bind_with_node_relations(
     } else {
         None
     };
-    if proof.is_none() && owned.is_none() {
+    let owned_form = if proof.is_none() && owned.is_none() {
+        crate::portable::owned_forms::admit_owned_forms(source, profile, &mut check)?
+    } else {
+        None
+    };
+    let retained_owned_form_body = owned_form
+        .as_ref()
+        .is_some_and(|stage| stage.proof.retained_body_only());
+    if proof.is_none() && owned.is_none() && owned_form.is_none() {
         return Ok(None);
     }
     for state in source
         .schema_storage
         .iter()
-        .filter(|state| state.id != 0 && !retained_form_body)
+        .filter(|state| state.id != 0 && !retained_form_body && !retained_owned_form_body)
     {
         ensure!(
             state.id == 1
@@ -621,7 +730,12 @@ fn bind_with_node_relations(
         ibcmd_restructure::service_cache::DB_NAMES,
     )?
     .context("retained root leaf DBNames absent")?;
-    let registration_free = if let Some(stage) = &owned {
+    let registration_free = if let Some(stage) = &owned_form {
+        crate::portable::registrationless_node_scope(
+            source,
+            stage.proof.registration_free_node_ids.as_ref(),
+        )?
+    } else if let Some(stage) = &owned {
         // plan() and the transactional guard independently establish
         // absence of both physical configuration-registration relations.
         crate::portable::registrationless_node_scope(
@@ -693,11 +807,79 @@ fn bind_with_node_relations(
             .as_ref()
             .map(|proof| proof.source_fingerprint())
             .or_else(|| owned.as_ref().map(|plan| plan.source_fingerprint()))
+            .or_else(|| owned_form.as_ref().map(|plan| plan.source_fingerprint()))
             == Some(source.fingerprint()?),
         "retained root leaf snapshot changed"
     );
     let old_registry = logical_stored_row("Params", &source.params, REGISTRY)?
         .context("retained root leaf registry absent")?;
+    if let Some(owned_form) = owned_form {
+        let proof = owned_form.proof;
+        let physical_removed = source
+            .active
+            .iter()
+            .filter(|row| proof.removed_rows.contains(&row.name.to_ascii_lowercase()))
+            .map(|row| row.name.clone())
+            .collect::<Vec<_>>();
+        let removed_parts = physical_removed.len();
+        let removed_rows = physical_removed
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        ensure!(
+            removed_rows.len() == proof.removed_rows.len(),
+            "SQL owned Form removed physical census differs"
+        );
+        let descriptors = proof
+            .owner_descriptors
+            .union(&proof.changed_forms)
+            .cloned()
+            .chain(proof.root_footer_refresh.iter().cloned())
+            .collect();
+        let new_leaf_kinds = proof
+            .changed_forms
+            .iter()
+            .filter(|id| proof.added_rows.contains(*id))
+            .map(|id| (id.clone(), ibcmd_restructure::service_cache::FORM_KIND))
+            .collect();
+        let cache_preimages = proof
+            .caches
+            .into_iter()
+            .map(|row| {
+                let before = logical_stored_row("Params", &source.params, &row.name)?
+                    .context("owned Form cache preimage absent")?;
+                Ok((before, row))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut guard = mssql::guard_sql(source)?;
+        if retained_owned_form_body {
+            append_registration_absence_guard(&mut guard);
+        } else {
+            append_empty_scope_guard(&mut guard);
+        }
+        return Ok(Some(BoundRegistryEdit {
+            descriptors,
+            added_rows: proof.added_rows,
+            removed_rows,
+            removed_parts,
+            palette_version_changed: false,
+            role_lifecycle: false,
+            resource_lifecycle: !retained_owned_form_body,
+            role_default_root: None,
+            optional_leaf_bodies: proof
+                .new_bodies
+                .union(&proof.changed_bodies)
+                .cloned()
+                .collect(),
+            new_leaf_kinds,
+            registry: proof.registry,
+            old_registry,
+            cache_preimages,
+            header_changes: proof.changed_forms.len(),
+            guard,
+        }));
+    }
     if let Some(owned) = owned {
         let proof = owned.proof;
         let physical_removed = source
@@ -2986,6 +3168,384 @@ mod tests {
     #[test]
     fn physical_owned_template_membership_binds_sql_and_portable_service_effects() {
         exercise_physical_owned_template_membership(false);
+    }
+
+    fn owned_form_stage(profile: BootstrapProfile, state: usize) -> BTreeMap<String, Vec<u8>> {
+        use ibcmd_metadata_model::metadata_model::root;
+        let (runtime, dialect, empty) = match profile {
+            BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        };
+        let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let scaffold = fixtures.join("file-infobase").join(empty);
+        let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
+        let anchor = PathBuf::from("owned-form-lifecycle");
+        let config = fs::read_to_string(scaffold.join("Configuration.xml"))
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<Catalog>CovTemplate</Catalog><Document>CovTemplate</Document></ChildObjects>",
+            );
+        let mut files = vec![
+            (
+                anchor.join("Configuration.xml"),
+                Arc::new(config.as_bytes().to_vec()),
+            ),
+            (
+                anchor.join("Languages/Русский.xml"),
+                Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+            ),
+        ];
+        let facts = root::configuration_facts(config.as_bytes()).unwrap();
+        let mut packed = BTreeMap::from([
+            ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
+            (
+                "version".into(),
+                deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            ),
+        ]);
+        let donor = fs::read_to_string(
+            public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
+        )
+        .unwrap();
+        for (i, (folder, family)) in [("Catalogs", "Catalog"), ("Documents", "Document")]
+            .into_iter()
+            .enumerate()
+        {
+            let path = format!("{folder}/CovTemplate.xml");
+            let mut owner = fs::read_to_string(public.join(&path)).unwrap();
+            if state != 0 {
+                let id =
+                    uuid::Uuid::from_u128(0x817a_f100_0000_4000_8000_0000_0000_0000 + i as u128)
+                        .to_string();
+                let name = "OwnedForm";
+                let default = if state == 2 {
+                    "DefaultChoiceForm"
+                } else {
+                    "DefaultObjectForm"
+                };
+                owner = owner
+                    .replace(
+                        "<ChildObjects/>",
+                        &format!("<ChildObjects><Form>{name}</Form></ChildObjects>"),
+                    )
+                    .replace(
+                        &format!("<{default}/>"),
+                        &format!("<{default}>{family}.CovTemplate.Form.{name}</{default}>"),
+                    );
+                let mut xml = donor
+                    .replace("0bea80ba-0214-5714-8e41-451e8bbd69ea", &id)
+                    .replace("CovOwnedScalarButtonCheck_true", name);
+                if state == 2 {
+                    xml = xml
+                        .replace(
+                            "<IncludeHelpInContents>false",
+                            "<IncludeHelpInContents>true",
+                        )
+                        .replace(
+                            "<v8:content>DeepForm</v8:content>",
+                            "<v8:content>Edited</v8:content>",
+                        );
+                }
+                files.push((
+                    anchor.join(format!("{folder}/CovTemplate/Forms/{name}.xml")),
+                    Arc::new(xml.into_bytes()),
+                ));
+                if state != 4 {
+                    let body = format!(
+                        r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}"/>"#
+                    );
+                    let module = (state == 3).then_some(
+                        b"\xef\xbb\xbfProcedure OwnedFormChange()\r\nEndProcedure\r\n".as_slice(),
+                    );
+                    let body = ibcmd_metadata_blob::pack_form_body_blob_from_form_xml_base_free(
+                        body.as_bytes(),
+                        module,
+                        None,
+                    )
+                    .unwrap()
+                    .blob;
+                    packed.insert(format!("{id}.0"), body);
+                }
+            }
+            files.push((anchor.join(path), Arc::new(owner.into_bytes())));
+        }
+        let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+        for entry in compiler.index.objects.values() {
+            let xml = &files
+                .iter()
+                .find(|(path, _)| path == &entry.path)
+                .unwrap()
+                .1;
+            packed.insert(
+                entry.uuid.clone(),
+                deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap())
+                    .unwrap(),
+            );
+        }
+        let names = packed.keys().cloned().collect::<Vec<_>>();
+        packed.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || {
+                uuid::Uuid::new_v4().to_string()
+            }))
+            .unwrap(),
+        );
+        packed
+    }
+
+    #[test]
+    fn owned_managed_form_binds_sql_and_portable_service_effects() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        use ibcmd_restructure::service_cache::{DB_NAMES, rows::SYNONYMS};
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (from, to) in [(0, 1), (1, 0), (1, 2), (2, 1), (1, 3), (3, 1), (1, 4)] {
+                let a = owned_form_stage(profile, from);
+                let b = owned_form_stage(profile, to);
+                let expectation = first_packed(
+                    profile,
+                    if to == 4 {
+                        owned_form_stage(profile, 1)
+                    } else {
+                        b.clone()
+                    },
+                );
+                let (mut source, added, removed) = transition_packed(profile, a, b);
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|row| row.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|row| names.contains(row.name.as_str()))
+                    .map(|row| {
+                        let m = meta(row);
+                        (m.key(), m)
+                    })
+                    .collect::<HashMap<_, _>>();
+                assert!(
+                    candidate(&SelectedSnapshot(&source), "synthetic", &staged, &active).unwrap(),
+                    "{profile:?}/{from}->{to} SQL route hint"
+                );
+                let proof = bind(&source, profile, &staged, &active)
+                    .unwrap_or_else(|err| panic!("{profile:?}/{from}->{to} SQL bind {err:#}"))
+                    .expect("owned Form SQL proof");
+                assert_eq!(proof.added_rows, added);
+                assert_eq!(
+                    proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
+                    removed
+                );
+                let edits = proof.cache_rows_for_epoch(&source.params).unwrap();
+                for name in [REGISTRY, HELP_PROPS, SYNONYMS] {
+                    let output = if name == REGISTRY {
+                        proof.registry_for_epoch(&source.params).unwrap().bytes
+                    } else {
+                        edits
+                            .iter()
+                            .find(|row| row.name == name)
+                            .map(|r| r.bytes.clone())
+                            .unwrap_or_else(|| {
+                                logical_stored_row("Params", &source.params, name)
+                                    .unwrap()
+                                    .unwrap()
+                            })
+                    };
+                    assert_eq!(
+                        inflate_complete_row(&output).unwrap(),
+                        inflate_complete_row(
+                            &logical_stored_row("Params", &expectation.params, name)
+                                .unwrap()
+                                .unwrap()
+                        )
+                        .unwrap(),
+                        "{profile:?}/{from}->{to}/{name}"
+                    );
+                }
+                for name in [HELP_PROPS, SYNONYMS] {
+                    let mut drift = source.params.clone();
+                    drift
+                        .iter_mut()
+                        .find(|row| row.name.eq_ignore_ascii_case(name))
+                        .unwrap()
+                        .bytes[0] ^= 1;
+                    assert!(proof.cache_rows_for_epoch(&drift).is_err());
+                }
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic owned managed Form facts".to_owned();
+                let context =
+                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                let facts = StructuralFacts::verified(
+                    &source,
+                    binding,
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context = context
+                    .with_structural_facts(&source, facts)
+                    .unwrap()
+                    .with_configuration_registration_absent(true);
+                let applied = plan_change(&source, &context, &stamp)
+                    .unwrap_or_else(|err| panic!("{profile:?}/{from}->{to} portable {err:#}"));
+                assert!(applied.output().staged.is_empty() && applied.created_tables().is_empty());
+                assert_eq!(applied.output().schema_storage, source.schema_storage);
+                assert_eq!(applied.output().published_schema, source.published_schema);
+                assert_eq!(
+                    logical_stored_row("Params", &applied.output().params, DB_NAMES).unwrap(),
+                    logical_stored_row("Params", &source.params, DB_NAMES).unwrap()
+                );
+                for name in [REGISTRY, HELP_PROPS, SYNONYMS] {
+                    assert_eq!(
+                        inflate_complete_row(
+                            &logical_stored_row("Params", &applied.output().params, name)
+                                .unwrap()
+                                .unwrap()
+                        )
+                        .unwrap(),
+                        inflate_complete_row(
+                            &logical_stored_row("Params", &expectation.params, name)
+                                .unwrap()
+                                .unwrap()
+                        )
+                        .unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_managed_form_refuses_unrelated_or_stale_exact_preimages() {
+        use ibcmd_restructure::{
+            brace::{Brace, parse_row_strict, serialize_row},
+            service_cache::rows::SYNONYMS,
+        };
+        use ibcmd_restructure_engine::restructure::{
+            bootstrap::{ExistingOwnedFormsInput, project_existing_owned_forms},
+            caches::{
+                help_props::HelpProps,
+                slots::{RecordMap, owner_record},
+                synonyms::Synonyms,
+            },
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = owned_form_stage(profile, 1);
+            let after = owned_form_stage(profile, 2);
+            let source = first_packed(profile, before.clone());
+            let service = |name| {
+                logical_stored_row("Params", &source.params, name)
+                    .unwrap()
+                    .unwrap()
+            };
+            let registry = service(REGISTRY);
+            let help = service(HELP_PROPS);
+            let synonyms = service(SYNONYMS);
+            let project = |next: &BTreeMap<String, Vec<u8>>,
+                           registry: &[u8],
+                           help: &[u8],
+                           synonyms: &[u8]| {
+                project_existing_owned_forms(&ExistingOwnedFormsInput {
+                    before: &before,
+                    effective: next,
+                    registry,
+                    help_props: help,
+                    synonyms,
+                    profile,
+                })
+            };
+            assert!(project(&after, &registry, &help, &synonyms).is_ok());
+            let id = uuid::Uuid::from_u128(0x817a_f100_0000_4000_8000_0000_0000_0000).to_string();
+            let other =
+                uuid::Uuid::from_u128(0x817a_f100_0000_4000_8000_0000_0000_0001).to_string();
+            let mut corrupt = after.clone();
+            corrupt.insert(format!("{id}.0"), vec![0xff]);
+            assert!(project(&corrupt, &registry, &help, &synonyms).is_err());
+            let stale = String::from_utf8(inflate_complete_row(&registry).unwrap())
+                .unwrap()
+                .replacen("OwnedForm", "StaleName", 1);
+            assert!(
+                project(
+                    &after,
+                    &deflate(stale.as_bytes()).unwrap(),
+                    &help,
+                    &synonyms
+                )
+                .is_err()
+            );
+            let mut properties = HelpProps::parse(&inflate_complete_row(&help).unwrap()).unwrap();
+            properties.entries.retain(|entry| entry.key != id);
+            assert!(
+                project(
+                    &after,
+                    &registry,
+                    &deflate(&properties.render()).unwrap(),
+                    &synonyms
+                )
+                .is_err()
+            );
+            let mut presentations =
+                Synonyms::parse(&inflate_complete_row(&synonyms).unwrap()).unwrap();
+            presentations.sections[0].entries.push((
+                id.clone(),
+                Synonyms::value(&[("ru".into(), "Unexpected".into())]),
+            ));
+            assert!(
+                project(
+                    &after,
+                    &registry,
+                    &help,
+                    &deflate(&presentations.render()).unwrap()
+                )
+                .is_err()
+            );
+            let config = parse_root_plain(&inflate_complete_row(&after["root"]).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let root = crate::metadata_model::root::export::configuration_service_facts(
+                &parse_row_strict(&inflate_complete_row(&after[&config]).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let owner = &root
+                .children
+                .iter()
+                .find(|(kind, _)| kind == "Catalog")
+                .unwrap()
+                .1[0];
+            for (property, value) in [
+                ("CodeLength", Brace::num(7)),
+                ("DefaultChoiceForm", Brace::atom(other.clone())),
+            ] {
+                let mut changed = after.clone();
+                let mut tree =
+                    parse_row_strict(&inflate_complete_row(&changed[owner]).unwrap()).unwrap();
+                let (_, tag) = owner_record(&tree).unwrap();
+                let slot = RecordMap::new("Catalog", tag).unwrap().names[property];
+                tree.as_list_mut().unwrap()[1].as_list_mut().unwrap()[slot] = value;
+                changed.insert(owner.clone(), deflate(&serialize_row(&tree)).unwrap());
+                assert!(
+                    project(&changed, &registry, &help, &synonyms).is_err(),
+                    "{profile:?}/{property}"
+                );
+            }
+        }
     }
 
     #[test]

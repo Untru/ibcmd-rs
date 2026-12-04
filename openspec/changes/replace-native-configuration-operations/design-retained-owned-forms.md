@@ -1,0 +1,31 @@
+# Retained-owner managed Form lifecycle (#817)
+
+Extend the existing ordinary configuration-operation contract without
+restarting the initial schema planner. A separately stored Form belongs to
+one exact retained metadata owner and declaring collection class. The
+closed descriptor graph is authoritative for this binding, not a filename,
+the object's display name, or the apparent type of its body.
+
+For the measured managed layouts, membership, complete managed-bundle
+presence/replacement, descriptor properties and owner default/auxiliary-form
+references are a single service transition. Compare the old and effective
+owner descriptor ASTs, admitting only the declared Form collection and
+schema-owned form-reference slots. Reject any accompanying physical schema,
+unbound or cross-owner reference, ordinary binary body, or unknown asset
+change unless that independent capability has its own composition proof.
+
+Re-use the initial form facts and reference-priority model, ordered
+direct-member registry transition, and existing retained form cache ordering.
+Bind active selected registry headers/class/parent and complete HelpProps and
+Synonyms preimages to the exact old descriptor facts. Compute only selected
+Form role and presentation changes, preserving untouched cache bytes and
+physical application relations. Native oracle controls determine whether an
+absent body is a real supported state; lack of a measured state is a refusal,
+not synthesis of a replacement form.
+
+Apply uses the existing locked ordinary publication transition. File and SQL
+plans must bind complete physical/staged/deleted row censuses, DBNames and
+application table preservation; no platform process is called by the own
+runtime. Initial verification covers compact Catalog and Document controls
+on 8.3.27.2214 and 8.5.1.1529, extending to other schema-owned classes only
+where the same exact validation and independent evidence hold.

@@ -1,0 +1,607 @@
+//! Exact retained-parent managed Form publication. The owner descriptor graph,
+//! complete raw body census, registry and both service cache preimages agree.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+use ibcmd_metadata_model::metadata_model::{
+    common::{FormServiceFacts, owned_form_service_facts_for},
+    root::export::{
+        UnsignedConfigurationFooter, configuration_descriptor_footer, unsigned_configuration_footer,
+    },
+};
+use ibcmd_restructure::{
+    brace::{Brace, parse_row_strict},
+    configuration_service::{ConfigurationVersions, inflate_complete_row},
+    descriptor::{
+        Coll, OwnedFormEnvelope, layout, owned_forms, owner_collections,
+        validate_complete_member_collections,
+    },
+    service_cache::{
+        CATALOG_KIND, DOCUMENT_KIND, FORM_KIND, OWNED_FORM_REFERENCES, OwnedFormRole,
+        configuration_rows, rows,
+    },
+};
+
+use super::{
+    BootstrapProfile, ServiceRow,
+    closed_descriptors::Graph,
+    existing_owned_templates::{direct_members, validate_owned_registry_leaf},
+    existing_root_registry::{owner_absent, owner_census, same_row, versions},
+    forms::retained::{CommonFormCacheGraph, entry_map, presentation_map},
+};
+use crate::{
+    restructure::{
+        caches::{
+            facts::ObjectFacts,
+            help_props::HelpProps,
+            slots::{RecordMap, owner_record},
+            synonyms::{EXTENDED_PRESENTATION_PROPERTY, PROPERTY_SECTIONS, Synonyms},
+        },
+        names::deflate,
+    },
+    si::{self, RootLeafAddition, RootMember},
+};
+
+pub struct ExistingOwnedFormsInput<'a> {
+    pub before: &'a BTreeMap<String, Vec<u8>>,
+    pub effective: &'a BTreeMap<String, Vec<u8>>,
+    pub registry: &'a [u8],
+    pub help_props: &'a [u8],
+    pub synonyms: &'a [u8],
+    pub profile: BootstrapProfile,
+}
+
+#[derive(Debug)]
+pub struct ExistingOwnedFormsProjection {
+    pub registry: ServiceRow,
+    pub caches: Vec<ServiceRow>,
+    pub owner_descriptors: BTreeSet<String>,
+    pub changed_forms: BTreeSet<String>,
+    pub added_rows: BTreeSet<String>,
+    pub removed_rows: BTreeSet<String>,
+    pub new_bodies: BTreeSet<String>,
+    pub changed_bodies: BTreeSet<String>,
+    /// Only the measured unsigned Configuration descriptor stamp may move.
+    pub root_footer_refresh: Option<String>,
+    pub registration_free_node_ids: Option<BTreeSet<String>>,
+}
+
+fn exact_footer_refresh(old: &Brace, new: &Brace) -> bool {
+    let (Some((before, prior)), Some((after, next))) = (
+        configuration_descriptor_footer(old),
+        configuration_descriptor_footer(new),
+    ) else {
+        return false;
+    };
+    before == after
+        && prior != next
+        && unsigned_configuration_footer(prior).is_some()
+        && unsigned_configuration_footer(next) == Some(UnsignedConfigurationFooter::Stamped)
+}
+
+/// Cheap routing-only test of the same exact root descriptor stamp rule.
+/// Selection is still followed by the complete source/registry proof.
+pub fn owned_form_root_footer_refresh(old: &[u8], new: &[u8]) -> Result<bool> {
+    Ok(exact_footer_refresh(
+        &parse_row_strict(&inflate_complete_row(old)?)?,
+        &parse_row_strict(&inflate_complete_row(new)?)?,
+    ))
+}
+
+impl ExistingOwnedFormsProjection {
+    pub fn retained_body_only(&self) -> bool {
+        self.owner_descriptors.is_empty()
+            && self.changed_forms.is_empty()
+            && self.added_rows.is_empty()
+            && self.removed_rows.is_empty()
+            && !self.changed_bodies.is_empty()
+    }
+}
+
+/// Measured native layouts. The collection class is always derived from the
+/// actual schema and raw parent, not the display family name of a Form.
+pub fn owned_form_owner_supported(kind: &str) -> bool {
+    matches!(kind, CATALOG_KIND | DOCUMENT_KIND)
+        && layout(kind).is_some_and(|schema| {
+            schema
+                .collections
+                .iter()
+                .any(|(_, collection)| matches!(collection, Coll::Forms))
+        })
+}
+
+pub fn owned_form_body_suffix() -> Result<&'static str> {
+    SourceAssetRegistry
+        .route(FORM_KIND, SourceAssetRole::FormModule)
+        .context("owned Form bundle route missing")?
+        .suffix()
+        .strip_prefix('.')
+        .context("owned Form bundle route has no physical suffix")
+}
+
+type Stored<'a> = BTreeMap<String, &'a Vec<u8>>;
+
+fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
+    for tree in [before, after] {
+        validate_complete_member_collections(kind, tree)?;
+    }
+    let (old, old_tag) = owner_record(before)?;
+    let (new, new_tag) = owner_record(after)?;
+    ensure!(
+        old_tag == new_tag && old.len() == new.len(),
+        "owned Form transition changed the owner layout"
+    );
+    let schema = RecordMap::new(kind, old_tag)?;
+    let refs = OWNED_FORM_REFERENCES
+        .iter()
+        .filter_map(|(property, _)| schema.names.get(property))
+        .copied()
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        old.iter()
+            .zip(new)
+            .enumerate()
+            .all(|(slot, (a, b))| refs.contains(&slot) || a == b),
+        "owned Form transition changes an unrelated owner property"
+    );
+    let ordinary = |tree: &Brace| -> Result<Vec<(&'static str, Vec<Brace>)>> {
+        Ok(owner_collections(kind, tree)?
+            .into_iter()
+            .filter(|(_, collection, _)| !matches!(collection, Coll::Forms))
+            .map(|(class, _, values)| (class, values.to_vec()))
+            .collect())
+    };
+    ensure!(
+        ordinary(before)? == ordinary(after)?,
+        "owned Form transition changes an unrelated member collection"
+    );
+    Ok(())
+}
+
+/// Source-overlay routing only: identify a named owner form reference change
+/// in two complete typed descriptor records. Publication still proves the
+/// whole owner, membership, body and service preimages independently.
+pub fn owned_form_reference_changed(kind: &str, before: &Brace, after: &Brace) -> Result<bool> {
+    let (old, old_tag) = owner_record(before)?;
+    let (new, new_tag) = owner_record(after)?;
+    if old_tag != new_tag || old.len() != new.len() {
+        return Ok(false);
+    }
+    let schema = RecordMap::new(kind, old_tag)?;
+    Ok(OWNED_FORM_REFERENCES
+        .iter()
+        .filter_map(|(property, _)| schema.names.get(property))
+        .any(|slot| old.get(*slot) != new.get(*slot)))
+}
+
+struct Leaf {
+    header: RootLeafAddition,
+    facts: FormServiceFacts,
+    physical: BTreeSet<String>,
+}
+
+fn verify_leaf(
+    graph: &Graph,
+    stored: &Stored<'_>,
+    versions: &ConfigurationVersions,
+    owner: &str,
+    class: &str,
+    id: &str,
+) -> Result<Leaf> {
+    let binding = graph
+        .owned_descriptors
+        .iter()
+        .find(|object| object.id == id)
+        .context("owned Form is absent from closed descriptor graph")?;
+    ensure!(
+        binding.kind == FORM_KIND && binding.owner == owner && binding.class == class,
+        "owned Form does not bind its exact declaring parent/class"
+    );
+    ensure!(
+        !graph.secondary_ids.contains(id),
+        "owned Form aliases a hidden descriptor identity"
+    );
+    let tree = graph.exact_descriptor(stored, FORM_KIND, id)?;
+    let mut facts =
+        owned_form_service_facts_for(&tree, &graph.export, OwnedFormEnvelope::Versioned)?;
+    ensure!(
+        facts.header.uuid.eq_ignore_ascii_case(id) && facts.is_managed,
+        "owned Form requires its complete managed descriptor"
+    );
+    facts.header.uuid = id.to_owned();
+    let suffix = owned_form_body_suffix()?;
+    let body = format!("{id}.{suffix}");
+    let physical = owner_census(stored, id);
+    ensure!(
+        physical.contains(id)
+            && physical == owner_census(&versions.entries, id)
+            && physical.iter().all(|name| name == id || name == &body),
+        "owned Form physical/version census differs or has an unmeasured auxiliary asset"
+    );
+    if let Some(bytes) = stored.get(&body) {
+        super::forms::validate_body(bytes, &graph.export)
+            .context("owned Form managed bundle is not complete")?;
+    }
+    Ok(Leaf {
+        header: RootLeafAddition {
+            member: RootMember {
+                uuid: id.to_owned(),
+                class: class.to_owned(),
+            },
+            name: facts.header.name.clone(),
+            synonyms: super::escaped_synonyms(facts.header.synonym.clone()),
+            flags: (u8::from(facts.include_help_in_contents), 0),
+        },
+        facts,
+        physical,
+    })
+}
+
+fn roles(
+    facts: &ObjectFacts,
+    leaves: &BTreeMap<String, Leaf>,
+) -> Result<BTreeMap<String, OwnedFormRole>> {
+    let properties = facts.names().collect::<BTreeSet<_>>();
+    let mut roles = BTreeMap::new();
+    for (property, role) in OWNED_FORM_REFERENCES {
+        if properties.contains(property)
+            && let Some(id) = super::owned_forms::referenced_role(facts, property)?
+        {
+            ensure!(
+                leaves.contains_key(id),
+                "owner form reference is outside its declared Form collection"
+            );
+            roles.entry(id.to_owned()).or_insert(*role);
+        }
+    }
+    Ok(roles)
+}
+
+#[derive(Clone)]
+struct FormCacheFacts {
+    role: Option<OwnedFormRole>,
+    facts: FormServiceFacts,
+}
+
+fn cache_values(
+    leaves: &BTreeMap<String, Leaf>,
+    roles: &BTreeMap<String, OwnedFormRole>,
+) -> BTreeMap<String, FormCacheFacts> {
+    leaves
+        .iter()
+        .map(|(id, leaf)| {
+            (
+                id.clone(),
+                FormCacheFacts {
+                    role: roles.get(id).copied(),
+                    facts: leaf.facts.clone(),
+                },
+            )
+        })
+        .collect()
+}
+
+fn project_caches(
+    input: &ExistingOwnedFormsInput<'_>,
+    old_graph: &Graph,
+    new_graph: &Graph,
+    old_registry: &[u8],
+    new_registry: &[u8],
+    old: &BTreeMap<String, FormCacheFacts>,
+    new: &BTreeMap<String, FormCacheFacts>,
+) -> Result<Vec<ServiceRow>> {
+    let before_order = CommonFormCacheGraph::bind(old_graph, old_registry)?;
+    let after_order = CommonFormCacheGraph::bind(new_graph, new_registry)?;
+    let selected = old
+        .keys()
+        .chain(new.keys())
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let old_help = HelpProps::parse(&inflate_complete_row(input.help_props)?)?;
+    let original = entry_map(old_help.entries.clone())?;
+    let mut values = original.clone();
+    for id in &selected {
+        let entry = |forms: &BTreeMap<String, FormCacheFacts>| {
+            forms
+                .get(id)
+                .and_then(|form| form.role)
+                .map(|role| HelpProps::owned_form_entry(id, role))
+        };
+        ensure!(
+            values.remove(id) == entry(old),
+            "active owned Form HelpProps role differs from its declaring owner's references"
+        );
+        if let Some(entry) = entry(new) {
+            ensure!(
+                values.insert(id.clone(), entry).is_none(),
+                "duplicate effective owned Form role"
+            );
+        }
+    }
+    let help = if values == original {
+        input.help_props.to_vec()
+    } else {
+        ensure!(
+            before_order.order_help(original)? == old_help,
+            "active HelpProps ordering differs from source-bound native phases"
+        );
+        deflate(&after_order.order_help(values)?.render())?
+    };
+    let plain = inflate_complete_row(input.synonyms)?;
+    parse_row_strict(&plain)?;
+    let prior = Synonyms::parse(&plain)?;
+    ensure!(
+        prior.sections.len() == PROPERTY_SECTIONS.len(),
+        "unexpected presentation section census"
+    );
+    let mut synonyms = prior.clone();
+    for &(property, index) in PROPERTY_SECTIONS {
+        let section = prior
+            .sections
+            .get(index)
+            .context("missing owned Form presentation section")?;
+        let original = presentation_map(section)?;
+        let mut values = original.clone();
+        for id in &selected {
+            let presentation = |forms: &BTreeMap<String, FormCacheFacts>| {
+                forms
+                    .get(id)
+                    .filter(|form| {
+                        property == EXTENDED_PRESENTATION_PROPERTY
+                            && !form.facts.extended_presentation.is_empty()
+                    })
+                    .map(|form| Synonyms::value(&form.facts.extended_presentation))
+            };
+            ensure!(
+                values.remove(id) == presentation(old),
+                "active owned Form presentation differs from descriptor"
+            );
+            if let Some(value) = presentation(new) {
+                ensure!(
+                    values.insert(id.clone(), value).is_none(),
+                    "duplicate effective owned Form presentation"
+                );
+            }
+        }
+        if values != original {
+            ensure!(
+                before_order.order_presentation(original)? == *section,
+                "active presentation ordering differs from native phases"
+            );
+            synonyms.sections[index] = after_order.order_presentation(values)?;
+        }
+    }
+    Ok(vec![
+        ServiceRow {
+            name: rows::HELP_PROPS.to_owned(),
+            bytes: help,
+        },
+        ServiceRow {
+            name: rows::SYNONYMS.to_owned(),
+            bytes: if synonyms == prior {
+                input.synonyms.to_vec()
+            } else {
+                deflate(&synonyms.render())?
+            },
+        },
+    ])
+}
+
+pub fn project_existing_owned_forms(
+    input: &ExistingOwnedFormsInput<'_>,
+) -> Result<ExistingOwnedFormsProjection> {
+    let old_graph = Graph::bind(input.before, input.profile)?;
+    let new_graph = Graph::bind(input.effective, input.profile)?;
+    let root_footer_refresh = exact_footer_refresh(&old_graph.root, &new_graph.root);
+    ensure!(
+        old_graph.root == new_graph.root || root_footer_refresh,
+        "owned Form transition changes Configuration"
+    );
+    let old = super::normalized("active owned Form", input.before)?;
+    let new = super::normalized("effective owned Form", input.effective)?;
+    let old_versions = versions(&old)?;
+    let new_versions = versions(&new)?;
+    let mut changed = BTreeSet::new();
+    for name in old
+        .keys()
+        .chain(new.keys().filter(|name| !old.contains_key(*name)))
+    {
+        if ![configuration_rows::VERSIONS, configuration_rows::DELETED].contains(&name.as_str())
+            && !same_row(old.get(name), new.get(name))?
+        {
+            changed.insert(name.clone());
+        }
+    }
+    let original_registry = inflate_complete_row(input.registry)?;
+    let mut registry = original_registry.clone();
+    let mut proof = ExistingOwnedFormsProjection {
+        registry: ServiceRow {
+            name: rows::REGISTRY.to_owned(),
+            bytes: Vec::new(),
+        },
+        caches: Vec::new(),
+        owner_descriptors: BTreeSet::new(),
+        changed_forms: BTreeSet::new(),
+        added_rows: BTreeSet::new(),
+        removed_rows: BTreeSet::new(),
+        new_bodies: BTreeSet::new(),
+        changed_bodies: BTreeSet::new(),
+        root_footer_refresh: root_footer_refresh.then(|| old_graph.facts.uuid.clone()),
+        registration_free_node_ids: super::exchange_plans::registration_free_nodes(
+            &old_graph, &old,
+        )?,
+    };
+    if let Some(root) = &proof.root_footer_refresh {
+        ensure!(
+            changed.remove(root),
+            "owned Form root footer changed without its descriptor row"
+        );
+    }
+    let mut old_cache = BTreeMap::new();
+    let mut new_cache = BTreeMap::new();
+    for (kind, ids) in old_graph
+        .facts
+        .children
+        .iter()
+        .filter(|(kind, _)| owned_form_owner_supported(kind))
+    {
+        for owner in ids {
+            let old_tree = parse_row_strict(&inflate_complete_row(
+                old.get(owner).context("retained Form owner missing")?,
+            )?)?;
+            let new_tree = parse_row_strict(&inflate_complete_row(
+                new.get(owner)
+                    .context("effective retained Form owner missing")?,
+            )?)?;
+            let old_forms = owned_forms(kind, &old_tree)?;
+            let new_forms = owned_forms(kind, &new_tree)?;
+            ensure!(
+                old_forms.class == new_forms.class,
+                "owned Form declaring class changed"
+            );
+            let ids = old_forms
+                .identities
+                .iter()
+                .chain(&new_forms.identities)
+                .cloned()
+                .collect::<BTreeSet<_>>();
+            if !changed.iter().any(|name| {
+                name == owner
+                    || ids.contains(name.split_once('.').map_or(name.as_str(), |(id, _)| id))
+            }) {
+                continue;
+            }
+            ensure!(
+                !ids.is_empty(),
+                "Form owner selection has no declared managed forms"
+            );
+            ensure!(
+                old_graph.exact_descriptor(&old, kind, owner)? == old_tree
+                    && new_graph.exact_descriptor(&new, kind, owner)? == new_tree,
+                "owned Form owner descriptor roundtrip differs"
+            );
+            owner_delta(kind, &old_tree, &new_tree)?;
+            if changed.remove(owner) {
+                proof.owner_descriptors.insert(owner.clone());
+            }
+            let prior = old_forms
+                .identities
+                .iter()
+                .map(|id| {
+                    Ok((
+                        id.clone(),
+                        verify_leaf(&old_graph, &old, &old_versions, owner, old_forms.class, id)?,
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let next = new_forms
+                .identities
+                .iter()
+                .map(|id| {
+                    Ok((
+                        id.clone(),
+                        verify_leaf(&new_graph, &new, &new_versions, owner, new_forms.class, id)?,
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let old_roles = roles(&ObjectFacts::parse(kind, &old_tree)?, &prior)?;
+            let new_roles = roles(&ObjectFacts::parse(kind, &new_tree)?, &next)?;
+            old_cache.extend(cache_values(&prior, &old_roles));
+            new_cache.extend(cache_values(&next, &new_roles));
+            let mut additions = Vec::new();
+            let mut headers = Vec::new();
+            let mut changed_flags = BTreeSet::new();
+            for id in ids {
+                ensure!(
+                    !old_graph.secondary_ids.contains(&id)
+                        && !new_graph.secondary_ids.contains(&id),
+                    "owned Form aliases a hidden identity"
+                );
+                let before = prior.get(&id);
+                let after = next.get(&id);
+                if let Some(leaf) = before {
+                    validate_owned_registry_leaf(&registry, owner, &leaf.header)?;
+                } else {
+                    owner_absent(&old, &old_versions, &id)?;
+                }
+                if after.is_none() {
+                    owner_absent(&new, &new_versions, &id)?;
+                }
+                let empty = BTreeSet::new();
+                let old_names = before.map_or(&empty, |leaf| &leaf.physical);
+                let new_names = after.map_or(&empty, |leaf| &leaf.physical);
+                proof
+                    .added_rows
+                    .extend(new_names.difference(old_names).cloned());
+                proof
+                    .removed_rows
+                    .extend(old_names.difference(new_names).cloned());
+                let body = format!("{id}.{}", owned_form_body_suffix()?);
+                if !old_names.contains(&body) && new_names.contains(&body) {
+                    proof.new_bodies.insert(body);
+                } else if old_names.contains(&body)
+                    && new_names.contains(&body)
+                    && changed.contains(&body)
+                {
+                    proof.changed_bodies.insert(body);
+                }
+                if changed.remove(&id) {
+                    proof.changed_forms.insert(id.clone());
+                }
+                for row in old_names.union(new_names) {
+                    changed.remove(row);
+                }
+                match (before, after) {
+                    (None, Some(leaf)) => additions.push(leaf.header.clone()),
+                    (Some(a), Some(b)) if a.header != b.header => {
+                        if a.header.flags != b.header.flags {
+                            changed_flags.insert(id.clone());
+                        }
+                        headers.push((a.header.clone(), b.header.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            registry = si::edit_owned_leaf_headers_with_flags(
+                &registry,
+                &old_graph.facts.uuid,
+                owner,
+                &headers,
+                &changed_flags,
+            )?;
+            registry = si::transition_owned_leaves(
+                &registry,
+                &old_graph.facts.uuid,
+                owner,
+                &direct_members(owner, kind, &old_tree)?,
+                &direct_members(owner, kind, &new_tree)?,
+                &additions,
+            )?;
+        }
+    }
+    ensure!(
+        changed.is_empty(),
+        "unrelated stored rows changed in owned Form transition: {changed:?}"
+    );
+    ensure!(
+        !old_cache.is_empty() || !new_cache.is_empty(),
+        "no owned Form transition selected"
+    );
+    proof.caches = project_caches(
+        input,
+        &old_graph,
+        &new_graph,
+        &original_registry,
+        &registry,
+        &old_cache,
+        &new_cache,
+    )?;
+    proof.registry.bytes = if registry == original_registry {
+        input.registry.to_vec()
+    } else {
+        deflate(&registry)?
+    };
+    Ok(proof)
+}

@@ -275,6 +275,54 @@ pub(super) fn version_entries(map: &VersionsRow) -> Result<BTreeMap<String, uuid
     Ok(entries)
 }
 
+/// Native ordinary CF conversion can first list the retained embedded root
+/// and version services with nil identities, without staging those physical
+/// rows. They already exist in CONFIG; do not let the semantic descriptor
+/// checker treat their first manifest spelling as an added application file.
+/// All nonnil, staged, missing or otherwise unproved service changes retain
+/// the original checker treatment. The stage's actual physical census is
+/// independently bound by the publication planner.
+fn bind_retained_cf_service_versions(
+    old: &Rows<'_>,
+    pending: &Rows<'_>,
+    old_versions: &mut BTreeMap<String, String>,
+    new_versions: &BTreeMap<String, String>,
+) -> Result<()> {
+    use ibcmd_restructure::{
+        brace::NIL_UUID,
+        configuration_service::{parse_root_plain, parse_version_plain},
+        service_cache::configuration_rows::{ROOT, VERSION, VERSIONS},
+    };
+    if !pending.contains(VERSIONS)
+        || old_versions.get(VERSIONS) == new_versions.get(VERSIONS)
+        || !new_versions
+            .get(VERSIONS)
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .is_some_and(|id| !id.is_nil())
+    {
+        return Ok(());
+    }
+    for name in [ROOT, VERSION] {
+        if old_versions.contains_key(name)
+            || new_versions.get(name).map(String::as_str) != Some(NIL_UUID)
+            || pending.contains(name)
+            || !old.contains(name)
+        {
+            continue;
+        }
+        let plain = old
+            .complete_content(name)?
+            .context("retained CF service content missing")?;
+        if name == ROOT {
+            parse_root_plain(&plain)?;
+        } else {
+            parse_version_plain(&plain)?;
+        }
+        old_versions.insert(name.to_owned(), NIL_UUID.to_owned());
+    }
+    Ok(())
+}
+
 /// SQL only transfers active Rights bodies needed by the selected stage.
 /// A changed version entry still needs an exact presence/absence witness.
 pub(crate) fn active_role_body_names(
@@ -505,8 +553,14 @@ pub(super) fn check_change_with_lifecycle(
             .map(|(name, id)| (name.to_lowercase(), id.to_string()))
             .collect::<BTreeMap<_, _>>()
     };
-    let old_versions = versions(active);
+    let mut old_versions = versions(active);
     let new_versions = versions(staged);
+    bind_retained_cf_service_versions(
+        &provider.old,
+        &provider.staged,
+        &mut old_versions,
+        &new_versions,
+    )?;
     let inputs = Inputs {
         xml_version: Some(
             match profile {
@@ -559,6 +613,109 @@ use crate::template_fixture;
 
 #[cfg(test)]
 use crate::style_fixture;
+
+#[cfg(test)]
+mod embedded_service_tests {
+    use super::*;
+    use crate::snapshot::StoredTimestamp;
+    use ibcmd_restructure::{
+        brace::NIL_UUID,
+        names::deflate,
+        service_cache::configuration_rows::{ROOT, VERSION, VERSIONS},
+    };
+
+    fn row(name: &str, plain: &[u8]) -> StoredRow {
+        let bytes = deflate(plain).unwrap();
+        let stamp = StoredTimestamp::SqlServer("2026-12-04T00:00:00".into());
+        StoredRow {
+            name: name.into(),
+            part: 0,
+            creation: stamp.clone(),
+            modified: stamp,
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            bytes,
+        }
+    }
+    #[test]
+    fn retained_cf_nil_embedded_services_bind_physical_preimages_without_new_file_admission() {
+        let id = "817af222-0000-4000-8000-000000000001";
+        let active = vec![
+            row(ROOT, format!("{{2,{id},}}").as_bytes()),
+            row(VERSION, b"{{216,0,{80327,0}}}"),
+        ];
+        let staged = vec![row(VERSIONS, b"generation placeholder")];
+        let new = BTreeMap::from([
+            (ROOT.into(), NIL_UUID.into()),
+            (VERSION.into(), NIL_UUID.into()),
+            (VERSIONS.into(), id.into()),
+        ]);
+        let mut old = BTreeMap::new();
+        bind_retained_cf_service_versions(&Rows::new(&active), &Rows::new(&staged), &mut old, &new)
+            .unwrap();
+        assert_eq!(
+            old,
+            BTreeMap::from([
+                (ROOT.into(), NIL_UUID.into()),
+                (VERSION.into(), NIL_UUID.into())
+            ])
+        );
+        let mut stale = BTreeMap::from([(VERSIONS.into(), id.into())]);
+        bind_retained_cf_service_versions(
+            &Rows::new(&active),
+            &Rows::new(&staged),
+            &mut stale,
+            &new,
+        )
+        .unwrap();
+        assert_eq!(stale.len(), 1);
+        for (active_rows, pending_rows, non_nil, expected) in [
+            (active.clone(), Vec::new(), false, BTreeSet::new()),
+            (
+                vec![active[0].clone()],
+                staged.clone(),
+                false,
+                BTreeSet::from([ROOT.to_owned()]),
+            ),
+            (
+                active.clone(),
+                staged.clone(),
+                true,
+                BTreeSet::from([VERSION.to_owned()]),
+            ),
+            (
+                active.clone(),
+                vec![staged[0].clone(), active[0].clone()],
+                false,
+                BTreeSet::from([VERSION.to_owned()]),
+            ),
+        ] {
+            let mut new = new.clone();
+            if non_nil {
+                new.insert(ROOT.into(), id.into());
+            }
+            let mut old = BTreeMap::new();
+            bind_retained_cf_service_versions(
+                &Rows::new(&active_rows),
+                &Rows::new(&pending_rows),
+                &mut old,
+                &new,
+            )
+            .unwrap();
+            assert_eq!(old.keys().cloned().collect::<BTreeSet<_>>(), expected);
+        }
+        let malformed = vec![row(ROOT, b"{2,invalid,}"), active[1].clone()];
+        assert!(
+            bind_retained_cf_service_versions(
+                &Rows::new(&malformed),
+                &Rows::new(&staged),
+                &mut BTreeMap::new(),
+                &new
+            )
+            .is_err()
+        );
+    }
+}
 
 #[cfg(test)]
 mod style_tests {

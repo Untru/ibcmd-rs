@@ -27,6 +27,7 @@ pub(super) struct Graph {
     pub root: Brace,
     pub facts: ConfigurationServiceFacts,
     pub compiler: DescriptorContext,
+    pub export: ibcmd_metadata_model::metadata_model::export::ExportContext,
     pub files: Vec<(PathBuf, Arc<Vec<u8>>)>,
     /// Secondary identities from the actual raw descriptor graph, including
     /// generated identities that a derived source index can coalesce.
@@ -156,6 +157,7 @@ impl Graph {
             root,
             facts,
             compiler,
+            export: context,
             files,
             secondary_ids,
             owned_descriptors: owned,

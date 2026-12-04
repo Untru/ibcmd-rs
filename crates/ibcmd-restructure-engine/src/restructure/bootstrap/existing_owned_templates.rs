@@ -80,7 +80,7 @@ pub fn owned_template_owner_supported(kind: &str) -> bool {
     })
 }
 
-fn direct_members(owner: &str, kind: &str, tree: &Brace) -> Result<Vec<RootMember>> {
+pub(super) fn direct_members(owner: &str, kind: &str, tree: &Brace) -> Result<Vec<RootMember>> {
     let raw = owner_collections(kind, tree)?;
     let names = object_names(kind, tree)?;
     ensure!(names.uuid == owner, "owner direct member identity differs");
@@ -226,29 +226,33 @@ fn verify_leaf(
     })
 }
 
-fn validate_registry_leaf(registry: &[u8], owner: &str, leaf: &Leaf) -> Result<()> {
+pub(super) fn validate_owned_registry_leaf(
+    registry: &[u8],
+    owner: &str,
+    header: &RootLeafAddition,
+) -> Result<()> {
     let main = si::parse(registry)?;
     let index = main
-        .index_of(&leaf.header.member.uuid)
-        .context("owned Template is absent from active registry")?;
+        .index_of(&header.member.uuid)
+        .context("owned leaf is absent from active registry")?;
     let record = &main.records[index];
     ensure!(
         record.parent == owner
-            && main.classes[record.kind] == TEMPLATES
+            && main.classes[record.kind] == header.member.class
             && main.subtree_end(index) == index + 1,
-        "active Template registry record is not a declared owned leaf"
+        "active registry record is not a declared owned leaf"
     );
     let expected = NewRecord {
-        uuid: leaf.header.member.uuid.clone(),
+        uuid: header.member.uuid.clone(),
         parent: owner.to_owned(),
         kind: record.kind,
-        name: leaf.header.name.clone(),
-        synonyms: leaf.header.synonyms.clone(),
-        flags: leaf.header.flags,
+        name: header.name.clone(),
+        synonyms: header.synonyms.clone(),
+        flags: header.flags,
     };
     ensure!(
         &registry[record.start..record.end] == expected.render(main.eol).as_bytes(),
-        "active Template registry record differs from descriptor"
+        "active owned leaf registry record differs from descriptor"
     );
     Ok(())
 }
@@ -429,7 +433,7 @@ pub fn project_existing_owned_templates(
                 let before = prior.get(&id);
                 let after = next.get(&id);
                 if let Some(leaf) = before {
-                    validate_registry_leaf(&registry, owner, leaf)?;
+                    validate_owned_registry_leaf(&registry, owner, &leaf.header)?;
                 } else {
                     owner_absent(&old, &old_versions, &id)?;
                 }

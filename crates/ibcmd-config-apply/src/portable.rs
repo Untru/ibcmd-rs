@@ -14,6 +14,7 @@ pub(crate) mod dynamic_help;
 pub(crate) mod eds_files;
 pub(crate) mod help_props;
 pub(crate) mod help_search;
+pub(crate) mod owned_forms;
 pub(crate) mod owned_templates;
 mod root_registry;
 mod structural;

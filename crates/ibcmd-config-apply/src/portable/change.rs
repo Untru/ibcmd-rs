@@ -162,7 +162,24 @@ pub fn plan_change(
     if owned_templates.is_some() {
         display = None;
     }
-    let registration_free = if let Some(template) = &owned_templates {
+    let owned_forms = if lifecycle.is_none() && registry_leaf.is_none() && owned_templates.is_none()
+    {
+        super::owned_forms::admit_owned_forms(source, context.profile, &mut verdict)?
+    } else {
+        None
+    };
+    if owned_forms.is_some() {
+        display = None;
+    }
+    let registration_free = if let Some(form) = &owned_forms {
+        let expected = form.proof.registration_free_node_ids.as_ref();
+        if form.proof.retained_body_only() && expected.is_some_and(BTreeSet::is_empty) {
+            !context.registration_work
+        } else {
+            context.configuration_registration_absent == Some(true)
+                && super::registrationless_node_scope(source, expected)?
+        }
+    } else if let Some(template) = &owned_templates {
         context.configuration_registration_absent == Some(true)
             && super::registrationless_node_scope(
                 source,
@@ -195,7 +212,12 @@ pub fn plan_change(
         registration_free,
         "existing application nodes require their shared change-registration transition"
     );
-    if (registry_leaf.is_some() && !retained_form_body) || owned_templates.is_some() {
+    if (registry_leaf.is_some() && !retained_form_body)
+        || owned_templates.is_some()
+        || owned_forms
+            .as_ref()
+            .is_some_and(|plan| !plan.proof.retained_body_only())
+    {
         let facts = context
             .structural_facts
             .as_ref()
@@ -206,8 +228,10 @@ pub fn plan_change(
             facts.require_retained_root_leaf_scope(source, &context.publication_binding)?;
         }
     }
-    let needs_structural =
-        display.is_none() && registry_leaf.is_none() && owned_templates.is_none();
+    let needs_structural = display.is_none()
+        && registry_leaf.is_none()
+        && owned_templates.is_none()
+        && owned_forms.is_none();
     ensure!(
         !changed_templates || (!needs_structural && lifecycle.is_none()),
         "changed existing Template or Style body cannot mix with an unmeasured structural or lifecycle publication"
@@ -251,6 +275,9 @@ pub fn plan_change(
             && owned_templates
                 .as_ref()
                 .is_none_or(|plan| plan.proof.removed_rows.is_empty())
+            && owned_forms
+                .as_ref()
+                .is_none_or(|plan| plan.proof.removed_rows.is_empty())
             && let Some(deleted) = pending.content(configuration_rows::DELETED)
         {
             ensure!(
@@ -278,6 +305,7 @@ pub fn plan_change(
             lifecycle.is_some()
                 || registry_leaf.is_some()
                 || owned_templates.is_some()
+                || owned_forms.is_some()
                 || inventory(&active) == inventory(&staged),
             "an existing object/asset lifecycle needs its registration and service transition"
         );
@@ -287,7 +315,10 @@ pub fn plan_change(
             verdict.reasons
         );
         ensure!(
-            display.is_some() || registry_leaf.is_some() || owned_templates.is_some(),
+            display.is_some()
+                || registry_leaf.is_some()
+                || owned_templates.is_some()
+                || owned_forms.is_some(),
             "metadata property changes need a complete shared transition"
         );
         ensure!(
@@ -322,6 +353,12 @@ pub fn plan_change(
                 .as_ref()
                 .is_none_or(|proof| !proof.removed_rows.contains(&row.name.to_ascii_lowercase()))
             && owned_templates.as_ref().is_none_or(|plan| {
+                !plan
+                    .proof
+                    .removed_rows
+                    .contains(&row.name.to_ascii_lowercase())
+            })
+            && owned_forms.as_ref().is_none_or(|plan| {
                 !plan
                     .proof
                     .removed_rows
@@ -393,6 +430,23 @@ pub fn plan_change(
             "owned Template proof is stale"
         );
         for service in [&plan.proof.registry, &plan.proof.help_props] {
+            if params.stored(&service.name).as_ref() != Some(&service.bytes) {
+                super::structural::replace(
+                    &mut output.params,
+                    &service.name,
+                    &service.bytes,
+                    true,
+                    now,
+                )?;
+            }
+        }
+    }
+    if let Some(plan) = &owned_forms {
+        ensure!(
+            plan.source_fingerprint() == context.source,
+            "owned Form proof is stale"
+        );
+        for service in std::iter::once(&plan.proof.registry).chain(&plan.proof.caches) {
             if params.stored(&service.name).as_ref() != Some(&service.bytes) {
                 super::structural::replace(
                     &mut output.params,

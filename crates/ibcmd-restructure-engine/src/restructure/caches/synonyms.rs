@@ -20,8 +20,9 @@ use crate::restructure::caches::order::iteration_order;
 use crate::restructure::caches::root::Collection;
 
 /// The property a section holds, for the reference objects.
+pub const EXTENDED_PRESENTATION_PROPERTY: &str = "ExtendedPresentation";
 pub const PROPERTY_SECTIONS: &[(&str, usize)] = &[
-    ("ExtendedPresentation", 0),
+    (EXTENDED_PRESENTATION_PROPERTY, 0),
     ("ListPresentation", 1),
     ("ExtendedListPresentation", 2),
     ("ObjectPresentation", 3),

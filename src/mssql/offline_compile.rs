@@ -256,16 +256,29 @@ fn compile_source_rows_offline_inner(
                     .context("offline base row census missing")?
                     .contains_key(&body)
             };
+        let retained_form_parent = !adopted
+            && edits.is_some_and(|edits| edits.contains(&relative(xml)))
+            && ibcmd_restructure_engine::restructure::bootstrap::owned_form_owner_supported(
+                &properties.kind,
+            )
+            && same_children(&bytes, row)
+            && ibcmd_restructure::brace::parse_row_strict(row.as_bytes())
+                .ok()
+                .and_then(|tree| {
+                    ibcmd_restructure::descriptor::owned_forms(&properties.kind, &tree).ok()
+                })
+                .is_some_and(|forms| !forms.identities.is_empty());
         if !adopted
             && (new_root_template_body
-                || (properties.kind == ibcmd_restructure::service_cache::COMMON_FORM_KIND
+                || retained_form_parent
+                || (matches!(properties.kind.as_str(), ibcmd_restructure::service_cache::COMMON_FORM_KIND | ibcmd_restructure::service_cache::FORM_KIND)
                     && edits.is_some_and(|edits| edits.contains(&relative(xml))))
                 || ibcmd_restructure_engine::restructure::bootstrap::is_registry_only_root_leaf_kind(
                     &properties.kind,
                 ))
         {
             // The legacy header patch cannot express the complete properties
-            // of descriptor-only leaves or CommonForm's flags/presentations.
+            // of descriptor-only leaves or managed Form flags/presentations.
             // Recompile only where the entire old AST can be reconstructed;
             // an unrepresented native field still belongs to the base.
             use crate::metadata_model::{compile_descriptor, export};
@@ -294,7 +307,12 @@ fn compile_source_rows_offline_inner(
                 let old_xml = export::write_document(&old, &compiler.version);
                 let roundtrip =
                     compile_descriptor(&properties.kind, xml, old_xml.as_bytes(), compiler)?;
-                Ok(parse_row_strict(&roundtrip)? == stored)
+                if parse_row_strict(&roundtrip)? != stored { return Ok(false); }
+                if retained_form_parent {
+                    let next=compile_descriptor(&properties.kind,xml,&bytes,compiler)?;
+                    return ibcmd_restructure_engine::restructure::bootstrap::owned_form_reference_changed(&properties.kind,&stored,&parse_row_strict(&next)?);
+                }
+                Ok(true)
             };
             if resources.classify(attempt())?.unwrap_or(false) {
                 return Ok(false);

@@ -18,6 +18,7 @@ mod constants;
 mod document_journals;
 mod enumerations;
 mod exchange_plans;
+mod existing_owned_forms;
 mod existing_owned_templates;
 mod existing_root_registry;
 mod existing_style;
@@ -51,6 +52,11 @@ mod subsystems;
 mod type_dependencies;
 mod websocket_clients;
 
+pub use existing_owned_forms::{
+    ExistingOwnedFormsInput, ExistingOwnedFormsProjection, owned_form_body_suffix,
+    owned_form_owner_supported, owned_form_reference_changed, owned_form_root_footer_refresh,
+    project_existing_owned_forms,
+};
 pub use existing_owned_templates::{
     ExistingOwnedTemplatesInput, ExistingOwnedTemplatesProjection, owned_template_owner_supported,
     project_existing_owned_templates,
