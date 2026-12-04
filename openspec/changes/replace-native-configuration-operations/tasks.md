@@ -248,6 +248,11 @@ and `verify-change` / `review-change` to each integrated increment.
   transaction, with both exact File profile cycles, sixteen SQL plan
   transitions and inverse native registry projection. Same-stage native
   and live SQL proofs remain open.
+  [Existing CommonTemplate lifecycle](evidence/existing-common-template-native-scope-20261204.md)
+  binds the typed root resource's optional body and membership, including
+  graphical, DCS and spreadsheet File cycles and twelve SQL plan
+  transitions. Live SQL, native same-stage membership, and Catalog-owned
+  Template initial/incremental publication remain open.
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,

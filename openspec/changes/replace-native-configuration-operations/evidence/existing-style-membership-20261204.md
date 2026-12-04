@@ -72,6 +72,10 @@ their own preimage; no production normalization is introduced.
   the unchanged physical-adapter policy and its self-tests also passed.
   Existing opt-in native/live SQL cases
   were not silently enabled or counted as successful execution.
+- Complete local `cargo xtask check --keep-going` at this Style
+  checkpoint: 37 steps passed. The exact evidence commit
+  `43e838462c5b3a87b6b9869d9c228239e9a940ed` passed all seven
+  GitHub checks (three expected workflow skips).
 - The compact Style replay driver read-only preflight validated eight
   source cases on the immutable controls.
 
