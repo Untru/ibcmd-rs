@@ -1,6 +1,7 @@
 # Tasks (#840)
 
 - [x] Record the distinct initial-registration blocker and #817 dependency in #840.
+- [x] Generate the exact synthetic 1.2.0.7 → 1.2.0.8 inputs; own CFE compiler and strict export reproduce all 57 proposed files on the three builds (not an SQL acceptance).
 - [ ] Implement and white-box test pure first-install identity/registry preflight, including duplicates and malformed identity.
 - [ ] Reuse the existing descriptor factory and complete CFE/CAS proposal, verify exact profile and all required initial registry/service fields with evidence.
 - [ ] Implement guarded first registry/manifest publication, with atomic rollback and no modification of unrelated/opaque licensing state.
