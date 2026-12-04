@@ -18,6 +18,7 @@ use std::path::Path;
 
 pub(crate) struct Compilation {
     pub patch: StoragePatch,
+    pub(super) verified_configuration: Vec<u8>,
     pub retained: usize,
     pub source_files: usize,
     pub metadata_files: usize,
@@ -65,7 +66,7 @@ pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result
         "configinfo".into(),
         crate::module_blob::deflate_raw(&manifest)?,
     );
-    verify_source(root, &entries, version)?;
+    let verified_configuration = verify_source(root, &entries, version)?;
     let retained: usize = entries.values().map(Vec::len).sum();
     let patch = entries
         .into_iter()
@@ -92,6 +93,7 @@ pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result
     let source_files = stage.tree_files.len() - non_source_files;
     Ok(Compilation {
         patch: StoragePatch::with_retained_byte_limit(patch, retained.saturating_mul(2))?,
+        verified_configuration,
         retained,
         source_files,
         metadata_files,
@@ -473,11 +475,11 @@ impl Drop for ExportScratch {
         }
     }
 }
-fn verify_source(
+pub(super) fn verify_source(
     root: &Path,
     entries: &BTreeMap<String, Vec<u8>>,
     version: InfobaseConfigSourceVersion,
-) -> Result<()> {
+) -> Result<Vec<u8>> {
     let out = ExportScratch(std::env::temp_dir().join(format!(
         "ibcmd-cfe-build-{}-{}",
         std::process::id(),
@@ -538,7 +540,10 @@ fn verify_source(
             out.0.display()
         );
     }
-    Ok(())
+    expected
+        .get("Configuration.xml")
+        .cloned()
+        .context("strict extension proof has no Configuration.xml")
 }
 #[cfg(test)]
 mod tests {
@@ -557,6 +562,41 @@ mod tests {
         )
         .unwrap();
         root
+    }
+
+    #[test]
+    fn first_install_package_uses_strict_compiler_but_does_not_authorize_publication() {
+        use crate::mssql_platform_profile::MssqlNativePlatformProfile;
+        let root = source_fixture();
+        let verified = super::super::first_install_package::compile_source(
+            &root.0,
+            InfobaseConfigSourceVersion::V2_21,
+        )
+        .unwrap();
+        assert_eq!(verified.name(), "_ДемоПустоеРасширение");
+        assert_eq!(verified.version(), "1.0.1.1");
+        let package = verified.package();
+        assert_eq!(
+            package.configuration_id().to_string(),
+            "6a5f6dac-3040-4142-b853-482f745e1e4b"
+        );
+        assert!(package.manifest().identity.descriptor.is_empty());
+        assert!(
+            package
+                .sql_graph(MssqlNativePlatformProfile::Platform8_3_27_2214)
+                .is_ok()
+        );
+        assert!(
+            package
+                .sql_graph(MssqlNativePlatformProfile::Platform8_5_1_1150)
+                .is_err()
+        );
+        assert!(
+            package
+                .sql_graph(MssqlNativePlatformProfile::Platform8_3_27_1989)
+                .is_err()
+        );
+        assert!(package.require_publication_supported().is_err());
     }
     #[test]
     fn empty_native_extension_compiles_from_sources_without_base_rows() {

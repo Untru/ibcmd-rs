@@ -657,12 +657,7 @@ pub fn export_extension_entries_to_source(
     let root_payload = names.get(root_name.as_str()).with_context(|| {
         format!("CFE manifest maps missing row {root_name} (configuration root)")
     })?;
-    let root = normalize_row(root_payload)
-        .context("CFE configuration root descriptor")?
-        .context("CFE configuration root has no adopted header")?;
-    if !root.is_root {
-        bail!("CFE manifest identity {root_name} does not name a configuration root");
-    }
+    validate_cfe_root_descriptor(root_payload, &root_name)?;
     let mut mapped = BTreeSet::new();
     for entry in &manifest.entries {
         let payload = names
@@ -999,6 +994,30 @@ struct NormalizedRow {
     adopted: Vec<AdoptedHeader>,
     /// The row is the root `Configuration` record (`{2,...}`).
     is_root: bool,
+}
+
+/// Verify the CFE-specific adopted configuration envelope before using the
+/// manifest identity. This does not interpret or regenerate its signature.
+pub fn validate_cfe_root_descriptor(packed: &[u8], root_name: &str) -> Result<()> {
+    use ibcmd_core::storage::MAX_STORAGE_PAYLOAD_BYTES;
+    use std::io::Read as _;
+
+    let mut decoder =
+        flate2::read::DeflateDecoder::new(packed).take(MAX_STORAGE_PAYLOAD_BYTES as u64 + 1);
+    let mut plain = Vec::new();
+    decoder
+        .read_to_end(&mut plain)
+        .context("CFE configuration root deflate")?;
+    if plain.len() > MAX_STORAGE_PAYLOAD_BYTES {
+        bail!("CFE configuration root exceeds the storage payload bound");
+    }
+    let text = std::str::from_utf8(&plain).context("CFE configuration root UTF-8")?;
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text).trim_start();
+    let normalized = normalize_descriptor(body).context("CFE configuration root descriptor")?;
+    if normalized.adopted.is_empty() || !normalized.text.starts_with("{2,") {
+        bail!("CFE manifest identity {root_name} does not name an adopted configuration root");
+    }
+    Ok(())
 }
 
 fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {

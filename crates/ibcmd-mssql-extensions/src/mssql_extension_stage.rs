@@ -4,6 +4,7 @@
 //! rows into `ConfigCAS` nor changes `_ExtensionsInfo`; activation is handled
 //! separately by `mssql_extension_activation`.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter, Write as _};
 use std::fs::{self, OpenOptions};
@@ -98,6 +99,46 @@ pub struct ConfigInfoManifest {
     pub storage_format: u32,
     pub identity: ConfigInfoIdentity,
     pub entries: Vec<ConfigInfoEntry>,
+}
+
+/// Readable standalone containers can contain historical formats that are
+/// not admitted by the SQL write profile. Keep these boundaries separate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExtensionGraphFormat {
+    Sql,
+    Container,
+}
+
+/// Lossless, registry-independent closure of a packed extension manifest.
+/// No registry envelope, namespace, SQL statement, authorization or
+/// publication decision is produced by this type.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidatedExtensionGraph<'a> {
+    manifest: ConfigInfoManifest,
+    root_sha1: [u8; 20],
+    packed_bytes: u64,
+    cas_payloads: BTreeMap<[u8; 20], &'a [u8]>,
+}
+
+impl<'a> ValidatedExtensionGraph<'a> {
+    pub fn manifest(&self) -> &ConfigInfoManifest {
+        &self.manifest
+    }
+
+    pub fn root_sha1(&self) -> [u8; 20] {
+        self.root_sha1
+    }
+
+    pub fn packed_bytes(&self) -> u64 {
+        self.packed_bytes
+    }
+
+    /// Exact content-addressed payloads, including the configinfo root.
+    /// Identical bytes share a key; a hash collision of different bytes is
+    /// an error. The caller still checks against existing SQL CAS rows.
+    pub fn cas_payloads(&self) -> &BTreeMap<[u8; 20], &'a [u8]> {
+        &self.cas_payloads
+    }
 }
 
 /// A complete, namespaced staging set. `rows` includes generated `configinfo`.
@@ -594,9 +635,28 @@ fn validate_stage_plan(
             plan.namespace_prefix
         )));
     }
-    validate_content_rows(&plan.rows)?;
-    let configinfo_rows = plan
-        .rows
+    validate_complete_extension_graph(&plan.rows, ExtensionGraphFormat::Sql)?;
+    Ok(())
+}
+
+/// Validate the complete packed manifest graph independently of any active
+/// extension registry entry. SQL staging and first-install proposal checking
+/// use the same content, digest and bound checks. The exact platform's write
+/// admission is separate from this transport-format validation.
+pub fn validate_complete_extension_graph(
+    rows: &[ExtensionStageRow],
+    format: ExtensionGraphFormat,
+) -> Result<ValidatedExtensionGraph<'_>, ExtensionStageError> {
+    validate_content_rows(rows)?;
+    for row in rows {
+        if row.attributes != 0 || row.part_no != 0 {
+            return Err(ExtensionStageError::InvalidRow(format!(
+                "{} must have Attributes=0 and PartNo=0",
+                row.logical_name
+            )));
+        }
+    }
+    let configinfo_rows = rows
         .iter()
         .filter(|row| row.logical_name == "configinfo")
         .collect::<Vec<_>>();
@@ -607,15 +667,17 @@ fn validate_stage_plan(
         )));
     }
     let configinfo = configinfo_rows[0];
-    if configinfo.attributes != 0 || configinfo.part_no != 0 {
+    let plain = inflate_raw_bounded(&configinfo.binary_data, MAX_CONFIGINFO_BYTES)?;
+    let manifest = match format {
+        ExtensionGraphFormat::Sql => validate_configinfo_manifest(&plain)?,
+        ExtensionGraphFormat::Container => validate_container_configinfo_manifest(&plain)?,
+    };
+    if manifest.identity.configuration_id.is_nil() {
         return Err(ExtensionStageError::InvalidConfigInfo(
-            "configinfo must use Attributes=0 and PartNo=0".to_owned(),
+            "configuration root UUID cannot be nil".to_owned(),
         ));
     }
-    let plain = inflate_raw_bounded(&configinfo.binary_data, MAX_CONFIGINFO_BYTES)?;
-    let manifest = validate_configinfo_manifest(&plain)?;
-    let mut content = plan
-        .rows
+    let mut content = rows
         .iter()
         .filter(|row| row.logical_name != "configinfo")
         .collect::<Vec<_>>();
@@ -636,7 +698,33 @@ fn validate_stage_plan(
             )));
         }
     }
-    Ok(())
+    let mut cas_payloads = BTreeMap::new();
+    let mut packed_bytes = 0_u64;
+    for row in rows {
+        packed_bytes = packed_bytes
+            .checked_add(row.binary_data.len() as u64)
+            .ok_or_else(|| {
+                ExtensionStageError::LimitExceeded(
+                    "aggregate packed byte count overflow".to_owned(),
+                )
+            })?;
+        let digest: [u8; 20] = Sha1::digest(&row.binary_data).into();
+        let bytes = row.binary_data.as_slice();
+        if let Some(previous) = cas_payloads.insert(digest, bytes)
+            && previous != bytes
+        {
+            return Err(ExtensionStageError::InvalidConfigInfo(format!(
+                "SHA-1 collision for packed ConfigCAS key {}",
+                encode_hex(&digest)
+            )));
+        }
+    }
+    Ok(ValidatedExtensionGraph {
+        manifest,
+        root_sha1: Sha1::digest(&configinfo.binary_data).into(),
+        packed_bytes,
+        cas_payloads,
+    })
 }
 
 fn estimate_stage_sql_bytes(
@@ -1214,6 +1302,76 @@ mod tests {
         );
         let expected_digest: [u8; 20] = Sha1::digest([1]).into();
         assert_eq!(parsed.entries[0].packed_sha1, expected_digest);
+    }
+
+    #[test]
+    fn complete_graph_preserves_opaque_identity_and_deduplicates_identical_cas_content() {
+        let mut content = content_rows();
+        content.push(ExtensionStageRow::new("same-payload.1", vec![1]));
+        let stage = prepare_extension_stage(EXTENSION_ID, &identity(), content).unwrap();
+        let graph =
+            validate_complete_extension_graph(stage.rows(), ExtensionGraphFormat::Sql).unwrap();
+        assert_eq!(graph.manifest().identity, identity());
+        assert_eq!(graph.manifest().entries.len(), 3);
+        assert_eq!(graph.cas_payloads().len(), 3); // two different payloads + manifest
+        assert_eq!(
+            graph.root_sha1(),
+            <[u8; 20]>::from(Sha1::digest(&stage.rows().last().unwrap().binary_data))
+        );
+        assert_eq!(
+            graph.packed_bytes(),
+            stage
+                .rows()
+                .iter()
+                .map(ExtensionStageRow::data_size)
+                .sum::<u64>()
+        );
+    }
+
+    #[test]
+    fn complete_graph_rejects_missing_extra_duplicate_and_mismatched_packed_rows() {
+        let stage = prepare_extension_stage(EXTENSION_ID, &identity(), content_rows()).unwrap();
+        let valid = stage.rows();
+        for bad in [
+            vec![valid[0].clone(), valid[2].clone()],
+            [
+                valid.to_vec(),
+                vec![ExtensionStageRow::new("unmapped", vec![0])],
+            ]
+            .concat(),
+            [valid.to_vec(), vec![valid[0].clone()]].concat(),
+            {
+                let mut rows = valid.to_vec();
+                rows[0].binary_data.push(0);
+                rows
+            },
+            {
+                let mut rows = valid.to_vec();
+                rows[0].attributes = 1;
+                rows
+            },
+            {
+                let mut rows = valid.to_vec();
+                rows[0].part_no = 1;
+                rows
+            },
+        ] {
+            assert!(
+                validate_complete_extension_graph(&bad, ExtensionGraphFormat::Container).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn complete_graph_distinguishes_readable_container_from_sql_format() {
+        let mut legacy = identity();
+        legacy.storage_format = 80_318;
+        let mut rows = content_rows();
+        let packed =
+            deflate_raw(&generate_container_configinfo_manifest(&legacy, &rows).unwrap()).unwrap();
+        rows.push(ExtensionStageRow::new("configinfo", packed));
+        assert!(validate_complete_extension_graph(&rows, ExtensionGraphFormat::Container).is_ok());
+        assert!(validate_complete_extension_graph(&rows, ExtensionGraphFormat::Sql).is_err());
     }
 
     #[test]

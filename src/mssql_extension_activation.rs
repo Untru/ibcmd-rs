@@ -4,18 +4,17 @@
 //! rendered here. An independently validated schema phase shares the same
 //! transaction as CAS and registry publication.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter, Write as _};
 use std::io::Read;
 
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
-use sha1::{Digest, Sha1};
+use sha1::Digest;
 
 use crate::mssql_extension_stage::{
-    ExtensionRegistrySnapshot, ExtensionStagePlan, extension_namespace_prefix,
-    validate_configinfo_manifest,
+    ExtensionGraphFormat, ExtensionRegistrySnapshot, ExtensionStageError, ExtensionStagePlan,
+    extension_namespace_prefix, validate_complete_extension_graph, validate_configinfo_manifest,
 };
 use crate::mssql_extensions::{DecodedExtensionZippedInfo, decode_extension_zipped_info};
 
@@ -357,80 +356,26 @@ fn prepare_extension_activation_impl(
         )));
     }
 
-    let mut by_name = BTreeMap::new();
-    let mut staged_rows = Vec::with_capacity(stage.rows().len());
-    let mut staged_bytes = 0_u64;
-    for row in stage.rows() {
-        if row.attributes != 0 || row.part_no != 0 {
-            return Err(ExtensionActivationError::InvalidStage(format!(
-                "{} must have Attributes=0 and PartNo=0",
-                row.logical_name
-            )));
-        }
-        if by_name
-            .insert(row.logical_name.clone(), row.binary_data.as_slice())
-            .is_some()
-        {
-            return Err(ExtensionActivationError::InvalidStage(format!(
-                "duplicate logical name {}",
-                row.logical_name
-            )));
-        }
-        staged_bytes = staged_bytes
-            .checked_add(row.binary_data.len() as u64)
-            .ok_or_else(|| {
-                ExtensionActivationError::Limit("packed byte count overflow".to_owned())
-            })?;
-        staged_rows.push((
-            row.logical_name.clone(),
-            row.attributes,
-            row.binary_data.clone(),
-            row.part_no,
-        ));
-    }
-    if staged_bytes > MAX_PACKED_BYTES as u64 {
-        return Err(ExtensionActivationError::Limit(format!(
-            "{staged_bytes} packed bytes exceeds {MAX_PACKED_BYTES}"
-        )));
-    }
-    let configinfo = by_name.get("configinfo").ok_or_else(|| {
-        ExtensionActivationError::InvalidStage("configinfo row is missing".to_owned())
-    })?;
-    let manifest_plain = inflate_raw_bounded(configinfo, MAX_PACKED_BYTES)?;
-    let manifest = validate_configinfo_manifest(&manifest_plain)
-        .map_err(|e| ExtensionActivationError::InvalidStage(e.to_string()))?;
-    if manifest.entries.len() + 1 != by_name.len() {
-        return Err(ExtensionActivationError::InvalidStage(
-            "stage must contain exactly configinfo and every mapped content row".to_owned(),
-        ));
-    }
-    let mut mapped = BTreeSet::new();
-    for entry in &manifest.entries {
-        let packed = by_name.get(&entry.logical_name).ok_or_else(|| {
-            ExtensionActivationError::InvalidStage(format!(
-                "configinfo maps missing row {}",
-                entry.logical_name
-            ))
+    let graph = validate_complete_extension_graph(stage.rows(), ExtensionGraphFormat::Sql)
+        .map_err(|error| match error {
+            ExtensionStageError::LimitExceeded(reason) => ExtensionActivationError::Limit(reason),
+            other => ExtensionActivationError::InvalidStage(other.to_string()),
         })?;
-        let actual: [u8; 20] = Sha1::digest(packed).into();
-        if actual != entry.packed_sha1 {
-            return Err(ExtensionActivationError::InvalidStage(format!(
-                "configinfo digest differs for {}",
-                entry.logical_name
-            )));
-        }
-        mapped.insert(entry.logical_name.clone());
-    }
-    if by_name
-        .keys()
-        .any(|name| name != "configinfo" && !mapped.contains(name))
-    {
-        return Err(ExtensionActivationError::InvalidStage(
-            "stage contains a row absent from configinfo".to_owned(),
-        ));
-    }
-
-    let new_root: [u8; 20] = Sha1::digest(configinfo).into();
+    let manifest = graph.manifest();
+    let staged_bytes = graph.packed_bytes();
+    let staged_rows = stage
+        .rows()
+        .iter()
+        .map(|row| {
+            (
+                row.logical_name.clone(),
+                row.attributes,
+                row.binary_data.clone(),
+                row.part_no,
+            )
+        })
+        .collect();
+    let new_root = graph.root_sha1();
     let mut registry_after = snapshot.zipped_info.clone();
     if registry_after.len() < 35 {
         return Err(ExtensionActivationError::UnsupportedPlatform(
@@ -442,11 +387,16 @@ fn prepare_extension_activation_impl(
     registry_after[31..35].copy_from_slice(&snapshot.version[4..8]);
     if synchronize_version {
         let key = manifest.identity.configuration_id.hyphenated().to_string();
-        let packed = by_name.get(&key).ok_or_else(|| {
-            ExtensionActivationError::InvalidStage("staged extension root is missing".into())
-        })?;
-        let version = crate::mssql_extension_tree_load::stored_root_version(packed, &key)
-            .map_err(|e| ExtensionActivationError::InvalidStage(e.to_string()))?;
+        let packed = stage
+            .rows()
+            .iter()
+            .find(|row| row.logical_name == key)
+            .ok_or_else(|| {
+                ExtensionActivationError::InvalidStage("staged extension root is missing".into())
+            })?;
+        let version =
+            crate::mssql_extension_tree_load::stored_root_version(&packed.binary_data, &key)
+                .map_err(|e| ExtensionActivationError::InvalidStage(e.to_string()))?;
         registry_after =
             crate::mssql_extensions::replace_extension_registry_version(&registry_after, &version)
                 .map_err(|e| ExtensionActivationError::UnsupportedPlatform(e.to_string()))?;
@@ -459,24 +409,12 @@ fn prepare_extension_activation_impl(
         ));
     }
 
-    let mut cas_by_hash = BTreeMap::<String, Vec<u8>>::new();
-    for (_, _, bytes, _) in &staged_rows {
-        let file_name = hex(&Sha1::digest(bytes));
-        if let Some(existing) = cas_by_hash.get(&file_name) {
-            if existing != bytes {
-                return Err(ExtensionActivationError::InvalidStage(format!(
-                    "SHA-1 collision for packed ConfigCAS key {file_name}"
-                )));
-            }
-        } else {
-            cas_by_hash.insert(file_name, bytes.clone());
-        }
-    }
-    let cas_rows = cas_by_hash
-        .into_iter()
-        .map(|(file_name, binary_data)| CasRow {
-            file_name,
-            binary_data,
+    let cas_rows = graph
+        .cas_payloads()
+        .iter()
+        .map(|(digest, payload)| CasRow {
+            file_name: hex(digest),
+            binary_data: payload.to_vec(),
         })
         .collect();
     Ok(ExtensionActivationPlan {

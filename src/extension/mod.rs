@@ -10,6 +10,7 @@
 //! extension extends.
 
 pub mod adopted;
+pub mod first_install_package;
 // The readers of an object's adoption and of its predefined items' extension
 // state, moved to the dump readers' crate; their paths stay.
 pub use ibcmd_dump_readers::extension::{adoption, predefined};
