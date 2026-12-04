@@ -956,6 +956,7 @@ pub struct ConfigApplyPlan {
     pub report: ConfigApplyReport,
     pub script: Option<String>,
     inputs: Option<ScriptInputs>,
+    repeated_stage: bool,
     staged: Vec<RowMeta>,
     replaced: Vec<RowMeta>,
     mobile_versions_before: Option<Vec<u8>>,
@@ -967,6 +968,22 @@ pub struct ConfigApplyPlan {
 pub fn plan(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<ConfigApplyPlan> {
     let gate = structural_gate(sql, options)?;
     plan_with_gate(sql, options, gate.as_ref())
+}
+
+fn repeats_active_rows(staged: &[RowMeta], active: &HashMap<(String, i32), RowMeta>) -> bool {
+    let mut rows = staged
+        .iter()
+        .filter(|row| !row.name.eq_ignore_ascii_case("deleted"));
+    rows.clone().count() == active.len()
+        && rows.all(|row| {
+            active.get(&row.key()).is_some_and(|current| {
+                row.name == current.name
+                    && row.attributes == current.attributes
+                    && row.data_size == current.data_size
+                    && row.byte_len == current.byte_len
+                    && row.sha256 == current.sha256
+            })
+        })
 }
 
 /// [`plan`] with another structural gate.
@@ -1007,6 +1024,7 @@ pub fn plan_with_gate(
             report,
             script: None,
             inputs: None,
+            repeated_stage: false,
             staged,
             replaced: Vec::new(),
             mobile_versions_before: None,
@@ -1053,6 +1071,8 @@ pub fn plan_with_gate(
     let mut dropped_rows: Vec<String> = Vec::new();
     // the list names removals and the gate said it judges them
     let mut judged_deleted = false;
+    let mut empty_removals = true;
+    let mut empty_deleted_sha = None;
     let mut removals = removals::Removals::default();
     if staged
         .iter()
@@ -1061,12 +1081,14 @@ pub fn plan_with_gate(
         let several_parts = staged
             .iter()
             .any(|row| row.name.eq_ignore_ascii_case("deleted") && row.part != 0);
-        let plain = if several_parts {
+        let packed = if several_parts {
             None
         } else {
             read_blob(client, database, "ConfigSave", "deleted")?
-                .and_then(|bytes| versions::inflate_row(&bytes).ok())
         };
+        let plain = packed
+            .as_deref()
+            .and_then(|bytes| versions::inflate_row(bytes).ok());
         let overlay_rows: std::collections::HashSet<String> = special
             .iter()
             .map(|row| row.name.to_ascii_lowercase())
@@ -1081,6 +1103,12 @@ pub fn plan_with_gate(
             ))
             .into());
         };
+        empty_removals = entries.is_empty();
+        if empty_removals {
+            empty_deleted_sha = packed
+                .as_deref()
+                .map(|bytes| hex_lower(&Sha256::digest(bytes)));
+        }
         let (overlay_listed, object_names) = split_removals(&entries, &overlay_rows);
         let mut analysis = if object_names.is_empty() {
             removals::RemovalAnalysis::default()
@@ -1208,6 +1236,7 @@ pub fn plan_with_gate(
     // generation.
     let staged_versions = read_blob(client, database, "ConfigSave", "versions")?
         .ok_or_else(|| anyhow!("ConfigSave holds no versions row: not a complete stage"))?;
+    let versions_sha = hex_lower(&Sha256::digest(&staged_versions));
     let staged_versions = versions::parse_versions(&staged_versions)?;
     // A delta stage (the rows of a few objects and `versions`) is a stage too:
     // the native apply takes it and keeps the active `root` and `version`.
@@ -1228,6 +1257,54 @@ pub fn plan_with_gate(
     let mut known = vec![active_versions.generation];
     known.extend(history.generations.iter().copied());
     if known.contains(&staged_versions.generation) {
+        if staged_versions.generation == active_versions.generation
+            && special.is_empty()
+            && config_marker.is_none()
+            && params_marker.is_none()
+            && options.source_preimages.is_none()
+            && empty_removals
+            && repeats_active_rows(&staged, &active)
+        {
+            let stage_fp = read_fingerprint(client, &staged_source(database)?)?;
+            let active_fp = read_fingerprint(client, &replaced_source(database)?)?;
+            let script = sqlgen::render_repeat_stage(&sqlgen::RepeatStage {
+                database,
+                staged: &stage_fp,
+                active: &active_fp,
+                empty_deleted_sha: empty_deleted_sha.as_deref(),
+                versions_sha: &versions_sha,
+                rehearse: options.rehearse,
+                require_exclusive: options.exclusivity == Exclusivity::SqlSessions,
+                session_exemption: &session_exemption(&options.own_ras_processes),
+            })?;
+            report.active_generation = Some(active_versions.generation.to_string());
+            report.new_generation = report.active_generation.clone();
+            report.stage = Some(stage);
+            report.gate = Some(GateVerdict {
+                gate: "exact stage replay".to_owned(),
+                ..GateVerdict::default()
+            });
+            report.tables_touched.push("ConfigSave".to_owned());
+            report.warnings.push(
+                "the exact repeat of the active configuration is discarded from ConfigSave"
+                    .to_owned(),
+            );
+            report.script_sha256 = Some(hex_lower(&Sha256::digest(script.as_bytes())));
+            timings.total_ms = ms(total);
+            report.timings = timings;
+            return Ok(ConfigApplyPlan {
+                report,
+                script: Some(script),
+                inputs: None,
+                repeated_stage: true,
+                staged,
+                replaced,
+                mobile_versions_before: None,
+                new: objects::NewObjects::default(),
+                registration: registrations::RegistrationPlan::default(),
+                removals: removals::Removals::default(),
+            });
+        }
         bail!(
             "the staged versions row reuses generation {}: the stage was made against another state",
             staged_versions.generation
@@ -1746,6 +1823,7 @@ pub fn plan_with_gate(
         report,
         script: Some(script),
         inputs: Some(inputs),
+        repeated_stage: false,
         staged,
         replaced,
         mobile_versions_before: mobile_before,
@@ -1854,6 +1932,19 @@ pub fn apply_with_gate(
     }
 
     crate::cancel::check()?;
+    plan.report.backup = backup;
+    plan.report.timings.backup_ms = backup_ms;
+    if plan.repeated_stage {
+        let started = Instant::now();
+        client
+            .run_script(&script, ScriptVariables::Refuse)
+            .context("the repeated-stage transaction failed; the database is unchanged")?;
+        plan.report.timings.sql_ms = ms(started);
+        plan.report.timings.total_ms = ms(total);
+        plan.report.executed = !options.rehearse;
+        return Ok(plan.report);
+    }
+
     // The recovery artifact: the pre-image of what the script overwrites.
     let started = Instant::now();
     let token = plan
@@ -1864,8 +1955,6 @@ pub fn apply_with_gate(
     let dir = options.recovery_dir.clone().unwrap_or_else(|| {
         recovery::artifact_dir(&recovery::default_root(), &options.database, &token)
     });
-    plan.report.backup = backup;
-    plan.report.timings.backup_ms = backup_ms;
     recovery::write_recovery(
         client,
         &recovery::RecoveryRequest {
@@ -2044,6 +2133,30 @@ fn write_artifact(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_compares_the_full_set_of_parts_and_payloads() {
+        let part = |number| RowMeta {
+            name: "versions".to_owned(),
+            part: number,
+            data_size: 8,
+            byte_len: 4,
+            attributes: 0,
+            creation: String::new(),
+            modified: String::new(),
+            sha256: format!("{number:064x}"),
+        };
+        let active = [part(0), part(1)]
+            .into_iter()
+            .map(|row| (row.key(), row))
+            .collect();
+        let mut stage = [part(0), part(1)];
+        stage[0].modified = "import time".to_owned();
+        assert!(repeats_active_rows(&stage, &active));
+        assert!(!repeats_active_rows(&stage[..1], &active));
+        stage[1].sha256 = "different payload".to_owned();
+        assert!(!repeats_active_rows(&stage, &active));
+    }
 
     /// The adoption reader of the unit tests: none of them reaches an extension.
     fn no_adoptions(_: &SqlExec, _: &str) -> Result<Vec<crate::restructure::extensions::Adoption>> {

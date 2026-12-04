@@ -372,6 +372,133 @@ fn assert_fingerprint(
     );
 }
 
+pub(super) struct RepeatStage<'a> {
+    pub database: &'a str,
+    pub staged: &'a Fingerprint,
+    pub active: &'a Fingerprint,
+    pub versions_sha: &'a str,
+    pub empty_deleted_sha: Option<&'a str>,
+    pub rehearse: bool,
+    pub require_exclusive: bool,
+    pub session_exemption: &'a str,
+}
+
+/// Consume an exact replay without refreshing any active configuration state.
+pub(super) fn render_repeat_stage(input: &RepeatStage<'_>) -> Result<String> {
+    let db = quote_ident(input.database)?;
+    let mut sql = format!(
+        "SET NOCOUNT ON;\nSET XACT_ABORT ON;\nSET LOCK_TIMEOUT 30000;\nUSE {db};\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nBEGIN TRY\nBEGIN TRANSACTION;\nDECLARE @r int, @touch nvarchar(256), @n bigint, @b bigint, @h1 bigint, @h2 bigint, @h3 bigint;\nEXEC @r = sys.sp_getapplock @Resource = N'ibcmd-rs:config-apply', @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 0;\n"
+    );
+    throw(
+        &mut sql,
+        "@r < 0",
+        code::LOCK_BUSY,
+        "the config apply application lock is busy",
+    );
+    for table in ["Config", "ConfigSave", "Params"] {
+        writeln!(sql, "SELECT TOP (1) @touch = FileName FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK) ORDER BY FileName;").unwrap();
+    }
+    if input.require_exclusive {
+        sql.push_str(&crate::mssql_platform_profile::session_visibility_gate(
+            code::NO_VIEW_SERVER_STATE,
+        ));
+        throw(
+            &mut sql,
+            &format!(
+                "EXISTS (SELECT 1 FROM sys.dm_exec_sessions WHERE is_user_process = 1 AND session_id <> @@SPID AND database_id = DB_ID() AND ISNULL(host_process_id, -1) <> {}{})",
+                std::process::id(),
+                input.session_exemption
+            ),
+            code::OTHER_SESSIONS,
+            "another session is connected to the database; the apply needs exclusive access",
+        );
+    }
+    throw(
+        &mut sql,
+        "EXISTS (SELECT 1 FROM dbo.SchemaStorage WITH (UPDLOCK,HOLDLOCK) WHERE Status <> 100)",
+        code::UNFINISHED_SCHEMA,
+        "SchemaStorage is not settled",
+    );
+    let markers = name_list(
+        &UNFINISHED_NAMES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect::<Vec<_>>(),
+    );
+    throw(
+        &mut sql,
+        &format!(
+            "EXISTS (SELECT 1 FROM dbo.Config WHERE FileName IN ({markers},N'DynamicallyUpdated') OR FileName LIKE N'%.new' OR FileName LIKE {ALIAS_PATTERN}) OR EXISTS (SELECT 1 FROM dbo.Params WHERE FileName=N'DynamicallyUpdated' OR FileName LIKE {ALIAS_PATTERN})"
+        ),
+        code::UNFINISHED_OPERATION,
+        "an operation or dynamic update is in progress",
+    );
+    assert_fingerprint(
+        &mut sql,
+        "ConfigSave",
+        &staged_source_local(),
+        input.staged,
+        code::STAGE_DRIFTED,
+        "the repeated ConfigSave changed since the plan was made",
+    );
+    assert_fingerprint(
+        &mut sql,
+        "Config",
+        &replaced_source_local(),
+        input.active,
+        code::ACTIVE_DRIFTED,
+        "the active Config changed since the plan was made",
+    );
+    let same_versions = format!(
+        "(SELECT COUNT_BIG(*) FROM dbo.ConfigSave WHERE FileName=N'versions' AND PartNo=0 AND CONVERT(varchar(64),HASHBYTES('SHA2_256',BinaryData),2)='{}')<>1",
+        quote_string(&input.versions_sha.to_ascii_uppercase())
+    );
+    throw(
+        &mut sql,
+        &same_versions,
+        code::STAGE_DRIFTED,
+        "the staged generation changed since the plan was made",
+    );
+    let deleted_drifted = input.empty_deleted_sha.map_or_else(
+        || "EXISTS (SELECT 1 FROM dbo.ConfigSave WHERE FileName=N'deleted')".to_owned(),
+        |sha| format!("(SELECT COUNT_BIG(*) FROM dbo.ConfigSave WHERE FileName=N'deleted')<>1 OR (SELECT COUNT_BIG(*) FROM dbo.ConfigSave WHERE FileName=N'deleted' AND PartNo=0 AND CONVERT(varchar(64),HASHBYTES('SHA2_256',BinaryData),2)='{}')<>1", quote_string(&sha.to_ascii_uppercase())),
+    );
+    throw(
+        &mut sql,
+        &deleted_drifted,
+        code::STAGE_DRIFTED,
+        "the removal list changed since the plan was made",
+    );
+    throw(
+        &mut sql,
+        "EXISTS (SELECT 1 FROM dbo.ConfigSave s LEFT JOIN dbo.Config c ON c.FileName=s.FileName AND c.PartNo=s.PartNo WHERE s.FileName<>N'deleted' AND (c.FileName IS NULL OR c.Attributes<>s.Attributes OR c.DataSize<>s.DataSize OR DATALENGTH(c.BinaryData)<>DATALENGTH(s.BinaryData) OR c.BinaryData<>s.BinaryData))",
+        code::ACTIVE_DRIFTED,
+        "the repeated stage is no longer identical",
+    );
+    throw(
+        &mut sql,
+        "EXISTS (SELECT 1 FROM dbo.Config c WHERE EXISTS (SELECT 1 FROM dbo.ConfigSave s WHERE c.FileName=s.FileName) AND NOT EXISTS (SELECT 1 FROM dbo.ConfigSave s WHERE c.FileName=s.FileName AND c.PartNo=s.PartNo))",
+        code::ACTIVE_DRIFTED,
+        "the active configuration has additional parts of staged rows",
+    );
+    sql.push_str("DELETE FROM dbo.ConfigSave;\n");
+    throw(
+        &mut sql,
+        "EXISTS (SELECT 1 FROM dbo.ConfigSave)",
+        code::CLEANUP,
+        "the repeated stage was not consumed",
+    );
+    sql.push_str(if input.rehearse {
+        "ROLLBACK TRANSACTION;\n"
+    } else {
+        "COMMIT TRANSACTION;\n"
+    });
+    sql.push_str(
+        "END TRY\nBEGIN CATCH\nIF XACT_STATE() <> 0 ROLLBACK TRANSACTION;\nTHROW;\nEND CATCH;\n",
+    );
+    Ok(sql)
+}
+
 /// The whole apply as one T-SQL batch: one transaction that either leaves the
 /// database exactly as it was or moves every staged row into `Config`.
 pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
