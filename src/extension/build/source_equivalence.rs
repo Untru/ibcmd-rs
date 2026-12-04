@@ -426,8 +426,7 @@ mod tests {
         );
         let mut base = ResolvedIndexes {
             type_index: [(ID.to_owned(), "cfg:CatalogRef.Sample".to_owned())].into(),
-            object_refs: Default::default(),
-            compatibility_mode: None,
+            ..ResolvedIndexes::default()
         };
         assert!(native_normalization(&source, &output, Some(&base)));
         assert!(!super::native_normalization(
