@@ -6,12 +6,21 @@ use crate::resource_diagnostics::{SourceResourceKind, source_resource_failure};
 use anyhow::Result;
 use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_core::storage::StorageBuildError;
-use std::{fs, path::Path};
+use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+pub(super) type ModelContextCache =
+    Mutex<BTreeMap<(PathBuf, String), Arc<crate::metadata_model::DescriptorContext>>>;
 
 #[derive(Clone, Copy)]
 pub(super) struct StageResources<'a> {
     pub policy: SourceOperationPolicy,
     check: &'a (dyn Fn() -> Result<(), StorageBuildError> + Sync),
+    model_cache: Option<&'a ModelContextCache>,
 }
 
 impl<'a> StageResources<'a> {
@@ -19,6 +28,7 @@ impl<'a> StageResources<'a> {
         Self {
             policy: SourceOperationPolicy::Bounded,
             check: &|| Ok(()),
+            model_cache: None,
         }
     }
 
@@ -26,6 +36,7 @@ impl<'a> StageResources<'a> {
         Self {
             policy: SourceOperationPolicy::Source,
             check,
+            model_cache: None,
         }
     }
 
@@ -37,6 +48,50 @@ impl<'a> StageResources<'a> {
                     .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
             }),
         }
+    }
+
+    /// A live patch stage can need the complete typed source graph for an
+    /// initially absent body. Index it once per invocation, not per body;
+    /// the normal retained native-row patches never acquire this cache.
+    pub fn with_model_cache<'b>(self, cache: &'b ModelContextCache) -> StageResources<'b>
+    where
+        'a: 'b,
+    {
+        StageResources {
+            policy: self.policy,
+            check: self.check,
+            model_cache: Some(cache),
+        }
+    }
+
+    pub fn model_context(
+        self,
+        root: &Path,
+        version: &str,
+        source: Option<&crate::module_blob::MetadataSourceContext>,
+    ) -> Result<Arc<crate::metadata_model::DescriptorContext>> {
+        self.check()?;
+        let build = || -> Result<_> {
+            let mut context = crate::metadata_model::DescriptorContext::new(root, version)?;
+            if let Some(source) = source {
+                context.source = source.clone();
+            }
+            self.check()?;
+            Ok(Arc::new(context))
+        };
+        let Some(cache) = self.model_cache else {
+            return build();
+        };
+        let mut cached = cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("typed source graph cache poisoned"))?;
+        let identity = (root.to_path_buf(), version.to_owned());
+        if let Some(context) = cached.get(&identity) {
+            return Ok(context.clone());
+        }
+        let context = build()?;
+        cached.insert(identity, context.clone());
+        Ok(context)
     }
 
     pub fn is_source(self) -> bool {

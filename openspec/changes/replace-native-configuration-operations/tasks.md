@@ -268,7 +268,11 @@ and `verify-change` / `review-change` to each integrated increment.
   [populated Role File controls](evidence/retained-role-runtime-users-20261204.md)
   prove descriptive edits with assigned users, without changing any rights
   body or user assignment; all eight directions were replayed on clean
-  `541148c9` with the counts-only comparator and immediate cleanup. Actual assigned-user SQL and structural/rights
+  `541148c9` with the counts-only comparator and immediate cleanup. The
+  MSSQL 8.5.1 assigned-user control then confirmed ordinary runtime user
+  provisioning and complete preservation on a descriptive-apply refusal;
+  the isolated descriptor route now has a passing two-profile regression.
+  Actual successful assigned-user SQL and structural/rights
   lifecycle, independent same-stage reference and complete family
   matrix remain open.
   [Existing Style membership and body lifecycle](evidence/existing-style-membership-20261204.md)

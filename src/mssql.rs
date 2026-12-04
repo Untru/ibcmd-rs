@@ -3969,7 +3969,8 @@ fn stage_source_objects_patch(
     } else {
         ibcmd_core::source_policy::SourceOperationPolicy::Bounded
     };
-    let resources = StageResources::for_operation(policy);
+    let model_cache = stage_resources::ModelContextCache::default();
+    let resources = StageResources::for_operation(policy).with_model_cache(&model_cache);
     resources.check()?;
 
     // A partial import of files also scans the files themselves: the guard
@@ -6021,12 +6022,10 @@ fn prepare_template_body_row_with_resources(
     let kind = TemplateKind::parse(&template_type)
         .map_err(|error| anyhow!("unsupported Template body: {error}"))?;
     match kind {
-        // Every ERP УХ graphical schema template (64) is stored in the
-        // business-process flowchart grammar with its pictures inline, which
-        // the XML alone cannot give back (38 of them lost their Items
-        // pictures). Until that grammar has a base-free writer, patch the
-        // target's own row the way a business-process flowchart is loaded;
-        // a target without such a row gets the XML.
+        // Retain the actual native flowchart record when a prior body exists:
+        // its layout and historical item counter can be richer than the XML.
+        // An absent body uses the same complete native model writer as initial
+        // publication, including inline pictures and the exact profile layout.
         TemplateKind::GraphicalSchema => {
             let Some(body_path) = infer_raw_deflated_template_body_path(xml_path, kind.as_str())
             else {
@@ -6036,39 +6035,72 @@ fn prepare_template_body_row_with_resources(
                 return Ok(Vec::new());
             }
             let body_id = format!("{}.0", properties.uuid);
-            let base = fetch_optional_config_blob(sql, database, &body_id)?;
-            let brace_base = base.filter(|blob| {
-                crate::compiler::families::native::inflate(blob).is_ok_and(|plain| {
-                    let text = String::from_utf8_lossy(&plain);
-                    text.trim_start_matches('\u{feff}')
-                        .trim_start()
-                        .starts_with("{5,")
-                })
-            });
-            if let Some(base) = brace_base {
-                let xml = fs::read(&body_path).with_context(|| {
-                    format!(
-                        "failed to read GraphicalSchema Template {}",
-                        body_path.display()
-                    )
-                })?;
-                let packed = pack_business_process_flowchart_blob_from_xml(&base, &xml)
-                    .with_context(|| {
-                        format!(
-                            "failed to pack GraphicalSchema Template {}",
-                            body_path.display()
-                        )
-                    })?;
-                return Ok(vec![PreparedMetadataBodyStage {
-                    body_id,
-                    path: body_path,
-                    blob: packed.blob,
-                    blob_sha256: packed.output_sha256,
-                }]);
+            if let Some(base) = fetch_optional_config_blob(sql, database, &body_id)? {
+                let plain = crate::compiler::families::native::inflate(&base)
+                    .context("invalid prior GraphicalSchema body")?;
+                let text = String::from_utf8_lossy(&plain);
+                if text
+                    .trim_start_matches('\u{feff}')
+                    .trim_start()
+                    .starts_with("{5,")
+                {
+                    let xml = read_stage_source_with_resources(source, &body_path, resources)
+                        .with_context(|| {
+                            format!(
+                                "failed to read GraphicalSchema Template {}",
+                                body_path.display()
+                            )
+                        })?;
+                    let packed = pack_business_process_flowchart_blob_from_xml(&base, &xml)
+                        .with_context(|| {
+                            format!(
+                                "failed to patch GraphicalSchema Template {}",
+                                body_path.display()
+                            )
+                        })?;
+                    return Ok(vec![PreparedMetadataBodyStage {
+                        body_id,
+                        path: body_path,
+                        blob: packed.blob,
+                        blob_sha256: packed.output_sha256,
+                    }]);
+                }
+                // Older own builds could have stored the direct XML variant.
+                // Only that recognized compatibility representation can be
+                // rebuilt; an unreadable prior row is not treated as absence.
+                ibcmd_compiler::compiler::bodies::template::decode_compatible_template(kind, &base)
+                    .context("unrecognized prior GraphicalSchema body")?;
             }
-            prepare_raw_template_body_row_with_resources(
-                body_path, properties, kind, source, resources,
+            let root = source.map(|source| source.source_root())
+                .or_else(|| xml_path.ancestors().skip(1).find(|path| path.join("Configuration.xml").is_file()))
+                .context("native GraphicalSchema compilation requires the owning configuration source root")?;
+            let model = resources.model_context(root, &axes.xml_dialect().to_string(), source)?;
+            let compiled = crate::metadata_model::bodies_rows::compile_body_rows(
+                &properties.kind,
+                xml_path,
+                xml,
+                &model,
             )
+            .with_context(|| {
+                format!(
+                    "failed to compile native GraphicalSchema Template {}",
+                    body_path.display()
+                )
+            })?;
+            let [row] = compiled.as_slice() else {
+                bail!("GraphicalSchema model must emit exactly one present body");
+            };
+            anyhow::ensure!(
+                row.file_name == body_id && row.source == body_path,
+                "GraphicalSchema model body identity differs"
+            );
+            let blob = resources.deflate(&row.text)?;
+            Ok(vec![PreparedMetadataBodyStage {
+                body_id,
+                path: body_path,
+                blob_sha256: hex_sha256(&blob),
+                blob,
+            }])
         }
         TemplateKind::DataCompositionAppearanceTemplate
         | TemplateKind::DataCompositionSchema
@@ -15419,6 +15451,61 @@ mod tests {
         );
         assert!(!row.current_staging_fetches_base_blob);
         assert!(row.reason.contains("without reading the active Config row"));
+    }
+
+    #[test]
+    fn restored_graphical_template_uses_native_model_body_without_active_row() {
+        for profile in ["8.3.27.2214", "8.5.1.1529"] {
+            let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "tests/fixtures/1c-fixtures/coverage/{profile}/combined/native"
+            ));
+            let cache = super::stage_resources::ModelContextCache::default();
+            let resources = super::StageResources::bounded().with_model_cache(&cache);
+            let source = MetadataSourceContext::new(root.clone());
+            for name in [
+                "CovGraphicalSchemaBody",
+                "CovGraphicalSchemaImage",
+                "CovGraphicalSchemaGif",
+                "CovGraphicalSchemaPng",
+            ] {
+                let path = root.join(format!("CommonTemplates/{name}.xml"));
+                let xml = fs::read(&path).unwrap();
+                let properties = super::parse_simple_metadata_xml_properties(&xml).unwrap();
+                let axes = super::mssql_compile_axes_from_metadata_xml(&xml).unwrap();
+                let actual = super::prepare_template_body_row_with_resources(
+                    &crate::sql::SqlExec::detached(super::BASE_FREE_MISSING_ROW),
+                    "missing-active-row",
+                    &path,
+                    &xml,
+                    &properties,
+                    Some(&source),
+                    &axes,
+                    resources,
+                )
+                .unwrap();
+                let context = resources
+                    .model_context(&root, &axes.xml_dialect().to_string(), Some(&source))
+                    .unwrap();
+                let expected = crate::metadata_model::bodies_rows::compile_body_rows(
+                    &properties.kind,
+                    &path,
+                    &xml,
+                    &context,
+                )
+                .unwrap();
+                assert_eq!(actual.len(), 1);
+                assert_eq!(expected.len(), 1);
+                assert_eq!(actual[0].body_id, expected[0].file_name);
+                let plain = crate::compiler::families::native::inflate(&actual[0].blob).unwrap();
+                assert!(
+                    plain == expected[0].text,
+                    "{profile} {name}: restoration differs from the native model row"
+                );
+                crate::metadata_model::bodies_flowchart::validate_graphical_template(&plain)
+                    .unwrap();
+            }
+            assert_eq!(cache.lock().unwrap().len(), 1);
+        }
     }
 
     #[test]

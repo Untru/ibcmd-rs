@@ -187,3 +187,42 @@ copies by this addition.
 
 The complete root MSSQL lifecycle still requires the next clean sealed
 live replay; the successful unit checks alone are not the live result.
+
+## Fourth sealed MSSQL root replay and restoration diagnosis
+
+Candidate `0c31949d2713007bd6be308d8a5f9ae9f08c51b6`, executable
+SHA256 `097201d493a6dcd025d180236df8148d5689d0ac56465b14599a8e47f2654d5b`.
+Run `own-retained-resources-sql-c38a0ddfa63949689346a3bd971dba76`,
+manifest SHA256 `605bd6431aea80341ce98f44a5c73b898d21624ac2c495841e497d9d311e53b7`.
+Both exact profiles now pass the existing body and descriptor edits and
+their inverses, omission, and subsequent restoration at source import.
+Both refuse restoration at apply, preserving the staged SQL preimage.
+The persisted synthetic snapshots localize the sole unreadable body to
+the restored GraphicalSchema: the legacy source staging writer compressed
+raw XML when no active row existed, while the measured native physical
+body has brace framing. GraphicalSchema is not an untyped raw XML template.
+All disposable SQL candidates were dropped (verified absence) and case
+scratch removed (28,127,276 inventoried bytes); zero native invocations.
+
+The importer now uses the existing typed GraphicalSchema model compiler for
+an absent previous body row, with the same complete source descriptor
+context used by initial publication. A present, valid native row retains
+the established patch writer; failed retrieval, decoding, or unsupported
+prior representations still fail closed. A source-invocation scoped cache
+shares the immutable descriptor context across restored bodies and avoids
+rescanning the entire configuration for each body. The regression
+`restored_graphical_template_uses_native_model_body_without_active_row`
+failed before the correction and passes afterwards (1 test, both exact
+profiles, four public plain/image/GIF/PNG variants per profile). It binds
+the resulting bytes to the independent typed compiler and checks the
+GraphicalSchema body validator. A clean sealed live replay is still needed
+to establish the previously refused apply state.
+
+Targeted integration of both corrections: `cargo xtask check --base
+0c31949d2713007bd6be308d8a5f9ae9f08c51b6` passed all four steps (format,
+workspace-crate clippy, root compile check, 479 config-apply tests passed,
+zero failed, 47 pre-existing ignored); strict OpenSpec and physical-adapter
+policy passed. `cargo test --locked -p ibcmd-rs --lib graphical
+--no-default-features`: 2 passed, zero failed. The cleanup-receipt test
+module ran 13 tests (12 passed,
+one platform-specific skip).

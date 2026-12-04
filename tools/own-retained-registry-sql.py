@@ -350,6 +350,15 @@ def disposable_case_entry(path):
             or (path.is_file() and path.suffix.lower() in ('.cf', '.1cd', '.bak')))
 
 
+def cleanup_complete(receipt):
+    cleanup = receipt.get('cleanup') or {}
+    scratch = cleanup.get('scratch')
+    return (isinstance(scratch, dict) and scratch.get('complete') is True
+            and cleanup.get('candidate') in ('dropped; verified absence',
+                                            'creation incomplete; verified absence',
+                                            'no SQL database created'))
+
+
 def remove_verified_scratch(target, parent_identity, identity):
     # Only these inventoried direct children are ever removed; never the
     # case receipt directory, shared lab root, or previously saved controls.
@@ -457,19 +466,21 @@ class OwnCase(SQL.Case):
             self.receipt['success'] = False
             self.record()
 
-    def prune_scratch(self):
+    def prune_scratch(self, *, retain_database=False):
         # All configuration and SQL subprocesses are synchronous and have
         # exited. Confirm that no other running process references the exact
         # unique run or SQL directory before touching owned filesystem data.
         SQL.require(path_identity(self.run) == self.case_identity, 'owned case path changed')
         db_dir = self.own_db.directory
         roots = [self.case_identity[0]]
-        if db_dir.exists():
+        if db_dir.exists() and not retain_database:
             SQL.require(self.backend == 'mssql' and db_dir.name == self.own_db.id
                         and db_dir.resolve(strict=True).parent == (LAB / 'sql').resolve(strict=True), 'unexpected SQL scratch directory')
             roots.append(db_dir.resolve(strict=True))
         self.call('scratch-process-guard', [SQL.PS, '-NoProfile', '-NonInteractive', '-Command', scratch_process_guard_script(roots)], cleanup=True)
         scratch = {'free_before': shutil.disk_usage(LAB).free, 'planned': {}, 'removed': [], 'retained': {}}
+        if retain_database:
+            scratch['retained']['database'] = 'registered owned database; absence not verified'
         self.receipt['cleanup']['scratch'] = scratch
         targets = []
         rights_evidence = {}
@@ -498,7 +509,7 @@ class OwnCase(SQL.Case):
                 scratch['retained']['case/' + entry.name] = 'unclassified directory; retained pending evidence/ownership review'
         if rights_evidence:
             scratch['retained']['case/rights-evidence'] = {'reason': 'minimal exact Rights/header pair required for read-only independent re-verification', 'files': rights_evidence}
-        if db_dir.exists():
+        if db_dir.exists() and not retain_database:
             sql_parent = path_identity(db_dir.parent)
             db_identity = path_identity(db_dir)
             SQL.require(db_identity[0].parent == sql_parent[0], 'SQL scratch escaped lab parent')
@@ -847,6 +858,11 @@ def main():
                 job.cleanup()
             index['cases'].append({'backend': backend, 'profile': plan[0], 'case': plan[1], 'success': job.receipt.get('success', False), 'error': job.receipt.get('error'), 'cleanup': job.receipt['cleanup'], 'receipt_sha256': SQL.fixture.sha(job.run / 'manifest.json')})
             SQL.save(root / 'manifest.json', index)
+            if not cleanup_complete(job.receipt):
+                index['stopped_reason'] = 'previous owned cleanup not confirmed; no further cases started'
+                SQL.save(root / 'manifest.json', index)
+                print('manifest', root / 'manifest.json', SQL.fixture.sha(root / 'manifest.json'), flush=True)
+                return 1
     index['complete'] = True
     SQL.save(root / 'manifest.json', index)
     print('manifest', root / 'manifest.json', SQL.fixture.sha(root / 'manifest.json'), flush=True)

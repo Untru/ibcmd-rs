@@ -32,6 +32,21 @@ pub(crate) fn role_stage_for_membership(
     include_rights: bool,
     default_role: bool,
 ) -> RoleStage {
+    role_stage_variant(profile, include_role, include_rights, default_role, None)
+}
+
+#[allow(dead_code)] // shared fixture is also compiled by the first-publication integration harness
+pub(crate) fn role_stage_with_comment(profile: BootstrapProfile) -> RoleStage {
+    role_stage_variant(profile, true, true, false, Some("Changed description"))
+}
+
+fn role_stage_variant(
+    profile: BootstrapProfile,
+    include_role: bool,
+    include_rights: bool,
+    default_role: bool,
+    comment: Option<&str>,
+) -> RoleStage {
     assert!(!include_rights || include_role);
     let (runtime, dialect, empty) = match profile {
         BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -59,7 +74,12 @@ pub(crate) fn role_stage_for_membership(
     } else {
         configuration
     };
-    let role_xml = Arc::new(fs::read(public.join("Roles/CovObjectRights.xml")).unwrap());
+    let mut role_xml = fs::read_to_string(public.join("Roles/CovObjectRights.xml")).unwrap();
+    if let Some(comment) = comment {
+        assert_eq!(role_xml.matches("<Comment/>").count(), 1);
+        role_xml = role_xml.replace("<Comment/>", &format!("<Comment>{comment}</Comment>"));
+    }
+    let role_xml = Arc::new(role_xml.into_bytes());
     let role = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&role_xml)
         .unwrap()
         .uuid;

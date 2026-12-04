@@ -1065,11 +1065,7 @@ fn bind_with_registration(
     let retained_owned_form_body = owned_form
         .as_ref()
         .is_some_and(|stage| stage.proof.retained_body_only());
-    let registered_display = if proof.is_none()
-        && owned.is_none()
-        && owned_form.is_none()
-        && distributed_empty.is_some()
-    {
+    let registered_display = if proof.is_none() && owned.is_none() && owned_form.is_none() {
         crate::portable::display::admit_registered_descriptor(source, &check)?
     } else {
         None
@@ -1113,6 +1109,12 @@ fn bind_with_registration(
         crate::portable::registrationless_node_scope(
             source,
             stage.proof.registration_free_node_ids.as_ref(),
+            node_relations,
+        )?
+    } else if registered_display.is_some() {
+        crate::portable::registrations::registrationless_descriptor_scope(
+            source,
+            profile,
             node_relations,
         )?
     } else {
@@ -1190,12 +1192,19 @@ fn bind_with_registration(
     let old_registry = logical_stored_row("Params", &source.params, REGISTRY)?
         .context("retained root leaf registry absent")?;
     if let Some(display) = registered_display {
-        let bound = distributed_empty.context("registered display scope disappeared")?;
         let (bytes, header_changes) =
             crate::portable::display::registry_projection(&old_registry, &display.changes)?;
         let mut guard = mssql::guard_sql(source)?;
-        append_retained_scope_guard(&mut guard, true, Some(bound));
-        let retained_registration = bound.transition(source, &[], &bytes)?;
+        append_retained_scope_guard(&mut guard, true, distributed_empty);
+        if distributed_empty.is_none()
+            && let Some(census) = node_relations
+        {
+            append_node_relation_guard(&mut guard, census)?;
+        }
+        let retained_registration = distributed_empty
+            .map(|bound| bound.transition(source, &[], &bytes))
+            .transpose()?
+            .flatten();
         return Ok(Some(BoundRegistryEdit {
             descriptors: display.descriptors,
             owned_form_owners: BTreeSet::new(),
@@ -1219,7 +1228,7 @@ fn bind_with_registration(
             scheduled_jobs: None,
             functional_option_stores: Vec::new(),
             property_gate_reasons: None,
-            distributed_registration_bound: true,
+            distributed_registration_bound: distributed_empty.is_some(),
             retained_registration,
         }));
     }
@@ -1922,6 +1931,72 @@ mod tests {
         assert_eq!(before.catalog, after.catalog);
         assert_eq!(before.changed, after.changed);
         transition_packed(profile, before.packed, after.packed)
+    }
+
+    #[test]
+    fn isolated_role_description_preserves_rights_without_security_lifecycle() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = role_fixture::role_stage(profile);
+            let after = role_fixture::role_stage_with_comment(profile);
+            let role = before.row.strip_suffix(".0").unwrap().to_owned();
+            assert_eq!(before.packed[&before.row], after.packed[&after.row]);
+            let (source, added, removed) = role_transition(profile, before, after);
+            assert!(added.is_empty() && removed.is_empty());
+            let verdict = check_change(&source, profile).unwrap();
+            assert!(
+                crate::portable::display::admit_registered_descriptor(&source, &verdict)
+                    .unwrap()
+                    .is_some()
+            );
+            let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+            let names = staged
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let active = source
+                .active
+                .iter()
+                .filter(|r| names.contains(r.name.as_str()))
+                .map(|r| {
+                    let item = meta(r);
+                    (item.key(), item)
+                })
+                .collect();
+            assert!(candidate(&SelectedSnapshot(&source), "synthetic", &staged, &active).unwrap());
+            let relations = NodeRelationCensus::from_fixture_schema(&source).unwrap();
+            let proof = bind_with_registration(
+                &source,
+                profile,
+                &staged,
+                &active,
+                Some(&relations),
+                None,
+                None,
+            )
+            .unwrap()
+            .expect("isolated retained-role descriptor publication proof");
+            assert_eq!(proof.descriptors, BTreeSet::from([role]));
+            assert!(!proof.role_lifecycle && !proof.distributed_registration_bound);
+            assert!(proof.added_rows.is_empty() && proof.removed_rows.is_empty());
+            assert!(proof.optional_leaf_bodies.is_empty());
+            assert_eq!(proof.old_registry, proof.registry.bytes);
+            assert_eq!(proof.header_changes, 0);
+            assert!(proof.guard.contains("registration preimage drifted"));
+            assert!(proof.guard.contains("Node relation census drifted"));
+            let foreign_node = NodeRelationCensus::read(["_Node53"]).unwrap();
+            assert!(
+                bind_with_registration(
+                    &source,
+                    profile,
+                    &staged,
+                    &active,
+                    Some(&foreign_node),
+                    None,
+                    None
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

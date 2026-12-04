@@ -12,7 +12,7 @@ use ibcmd_restructure::{
     service_cache::DB_NAMES,
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
-    BootstrapProfile, retained_registration_owners,
+    BootstrapProfile, RegistrationOwner, retained_registration_owners,
 };
 
 use super::{
@@ -42,6 +42,35 @@ pub(crate) fn is_registration_relation(name: &str) -> bool {
         .starts_with(&REGISTER.to_ascii_lowercase())
 }
 
+fn retained_owners(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<BTreeMap<String, RegistrationOwner>> {
+    let old = Rows::new(&source.active);
+    let stage = Rows::new(&source.staged);
+    let effective = old.overlay(&stage, &BTreeSet::new());
+    retained_registration_owners(
+        &old.packed_descriptor_inventory()?,
+        &effective.packed_descriptor_inventory()?,
+        profile,
+    )
+}
+
+/// Bind a descriptor-only edit that preserves every declared ExchangePlan
+/// to the registration-free logical and physical Node namespace. The SQL
+/// executor must additionally prove and guard registration-table absence.
+pub(crate) fn registrationless_descriptor_scope(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    relations: Option<&NodeRelationCensus>,
+) -> Result<bool> {
+    let owners = retained_owners(source, profile)?;
+    if owners.values().any(|owner| owner.distributed) {
+        return Ok(false);
+    }
+    node_namespace(source, &owners.into_keys().collect(), relations, false)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Node {
     pub definition: PhysicalTable,
@@ -64,14 +93,7 @@ impl Layout {
         profile: BootstrapProfile,
         inventory: &[String],
     ) -> Result<Option<Self>> {
-        let old = Rows::new(&source.active);
-        let stage = Rows::new(&source.staged);
-        let effective = old.overlay(&stage, &BTreeSet::new());
-        let owners = retained_registration_owners(
-            &old.packed_descriptor_inventory()?,
-            &effective.packed_descriptor_inventory()?,
-            profile,
-        )?;
+        let owners = retained_owners(source, profile)?;
         if !owners.values().any(|owner| owner.distributed) {
             return Ok(None);
         }

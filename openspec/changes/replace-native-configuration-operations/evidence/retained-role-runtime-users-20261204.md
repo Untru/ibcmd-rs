@@ -158,3 +158,56 @@ independent of the disposable build cache. The offline receipt parser tests
 also verify refusal when an unrelated generation changes. This is still
 descriptive assigned-user File publication, not evidence of assigned-user
 Role membership/Rights/administration transitions or their SQL equivalents.
+
+## Assigned-user SQL replay: descriptive edit, failing-first
+
+Candidate `0c31949d2713007bd6be308d8a5f9ae9f08c51b6`, executable
+SHA256 `097201d493a6dcd025d180236df8148d5689d0ac56465b14599a8e47f2654d5b`.
+`tools/own-retained-role-display-sql.py` starts from a disposable copy of the
+same immutable public File seed. All source creation, export, import and
+apply operations are performed by the sealed candidate; the exact installed
+Enterprise runtime is exclusively used for synthetic user provisioning via
+its application API, not source I/O. A one-time administrator password is
+used only within the test for ordinary authenticated removal of the test
+registration and is not stored in receipts or source.
+
+On MSSQL 8.5.1.1529 isolated, the runtime confirmed user provisioning and
+role assignments, then ordinary authenticated unregister succeeded.
+The held census had 73 relations and three user rows; the other three
+user-security relations had zero rows. The forward comment-only source
+stage succeeded, while apply refused `staged descriptor has no typed
+Catalog/Document Help route`. Every relation, including all user data, and
+the entire staged preimage compared equal before/after refusal. The
+comparison is an in-memory salted aggregate per relation: no individual
+user values, authentication material, or security hashes are emitted.
+The target was dropped with verified absence and scratch was removed
+(3,922,883 inventoried bytes); no native source invocation.
+Run `own-assigned-role-sql-2d107e96409a42a9ab88ea108c6f3c71`, manifest SHA256
+`a354eb14e6769ecc0782f187ea51b190b69e6713f1ae2bdd3ac94ab5ca51c520`.
+
+Earlier registration attempts on 8.3.27 MSSQL and PostgreSQL, and 8.5.1
+PostgreSQL, refused; their owned candidates were dropped. One earlier
+8.5.1 MSSQL test registration remains because the runtime requires
+infobase-administrator authentication to unregister it. The owned SQL
+data/log allocation totals 64 MiB; the independent source and temporary
+copies total under 4 MiB. Exact custody and a source hash inventory were
+saved; a subsequent filesystem cleanup request was blocked by tool policy.
+No protected registration or database file was removed, and no further
+assigned-user SQL replay may accumulate similar scratch until resolved.
+The new runner separately prunes verified idle source-only scratch when
+registration cleanup refuses, and stops its matrix before the next case
+if cleanup cannot be confirmed. The same inter-case gate is applied to
+the root resource and registry SQL runners.
+
+The isolated SQL descriptor proof now reuses the existing exact retained
+display/Registry binding, independently verifies the unchanged Node owner
+namespace, and transactionally guards both the registration-table absence
+and extension preimage. Only descriptor display changes qualify; rights
+body or membership changes are not admitted by that proof. Distributed
+scope still uses its existing explicit registration transition. The test
+`isolated_role_description_preserves_rights_without_security_lifecycle`
+failed before the correction (no publication proof), then passed on both
+profiles without changing the Rights body or Registry bytes. This is a
+unit result, not successful live assigned-user SQL acceptance. The live
+matrix, including actual Roles/Rights/membership and nonempty security
+relations, remains open.

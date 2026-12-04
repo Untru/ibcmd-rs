@@ -497,6 +497,13 @@ def main():
                                          'error':case.receipt.get('error'),'cleanup':case.receipt.get('cleanup'),
                                          'receipt_sha256':HELPER.sha(case.run/'manifest.json')})
                 SQL.save(root/'manifest.json',receipt)
+                clean = (case.receipt.get('cleanup', {}).get('removed') is True
+                         if backend == 'file' else OWN.cleanup_complete(case.receipt))
+                if not clean:
+                    receipt['stopped_reason']='previous owned cleanup not confirmed; no further cases started'
+                    SQL.save(root/'manifest.json',receipt)
+                    print('manifest',root/'manifest.json',HELPER.sha(root/'manifest.json'),flush=True)
+                    return 1
     receipt['complete']=True;SQL.save(root/'manifest.json',receipt)
     print('manifest',root/'manifest.json',HELPER.sha(root/'manifest.json'),flush=True)
     return 0 if all(case['success'] for case in receipt['cases']) else 1

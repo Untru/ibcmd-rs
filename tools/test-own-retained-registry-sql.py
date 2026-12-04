@@ -231,6 +231,29 @@ class ScratchCleanupTests(unittest.TestCase):
             self.assertEqual((case.run / 'diagnostic-failed-catalog.json').read_bytes(), b'unconverted evidence')
             self.assertEqual((case.run / 'before.snapshot.json').read_bytes(), b'normalized receipt')
 
+    def test_cleanup_of_idle_sources_never_touches_database_retained_for_registration(self):
+        with tempfile.TemporaryDirectory(prefix='own-registry-retained-db-') as directory:
+            lab = Path(directory)
+            case = object.__new__(own.OwnCase)
+            case.run = lab / 'case'; case.run.mkdir()
+            case.case_identity = own.path_identity(case.run)
+            case.case, case.backend = 'assigned-role-isolated', 'mssql'
+            physical = lab / 'sql/12345678'; physical.mkdir(parents=True)
+            case.own_db = SimpleNamespace(directory=physical, id='12345678')
+            case.receipt = {'cleanup': {'registration': 'blocked'}, 'snapshots': {}, 'success': False}
+            case.call = lambda *args, **kwargs: None
+            case.record = lambda: None
+            (physical / 'data.mdf').write_bytes(b'owned database retained')
+            source = case.run / 'baseline-source'; source.mkdir()
+            (source / 'Configuration.xml').write_bytes(b'synthetic source')
+            with patch.object(own, 'LAB', lab):
+                case.prune_scratch(retain_database=True)
+            self.assertFalse(source.exists())
+            self.assertEqual((physical / 'data.mdf').read_bytes(), b'owned database retained')
+            self.assertFalse(own.cleanup_complete(case.receipt))
+            self.assertFalse(case.receipt['cleanup']['scratch']['complete'])
+            self.assertEqual(case.receipt['cleanup']['scratch']['removed'], ['case/baseline-source'])
+
 
 class RoleDisplayReceiptTests(unittest.TestCase):
     def test_role_display_proves_only_role_generation_changed(self):
