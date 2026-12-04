@@ -35,6 +35,7 @@ pub mod exchange_membership;
 pub mod exec;
 pub mod extensions;
 pub mod names;
+pub mod new_storage;
 pub mod object;
 pub mod plan;
 pub mod reader;
@@ -44,6 +45,8 @@ pub mod schema;
 pub mod script;
 pub mod size_guard;
 pub mod storage;
+pub mod storage_caches;
+pub mod storage_descriptor;
 pub mod xdto;
 
 #[cfg(test)]

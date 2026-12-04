@@ -13,12 +13,119 @@ use crate::restructure::caches::root::{class_of_kind, collection_of, collections
 use crate::restructure::caches::tests_corpus::{ROOT_ROW, Snap, lab_snap, row_name};
 use crate::restructure::common::{COMMON_ATTRIBUTE_CLASS, CommonAttribute, CommonAttributes};
 use crate::restructure::entry::{
-    EntryInput, Kind, RefTables, RegisterMembers, independent_register_entry, main_entry,
+    EntryInput, Kind, RefTables, RegisterMembers, boolean_constant_entry,
+    independent_register_change_entry, independent_register_entry, main_entry,
 };
 
 const DEFINED_TYPE_CLASS: &str = "c045099e-13b9-4fb6-9d50-fca00202971e";
 use crate::restructure::names::DbNames;
 use crate::restructure::schema::{DbSchema, TableView, TypeEntry, declared_indexes};
+
+#[test]
+fn boolean_constant_value_table_matches_native_separator_layouts() {
+    let constant = "10000000-0000-4000-8000-000000000001";
+    let separator = "10000000-0000-4000-8000-000000000002";
+    let mut names = DbNames {
+        max: 0,
+        entries: vec![],
+    };
+    names.append(separator, "Fld", 42).unwrap();
+    names.append(constant, "Const", 43).unwrap();
+    names.append(constant, "Fld", 44).unwrap();
+
+    let mut common = CommonAttributes::default();
+    let entry = boolean_constant_entry(constant, &names, &common).unwrap();
+    let expected = br#"{"Const43","N",43,"",{2,{"Fld44",0,{1,{"L",0,0,"",0}},"",0},{"RecordKey",0,{1,{"B",1,0,"",0}},"",0}},{0},{1,{"ByKey",1,{1,"RecordKey"},1,0,0,{0},0,0}},1,"S",{0},{0},"",0,0}"#;
+    assert_eq!(entry, parse_row(expected).unwrap());
+
+    common.attributes.push(CommonAttribute {
+        uuid: separator.into(),
+        name: "Tenant".into(),
+        types: vec![TypeEntry::new("N", 7, 0, "", 0)],
+        content: BTreeMap::new(),
+        auto_use: true,
+        separates_data: true,
+        independent: true,
+        indexing: 0,
+    });
+    let entry = boolean_constant_entry(constant, &names, &common).unwrap();
+    let expected = br#"{"Const43","N",43,"",{3,{"Fld44",0,{1,{"L",0,0,"",0}},"",0},{"Fld42",0,{1,{"N",7,0,"",0}},"",0},{"RecordKey",0,{1,{"B",1,0,"",0}},"",0}},{0},{1,{"ByKey",1,{1,"RecordKey"},1,0,0,{0},0,0}},1,"S",{1,{{1,"Fld42"}}},{1,{{1,"Fld42"}}},"",0,0}"#;
+    assert_eq!(entry, parse_row(expected).unwrap());
+    let physical =
+        crate::restructure::schema::physical_tables(&TableView::new(&entry).unwrap()).unwrap();
+    assert_eq!(physical[0].indexes[0].columns, ["_Fld42", "_RecordKey"]);
+    assert!(physical[0].indexes[0].clustered && physical[0].indexes[0].unique);
+}
+
+#[test]
+fn independent_register_change_entries_match_both_native_key_shapes() {
+    let register = "10000000-0000-4000-8000-000000000001";
+    let dimension = "10000000-0000-4000-8000-000000000002";
+    let separator = "10000000-0000-4000-8000-000000000003";
+    let key = Member {
+        uuid: dimension.into(),
+        name: "Code".into(),
+        synonyms: vec![],
+        pattern: parse_row(br#"{"Pattern",{"N",14,0,0}}"#).unwrap(),
+        usage: None,
+        indexing: Some(0),
+    };
+    let mut names = DbNames {
+        max: 0,
+        entries: vec![],
+    };
+    names.append(dimension, "Fld", 42).unwrap();
+    names.append(separator, "Fld", 43).unwrap();
+    let refs = RefTables::default();
+    let mut common = CommonAttributes::default();
+    assert!(independent_register_change_entry(register, &[], &names, &refs, &common).is_err());
+    names.append(register, "InfoRgChngR", 44).unwrap();
+    let entry = independent_register_change_entry(register, &[], &names, &refs, &common).unwrap();
+    let expected = br#"{"InfoRgChngR44","N",44,"",{2,{"Node",0,{1,{"R",0,0,"",4}},"",0},{"MessageNo",1,{1,{"N",10,0,"",0}},"",0}},{0},{1,{"ByNodeMsg",1,{2,"Node","MessageNo"},0,0,0,{0},0,0}},1,"R",{0},{0},"",0,0}"#;
+    assert_eq!(entry, parse_row(expected).unwrap());
+    let physical =
+        crate::restructure::schema::physical_tables(&TableView::new(&entry).unwrap()).unwrap();
+    assert_eq!(physical.len(), 1);
+    assert_eq!(
+        physical[0]
+            .columns
+            .iter()
+            .map(|field| (field.name.as_str(), field.nullable))
+            .collect::<Vec<_>>(),
+        [
+            ("_NodeTRef", false),
+            ("_NodeRRef", false),
+            ("_MessageNo", true)
+        ]
+    );
+
+    common.attributes.push(CommonAttribute {
+        uuid: separator.into(),
+        name: "Tenant".into(),
+        types: vec![TypeEntry::new("N", 7, 0, "", 0)],
+        content: BTreeMap::new(),
+        auto_use: true,
+        separates_data: true,
+        independent: true,
+        indexing: 0,
+    });
+    let entry =
+        independent_register_change_entry(register, &[key], &names, &refs, &common).unwrap();
+    let expected = br#"{"InfoRgChngR44","N",44,"",{4,{"Node",0,{1,{"R",0,0,"",4}},"",0},{"MessageNo",1,{1,{"N",10,0,"",0}},"",0},{"Fld42",1,{1,{"N",14,0,"",0}},"",0},{"Fld43",0,{1,{"N",7,0,"",0}},"",0}},{0},{2,{"ByNodeMsg",1,{3,"Node","MessageNo","Fld42"},0,0,0,{0},0,0},{"ByDataKey",1,{2,"Fld42","Node"},1,0,0,{0},0,0}},1,"R",{1,{{1,"Fld43"}}},{1,{{1,"Fld43"}}},"",0,0}"#;
+    assert_eq!(entry, parse_row(expected).unwrap());
+    let physical =
+        crate::restructure::schema::physical_tables(&TableView::new(&entry).unwrap()).unwrap();
+    let keys: BTreeMap<_, _> = physical[0]
+        .indexes
+        .iter()
+        .map(|index| (index.clustered, index.columns.as_slice()))
+        .collect();
+    assert_eq!(
+        keys[&false],
+        ["_Fld43", "_NodeTRef", "_NodeRRef", "_MessageNo", "_Fld42"]
+    );
+    assert_eq!(keys[&true], ["_Fld43", "_Fld42", "_NodeTRef", "_NodeRRef"]);
+}
 
 #[test]
 fn independent_register_entry_uses_separate_resource_index_number_and_separator() {

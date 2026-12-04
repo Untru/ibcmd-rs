@@ -11,9 +11,11 @@ use ibcmd_restructure::extension::{SchemaPlan, TableChange};
 use sha2::{Digest, Sha256};
 
 use crate::restructure::caches::members::{Member, attribute_member};
+use crate::restructure::caches::plan::CacheRow;
 use crate::restructure::catalog::type_entries;
 use crate::restructure::extensions::{self, ChangedObject};
 use crate::restructure::names::{DbNames, inflate, next_number, version_row};
+use crate::restructure::new_storage;
 use crate::restructure::plan::{Inputs, Plan, PlanOptions};
 use crate::restructure::schema::{DbSchema, FieldEntry, TableView, insert_field};
 use crate::si::{self, Insertion, NewRecord};
@@ -36,6 +38,8 @@ pub struct ResourcePlan {
     names_and_schema: Plan,
     schema: SchemaPlan,
     appends: Vec<Append>,
+    pub created_caches: Vec<CacheRow>,
+    created_descriptions: Vec<String>,
 }
 
 fn stage_register(bytes: &[u8]) -> Result<Brace> {
@@ -47,6 +51,8 @@ impl ResourcePlan {
         inputs: &Inputs,
         options: &PlanOptions,
         requests: &[ResourceRequest<'_>],
+        new_objects: &[new_storage::Request<'_>],
+        new_exchange_members: &BTreeSet<String>,
     ) -> Result<Self> {
         ensure!(
             !options.skip_registry,
@@ -60,7 +66,18 @@ impl ResourcePlan {
             .map(|(_, row)| DbNames::parse_row(row))
             .collect::<Result<Vec<_>>>()?;
         let mut number = next_number(std::iter::once(&names).chain(&extension_names));
-        let mut changes = Vec::new();
+        let (mut changes, created_caches, created_descriptions) = if new_objects.is_empty() {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let created = new_storage::plan(
+                inputs,
+                new_objects,
+                new_exchange_members,
+                &mut names,
+                &mut number,
+            )?;
+            (created.changes, created.caches, created.descriptions)
+        };
         let mut appends = Vec::new();
 
         for request in requests {
@@ -92,6 +109,8 @@ impl ResourcePlan {
             names_and_schema,
             schema,
             appends,
+            created_caches,
+            created_descriptions,
         })
     }
 
@@ -108,20 +127,26 @@ impl ResourcePlan {
     }
 
     pub fn descriptions(&self) -> impl Iterator<Item = String> + '_ {
-        self.appends.iter().map(|append| {
-            let names = append.resources[append.retained..]
-                .iter()
-                .map(|member| member.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!(
-                "InformationRegister.{}: appended resources {names}",
-                append.name
-            )
-        })
+        self.created_descriptions
+            .iter()
+            .cloned()
+            .chain(self.appends.iter().map(|append| {
+                let names = append.resources[append.retained..]
+                    .iter()
+                    .map(|member| member.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "InformationRegister.{}: appended resources {names}",
+                    append.name
+                )
+            }))
     }
 
     pub fn update_registry(&self, text: &[u8]) -> Result<Vec<u8>> {
+        if self.appends.is_empty() {
+            return Ok(text.to_vec());
+        }
         let main = si::parse(text)?;
         let kind = main
             .kind_of_class(RESOURCES)

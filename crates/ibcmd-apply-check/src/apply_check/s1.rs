@@ -40,6 +40,7 @@ use super::tree_diff::ChangeOp;
 
 /// The kinds S1 restructures.
 const S1_KINDS: [&str; 2] = ["Catalog", "Document"];
+const NEW_STORAGE_KINDS: [&str; 2] = ["Constant", "InformationRegister"];
 
 /// A top-level object: `Catalog` and `_ДемоПартнеры`, and the Config row (or
 /// the file of a tree) that holds its descriptor.
@@ -517,6 +518,14 @@ fn one(reason: &Reason) -> Taken {
             resource: resource.to_owned(),
         });
     }
+    if NEW_STORAGE_KINDS.contains(&reason.kind.as_str())
+        && reason.rule == RuleId::ObjectWithStorageAddedOrDropped
+        && reason.op == Some(ChangeOp::Added)
+        && reason.path.is_empty()
+        && let Some(object) = top_level_object(reason)
+    {
+        return Taken::NewObject(object);
+    }
     if !S1_KINDS.contains(&reason.kind.as_str()) {
         return Taken::Refused(refuse(
             RefusalCode::KindOutsideS1,
@@ -711,7 +720,8 @@ fn configuration(reason: &Reason) -> Taken {
         && reason.op == Some(ChangeOp::Added)
         && let [children, listed] = reason.path.as_slice()
         && children.name == "ChildObjects"
-        && S1_KINDS.contains(&listed.name.as_str())
+        && (S1_KINDS.contains(&listed.name.as_str())
+            || NEW_STORAGE_KINDS.contains(&listed.name.as_str()))
         && let Some(name) = listed.label.as_deref().filter(|name| !name.is_empty())
     {
         return Taken::Listing(ObjectId {
@@ -1067,8 +1077,8 @@ mod tests {
             RefusalCode::ObjectRemoved
         );
         let register = classify(&verdict(vec![
-            new_object("InformationRegister", "R"),
-            listing("InformationRegister", "R"),
+            new_object("AccumulationRegister", "R"),
+            listing("AccumulationRegister", "R"),
         ]));
         assert_eq!(register.refusals.len(), 2);
         assert!(
@@ -1078,6 +1088,17 @@ mod tests {
                 .all(|r| r.code == RefusalCode::KindOutsideS1
                     || r.code == RefusalCode::ConfigurationOutsideS1)
         );
+    }
+
+    #[test]
+    fn new_registers_and_constants_require_a_matching_root_listing() {
+        for kind in ["InformationRegister", "Constant"] {
+            let pair = classify(&verdict(vec![new_object(kind, "N"), listing(kind, "N")]));
+            assert!(pair.accepted(), "{:?}", pair.refusals);
+            assert_eq!(pair.operations[0].name(), "add-object");
+            let missing = classify(&verdict(vec![new_object(kind, "N")]));
+            assert_eq!(missing.refusals[0].code, RefusalCode::ObjectListMismatch);
+        }
     }
 
     #[test]

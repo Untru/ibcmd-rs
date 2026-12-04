@@ -20,6 +20,10 @@ pub const FAMILIES: &[(&str, &[(&str, u32)])] = &[
     ("e61ef7b8-f3e1-4f4b-8ac7-676e90524997", &[("Catalog", 1)]),
     ("e2cb8e3e-31d7-4ebb-8cd2-3187c9586dce", &[("Catalog", 0)]),
     ("cc48cafe-e438-41a6-a8fc-b4e5abc0f313", &[("Constant", 1)]),
+    (
+        "07a69271-b204-40d7-842e-a5ce48c0c9bc",
+        &[("InformationRegister", 4)],
+    ),
     ("38bfd075-3e63-4aaa-a93e-94521380d579", &[("Document", 1)]),
     ("f72bc2d7-45ee-4e28-84f8-87e13876a85b", &[("Document", 0)]),
     ("474c3bf6-08b5-4ddc-a2ad-989cedf11583", &[("Enum", 0)]),

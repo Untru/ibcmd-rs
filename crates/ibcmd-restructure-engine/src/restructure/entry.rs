@@ -600,6 +600,56 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
     ]))
 }
 
+/// Build the value table of a Boolean constant outside exchange plans.
+/// The caller must prove its type and membership and allocate both names.
+pub fn boolean_constant_entry(
+    uuid: &str,
+    names: &DbNames,
+    common: &CommonAttributes,
+) -> Result<Brace> {
+    let number = names
+        .number_of(uuid, "Const")
+        .context("constant has no Const number in DBNames")?;
+    let value = fld(names, uuid, "constant value")?;
+    let mut fields = vec![field(&value, false, one("L", 0, 0, "", 0))];
+    let mut separated = Vec::new();
+    let mut independent = Vec::new();
+    for attribute in common.applying(uuid) {
+        if attribute.indexing != 0 || !attribute.separates_data {
+            bail!("unmeasured constant common attribute {}", attribute.name);
+        }
+        let name = fld(names, &attribute.uuid, &attribute.name)?;
+        fields.push(field(&name, false, attribute.types.clone()));
+        separated.push(name.clone());
+        if attribute.independent {
+            independent.push(name);
+        }
+    }
+    fields.push(field("RecordKey", false, one("B", 1, 0, "", 0)));
+    let key = IndexEntry {
+        name: "ByKey".to_owned(),
+        unique: true,
+        fields: vec!["RecordKey".to_owned()],
+        clustered: true,
+    };
+    Ok(brace_list![
+        Brace::str(format!("Const{number}")),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        list(fields),
+        list(vec![]),
+        list(vec![key.to_brace()]),
+        Brace::num(1),
+        Brace::str("S"),
+        separators(&separated),
+        separators(&independent),
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0),
+    ])
+}
+
 /// Members in the metadata order of each collection of an independent register.
 #[derive(Default)]
 pub struct RegisterMembers {
@@ -696,6 +746,92 @@ pub fn independent_register_entry(
         list(indexes.iter().map(IndexEntry::to_brace).collect()),
         Brace::num(1),
         Brace::str("S"),
+        separators(&separated),
+        separators(&independent),
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0),
+    ])
+}
+
+/// Build the change-registration table of a nonperiodical independent register
+/// that belongs to an exchange plan. `filter_dimensions` is the register's
+/// `MainFilter` dimensions in metadata order. Qualification for registration
+/// and the DBNames allocation are established by the caller.
+pub fn independent_register_change_entry(
+    uuid: &str,
+    filter_dimensions: &[Member],
+    names: &DbNames,
+    refs: &RefTables,
+    common: &CommonAttributes,
+) -> Result<Brace> {
+    let number = names
+        .number_of(uuid, "InfoRgChngR")
+        .context("register has no InfoRgChngR number in DBNames")?;
+    let mut fields = vec![
+        field("Node", false, one("R", 0, 0, "", 4)),
+        field("MessageNo", true, one("N", 10, 0, "", 0)),
+    ];
+    let mut dimensions = Vec::new();
+    for member in filter_dimensions {
+        let name = fld(names, &member.uuid, &member.name)?;
+        if dimensions.contains(&name) {
+            bail!("a register change filter repeats {}", member.name);
+        }
+        fields.push(field(&name, true, attribute_types(member, refs)?));
+        dimensions.push(name);
+    }
+
+    let mut separated = Vec::new();
+    let mut independent = Vec::new();
+    for attribute in common
+        .applying(uuid)
+        .into_iter()
+        .filter(|a| a.separates_data)
+    {
+        let name = fld(names, &attribute.uuid, &attribute.name)?;
+        if separated.contains(&name) || dimensions.contains(&name) || attribute.indexing != 0 {
+            bail!(
+                "unmeasured change-registration separator {}",
+                attribute.name
+            );
+        }
+        fields.push(field(&name, false, attribute.types.clone()));
+        separated.push(name.clone());
+        if attribute.independent {
+            independent.push(name);
+        }
+    }
+
+    let mut indexes = vec![IndexEntry {
+        name: "ByNodeMsg".into(),
+        unique: true,
+        fields: ["Node".into(), "MessageNo".into()]
+            .into_iter()
+            .chain(dimensions.iter().cloned())
+            .collect(),
+        clustered: false,
+    }];
+    if !dimensions.is_empty() {
+        dimensions.push("Node".into());
+        indexes.push(IndexEntry {
+            name: "ByDataKey".into(),
+            unique: true,
+            fields: dimensions,
+            clustered: true,
+        });
+    }
+
+    Ok(brace_list![
+        Brace::str(format!("InfoRgChngR{number}")),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        list(fields),
+        list(vec![]),
+        list(indexes.iter().map(IndexEntry::to_brace).collect()),
+        Brace::num(1),
+        Brace::str("R"),
         separators(&separated),
         separators(&independent),
         Brace::str(""),

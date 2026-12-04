@@ -30,25 +30,94 @@ fn owner_of(file: &str) -> Result<&str> {
 /// Read the original and staged physical rows. Multipart or absent bodies
 /// cannot be assessed by this narrow storage proof.
 pub fn read_content(source: &mut dyn RowSource, file: &str) -> Result<ContentChange> {
+    Ok(ContentChange {
+        active: read_payload(source, "Config", file)?,
+        staged: read_payload(source, "ConfigSave", file)?,
+    })
+}
+
+fn read_payload(source: &mut dyn RowSource, table: &str, file: &str) -> Result<Vec<u8>> {
     owner_of(file)?;
-    let mut content = ContentChange::default();
-    for (table, slot) in [
-        ("Config", &mut content.active),
-        ("ConfigSave", &mut content.staged),
-    ] {
-        let query =
-            format!("SELECT PartNo, BinaryData FROM dbo.{table} WHERE FileName = N'{file}'");
-        rows(source, &query, |mut row| {
-            ensure!(
-                slot.is_empty() && row.i64(0)? == 0,
-                "{table}.{file} is multipart"
-            );
-            *slot = row.take_binary(1)?;
-            Ok(())
-        })?;
-        ensure!(!slot.is_empty(), "{table}.{file} is missing");
+    let mut payload = Vec::new();
+    let query = format!("SELECT PartNo, BinaryData FROM dbo.{table} WHERE FileName = N'{file}'");
+    rows(source, &query, |mut row| {
+        ensure!(
+            payload.is_empty() && row.i64(0)? == 0,
+            "{table}.{file} is multipart"
+        );
+        payload = row.take_binary(1)?;
+        Ok(())
+    })?;
+    ensure!(!payload.is_empty(), "{table}.{file} is missing");
+    Ok(payload)
+}
+
+/// A content row outside the admitted changes cannot refer to a fresh storage
+/// object. This also checks that an active plan has no dangling reference
+/// that would silently start referring to such an object after the update.
+pub fn verify_new_storage_references(
+    source: &mut dyn RowSource,
+    inputs: &Inputs,
+    fresh: &BTreeMap<String, bool>,
+) -> Result<()> {
+    let root = configuration_uuid(&inputs.root_row)?;
+    let active = inputs
+        .staged
+        .old_descriptors
+        .get(&root)
+        .context("active configuration descriptor missing")?;
+    let pending = inputs.staged.new_descriptors.get(&root).unwrap_or(active);
+    let plan_ids = [active, pending]
+        .into_iter()
+        .map(|image| {
+            let tree = parse_row(&row_bytes(image))?;
+            Ok::<_, anyhow::Error>(
+                collections(&tree)
+                    .into_iter()
+                    .filter(|group| kind_of_class(&group.class) == Some("ExchangePlan"))
+                    .flat_map(|group| group.objects)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect::<BTreeSet<_>>();
+    for owner in plan_ids {
+        let file = format!("{owner}.1");
+        if let Some(change) = inputs.exchange_contents.get(&file) {
+            verify_members(&change.active, &file, fresh, false)?;
+            verify_members(&change.staged, &file, fresh, true)?;
+        } else {
+            for (table, files) in [
+                ("Config", &inputs.staged.old_files),
+                ("ConfigSave", &inputs.staged.new_files),
+            ] {
+                if files.contains(&file) {
+                    verify_members(&read_payload(source, table, &file)?, &file, fresh, false)?;
+                }
+            }
+        }
     }
-    Ok(content)
+    Ok(())
+}
+
+fn verify_members(
+    payload: &[u8],
+    file: &str,
+    fresh: &BTreeMap<String, bool>,
+    planned: bool,
+) -> Result<()> {
+    let members = members(payload).with_context(|| format!("exchange member graph of {file}"))?;
+    for (uuid, flag) in members {
+        if let Some(register) = fresh.get(&uuid) {
+            ensure!(
+                planned && *register && flag == 0,
+                "unplanned reference to new storage {uuid} in {file}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn members(payload: &[u8]) -> Result<BTreeMap<String, u8>> {
@@ -110,14 +179,19 @@ impl ContentChange {
     }
 }
 
-pub struct ExistingMemberships {
+pub struct Memberships {
     rows: Vec<String>,
     tables: BTreeSet<String>,
     descriptions: Vec<String>,
+    pub new_members: BTreeSet<String>,
 }
 
-impl ExistingMemberships {
-    pub fn plan(inputs: &Inputs, operations: &[(&str, &str)]) -> Result<Self> {
+impl Memberships {
+    pub fn plan(
+        inputs: &Inputs,
+        operations: &[(&str, &str)],
+        new_registers: &BTreeSet<&str>,
+    ) -> Result<Self> {
         let configuration = configuration_uuid(&inputs.root_row)?;
         let active = inputs
             .staged
@@ -144,6 +218,7 @@ impl ExistingMemberships {
             rows: Vec::new(),
             tables: BTreeSet::new(),
             descriptions: Vec::new(),
+            new_members: BTreeSet::new(),
         };
         for (file, label) in operations {
             let owner = owner_of(file)?;
@@ -158,6 +233,16 @@ impl ExistingMemberships {
                 .added_without_auto_registration()
                 .with_context(|| format!("ExchangePlan.{label}"))?;
             for member in &added {
+                if new_registers.contains(member.as_str())
+                    && !old_kinds.contains_key(member.as_str())
+                    && new_kinds
+                        .get(member.as_str())
+                        .and_then(|class| kind_of_class(class))
+                        == Some("InformationRegister")
+                {
+                    result.new_members.insert(member.to_owned());
+                    continue;
+                }
                 ensure!(
                     has_kind(member, "InformationRegister"),
                     "exchange plan {label} adds an object outside the existing information registers"
@@ -175,7 +260,7 @@ impl ExistingMemberships {
             }
             result.rows.push((*file).to_owned());
             result.descriptions.push(format!(
-                "ExchangePlan.{label}: added {} existing member(s) with automatic registration disabled",
+                "ExchangePlan.{label}: added {} member(s) with automatic registration disabled",
                 added.len()
             ));
         }

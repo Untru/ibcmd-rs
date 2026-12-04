@@ -6,6 +6,7 @@
 pub use ibcmd_restructure_engine::restructure::*;
 
 pub mod s1;
+mod vendor_support;
 
 /// The engine's size guard, and the guard of a structure phase the S1 gate
 /// has prepared.

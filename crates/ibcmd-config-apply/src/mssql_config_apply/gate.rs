@@ -101,15 +101,25 @@ impl GateVerdict {
     /// Adds a blocker. Public: a gate outside this module blocks what it does not
     /// cover, too.
     pub fn block(&mut self, row: &str, reason: impl Into<String>) {
-        self.restructuring_required = true;
         if self.blockers.len() < MAX_LISTED_BLOCKERS {
-            self.blockers.push(GateBlocker {
-                row: row.to_owned(),
-                reason: reason.into(),
-            });
+            self.collect_blocker(row, reason);
         } else {
+            self.restructuring_required = true;
             self.blockers_omitted += 1;
         }
+    }
+
+    fn collect_blocker(&mut self, row: &str, reason: impl Into<String>) {
+        self.restructuring_required = true;
+        self.blockers.push(GateBlocker {
+            row: row.to_owned(),
+            reason: reason.into(),
+        });
+    }
+
+    pub(crate) fn limit_reported_blockers(&mut self) {
+        self.blockers_omitted += self.blockers.len().saturating_sub(MAX_LISTED_BLOCKERS);
+        self.blockers.truncate(MAX_LISTED_BLOCKERS);
     }
 }
 
@@ -290,6 +300,19 @@ impl StructuralGate for ConservativeGate {
     }
 
     fn check(&self, input: &GateInput<'_>) -> Result<GateVerdict> {
+        let mut verdict = self.check_all(input, false)?;
+        verdict.limit_reported_blockers();
+        Ok(verdict)
+    }
+}
+
+impl ConservativeGate {
+    /// Keep every blocker until the restructuring gate has judged each one.
+    pub(crate) fn check_all(
+        &self,
+        input: &GateInput<'_>,
+        additive_rights: bool,
+    ) -> Result<GateVerdict> {
         let mut verdict = GateVerdict {
             gate: self.name().to_owned(),
             ..GateVerdict::default()
@@ -341,7 +364,7 @@ impl StructuralGate for ConservativeGate {
                         // stored block, the importer deflates it; the text is what counts
                         root_to_compare = true;
                     } else if name != "versions" && !identical {
-                        verdict.block(&row.name, format!("the service row {name} changes"));
+                        verdict.collect_blocker(&row.name, format!("the service row {name} changes"));
                     }
                 }
                 // an unchanged first part of a body row another part of which changes
@@ -351,7 +374,7 @@ impl StructuralGate for ConservativeGate {
                     changed_bodies.push((row, owner.to_owned(), suffix.to_owned()));
                 }
                 _ if identical => verdict.stats.rows_identical += 1,
-                RowName::Descriptor(_) if row.part != 0 => verdict.block(
+                RowName::Descriptor(_) if row.part != 0 => verdict.collect_blocker(
                     &row.name,
                     "a descriptor with a part number other than 0",
                 ),
@@ -360,7 +383,7 @@ impl StructuralGate for ConservativeGate {
                     None if input.accepted_new_rows.contains(&name_key) => {
                         verdict.stats.new_objects += 1;
                     }
-                    None => verdict.block(
+                    None => verdict.collect_blocker(
                         &row.name,
                         "a new object the own apply cannot create (only a new form or template of an existing object)",
                     ),
@@ -370,7 +393,7 @@ impl StructuralGate for ConservativeGate {
                         if first_parts.contains(&name_key) {
                             verdict.stats.extra_parts += 1;
                         } else {
-                            verdict.block(
+                            verdict.collect_blocker(
                                 &row.name,
                                 "a body part whose first part is not staged",
                             );
@@ -379,7 +402,7 @@ impl StructuralGate for ConservativeGate {
                         changed_bodies.push((row, owner.to_owned(), suffix.to_owned()));
                     }
                 }
-                RowName::Other => verdict.block(
+                RowName::Other => verdict.collect_blocker(
                     &row.name,
                     "a row name the own apply does not know (not a service row, descriptor or body row)",
                 ),
@@ -397,6 +420,7 @@ impl StructuralGate for ConservativeGate {
                 &changed_bodies,
                 &multi_part,
                 self.admit_unverified_roles,
+                additive_rights,
                 &mut verdict,
             )?;
         }
@@ -430,8 +454,8 @@ fn compare_descriptors(input: &GateInput<'_>, verdict: &mut GateVerdict) -> Resu
             (Ok(staged), Ok(active)) if staged == active => {
                 verdict.stats.descriptors_layout_only += 1;
             }
-            (Ok(_), Ok(_)) => verdict.block(&name, DESCRIPTOR_DIFFERS),
-            _ => verdict.block(&name, "a descriptor row that does not inflate"),
+            (Ok(_), Ok(_)) => verdict.collect_blocker(&name, DESCRIPTOR_DIFFERS),
+            _ => verdict.collect_blocker(&name, "a descriptor row that does not inflate"),
         }
         Ok(())
     })
@@ -451,7 +475,7 @@ fn compare_root(input: &GateInput<'_>, verdict: &mut GateVerdict) -> Result<()> 
             (Ok(staged), Ok(active)) if staged == active => {
                 verdict.stats.descriptors_layout_only += 1;
             }
-            _ => verdict.block("root", "the service row root changes"),
+            _ => verdict.collect_blocker("root", "the service row root changes"),
         }
         Ok(())
     })
@@ -625,6 +649,7 @@ fn classify_bodies(
     changed: &[(&RowMeta, String, String)],
     multi_part: &HashSet<String>,
     admit_unverified: bool,
+    additive_rights: bool,
     verdict: &mut GateVerdict,
 ) -> Result<()> {
     let kinds = read_kinds(input)?;
@@ -641,7 +666,7 @@ fn classify_bodies(
             Some(kind) => *kind,
             None if kinds.nested.contains(&owner_key) => "Command",
             None => {
-                verdict.block(
+                verdict.collect_blocker(
                     &row.name,
                     "the body's owner is not an object of the active configuration",
                 );
@@ -667,6 +692,14 @@ fn classify_bodies(
             ));
             continue;
         }
+        if kind == "WSReference" && suffix == "0" {
+            to_compare.push((
+                row,
+                "the web service definition or its imports differ".to_owned(),
+                Comparator::WsDefinition,
+            ));
+            continue;
+        }
         match SourceAssetRegistry.route_by_suffix(registry_family(kind), suffix) {
             Some(route) if role_is_admitted(route.role()) => {
                 *verdict
@@ -689,6 +722,7 @@ fn classify_bodies(
                 match route.role() {
                     SourceAssetRole::StandaloneContent => Comparator::UnorderedUuids,
                     SourceAssetRole::Predefined => Comparator::Predefined(kind),
+                    SourceAssetRole::Rights if additive_rights => Comparator::AdditiveRights,
                     _ => Comparator::Inflated,
                 },
             )),
@@ -705,7 +739,7 @@ fn classify_bodies(
         .into_iter()
         .partition(|(row, _, _)| multi_part.contains(&row.name.to_ascii_lowercase()));
     for (row, reason, _) in &multi {
-        verdict.block(
+        verdict.collect_blocker(
             &row.name,
             format!("{reason}; it has several parts, and only a single-part text can be compared"),
         );
@@ -725,6 +759,10 @@ enum Comparator {
     UnorderedUuids,
     /// Only the generated caption of a supported predefined root may differ.
     Predefined(&'static str),
+    /// The same WSDL and schema members, regardless of container storage layout.
+    WsDefinition,
+    /// Direct unconditional grants appended without altering prior entries or role settings.
+    AdditiveRights,
 }
 
 /// Two texts equal but for the order of their uuids.
@@ -834,6 +872,8 @@ fn compare_bodies(
                     (Ok(staged), Ok(active)) => staged == active || predefined_root_captions_equivalent(kind, &active, &staged),
                     _ => false,
                 },
+                Some(Comparator::WsDefinition) => super::body_parity::ws_definition_matches(&staged, &active),
+                Some(Comparator::AdditiveRights) => super::body_parity::rights_are_additive(&staged, &active),
                 _ => matches!((inflate_row(&staged), inflate_row(&active)), (Ok(staged), Ok(active)) if staged == active),
             };
             if is_equal {
@@ -842,15 +882,19 @@ fn compare_bodies(
             Ok(())
         })?;
     }
-    for (row, reason, _) in rows {
+    for (row, reason, comparator) in rows {
         if equal.contains(&row.name.to_lowercase()) {
+            let category = match comparator {
+                Comparator::AdditiveRights => "validated rights",
+                _ => "layout-only",
+            };
             *verdict
                 .stats
                 .bodies_by_role
-                .entry("layout-only".to_owned())
+                .entry(category.to_owned())
                 .or_default() += 1;
         } else {
-            verdict.block(&row.name, reason.as_str());
+            verdict.collect_blocker(&row.name, reason.as_str());
         }
     }
     Ok(())

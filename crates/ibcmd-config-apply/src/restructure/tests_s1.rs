@@ -277,6 +277,24 @@ fn an_s1_change_and_a_descriptor_the_check_finds_harmless_elsewhere_are_let_thro
     assert!(phase.is_some());
     assert_eq!(verdict.blockers_omitted, 0);
 
+    let rows = (0..250)
+        .map(|index| format!("ffffffff-0000-4000-8000-{index:012x}"))
+        .collect::<Vec<_>>();
+    let descriptors = rows.iter().map(String::as_str).collect::<Vec<_>>();
+    let full = conservative(&descriptors);
+    let base = inputs(OLD_ROW, NEW_ROW);
+    let check = check_of_a2();
+    let (verdict, phase) = decide(full.clone(), &check, &base, &options());
+    assert!(phase.is_some());
+    assert!(!verdict.restructuring_required);
+
+    let mut full = full;
+    full.blockers.last_mut().unwrap().reason = "unrecognized descriptor layout".to_owned();
+    let (verdict, phase) = decide(full, &check, &base, &options());
+    assert!(phase.is_none());
+    assert!(verdict.restructuring_required);
+    assert_eq!(verdict.blockers[0].row, rows[249]);
+
     // Many descriptors of that kind: the omitted ones are the conservative rule's too, and go with them.
     let mut crowded = conservative(&[CATALOG, elsewhere]);
     crowded.blockers_omitted = 300;

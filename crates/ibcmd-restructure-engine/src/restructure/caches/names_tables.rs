@@ -21,6 +21,8 @@ pub fn kind_names(kind: &str) -> Option<(&'static str, &'static str)> {
     Some(match kind {
         "Catalog" => ("Справочник", "Reference"),
         "Document" => ("Документ", "Document"),
+        "Constant" => ("Константа", "Const"),
+        "InformationRegister" => ("РегистрСведений", "InfoRg"),
         "Enum" => ("Перечисление", "Enum"),
         "ExchangePlan" => ("ПланОбмена", "Node"),
         "ChartOfCharacteristicTypes" => ("ПланВидовХарактеристик", "Chrc"),

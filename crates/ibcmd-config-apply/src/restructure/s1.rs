@@ -38,8 +38,11 @@ use crate::mssql_config_apply::gate::{
 };
 use crate::mssql_config_apply::sqlgen::ParamsRewrite;
 use crate::restructure::enumeration::{self, Append};
-use crate::restructure::exchange_membership::{ExistingMemberships, read_content};
+use crate::restructure::exchange_membership::{
+    Memberships, read_content, verify_new_storage_references,
+};
 use crate::restructure::names::{deflate, inflate};
+use crate::restructure::new_storage::{Request as NewStorageRequest, associated_options};
 use crate::restructure::plan::{Inputs, Plan, PlanOptions, plan};
 use crate::restructure::reader::{ClientSource, read_inputs};
 use crate::restructure::register_resource::{ResourcePlan, ResourceRequest};
@@ -228,12 +231,13 @@ fn rewrite_registry(
     rewrite_phase_cache(phase, inputs, registry::REGISTRY_ROW, true, |stored| {
         deflate(&update(&inflate(stored)?)?)
     })?;
+    bump_cache_versions(phase, inputs, &[registry::REGISTRY_ROW])
+}
+
+fn bump_cache_versions(phase: &mut StructurePhase, inputs: &Inputs, names: &[&str]) -> Result<()> {
     rewrite_phase_cache(phase, inputs, registry::VERSIONS_ROW, false, |stored| {
         let bom = [0xef, 0xbb, 0xbf];
-        let updated = registry::bump_versions(
-            stored.strip_prefix(&bom).unwrap_or(stored),
-            &[registry::REGISTRY_ROW],
-        )?;
+        let updated = registry::bump_versions(stored.strip_prefix(&bom).unwrap_or(stored), names)?;
         Ok(if stored.starts_with(&bom) {
             [bom.as_slice(), &updated].concat()
         } else {
@@ -245,10 +249,20 @@ fn rewrite_registry(
 /// The decision, from what the database said: the conservative verdict, the check's verdict, the plan's
 /// input. Pure, so that the refusals are testable without a database.
 pub fn decide(
+    verdict: GateVerdict,
+    check: &Verdict,
+    inputs: &Inputs,
+    options: &PlanOptions,
+) -> (GateVerdict, Option<StructurePhase>) {
+    decide_with_vendor(verdict, check, inputs, options, None)
+}
+
+fn decide_with_vendor(
     mut verdict: GateVerdict,
     check: &Verdict,
     inputs: &Inputs,
     options: &PlanOptions,
+    vendor_mapping: Option<&str>,
 ) -> (GateVerdict, Option<StructurePhase>) {
     verdict.gate = format!("{GATE_NAME} (the conservative rule and the S1 restructurings)");
     if !verdict.restructuring_required {
@@ -310,7 +324,7 @@ pub fn decide(
     if unbuilt {
         return (verdict, None);
     }
-    if classification.operations.is_empty() {
+    if classification.operations.is_empty() && vendor_mapping.is_none() {
         return refuse(
             verdict,
             "",
@@ -371,6 +385,46 @@ pub fn decide(
         .iter()
         .map(|(row, _, _)| row.as_str())
         .collect();
+    let mut new_storage: Vec<_> = classification
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            S1Operation::AddObject { object }
+                if matches!(object.kind.as_str(), "InformationRegister" | "Constant") =>
+            {
+                Some(NewStorageRequest {
+                    uuid: object.row.as_str(),
+                    kind: object.kind.as_str(),
+                    name: object.name.as_str(),
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    let constants: BTreeSet<_> = new_storage
+        .iter()
+        .filter(|object| object.kind == "Constant")
+        .map(|object| object.uuid)
+        .collect();
+    let functional_options = match associated_options(inputs, &constants) {
+        Ok(options) => options,
+        Err(error) => return refuse(verdict, "", format!("{error:#}")),
+    };
+    new_storage.extend(
+        functional_options
+            .iter()
+            .map(|(uuid, name)| NewStorageRequest {
+                uuid,
+                name,
+                kind: "FunctionalOption",
+            }),
+    );
+    let new_storage_rows: BTreeSet<_> = new_storage.iter().map(|object| object.uuid).collect();
+    let new_register_rows: BTreeSet<_> = new_storage
+        .iter()
+        .filter(|object| object.kind == "InformationRegister")
+        .map(|object| object.uuid)
+        .collect();
     let membership_operations: Vec<_> = classification
         .operations
         .iter()
@@ -384,7 +438,7 @@ pub fn decide(
     let memberships = if membership_operations.is_empty() {
         None
     } else {
-        match ExistingMemberships::plan(inputs, &membership_operations) {
+        match Memberships::plan(inputs, &membership_operations, &new_register_rows) {
             Ok(memberships) => Some(memberships),
             Err(error) => return refuse(verdict, "", format!("{error:#}")),
         }
@@ -400,9 +454,9 @@ pub fn decide(
             S1Operation::AppendEnumValue { .. }
                 | S1Operation::AppendRegisterResource { .. }
                 | S1Operation::AddExchangeMembers { .. }
-        )
+        ) && !new_storage_rows.contains(operation.object().row.as_str())
     });
-    if legacy && !register_operations.is_empty() {
+    if legacy && (!register_operations.is_empty() || !new_storage.is_empty()) {
         return refuse(
             verdict,
             "",
@@ -491,6 +545,7 @@ pub fn decide(
             !enum_rows.contains(&row)
                 && !register_rows.contains(row.as_str())
                 && !membership_rows.contains(row.as_str())
+                && !new_storage_rows.contains(row.as_str())
         })
         .map(|(object, operations)| {
             let names = |wanted: fn(&S1Operation) -> Option<String>| -> BTreeSet<String> {
@@ -547,7 +602,8 @@ pub fn decide(
     let has_deleted = inputs.staged.deleted.is_some();
     // A created object is listed by the configuration's descriptor, which the stage changes for it (the check
     // paired the two reasons): the plan answers for that row when it creates something.
-    let listing = if planned_objects.iter().any(|object| object.created) {
+    let listing = if !new_storage.is_empty() || planned_objects.iter().any(|object| object.created)
+    {
         crate::restructure::plan::configuration_uuid(&inputs.root_row).ok()
     } else {
         None
@@ -583,6 +639,8 @@ pub fn decide(
             || enum_rows.contains(&row)
             || register_rows.contains(row.as_str())
             || membership_rows.contains(row.as_str())
+            || new_storage_rows.contains(row.as_str())
+            || vendor_mapping == Some(row.as_str())
             || created_files.contains(&row)
             || (blocker.reason == DESCRIPTOR_DIFFERS && !refused_by_the_check.contains(&row))
             || (has_deleted && row == "deleted")
@@ -592,6 +650,7 @@ pub fn decide(
     });
     verdict.blockers.extend(conservative);
     verdict.blockers_omitted = conservative_omitted;
+    verdict.limit_reported_blockers();
     verdict.restructuring_required = !verdict.blockers.is_empty() || verdict.blockers_omitted > 0;
     if verdict.restructuring_required {
         return (verdict, None);
@@ -604,7 +663,7 @@ pub fn decide(
                 ..StructurePhase::default()
             },
         };
-        if !register_operations.is_empty() {
+        if !register_operations.is_empty() || !new_storage.is_empty() {
             let requests: Vec<_> = register_operations
                 .iter()
                 .map(|(owner, name, resources)| ResourceRequest {
@@ -613,21 +672,57 @@ pub fn decide(
                     resources,
                 })
                 .collect();
-            let resources = ResourcePlan::build(inputs, options, &requests)?;
+            let no_new_members = BTreeSet::new();
+            let new_members = memberships
+                .as_ref()
+                .map_or(&no_new_members, |plan| &plan.new_members);
+            let resources =
+                ResourcePlan::build(inputs, options, &requests, &new_storage, new_members)?;
             phase.sql = resources.phase_sql("@now")?;
             phase.tables.extend(resources.tables().map(str::to_owned));
             phase.objects.extend(resources.descriptions());
-            rewrite_registry(&mut phase, inputs, |text| resources.update_registry(text))?;
-            phase.caches.push(format!(
-                "Params.{}: information register resources",
-                registry::REGISTRY_ROW
-            ));
+            if !resources.created_caches.is_empty() {
+                let mut changed_caches = Vec::new();
+                for cache in &resources.created_caches {
+                    rewrite_phase_cache(&mut phase, inputs, cache.name, true, |_| {
+                        deflate(&cache.text)
+                    })?;
+                    changed_caches.push(cache.name);
+                    phase
+                        .caches
+                        .push(format!("Params.{}: added storage objects", cache.name));
+                }
+                bump_cache_versions(&mut phase, inputs, &changed_caches)?;
+                phase
+                    .created
+                    .extend(new_storage.iter().map(|object| CreatedObject {
+                        uuid: object.uuid.to_owned(),
+                        kind: object.kind.to_owned(),
+                        files: Vec::new(),
+                    }));
+                if let Some(configuration) = &listing {
+                    phase.answered_rows.push(configuration.clone());
+                }
+            }
+            if !register_operations.is_empty() {
+                rewrite_registry(&mut phase, inputs, |text| resources.update_registry(text))?;
+                phase.caches.push(format!(
+                    "Params.{}: information register resources",
+                    registry::REGISTRY_ROW
+                ));
+            }
         }
         add_enum_phase(&mut phase, inputs, &appends)?;
         if let Some(memberships) = &memberships {
             phase.sql.insert_str(0, &memberships.guard_sql(inputs));
             phase.objects.extend_from_slice(memberships.descriptions());
             phase.answered_rows.extend_from_slice(memberships.rows());
+        }
+        if let Some(file) = vendor_mapping {
+            phase.answered_rows.push(file.to_owned());
+            phase
+                .objects
+                .push("Configuration: vendor support mapping".to_owned());
         }
         Ok(phase)
     })();
@@ -714,7 +809,7 @@ impl StructuralGate for S1Gate<'_> {
 
     fn check(&self, input: &GateInput<'_>) -> Result<GateVerdict> {
         self.prepared.borrow_mut().take();
-        let verdict = self.conservative.check(input)?;
+        let verdict = self.conservative.check_all(input, true)?;
         if !verdict.restructuring_required {
             return Ok(GateVerdict {
                 gate: GATE_NAME.to_owned(),
@@ -731,16 +826,39 @@ impl StructuralGate for S1Gate<'_> {
             database: input.database,
         };
         let (mut inputs, storage) = read_inputs(&mut source)?;
+        let mut fresh_storage = BTreeMap::new();
         for operation in classify(&check).operations {
-            if let S1Operation::AddExchangeMembers { object } = operation {
-                let row = object.row.to_ascii_lowercase();
-                match read_content(&mut source, &row) {
-                    Ok(content) => {
-                        inputs.exchange_contents.insert(row, content);
+            match operation {
+                S1Operation::AddExchangeMembers { object } => {
+                    let row = object.row.to_ascii_lowercase();
+                    match read_content(&mut source, &row) {
+                        Ok(content) => {
+                            inputs.exchange_contents.insert(row, content);
+                        }
+                        Err(error) => {
+                            return Ok(own_refusal(verdict, &row, format!("S1: {error:#}")));
+                        }
                     }
-                    Err(error) => return Ok(own_refusal(verdict, &row, format!("S1: {error:#}"))),
                 }
+                S1Operation::AddObject { object }
+                    if matches!(object.kind.as_str(), "Constant" | "InformationRegister") =>
+                {
+                    fresh_storage.insert(
+                        object.row.to_ascii_lowercase(),
+                        object.kind == "InformationRegister",
+                    );
+                }
+                _ => {}
             }
+        }
+        if !fresh_storage.is_empty()
+            && let Err(error) = verify_new_storage_references(&mut source, &inputs, &fresh_storage)
+        {
+            return Ok(own_refusal(
+                verdict,
+                "exchange plans",
+                format!("S1: {error:#}"),
+            ));
         }
         // The names of the `deleted` list that the apply has executed itself (the rows of removed forms
         // and templates) are not the plan's to judge: it reads the attributes that are left.
@@ -779,7 +897,23 @@ impl StructuralGate for S1Gate<'_> {
                     .to_owned(),
             ));
         }
-        let (mut verdict, mut phase) = decide(verdict, &check, &inputs, &self.options);
+        let vendor_mapping = match super::vendor_support::new_mapping(&mut source, &inputs) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                return Ok(own_refusal(
+                    verdict,
+                    "vendor support",
+                    format!("S1: {error:#}"),
+                ));
+            }
+        };
+        let (mut verdict, mut phase) = decide_with_vendor(
+            verdict,
+            &check,
+            &inputs,
+            &self.options,
+            vendor_mapping.as_deref(),
+        );
         // S1-J: the tables the plan rebuilds are copied in one transaction; above the limit the stage is
         // refused and goes to the native apply.
         guard_phase(

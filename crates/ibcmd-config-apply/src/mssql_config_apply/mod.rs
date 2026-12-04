@@ -21,6 +21,7 @@
 //! - the recovery artifact ([`recovery`]) keeps the rows the apply overwrites;
 //! - [`apply_staged_configuration`] runs the script and checks the result.
 
+mod body_parity;
 pub mod check_gate;
 pub mod dynamic;
 mod dynamic_metadata;
