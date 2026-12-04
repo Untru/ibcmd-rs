@@ -1098,6 +1098,93 @@ fn real_world_extension_reports_all_regressions() {
     );
 }
 
+#[test]
+fn nonempty_enum_value_from_main_configuration_round_trips() {
+    // This is a generated variant of the public fixture, not a newly claimed
+    // native measurement. The type and owner UUID remain the proven external
+    // enum; add a separate value to that enum in the read-only base context.
+    for build in ["8.3.27.2214", "8.5.1.1150", "8.5.1.1529"] {
+        let set = coverage_root()
+            .join(build)
+            .join("extensions/combined-real-world");
+        let temp = TempDirectory::new();
+        let base = temp.0.join("base");
+        let input = temp.0.join("input");
+        copy_tree(&set.join("input/base"), &base);
+        copy_tree(&set.join("native/CovCombined"), &input);
+        let value = base.join("Enums/CovExternalEnum.xml");
+        let source = fs::read_to_string(&value).unwrap();
+        assert_eq!(source.matches("<ChildObjects/>").count(), 1);
+        fs::write(
+            &value,
+            source.replace("<ChildObjects/>", concat!(
+                "<ChildObjects>\r\n\t\t\t<EnumValue uuid=\"4ec2a254-dd56-4cd7-9c46-54de26f93001\">\r\n",
+                "\t\t\t\t<Properties>\r\n\t\t\t\t\t<Name>ExternalValue</Name>\r\n",
+                "\t\t\t\t\t<Synonym/>\r\n\t\t\t\t\t<Comment/>\r\n\t\t\t\t\t<Color>auto</Color>\r\n",
+                "\t\t\t\t</Properties>\r\n\t\t\t</EnumValue>\r\n\t\t</ChildObjects>"
+            )),
+        ).unwrap();
+        let catalog = input.join("Catalogs/Cov_ExternalRefs.xml");
+        let source = fs::read_to_string(&catalog).unwrap();
+        assert_eq!(source.matches("Enum.CovExternalEnum.EmptyRef").count(), 1);
+        fs::write(
+            &catalog,
+            source.replace(
+                "Enum.CovExternalEnum.EmptyRef",
+                "Enum.CovExternalEnum.EnumValue.ExternalValue",
+            ),
+        )
+        .unwrap();
+        let cfe = temp.0.join("out.cfe");
+        let result = ibcmd_rs(&[
+            "cf".as_ref(),
+            "bootstrap".as_ref(),
+            input.as_os_str(),
+            cfe.as_os_str(),
+            "--platform".as_ref(),
+            build.as_ref(),
+            "--base-source".as_ref(),
+            base.as_os_str(),
+        ]);
+        assert!(
+            result.status.success(),
+            "{build}: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = temp.0.join("export");
+        let result = ibcmd_rs(&[
+            "cf".as_ref(),
+            "export".as_ref(),
+            cfe.as_os_str(),
+            output.as_os_str(),
+            "--platform".as_ref(),
+            build.as_ref(),
+            "--base-source".as_ref(),
+            base.as_os_str(),
+            "--fail-on-opaque".as_ref(),
+        ]);
+        assert!(
+            result.status.success(),
+            "{build}: {}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let expected = read_tree(&input);
+        let actual = read_tree(&output);
+        assert_eq!(
+            expected.keys().collect::<Vec<_>>(),
+            actual.keys().collect::<Vec<_>>(),
+            "{build}: whole tree inventory"
+        );
+        let differences: Vec<_> = expected
+            .keys()
+            .filter(|name| expected.get(*name) != actual.get(*name))
+            .collect();
+        assert!(differences.is_empty(), "{build}: {differences:?}");
+    }
+}
+
 // Combined configurations may refuse an unrelated object before a file
 // database is written. Keep the two #679 class sets on that route as well.
 #[test]
