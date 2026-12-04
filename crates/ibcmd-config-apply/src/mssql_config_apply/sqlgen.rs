@@ -1478,6 +1478,7 @@ mod tests {
         );
         let mut input = inputs();
         input.help_services_guard_sql = crate::snapshot::mssql::guard_named_rows(
+            crate::snapshot::mssql::SelectedGuardScope::HelpInputs,
             crate::snapshot::mssql::SelectedTable::Files,
             &std::collections::BTreeSet::from([first.name.clone()]),
             &[first.clone(), second.clone()],

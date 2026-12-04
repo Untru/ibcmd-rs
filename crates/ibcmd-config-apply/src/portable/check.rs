@@ -858,7 +858,7 @@ mod style_tests {
     #[test]
     fn selected_sql_style_copy_census_and_scope_is_bound() {
         use super::super::templates::TemplateAdmission;
-        use crate::snapshot::mssql::{SelectedTable, guard_named_rows};
+        use crate::snapshot::mssql::{SelectedGuardScope, SelectedTable, guard_named_rows};
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
             let style_fixture::StyleStage {
                 packed,
@@ -912,7 +912,13 @@ mod style_tests {
                         .is_err()
                 );
             }
-            let guard = guard_named_rows(SelectedTable::ConfigSave, &names, &stage).unwrap();
+            let guard = guard_named_rows(
+                SelectedGuardScope::Template,
+                SelectedTable::ConfigSave,
+                &names,
+                &stage,
+            )
+            .unwrap();
             assert!(names.iter().all(|name| guard.contains(name)));
             assert!(guard.contains("HASHBYTES('SHA2_256'") && guard.contains("Creation"));
             let stale = TemplateAdmission::new(profile, &before, &before).unwrap();
@@ -1238,7 +1244,7 @@ mod template_tests {
     #[test]
     fn selected_sql_template_parts_and_absences_require_exact_versions_and_scope() {
         use super::super::templates::TemplateAdmission;
-        use crate::snapshot::mssql::{SelectedTable, guard_named_rows};
+        use crate::snapshot::mssql::{SelectedGuardScope, SelectedTable, guard_named_rows};
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
             let template_fixture::TemplateStage {
                 packed,
@@ -1313,7 +1319,13 @@ mod template_tests {
                     .is_err(),
                 "a new optional CommonTemplate body requires the complete root lifecycle proof"
             );
-            let guard = guard_named_rows(SelectedTable::ConfigSave, &names, &stage).unwrap();
+            let guard = guard_named_rows(
+                SelectedGuardScope::Template,
+                SelectedTable::ConfigSave,
+                &names,
+                &stage,
+            )
+            .unwrap();
             assert!(
                 guard.contains(&common)
                     && guard.contains(&owned)
@@ -1321,7 +1333,15 @@ mod template_tests {
                     && guard.contains("Creation")
                     && guard.contains("Attributes")
             );
-            assert!(guard_named_rows(SelectedTable::ConfigSave, &names, &stage[..1]).is_err());
+            assert!(
+                guard_named_rows(
+                    SelectedGuardScope::Template,
+                    SelectedTable::ConfigSave,
+                    &names,
+                    &stage[..1]
+                )
+                .is_err()
+            );
             assert!(
                 admission
                     .validate_selected(&active, &stage[..1], &names, true, false)

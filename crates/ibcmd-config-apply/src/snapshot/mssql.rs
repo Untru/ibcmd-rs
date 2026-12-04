@@ -177,7 +177,8 @@ pub fn guard_sql(snapshot: &ConfigurationSnapshot) -> Result<String> {
         ("Files", &snapshot.files),
     ] {
         writeln!(sql, "SELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK);").unwrap();
-        guard_rows(&mut sql, table, rows, "")?;
+        let expected = format!("#ibcmd817_snapshot_{table}");
+        guard_rows(&mut sql, table, rows, "", &expected)?;
     }
     sql.push_str("SELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.DBSchema WITH (TABLOCKX,HOLDLOCK);\nSELECT TOP (1) @ibcmd817_snapshot_touch = NULL FROM dbo.SchemaStorage WITH (TABLOCKX,HOLDLOCK);\n");
     writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.DBSchema) <> 1 OR NOT EXISTS (SELECT 1 FROM dbo.DBSchema WHERE HASHBYTES('SHA2_256',SerializedData) = {}) THROW 57304, 'DBSchema snapshot changed', 1;", digest(&snapshot.published_schema)).unwrap();
@@ -191,7 +192,31 @@ pub fn guard_sql(snapshot: &ConfigurationSnapshot) -> Result<String> {
 /// The existing exclusive executor acquires all four table locks first.
 /// Guard the exact selected set, including names that did not physically
 /// exist in ConfigSave, not merely the hashes of parts that did exist.
+///
+/// SQL Server compiles the complete publication batch before executing a
+/// DROP, so every composing planner owns a separate temporary namespace.
+/// Full-snapshot guards retain their own, unsuffixed namespace.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SelectedGuardScope {
+    HelpInputs,
+    StructuralEpoch,
+    Template,
+    Mobile,
+}
+
+impl SelectedGuardScope {
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::HelpInputs => "help",
+            Self::StructuralEpoch => "structural_epoch",
+            Self::Template => "template",
+            Self::Mobile => "mobile",
+        }
+    }
+}
+
 pub(crate) fn guard_named_rows(
+    scope: SelectedGuardScope,
     table: SelectedTable,
     names: &BTreeSet<String>,
     rows: &[StoredRow],
@@ -206,7 +231,9 @@ pub(crate) fn guard_named_rows(
     if names.is_empty() {
         return Ok(String::new());
     }
-    let selected = format!("#ibcmd817_help_names_{table}");
+    let scope = scope.suffix();
+    let selected = format!("#ibcmd817_help_names_{table}_{scope}");
+    let expected = format!("#ibcmd817_snapshot_{table}_{scope}");
     let mut sql = format!(
         "IF @@TRANCOUNT = 0 THROW 57304, 'selected snapshot guard requires a transaction', 1;\nCREATE TABLE {selected}(FileName nvarchar(128) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);\n"
     );
@@ -229,17 +256,22 @@ pub(crate) fn guard_named_rows(
     }
     let filter =
         format!(" WHERE FileName COLLATE DATABASE_DEFAULT IN (SELECT FileName FROM {selected})");
-    guard_rows(&mut sql, table, rows, &filter)?;
+    guard_rows(&mut sql, table, rows, &filter, &expected)?;
     writeln!(sql, "DROP TABLE {selected};").unwrap();
     Ok(sql)
 }
 
-fn guard_rows(sql: &mut String, table: &str, rows: &[StoredRow], filter: &str) -> Result<()> {
+fn guard_rows(
+    sql: &mut String,
+    table: &str,
+    rows: &[StoredRow],
+    filter: &str,
+    expected: &str,
+) -> Result<()> {
     writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.{table}{filter}) <> {} THROW 57304, '{table} snapshot row count changed', 1;", rows.len()).unwrap();
     if rows.is_empty() {
         return Ok(());
     }
-    let expected = format!("#ibcmd817_snapshot_{table}");
     writeln!(sql, "CREATE TABLE {expected} (FileName nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL, NameDigest binary(32) NOT NULL, PartNo int NOT NULL, Creation varchar(33) COLLATE Latin1_General_100_BIN2 NOT NULL, Modified varchar(33) COLLATE Latin1_General_100_BIN2 NOT NULL, Attributes smallint NOT NULL, DataSize bigint NOT NULL, ByteLength bigint NOT NULL, Digest binary(32) NOT NULL);").unwrap();
     // SQL Server accepts at most 1000 VALUES rows per INSERT; chunking
     // has no limit on the number of input rows or on their payloads.
@@ -333,6 +365,7 @@ mod tests {
         second.part = 1;
         let names = BTreeSet::from([first.name.clone(), "userDocs_en.bin".into()]);
         let guard = guard_named_rows(
+            SelectedGuardScope::HelpInputs,
             SelectedTable::Files,
             &names,
             &[first.clone(), second.clone()],
@@ -344,7 +377,71 @@ mod tests {
             guard.contains("HASHBYTES('SHA2_256',BinaryData)") && guard.contains("EXCEPT SELECT")
         );
         second.part = 2;
-        assert!(guard_named_rows(SelectedTable::Files, &names, &[first.clone(), second]).is_err());
-        assert!(guard_named_rows(SelectedTable::Files, &names, &[first]).is_err());
+        assert!(
+            guard_named_rows(
+                SelectedGuardScope::HelpInputs,
+                SelectedTable::Files,
+                &names,
+                &[first.clone(), second]
+            )
+            .is_err()
+        );
+        assert!(
+            guard_named_rows(
+                SelectedGuardScope::HelpInputs,
+                SelectedTable::Files,
+                &names,
+                &[first]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn composed_full_and_selected_guards_have_unique_temp_tables() {
+        let row = decode_row(record(0)).unwrap();
+        let source = ConfigurationSnapshot {
+            active: vec![row.clone()],
+            staged: vec![row.clone()],
+            params: vec![row.clone()],
+            files: vec![row.clone()],
+            published_schema: vec![1],
+            schema_storage: vec![],
+        };
+        let names = BTreeSet::from([row.name.clone()]);
+        let mut composed = guard_sql(&source).unwrap();
+        for scope in [
+            SelectedGuardScope::HelpInputs,
+            SelectedGuardScope::StructuralEpoch,
+            SelectedGuardScope::Template,
+            SelectedGuardScope::Mobile,
+        ] {
+            for table in [
+                SelectedTable::Config,
+                SelectedTable::ConfigSave,
+                SelectedTable::Params,
+                SelectedTable::Files,
+            ] {
+                composed.push_str(
+                    &guard_named_rows(scope, table, &names, std::slice::from_ref(&row)).unwrap(),
+                );
+            }
+        }
+        // SQL Server compiles a single publication batch and refuses a
+        // second CREATE TABLE of the same local name even after its DROP.
+        let creates = composed
+            .lines()
+            .filter_map(|line| line.strip_prefix("CREATE TABLE "))
+            .map(|line| {
+                line.split(|ch: char| ch.is_whitespace() || ch == '(')
+                    .next()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(creates.len(), 4 + 4 * 4 * 2);
+        assert_eq!(
+            creates.len(),
+            creates.iter().copied().collect::<BTreeSet<_>>().len()
+        );
     }
 }

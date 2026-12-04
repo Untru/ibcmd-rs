@@ -142,3 +142,30 @@ SHA-256 `f156954e37e659f3f90ab5b41ca9b806e40c5d757f117a8cc118c808d2723406`.
 The prior `55P03` refusal was lock contention, not a reason to weaken the
 catalog lock protocol. Both PostgreSQL exact profiles therefore now have
 an actual complete add-rights own roundtrip.
+
+## SQL Server composed preimage guard correction
+
+The SQL Server 27 error 2714 is caused by composing the selected Help/SI
+preimages with the complete root-registry snapshot guard in one publication
+batch. Both independently created `#ibcmd817_snapshot_Config` (and the
+same other table names). SQL Server parses all CREATE statements in the
+batch before executing their intervening DROPs. The existing guards
+therefore refused before publication despite sound individual preimages.
+
+The permanent unit regression
+`snapshot::mssql::tests::composed_full_and_selected_guards_have_unique_temp_tables`
+first failed with 12 CREATE statements and only 8 distinct names. The fix
+separates the full snapshot namespace from each typed selected scope
+(ordinary Help inputs, structural SI epoch, nonordinary Template, mobile
+epoch), for both the selected-name and expected-digest temporary tables.
+It preserves each count, exact physical header and payload hash, EXCEPT
+comparison, lock and transaction boundary. The expanded regression composes
+all four selected scopes with the full snapshot and requires 36 distinct
+CREATE identities.
+
+The targeted regression passed, followed by the full
+`cargo test --locked -p ibcmd-config-apply --lib --no-default-features`
+(365 passed, 0 failed, 15 existing ignores). The physical-adapter policy
+guard passed without changing its baseline. The actual corrected MSSQL 27
+roundtrip remains to be replayed using the next integrated sealed build;
+the MSSQL 1529 capability and assigned-user scope remain unchanged.

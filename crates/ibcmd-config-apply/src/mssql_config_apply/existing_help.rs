@@ -35,7 +35,7 @@ use crate::{
     },
     snapshot::{
         ConfigurationSnapshot, StoredRow, logical_stored_row,
-        mssql::{SelectedTable, guard_named_rows, read_named_rows},
+        mssql::{SelectedGuardScope, SelectedTable, guard_named_rows, read_named_rows},
     },
     sql::SqlClient,
 };
@@ -387,7 +387,12 @@ pub(super) fn plan_structural_epoch(
     let names = epoch_names();
     let params = read_named_rows(client, database, SelectedTable::Params, &names)?;
     Ok(HelpPublication {
-        guard: guard_named_rows(SelectedTable::Params, &names, &params)?,
+        guard: guard_named_rows(
+            SelectedGuardScope::StructuralEpoch,
+            SelectedTable::Params,
+            &names,
+            &params,
+        )?,
         rewrites: compose_cache_epoch(&params, params_rewrites, None)?,
         ..HelpPublication::default()
     })
@@ -556,7 +561,12 @@ fn read_inputs(
         (SelectedTable::Files, &selected_files, &files),
         (SelectedTable::Params, &selected_params, &params),
     ] {
-        guard.push_str(&guard_named_rows(table, names, rows)?);
+        guard.push_str(&guard_named_rows(
+            SelectedGuardScope::HelpInputs,
+            table,
+            names,
+            rows,
+        )?);
     }
     // This is the selected service input, not a complete configuration snapshot.
     let snapshot = ConfigurationSnapshot {
@@ -657,8 +667,14 @@ pub(super) fn plan_nonordinary_template_guard(
         false,
         has_dynamic_history,
     )?;
-    let mut guard = guard_named_rows(SelectedTable::Config, &active_names, &active)?;
+    let mut guard = guard_named_rows(
+        SelectedGuardScope::Template,
+        SelectedTable::Config,
+        &active_names,
+        &active,
+    )?;
     guard.push_str(&guard_named_rows(
+        SelectedGuardScope::Template,
         SelectedTable::ConfigSave,
         &selected,
         &staged,

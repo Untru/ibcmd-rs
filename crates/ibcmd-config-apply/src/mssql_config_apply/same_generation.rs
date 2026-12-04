@@ -20,7 +20,7 @@ use super::{
 use crate::{
     snapshot::{
         logical_stored_row,
-        mssql::{SelectedTable, guard_named_rows, read_named_rows},
+        mssql::{SelectedGuardScope, SelectedTable, guard_named_rows, read_named_rows},
     },
     sql::SqlClient,
 };
@@ -171,7 +171,12 @@ pub(super) fn plan_mobile_epoch(
         }
     };
     let next = super::versions::mobile_versions_prepend(&current, fresh)?;
-    let guard = guard_named_rows(SelectedTable::Files, &names, &before)?;
+    let guard = guard_named_rows(
+        SelectedGuardScope::Mobile,
+        SelectedTable::Files,
+        &names,
+        &before,
+    )?;
     Ok((
         guard,
         sqlgen::LogicalServiceRewrite::new(sqlgen::LogicalServiceTable::Files, before, next, true)?,
