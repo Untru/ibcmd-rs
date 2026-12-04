@@ -172,6 +172,7 @@ const SAFE_BY_KIND: &[(&str, &[&str])] = &[
         "Constant",
         &[
             "UseStandardCommands",
+            "ExtendedPresentation",
             "ToolTip",
             "ExtendedEdit",
             "FillChecking",
@@ -485,6 +486,24 @@ mod tests {
                 "{tag}"
             );
         }
+    }
+
+    #[test]
+    fn constant_presentation_does_not_admit_constant_type_changes() {
+        for property in ["lang", "content"] {
+            assert_eq!(
+                class(
+                    "Constant",
+                    &["Properties", "ExtendedPresentation", "item", property],
+                    modified()
+                ),
+                Class::Safe,
+            );
+        }
+        assert_eq!(
+            class("Constant", &["Properties", "Type"], modified()),
+            Class::Structure,
+        );
     }
 
     #[test]

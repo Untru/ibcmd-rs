@@ -3110,12 +3110,19 @@ fn native_root_property_bag(
     // `<UseForFoldersAndItems>` is a catalog's (or a characteristic type
     // chart's) form property: an adopted form spells it though its main
     // attribute is the base configuration's form's, not its own.
-    let main_attribute_class =
-        if main_attribute_class.is_empty() && properties.use_for_folders_and_items.is_some() {
-            "cfg:CatalogObject"
-        } else {
-            main_attribute_class
-        };
+    let main_attribute_class = if main_attribute_class.is_empty()
+        && properties.auto_time.is_some()
+        && properties.use_posting_mode.is_some()
+        && properties.repost_on_write.is_some()
+    {
+        // Adopted document forms can omit the main attribute and still
+        // declare all three properties in their own native root bag.
+        "cfg:DocumentObject"
+    } else if main_attribute_class.is_empty() && properties.use_for_folders_and_items.is_some() {
+        "cfg:CatalogObject"
+    } else {
+        main_attribute_class
+    };
     match main_attribute_class {
         "cfg:DynamicList" => {
             bag.push((
@@ -3541,6 +3548,9 @@ fn native_table_property_bag(
         bag.push(("10", "{\"U\"}".to_string()));
         bag.push(("11", flag("ShowRoot", true)));
         bag.push(("12", flag("AllowRootChoice", false)));
+        if item.row_filter_nil == Some(true) {
+            bag.push(("13", "{\"U\"}".to_string()));
+        }
         let update = match scalar("UpdateOnDataChange") {
             None | Some("Auto") => "0",
             Some("DontUpdate") => "1",
@@ -24770,6 +24780,47 @@ mod tests {
             super::form_body_command_entry_identity(command)?,
             Some(("5".to_owned(), "КомандаОК".to_owned()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn an_adopted_document_form_retains_its_explicit_root_settings() -> anyhow::Result<()> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode><RepostOnWrite>true</RepostOnWrite></Form>"
+        );
+        let document = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        assert_eq!(super::form_main_attribute_class(&document), "");
+        let entries = super::native_root_property_bag(&document, &Default::default(), "")?;
+        assert!(
+            entries
+                .iter()
+                .any(|(key, value)| *key == "4" && value == r#"{"B",1}"#)
+        );
+        assert!(entries.iter().any(|(key, _)| *key == "2"));
+        assert!(entries.iter().any(|(key, _)| *key == "3"));
+        let incomplete = xml.replace("<AutoTime>CurrentOrLast</AutoTime>", "");
+        let form = super::parse_form_xml_body_properties(incomplete.as_bytes())?;
+        let entries = super::native_root_property_bag(&form, &Default::default(), "")?;
+        assert!(!entries.iter().any(|(key, _)| *key == "2"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_dynamic_list_table_retains_an_explicit_nil_row_filter() -> anyhow::Result<()> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<ChildItems><Table name=\"List\" id=\"1\"><AutoRefresh>false</AutoRefresh><RowFilter xsi:nil=\"true\"/></Table></ChildItems></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let items = &Default::default();
+        let bag = super::native_table_property_bag(&properties.child_items[0], items, None)?;
+        assert!(
+            bag.iter()
+                .any(|(key, value)| *key == "13" && value == r#"{"U"}"#)
+        );
+        let implicit = xml.replace("<RowFilter xsi:nil=\"true\"/>", "");
+        let properties = super::parse_form_xml_body_properties(implicit.as_bytes())?;
+        let bag = super::native_table_property_bag(&properties.child_items[0], items, None)?;
+        assert!(!bag.iter().any(|(key, _)| *key == "13"));
         Ok(())
     }
 
