@@ -438,6 +438,10 @@ impl std::fmt::Debug for ExtensionContext {
 pub struct ResolvedIndexes {
     pub type_index: BTreeMap<String, String>,
     pub object_refs: BTreeMap<String, String>,
+    /// The type patterns of main-configuration constants, by object UUID.
+    /// Used only when compiling a constant adopted by an extension without
+    /// a controlled Type element.
+    pub constant_type_patterns: BTreeMap<String, ibcmd_restructure::brace::Brace>,
     /// The compatibility mode of the configuration the indexes were read from
     /// (`Version8_3_27`), when they were read from a whole configuration.
     pub compatibility_mode: Option<String>,
@@ -491,6 +495,7 @@ impl ExtensionContext {
         let _ = self.indexes.set(ResolvedIndexes {
             type_index: type_index.clone(),
             object_refs: object_refs.clone(),
+            constant_type_patterns: BTreeMap::new(),
             compatibility_mode: None,
         });
     }
@@ -958,9 +963,30 @@ pub(crate) fn base_indexes_from_rows(
     let texts = super::build_metadata_text_rows(rows);
     let types = super::build_metadata_type_indexes_from_texts(&texts);
     let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
+    let constant_type_patterns = texts
+        .iter()
+        .filter_map(|row| {
+            if row.kind.as_deref() != Some("Constant") {
+                return None;
+            }
+            let header = row.header.as_ref()?;
+            let marker = format!("{{1,0,{}}}", header.uuid);
+            let marker_start = row.text.find(&marker)?;
+            let pattern = super::typed_metadata_value_pattern_before(&row.text, marker_start)?;
+            let leaves = super::parse_metadata_type_pattern(pattern, &types.references)?;
+            if leaves.is_empty() {
+                return None;
+            }
+            Some((
+                header.uuid.to_ascii_lowercase(),
+                ibcmd_restructure::brace::parse_row(pattern.as_bytes()).ok()?,
+            ))
+        })
+        .collect();
     ResolvedIndexes {
         type_index: types.references,
         object_refs: objects.references,
+        constant_type_patterns,
         compatibility_mode: super::refs::configuration_compatibility_mode_from_texts(
             &texts,
             source_version,

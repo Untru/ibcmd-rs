@@ -36491,6 +36491,16 @@ fn parse_typed_metadata_value_types_before(
     marker_start: usize,
     type_index: &BTreeMap<String, String>,
 ) -> Option<Vec<ConstantValueType>> {
+    parse_metadata_type_pattern(
+        typed_metadata_value_pattern_before(text, marker_start)?,
+        type_index,
+    )
+}
+
+/// Exact pattern field of the typed-value wrapper that owns this header.
+/// The adopted-constant compiler uses the main configuration's stored
+/// pattern when the extension's own XML does not control its Type.
+fn typed_metadata_value_pattern_before(text: &str, marker_start: usize) -> Option<&str> {
     // Two counted blocks separate `marker_start` from the type pattern: the
     // header-wrapper (`{2,` or `{3,`, see `enclosing_counted_block_start`)
     // and, one level out, this typed-value wrapper. A literal `rfind("{2,"`
@@ -36502,7 +36512,7 @@ fn parse_typed_metadata_value_types_before(
     let header_wrapper_start = enclosing_counted_block_start(text, marker_start)?;
     let typed_object_start = enclosing_counted_block_start(text, header_wrapper_start)?;
     let typed_fields = split_1c_braced_fields(text, typed_object_start)?;
-    parse_metadata_type_pattern(typed_fields.get(2)?, type_index)
+    typed_fields.get(2).copied()
 }
 
 fn parse_defined_type_properties_from_text(

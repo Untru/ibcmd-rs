@@ -8,7 +8,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 
 use crate::legacy_version::InfobaseConfigSourceVersion;
-use crate::metadata_model::{index::ConfigIndex, types::is_uuid, xml::MetadataXml};
+use crate::metadata_model::{
+    DescriptorContext,
+    index::ConfigIndex,
+    types::{is_uuid, type_pattern},
+    xml::MetadataXml,
+};
 use crate::mssql_dump::extension::{BaseIndexProvider, ResolvedIndexes};
 
 pub(super) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<ResolvedIndexes> {
@@ -31,7 +36,8 @@ pub(super) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
             version.as_str()
         );
     }
-    let index = ConfigIndex::build(root)?;
+    let context = DescriptorContext::new(root, version.as_str())?;
+    let index = &context.index;
     let mut type_index = BTreeMap::new();
     let mut object_refs = BTreeMap::new();
     for generated in index.generated_types.values() {
@@ -51,10 +57,35 @@ pub(super) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
     for (name, id) in &index.children {
         insert(&mut object_refs, id, name.clone())?;
     }
+    let mut constant_type_patterns = BTreeMap::new();
+    for entry in index
+        .objects
+        .values()
+        .filter(|entry| entry.kind == "Constant")
+    {
+        // An unrelated constant need not be compilable for an extension to
+        // use this index. If this one's type cannot be resolved, leave it
+        // absent: the adopted-constant compiler refuses a missing type
+        // rather than guessing. The actual XML is read-only.
+        let pattern = (|| {
+            let doc = MetadataXml::parse(&std::fs::read(&entry.path)?)?;
+            let object = doc.object()?;
+            let type_element = object
+                .path(&["Properties", "Type"])
+                .context("Constant Type")?;
+            type_pattern(Some(type_element), &context)
+        })();
+        if let Ok(pattern) = pattern
+            && pattern.as_list().is_some_and(|members| members.len() > 1)
+        {
+            constant_type_patterns.insert(entry.uuid.clone(), pattern);
+        }
+    }
     Ok(ResolvedIndexes {
         type_index,
         object_refs,
-        compatibility_mode: index.compatibility_mode,
+        constant_type_patterns,
+        compatibility_mode: index.compatibility_mode.clone(),
     })
 }
 
@@ -101,6 +132,15 @@ fn insert(map: &mut BTreeMap<String, String>, id: &str, name: String) -> Result<
 }
 
 pub(crate) fn install(index: &mut ConfigIndex, base: &ResolvedIndexes) -> Result<()> {
+    for (id, pattern) in &base.constant_type_patterns {
+        if let Some(previous) = index
+            .external_constant_patterns
+            .insert(id.clone(), pattern.clone())
+            && previous != *pattern
+        {
+            bail!("ambiguous main-configuration Constant Type for {id}");
+        }
+    }
     for (id, name) in &base.type_index {
         let Some(local) = name.strip_prefix("cfg:") else {
             continue;

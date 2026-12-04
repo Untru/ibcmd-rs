@@ -56,6 +56,10 @@ pub struct ConfigIndex {
     /// extends. These identities never enter the extension's object roster.
     pub external_types: HashMap<String, String>,
     pub external_objects: HashMap<String, String>,
+    /// Actual type patterns of main-configuration constants, keyed by their
+    /// object UUID. An adopted constant may omit its uncontrolled Type in
+    /// the extension XML even though its stored typed header needs it.
+    pub external_constant_patterns: HashMap<String, super::brace::Brace>,
 }
 
 /// The kinds that have a root family in a configuration, as `(folder, kind)`:
