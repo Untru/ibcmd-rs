@@ -589,3 +589,32 @@ Thus actual own SQL definition-membership coverage is complete for the four
 exact profile/backend combinations on this independently integrated seal,
 24 lifecycle stages with complete recovery and source inverse. This is
 own behavior evidence, not a new native definition-membership measurement.
+
+## Actual Schedule body dispatch RED and correction
+
+The first real MSSQL27 body trial on `177e2bd9` verified the initial
+body-bearing job bootstrap, exact effective activation seed against the
+stored `.0`, and own source export. The directed malformed runtime test
+then exposed an actual admission gap: a body-only replacement of a
+retained ScheduledJob with corrupted ActivationCondition succeeded against
+the isolated test database (exit 0). The SQL top-level registry candidate
+recognized Role/Form retained body owners but did not route the known
+ScheduledJob `.0` owner; the general copy checker could therefore bypass
+the otherwise complete body/runtime binder. This is RED, not a valid
+body lifecycle proof. The disposable database was dropped and its absence
+verified; no user database was involved. Immutable partial manifest
+`own-scheduled-job-sql-1aa72212ef2246ef9375c53976f40ebe/manifest.json`
+SHA-256 `36876562284cf8ec45dddac7119bc646f12ec12845de820f2c9b656dccb31c31`.
+
+A directed full SQL routing test reproduced `Schedule -> ScheduleChanged`
+being unselected before the fix. `8b64342e62729e5317f768eadec3c0a4e3348af0`
+adds a separate *required* ScheduledJob route hint: the exact active root
+owner and changed/new schema-owned `.0` or typed removal marker, not a
+generic `.0` name. The SQL dispatcher now refuses this route unless its
+ordinary profile/history preconditions and complete bound runtime proof
+hold, even when ordinary optional registry dispatch is otherwise disabled.
+The portable body selection independently uses the physical source delta,
+not a checker stats prefilter. Synthetic add/replace/remove/seed controls
+on both profiles now select the required SQL scope and refuse a missing
+held runtime witness; ScheduledJob config tests 5/5, scoped Clippy and
+policy pass. Corrected live body reruns remain necessary.
