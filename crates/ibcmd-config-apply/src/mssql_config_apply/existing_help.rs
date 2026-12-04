@@ -9,8 +9,8 @@ use ibcmd_compiler_families::compiler::families::assets::validate_help_plaintext
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{
-        CACHE_ORDER, DB_NAMES, HELP_SEARCH_FILE_PREFIXES, MOBILE_VERSIONS, SI_VERSIONS,
-        configuration_rows, rows,
+        CACHE_CF8B5E0F, CACHE_ORDER, DB_NAMES, HELP_SEARCH_FILE_PREFIXES, MOBILE_VERSIONS,
+        SI_VERSIONS, configuration_rows, rows,
     },
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapProfile, ServiceRow};
@@ -319,7 +319,8 @@ pub(super) fn compose_cache_epoch_with_projection(
     let mut typed = BTreeMap::new();
     for row in projection {
         ensure!(
-            [rows::REGISTRY, rows::XDTO, rows::SYNONYMS].contains(&row.name.as_str())
+            [rows::REGISTRY, rows::XDTO, rows::SYNONYMS, CACHE_CF8B5E0F]
+                .contains(&row.name.as_str())
                 && typed.insert(row.name.clone(), row.bytes).is_none(),
             "unclassified or duplicate typed cache update"
         );
@@ -1515,11 +1516,19 @@ mod tests {
                     name: rows::XDTO.into(),
                     bytes: vec![55],
                 },
+                ServiceRow {
+                    name: ibcmd_restructure::service_cache::CACHE_CF8B5E0F.into(),
+                    bytes: vec![56],
+                },
             ]
         };
         let projected =
             compose_cache_epoch_with_projection(&params, &mut Vec::new(), None, typed()).unwrap();
-        for (name, bytes) in [(rows::REGISTRY, vec![54]), (rows::XDTO, vec![55])] {
+        for (name, bytes) in [
+            (rows::REGISTRY, vec![54]),
+            (rows::XDTO, vec![55]),
+            (ibcmd_restructure::service_cache::CACHE_CF8B5E0F, vec![56]),
+        ] {
             let rewrite = projected.iter().find(|r| r.before[0].name == name).unwrap();
             assert_eq!(rewrite.new_bytes, bytes);
             assert_eq!(
@@ -1531,6 +1540,26 @@ mod tests {
         assert!(
             compose_cache_epoch_with_projection(&params, &mut vec![update.clone()], None, typed())
                 .is_err()
+        );
+        let mut duplicate = typed();
+        duplicate.push(ServiceRow {
+            name: ibcmd_restructure::service_cache::CACHE_CF8B5E0F.into(),
+            bytes: vec![99],
+        });
+        assert!(
+            compose_cache_epoch_with_projection(&params, &mut Vec::new(), None, duplicate).is_err()
+        );
+        assert!(
+            compose_cache_epoch_with_projection(
+                &params,
+                &mut Vec::new(),
+                None,
+                vec![ServiceRow {
+                    name: "unknown.si".into(),
+                    bytes: vec![99]
+                }]
+            )
+            .is_err()
         );
         let mut bad = update;
         bad.old_sha256_hex = "bad".into();
