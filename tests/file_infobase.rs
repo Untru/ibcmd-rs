@@ -578,7 +578,7 @@ fn functional_option_programmatic_and_catalog_location_preserve_populated_rows()
         let cache = |name: &str| {
             let mut image = FileDb::open(&db).unwrap();
             let mut parts = image
-                .config_rows("Params")
+                .config_rows("PARAMS")
                 .unwrap()
                 .into_iter()
                 .filter(|row| row.file_name.eq_ignore_ascii_case(name))
