@@ -10,7 +10,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
-use ibcmd_core::artifact::ProfileId;
+use ibcmd_core::artifact::{ProfileId, StorageProfileId};
 use ibcmd_core::profile::{CapabilityId, CapabilityState, EffectiveProfile, ProfileSourceKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1181,6 +1181,7 @@ fn observe_bundled_probe(
                 && declared.value.as_version().components().len() == 4
         })
         .context("read-only observation requires an exact bundled build declaration")?;
+    let expected_storage_profile = StorageProfileId::parse("storage:mssql-config-configsave")?;
     if profile.source_chain.is_empty()
         || profile
             .source_chain
@@ -1189,7 +1190,7 @@ fn observe_bundled_probe(
         || profile
             .storage_profile
             .as_ref()
-            .is_none_or(|storage| storage.value.as_str() != "storage:mssql-config-configsave")
+            .is_none_or(|storage| storage.value != expected_storage_profile)
         || profile.id.as_str() != format!("platform-{}", build.value)
     {
         bail!("read-only observation requires bundled MSSQL platform evidence");
