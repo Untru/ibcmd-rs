@@ -128,6 +128,64 @@ fn namespace(e: &XmlElement) -> Option<&str> {
         _ => None,
     })
 }
+
+fn normalize_adopted_descriptor(root: &XmlElement) -> Option<XmlElement> {
+    let mut objects = elements(root);
+    let object = objects.next()?;
+    if objects.next().is_some() || !matches!(object.name().raw(), "CommonModule" | "Language") {
+        return None;
+    }
+    let mut properties = elements(object).filter(|element| element.name().raw() == "Properties");
+    let properties_node = properties.next()?;
+    if properties.next().is_some() || scalar(properties_node, "ObjectBelonging") != Some("Adopted")
+    {
+        return None;
+    }
+    let first_tags = elements(properties_node)
+        .take(3)
+        .map(|element| element.name().raw())
+        .collect::<Vec<_>>();
+    // Designer puts ownership first. EDT 2.20 places it after Name and Comment.
+    let mut changed = false;
+    let children = object.children().iter().map(|node| {
+        if let XmlNode::Element(element) = node {
+            if element.name().raw() == "Properties" && first_tags == ["Name", "Comment", "ObjectBelonging"] {
+                let mut children = element.children().to_vec();
+                let index = children.iter().position(|node| {
+                    matches!(node, XmlNode::Element(child) if child.name().raw() == "ObjectBelonging")
+                }).expect("the ownership element is among the first three properties");
+                let owner = children.remove(index);
+                children.insert(0, owner);
+                changed = true;
+                return XmlNode::Element(element.with_children(children));
+            }
+            // EDT emits the empty language InternalInfo with indentation.
+            if object.name().raw() == "Language"
+                && element.name().raw() == "InternalInfo"
+                && element.attributes().is_empty()
+                && attr(root, "xml:space").is_none() && attr(object, "xml:space").is_none()
+                && matches!(element.children(), [XmlNode::Text(text)] if text.value().contains('\n') && text.value().bytes().all(|byte| byte.is_ascii_whitespace()))
+            {
+                changed = true;
+                return XmlNode::Element(element.with_children(vec![]));
+            }
+        }
+        node.clone()
+    }).collect();
+    changed.then(|| {
+        let updated = object.with_children(children);
+        root.with_children(
+            root.children()
+                .iter()
+                .map(|node| match node {
+                    XmlNode::Element(_) => XmlNode::Element(updated.clone()),
+                    _ => node.clone(),
+                })
+                .collect(),
+        )
+    })
+}
+
 fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
     let (Ok(expected), Ok(actual)) = (
         XmlReader::from_slice(expected),
@@ -145,6 +203,16 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
     };
     if !valid || !matches!(edition, "2.20" | "2.21") {
         return false;
+    }
+    if !body && edition == "2.20" {
+        let left = normalize_adopted_descriptor(root);
+        let right = normalize_adopted_descriptor(actual.root());
+        if left.is_some() || right.is_some() {
+            return documents_equal(
+                &expected.with_root(left.unwrap_or_else(|| root.clone())),
+                &actual.with_root(right.unwrap_or_else(|| actual.root().clone())),
+            );
+        }
     }
     let descriptor_form = !body
         && elements(root).count() == 1
@@ -167,14 +235,60 @@ fn compare(expected: &[u8], actual: &[u8], body: bool) -> bool {
 pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, true)
 }
-/// Metadata descriptor equivalence; the 2.21 Form compatibility mode is the
-/// only completed property. Opaque XML resources never use this comparison.
+/// Metadata descriptor equivalence for the measured Form compatibility
+/// default and the adopted module/language ownership position.
 pub fn metadata_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, false)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adopted_module_and_language_accept_the_edt_ownership_position() {
+        let owner = "<ObjectBelonging>Adopted</ObjectBelonging>";
+        let identity = "<Name>Example</Name><Comment/>";
+        for (kind, setting) in [
+            ("Language", "<LanguageCode>en</LanguageCode>"),
+            ("CommonModule", "<Server>true</Server>"),
+        ] {
+            let document = |properties: &str| {
+                format!(
+                    "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='2.20'><{kind}><InternalInfo/><Properties>{properties}</Properties></{kind}></MetaDataObject>"
+                )
+            };
+            let native = document(&format!("{owner}{identity}{setting}"));
+            let mut edt = document(&format!("{identity}{owner}{setting}"));
+            if kind == "Language" {
+                edt = edt.replace("<InternalInfo/>", "<InternalInfo>\n\t</InternalInfo>");
+                assert!(!metadata_source_input_equal(
+                    edt.replace("\n\t</InternalInfo>", "<Unknown/></InternalInfo>")
+                        .as_bytes(),
+                    native.as_bytes()
+                ));
+            }
+            assert!(
+                metadata_source_input_equal(edt.as_bytes(), native.as_bytes()),
+                "{kind}"
+            );
+            assert!(
+                metadata_source_input_equal(native.as_bytes(), edt.as_bytes()),
+                "{kind}"
+            );
+            for changed in [
+                document(&format!("{identity}{setting}{owner}")),
+                document(&format!("{identity}{owner}{owner}{setting}")),
+                edt.replace(">Adopted<", ">Own<"),
+                edt.replace(">Example<", ">Different<"),
+            ] {
+                assert!(
+                    !metadata_source_input_equal(changed.as_bytes(), native.as_bytes()),
+                    "{changed}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn known_source_omissions_require_the_exact_rendered_values() {
         let wrap = |body: &str| {
