@@ -447,3 +447,50 @@ were exact. The unique disposable F-owned database was dropped and its
 absence verified. No native source executable ran. The immutable manifest
 `own-scheduled-job-sql-b4a4ad9973f34f9f9deae0a109fad377/manifest.json`
 has SHA-256 `7013981c7feb962628902dfe3236b27341ef8621bcb038a08262302b8f4fac51`.
+
+## Real SQL definition-membership preimage corrections
+
+The first real MSSQL85 definition-membership control on sealed `6a180`
+completed prior-job-free first allocation, exact backup restore and reapply.
+Its initial harness classified the two schema service relations as unrelated
+application tables, which was a comparator error, not a candidate refusal.
+The next trial independently parsed DBSchema and SchemaStorage and verified
+the same first addition, ordinary second addition, both backup/reapply
+roundtrips, source exports and unstaged repeats. Populated owner removal
+then refused unchanged with `retained ScheduledJob runtime SQL requires the
+complete ordinary exclusive publication scope`. The final batch had a stale
+retained-only restriction against any removed Config rows. The exact
+definition/body render regression reproduced this refusal before the fix.
+`40e39b1dee0dc6b746f6ff9aadb22cf379e83df3` binds the removal set independently
+to the typed dropped owner descriptor and any retiring `.0` Schedule asset.
+It permits only that complete set, refuses missing, substituted or duplicate
+names, and still forbids mixed structural phases and dynamic deletion rows.
+The two failed/partial trials were both dropped with absence verified;
+the second immutable manifest is
+`own-scheduled-job-sql-46022b3935b94134b9c15261b715fc70/manifest.json`
+SHA-256 `a4b91dc7c69524ca96122668b80346ae7bcbe352e021e5bdda4db184c9123fda`.
+
+On the same unchanged `6a180` candidate, actual PostgreSQL27 first and
+second additions, exact `postgres-config-recover` of both, deterministic
+reapply, export/repeat and a wrong retained ordinary instance metadata
+UUID refusal all passed. Populated removal then refused unchanged with
+`empty PostgreSQL restoration lacks complete original catalog proof`.
+The old generic structural recreation guard required *all* dropped tables
+to be empty, although the separate job journal already held validated old
+instances. The fix `0ab11937ca0628fc639a25b2fa9cb69d8525d6f5` keeps ordinary
+structural restore empty-only; only a verified dropped-job transition can
+bind a nonempty restore count, derived from its exact typed old rows and
+checked against the original physical state and complete catalog proof.
+Before destructive DROP, a separate catalog-locked generated relation
+witness proves all original persistent shape is reproducible by the actual
+typed renderer, refusing unrepresented properties. Recovery recreates and
+compares exact saved rows, row digest and catalog, normalizing only proven
+regenerated own index identities. The targeted populated-job restoration
+proof test (exact, missing, duplicate and mismatched counts/proofs), all
+five ScheduledJob config tests, scoped all-target Clippy and policy pass.
+The partial PostgreSQL run's disposable database was dropped and absence
+verified. Immutable manifest
+`own-scheduled-job-sql-262e5342504d4472960e040c401d2e3f/manifest.json`
+SHA-256 `d9eac4b3c280115a28536493eb128d9f247aabc0990d62740484c8e3d95017e0`.
+Neither partial trial counts as complete SQL membership acceptance; the
+corrected sealed integrated real-backend reruns are still required.
