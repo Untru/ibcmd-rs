@@ -1435,6 +1435,7 @@ fn native_data_path_form(
 fn native_dynamic_list_references(
     properties: &FormXmlBodyProperties,
     list: &str,
+    document_order: bool,
 ) -> Vec<(bool, crate::dynamic_list::ListPath)> {
     use crate::dynamic_list::parse_list_path;
     let mut tables = Vec::new();
@@ -1446,13 +1447,20 @@ fn native_dynamic_list_references(
     if let Some(bar) = &properties.auto_command_bar {
         stack.extend(bar.child_items.iter());
     }
+    if document_order {
+        stack.reverse();
+    }
     let mut all = Vec::new();
     while let Some(item) = stack.pop() {
         if item.tag == "Table" && item.data_path.as_deref() == Some(list) {
             tables.push(item.name.clone());
         }
         all.push(item);
-        stack.extend(item.child_items.iter());
+        if document_order {
+            stack.extend(item.child_items.iter().rev());
+        } else {
+            stack.extend(item.child_items.iter());
+        }
     }
     // (is a <UseAlways> field, the path)
     let mut out = Vec::new();
@@ -1585,19 +1593,31 @@ fn native_dynamic_list_bag(
 }
 
 fn native_dynamic_list_field_maps(
+    form_text: Option<&str>,
     properties: &FormXmlBodyProperties,
+    source: Option<&dyn MetadataSource>,
 ) -> Result<BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>> {
-    use crate::dynamic_list::FieldMap;
+    use crate::dynamic_list::{FieldMap, native_query_fields};
     let mut maps = BTreeMap::new();
     for attribute in &properties.attributes {
         if attribute.types.first().map(|value| value.trim()) != Some("cfg:DynamicList") {
             continue;
         }
-        let references = native_dynamic_list_references(properties, &attribute.name);
-        let mut map = FieldMap::default();
-        for (_, path) in &references {
-            map.add_path(path);
-        }
+        let ordered = form_text
+            .and_then(|text| native_query_fields(text, &attribute.name, source))
+            .and_then(|fields| {
+                let references = native_dynamic_list_references(properties, &attribute.name, true);
+                let map = FieldMap::from_query_fields(fields, &references)?;
+                Some((references, map))
+            });
+        let (references, mut map) = ordered.unwrap_or_else(|| {
+            let references = native_dynamic_list_references(properties, &attribute.name, false);
+            let mut map = FieldMap::default();
+            for (_, path) in &references {
+                map.add_path(path);
+            }
+            (references, map)
+        });
         // Plain English standard attributes take their Russian twin.
         let kind = attribute
             .settings
@@ -3106,12 +3126,14 @@ fn native_root_property_bag(
         }
     };
     let mut bag: Vec<(&'static str, String)> = Vec::new();
+    const CATALOG_OBJECT: &str = "cfg:CatalogObject";
+    const CHARACTERISTIC_TYPE_OBJECT: &str = "cfg:ChartOfCharacteristicTypesObject";
     // `<UseForFoldersAndItems>` is a catalog's (or a characteristic type
     // chart's) form property: an adopted form spells it though its main
     // attribute is the base configuration's form's, not its own.
     let main_attribute_class =
         if main_attribute_class.is_empty() && properties.use_for_folders_and_items.is_some() {
-            "cfg:CatalogObject"
+            CATALOG_OBJECT
         } else {
             main_attribute_class
         };
@@ -3149,9 +3171,9 @@ fn native_root_property_bag(
             bag.push(("25", "{\"U\"}".to_string()));
             bag.push(("26", "{\"B\",1}".to_string()));
         }
-        "cfg:CatalogObject" | "cfg:ChartOfCharacteristicTypesObject" => {
+        CATALOG_OBJECT | CHARACTERISTIC_TYPE_OBJECT => {
             if let Some(folders) = properties.use_for_folders_and_items {
-                if main_attribute_class == "cfg:ChartOfCharacteristicTypesObject"
+                if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT
                     && folders == FormXmlUseForFoldersAndItems::FoldersAndItems
                 {
                     return Err(anyhow!(
@@ -3164,7 +3186,7 @@ fn native_root_property_bag(
                     format!("{{\"#\",{FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID},{code}}}"),
                 ));
             }
-            if main_attribute_class == "cfg:ChartOfCharacteristicTypesObject" {
+            if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT {
                 bag.push(("24", "{\"B\",0}".to_string()));
                 bag.push(("25", "{\"U\"}".to_string()));
                 bag.push(("26", "{\"B\",1}".to_string()));
@@ -6505,7 +6527,7 @@ fn format_native_form_body(
         &form_main_attribute_class(properties),
         form_main_table_kind(properties).as_deref(),
     )?;
-    let dynamic_lists = native_dynamic_list_field_maps(properties)?;
+    let dynamic_lists = native_dynamic_list_field_maps(form_text, properties, source)?;
     let data_paths = NativeDataPaths {
         form: native_data_path_form(properties, &dynamic_lists),
         source,
@@ -25070,6 +25092,69 @@ mod tests {
             [("1", "{\"N\",17}".to_owned())]
         );
         Ok(())
+    }
+
+    #[test]
+    fn allocates_manual_list_ids_from_the_sorted_query_fields() -> anyhow::Result<()> {
+        let xml = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">
+    <ChildItems><Table name="RowsView" id="1"><DataPath>Rows</DataPath><ChildItems>
+        <LabelField name="Files" id="2"><DataPath>Rows.HasFiles</DataPath></LabelField>
+        <LabelField name="Code" id="3"><DataPath>Rows.Code</DataPath></LabelField>
+        <LabelField name="Description" id="4"><DataPath>Rows.Description</DataPath></LabelField>
+        <LabelField name="Reference" id="5"><DataPath>Rows.Ref</DataPath></LabelField>
+    </ChildItems></Table></ChildItems>
+    <Attributes><Attribute name="Rows" id="1">
+        <Type><v8:Type>cfg:DynamicList</v8:Type></Type>
+        <UseAlways><Field>Rows.Ref</Field></UseAlways>
+        <Settings xsi:type="DynamicList">
+            <ManualQuery>true</ManualQuery>
+            <MainTable>Catalog.Probe</MainTable>
+            <QueryText>ВЫБРАТЬ C.Ссылка, C.ПометкаУдаления, C.Предопределенный, C.Код, C.Наименование, 1 КАК HasFiles ИЗ Справочник.Probe КАК C</QueryText>
+        </Settings>
+    </Attribute></Attributes>
+</Form>"#;
+        // A Cyrillic alias after the canonical standard fields is the same
+        // order measured on the native catalog control.
+        let xml = xml.replace("HasFiles", "ЕстьФайлы");
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let lists = super::native_dynamic_list_field_maps(Some(&xml), &properties, None)?;
+        let (map, required) = &lists["Rows"];
+        let entries = map
+            .entries
+            .iter()
+            .map(|field| (field.name.as_str(), field.id))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            [
+                ("ЕстьФайлы", 6),
+                ("Code", 7),
+                ("Description", 9),
+                ("Ref", 12)
+            ]
+        );
+        assert_eq!(required, &["12"]);
+        Ok(())
+    }
+
+    #[test]
+    fn allocates_automatic_list_ids_using_the_catalog_declarations() {
+        use super::dynamic_list::{FieldMap, catalog_query_fields, parse_list_path};
+
+        let metadata = r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject><Catalog><Properties>
+<Name>Probe</Name><CodeLength>9</CodeLength><DescriptionLength>100</DescriptionLength>
+<Hierarchical>false</Hierarchical><HierarchyType>HierarchyFoldersAndItems</HierarchyType><Owners/>
+</Properties><ChildObjects>
+<Attribute><Properties><Name>SortKey</Name><PasswordMode>false</PasswordMode></Properties></Attribute>
+<Attribute><Properties><Name>PrivateField</Name><PasswordMode>true</PasswordMode></Properties></Attribute>
+</ChildObjects></Catalog></MetaDataObject>"#;
+        let fields = catalog_query_fields(metadata, "Probe").unwrap();
+        let paths = ["Rows.Description", "Rows.Code", "Rows.SortKey", "Rows.Ref"]
+            .map(|path| (false, parse_list_path(path, "Rows", &[]).unwrap()));
+        let map = FieldMap::from_query_fields(fields, &paths).unwrap();
+        let ids = map.entries.iter().map(|field| field.id).collect::<Vec<_>>();
+        assert_eq!(ids, [3, 4, 9, 13]);
     }
 
     #[test]

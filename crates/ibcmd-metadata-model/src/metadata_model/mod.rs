@@ -349,7 +349,8 @@ pub fn compile_patch_descriptor(
     xml: &[u8],
     context: &DescriptorContext,
 ) -> Result<Vec<u8>> {
-    let writer_layout = !context.is_xml_2_21() && matches!(kind, "Catalog" | "Document");
+    const PATCH_DESCRIPTOR_FAMILIES: &[&str] = &["Catalog", "Document"];
+    let writer_layout = !context.is_xml_2_21() && PATCH_DESCRIPTOR_FAMILIES.contains(&kind);
     compile_descriptor_with_layout(kind, xml_path, xml, context, writer_layout)
 }
 
