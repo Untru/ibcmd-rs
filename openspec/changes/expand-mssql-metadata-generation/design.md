@@ -1,0 +1,16 @@
+# Design
+
+The typed metadata registry identifies the role and owner of each physical body.
+For nested forms and templates, admission checks the active parent's collection,
+the child's descriptor, and the active and staged body codecs. The same rules
+apply to any pending aliases retained for an old generation.
+
+Use the shared staging and publication budget for all three main-configuration
+modes. Measure a real stage above the original row limit before admitting it.
+Keep the byte, row-size, and graph limits independent because the row count alone
+cannot bound the cost of loading or decoding metadata.
+
+Source and staging evidence comes from disposable copies of the same native
+baseline. Compare old and new client observations, the staged and published row
+sets, and the exported source. A property change, a structural change, an
+ambiguous owner, an unknown layout, or a stale preimage fails before publication.

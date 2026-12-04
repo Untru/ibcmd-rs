@@ -59,7 +59,7 @@ const FORM_PARENTS: &[&str] = &[
 
 // Functional old/new native-client controls are required independently of
 // offline descriptor/codec fixtures before a nested Form family is published.
-const MEASURED_FORM_PARENTS: &[&str] = &[];
+const MEASURED_FORM_PARENTS: &[&str] = &["Catalog"];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BodyRole {
