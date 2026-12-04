@@ -79,6 +79,7 @@ pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
         ("Catalog", "f440939a-f130-413b-9c9a-2b18c4af69c6") => Block("Predefined"),
         ("ExchangePlan", "ee705b5d-dd16-46e4-b613-3a7edba5ba84") => Block("Content"),
         ("ExchangePlan", "10a89e58-99bd-4f95-9a1f-5cf708839f4e") => Property("CodeLength"),
+        ("ExchangePlan", "0312e6ae-6614-4843-8724-a1becd1110d1") => Property("DescriptionLength"),
         (
             "Catalog" | "Document" | "Report" | "DataProcessor" | "ExchangePlan",
             "a637f77f-3840-441d-a1c3-699c8c5cb7e0",
@@ -365,6 +366,7 @@ mod tests {
 #[doc(hidden)]
 pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
     const IDS: &[&str] = &[
+        "0312e6ae-6614-4843-8724-a1becd1110d1",
         "078a6af8-d22c-4248-9c33-7e90075a3d2c",
         "353c5ce0-0b3c-11d6-a3c7-0050bae0a776",
         "3e8c558e-64b4-405d-8ad3-7faf63b866ba",
