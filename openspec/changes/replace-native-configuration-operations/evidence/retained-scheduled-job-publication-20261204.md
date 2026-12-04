@@ -521,3 +521,24 @@ distinct instance identities. Unique F-owned database dropped and absence
 verified. No native source executable ran. Manifest
 `own-scheduled-job-sql-319578bb1e5943c4948837ae122ba7cf/manifest.json`
 SHA-256 `a1b66d4fa4f8d4ba291a9f34640f40505f913fdec7d9aa60dc2277fae95f7d94`.
+
+### Corrected real PostgreSQL27 definition membership
+
+The same exact sealed `177e2bd9` candidate completed all six actual
+PostgreSQL 8.3.27.2214 definition-membership stages, including removing both
+populated owners and reintroducing the original definition and final
+job-free inverse. Each stage independently recovered the complete staged
+preimage with `postgres-config-recover`, reapplied deterministically, and
+verified identical applied versus replayed physical catalog, DBSchema,
+SchemaStorage, DBNames generation, registry and job runtime rows. The
+ordinary runtime row remained exact across removal of the other owner;
+both predefined seeds used exact defaults and fresh identities. Two directed
+negative preimages (wrong metadata UUID in a retained ordinary row and an
+unrepresented persistent table comment on the removed owner) refused with
+the full staged data/catalog unchanged; the custom comment was separately
+read back unchanged before restoring the generated pristine catalog. Own
+source exports and unstaged repeats were exact. The unique disposed database
+was dropped, and its absence in the exact F-owned cluster verified.
+No native source executable ran. Immutable manifest
+`own-scheduled-job-sql-068a2f1730a94fb6ba5c4d73ea1a7d69/manifest.json`
+SHA-256 `dd744468150dec778be214e512bba4450a3d46dd38e02d57f480d9ae64176a53`.
