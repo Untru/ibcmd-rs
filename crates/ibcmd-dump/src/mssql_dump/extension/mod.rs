@@ -565,9 +565,7 @@ impl ExtensionContext {
         let Some(base) = self.base_indexes() else {
             let needs_base = self.adopted.keys().any(|uuid| {
                 object_refs.get(uuid).is_some_and(|name| {
-                    name.starts_with("Catalog.")
-                        && name.matches('.').count() == 1
-                        && declarations.tables.contains_key(name)
+                    is_catalog_reference(name) && declarations.tables.contains_key(name)
                 })
             });
             if self.base_provider.is_some() && needs_base {
@@ -579,7 +577,7 @@ impl ExtensionContext {
             let Some(name) = object_refs.get(uuid) else {
                 continue;
             };
-            if !name.starts_with("Catalog.") || name.matches('.').count() != 1 {
+            if !is_catalog_reference(name) {
                 continue;
             }
             let Some(extended) = declarations.tables.get_mut(name) else {
@@ -593,7 +591,7 @@ impl ExtensionContext {
             let base_name = base.object_refs.get(&base_uuid).with_context(|| {
                 format!("adopted catalogue {uuid} has no base object {base_uuid}")
             })?;
-            if !base_name.starts_with("Catalog.") || base_name.matches('.').count() != 1 {
+            if !is_catalog_reference(base_name) {
                 bail!("adopted catalogue {uuid} refers to a non-catalogue base object");
             }
             let fields = base.catalog_fields.get(&base_uuid).with_context(|| {
@@ -608,6 +606,15 @@ impl ExtensionContext {
     pub(crate) fn len(&self) -> usize {
         self.adopted.len()
     }
+}
+
+fn is_catalog_reference(name: &str) -> bool {
+    let Some((family, object)) = name.split_once('.') else {
+        return false;
+    };
+    family == ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog.token()
+        && !object.is_empty()
+        && !object.contains('.')
 }
 
 static ACTIVE: RwLock<Option<Arc<ExtensionContext>>> = RwLock::new(None);
@@ -658,6 +665,15 @@ fn effective_catalog_fields(
 mod effective_catalog_fields_regression {
     use super::*;
     use ibcmd_form_body::MetadataTableStandardAttributes;
+
+    #[test]
+    fn only_top_level_catalog_references_are_classified_as_catalogues() {
+        assert!(is_catalog_reference("Catalog.Items"));
+        assert!(!is_catalog_reference("Catalog."));
+        assert!(!is_catalog_reference("Catalog.Items.Attribute.Code"));
+        assert!(!is_catalog_reference("Document.Items"));
+        assert!(!is_catalog_reference("Items"));
+    }
 
     #[test]
     fn uncontrolled_lengths_are_inherited_and_controlled_lengths_override() {
@@ -1213,7 +1229,7 @@ pub(crate) fn base_indexes_from_rows(
         .references
         .iter()
         .filter_map(|(uuid, name)| {
-            if !name.starts_with("Catalog.") || name.matches('.').count() != 1 {
+            if !is_catalog_reference(name) {
                 return None;
             }
             declarations

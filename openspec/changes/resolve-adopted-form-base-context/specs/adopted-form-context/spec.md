@@ -16,6 +16,13 @@ The extension reader SHALL resolve declarations used by a borrowed form from the
 - **WHEN** effective declarations are constructed
 - **THEN** the controlled value is used for that property while uncontrolled values come from the base object
 
+#### Scenario: Dynamic list over an adopted catalogue
+
+- **GIVEN** a borrowed form with a dynamic list over an adopted catalogue and fields declared by its extended object
+- **WHEN** its field bindings are resolved
+- **THEN** the reader includes the effective base and extension field declarations using stored object identities and preserves valid field bindings
+- **AND** it refuses ambiguous or unreadable declarations instead of marking existing fields as unresolved
+
 ### Requirement: Refuse ambiguous base context
 
 The reader SHALL NOT infer an adopted object's identity or declaration from its name when the base context is missing or ambiguous.
