@@ -99,6 +99,51 @@ cargo test --locked -p ibcmd-xml --lib owned_template_fragment -- --nocapture
   Both pass. The previous checkpoint's complete `cargo xtask check` passed
   37/37 before this increment; the new full check is separate.
 
+## Native-created compact preimage replay — first sealed run
+
+The `wide-templates` replay selects four frozen compact controls:
+the `owned-fields` ExchangePlan and the Enum composition on each exact
+profile. Both contain actual native data/definitions; the Enum control also
+contains a mixed FunctionalOption reference graph. The driver verifies the
+input database, snapshot and complete source hashes before and after each
+disposable copy. It never runs native during the own lifecycle.
+
+Commit `362f1dd833eae735c1bfdd5fbc1520173c2a8631`, sealed iter binary SHA-256
+`d2f281d5cb480c414e4c4151123411f46ed9f4647bf95dc095503097e676ec28`.
+Receipt `own-wide-templates-registry-matrix-2d2e5d9b137b4cf184bf5be20e6cfff9/manifest.json`,
+SHA-256 `26d771fe6e57d39aba09c83e5e14375ca8cd2eba6ab20a34aef787608cf62f73`.
+
+- The two ExchangePlan cycles completed 24/24 commands, with exact
+  forward/reverse XML, all non-service table data/definitions, HelpProps,
+  reverse inflated registry and no-stage repeats. Both strict comparisons
+  differ only at native versus re-compressed inverse registry bytes.
+- Both Enum cycles refused the import before publication because the
+  unrelated `FunctionalOptions/CovTemplate_FO.xml` failed CF load verification.
+  The diagnostic on a disposable native-created 27 database saved the same
+  active CF and compared the two own export routes. The only differences in
+  that file were `Configuration` versus `Configuration.Конфигурация` and
+  the two owner-qualified form references versus two ambiguous
+  `Form.OwnedManaged` names. The native-authored control uses the canonical
+  root and owner-qualified references. This is a separate CF reference-index
+  defect, not grounds to weaken load verification or drop the mixed case.
+
+## FunctionalOption canonical reference index correction
+
+The failing-first dump regression on the generated descriptor/reference graph
+reported `[Configuration.OldName, Form.OwnedManaged, Form.OwnedManaged,
+Template.OwnedTemplate]` instead of the root identity and the owner-qualified
+Catalog, Document and Template references. The FunctionalOption index now
+uses the existing canonical form, template and subsystem index overlay; it
+recognizes the Configuration row through the strict root-envelope parser and
+uses the canonical root reference. It leaves the other context-specific
+configuration aliases and the existing nested child-reference resolver intact.
+`cargo test --locked -p ibcmd-dump --lib functional_option_refs` passed 2/2;
+`cargo clippy --locked -p ibcmd-dump --all-targets -- -D warnings` passed;
+the complete dump crate library suite passed 1361, failed 0, with its one
+pre-existing ignored test. The physical-adapter policy guard passed without a
+baseline change. A derived combined Coverage round-trip regression exercises
+the root and two same-named forms using the already pinned public corpus.
+
 The remaining native same-stage comparisons of the added child variants,
 live SQL transactions, additional structural owner variants, combined
 registration/security/runtime migrations and the rest of the command suite

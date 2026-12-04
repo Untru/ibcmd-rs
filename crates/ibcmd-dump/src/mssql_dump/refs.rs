@@ -1488,10 +1488,17 @@ pub(super) fn build_functional_option_reference_index_from_texts(
     template_refs: &BTreeMap<String, TemplateSourceReference>,
     subsystem_refs: &BTreeMap<String, SubsystemSourceReference>,
 ) -> BTreeMap<String, String> {
-    let mut refs = object_refs.clone();
-    for (uuid, subsystem_ref) in subsystem_refs {
-        if let Some(reference) = subsystem_source_reference_name(subsystem_ref) {
-            refs.insert(uuid.clone(), reference);
+    // FunctionalOption content uses the same owner-qualified resource names
+    // as help references. The configuration root itself has no name suffix
+    // in this reference context.
+    let mut refs =
+        build_help_reference_index(object_refs, form_refs, template_refs, subsystem_refs);
+    for row in rows {
+        if parse_configuration_reference_text_for_row(&row.text, &row.file_name).is_some() {
+            refs.insert(
+                row.file_name.clone(),
+                ibcmd_schema::metadata_kind::CONFIGURATION_KIND.to_owned(),
+            );
         }
     }
     let required_refs = functional_option_reference_uuids_from_texts(rows);

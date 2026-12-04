@@ -92,6 +92,71 @@ fn combined_managed_forms_match_native_both_profiles() {
 }
 
 #[test]
+fn combined_functional_option_preserves_qualified_form_references_both_profiles() {
+    // The native mixed Enum/Constant control refers to Configuration and to
+    // two owned forms of the same name. Reproduce that reference graph with
+    // the public combined corpus, without retaining another whole CF.
+    const OPTION: &str = "FunctionalOptions/CovTemplate_FO.xml";
+    for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("combined/native");
+        let mut tree = read_tree(&set);
+        let references = [
+            "Configuration",
+            "Catalog.CovErpParityCustomQuery.Form.ListForm",
+            "Catalog.CovErpParityZeroCode.Form.ListForm",
+        ];
+        assert!(tree.contains_key("Catalogs/CovErpParityCustomQuery/Forms/ListForm.xml"));
+        assert!(tree.contains_key("Catalogs/CovErpParityZeroCode/Forms/ListForm.xml"));
+        let original = String::from_utf8(tree[OPTION].clone()).unwrap();
+        let ending = if original.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        assert_eq!(original.matches("<Content/>").count(), 1);
+        let mut content = format!("<Content>{ending}");
+        for reference in references {
+            write!(
+                content,
+                "\t\t\t\t<xr:Object>{reference}</xr:Object>{ending}"
+            )
+            .unwrap();
+        }
+        content.push_str("\t\t\t</Content>");
+        let expected = original.replace("<Content/>", &content).into_bytes();
+        tree.insert(OPTION.to_owned(), expected.clone());
+        tree.remove(DUMP_INFO);
+        let temp = TempDirectory::new();
+        let source = temp.0.join("source");
+        for (relative, bytes) in tree {
+            let file = source.join(relative);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        let cf = temp.0.join("built.cf");
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", build])
+            .arg(&source)
+            .arg(&cf)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{build} XML compiler: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let actual = cf_export(&cf, &temp.0.join("readback"), version).unwrap();
+        assert!(actual.refusal.is_none(), "{build}: {:?}", actual.refusal);
+        assert_eq!(actual.files.get(OPTION), Some(&expected), "{build}");
+    }
+}
+
+#[test]
 fn stored_role_right_order_matches_complete_native_rights() {
     use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
 

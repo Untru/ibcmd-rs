@@ -33453,6 +33453,94 @@ fn functional_option_refs_prefer_nested_subsystem_reference() {
 }
 
 #[test]
+fn functional_option_refs_use_canonical_configuration_and_owned_resource_names() {
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+    use std::sync::Arc;
+    let scaffold = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/file-infobase/empty-xml-8.3.27");
+    let path = scaffold.join("Configuration.xml");
+    let xml = fs::read(&path).unwrap();
+    let facts = root::configuration_facts(&xml).unwrap();
+    let compiler = DescriptorContext::with_files(
+        &scaffold,
+        "2.20",
+        &[
+            (path.clone(), Arc::new(xml.clone())),
+            (
+                scaffold.join("Languages/Русский.xml"),
+                Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+            ),
+        ],
+    )
+    .unwrap();
+    let root_row =
+        String::from_utf8(compile_descriptor("Configuration", &path, &xml, &compiler).unwrap())
+            .unwrap();
+    let root_id = facts.uuid;
+    let form_catalog = "817a0000-0000-4000-8000-000000000001";
+    let form_document = "817a0000-0000-4000-8000-000000000002";
+    let template = "817a0000-0000-4000-8000-000000000003";
+    // MetadataTextRow receives the decoded row without the storage BOM.
+    let rows = vec![
+        metadata_text_row_from_text(&root_id, root_row.trim_start_matches('\u{feff}').to_owned())
+            .unwrap(),
+    ];
+    assert!(parse_configuration_reference_text_for_row(&rows[0].text, &root_id).is_some());
+    let forms = BTreeMap::from([
+        (
+            form_catalog.to_owned(),
+            FormSourceReference {
+                relative_path: PathBuf::from("Catalogs/Probe/Forms/OwnedManaged.xml"),
+                kind: "Form",
+            },
+        ),
+        (
+            form_document.to_owned(),
+            FormSourceReference {
+                relative_path: PathBuf::from("Documents/Probe/Forms/OwnedManaged.xml"),
+                kind: "Form",
+            },
+        ),
+    ]);
+    let templates = BTreeMap::from([(
+        template.to_owned(),
+        TemplateSourceReference {
+            relative_path: PathBuf::from("Catalogs/Probe/Templates/OwnedTemplate.xml"),
+            kind: "Template",
+            template_type: "TextDocument",
+            orphaned: false,
+        },
+    )]);
+    let old = BTreeMap::from([
+        (root_id.clone(), "Configuration.OldName".to_owned()),
+        (form_catalog.to_owned(), "Form.OwnedManaged".to_owned()),
+        (form_document.to_owned(), "Form.OwnedManaged".to_owned()),
+        (template.to_owned(), "Template.OwnedTemplate".to_owned()),
+    ]);
+    let index = build_functional_option_reference_index_from_texts(
+        &rows,
+        &old,
+        &forms,
+        &templates,
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        [
+            index[&root_id].as_str(),
+            index[form_catalog].as_str(),
+            index[form_document].as_str(),
+            index[template].as_str()
+        ],
+        [
+            "Configuration",
+            "Catalog.Probe.Form.OwnedManaged",
+            "Document.Probe.Form.OwnedManaged",
+            "Catalog.Probe.Template.OwnedTemplate"
+        ]
+    );
+}
+
+#[test]
 fn resolves_register_resource_reference_from_resource_list_marker() {
     let resource_uuid = "11111111-2222-4222-8222-111111111111";
     let text = format!(
