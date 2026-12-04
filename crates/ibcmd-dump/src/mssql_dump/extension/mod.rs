@@ -602,6 +602,65 @@ impl ExtensionContext {
         Ok(())
     }
 
+    /// Add base children to the form's reference universe by adopted object
+    /// identity. Keep the extension's own references authoritative and refuse
+    /// a child whose effective name cannot be established unambiguously.
+    pub(crate) fn inherit_form_catalog_children(
+        &self,
+        form_refs: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        let Some(base) = self.base_indexes() else {
+            return Ok(());
+        };
+        let mut inherited = Vec::new();
+        for (uuid, header) in &self.adopted {
+            let Some(name) = form_refs
+                .get(uuid)
+                .filter(|name| is_catalog_reference(name))
+            else {
+                continue;
+            };
+            let base_uuid = header.extended_object.as_deref().unwrap_or(uuid);
+            let base_name = base
+                .object_refs
+                .get(&base_uuid.to_ascii_lowercase())
+                .with_context(|| {
+                    format!("adopted catalogue {uuid} has no base object {base_uuid}")
+                })?;
+            if !is_catalog_reference(base_name) {
+                bail!("adopted catalogue {uuid} refers to a non-catalogue base object");
+            }
+            let prefix = format!("{base_name}.");
+            for (child_id, child_name) in &base.object_refs {
+                let Some(suffix) = child_name.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let effective = format!("{name}.{suffix}");
+                if form_refs
+                    .get(child_id)
+                    .is_some_and(|existing| existing != &effective)
+                {
+                    bail!("conflicting effective catalogue child {child_id}");
+                }
+                for adopted_child in self.adopted.values().filter(|item| {
+                    item.extended_object
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(child_id))
+                }) {
+                    if form_refs
+                        .get(&adopted_child.uuid)
+                        .is_none_or(|existing| existing != &effective)
+                    {
+                        bail!("unresolved adopted catalogue child {child_id}");
+                    }
+                }
+                inherited.push((child_id.clone(), effective));
+            }
+        }
+        form_refs.extend(inherited);
+        Ok(())
+    }
+
     #[expect(dead_code, reason = "moved verbatim in #559; cleanup later")]
     pub(crate) fn len(&self) -> usize {
         self.adopted.len()
@@ -673,6 +732,76 @@ mod effective_catalog_fields_regression {
         assert!(!is_catalog_reference("Catalog.Items.Attribute.Code"));
         assert!(!is_catalog_reference("Document.Items"));
         assert!(!is_catalog_reference("Items"));
+    }
+
+    #[test]
+    fn dynamic_list_uses_base_catalog_children_by_adopted_identity() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let base_id = "10000000-0000-4000-8000-000000000002";
+        let child = "10000000-0000-4000-8000-000000000003";
+        let header = AdoptedHeader {
+            uuid: own.to_owned(),
+            properties: Vec::new(),
+            extended_object: Some(base_id.to_owned()),
+            added_values: Vec::new(),
+        };
+        let base = ResolvedIndexes {
+            object_refs: [
+                (base_id.to_owned(), "Catalog.Original".to_owned()),
+                (
+                    child.to_owned(),
+                    "Catalog.Original.Attribute.Field".to_owned(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
+        let mut names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
+
+        context.inherit_form_catalog_children(&mut names).unwrap();
+        assert_eq!(names[child], "Catalog.Renamed.Attribute.Field");
+    }
+
+    #[test]
+    fn dynamic_list_rejects_a_conflicting_adopted_child() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let base_id = "10000000-0000-4000-8000-000000000002";
+        let base_child = "10000000-0000-4000-8000-000000000003";
+        let own_child = "10000000-0000-4000-8000-000000000004";
+        let header = |id: &str, original: &str| AdoptedHeader {
+            uuid: id.to_owned(),
+            properties: Vec::new(),
+            extended_object: Some(original.to_owned()),
+            added_values: Vec::new(),
+        };
+        let base = ResolvedIndexes {
+            object_refs: [
+                (base_id.to_owned(), "Catalog.Original".to_owned()),
+                (
+                    base_child.to_owned(),
+                    "Catalog.Original.Attribute.Field".to_owned(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new([header(own, base_id), header(own_child, base_child)])
+            .with_base_provider(Some(provider));
+        let mut names: BTreeMap<String, String> = [
+            (own.to_owned(), "Catalog.Renamed".to_owned()),
+            (
+                own_child.to_owned(),
+                "Catalog.Renamed.Attribute.Other".to_owned(),
+            ),
+        ]
+        .into();
+        let original = names.clone();
+
+        assert!(context.inherit_form_catalog_children(&mut names).is_err());
+        assert_eq!(names, original);
     }
 
     #[test]
