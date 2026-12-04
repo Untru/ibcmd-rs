@@ -618,3 +618,35 @@ not a checker stats prefilter. Synthetic add/replace/remove/seed controls
 on both profiles now select the required SQL scope and refuse a missing
 held runtime witness; ScheduledJob config tests 5/5, scoped Clippy and
 policy pass. Corrected live body reruns remain necessary.
+
+The common sealed `baf5456f424b794d3b8efadbfc28864b6447a1a2`
+(SHA-256 `76c46c8c8c02a56c3a4a8972bedc8b3a8016c9c1a99982f01d78a1252eec0b62`)
+corrected that exact real MSSQL27 negative: malformed ActivationCondition
+now refuses with the entire corrupted staged preimage unchanged. After
+restoring the original value, initial body seed and the actual retained
+replacement passed full transactional rollback rehearsal, verified backup,
+exact staged restore, deterministic reapply (stored Schedule and row
+inventory exact), own XML export and repeat. The next body removal exposed
+a distinct existing SQL XML staging omission. Its strict verifier refused
+before writing ConfigSave because `Schedule.xml` was absent from the new
+tree but the old `.0` would remain. This is partial evidence only;
+disposable DB dropped and absence verified. Immutable manifest
+`own-scheduled-job-sql-7254240dfb6a43d0a5cbadc02b1b5b95/manifest.json`
+SHA-256 `bea41ddf138eee0786e2446214e02b0fa42675c1be6e494f68db0456a3ff501e`.
+
+The narrow SQL overlay regression reproduced an empty target-descriptor
+capture census for a retained ScheduledJob with an omitted Schedule.
+`ee729c01c39015427d3216ff69b09fa67cd4019f` adds a separate omission witness
+to the whole-source SQL patch overlay: source-manifest absence of the
+exact schema-owned asset, prior exported descriptor and pinned source
+descriptor same kind, UUID and name, exact unique body/owner `versions`
+entries and no overlap with whole-owner/other body removal or staging.
+It emits only the `.0` removal, not definition removal. Missing or stale
+prior owner, wrong kind/name/UUID, stale source hash, unsupported suffix,
+missing/duplicate versions and an explicitly present Schedule refuse the
+omission witness. Existing partial-import and other omitted-body rules are
+untouched. Both SQL transports use this full-source overlay. Narrow delta
+tests 3/3 including the former RED and prior Form/module controls; actual
+export TreeComparer Schedule identity test 1/1; override-stage 12/12;
+policy pass. A new full live body removal/re-addition/inverse must still
+be measured on the corrected sealed candidate.
