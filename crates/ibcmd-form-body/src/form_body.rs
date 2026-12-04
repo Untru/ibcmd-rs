@@ -3807,6 +3807,30 @@ pub(super) fn extract_form_auto_command_bar(
     type_link_data_path_by_table_column: &BTreeMap<(String, String), String>,
     metadata_command_facts: &FormOwnerScopedBindingIndexes,
 ) -> Option<FormAutoCommandBar> {
+    // The measured native sparse managed root stores an absent optional
+    // command-bar record but exports a real, unnamed default root bar. Bind
+    // the presence flag to the schema-owned root prefix and complete trailer.
+    // Do not infer absence just because recursive search found no known bar;
+    // an unknown present record must not turn into a fabricated default.
+    if !metadata_command_facts.extension_export
+        && let Some(prefix) = crate::strict::root_prefix_schema(fields)
+        && prefix.command_bars().is_empty()
+        && prefix.child_pairs().is_empty()
+        && form_root_trailer_optional_blocks(
+            fields.first().copied(),
+            &fields[prefix.trailer_start()..],
+        )
+        .is_some()
+    {
+        return Some(FormAutoCommandBar {
+            id: "-1".into(),
+            name: String::new(),
+            display_importance: None,
+            horizontal_align: None,
+            autofill: None,
+            child_items: Vec::new(),
+        });
+    }
     find_form_auto_command_bar(
         fields,
         commands,

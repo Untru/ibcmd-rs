@@ -59,3 +59,39 @@ is superseded. No matching named-empty-bar case was found in the current
 two-profile fixture XML corpus. A native-proven generated Coverage variant
 and corresponding reader/writer parity correction remain open; do not
 normalise the node away in the strict native comparison.
+
+## Reader/writer correction and regressions (2026-12-04)
+
+The frozen CommonForm presentation control read with sealed ibcmd-rs
+`680ff80d8dc207132bb9bf96aed7b5deb753a986` independently reproduced the
+same issue. The read-only comparator reported 49/52 equal files, no extra
+or missing files, and exactly nine absent XML nodes/attributes (the
+unnamed AutoCommandBar element and its two attributes on each of three
+forms). Inventory hashes for the saved native and current own trees:
+`51b43e763e0d493ba57de7814fd58480185a2c64f3a1364e0d0a0bc2c9f3e6fb`
+and `69b61d3ccd6f487d73b6bedeef5a145538bbb9d5efda1153c04f48f63f5827d`.
+The native fixture files themselves were never modified.
+
+Two regressions were seen RED before the implementation:
+
+- `sparse_root_absent_command_bar_exports_native_empty_bar`: the typed
+  sparse root returned no command bar.
+- `sparse_native_empty_form_rebuild_matches_oracle`: recompiling the actual
+  native XML spelling on 2.20 created a different inflated body (`15ad1c17…`
+  instead of the independently observed `16c2cf8e…`).
+
+The reader now binds the explicit absent command-bar presence to the shared
+root-prefix and trailer grammars (not to a failed search for a record). An
+unknown claimed-present record is not treated as absent. The writer accepts
+the exact unnamed default element followed by the empty Attributes container
+as the measured sparse form; it does not manufacture a physical bar. Strict
+canonical input comparison still refuses a different edition, named or
+nonempty controls, wrong identity, order, extra or foreign properties.
+
+The affected form-body, form-writer and XML suites passed. The final
+targeted tests (including the stored layout re-read after modern 8.5
+down-conversion and both exact measured body digests) passed **3/3**;
+the physical-adapter guard passed unchanged. The immutable reference is
+already a generated clean-room fixture. New native source I/O is disabled;
+the checked-in combined Coverage case still needs an independently verified
+fixture/corpus update, not a newly asserted native result from our own bytes.

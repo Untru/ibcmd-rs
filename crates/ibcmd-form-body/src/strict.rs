@@ -91,10 +91,8 @@ pub(crate) fn validate(plain: &str, type_refs: &BTreeMap<String, String>) -> Res
     Ok(())
 }
 
-/// Complete root framing, separate from the exporter's tolerant suffix search.
-pub(crate) fn validate_root_framing(layout: &str, source_controls: bool) -> Result<()> {
-    let root = fields(layout).context("native root complete framing")?;
-    let prefix = FormRootPrefixSchema::from_raw_layout(&root, |slot| {
+pub(crate) fn root_prefix_schema(root: &[&str]) -> Option<FormRootPrefixSchema> {
+    FormRootPrefixSchema::from_raw_layout(root, |slot| {
         let Some(value) = root.get(slot).map(|value| value.trim()) else {
             return FormRootMemberKind::Other;
         };
@@ -108,7 +106,13 @@ pub(crate) fn validate_root_framing(layout: &str, source_controls: bool) -> Resu
             FormRootMemberKind::Other
         }
     })
-    .context("managed-form root has an incomplete or unknown required prefix/child list")?;
+}
+
+/// Complete root framing, separate from the exporter's tolerant suffix search.
+pub(crate) fn validate_root_framing(layout: &str, source_controls: bool) -> Result<()> {
+    let root = fields(layout).context("native root complete framing")?;
+    let prefix = root_prefix_schema(&root)
+        .context("managed-form root has an incomplete or unknown required prefix/child list")?;
     let trailer = root
         .get(prefix.trailer_start()..)
         .context("managed-form root has no complete trailer")?;

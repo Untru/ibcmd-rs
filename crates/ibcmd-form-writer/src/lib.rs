@@ -24085,7 +24085,8 @@ pub fn compile_native_form_body_through(
     items_root: Option<&Path>,
 ) -> Result<String> {
     // The native platform has a legitimate body with no root command bar at
-    // all; only the two complete measured empty XML shapes use this path.
+    // all; the complete measured empty XML spellings use this path. The
+    // native export's unnamed default bar is not a stored physical record.
     // A source module or item assets are not part of that measured cohort.
     if module_text.is_none()
         && items_root.is_none_or(|root| !root.exists())
@@ -24336,7 +24337,11 @@ mod tests {
                 "e91a966a2ef7e0cf026a089373b1a23b51493bda98b1efb5231ef0da3e3b199f",
             ),
         ] {
-            for body in ["/>", "><Attributes/></Form>"] {
+            for body in [
+                "/>",
+                "><Attributes/></Form>",
+                "><AutoCommandBar name=\"\" id=\"-1\"/><Attributes/></Form>",
+            ] {
                 let xml = format!(
                     "<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"{edition}\"{body}"
                 );
@@ -24347,6 +24352,32 @@ mod tests {
                     super::hex_sha256(plain.as_bytes()).to_ascii_lowercase(),
                     digest,
                     "{edition} {body}"
+                );
+                let parsed = ibcmd_form_body::parse_form_body_plain(&stored)?;
+                let parsed = if ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(&parsed) {
+                    ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(&parsed)?.0
+                } else {
+                    parsed
+                };
+                let exported = ibcmd_form_body::form_body::extract_form_body_xml_from_body_timed(
+                    &parsed,
+                    &ibcmd_form_body::form_body::FormParseContext::new(
+                        &std::collections::BTreeMap::new(),
+                        &std::collections::BTreeSet::new(),
+                        &ibcmd_form_body::DcsTypeIndex::new(),
+                        &std::collections::BTreeMap::new(),
+                        &std::sync::Arc::new(std::collections::BTreeMap::new()),
+                        &std::collections::BTreeMap::new(),
+                        &std::sync::Arc::new(std::collections::BTreeMap::new()),
+                        None,
+                        None,
+                    ),
+                    None,
+                )
+                .expect("sparse native body did not export");
+                assert!(
+                    exported.contains("\t<AutoCommandBar name=\"\" id=\"-1\"/>\r\n\t<Attributes/>"),
+                    "{edition} {body}: {exported}"
                 );
                 let packed =
                     super::pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;

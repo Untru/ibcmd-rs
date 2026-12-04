@@ -129,7 +129,7 @@ fn namespace(e: &XmlElement) -> Option<&str> {
     })
 }
 
-/// The two XML spellings accepted by the measured sparse-empty managed-form
+/// The XML spellings accepted by the measured sparse-empty managed-form
 /// writer. No other properties, attributes or child nodes are inferred.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SparseFormEdition {
@@ -140,8 +140,8 @@ pub enum SparseFormEdition {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SparseEmptyForm {
     pub edition: SparseFormEdition,
-    /// Native export spells the otherwise empty form with `<Attributes/>`.
-    pub canonical_attributes: bool,
+    /// Native export writes an unnamed default bar followed by `<Attributes/>`.
+    pub canonical_export: bool,
 }
 
 /// A fully shape-checked native sparse form. The entire document must be
@@ -168,12 +168,24 @@ pub fn sparse_empty_form(source: &[u8]) -> Option<SparseEmptyForm> {
     let whitespace =
         |node: &XmlNode| matches!(node, XmlNode::Text(t) if t.value().trim().is_empty());
     let mut attributes = false;
+    let mut command_bar = false;
     for node in root.children() {
         if whitespace(node) {
             continue;
         }
-        if let XmlNode::Element(e) = node
-            && !attributes
+        let XmlNode::Element(e) = node else {
+            return None;
+        };
+        if !attributes
+            && !command_bar
+            && e.name().raw() == "AutoCommandBar"
+            && e.attributes().len() == 2
+            && attr(e, "name") == Some("")
+            && attr(e, "id") == Some("-1")
+            && e.children().iter().all(whitespace)
+        {
+            command_bar = true;
+        } else if !attributes
             && e.name().raw() == "Attributes"
             && e.attributes().is_empty()
             && e.children().iter().all(whitespace)
@@ -183,9 +195,12 @@ pub fn sparse_empty_form(source: &[u8]) -> Option<SparseEmptyForm> {
             return None;
         }
     }
+    if command_bar && !attributes {
+        return None;
+    }
     Some(SparseEmptyForm {
         edition,
-        canonical_attributes: attributes,
+        canonical_export: command_bar && attributes,
     })
 }
 
@@ -195,7 +210,7 @@ pub fn sparse_empty_form_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     else {
         return false;
     };
-    actual.canonical_attributes && expected.edition == actual.edition
+    actual.canonical_export && expected.edition == actual.edition
 }
 
 /// Complete the two independently measured compact root descriptors. An
@@ -369,13 +384,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sparse_form_comparison_requires_complete_empty_shape_and_canonical_attributes() {
+    fn sparse_form_comparison_requires_complete_empty_shape_and_canonical_export() {
         let compact = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"/>"#;
-        let canonical = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'><Attributes/></Form>";
+        let canonical = "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'><AutoCommandBar name='' id='-1'/><Attributes/></Form>";
         assert!(sparse_empty_form_input_equal(compact, canonical.as_bytes()));
         assert!(!sparse_empty_form_input_equal(compact, compact));
         for changed in [
             canonical.replace("2.20", "2.21"),
+            canonical.replace("<AutoCommandBar name='' id='-1'/>", ""),
+            canonical.replace("name=''", "name='FormCommandBar'"),
+            canonical.replace("id='-1'", "id='1'"),
+            canonical.replace(
+                "<AutoCommandBar name='' id='-1'/>",
+                "<AutoCommandBar name='' id='-1'><ChildItems/></AutoCommandBar>",
+            ),
+            canonical.replace(
+                "<AutoCommandBar name='' id='-1'/>",
+                "<AutoCommandBar name='' id='-1' xmlns='urn:foreign'/>",
+            ),
             canonical.replace(
                 "<Attributes/>",
                 "<Attributes><Attribute name='Value' id='1'/></Attributes>",

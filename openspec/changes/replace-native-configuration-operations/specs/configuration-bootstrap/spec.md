@@ -145,10 +145,11 @@ changes as one verified operation without invoking native ibcmd.
 
 #### Scenario: Present native sparse empty managed form
 
-- **GIVEN** an admitted managed form with an empty root or the native empty Attributes container, no module and no item assets
+- **GIVEN** an admitted managed form with an empty root, an empty Attributes container or the canonical unnamed root AutoCommandBar followed by that container, no module and no item assets
 - **WHEN** its source is compiled for either measured stored layout
 - **THEN** the compiler SHALL reproduce the complete native sparse body with no artificial root command bar
-- **AND** strict staged verification SHALL require the canonical empty Attributes container and the same XML edition rather than accepting arbitrary missing form properties.
+- **AND** the reader SHALL emit the canonical unnamed default root AutoCommandBar and empty Attributes container when the measured root owns no stored bar
+- **AND** strict staged verification SHALL require that canonical export and the same XML edition rather than accepting arbitrary missing form properties.
 
 #### Scenario: Initial Sequence recorder and boundary relations
 
