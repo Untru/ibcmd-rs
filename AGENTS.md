@@ -44,15 +44,28 @@ cargo build --locked --profile iter                                      # binar
   directory through a `Drop` guard, so a failing test cleans up too;
   `IBCMD_TEST_KEEP_FIXTURES=1` keeps them only for debugging, and CI fails on
   leftovers (docs/testing.md, "Temporary directories").
-- Clean up after your tests and builds. A debug `target/` grows by tens of
-  GB per worktree (a shared one reached 140 GB), and a full disk breaks every
-  build on the machine with linker crashes. When the work in a worktree is
-  done, run `cargo clean` there or remove the worktree; delete the infobases,
-  native exports and corpus outputs your runs created. A target directory
-  another cargo process uses (`pgrep -a cargo`; PowerShell:
-  `Get-Process cargo, rustc`) is not yours to clean. Check free space
-  (`df -h`; PowerShell: `Get-PSDrive -PSProvider FileSystem`) before a long
-  build or corpus run.
+- Immediate cleanup is mandatory for every agent after **each** owned run,
+  including failures, refusals and cancelled runs, not just at PR handoff.
+  Register a unique disposable run directory and database identity before
+  creating anything. Check free space and the required lab reserve before
+  every run (`df -h`; PowerShell: `Get-PSDrive -PSProvider FileSystem`).
+  In a `finally`/Drop cleanup, first persist the compact manifest, exact
+  command/build/source identities, result, necessary logs and minimal
+  reproducible evidence. Then close connections, remove the verified owned
+  disposable databases, backups/staging copies, temporary source exports,
+  intermediates and caches that are no longer needed; verify absence and
+  record reclaimed space. Do not retain a full tree or database just because
+  it was used for a test. Keep a heavy diagnostic artifact only for an
+  explicit next step or required immutable evidence, and record why, its
+  size and the cleanup trigger. Reuse an owned build cache only for imminent
+  iterations; clean it as soon as no further build needs it. A debug target
+  can grow by tens of GB, and a full disk breaks every build. Never delete a
+  target directory another process uses (`pgrep -a cargo`; PowerShell:
+  `Get-Process cargo, rustc`), shared/unowned paths, user deliverables,
+  historical references or required evidence. Resolve exact targets under
+  the owned root; refuse junctions/symlinks and ambiguous custody. No broad
+  recursive cleanup or permission bypass. Subagents must follow the same
+  rule, and the handoff must state what was removed and what remains.
 
 ## The loop
 
