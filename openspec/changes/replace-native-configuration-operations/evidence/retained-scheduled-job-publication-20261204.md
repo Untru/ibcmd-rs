@@ -400,3 +400,50 @@ both old allocations persisted after removal/reintroduction; own final
 source export had the exact expected definition inventory, and no-stage
 repeat was byte-identical. No native executable was invoked. Live SQL
 definition membership and native parity remain separate evidence.
+
+## Retained and seeded Schedule body
+
+The body-specific engine regression on `451514179` refused with
+`registry-only owner has an unmeasured auxiliary asset`. The existing
+Schedule XML packer also silently accepted an unknown attribute/child,
+duplicate selection and invalid time. These directed RED cases are not
+acceptance. The corrected body route binds the schema-owned `.0` asset
+to its exact job identity and source graph. It decodes one complete
+compressed compact schedule, verifies date/time and counted weekday,
+month and detail structures, and refuses unknown XML children/attributes,
+invalid calendar selections and incomplete payloads. The existing runtime
+activation condition is independently validated and preserved, including
+custom nondefault schedules. Initial/predefined-on seed uses the effective
+typed source schedule if present, otherwise the measured default. No new
+native observations are attributed to these rules.
+
+Own isolated `f32b094ad620a0d4dc56724396f014a884ad8db9` (clean build-info;
+SHA-256 `2811898d181e54961e554c65a0fc8b41e659d10f86f221899adb4c8ad6ffaefe`)
+passed the actual File `scheduled_job_schedule_file_lifecycle_on_both_exact_profiles_and_sources`
+test in 44.54 s: 28 stages (both exact profiles and CF/XML routes),
+body-bearing initial predefined seed, manually customized independent
+runtime schedules (predefined and ordinary), retained body replacement,
+malformed activation refusal with byte-identical staged 1CD, body removal,
+body reintroduction, predefined off/on re-seed from the effective body,
+exact own source export, and byte-identical unstaged repeat. Unknown XML
+attributes refuse before publication. Bootstrap ScheduledJob tests 8/8,
+config-apply ScheduledJob tests 5/5, strict Schedule packer 1/1, scoped
+all-target Clippy and the physical-adapter policy guard pass. The shared
+SQL plans and recovery paths have typed body controls; actual live SQL
+body publication and native schedule-body parity have not been measured.
+
+## Actual MSSQL 8.5.1.1529 retained runtime
+
+Exact integrated sealed `6a180047465f4ef2cfa6854b5aa75520618dbb99`, SHA-256
+`4165102e4e99f3c9712f6f9a73bda5c8d6d0403865ceedd8a9e72afbc39a322a`, completed
+the same four-stage own MSSQL retained runtime matrix (defaults, predefined
+off, on, inverse defaults). Three malformed runtime preimage controls
+refused with full database preimages unchanged. All four transactional
+rehearsals rolled back exactly; both off/on produced verified backups,
+restored the exact staged preimage and deterministically reapplied. The
+user-customized ordinary row, unrelated schema and application data,
+DBNames and registry stayed intact; own source export and unstaged repeat
+were exact. The unique disposable F-owned database was dropped and its
+absence verified. No native source executable ran. The immutable manifest
+`own-scheduled-job-sql-b4a4ad9973f34f9f9deae0a109fad377/manifest.json`
+has SHA-256 `7013981c7feb962628902dfe3236b27341ef8621bcb038a08262302b8f4fac51`.
