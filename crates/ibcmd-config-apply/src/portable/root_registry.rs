@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_apply_check::apply_check::{ObjectOp, RuleId, Verdict};
+use ibcmd_apply_check::apply_check::{ObjectOp, Reason, ReasonClass, RuleId, Verdict};
 use ibcmd_module_blob::DeletedEntryKind;
 use ibcmd_restructure::names::EXCHANGE_NODE_KIND;
 use ibcmd_restructure::service_cache::{
@@ -259,9 +259,28 @@ impl RootRegistryStageProjection {
 
 /// Nonstructural retained leaf candidates still need the complete source
 /// projection. A harmless checker result alone is not a service plan.
+pub(crate) fn storage_neutral_property_reason(reason: &Reason) -> bool {
+    use ibcmd_restructure::service_cache::{
+        DOCUMENT_NUMERATOR_KIND, DOCUMENT_NUMERATOR_NUMBER_LENGTH_PROPERTY_PATH,
+        SESSION_PARAMETER_KIND, SESSION_PARAMETER_TYPE_PROPERTY_PATH,
+    };
+    reason.rule == RuleId::PropertyNotCovered
+        && reason.class == ReasonClass::Structure
+        && match reason.kind.as_str() {
+            SESSION_PARAMETER_KIND => reason
+                .path_names()
+                .starts_with(SESSION_PARAMETER_TYPE_PROPERTY_PATH),
+            DOCUMENT_NUMERATOR_KIND => {
+                reason.path_names() == DOCUMENT_NUMERATOR_NUMBER_LENGTH_PROPERTY_PATH
+            }
+            _ => false,
+        }
+}
+
 pub(crate) fn retained_leaf_candidate(verdict: &Verdict) -> bool {
-    if verdict.needs_restructuring
-        || !verdict.is_conclusive()
+    if verdict.incomplete
+        || verdict.needs_restructuring == verdict.reasons.is_empty()
+        || !verdict.reasons.iter().all(storage_neutral_property_reason)
         || verdict.stats.unreadable != 0
         || verdict.stats.format_upgrades != 0
         || verdict.stats.added_files != 0
@@ -278,9 +297,90 @@ pub(crate) fn retained_leaf_candidate(verdict: &Verdict) -> bool {
     changed.peek().is_some()
         && changed.all(|object| {
             object.op == ObjectOp::Changed
-                && object.class.is_none()
                 && is_registry_only_root_leaf_kind(&object.kind)
+                && (object.class.is_none()
+                    || (object.class == Some(ReasonClass::Structure)
+                        && verdict.reasons.iter().any(|reason| {
+                            reason.kind == object.kind
+                                && reason.file_name.eq_ignore_ascii_case(&object.file_name)
+                        })))
         })
+        && verdict.reasons.iter().all(|reason| {
+            verdict.objects.iter().any(|object| {
+                object.changes != 0
+                    && object.op == ObjectOp::Changed
+                    && object.kind == reason.kind
+                    && object.file_name.eq_ignore_ascii_case(&reason.file_name)
+            })
+        })
+}
+
+/// The descriptor graph establishes lack of metadata dependencies. Bind
+/// that conclusion to every held allocation and service-cache preimage as
+/// well; a cached or allocated identity must never be treated as neutral.
+fn verify_property_service_preimage(
+    source: &ConfigurationSnapshot,
+    ids: &BTreeSet<String>,
+) -> Result<()> {
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict},
+        names::DbNames,
+        service_cache::{CACHE_ORDER, DB_NAMES, SI_SUFFIX},
+    };
+    let selected = ids
+        .iter()
+        .map(|id| uuid::Uuid::parse_str(id))
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+    let excludes = |tree: &Brace| {
+        let mut remaining = vec![tree];
+        while let Some(node) = remaining.pop() {
+            match node {
+                Brace::List(items) => remaining.extend(items),
+                Brace::Atom(value)
+                    if uuid::Uuid::parse_str(value).is_ok_and(|id| selected.contains(&id)) =>
+                {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    };
+    let params = Rows::new(&source.params);
+    let names = params
+        .complete_content(DB_NAMES)?
+        .context("storage-neutral property requires DBNames")?;
+    parse_row_strict(&names)?;
+    let allocations = DbNames::parse(&names)?;
+    ensure!(
+        ids.iter()
+            .all(|id| allocations.entries_of(id).next().is_none()),
+        "retained property identity has a DBNames allocation"
+    );
+    ensure!(
+        excludes(&parse_row_strict(&source.published_schema)?),
+        "retained property identity occurs in the published schema"
+    );
+    let expected = CACHE_ORDER.iter().copied().collect::<BTreeSet<_>>();
+    let actual = params
+        .names()
+        .filter(|name| name.ends_with(SI_SUFFIX))
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        actual == expected,
+        "retained property requires the complete measured service-cache inventory"
+    );
+    for name in CACHE_ORDER.iter().copied().filter(|name| *name != REGISTRY) {
+        let plain = params
+            .complete_content(name)?
+            .context("retained property service cache absent")?;
+        ensure!(
+            excludes(&parse_row_strict(&plain)?),
+            "retained property identity has a separate service dependency in {name}"
+        );
+    }
+    Ok(())
 }
 
 /// Bind the exact changed descriptor census to the full stored leaf graph.
@@ -288,7 +388,7 @@ pub(crate) fn retained_leaf_candidate(verdict: &Verdict) -> bool {
 pub(crate) fn admit_retained_leaves(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
-    verdict: &Verdict,
+    verdict: &mut Verdict,
 ) -> Result<Option<RootRegistryStageProjection>> {
     if !retained_leaf_candidate(verdict) {
         return Ok(None);
@@ -336,6 +436,22 @@ pub(crate) fn admit_retained_leaves(
             !staged.contains(name) || old.same_payload(&staged, name),
             "retained registry-only edit changes configuration service {name}"
         );
+    }
+    if !verdict.reasons.is_empty() {
+        let selected = verdict
+            .reasons
+            .iter()
+            .map(|reason| reason.file_name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            selected.is_subset(&proof.registry.dependency_free_property_ids),
+            "retained property has a metadata or changed type-reference dependency"
+        );
+        verify_property_service_preimage(source, &selected)?;
+        // Resolve only the typed reasons whose complete descriptor, cache,
+        // allocation and unchanged-membership evidence has now been bound.
+        verdict.reasons.clear();
+        verdict.needs_restructuring = false;
     }
     Ok(Some(proof))
 }

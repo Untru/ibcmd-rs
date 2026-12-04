@@ -20,6 +20,12 @@ pub const EXCHANGE_PLAN_KIND: &str = "ExchangePlan";
 pub const EXCHANGE_PLAN_CLASS: &str = "857c4a91-e5f4-4fac-86ec-787626f1c108";
 pub const ATTRIBUTE_KIND: &str = "Attribute";
 pub const SCHEDULED_JOB_KIND: &str = "ScheduledJob";
+pub const SESSION_PARAMETER_KIND: &str = "SessionParameter";
+pub const DOCUMENT_NUMERATOR_KIND: &str = "DocumentNumerator";
+/// Typed descriptor paths whose storage consequences are decided by a
+/// retained dependency census, not by application object names.
+pub const SESSION_PARAMETER_TYPE_PROPERTY_PATH: &[&str] = &["Properties", "Type"];
+pub const DOCUMENT_NUMERATOR_NUMBER_LENGTH_PROPERTY_PATH: &[&str] = &["Properties", "NumberLength"];
 pub const CONSTANT_KIND: &str = "Constant";
 pub const CONSTANT_CLASS: &str = "0195e80c-b157-11d4-9435-004095e12fc7";
 pub const FUNCTIONAL_OPTION_KIND: &str = "FunctionalOption";

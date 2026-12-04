@@ -20,7 +20,7 @@ use ibcmd_metadata_model::metadata_model::{
     xml::MetadataXml,
 };
 use ibcmd_restructure::{
-    brace::parse_row_strict,
+    brace::{Brace, parse_row_strict},
     configuration_service::{ConfigurationVersions, inflate_complete_row, parse_versions_plain},
     service_cache::{
         COMMON_FORM_KIND, COMMON_MODULE_KIND, COMMON_PICTURE_KIND, COMMON_TEMPLATE_KIND,
@@ -179,6 +179,11 @@ pub struct ExistingRootRegistryProjection {
     pub added: Vec<RootLeafChange>,
     pub removed: Vec<RootLeafChange>,
     pub modified: Vec<RootLeafModification>,
+    /// Retained SessionParameter/DocumentNumerator descriptors whose exact
+    /// raw graph has no external metadata dependency and whose ordered
+    /// stored UUID reference census is unchanged. Backend allocation and
+    /// cache absence remain separate preimages to be proved before apply.
+    pub dependency_free_property_ids: BTreeSet<String>,
     pub default_roles: Option<RootDefaultRoleChange>,
     /// A separate typed Configuration transition is needed (for example
     /// default Role references). It is not implicit in this cache edit.
@@ -192,6 +197,82 @@ pub struct ExistingRootRegistryProjection {
     /// cohort. Empty unless the selected edit is a retained job transition.
     pub scheduled_jobs: Vec<super::scheduled_jobs::Job>,
     common_form_caches: Option<CommonFormCacheTransition>,
+}
+
+fn uuid_atoms(tree: &Brace) -> Vec<uuid::Uuid> {
+    let mut result = Vec::new();
+    let mut pending = vec![tree];
+    while let Some(node) = pending.pop() {
+        match node {
+            Brace::List(items) => pending.extend(items.iter().rev()),
+            // A stored metadata reference is a UUID atom. A quoted string
+            // that happens to display a UUID is not an identity edge.
+            Brace::Atom(value) => {
+                if let Ok(id) = uuid::Uuid::parse_str(value) {
+                    result.push(id);
+                }
+            }
+            Brace::Str(_) => {}
+        }
+    }
+    result
+}
+
+fn dependency_free_property_ids(
+    previous: &Graph,
+    effective: &Graph,
+    old: &BTreeMap<String, &Vec<u8>>,
+    new: &BTreeMap<String, &Vec<u8>>,
+    modifications: &[RootLeafModification],
+) -> Result<BTreeSet<String>> {
+    let candidates = modifications
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.before.kind.as_str(),
+                ibcmd_restructure::service_cache::SESSION_PARAMETER_KIND
+                    | ibcmd_restructure::service_cache::DOCUMENT_NUMERATOR_KIND
+            ) && entry.descriptor_changed
+                && !entry.body_changed
+                && entry.before == entry.after
+        })
+        .map(|entry| uuid::Uuid::parse_str(&entry.before.uuid))
+        .collect::<std::result::Result<BTreeSet<_>, _>>()?;
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut admitted = candidates.clone();
+    let mut references = BTreeMap::new();
+    for (graph, rows, prior) in [(previous, old, true), (effective, new, false)] {
+        // Root membership declares each selected leaf once. A second raw
+        // identity occurrence is an independent Configuration dependency.
+        let root = uuid_atoms(&graph.root);
+        admitted.retain(|id| root.iter().filter(|found| *found == id).count() == 1);
+        for owner in graph.descriptor_ids().filter(|id| *id != graph.facts.uuid) {
+            let owner_id = uuid::Uuid::parse_str(owner)?;
+            let raw = rows
+                .get(owner)
+                .context("dependency census descriptor absent")?;
+            let tree = parse_row_strict(&inflate_complete_row(raw)?)?;
+            let identities = uuid_atoms(&tree);
+            for referenced in &identities {
+                if referenced != &owner_id && candidates.contains(referenced) {
+                    admitted.remove(referenced);
+                }
+            }
+            if candidates.contains(&owner_id) {
+                // Retain exact ordered referenced type identities, not just
+                // their set: changes to the type dependency graph need their
+                // own service transition even when the leaf owns no table.
+                if prior {
+                    references.insert(owner_id, identities);
+                } else if references.get(&owner_id) != Some(&identities) {
+                    admitted.remove(&owner_id);
+                }
+            }
+        }
+    }
+    Ok(admitted.into_iter().map(|id| id.to_string()).collect())
 }
 
 impl ExistingRootRegistryProjection {
@@ -932,6 +1013,13 @@ pub fn project_existing_root_registry(
             scheduled_jobs.push(*defaults);
         }
     }
+    let dependency_free_property_ids = dependency_free_property_ids(
+        &previous,
+        &effective,
+        &old_stored,
+        &new_stored,
+        &modifications,
+    )?;
     Ok(ExistingRootRegistryProjection {
         registry: ServiceRow {
             name: REGISTRY_ROW.to_owned(),
@@ -941,6 +1029,7 @@ pub fn project_existing_root_registry(
         removed: removals,
         modified: modifications,
         scheduled_jobs,
+        dependency_free_property_ids,
         registration_free_node_ids: super::exchange_plans::registration_free_nodes(
             &previous,
             &old_stored,

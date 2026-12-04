@@ -156,7 +156,7 @@ pub fn plan_change(
     } else if let Some(leaf) = optional_leaf {
         Some(leaf.proof)
     } else if display.is_none() && lifecycle.is_none() && !changed_templates {
-        match super::root_registry::admit_retained_leaves(source, context.profile, &verdict)? {
+        match super::root_registry::admit_retained_leaves(source, context.profile, &mut verdict)? {
             Some(proof) => Some(proof),
             None => super::root_registry::admit_registry_membership(
                 source,

@@ -172,6 +172,12 @@ impl Graph {
             .context("owner is not present in complete descriptor graph")
     }
 
+    /// All independently bound descriptor owners, including owned rows.
+    /// Inline member reference identities remain inside their parent AST.
+    pub(super) fn descriptor_ids(&self) -> impl Iterator<Item = &str> {
+        self.by_owner.keys().map(String::as_str)
+    }
+
     pub(super) fn exact_descriptor(
         &self,
         stored: &BTreeMap<String, &Vec<u8>>,

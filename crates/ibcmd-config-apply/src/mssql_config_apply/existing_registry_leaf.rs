@@ -713,7 +713,7 @@ fn bind_with_runtime(
     } else if let Some(leaf) = optional_leaf {
         Some(leaf.proof)
     } else {
-        match admit_retained_leaves(source, profile, &check)? {
+        match admit_retained_leaves(source, profile, &mut check)? {
             Some(proof) => Some(proof),
             None => admit_registry_membership(source, profile, &mut check)?,
         }
@@ -5193,6 +5193,305 @@ mod tests {
                 crate::portable::project_root_registry_stage(&source, profile).is_err(),
                 "a retained Style body still references the removed StyleItem"
             );
+        }
+    }
+
+    const SESSION_PROBE: &str = "817b0000-0000-4000-8000-000000000081";
+    const NUMERATOR_PROBE: &str = "817b0000-0000-4000-8000-000000000082";
+
+    fn parameter_numerator_fixture(
+        profile: BootstrapProfile,
+        parameter_length: u32,
+        number_length: u32,
+    ) -> BTreeMap<String, Vec<u8>> {
+        use ibcmd_metadata_model::metadata_model::root;
+        let (dialect, empty) = match profile {
+            BootstrapProfile::Platform83 => ("2.20", "empty-xml-8.3.27"),
+            BootstrapProfile::Platform85 => ("2.21", "empty-xml-8.5.1"),
+        };
+        let scaffold = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase")
+            .join(empty);
+        let anchor = PathBuf::from("retained-parameter-numerator");
+        let config = fs::read_to_string(scaffold.join("Configuration.xml"))
+            .unwrap()
+            .replace("</ChildObjects>", "<SessionParameter>ProbeSession</SessionParameter><DocumentNumerator>ProbeNumber</DocumentNumerator></ChildObjects>");
+        let wrap = |kind: &str, id: &str, name: &str, properties: &str| {
+            format!(r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="{dialect}"><{kind} uuid="{id}"><Properties><Name>{name}</Name><Synonym/><Comment/>{properties}</Properties></{kind}></MetaDataObject>"#).into_bytes()
+        };
+        let files = vec![
+            (
+                anchor.join("Configuration.xml"),
+                Arc::new(config.as_bytes().to_vec()),
+            ),
+            (
+                anchor.join("Languages/Русский.xml"),
+                Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+            ),
+            (
+                anchor.join("SessionParameters/ProbeSession.xml"),
+                Arc::new(wrap(
+                    "SessionParameter",
+                    SESSION_PROBE,
+                    "ProbeSession",
+                    &format!(
+                        "<Type><v8:Type>xs:string</v8:Type><v8:StringQualifiers><v8:Length>{parameter_length}</v8:Length><v8:AllowedLength>Variable</v8:AllowedLength></v8:StringQualifiers></Type>"
+                    ),
+                )),
+            ),
+            (
+                anchor.join("DocumentNumerators/ProbeNumber.xml"),
+                Arc::new(wrap(
+                    "DocumentNumerator",
+                    NUMERATOR_PROBE,
+                    "ProbeNumber",
+                    &format!(
+                        "<NumberType>String</NumberType><NumberLength>{number_length}</NumberLength><NumberAllowedLength>Variable</NumberAllowedLength><NumberPeriodicity>Nonperiodical</NumberPeriodicity><CheckUnique>true</CheckUnique>"
+                    ),
+                )),
+            ),
+        ];
+        let context = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
+        let facts = root::configuration_facts(config.as_bytes()).unwrap();
+        let mut packed = BTreeMap::from([
+            ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
+            (
+                "version".into(),
+                deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            ),
+        ]);
+        for entry in context.index.objects.values() {
+            let xml = &files
+                .iter()
+                .find(|(path, _)| path == &entry.path)
+                .unwrap()
+                .1;
+            packed.insert(
+                entry.uuid.clone(),
+                deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap())
+                    .unwrap(),
+            );
+        }
+        let names = packed.keys().cloned().collect::<Vec<_>>();
+        packed.insert(
+            "versions".into(),
+            deflate(&root::versions_row(&names, || {
+                uuid::Uuid::new_v4().to_string()
+            }))
+            .unwrap(),
+        );
+        packed
+    }
+
+    #[test]
+    fn retained_session_parameter_and_numerator_bind_exact_leaf_and_service_preimages() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+        };
+        use ibcmd_restructure::service_cache::{CACHE_ORDER, DB_NAMES};
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (from, to, owners) in [
+                (
+                    (10, 11),
+                    (11, 11),
+                    BTreeSet::from([SESSION_PROBE.to_owned()]),
+                ),
+                (
+                    (11, 11),
+                    (11, 12),
+                    BTreeSet::from([NUMERATOR_PROBE.to_owned()]),
+                ),
+                (
+                    (11, 12),
+                    (10, 11),
+                    BTreeSet::from([SESSION_PROBE.to_owned(), NUMERATOR_PROBE.to_owned()]),
+                ),
+            ] {
+                let before = parameter_numerator_fixture(profile, from.0, from.1);
+                let after = parameter_numerator_fixture(profile, to.0, to.1);
+                let expected = first_packed(profile, after.clone());
+                let (mut source, added, removed) = transition_packed(profile, before, after);
+                assert!(added.is_empty() && removed.is_empty());
+                let check = check_change(&source, profile).unwrap();
+                assert!(check.needs_restructuring && !check.reasons.is_empty());
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|r| names.contains(r.name.as_str()))
+                    .map(|r| {
+                        let m = meta(r);
+                        (m.key(), m)
+                    })
+                    .collect();
+                let proof = bind(&source, profile, &staged, &active)
+                    .unwrap_or_else(|error| panic!("{profile:?} {from:?}->{to:?}: {error:#}"))
+                    .expect("retained typed storage-neutral property must be admitted");
+                assert_eq!(proof.descriptors, owners);
+                assert_eq!(proof.registry.bytes, proof.old_registry);
+                // No real relation is introduced by either root leaf.
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "held property-leaf preimage".to_owned();
+                let context = ChangeContext::verified(&source, binding.clone(), profile, false)
+                    .unwrap()
+                    .with_configuration_registration_absent(true)
+                    .with_node_relations(NodeRelationCensus::from_fixture_schema(&source).unwrap())
+                    .with_structural_facts(
+                        &source,
+                        StructuralFacts::verified(
+                            &source,
+                            binding,
+                            BTreeSet::new(),
+                            ExtensionInputs {
+                                adoptions_read: true,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                let plan = plan_change(&source, &context, &stamp).unwrap();
+                assert!(plan.created_tables().is_empty() && plan.output().staged.is_empty());
+                assert_eq!(plan.output().published_schema, source.published_schema);
+                assert_eq!(plan.output().schema_storage, source.schema_storage);
+                for name in CACHE_ORDER.iter().copied().chain([DB_NAMES]) {
+                    assert_eq!(
+                        logical_stored_row("Params", &plan.output().params, name).unwrap(),
+                        logical_stored_row("Params", &source.params, name).unwrap(),
+                        "{name}"
+                    );
+                    assert_eq!(
+                        inflate_complete_row(
+                            &logical_stored_row("Params", &plan.output().params, name)
+                                .unwrap()
+                                .unwrap()
+                        )
+                        .unwrap(),
+                        inflate_complete_row(
+                            &logical_stored_row("Params", &expected.params, name)
+                                .unwrap()
+                                .unwrap()
+                        )
+                        .unwrap(),
+                        "first-publication payload differs for {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn retained_property_leaf_refuses_separate_service_and_allocation_dependencies() {
+        use ibcmd_restructure::{
+            brace::{Brace, parse_row_strict, serialize_row},
+            names::{ATTRIBUTE_FIELD_KIND, DbNames, NameEntry},
+            service_cache::{CACHE_ORDER, DB_NAMES, rows::HELP_PROPS},
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (source, _, _) = transition_packed(
+                profile,
+                parameter_numerator_fixture(profile, 10, 11),
+                parameter_numerator_fixture(profile, 11, 12),
+            );
+            let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+            let names = staged
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<BTreeSet<_>>();
+            let active = source
+                .active
+                .iter()
+                .filter(|r| names.contains(r.name.as_str()))
+                .map(|r| {
+                    let m = meta(r);
+                    (m.key(), m)
+                })
+                .collect();
+            let replace = |s: &mut ConfigurationSnapshot, name: &str, bytes: Vec<u8>| {
+                let pos = s
+                    .params
+                    .iter()
+                    .position(|r| r.name.eq_ignore_ascii_case(name))
+                    .unwrap();
+                let mut row = s.params[pos].clone();
+                assert_eq!(row.part, 0);
+                row.bytes = bytes;
+                row.data_size = row.bytes.len() as u64;
+                s.params.retain(|r| !r.name.eq_ignore_ascii_case(name));
+                s.params.push(row);
+            };
+            let refused = |s: &ConfigurationSnapshot, message: &str| {
+                let error = bind(s, profile, &staged, &active)
+                    .err()
+                    .expect("must fail closed");
+                assert!(
+                    format!("{error:#}").contains(message),
+                    "{profile:?}: {error:#}"
+                );
+            };
+            let mut allocated = source.clone();
+            let mut allocation = DbNames::parse_row(
+                &logical_stored_row("Params", &source.params, DB_NAMES)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            allocation.max += 1;
+            allocation.entries.push(NameEntry {
+                uuid: SESSION_PROBE.into(),
+                kind: ATTRIBUTE_FIELD_KIND.into(),
+                number: allocation.max,
+            });
+            replace(&mut allocated, DB_NAMES, allocation.to_row().unwrap());
+            refused(&allocated, "DBNames allocation");
+
+            let mut missing = source.clone();
+            missing
+                .params
+                .retain(|r| !r.name.eq_ignore_ascii_case(CACHE_ORDER[0]));
+            refused(&missing, "service-cache inventory");
+
+            let mut foreign = source.clone();
+            let mut unrelated = source
+                .params
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(HELP_PROPS))
+                .unwrap()
+                .clone();
+            unrelated.name = "retained-property-unknown.si".into();
+            foreign.params.push(unrelated);
+            refused(&foreign, "service-cache inventory");
+
+            let mut linked = source.clone();
+            let cache = logical_stored_row("Params", &source.params, HELP_PROPS)
+                .unwrap()
+                .unwrap();
+            let mut tree = parse_row_strict(&inflate_complete_row(&cache).unwrap()).unwrap();
+            let Brace::List(children) = &mut tree else {
+                panic!("expected service list")
+            };
+            children.push(Brace::atom(NUMERATOR_PROBE));
+            replace(
+                &mut linked,
+                HELP_PROPS,
+                deflate(&serialize_row(&tree)).unwrap(),
+            );
+            refused(&linked, "separate service dependency");
         }
     }
 

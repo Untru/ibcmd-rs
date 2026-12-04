@@ -247,6 +247,32 @@ separately by comparing the stored root shell outside actual schema slots.
 - **WHEN** the root membership projection is requested
 - **THEN** it SHALL refuse before any publication rather than silently absorbing the change
 
+### Requirement: Bind retained session parameter and document numerator edits to storage dependencies
+
+Existing publication SHALL resolve typed SessionParameter.Type and
+DocumentNumerator.NumberLength change reasons only through the complete
+retained descriptor/registry transition and a bound storage-dependency
+preimage. The first proven route retains the identity and named type
+references and has no other metadata descriptor, allocation or service-cache
+dependency on either changed leaf. The shared plan SHALL preserve all
+application tables, data and unrelated cache payloads atomically on all
+three backends. A changed dependent owner or an unclassified physical/cache
+dependency requires its own typed transition; it SHALL NOT be ignored by
+the copy-only classifier.
+
+#### Scenario: Isolated retained property change
+
+- **GIVEN** the active and edited descriptor graphs have the same complete membership and selected identities, unchanged stored type-reference census, and no dependent owner or service entry for the selected identities outside their registry records
+- **WHEN** the staged source edits the session parameter's type or document numerator's number length and exclusive apply verifies the held backend facts
+- **THEN** the planner SHALL publish the exact staged descriptors without creating, dropping, rewriting or reallocating application relations
+- **AND** the inverse and repeat SHALL preserve every unrelated physical record and service payload
+
+#### Scenario: Dependent owner or stale service preimage
+
+- **GIVEN** a document, another metadata descriptor, a type-reference transition, an allocation or an additional service entry depends on the edited identity
+- **WHEN** only the retained storage-neutral leaf publication is available
+- **THEN** the planner SHALL refuse before changing the active configuration, application rows, schema or prepared stage
+
 ### Requirement: Retained root leaf edits preserve identity and typed default Role references
 
 The existing-generation root registry projection SHALL distinguish retained
