@@ -701,18 +701,11 @@ fn object_kinds(
             bail!("noncanonical root owner UUID");
         }
     }
-    let nested: HashSet<_> = requested
-        .iter()
-        .filter(|id| !owners.kinds.contains_key(*id))
-        .cloned()
-        .collect();
-    if nested.is_empty() {
-        return Ok((owners, metas));
-    }
+    let needs_parents = requested.iter().any(|id| !owners.kinds.contains_key(id));
     let mut parents: Vec<_> = owners
         .kinds
         .iter()
-        .filter(|(_, kind)| Owners::may_own_bodies(kind))
+        .filter(|(_, kind)| needs_parents && Owners::may_own_bodies(kind))
         .map(|(id, kind)| (id.clone(), *kind))
         .collect();
     parents.sort();
@@ -722,16 +715,17 @@ fn object_kinds(
         .map(|(id, _)| format!("N'{id}'"))
         .collect::<Vec<_>>()
         .join(", ");
-    if filter.is_empty() {
-        return Ok((owners, metas));
-    }
-    let parent_metas = read_row_metas(
-        client,
-        &format!(
-            "SELECT TOP ({}) {ROW_COLUMNS} FROM {db}.dbo.Config WHERE FileName IN ({filter}) ORDER BY FileName, PartNo",
-            dynamic_metadata::MAX_GRAPH_ROWS + 1
-        ),
-    )?;
+    let parent_metas = if filter.is_empty() {
+        Vec::new()
+    } else {
+        read_row_metas(
+            client,
+            &format!(
+                "SELECT TOP ({}) {ROW_COLUMNS} FROM {db}.dbo.Config WHERE FileName IN ({filter}) ORDER BY FileName, PartNo",
+                dynamic_metadata::MAX_GRAPH_ROWS + 1
+            ),
+        )?
+    };
     let parent_kinds: HashMap<_, _> = parents.into_iter().collect();
     if parent_metas.len() != parent_kinds.len() {
         bail!("the bounded owner graph has missing or multipart descriptors");
@@ -775,10 +769,17 @@ fn object_kinds(
     }
     metas.extend(parent_metas);
     let mut children = Vec::new();
-    for id in nested {
-        if !owners.kinds.contains_key(&id) {
-            continue;
-        }
+    let mut descriptor_ids: Vec<_> = requested
+        .iter()
+        .filter(|id| {
+            matches!(
+                owners.kinds.get(*id).copied(),
+                Some("CommonTemplate" | "Template" | "Form")
+            )
+        })
+        .collect();
+    descriptor_ids.sort_unstable();
+    for id in descriptor_ids {
         let child = read_row_metas(
             client,
             &format!("SELECT TOP (2) {ROW_COLUMNS} FROM {db}.dbo.Config WHERE FileName = N'{id}'"),

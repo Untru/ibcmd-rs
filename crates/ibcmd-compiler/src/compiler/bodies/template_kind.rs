@@ -22,6 +22,14 @@ pub enum TemplateKind {
 }
 
 impl TemplateKind {
+    pub fn from_metadata_code(code: i64) -> Result<Self, TemplateCodecError> {
+        let name = ibcmd_schema::external_named::TEMPLATE_TYPES
+            .iter()
+            .find_map(|&(name, value)| (value == code).then_some(name))
+            .ok_or_else(|| TemplateCodecError::UnsupportedKind(code.to_string()))?;
+        Self::parse(name)
+    }
+
     pub fn parse(value: &str) -> Result<Self, TemplateCodecError> {
         match value {
             "AddIn" => Ok(Self::AddIn),

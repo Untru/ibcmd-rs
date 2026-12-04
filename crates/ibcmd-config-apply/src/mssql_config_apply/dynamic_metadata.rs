@@ -78,13 +78,14 @@ struct Owned {
 pub(super) struct Owners {
     pub(super) kinds: HashMap<String, &'static str>,
     owned: HashMap<String, Owned>,
+    common_templates: HashMap<String, TemplateKind>,
 }
 
 impl From<HashMap<String, &'static str>> for Owners {
     fn from(kinds: HashMap<String, &'static str>) -> Self {
         Self {
             kinds,
-            owned: HashMap::new(),
+            ..Self::default()
         }
     }
 }
@@ -153,10 +154,6 @@ impl Owners {
     }
 
     pub(super) fn bind_descriptor(&mut self, uuid: &str, row: &Brace) -> Result<()> {
-        let owned = self
-            .owned
-            .get_mut(uuid)
-            .ok_or_else(|| anyhow!("no proven parent for {uuid}"))?;
         ensure!(
             own_header(row).is_some_and(|(id, _)| id == uuid),
             "owned descriptor identity mismatch"
@@ -166,6 +163,20 @@ impl Owners {
             outer[0].as_atom() == Some("1") && outer[2].as_atom() == Some("0"),
             "unknown owned descriptor root"
         );
+        if self.kinds.get(uuid).copied() == Some("CommonTemplate") {
+            let fields = exact_list(&outer[1], 3)?;
+            ensure!(
+                fields[0].as_atom() == Some("4"),
+                "unknown common template descriptor"
+            );
+            let kind = template_kind(&fields[2])?;
+            self.common_templates.insert(uuid.to_owned(), kind);
+            return Ok(());
+        }
+        let owned = self
+            .owned
+            .get_mut(uuid)
+            .ok_or_else(|| anyhow!("no proven parent for {uuid}"))?;
         let parent_kind = self
             .kinds
             .get(&owned.parent)
@@ -210,12 +221,7 @@ impl Owners {
                     fields[0].as_atom() == Some("2"),
                     "unknown template descriptor"
                 );
-                owned.template = Some(match (*parent_kind, fields[1].as_atom()) {
-                    ("Report", Some("0")) => TemplateKind::SpreadsheetDocument,
-                    ("DataProcessor", Some("3")) => TemplateKind::HtmlDocument,
-                    ("ExchangePlan", Some("4")) => TemplateKind::TextDocument,
-                    _ => return Err(anyhow!("unmeasured template type")),
-                });
+                owned.template = Some(template_kind(&fields[1])?);
             }
             _ => return Err(anyhow!("unknown owned kind")),
         }
@@ -226,6 +232,7 @@ impl Owners {
     pub(super) fn admits(&self, uuid: &str) -> bool {
         match self.kinds.get(uuid).copied() {
             Some("CommonForm") => true,
+            Some("CommonTemplate") => self.common_templates.contains_key(uuid),
             Some("Form") => self.owned.get(uuid).is_some_and(|o| o.validated),
             Some("Template") => self
                 .owned
@@ -245,8 +252,18 @@ impl Owners {
                 _ => None,
             };
         }
-        if kind == "Template" && suffix == "0" {
-            return self.owned.get(uuid)?.template.map(BodyRole::Template);
+        if suffix == "0" {
+            match kind {
+                "CommonTemplate" => {
+                    return self
+                        .common_templates
+                        .get(uuid)
+                        .copied()
+                        .map(BodyRole::Template);
+                }
+                "Template" => return self.owned.get(uuid)?.template.map(BodyRole::Template),
+                _ => {}
+            }
         }
         if !MODULE_KINDS.contains(&kind) {
             return None;
@@ -260,6 +277,14 @@ impl Owners {
             _ => None,
         }
     }
+}
+
+fn template_kind(tag: &Brace) -> Result<TemplateKind> {
+    let code = tag
+        .as_atom()
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(|| anyhow!("unmeasured template type"))?;
+    Ok(TemplateKind::from_metadata_code(code)?)
 }
 
 /// Unlike the export name index, admission must not collapse ambiguous identities
@@ -588,6 +613,28 @@ mod tests {
             flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
         encoder.write_all(plain).unwrap();
         encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn a_common_template_uses_its_bound_storage_type() {
+        let owner = "33f66222-3f4e-4535-8ce6-43eae5bed791";
+        let (mut row, _) = descriptor(&raw(owner)).unwrap();
+        let fields = row.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        fields[0] = Brace::num(4);
+        fields.swap(1, 2);
+
+        let mut owners: Owners = HashMap::from([(owner.to_owned(), "CommonTemplate")]).into();
+        assert!(!owners.admits(owner));
+        owners.bind_descriptor(owner, &row).unwrap();
+        let role = owners.role(owner, "0").unwrap();
+        assert_eq!(role, BodyRole::Template(TemplateKind::TextDocument));
+        validate_body(role, &raw(&format!("{owner}.0"))).unwrap();
+        assert!(owners.role(owner, "1").is_none());
+
+        row.as_list_mut().unwrap()[1].as_list_mut().unwrap()[2] = Brace::num(2);
+        let mut unsupported: Owners = HashMap::from([(owner.to_owned(), "CommonTemplate")]).into();
+        assert!(unsupported.bind_descriptor(owner, &row).is_err());
+        assert!(!unsupported.admits(owner));
     }
 
     #[test]

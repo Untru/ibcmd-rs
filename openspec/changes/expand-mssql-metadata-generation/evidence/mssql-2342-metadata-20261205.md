@@ -16,6 +16,7 @@ number and sampled the result again after the second client connected.
 | Case | Native stage | Candidate stage | Native apply | Candidate apply |
 |---|---:|---:|---:|---:|
 | Text, spreadsheet and HTML templates | 9 rows | 6 rows | 7,497 ms | 7,121 ms |
+| Seven common templates and one nested DCS template | 19 rows | 11 rows | 7,414 ms | 6,806 ms |
 | Existing managed catalog form | 5 rows | 4 rows | 7,719 ms | 6,947 ms |
 | Managed forms of all 16 typed owner classes | 16 changed form bodies | 20 rows | 17,604 ms | 8,935 ms |
 | 253 existing common module bodies | 509 rows | 509 rows | 18,930 ms | 32,353 ms |
@@ -32,6 +33,17 @@ reported all 16 original titles. The new session opened all 16 new titles.
 The fixture has explicit form modules. Native partial import preserves an
 existing module when the source file is omitted, which would otherwise
 couple a simplified test layout to the original form code.
+
+The eight-template case changed common text, spreadsheet, HTML, binary, add-in,
+appearance and DCS resources and a nested catalog DCS template. The first client
+kept its original session and continued reading seven original values. The new
+client read the seven updated values. Both published the appearance change as
+the same inflated XML with the changed color. All eight body aliases were
+present and `ConfigSave` was empty on both sides. Seven inflated bodies matched
+exactly. The spreadsheet had the same length and one different byte in its
+header, and both clients observed the expected marker. The compressed streams
+differed. The previous CLI refused the stage before writing and retained all
+11 staged rows with their original hashes.
 
 The large stage had 253 changed module bodies, 253 unchanged descriptors,
 and three service rows. After apply both sides had empty `ConfigSave` and
@@ -51,6 +63,8 @@ Candidate binaries (SHA-256):
   `d6e7d55a19a0c3d07a9d17048fe3f1e63da6d8e7814853ea53c3d34c62762ca3`
 - All 16 typed owner classes.
   `c0dcfa33e7fd3cfb220a20d953d4a75ffcceab7ae91e0645b336328951168118`
+- Seven common templates and one nested DCS template.
+  `6d768d867a1fba2373392cc16c2f3414be09d0052b0a865886f2e3a613a3eada`
 
 The row-limit unit tests exercise both 509 and 510 rows in all four planner
 modes. This page's runtime observations cover online activation.
