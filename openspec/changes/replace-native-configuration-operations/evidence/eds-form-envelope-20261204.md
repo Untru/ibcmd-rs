@@ -202,11 +202,57 @@ apply. All temporary state trees and database trees were dropped and their
 absence checked. The SQL runner now exercises this same sequence, checking
 the full SQL schema/nonservice census, exact DBNames, Form descriptor and
 body census, Registry ownership, inverse SI caches and no-op repeats.
-Its retained SQL results are not yet claimed here. Default form roles,
-mixed EDS Field changes and DimensionTable Form layout remain separate.
+Default form roles, mixed EDS Field changes and DimensionTable Form layout
+remain separate.
 
 Local verification also passed:
 
 - `cargo test --locked -p ibcmd-rs --lib --no-default-features retained_eds_form_omission_binds_the_root_and_declared_child`: 1/1, including both distinct owner families and stale or mismatched EDS root refusal.
 - `cargo xtask affected --base ae5456bd74e98856d8765ff527074789ec62371e` selected the checker, apply, metadata, engine, schema and root EDS suites. The corresponding `check` passed all nine steps: format, workspace-crate Clippy, root compile, 131 checker, 475 config-apply, 118 metadata-model, 443 engine, 140 schema and five root integration tests (existing ignored suites unchanged). The new nested managed Form planner regression includes rejection of a mixed Table Field append.
 - Physical adapter policy guard and strict OpenSpec validation passed; no baseline update.
+
+### Actual retained SQL matrix
+
+The clean sealed binary `bdb4a2537389546f61e0d873df4331777ddd708d`,
+SHA256 `295b6aeab5a5b64c156d538f0e268a313eb56886b0accc55b684fc3100b93f35`,
+passed the eight live SQL scenarios with the same public fixture pin
+`0b42ad11c12cbeda47e11495a2dfcabd8171ac9f`. The runner independently
+verified each complete initial state and each of seven directed retained
+states, the exact complete expected source (excluding CDI generation),
+full physical table/schema census, unchanged nonservice rows and DBNames,
+the exact Form descriptor/body census and nested Registry identity,
+absence of unassigned-form HelpProps roles, all three inverse cache
+payloads and exact no-stage repeat. Preparation changes only ConfigSave;
+all successful applications consume it. Neither platform nor an external
+data source connection was invoked.
+
+| Initial ingress, then seven retained states | File 27 | File 85 | PostgreSQL 27 | PostgreSQL 85 | MSSQL 27 | MSSQL 85 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| XML | PASS | PASS | PASS | PASS | PASS | PASS |
+| CF | PASS | PASS | PASS | PASS | PASS | PASS |
+
+Thus 12/12 initial + retained cycles, 84/84 directed retained states for
+the measured Table/Cube managed cohort, 56 of them live SQL. File results
+are from the final local integration check; SQL results are from the sealed
+commit. This does not equate to native same-stage SI evidence or acceptance
+for default-role and DimensionTable Form variants.
+
+The six complete manifests below (relative to the local laboratory)
+were verified against their eight per-case receipt SHA256 values, with
+all seven state scores and cleanup receipts in each case:
+
+| SQL profile/backend/ingress | Manifest directory | SHA256 |
+| --- | --- | --- |
+| 27 MSSQL XML | `own-eds-managed-forms-sql-e97fcbde762041b39378dab91241d1af` | `0f7d05dbf72d876afc5b42287f83167d28b6a9ead731f8a107cd4fe54461971c` |
+| 27 PG XML | `own-eds-managed-forms-sql-eb1fe431e6864e08b1188d4677e5bc23` | `c18277770b5b98449a3720d2d1b3ece68dbd98354cd115a7cdd7c7c0d8ac056b` |
+| 27 MSSQL CF | `own-eds-managed-forms-sql-52a54e14e008462da494a2accc41bb96` | `1720b15d6a43f85daad5a2ff79fdd1bed1eceaafe472c45401241f54eabe93b3` |
+| 27 PG CF | `own-eds-managed-forms-sql-5fdaf7b15e7b430e8f7de7ee0d817f0a` | `5e8eff6d23ef44fc1c15061fc741ec420cfdd1b69879d15fd56938140d8ea30c` |
+| 85 MSSQL XML/CF | `own-eds-managed-forms-sql-889a8c9516ec46878ca165c6bd57df0e` | `310ba62a5e6eeddd3f52e3c9e4a36868a0b74276efdae730b7f746f5a7f561e6` |
+| 85 PG XML/CF | `own-eds-managed-forms-sql-1c9f68ea6ab345a084b2817c752a11b9` | `d25f12f85c29168b30876bf555b1d54d6acf86e88928886ef45f2aa6d4e5201c` |
+
+Every SQL database was dropped and its absence verified; 85,330,597
+bytes of disposable SQL case files were removed. The debug build cache
+(37.6 GiB) and the iter cache (4.1 GiB) were cleaned after their respective
+cycles after resolving the exact owned path and checking no live consumers
+or reparse points. Only the sealed executable and compact receipts/logs
+are retained for the independent replay.

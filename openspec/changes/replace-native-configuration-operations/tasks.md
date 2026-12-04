@@ -215,11 +215,13 @@ and `verify-change` / `review-change` to each integrated increment.
   envelope remains open; all 12 File/PostgreSQL/MSSQL XML/CF
   first-publication combinations on both profiles pass with the bound
   service plan, exact source and repeat. Retained Table/Cube managed Form
-  membership, descriptor/body edits and omissions now pass 28 directed
-  actual File states on both profiles and initial ingress routes, with
-  complete source inverse and unchanged repeat; live SQL verification,
-  exact default-role/native service ordering and DimensionTable remain
-  open under the managed external-source Form requirement.
+  membership, descriptor/body edits and omissions now pass all 12 initial
+  and retained cycles (84 directed states, 56 live SQL) on both profiles
+  and initial ingress routes, with complete source inverse, unchanged
+  schema/nonservice rows, exact Registry and inverse cache census, and
+  unchanged repeat. Exact default-role/native service ordering and
+  DimensionTable remain open under the managed external-source Form
+  requirement.
   Existing Role Rights now have closed descriptor/target graph validation,
   native dependent field denial projection and guarded source readback.
   [Planner evidence](evidence/existing-role-rights-20261203.md),
@@ -327,9 +329,10 @@ and `verify-change` / `review-change` to each integrated increment.
   now passes all 18 measured managed Form family classes / 21 individual
   owners: File 420/420 owner scores, live MSSQL and PostgreSQL on both exact
   profiles 840/840 owner scores plus 84/84 unchanged-preimage refusals.
-  EDS Table/Cube/DimensionTable, other layouts/role variants,
-  distributed registration and mixed structural stages remain separate
-  acceptance scopes.
+  The additional no-default EDS Table/Cube managed Form cohort now passes
+  the independent 12-cycle initial/retained matrix above. DimensionTable,
+  other layouts/role variants, distributed registration and mixed structural
+  stages remain separate acceptance scopes.
   - [ ] Retained distributed registration row transition: shared typed census,
     historical file-list and node-pair decision; atomic File/PG/MSSQL
     publication and exact recovery; actual positive and refusal cases on
