@@ -750,6 +750,18 @@ fn tree_child_identity(
 
 fn functional_option_order_changed(edited: &Path, base: &[u8]) -> Result<bool> {
     use ibcmd_restructure::service_cache::FUNCTIONAL_OPTION_KIND;
+    // A pure permutation needs at least two declared members on both sides.
+    // Inspect the edited declaration before opening the ordinary Configuration
+    // layout: unrelated root edits (including CFE roots with their own header
+    // envelope) must not pass through an inapplicable ordinary-root decoder.
+    let xml = fs::read(edited.join("Configuration.xml"))?;
+    let doc = crate::metadata_model::xml::MetadataXml::parse(&xml)?;
+    let Some(section) = doc.object()?.child("ChildObjects") else {
+        return Ok(false);
+    };
+    if section.children_named(FUNCTIONAL_OPTION_KIND).count() < 2 {
+        return Ok(false);
+    }
     let tree = ibcmd_restructure::brace::parse_row_strict(&inflate_raw(base)?)?;
     let prior = crate::metadata_model::root::export::configuration_service_facts(&tree)?
         .children
@@ -759,11 +771,6 @@ fn functional_option_order_changed(edited: &Path, base: &[u8]) -> Result<bool> {
     if prior.len() < 2 {
         return Ok(false);
     }
-    let xml = fs::read(edited.join("Configuration.xml"))?;
-    let doc = crate::metadata_model::xml::MetadataXml::parse(&xml)?;
-    let Some(section) = doc.object()?.child("ChildObjects") else {
-        return Ok(false);
-    };
     let next = section
         .children_named(FUNCTIONAL_OPTION_KIND)
         .map(|child| tree_child_identity(edited, child))

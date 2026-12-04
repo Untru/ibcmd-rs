@@ -66,6 +66,46 @@ previous entries. `openspec validate ... --strict --no-interactive` passed.
 Additional `cf_export::` suite: 4 passed, log SHA-256
 `d0b4557b682baa951d23453d8768ee02c70bc860fb9a385df2b08d14fc2572c9`.
 
+## Compiled CFE regression found by the additional gate
+
+`cargo test --locked -p ibcmd-rs --test integration --no-default-features
+-- cf_load_compiled::` additionally exposed an existing test refusing an
+edited extension root and closed-module replacement: `not an md header`.
+The FunctionalOption permutation probe called the ordinary Configuration
+decoder before confirming that the edited declaration even contained two
+FunctionalOptions. Reordering cannot occur with fewer than two members.
+Inspect the edited declaration first; retain the strict ordinary decoder
+and bound identity comparison when a permutation is possible. The separate
+root membership route and source readback checks remain unchanged.
+
+- Red log SHA-256
+  `8435a915044b42c80f5e823e53200e5faca462f1e5311b37ebcca574f8f702cf`.
+- Re-running `cf_load_compiled::`: 13 passed, 0 failed, one existing
+  explicit ignore. SHA-256
+  `1279806cdfcb6a9de0d8fad3b204e4c8072be9d0a793a2125673dbf9f69586a7`.
+- Re-running `file_infobase::retained_functional_option_privilege_and_order_roundtrip`:
+  one test covering both profiles passed, SHA-256
+  `a2a1d1e1ba4094e9ec3f4bb4cb658f3a64e06433354b3e1b67beff9c72e5bf87`.
+- Re-running `file_infobase::own_file_existing_enum_reduction_migrates_typed_references`:
+  both profiles passed again, SHA-256
+  `559352bb2c49c827368345950f1b0e4d1d365820055958c15650b0f6b3fbafc7`.
+- `cargo xtask check --base 2b7eef59e`: 3/3 root-only steps passed,
+  SHA-256 `6d3cfebb7364eac5f31bdd24795753883c2a5eb1d1fb1484f836461d2f86f7d9`.
+
+## Immediate cleanup
+
+Every disposable test database, export and intermediate input was removed
+by its scratch guard, including after the failed CFE test. The now-empty
+test scratch directory was removed. The isolated build target was checked
+for exact ownership, active processes and reparse points before
+`cargo clean --target-dir`: 35,688 files removed (40.1 GiB logical), the
+target confirmed absent, and 39,304,310,784 bytes of actual E: free space
+recovered. Only compact audit logs and a 1,472,592-byte Node compile cache
+whose deletion was blocked by execution policy remain from this cycle;
+no workaround or further Node cache accumulation was attempted.
+Cleanup receipt SHA-256
+`a8d4b5b565961cca034fb00e5a4bd4c14d463f77df44a4f76e184bb0ad7de10b`.
+
 ## Scope and limitations
 
 | Backend | 8.3.27.2214 | 8.5.1.1529 |
