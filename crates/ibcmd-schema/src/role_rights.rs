@@ -8,19 +8,6 @@
 /// layer. The published body is retained in its original byte representation.
 pub struct RoleRightsLayout;
 
-/// Ordinary retained Role descriptor, distinct from its optional Rights body.
-/// The ordinary writer emits `{1,{6,<header>,1,0,0},0}`; measured descriptors
-/// can vary the private tail.
-pub struct RoleDescriptorLayout;
-impl RoleDescriptorLayout {
-    pub const VERSION: &str = "1";
-    pub const FIELDS: usize = 3;
-    pub const PAYLOAD: usize = 1;
-    pub const PAYLOAD_VERSION: &str = "6";
-    pub const PAYLOAD_FIELDS: usize = 5;
-    pub const HEADER: usize = 1;
-}
-
 /// Exact native XML envelope used by the Role document read-back comparator.
 pub struct RoleRightsXml;
 impl RoleRightsXml {

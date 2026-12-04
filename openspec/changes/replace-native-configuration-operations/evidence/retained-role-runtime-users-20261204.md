@@ -1,4 +1,4 @@
-# Compact assigned-user File controls and retained Role header (2026-12-04)
+# Compact assigned-user File controls and populated index preservation (2026-12-04)
 
 This is a data-preservation and source-header checkpoint, not general
 assigned-user Role lifecycle admission. No user record or credential is
@@ -61,17 +61,47 @@ runtime fixture now checks all 71 nonservice physical table definitions,
 were present; no raw identifiers, row values or hashes of individual
 credentials were emitted. The input SHA256 stayed unchanged.
 
-## Source header regression
+## Corrected canonical control and actual forward/inverse proof
 
-An own canonical export from disposable copies of the actual populated
-fixture exposed a retained Role Comment edit that was not faithfully loaded
-by `6a1800474`; it refused before publication. The permanent source-header
-regression independently failed with the old descriptor comment. The
-schema-owned Role descriptor writer now changes only its bound header
-fields at the measured payload position, keeping the entire private tail
-and original identity. An absent source Comment preserves the retained
-value, and a foreign UUID or unrecognized Role envelope refuses. All five
-header tests pass. It does not change, decode or store a user's assigned
-roles. Actual forward/reverse own application against the populated File
-copies, all three backend security preservation proofs, and any Role
-membership or administration-changing transition remain required.
+The initial attempted XML edit inadvertently added a terminal CRLF to a
+canonical descriptor that has no terminal newline. Strict import was right
+to refuse that byte difference. Once the single Comment edit preserved
+the canonical bytes, `6a1800474` successfully imported on both profiles.
+No new Role header writer is needed; a speculative header-only change
+and its tests have therefore been removed. The genuine regression was at
+apply: both old candidates refused `nullable index encoding needs native
+evidence`, with the staged file SHA256 unchanged.
+
+The corrected codec verified all populated indexes. The mixed fixture with
+an ExchangePlan still refused the separate change-registration composition
+requirement without modifying the staged image. A second, independently
+provisioned clean-room fixture omitted the ExchangePlan, while keeping the
+same synthetic runtime role-assignment scenario. The original 3,604,480-byte
+File databases were sealed read-only and each candidate used a separate copy.
+The exact clean `9779d7cb278a4` binary (SHA256
+`895865e87fbc97d43bf43c6ba4b59986d55c145bac3485af2d618a09f3edd963`)
+completed own canonical import/apply/export, repeat, inverse and repeat
+with empty PATH and absent platform-discovery variables. The old sealed
+candidate imported both exact XML edits but refused at the populated index
+before modification. The positive candidate contains the subsequently
+removed redundant header change; the integrated candidate must re-run this
+control after the correction to establish its own evidence.
+
+| Exact profile | Immutable original File SHA256 | Forward File SHA256 | Inverse File SHA256 |
+| --- | --- | --- | --- |
+| 8.3.27.2214 | `fcdf849e696203f809ecc3e9e300d6df72884632002b96a6214d079b40570dbe` | `60787dbdb29453f22f9129ec3e7aaae5054fcd25eb8035440c73b6286829dcf2` | `e4700078a29d93ba352ef83d64dc331c050ad7b22006aa6fa774dfb1e3d839bf` |
+| 8.5.1.1529 | `c919424bf98cedcfab2865218b26621dc16a3c69f797b40b88531f867421415f` | `f78aebca3eae14d126abd34bd47d0ad95a2127bc5cc10826da6efcc939a33d1e` | `ec627998acc158803dcb39ed59b9eebf4306372bae8d05e4f699b7adf9c18e6f` |
+
+For both directions and profiles: all 10 canonical source files matched
+exactly, including the unchanged Rights bodies. The separate ConfigDumpInfo
+census retained all 10 names and identities, with only the edited Role's
+generation changing (including the inverse as a new generation). All 67
+nonservice physical relation definitions, 6 rows and 25 index entries
+were verified unchanged, including the four user-security relations and
+three user-table rows. Both repeated apply commands were byte-identical
+to their preceding image; the original SHA256 was unchanged. Receipts
+are under `role-runtime-isolated-20261204/<profile>/canonical-role-comment-control`.
+
+This proves a descriptive edit, not assigned-user membership, default-role,
+or administration-changing transitions. The SQL assigned-user preservation
+and mixed distributed-registration composition remain separate open tasks.

@@ -147,3 +147,27 @@ assigned-user deletion/rename/default/security transition, mixed runtime
 families, and full source/CF/EDT lifecycle evidence remain open. The
 MSSQL exact-build capability gates are unchanged; a synthetic planner test
 does not certify an unmeasured SQL backend profile.
+
+## Own SQL matrix completed (2026-12-04)
+
+On the same two exact profiles, the clean sealed `baf5456f424b` candidate
+(SHA256 `76c46c8c8c02a56c3a4a8972bedc8b3a8016c9c1a99982f01d78a1252eec0b62`)
+completed `tools/own-retained-registry-sql.py --matrix roles` on separately
+owned disposable MSSQL and PostgreSQL databases. The independent custody
+checks and all 974 recorded steps passed. No native invocation occurred.
+
+| No-assigned-user transition | MSSQL 27 | MSSQL 85 | PostgreSQL 27 | PostgreSQL 85 |
+| --- | --- | --- | --- | --- |
+| Retained Role rename with Rights | PASS | PASS | PASS | PASS |
+| Remove last Role | PASS | PASS | PASS | PASS |
+| Add first Role with Rights | PASS | PASS | PASS | PASS |
+| Retained Rights edit | PASS | PASS | PASS | PASS |
+
+All 16 individual receipts report empty forward/reverse staging,
+exact reverse XML, DBNames and inflated registry. Both directions and
+repeat were checked against the source-bound stages. All 16 owned
+candidates were dropped after custody verification and absence confirmed.
+Aggregate receipt `own-retained-registry-sql-f511980e5d7a40c190c51e5cd9a509fe/manifest.json`,
+SHA256 `f2f0c9d2590a78fef6a9ae6415926d94f1756f7c96ed455eb0fea62ae23c40d2`.
+This is live own-only SQL evidence for the four specified cases, not
+same-stage native parity or assigned-user structural transition proof.
