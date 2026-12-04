@@ -301,6 +301,10 @@ and `verify-change` / `review-change` to each integrated increment.
   suite passed 24/24, including [held Node relation census](evidence/retained-node-relation-preimage-20261204.md).
   Remaining form owners, live MSSQL, distributed registration and mixed
   stages still require acceptance evidence.
+  - [ ] Retained distributed registration row transition: shared typed census,
+    historical file-list and node-pair decision; atomic File/PG/MSSQL
+    publication and exact recovery; actual positive and refusal cases on
+    both exact profiles, without platform commands (#817).
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,

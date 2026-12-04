@@ -1589,7 +1589,7 @@ pub fn plan_with_gate(
         && (!has_change_registrations
             || registry_leaf
                 .as_ref()
-                .is_some_and(|proof| proof.distributed_registration_empty))
+                .is_some_and(|proof| proof.distributed_registration_bound))
         && config_marker.is_none()
         && params_marker.is_none()
         && history.generations.is_empty()
@@ -2061,7 +2061,14 @@ pub fn plan_with_gate(
     let registration_transition = has_change_registrations
         && registry_leaf
             .as_ref()
-            .is_none_or(|proof| !proof.distributed_registration_empty);
+            .is_none_or(|proof| !proof.distributed_registration_bound);
+    let retained_registration = registry_leaf
+        .as_ref()
+        .and_then(|proof| proof.retained_registration.as_ref());
+    anyhow::ensure!(
+        retained_registration.is_none() || (created.is_empty() && new.is_empty()),
+        "retained registry registration transition cannot mix legacy structural creation"
+    );
     let registration = if registration_transition {
         registrations::plan(client, database, &staged, &registered_names)?
     } else {
@@ -2093,7 +2100,9 @@ pub fn plan_with_gate(
     {
         touched.push("Params");
     }
-    if registration_transition {
+    if retained_registration.is_some_and(empty_registration::BoundTransition::changed) {
+        touched.extend(["_ConfigChngR", "_ConfigChngR_ExtProps"]);
+    } else if registration_transition {
         touched.push("_ConfigChngR");
         if !new.is_empty()
             || !registration.dropped_files.is_empty()
@@ -2133,10 +2142,22 @@ pub fn plan_with_gate(
         )? as usize
     };
     report.registrations = has_change_registrations.then_some(RegistrationSummary {
-        nodes: registration.nodes.len(),
-        changed_objects: registration.changed_objects,
-        rows_added: registration.added_rows,
-        file_rows_added: registration.added_file_rows,
+        nodes: retained_registration.map_or(
+            registration.nodes.len(),
+            empty_registration::BoundTransition::nodes,
+        ),
+        changed_objects: retained_registration.map_or(
+            registration.changed_objects,
+            empty_registration::BoundTransition::changed_objects,
+        ),
+        rows_added: retained_registration.map_or(
+            registration.added_rows,
+            empty_registration::BoundTransition::added_rows,
+        ),
+        file_rows_added: retained_registration.map_or(
+            registration.added_file_rows,
+            empty_registration::BoundTransition::added_files,
+        ),
         objects_of_dropped_rows: registration.extra_objects.len(),
     });
     report.new_objects = (!new.is_empty()).then(|| NewObjectsSummary {
@@ -2219,6 +2240,12 @@ pub fn plan_with_gate(
             report.warnings.push("the stage changes a retained ScheduledJob runtime instance: a real run needs --recovery-backup (recommended) or --i-have-a-backup".to_owned());
         }
         report.not_written.push("a committed ScheduledJob runtime membership change is taken back from the coordinated SQL Server backup; the immutable recovery journal records complete before/after job rows".to_owned());
+    }
+    if retained_registration.is_some_and(empty_registration::BoundTransition::changed) {
+        if options.backup == BackupPolicy::None {
+            report.warnings.push("retained distributed registration publication requires --recovery-backup or --i-have-a-backup for a committed run".into());
+        }
+        report.not_written.push("both registration relations are restored from the coordinated SQL Server backup; the recovery journal records exact typed before/after rows".into());
     }
     if help.guard.is_empty() {
         report.not_written.push(
@@ -2310,6 +2337,7 @@ pub fn plan_with_gate(
         scheduled_jobs: registry_leaf
             .as_ref()
             .and_then(|proof| proof.scheduled_jobs.clone()),
+        retained_registration: retained_registration.cloned(),
         help_service_rewrites: help.rewrites,
         help_fold_aliases: help.fold_aliases,
         generations: history.generations.clone(),
@@ -2411,7 +2439,12 @@ pub fn apply_with_gate(
                 .inputs
                 .as_ref()
                 .and_then(|input| input.scheduled_jobs.as_ref())
-                .is_some_and(scheduled_jobs::BoundRuntime::changed),
+                .is_some_and(scheduled_jobs::BoundRuntime::changed)
+            || plan
+                .inputs
+                .as_ref()
+                .and_then(|input| input.retained_registration.as_ref())
+                .is_some_and(empty_registration::BoundTransition::changed),
         !options.rehearse,
     )?;
     let mut backup = None;
@@ -2512,6 +2545,14 @@ pub fn apply_with_gate(
             .and_then(|input| input.scheduled_jobs.as_ref())
         {
             runtime.write_journal(&dir)?;
+        }
+        if let Some(registration) = plan
+            .inputs
+            .as_ref()
+            .and_then(|input| input.retained_registration.as_ref())
+            .filter(|registration| registration.changed())
+        {
+            registration.write_journal(&dir)?;
         }
     }
     plan.report.recovery_dir = Some(dir.clone());

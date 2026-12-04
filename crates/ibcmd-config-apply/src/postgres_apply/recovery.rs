@@ -105,6 +105,8 @@ struct Manifest {
     existing_initial_rows: Option<Vec<InitialTableRows>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scheduled_jobs: Option<Vec<super::scheduled_jobs::Preimage>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration: Option<crate::portable::registrations::RecoveryRows>,
     /// Clock and generation needed to replan the generated Node identities.
     /// Both are bound to the exact live configuration postimage at recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +121,7 @@ const NODE_SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v2"
 const CORE_SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v3";
 const SCHEDULED_JOBS_FORMAT: &str = "ibcmd-postgres-retained-jobs-recovery-v1";
 const SCHEDULED_JOB_MEMBERSHIP_FORMAT: &str = "ibcmd-postgres-job-membership-recovery-v1";
+const REGISTRATION_FORMAT: &str = "ibcmd-postgres-retained-registration-recovery-v1";
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -253,6 +256,9 @@ pub(super) fn save(
     let seeded = !plan.initial_rows().is_empty();
     let core_seeded = !plan.existing_initial_rows().is_empty();
     let scheduled_jobs = !plan.scheduled_job_transitions().is_empty();
+    let registration = plan
+        .registration_transition()
+        .filter(|transition| transition.changed());
     let preparation = super::repair::project_settled(source)?;
     let planning_source = super::repair::planning_source(source, &preparation);
     if let Some((_, pending)) = &preparation {
@@ -283,8 +289,23 @@ pub(super) fn save(
                 && plan.created_tables().is_empty()),
         "retained ScheduledJob recovery cannot mix a separate physical publication strategy"
     );
+    ensure!(
+        registration.is_none()
+            || (!planning_source.validate()?.is_first_application()
+                && structural.is_none()
+                && populated.is_none()
+                && !seeded
+                && !core_seeded
+                && !scheduled_jobs
+                && preparation.is_none()
+                && plan.created_tables().is_empty()
+                && planning_source.published_schema == plan.output().published_schema),
+        "retained registration recovery cannot mix an unrelated physical transition"
+    );
     let manifest = Manifest {
-        format: if super::scheduled_jobs::has_membership(plan.scheduled_job_transitions()) {
+        format: if registration.is_some() {
+            REGISTRATION_FORMAT
+        } else if super::scheduled_jobs::has_membership(plan.scheduled_job_transitions()) {
             SCHEDULED_JOB_MEMBERSHIP_FORMAT
         } else if scheduled_jobs {
             SCHEDULED_JOBS_FORMAT
@@ -330,6 +351,8 @@ pub(super) fn save(
         existing_initial_rows: core_seeded.then(|| plan.existing_initial_rows().to_vec()),
         scheduled_jobs: scheduled_jobs
             .then(|| super::scheduled_jobs::preimages(plan.scheduled_job_transitions())),
+        registration: registration
+            .map(crate::portable::registrations::RecoveryRows::from_transition),
         node_seed_parameters,
     };
     // A recovery directory is complete only when this file exists and all
@@ -357,6 +380,7 @@ pub(super) struct Recovery {
     pub initial_rows: Vec<InitialTableRows>,
     pub existing_initial_rows: Vec<InitialTableRows>,
     pub scheduled_jobs: Vec<crate::portable::scheduled_jobs::Transition>,
+    pub registration: Option<crate::portable::registrations::Transition>,
     node_seed_parameters: Option<NodeSeedParameters>,
 }
 
@@ -409,6 +433,21 @@ impl Recovery {
                 );
             }
         }
+        if let Some(transition) = &self.registration {
+            let generation = self
+                .source
+                .validate()?
+                .staged
+                .context("registration recovery has no original staged generation")?
+                .generation;
+            let projected = transition
+                .preimage
+                .plan(&self.source, current, generation)?;
+            ensure!(
+                projected.after == transition.after,
+                "PostgreSQL registration recovery postimage is not derived from the exact staged configuration"
+            );
+        }
         Ok(())
     }
 }
@@ -457,6 +496,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let core_seeded = manifest.format == CORE_SEEDED_FIRST_FORMAT;
     let job_membership = manifest.format == SCHEDULED_JOB_MEMBERSHIP_FORMAT;
     let scheduled_jobs = manifest.format == SCHEDULED_JOBS_FORMAT || job_membership;
+    let registration_format = manifest.format == REGISTRATION_FORMAT;
     let node_seeded = manifest.format == NODE_SEEDED_FIRST_FORMAT || core_seeded;
     let seeded = if core_seeded {
         manifest.initial_rows.is_some()
@@ -469,6 +509,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
             || seeded
             || core_seeded
             || scheduled_jobs
+            || registration_format
             || manifest.format == PUBLICATION_FORMAT,
         "unsupported PostgreSQL recovery format"
     );
@@ -483,6 +524,10 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     ensure!(
         manifest.scheduled_jobs.is_some() == scheduled_jobs,
         "retained ScheduledJob preimages do not match PostgreSQL recovery format"
+    );
+    ensure!(
+        manifest.registration.is_some() == registration_format,
+        "registration recovery preimage does not match its format"
     );
     ensure!(
         manifest.node_seed_parameters.is_some() == node_seeded,
@@ -602,6 +647,25 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     } else {
         Vec::new()
     };
+    let registration = if let Some(preimage) = manifest.registration {
+        let context = manifest
+            .physical_context
+            .as_ref()
+            .context("registration recovery lacks physical context")?;
+        ensure!(
+            !source_state.is_first_application()
+                && preparation.is_none()
+                && manifest.structural.is_none()
+                && manifest.populated.is_none()
+                && manifest.created.is_empty()
+                && source.published_schema == output_schema,
+            "registration recovery mixes an unrelated physical transition"
+        );
+        let inventory = context.inventory().iter().cloned().collect::<Vec<_>>();
+        Some(preimage.bind(&source, context.bootstrap_profile(), &inventory)?)
+    } else {
+        None
+    };
     ensure!(
         (needs_node_parameters(&initial_rows) || core_seeded) == node_seeded,
         "Node seed rows differ from recovery version"
@@ -700,6 +764,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
                 .unwrap_or_default(),
         )
         .chain(super::scheduled_jobs::changed_names(&scheduled_jobs))
+        .chain(super::registrations::changed_names(registration.as_ref()))
         .collect::<std::collections::BTreeSet<_>>();
     ensure!(
         created_states.len() == expected.len()
@@ -723,6 +788,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         initial_rows,
         existing_initial_rows,
         scheduled_jobs,
+        registration,
         node_seed_parameters: manifest.node_seed_parameters,
     })
 }

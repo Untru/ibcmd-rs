@@ -520,6 +520,15 @@ publication.
 - **THEN** the engine SHALL prove the empty change-registration transition and leave the node tables and both registration relations untouched
 - **AND** a remote node, stale own-node marker, inconsistent allocation, incomplete relation pair or nonempty registration state SHALL require a separately bound row transition before this admission.
 
+#### Scenario: Retained distributed plans have remote nodes and existing registrations
+
+- **GIVEN** an otherwise admitted retained configuration transition, the complete allocated Node census, and the two measured configuration-registration relations with their complete row preimages
+- **AND** each registration row references an existing node and each historical file-list entry references its exact registration identity
+- **WHEN** a staged or removed storage name belongs to a registered object (including a historical file-list alias), or a newly admitted descriptor requires registration
+- **THEN** the engine SHALL reset the affected message numbers, insert missing eligible remote-node/object pairs with unique registration identities, and append only measured newly gained or removed body names without reordering historical file keys
+- **AND** it SHALL preserve the current nodes, unrelated rows and file-list keys, and the complete previously admitted configuration, schema and cache decision
+- **AND** File, PostgreSQL and SQL Server SHALL bind the exact preimage and postimage in the same publication lock/transaction, including rollback or recovery of both registration relations; ambiguous identity, marked remote-node eligibility, an orphan file row or drift SHALL refuse before publication.
+
 ### Requirement: Reconcile retained CommonForm generations
 
 The autonomous publication engine SHALL reconcile CommonForm membership,

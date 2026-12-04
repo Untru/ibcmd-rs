@@ -297,6 +297,7 @@ pub struct ScriptInputs {
     pub params_marker_guard_sql: String,
     pub(crate) help_services_guard_sql: String,
     pub(crate) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
+    pub(crate) retained_registration: Option<super::empty_registration::BoundTransition>,
     pub(crate) help_service_rewrites: Vec<LogicalServiceRewrite>,
     /// Complete, typed Params SI aliases bound by the Help fold proof.
     pub(crate) help_fold_aliases: Vec<String>,
@@ -440,6 +441,9 @@ fn assert_fingerprint(
 /// The whole apply as one T-SQL batch: one transaction that either leaves the
 /// database exactly as it was or moves every staged row into `Config`.
 pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
+    if let Some(registration) = &input.retained_registration {
+        registration.require_script(input)?;
+    }
     ensure!(
         input.scheduled_jobs.is_none()
             || (input.identical_generation.is_none()
@@ -916,6 +920,10 @@ fn render_timestamps(sql: &mut String) {
 /// (`_MessageNo` NULL), a node with no row of a changed object gets one (#412), new objects are
 /// registered. Run while `ConfigSave` still holds the staged rows.
 fn render_change_registrations(sql: &mut String, input: &ScriptInputs) {
+    if let Some(transition) = &input.retained_registration {
+        sql.push_str(&transition.sql);
+        return;
+    }
     if !input.reset_change_registrations {
         return;
     }
@@ -1435,6 +1443,7 @@ mod tests {
             params_marker_guard_sql: String::new(),
             help_services_guard_sql: String::new(),
             scheduled_jobs: None,
+            retained_registration: None,
             help_service_rewrites: Vec::new(),
             help_fold_aliases: Vec::new(),
             generations: Vec::new(),

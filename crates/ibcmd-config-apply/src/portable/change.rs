@@ -30,6 +30,7 @@ pub struct ChangeContext {
     registration_work: bool,
     configuration_registration_absent: Option<bool>,
     distributed_empty_registration: Option<super::registrations::EmptyScope>,
+    distributed_live_registration: Option<super::registrations::LiveScope>,
     node_relations: Option<super::NodeRelationCensus>,
     mobile_generation: Uuid,
     structural_facts: Option<super::StructuralFacts>,
@@ -51,6 +52,7 @@ impl ChangeContext {
             registration_work,
             configuration_registration_absent: None,
             distributed_empty_registration: None,
+            distributed_live_registration: None,
             node_relations: None,
             mobile_generation: Uuid::new_v4(),
             structural_facts: None,
@@ -73,11 +75,19 @@ impl ChangeContext {
         self.node_relations = Some(relations);
         self
     }
-    pub(crate) fn with_distributed_empty_registration(
+    pub(crate) fn with_distributed_registration(
         mut self,
-        scope: Option<super::registrations::EmptyScope>,
+        scope: Option<super::registrations::ObservedScope>,
     ) -> Self {
-        self.distributed_empty_registration = scope;
+        match scope {
+            Some(super::registrations::ObservedScope::Empty(empty)) => {
+                self.distributed_empty_registration = Some(empty)
+            }
+            Some(super::registrations::ObservedScope::Live(live)) => {
+                self.distributed_live_registration = Some(live)
+            }
+            None => {}
+        }
         self
     }
     pub(crate) fn with_scheduled_jobs(
@@ -220,7 +230,21 @@ pub fn plan_change(
     if owned_forms.is_some() {
         display = None;
     }
-    let registration_free = if let Some(scope) = &context.distributed_empty_registration
+    let typed_registration = if let Some(scope) = &context.distributed_live_registration
+        && (registry_leaf.is_some() || owned_forms.is_some() || owned_templates.is_some())
+    {
+        scope.require_source(source)?;
+        ensure!(
+            context.configuration_registration_absent == Some(false),
+            "distributed registration proof contradicts physical absence"
+        );
+        Some(scope)
+    } else {
+        None
+    };
+    let registration_free = if typed_registration.is_some() {
+        true
+    } else if let Some(scope) = &context.distributed_empty_registration
         && (registry_leaf.is_some() || owned_forms.is_some() || owned_templates.is_some())
     {
         scope.require_source(source)?;
@@ -563,6 +587,9 @@ pub fn plan_change(
     super::merge_services(&mut output.files, &help, now)?;
     output.validate()?;
     output.fingerprint()?;
+    let registration = typed_registration
+        .map(|scope| scope.plan(source, &output, staged.generation))
+        .transpose()?;
     Ok(PublicationPlan {
         source: context.source,
         output,
@@ -575,6 +602,7 @@ pub fn plan_change(
         warnings,
         structural,
         scheduled_jobs,
+        registration,
     })
 }
 
@@ -619,7 +647,7 @@ fn plan_stopped_help(
         existing_initial_rows:Vec::new(),preserved_platform_state:vec!["application and extension records"],
         generation,context:Some(context.publication_binding.clone()),
         warnings:vec!["typed owner Help generation publication uses the backend's exclusive storage lock; connected platform-session behavior is not claimed".into()],
-        structural:None,scheduled_jobs:Vec::new(),
+        structural:None,scheduled_jobs:Vec::new(),registration:None,
     })
 }
 

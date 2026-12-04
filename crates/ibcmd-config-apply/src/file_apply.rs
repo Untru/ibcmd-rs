@@ -206,7 +206,7 @@ pub fn read_change_context(
         registration_work,
     )?
     .with_configuration_registration_absent(config_registration_absent)
-    .with_distributed_empty_registration(empty_registration)
+    .with_distributed_registration(empty_registration)
     .with_node_relations(node_relations)
     .with_scheduled_jobs(jobs)
     .with_structural_facts(&source.configuration, facts)
@@ -277,6 +277,7 @@ fn apply_plan_guarded(
     output.validate()?;
     let application = structural::prepare(&mut session, source, plan)?;
     let job_records = scheduled_jobs::prepare(&mut session, &source.configuration, plan)?;
+    let registration_records = registrations::prepare(&mut session, &source.configuration, plan)?;
     ensure!(
         output.staged.is_empty(),
         "File publication plan leaves a pending stage"
@@ -360,6 +361,7 @@ fn apply_plan_guarded(
         mutations.push(Mutation::Rows { table, rows });
     }
     mutations.extend(job_records.mutations());
+    mutations.extend(registration_records.mutations());
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());
     result.created_tables = definitions.len() + job_records.created.len();

@@ -53,7 +53,8 @@ pub(super) struct BoundRegistryEdit {
     pub(super) guard: String,
     pub(super) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
     property_gate_reasons: Option<super::check_gate::RegistryReasonProof>,
-    pub(super) distributed_registration_empty: bool,
+    pub(super) distributed_registration_bound: bool,
+    pub(super) retained_registration: Option<super::empty_registration::BoundTransition>,
 }
 
 impl BoundRegistryEdit {
@@ -570,7 +571,7 @@ fn append_empty_extension_scope_guard(guard: &mut String) {
 fn append_retained_scope_guard(
     guard: &mut String,
     needs_extension_guard: bool,
-    distributed_empty: Option<&super::empty_registration::BoundEmpty>,
+    distributed_empty: Option<&super::empty_registration::BoundScope>,
 ) {
     if let Some(bound) = distributed_empty {
         guard.push_str(&bound.guard);
@@ -753,7 +754,7 @@ fn bind_with_registration(
     active: &HashMap<(String, i32), RowMeta>,
     node_relations: Option<&NodeRelationCensus>,
     scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
-    distributed_empty: Option<&super::empty_registration::BoundEmpty>,
+    distributed_empty: Option<&super::empty_registration::BoundScope>,
 ) -> Result<Option<BoundRegistryEdit>> {
     let mut check = check_change(source, profile)?;
     let ordinary_display = crate::portable::display::admit(source, &check)?.is_some();
@@ -881,7 +882,7 @@ fn bind_with_registration(
     )?
     .context("retained root leaf DBNames absent")?;
     let registration_free = if let Some(bound) = distributed_empty {
-        bound.scope.require_source(source)?;
+        bound.require_source(source)?;
         ensure!(
             scheduled_jobs.is_none(),
             "retained ScheduledJob requires genuine configuration registration absence"
@@ -1012,6 +1013,10 @@ fn bind_with_registration(
             .collect::<Result<Vec<_>>>()?;
         let mut guard = mssql::guard_sql(source)?;
         append_retained_scope_guard(&mut guard, !retained_owned_form_body, distributed_empty);
+        let retained_registration = distributed_empty
+            .map(|bound| bound.transition(source, &removed_rows, &proof.registry.bytes))
+            .transpose()?
+            .flatten();
         if distributed_empty.is_none()
             && let Some(census) = node_relations
         {
@@ -1041,7 +1046,8 @@ fn bind_with_registration(
             // proof was absent; it owns no runtime publication plan.
             scheduled_jobs: None,
             property_gate_reasons: None,
-            distributed_registration_empty: distributed_empty.is_some(),
+            distributed_registration_bound: distributed_empty.is_some(),
+            retained_registration,
         }));
     }
     if let Some(owned) = owned {
@@ -1077,6 +1083,10 @@ fn bind_with_registration(
             .context("owned Template HelpProps absent")?;
         let mut guard = mssql::guard_sql(source)?;
         append_retained_scope_guard(&mut guard, true, distributed_empty);
+        let retained_registration = distributed_empty
+            .map(|bound| bound.transition(source, &removed_rows, &proof.registry.bytes))
+            .transpose()?
+            .flatten();
         if distributed_empty.is_none()
             && let Some(census) = node_relations
         {
@@ -1100,7 +1110,8 @@ fn bind_with_registration(
             guard,
             scheduled_jobs: None,
             property_gate_reasons: None,
-            distributed_registration_empty: distributed_empty.is_some(),
+            distributed_registration_bound: distributed_empty.is_some(),
+            retained_registration,
         }));
     }
     let proof = proof.context("root registry projection disappeared")?;
@@ -1210,6 +1221,10 @@ fn bind_with_registration(
         .collect::<Result<Vec<_>>>()?;
     let mut guard = mssql::guard_sql(source)?;
     append_retained_scope_guard(&mut guard, !retained_form_body, distributed_empty);
+    let retained_registration = distributed_empty
+        .map(|bound| bound.transition(source, &removed_rows, &proof.registry.registry.bytes))
+        .transpose()?
+        .flatten();
     if distributed_empty.is_none()
         && !(retained_form_body
             && proof
@@ -1239,7 +1254,8 @@ fn bind_with_registration(
         guard,
         scheduled_jobs,
         property_gate_reasons,
-        distributed_registration_empty: distributed_empty.is_some(),
+        distributed_registration_bound: distributed_empty.is_some(),
+        retained_registration,
     }))
 }
 
@@ -4039,7 +4055,10 @@ mod tests {
                     }])
                 };
                 let proof = EmptyScope::read(&scope, &read, |_| Ok(0)).unwrap().unwrap();
-                assert_eq!(proof.own_nodes.len(), scope.nodes.len());
+                assert_eq!(
+                    proof.own_nodes.len(),
+                    scope.nodes.iter().filter(|node| node.distributed).count()
+                );
                 assert!(
                     EmptyScope::read(&scope, &read, |_| Ok(1))
                         .unwrap()
@@ -4095,7 +4114,9 @@ mod tests {
                     )
                     .unwrap();
                 assert!(plan_change(&source, &context, &stamp).is_err());
-                let context = context.with_distributed_empty_registration(Some(proof.clone()));
+                let context = context.with_distributed_registration(Some(
+                    crate::portable::registrations::ObservedScope::Empty(proof.clone()),
+                ));
                 let result = plan_change(&source, &context, &stamp).unwrap();
                 assert_eq!(result.output().published_schema, source.published_schema);
                 assert!(result.created_tables().is_empty() && result.output().staged.is_empty());
@@ -4107,8 +4128,274 @@ mod tests {
     }
 
     #[test]
+    fn distributed_leaf_publication_binds_remote_registration_to_exact_stage() {
+        use crate::{
+            portable::{
+                ChangeContext, StructuralFacts, plan_change,
+                registrations::{
+                    FileEntry, Layout, NodeRow, ObservedScope, RegisterRows, Registration,
+                },
+            },
+            restructure::extensions::ExtensionInputs,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (absent, _, _) = resource_stage_with_exchange(
+                profile,
+                FixtureLeaf::Form,
+                false,
+                false,
+                false,
+                Some(true),
+            );
+            let (present, body, _) = resource_stage_with_exchange(
+                profile,
+                FixtureLeaf::Form,
+                true,
+                true,
+                false,
+                Some(true),
+            );
+            let id = uuid::Uuid::parse_str(body.split_once('.').unwrap().0)
+                .unwrap()
+                .to_bytes_le();
+            let mut prior = RegisterRows::default();
+            for (from, to, adding) in [
+                (absent.clone(), present.clone(), true),
+                (present.clone(), absent.clone(), false),
+            ] {
+                let (mut source, _, _) = transition_packed(profile, from, to);
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let relations = NodeRelationCensus::from_fixture_schema(&source).unwrap();
+                let inventory = relations
+                    .names()
+                    .map(str::to_owned)
+                    .chain([
+                        "_ConfigChngR".to_owned(),
+                        "_ConfigChngR_ExtProps".to_owned(),
+                    ])
+                    .collect::<Vec<_>>();
+                let layout = Layout::bind(&source, profile, &inventory).unwrap().unwrap();
+                let nodes = layout
+                    .nodes
+                    .iter()
+                    .map(|node| {
+                        let mut rows = vec![NodeRow {
+                            id: [1; 16],
+                            predefined: node.own_marker,
+                            marked: false,
+                        }];
+                        if node.distributed {
+                            rows.extend([
+                                NodeRow {
+                                    id: [2; 16],
+                                    predefined: [0; 16],
+                                    marked: false,
+                                },
+                                NodeRow {
+                                    id: [3; 16],
+                                    predefined: [0; 16],
+                                    marked: false,
+                                },
+                            ]);
+                        }
+                        (node.definition.name.clone(), rows)
+                    })
+                    .collect();
+                let kind = layout
+                    .nodes
+                    .iter()
+                    .find(|node| node.distributed)
+                    .unwrap()
+                    .number
+                    .to_be_bytes();
+                if adding {
+                    // A historical unrelated registration at a remote node is
+                    // not part of the authored configuration transition.
+                    prior.registrations.push(Registration {
+                        id: [10; 16],
+                        node_type: kind,
+                        node: [2; 16],
+                        object: [44; 16],
+                        message: Some(71),
+                    });
+                    prior.files.push(FileEntry {
+                        registration: [10; 16],
+                        key: [0; 4],
+                        file: "unrelated".into(),
+                    });
+                } else {
+                    let missing = prior
+                        .registrations
+                        .iter()
+                        .find(|row| row.object == id && row.node == [3; 16])
+                        .unwrap()
+                        .id;
+                    prior.registrations.retain(|row| row.id != missing);
+                    prior.files.retain(|row| row.registration != missing);
+                    prior
+                        .registrations
+                        .iter_mut()
+                        .filter(|row| row.object == id)
+                        .for_each(|row| row.message = Some(7));
+                }
+                let observed = ObservedScope::read(&layout, nodes, prior.clone()).unwrap();
+                assert!(matches!(observed, ObservedScope::Live(_)));
+                let sql_scope =
+                    super::super::empty_registration::BoundScope::fixture(observed.clone())
+                        .unwrap();
+                let binding = "retained remote node scope".to_owned();
+                let context = ChangeContext::verified(&source, binding.clone(), profile, true)
+                    .unwrap()
+                    .with_configuration_registration_absent(false)
+                    .with_node_relations(relations)
+                    .with_structural_facts(
+                        &source,
+                        StructuralFacts::verified(
+                            &source,
+                            binding,
+                            BTreeSet::new(),
+                            ExtensionInputs {
+                                adoptions_read: true,
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap()
+                    .with_distributed_registration(Some(observed));
+                let result = plan_change(&source, &context, &stamp).unwrap();
+                let change = result.registration_transition().unwrap();
+                assert!(change.changed());
+                let applied_names = result
+                    .output()
+                    .active
+                    .iter()
+                    .map(|row| row.name.to_ascii_lowercase())
+                    .collect::<BTreeSet<_>>();
+                let removed = source
+                    .active
+                    .iter()
+                    .filter(|row| {
+                        row.part == 0 && !applied_names.contains(&row.name.to_ascii_lowercase())
+                    })
+                    .map(|row| row.name.clone())
+                    .collect::<Vec<_>>();
+                let registry = logical_stored_row("Params", &result.output().params, REGISTRY)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    change
+                        .preimage
+                        .plan_registry_edit(&source, &removed, &registry)
+                        .unwrap()
+                        .after,
+                    change.after
+                );
+                let sql_transition = sql_scope
+                    .transition(&source, &removed, &registry)
+                    .unwrap()
+                    .unwrap();
+                let mut inputs = super::super::sqlgen::ScriptInputs {
+                    database: "compact-registration".into(),
+                    help_services_guard_sql: sql_scope.guard.clone(),
+                    removed_rows: removed.clone(),
+                    retained_registration: Some(sql_transition.clone()),
+                    ..Default::default()
+                };
+                sql_transition.require_script(&inputs).unwrap();
+                let sql = super::super::sqlgen::render_parity_writes(&inputs);
+                assert!(
+                    sql.contains("registration_after")
+                        && sql.contains("EXCEPT")
+                        && !sql.contains("#reg_add")
+                );
+                inputs.removed_rows.push("unrelated".into());
+                assert!(sql_transition.require_script(&inputs).is_err());
+                let recovery =
+                    crate::portable::registrations::RecoveryRows::from_transition(change);
+                let encoded = serde_json::to_vec(&recovery).unwrap();
+                let decoded: crate::portable::registrations::RecoveryRows =
+                    serde_json::from_slice(&encoded).unwrap();
+                let rebound = decoded.bind(&source, profile, &inventory).unwrap();
+                assert_eq!(rebound.after, change.after);
+                assert_eq!(
+                    rebound
+                        .preimage
+                        .plan(&source, result.output(), result.generation())
+                        .unwrap()
+                        .after,
+                    change.after
+                );
+                let mut invalid: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+                invalid["nodes"][0]["own_marker"] = serde_json::json!(vec![0u8; 16]);
+                let tampered: crate::portable::registrations::RecoveryRows =
+                    serde_json::from_value(invalid).unwrap();
+                assert!(tampered.bind(&source, profile, &inventory).is_err());
+                let rows = change
+                    .after
+                    .registrations
+                    .iter()
+                    .filter(|row| row.object == id)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    rows.iter().map(|row| row.node).collect::<BTreeSet<_>>(),
+                    BTreeSet::from([[2; 16], [3; 16]])
+                );
+                for row in rows {
+                    assert_eq!(row.message, None);
+                    assert!(
+                        change
+                            .after
+                            .files
+                            .iter()
+                            .any(|entry| entry.registration == row.id && entry.file == body)
+                    );
+                }
+                assert!(
+                    change
+                        .after
+                        .registrations
+                        .iter()
+                        .any(|row| row.id == [10; 16] && row.message == Some(71))
+                );
+                assert!(
+                    change
+                        .after
+                        .files
+                        .iter()
+                        .any(|entry| entry.registration == [10; 16] && entry.file == "unrelated")
+                );
+                assert_eq!(result.output().published_schema, source.published_schema);
+                prior = change.after.clone();
+            }
+        }
+    }
+
+    #[test]
     fn distributed_leaf_actual_file_publication_preserves_current_node_and_registers() {
-        use ibcmd_filedb::{ConfigRow, FileDb, TableDefinition, Timestamp, open_for_write};
+        exercise_distributed_leaf_file(false);
+    }
+
+    #[test]
+    fn distributed_leaf_actual_file_publication_registers_remote_nodes() {
+        exercise_distributed_leaf_file(true);
+    }
+
+    fn exercise_distributed_leaf_file(remote: bool) {
+        use crate::portable::registrations as reg;
+        use ibcmd_filedb::{
+            Cell, ConfigRow, FileDb, Mutation, TableDefinition, Timestamp, open_for_write,
+        };
         let template = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/file-infobase/empty.1CD.gz");
         let stamp = Timestamp::new(2026, 12, 4, 1, 2, 3).unwrap();
@@ -4149,7 +4436,7 @@ mod tests {
                 false,
                 Some(true),
             );
-            let (after, _, _) = resource_stage_with_exchange(
+            let (after, form_body, _) = resource_stage_with_exchange(
                 profile,
                 FixtureLeaf::Form,
                 true,
@@ -4177,7 +4464,7 @@ mod tests {
                 .replace("CONFIGSAVE", &stage)
                 .unwrap();
             crate::file_apply::apply(&path, Some(profile)).unwrap();
-            let expected = physical(&path);
+            let mut expected = physical(&path);
             let register = expected
                 .1
                 .iter()
@@ -4185,7 +4472,55 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(register.len(), 2);
             assert!(register.iter().all(|(_, rows)| rows.is_empty()));
-            let (transition, _, _) = transition_packed(profile, before, after);
+            let get = |definition: &TableDefinition, name: &str| {
+                definition
+                    .fields
+                    .iter()
+                    .position(|field| field.name.eq_ignore_ascii_case(name))
+                    .unwrap()
+            };
+            if remote {
+                let cfg = {
+                    let mut session = open_for_write(&path).unwrap();
+                    file::read(&mut session).unwrap().configuration
+                };
+                let inventory = expected
+                    .0
+                    .iter()
+                    .map(|table| table.name.clone())
+                    .collect::<Vec<_>>();
+                let layout = reg::Layout::bind(&cfg, profile, &inventory)
+                    .unwrap()
+                    .unwrap();
+                let allocated = layout.nodes.iter().find(|node| node.distributed).unwrap();
+                let nodes = expected
+                    .0
+                    .iter()
+                    .filter(|table| table.name.eq_ignore_ascii_case(&allocated.definition.name))
+                    .collect::<Vec<_>>();
+                let [node] = nodes.as_slice() else {
+                    panic!("single generated distributed Node relation expected")
+                };
+                let mut rows = expected.1[&node.name].clone();
+                assert_eq!(rows.len(), 1);
+                for (number, reference) in [(1, [71u8; 16]), (2, [72u8; 16])] {
+                    let mut row = rows[0].clone();
+                    row[get(node, reg::NODE_ID)] = Cell::Binary(reference.to_vec());
+                    row[get(node, reg::NODE_PREDEFINED)] = Cell::Binary(vec![0; 16]);
+                    row[get(node, "_Code")] = Cell::String(format!("{number}"));
+                    row[get(node, "_Description")] = Cell::String(format!("Remote{number}"));
+                    rows.push(row);
+                }
+                open_for_write(&path)
+                    .unwrap()
+                    .mutate(&[Mutation::Rows {
+                        table: &node.name,
+                        rows: &rows,
+                    }])
+                    .unwrap();
+                expected = physical(&path);
+            }
+            let (transition, _, _) = transition_packed(profile, before.clone(), after.clone());
             let cfg = {
                 let mut session = open_for_write(&path).unwrap();
                 file::read(&mut session).unwrap().configuration
@@ -4208,7 +4543,102 @@ mod tests {
                 .unwrap();
             crate::file_apply::apply(&path, Some(profile))
                 .unwrap_or_else(|error| panic!("{profile:?}: {error:#}"));
-            assert_eq!(physical(&path), expected);
+            if remote {
+                let expected_node = expected
+                    .1
+                    .iter()
+                    .filter(|(name, _)| name.to_ascii_lowercase().starts_with("_node"))
+                    .collect::<Vec<_>>();
+                let current = physical(&path);
+                assert_eq!(current.0, expected.0);
+                for (name, rows) in expected_node {
+                    assert_eq!(&current.1[name], rows);
+                }
+                for (name, rows) in &expected.1 {
+                    if !reg::is_registration_relation(name) {
+                        assert_eq!(&current.1[name], rows);
+                    }
+                }
+                let register = current
+                    .0
+                    .iter()
+                    .find(|table| table.name.eq_ignore_ascii_case(reg::REGISTER))
+                    .unwrap();
+                let files = current
+                    .0
+                    .iter()
+                    .find(|table| table.name.eq_ignore_ascii_case(reg::FILES))
+                    .unwrap();
+                let object = uuid::Uuid::parse_str(form_body.split_once('.').unwrap().0)
+                    .unwrap()
+                    .to_bytes_le();
+                let registrations = &current.1[&register.name];
+                assert_eq!(registrations.len(), 2);
+                assert_eq!(current.1[&files.name].len(), 2);
+                for row in registrations {
+                    assert_eq!(
+                        row[get(register, reg::REGISTER_OBJECT)],
+                        Cell::Binary(object.to_vec())
+                    );
+                    assert_eq!(row[get(register, reg::REGISTER_MESSAGE)], Cell::Null);
+                    let node_ref = &row[get(register, reg::REGISTER_NODE)];
+                    assert!(
+                        [Cell::Binary(vec![71; 16]), Cell::Binary(vec![72; 16])].contains(node_ref)
+                    );
+                    assert!(current.1[&files.name].iter().any(|entry| entry
+                        [get(files, reg::FILE_REGISTER_ID)]
+                        == row[get(register, reg::NODE_ID)]
+                        && entry[get(files, reg::FILE_NAME)] == Cell::String(form_body.clone())));
+                }
+                let mut modified = registrations.clone();
+                modified[0][get(register, reg::REGISTER_MESSAGE)] = Cell::Number("7".into());
+                open_for_write(&path)
+                    .unwrap()
+                    .mutate(&[Mutation::Rows {
+                        table: &register.name,
+                        rows: &modified,
+                    }])
+                    .unwrap();
+                // Reuse the actual applied generation; each call to the
+                // synthetic transition builder assigns new version IDs.
+                let mut reverse_source = after;
+                let applied = {
+                    let mut session = open_for_write(&path).unwrap();
+                    file::read(&mut session).unwrap().configuration
+                };
+                reverse_source.insert(
+                    "versions".into(),
+                    logical_stored_row("Config", &applied.active, "versions")
+                        .unwrap()
+                        .unwrap(),
+                );
+                let (inverse, _, _) = transition_packed(profile, reverse_source, before);
+                let stage = inverse
+                    .staged
+                    .into_iter()
+                    .map(|row| {
+                        assert_eq!(row.part, 0);
+                        file_row(row.name, row.bytes)
+                    })
+                    .collect::<Vec<_>>();
+                open_for_write(&path)
+                    .unwrap()
+                    .replace("CONFIGSAVE", &stage)
+                    .unwrap();
+                crate::file_apply::apply(&path, Some(profile))
+                    .unwrap_or_else(|error| panic!("{profile:?} inverse: {error:#}"));
+                let reverted = physical(&path);
+                assert_eq!(reverted.0, current.0);
+                assert_eq!(reverted.1[&register.name], current.1[&register.name]);
+                assert_eq!(reverted.1[&files.name], current.1[&files.name]);
+                for (name, rows) in &expected.1 {
+                    if !reg::is_registration_relation(name) {
+                        assert_eq!(&reverted.1[name], rows);
+                    }
+                }
+            } else {
+                assert_eq!(physical(&path), expected);
+            }
             let settled = fs::read(path.join("1Cv8.1CD")).unwrap();
             crate::file_apply::apply(&path, Some(profile)).unwrap();
             assert_eq!(fs::read(path.join("1Cv8.1CD")).unwrap(), settled);

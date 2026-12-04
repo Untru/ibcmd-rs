@@ -346,7 +346,7 @@ impl PhysicalContext {
         };
         ChangeContext::verified(source, binding, self.profile.into(), work)?
             .with_configuration_registration_absent(config_registration_absent)
-            .with_distributed_empty_registration(empty_registration)
+            .with_distributed_registration(empty_registration)
             .with_node_relations(crate::portable::NodeRelationCensus::read(
                 self.inventory.iter().map(String::as_str),
             )?)

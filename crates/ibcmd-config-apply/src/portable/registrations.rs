@@ -21,11 +21,21 @@ use super::{
 };
 use crate::snapshot::ConfigurationSnapshot;
 
-const REGISTER: &str = "_ConfigChngR";
-const FILES: &str = "_ConfigChngR_ExtProps";
+mod live;
+pub(crate) use live::{FileEntry, NodePlan, RegisterRows, Registration};
+
+pub(crate) const REGISTER: &str = "_ConfigChngR";
+pub(crate) const FILES: &str = "_ConfigChngR_ExtProps";
 pub(crate) const NODE_ID: &str = "_IDRRef";
 pub(crate) const NODE_PREDEFINED: &str = "_PredefinedID";
 pub(crate) const NODE_MARKED: &str = "_Marked";
+pub(crate) const REGISTER_NODE_TYPE: &str = "_NodeTRef";
+pub(crate) const REGISTER_NODE: &str = "_NodeRRef";
+pub(crate) const REGISTER_MESSAGE: &str = "_MessageNo";
+pub(crate) const REGISTER_OBJECT: &str = "_MDObjID";
+pub(crate) const FILE_REGISTER_ID: &str = "_ConfigChngR_IDRRef";
+pub(crate) const FILE_KEY: &str = "_KeyField";
+pub(crate) const FILE_NAME: &str = "_FileName";
 
 pub(crate) fn is_registration_relation(name: &str) -> bool {
     name.to_ascii_lowercase()
@@ -36,11 +46,14 @@ pub(crate) fn is_registration_relation(name: &str) -> bool {
 pub(crate) struct Node {
     pub definition: PhysicalTable,
     pub own_marker: [u8; 16],
+    pub number: u32,
+    pub distributed: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Layout {
     source: [u8; 32],
+    profile: BootstrapProfile,
     pub nodes: Vec<Node>,
     pub register: Vec<PhysicalTable>,
 }
@@ -92,7 +105,7 @@ impl Layout {
             "distributed registration physical relation inventory differs"
         );
         let mut nodes = Vec::new();
-        for (id, owner) in owners.into_iter().filter(|(_, owner)| owner.distributed) {
+        for (id, owner) in owners {
             let number = names
                 .number_of(&id, EXCHANGE_NODE_KIND)
                 .context("distributed owner Node allocation missing")?;
@@ -108,10 +121,13 @@ impl Layout {
             nodes.push(Node {
                 definition,
                 own_marker: reference_storage_bytes(owner.this_node.as_bytes()),
+                number: u32::try_from(number)?,
+                distributed: owner.distributed,
             });
         }
         Ok(Some(Self {
             source: source.fingerprint()?,
+            profile,
             nodes,
             register,
         }))
@@ -121,7 +137,7 @@ impl Layout {
 /// These three cells describe registration membership, independent of any
 /// application columns on the Node relation. Physical readers also bind
 /// table definitions and complete row censuses under their own locks.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NodeRow {
     pub id: [u8; 16],
     pub predefined: [u8; 16],
@@ -141,7 +157,7 @@ impl EmptyScope {
         mut count: impl FnMut(&PhysicalTable) -> Result<u64>,
     ) -> Result<Option<Self>> {
         let mut own_nodes = BTreeMap::new();
-        for node in &layout.nodes {
+        for node in layout.nodes.iter().filter(|node| node.distributed) {
             let rows = node_rows(&node.definition)?;
             let mut ids = BTreeSet::new();
             ensure!(
@@ -183,4 +199,331 @@ impl EmptyScope {
         );
         Ok(())
     }
+}
+
+/// Complete row facts tied to the exact active/staged configuration and the
+/// measured allocation/definition census. The backend observes them under
+/// its own locked physical preimage.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveScope {
+    source: [u8; 32],
+    pub(crate) profile: BootstrapProfile,
+    pub(crate) definitions: Vec<PhysicalTable>,
+    pub(crate) nodes: Vec<NodePlan>,
+    pub(crate) before: RegisterRows,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ObservedScope {
+    Empty(EmptyScope),
+    Live(LiveScope),
+}
+
+impl ObservedScope {
+    pub(crate) fn read(
+        layout: &Layout,
+        mut nodes: BTreeMap<String, Vec<NodeRow>>,
+        mut before: RegisterRows,
+    ) -> Result<Self> {
+        let empty = EmptyScope::read(
+            layout,
+            |table| {
+                nodes
+                    .get(&table.name)
+                    .cloned()
+                    .context("registration node census missing")
+            },
+            |table| {
+                Ok(if table.name.eq_ignore_ascii_case(REGISTER) {
+                    before.registrations.len()
+                } else {
+                    before.files.len()
+                } as u64)
+            },
+        )?;
+        if let Some(empty) = empty {
+            return Ok(Self::Empty(empty));
+        }
+        let plans = layout
+            .nodes
+            .iter()
+            .map(|node| {
+                let mut rows = nodes
+                    .remove(&node.definition.name)
+                    .context("registration node census missing")?;
+                rows.sort_by_key(|row| row.id);
+                Ok(NodePlan {
+                    node_type: node.number.to_be_bytes(),
+                    own_marker: node.own_marker,
+                    distributed: node.distributed,
+                    nodes: rows,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(nodes.is_empty(), "unbound extra registration Node census");
+        live::eligible_nodes(&plans, &before)?;
+        before.registrations.sort();
+        before.files.sort();
+        Ok(Self::Live(LiveScope {
+            source: layout.source,
+            profile: layout.profile,
+            definitions: layout.register.clone(),
+            nodes: plans,
+            before,
+        }))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Transition {
+    pub(crate) preimage: LiveScope,
+    pub(crate) after: RegisterRows,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveryRows {
+    nodes: Vec<NodePlan>,
+    before: RegisterRows,
+    after: RegisterRows,
+}
+
+impl RecoveryRows {
+    pub(crate) fn from_transition(transition: &Transition) -> Self {
+        Self {
+            nodes: transition.preimage.nodes.clone(),
+            before: transition.preimage.before.clone(),
+            after: transition.after.clone(),
+        }
+    }
+
+    pub(crate) fn bind(
+        self,
+        source: &ConfigurationSnapshot,
+        profile: BootstrapProfile,
+        inventory: &[String],
+    ) -> Result<Transition> {
+        let layout = Layout::bind(source, profile, inventory)?
+            .context("registration recovery has no retained distributed layout")?;
+        let mut nodes = BTreeMap::new();
+        for node in &layout.nodes {
+            let matches = self
+                .nodes
+                .iter()
+                .filter(|plan| plan.node_type == node.number.to_be_bytes())
+                .collect::<Vec<_>>();
+            let [plan] = matches.as_slice() else {
+                anyhow::bail!("registration recovery Node plan is missing or ambiguous")
+            };
+            ensure!(
+                plan.distributed == node.distributed && plan.own_marker == node.own_marker,
+                "registration recovery Node allocation or own marker differs"
+            );
+            nodes.insert(node.definition.name.clone(), plan.nodes.clone());
+        }
+        ensure!(
+            nodes.len() == self.nodes.len(),
+            "registration recovery has an extra Node plan"
+        );
+        let ObservedScope::Live(preimage) = ObservedScope::read(&layout, nodes, self.before)?
+        else {
+            anyhow::bail!("registration recovery is not a live registration transition")
+        };
+        ensure!(
+            preimage.nodes == self.nodes,
+            "registration recovery Node census is not canonical"
+        );
+        live::eligible_nodes(&preimage.nodes, &self.after)?;
+        let mut after = self.after;
+        after.registrations.sort();
+        after.files.sort();
+        let transition = Transition { preimage, after };
+        ensure!(
+            transition.changed(),
+            "registration recovery transition has no rows changed"
+        );
+        Ok(transition)
+    }
+}
+
+impl LiveScope {
+    pub(crate) fn require_source(&self, source: &ConfigurationSnapshot) -> Result<()> {
+        ensure!(
+            self.source == source.fingerprint()?,
+            "distributed registration scope source changed"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn plan(
+        &self,
+        source: &ConfigurationSnapshot,
+        output: &ConfigurationSnapshot,
+        generation: uuid::Uuid,
+    ) -> Result<Transition> {
+        self.require_source(source)?;
+        ensure!(
+            source.published_schema == output.published_schema && output.staged.is_empty(),
+            "registration decision has unbound schema or stage transition"
+        );
+        let delta = delta_from_publication(source, output)?;
+        let after = live::plan_rows(&self.nodes, &self.before, &delta, *generation.as_bytes())?;
+        Ok(Transition {
+            preimage: self.clone(),
+            after,
+        })
+    }
+
+    pub(crate) fn require_same(&self, other: &Self) -> Result<()> {
+        ensure!(
+            self.source == other.source
+                && self.profile == other.profile
+                && self.definitions == other.definitions
+                && self.nodes == other.nodes
+                && self.before == other.before,
+            "distributed registration preimage changed"
+        );
+        Ok(())
+    }
+
+    /// The SQL Server registry binder already proves the complete admitted
+    /// descriptor, body and removed-row inventory. Use that same projection
+    /// without independently manufacturing a second configuration plan.
+    pub(crate) fn plan_registry_edit(
+        &self,
+        source: &ConfigurationSnapshot,
+        removed: &[String],
+        new_registry: &[u8],
+    ) -> Result<Transition> {
+        self.require_source(source)?;
+        let active = row_names(&source.active);
+        let staged = row_names(&source.staged);
+        let mut applied = active.clone();
+        applied.extend(staged.clone());
+        applied.remove(ibcmd_restructure::service_cache::configuration_rows::DELETED);
+        for name in removed {
+            ensure!(
+                applied.remove(&name.to_ascii_lowercase()).is_some(),
+                "SQL Server registration removed row is not in the admitted image"
+            );
+        }
+        let delta = delta_from_census(
+            &active,
+            &staged,
+            &applied,
+            registry_ids(source)?,
+            registry_ids_bytes(new_registry)?,
+        )?;
+        let generation = source
+            .validate()?
+            .staged
+            .context("registration edit has no staged generation")?
+            .generation;
+        let after = live::plan_rows(&self.nodes, &self.before, &delta, *generation.as_bytes())?;
+        Ok(Transition {
+            preimage: self.clone(),
+            after,
+        })
+    }
+}
+
+impl Transition {
+    pub(crate) fn changed(&self) -> bool {
+        self.preimage.before != self.after
+    }
+}
+
+fn registry_ids(source: &ConfigurationSnapshot) -> Result<BTreeSet<String>> {
+    use ibcmd_restructure::service_cache::rows::REGISTRY;
+    let stored = Rows::new(&source.params)
+        .stored(REGISTRY)
+        .context("registration requires complete registry service preimage")?;
+    registry_ids_bytes(&stored)
+}
+
+fn registry_ids_bytes(stored: &[u8]) -> Result<BTreeSet<String>> {
+    let registry = ibcmd_restructure_engine::si::parse(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(stored)?,
+    )?;
+    registry
+        .records
+        .iter()
+        .map(|record| {
+            let id = uuid::Uuid::parse_str(&record.uuid)?;
+            ensure!(!id.is_nil(), "registration registry contains a nil object");
+            Ok(id.to_string())
+        })
+        .collect()
+}
+
+fn row_names(rows: &[crate::snapshot::StoredRow]) -> BTreeMap<String, String> {
+    rows.iter()
+        .filter(|row| row.part == 0)
+        .map(|row| (row.name.to_ascii_lowercase(), row.name.clone()))
+        .collect()
+}
+
+fn delta_from_publication(
+    source: &ConfigurationSnapshot,
+    output: &ConfigurationSnapshot,
+) -> Result<live::Delta> {
+    delta_from_census(
+        &row_names(&source.active),
+        &row_names(&source.staged),
+        &row_names(&output.active),
+        registry_ids(source)?,
+        registry_ids(output)?,
+    )
+}
+
+fn delta_from_census(
+    active: &BTreeMap<String, String>,
+    staged: &BTreeMap<String, String>,
+    applied: &BTreeMap<String, String>,
+    before: BTreeSet<String>,
+    after: BTreeSet<String>,
+) -> Result<live::Delta> {
+    let mut touched = staged.values().cloned().collect::<BTreeSet<_>>();
+    let mut appended = BTreeSet::new();
+    for (name, original) in active {
+        if !applied.contains_key(name) {
+            touched.insert(original.clone());
+            if live::body(original) {
+                appended.insert(original.clone());
+            }
+        }
+    }
+    for (name, original) in applied {
+        if !active.contains_key(name) && live::body(original) {
+            ensure!(
+                staged.contains_key(name),
+                "introduced registration body is not staged"
+            );
+            appended.insert(original.clone());
+        }
+    }
+    let mut new_objects = BTreeMap::new();
+    for id in after.difference(&before) {
+        // Inline registry records have no separate Config storage identity.
+        // New standalone descriptors are proved by the publication planner.
+        if !applied.contains_key(id) {
+            continue;
+        }
+        ensure!(
+            !active.contains_key(id) && staged.contains_key(id),
+            "introduced registration descriptor is not staged"
+        );
+        let object = uuid::Uuid::parse_str(id)?.to_bytes_le();
+        let bodies = applied
+            .values()
+            .filter(|name| live::body(name) && live::owner_of(name) == Some(object))
+            .cloned()
+            .collect();
+        new_objects.insert(object, bodies);
+    }
+    Ok(live::Delta {
+        touched,
+        appended,
+        new_objects,
+    })
 }

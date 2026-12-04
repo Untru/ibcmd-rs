@@ -77,6 +77,7 @@ pub struct PublicationPlan {
     warnings: Vec<String>,
     structural: Option<crate::restructure::plan::Plan>,
     scheduled_jobs: Vec<scheduled_jobs::Transition>,
+    registration: Option<registrations::Transition>,
 }
 
 impl PublicationPlan {
@@ -127,6 +128,10 @@ impl PublicationPlan {
 
     pub(crate) fn scheduled_job_transitions(&self) -> &[scheduled_jobs::Transition] {
         &self.scheduled_jobs
+    }
+
+    pub(crate) fn registration_transition(&self) -> Option<&registrations::Transition> {
+        self.registration.as_ref()
     }
 
     pub fn require_no_structural_operations(&self) -> Result<()> {
@@ -261,6 +266,7 @@ pub fn plan_first(
         warnings: Vec::new(),
         structural: None,
         scheduled_jobs: Vec::new(),
+        registration: None,
     })
 }
 

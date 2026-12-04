@@ -439,6 +439,17 @@ fn attempt(
         plan.scheduled_job_transitions(),
         &renderer,
     )?;
+    {
+        let (raw, connection) = transaction.snapshot_connection();
+        let source = repair::planning_source(raw, &preparation);
+        registrations::execute(
+            connection,
+            source,
+            context.inventory(),
+            plan.registration_transition(),
+            &renderer,
+        )?;
+    }
     physical::write(transaction.connection(), plan.output())?;
     verify(
         transaction.connection(),
@@ -461,6 +472,7 @@ fn attempt(
     touched.extend(scheduled_jobs::changed_names(
         plan.scheduled_job_transitions(),
     ));
+    touched.extend(registrations::changed_names(plan.registration_transition()));
     let created = touched
         .iter()
         .map(|name| physical::state(transaction.connection(), name))
@@ -552,6 +564,7 @@ fn verify(
     replaced.extend(scheduled_jobs::retained_changed_names(
         plan.scheduled_job_transitions(),
     ));
+    replaced.extend(registrations::changed_names(plan.registration_transition()));
     context.verify_membership_transition(
         connection,
         &names,
@@ -560,6 +573,7 @@ fn verify(
     )?;
     context.verify_job_definitions(connection, plan.scheduled_job_transitions())?;
     scheduled_jobs::verify(connection, plan.scheduled_job_transitions(), renderer)?;
+    registrations::verify(connection, plan.registration_transition(), renderer)?;
     context.verify_seeds(connection, plan.existing_initial_rows())?;
     for group in plan.existing_initial_rows() {
         physical::verify_created_definition(connection, group.definition(), renderer)?;
@@ -638,6 +652,7 @@ fn recover_on(
         .cloned()
         .chain(seeded)
         .chain(scheduled_jobs::changed_names(&recovery.scheduled_jobs))
+        .chain(registrations::changed_names(recovery.registration.as_ref()))
         .collect::<Vec<_>>();
     if let Some(context) = &recovery.physical_context {
         context.verify_membership_transition(
@@ -669,6 +684,11 @@ fn recover_on(
     scheduled_jobs::verify(
         transaction.connection(),
         &recovery.scheduled_jobs,
+        &renderer,
+    )?;
+    registrations::verify(
+        transaction.connection(),
+        recovery.registration.as_ref(),
         &renderer,
     )?;
     // Reject missing or changed destructive-target proofs before a typed
@@ -751,6 +771,11 @@ fn recover_on(
     scheduled_jobs::restore(
         transaction.connection(),
         &recovery.scheduled_jobs,
+        &renderer,
+    )?;
+    registrations::restore(
+        transaction.connection(),
+        recovery.registration.as_ref(),
         &renderer,
     )?;
     physical::write(transaction.connection(), &recovery.source)?;
