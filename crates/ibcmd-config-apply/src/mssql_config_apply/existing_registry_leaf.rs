@@ -3175,6 +3175,14 @@ mod tests {
     }
 
     fn owned_form_stage(profile: BootstrapProfile, state: usize) -> BTreeMap<String, Vec<u8>> {
+        owned_form_stage_for(profile, state, false)
+    }
+
+    fn owned_form_stage_for(
+        profile: BootstrapProfile,
+        state: usize,
+        nonpersistent: bool,
+    ) -> BTreeMap<String, Vec<u8>> {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -3184,12 +3192,14 @@ mod tests {
         let scaffold = fixtures.join("file-infobase").join(empty);
         let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
         let anchor = PathBuf::from("owned-form-lifecycle");
+        let declarations = if nonpersistent {
+            "<Report>CovTemplate</Report><DataProcessor>CovTemplate</DataProcessor><DefinedType>CovTemplate</DefinedType></ChildObjects>"
+        } else {
+            "<Catalog>CovTemplate</Catalog><Document>CovTemplate</Document></ChildObjects>"
+        };
         let config = fs::read_to_string(scaffold.join("Configuration.xml"))
             .unwrap()
-            .replace(
-                "</ChildObjects>",
-                "<Catalog>CovTemplate</Catalog><Document>CovTemplate</Document></ChildObjects>",
-            );
+            .replace("</ChildObjects>", declarations);
         let mut files = vec![
             (
                 anchor.join("Configuration.xml"),
@@ -3200,6 +3210,12 @@ mod tests {
                 Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
             ),
         ];
+        if nonpersistent {
+            files.push((
+                anchor.join("DefinedTypes/CovTemplate.xml"),
+                Arc::new(fs::read(public.join("DefinedTypes/CovTemplate.xml")).unwrap()),
+            ));
+        }
         let facts = root::configuration_facts(config.as_bytes()).unwrap();
         let mut packed = BTreeMap::from([
             ("root".into(), deflate(&root::root_row(&facts)).unwrap()),
@@ -3212,10 +3228,12 @@ mod tests {
             public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
         )
         .unwrap();
-        for (i, (folder, family)) in [("Catalogs", "Catalog"), ("Documents", "Document")]
-            .into_iter()
-            .enumerate()
-        {
+        let owners = if nonpersistent {
+            [("Reports", "Report"), ("DataProcessors", "DataProcessor")]
+        } else {
+            [("Catalogs", "Catalog"), ("Documents", "Document")]
+        };
+        for (i, (folder, family)) in owners.into_iter().enumerate() {
             let path = format!("{folder}/CovTemplate.xml");
             let mut owner = fs::read_to_string(public.join(&path)).unwrap();
             if state != 0 {
@@ -3223,7 +3241,13 @@ mod tests {
                     uuid::Uuid::from_u128(0x817a_f100_0000_4000_8000_0000_0000_0000 + i as u128)
                         .to_string();
                 let name = "OwnedForm";
-                let default = if state == 2 {
+                let default = if nonpersistent && state == 2 && family == "Report" {
+                    "DefaultSettingsForm"
+                } else if nonpersistent && state == 2 {
+                    "AuxiliaryForm"
+                } else if nonpersistent {
+                    "DefaultForm"
+                } else if state == 2 {
                     "DefaultChoiceForm"
                 } else {
                     "DefaultObjectForm"
@@ -3240,6 +3264,20 @@ mod tests {
                 let mut xml = donor
                     .replace("0bea80ba-0214-5714-8e41-451e8bbd69ea", &id)
                     .replace("CovOwnedScalarButtonCheck_true", name);
+                if nonpersistent {
+                    let presentation = if state == 2 {
+                        "<ExtendedPresentation><v8:item><v8:lang>ru</v8:lang><v8:content>Form presentation</v8:content></v8:item></ExtendedPresentation>"
+                    } else {
+                        "<ExtendedPresentation/>"
+                    };
+                    xml = xml.replace("</Properties>", &format!("{presentation}</Properties>"));
+                    if profile == BootstrapProfile::Platform85 && family == "Report" && state == 2 {
+                        owner = owner.replace(
+                            "<AuxiliaryVariantForm/>",
+                            &format!("<AuxiliaryVariantForm>{family}.CovTemplate.Form.{name}</AuxiliaryVariantForm>"),
+                        );
+                    }
+                }
                 if state == 2 {
                     xml = xml
                         .replace(
@@ -3272,6 +3310,19 @@ mod tests {
                     packed.insert(format!("{id}.0"), body);
                 }
             }
+            if nonpersistent {
+                // The generated alias member is retained byte-for-byte in
+                // every stage; its type-use HelpProps field must be derived,
+                // not treated as an opaque tail on the owner property.
+                let member_id =
+                    uuid::Uuid::from_u128(0x817a_f200_0000_4000_8000_0000_0000_0000 + i as u128);
+                let attribute = format!(
+                    r#"<Attribute uuid="{member_id}"><Properties><Name>OwnText</Name><Synonym/><Comment/><Type><v8:Type>cfg:DefinedType.CovTemplate</v8:Type></Type><PasswordMode>false</PasswordMode><Format/><EditFormat/><ToolTip/><MarkNegatives>false</MarkNegatives><Mask/><MultiLine>false</MultiLine><ExtendedEdit>false</ExtendedEdit><MinValue xsi:nil="true"/><MaxValue xsi:nil="true"/><FillChecking>DontCheck</FillChecking><ChoiceFoldersAndItems>Items</ChoiceFoldersAndItems><ChoiceParameterLinks/><ChoiceParameters/><QuickChoice>Auto</QuickChoice><CreateOnInput>Auto</CreateOnInput><ChoiceForm/><LinkByType/><ChoiceHistoryOnInput>Auto</ChoiceHistoryOnInput></Properties></Attribute>"#
+                );
+                owner = owner
+                    .replace("<ChildObjects/>", "<ChildObjects></ChildObjects>")
+                    .replace("</ChildObjects>", &format!("{attribute}</ChildObjects>"));
+            }
             files.push((anchor.join(path), Arc::new(owner.into_bytes())));
         }
         let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
@@ -3300,6 +3351,15 @@ mod tests {
 
     #[test]
     fn owned_managed_form_binds_sql_and_portable_service_effects() {
+        exercise_owned_managed_form(false);
+    }
+
+    #[test]
+    fn owned_nonpersistent_managed_form_binds_sql_and_portable_service_effects() {
+        exercise_owned_managed_form(true);
+    }
+
+    fn exercise_owned_managed_form(nonpersistent: bool) {
         use crate::{
             portable::{ChangeContext, StructuralFacts, plan_change},
             restructure::extensions::ExtensionInputs,
@@ -3307,12 +3367,12 @@ mod tests {
         use ibcmd_restructure::service_cache::{DB_NAMES, rows::SYNONYMS};
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
             for (from, to) in [(0, 1), (1, 0), (1, 2), (2, 1), (1, 3), (3, 1), (1, 4)] {
-                let a = owned_form_stage(profile, from);
-                let b = owned_form_stage(profile, to);
+                let a = owned_form_stage_for(profile, from, nonpersistent);
+                let b = owned_form_stage_for(profile, to, nonpersistent);
                 let expectation = first_packed(
                     profile,
                     if to == 4 {
-                        owned_form_stage(profile, 1)
+                        owned_form_stage_for(profile, 1, nonpersistent)
                     } else {
                         b.clone()
                     },
@@ -3550,6 +3610,108 @@ mod tests {
                     "{profile:?}/{property}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn owned_nonpersistent_managed_form_refuses_stale_owner_refs_and_presentation() {
+        use ibcmd_restructure::{
+            brace::{Brace, parse_row_strict, serialize_row},
+            service_cache::{
+                NONPERSISTENT_FORM_PROPERTIES, REPORT_AUXILIARY_VARIANT_PROPERTY,
+                TYPE_DEPENDENCIES_PROPERTY, rows::SYNONYMS,
+            },
+        };
+        use ibcmd_restructure_engine::restructure::{
+            bootstrap::{ExistingOwnedFormsInput, project_existing_owned_forms},
+            caches::{
+                help_props::HelpProps,
+                slots::{RecordMap, owner_record},
+                synonyms::Synonyms,
+            },
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = owned_form_stage_for(profile, 1, true);
+            let after = owned_form_stage_for(profile, 2, true);
+            let source = first_packed(profile, before.clone());
+            let service = |name| {
+                logical_stored_row("Params", &source.params, name)
+                    .unwrap()
+                    .unwrap()
+            };
+            let (registry, help, synonyms) =
+                (service(REGISTRY), service(HELP_PROPS), service(SYNONYMS));
+            let project = |next: &BTreeMap<String, Vec<u8>>, help: &[u8], synonyms: &[u8]| {
+                project_existing_owned_forms(&ExistingOwnedFormsInput {
+                    before: &before,
+                    effective: next,
+                    registry: &registry,
+                    help_props: help,
+                    synonyms,
+                    profile,
+                })
+            };
+            assert!(project(&after, &help, &synonyms).is_ok());
+            let config = parse_root_plain(&inflate_complete_row(&after["root"]).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let root = crate::metadata_model::root::export::configuration_service_facts(
+                &parse_row_strict(&inflate_complete_row(&after[&config]).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let owner = &root
+                .children
+                .iter()
+                .find(|(kind, _)| kind == "Report")
+                .unwrap()
+                .1[0];
+            let mut stale = HelpProps::parse(&inflate_complete_row(&help).unwrap()).unwrap();
+            let entry = stale
+                .entries
+                .iter_mut()
+                .find(|entry| &entry.key == owner)
+                .unwrap();
+            let (_, reference) = entry
+                .props
+                .iter_mut()
+                .find(|(key, _)| key == NONPERSISTENT_FORM_PROPERTIES[0].0)
+                .unwrap();
+            *reference = Brace::List(vec![]);
+            assert!(project(&after, &deflate(&stale.render()).unwrap(), &synonyms).is_err());
+            let mut stale = HelpProps::parse(&inflate_complete_row(&help).unwrap()).unwrap();
+            let entry = stale
+                .entries
+                .iter_mut()
+                .find(|entry| &entry.key == owner)
+                .unwrap();
+            let (_, dependency) = entry
+                .props
+                .iter_mut()
+                .find(|(key, _)| key == TYPE_DEPENDENCIES_PROPERTY)
+                .unwrap();
+            *dependency = Brace::List(vec![]);
+            assert!(project(&after, &deflate(&stale.render()).unwrap(), &synonyms).is_err());
+            let id = uuid::Uuid::from_u128(0x817a_f100_0000_4000_8000_0000_0000_0000).to_string();
+            let other =
+                uuid::Uuid::from_u128(0x817a_f100_0000_4000_8000_0000_0000_0001).to_string();
+            let mut stale = Synonyms::parse(&inflate_complete_row(&synonyms).unwrap()).unwrap();
+            stale.sections[0]
+                .entries
+                .push((id, Synonyms::value(&[("ru".into(), "Unexpected".into())])));
+            assert!(project(&after, &help, &deflate(&stale.render()).unwrap()).is_err());
+            let mut changed = after.clone();
+            let mut tree =
+                parse_row_strict(&inflate_complete_row(&changed[owner]).unwrap()).unwrap();
+            let (_, tag) = owner_record(&tree).unwrap();
+            let property = if profile == BootstrapProfile::Platform85 {
+                REPORT_AUXILIARY_VARIANT_PROPERTY
+            } else {
+                "DefaultSettingsForm"
+            };
+            let slot = RecordMap::new("Report", tag).unwrap().names[property];
+            tree.as_list_mut().unwrap()[1].as_list_mut().unwrap()[slot] = Brace::atom(other);
+            changed.insert(owner.clone(), deflate(&serialize_row(&tree)).unwrap());
+            assert!(project(&changed, &help, &synonyms).is_err());
         }
     }
 

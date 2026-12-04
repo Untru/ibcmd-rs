@@ -4273,6 +4273,15 @@ fn existing_file_common_form_lifecycle_with_nodes_on_both_exact_profiles() {
 
 #[test]
 fn existing_file_owned_managed_form_membership_on_both_exact_profiles() {
+    existing_file_owned_managed_forms(false);
+}
+
+#[test]
+fn existing_file_owned_nonpersistent_managed_forms_on_both_exact_profiles() {
+    existing_file_owned_managed_forms(true);
+}
+
+fn existing_file_owned_managed_forms(nonpersistent: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{
         configuration_service::inflate_complete_row,
@@ -4320,20 +4329,37 @@ fn existing_file_owned_managed_form_membership_on_both_exact_profiles() {
         }
     };
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let owners = [
-        (
-            "Catalogs",
-            "Catalog",
-            "OwnedCatalogForm",
-            "817af000-0000-4000-8000-000000000001",
-        ),
-        (
-            "Documents",
-            "Document",
-            "OwnedDocumentForm",
-            "817af000-0000-4000-8000-000000000002",
-        ),
-    ];
+    let owners = if nonpersistent {
+        [
+            (
+                "Reports",
+                "Report",
+                "OwnedReportForm",
+                "817af000-0000-4000-8000-000000000003",
+            ),
+            (
+                "DataProcessors",
+                "DataProcessor",
+                "OwnedProcessingForm",
+                "817af000-0000-4000-8000-000000000004",
+            ),
+        ]
+    } else {
+        [
+            (
+                "Catalogs",
+                "Catalog",
+                "OwnedCatalogForm",
+                "817af000-0000-4000-8000-000000000001",
+            ),
+            (
+                "Documents",
+                "Document",
+                "OwnedDocumentForm",
+                "817af000-0000-4000-8000-000000000002",
+            ),
+        ]
+    };
     for (profile, fixture) in [
         ("8.3.27.2214", "empty-xml-8.3.27"),
         ("8.5.1.1529", "empty-xml-8.5.1"),
@@ -4345,7 +4371,12 @@ fn existing_file_owned_managed_form_membership_on_both_exact_profiles() {
             .join("combined/native");
         let donor = public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true");
         let donor_xml = fs::read_to_string(donor.with_extension("xml")).unwrap();
-        let donor_body = fs::read_to_string(donor.join("Ext/Form.xml")).unwrap();
+        let donor_body = if nonpersistent {
+            fs::read_to_string(public.join("CommonForms/CovBoundButtonCheck_true/Ext/Form.xml"))
+                .unwrap()
+        } else {
+            fs::read_to_string(donor.join("Ext/Form.xml")).unwrap()
+        };
         let mut plain = files(&fixtures().join(fixture));
         plain.remove("ConfigDumpInfo.xml");
         let declarations = owners
@@ -4408,6 +4439,11 @@ fn existing_file_owned_managed_form_membership_on_both_exact_profiles() {
         let before_caches = caches(&base);
         let mut added = plain.clone();
         for &(folder, family, form, id) in &owners {
+            let default = if nonpersistent {
+                "DefaultForm"
+            } else {
+                "DefaultObjectForm"
+            };
             let parent_path = format!("{folder}/CovTemplate.xml");
             let owner_xml = String::from_utf8(plain[&parent_path].clone())
                 .unwrap()
@@ -4416,16 +4452,20 @@ fn existing_file_owned_managed_form_membership_on_both_exact_profiles() {
                     &format!("<ChildObjects>\r\n\t\t\t<Form>{form}</Form>\r\n\t\t</ChildObjects>"),
                 )
                 .replace(
-                    "<DefaultObjectForm/>",
-                    &format!(
-                        "<DefaultObjectForm>{family}.CovTemplate.Form.{form}</DefaultObjectForm>"
-                    ),
+                    &format!("<{default}/>"),
+                    &format!("<{default}>{family}.CovTemplate.Form.{form}</{default}>"),
                 );
             assert_ne!(owner_xml.as_bytes(), plain[&parent_path]);
             added.insert(parent_path, owner_xml.into_bytes());
-            let descriptor = donor_xml
+            let mut descriptor = donor_xml
                 .replace("0bea80ba-0214-5714-8e41-451e8bbd69ea", id)
                 .replace("CovOwnedScalarButtonCheck_true", form);
+            if nonpersistent {
+                descriptor = descriptor.replace(
+                    "\t\t</Properties>",
+                    "\t\t\t<ExtendedPresentation/>\r\n\t\t</Properties>",
+                );
+            }
             added.insert(
                 format!("{folder}/CovTemplate/Forms/{form}.xml"),
                 descriptor.into_bytes(),
@@ -4452,24 +4492,44 @@ fn existing_file_owned_managed_form_membership_on_both_exact_profiles() {
         let mut reference_only = added.clone();
         let mut bodyless = added.clone();
         for &(folder, family, form, _) in &owners {
+            let (default, alternate) = if nonpersistent && family == "Report" {
+                ("DefaultForm", "DefaultSettingsForm")
+            } else if nonpersistent {
+                ("DefaultForm", "AuxiliaryForm")
+            } else {
+                ("DefaultObjectForm", "DefaultChoiceForm")
+            };
             let path = format!("{folder}/CovTemplate.xml");
-            edited.insert(path.clone(), String::from_utf8(added[&path].clone()).unwrap().replace(&format!("<DefaultObjectForm>{family}.CovTemplate.Form.{form}</DefaultObjectForm>"), "<DefaultObjectForm/>").replace("<DefaultChoiceForm/>", &format!("<DefaultChoiceForm>{family}.CovTemplate.Form.{form}</DefaultChoiceForm>")).into_bytes());
-            reference_only.insert(path.clone(), edited[&path].clone());
-            let path = format!("{folder}/CovTemplate/Forms/{form}.xml");
             edited.insert(
                 path.clone(),
                 String::from_utf8(added[&path].clone())
                     .unwrap()
                     .replace(
-                        "<IncludeHelpInContents>false",
-                        "<IncludeHelpInContents>true",
+                        &format!("<{default}>{family}.CovTemplate.Form.{form}</{default}>"),
+                        &format!("<{default}/>"),
                     )
                     .replace(
-                        "<v8:content>DeepForm</v8:content>",
-                        "<v8:content>Changed form</v8:content>",
+                        &format!("<{alternate}/>"),
+                        &format!("<{alternate}>{family}.CovTemplate.Form.{form}</{alternate}>"),
                     )
                     .into_bytes(),
             );
+            reference_only.insert(path.clone(), edited[&path].clone());
+            let path = format!("{folder}/CovTemplate/Forms/{form}.xml");
+            let mut descriptor = String::from_utf8(added[&path].clone())
+                .unwrap()
+                .replace(
+                    "<IncludeHelpInContents>false",
+                    "<IncludeHelpInContents>true",
+                )
+                .replace(
+                    "<v8:content>DeepForm</v8:content>",
+                    "<v8:content>Changed form</v8:content>",
+                );
+            if nonpersistent {
+                descriptor = descriptor.replace("<ExtendedPresentation/>", "<ExtendedPresentation>\r\n\t\t\t\t<v8:item>\r\n\t\t\t\t\t<v8:lang>ru</v8:lang>\r\n\t\t\t\t\t<v8:content>Form presentation</v8:content>\r\n\t\t\t\t</v8:item>\r\n\t\t\t</ExtendedPresentation>");
+            }
+            edited.insert(path.clone(), descriptor.into_bytes());
             let path = format!("{folder}/CovTemplate/Forms/{form}/Ext/Form.xml");
             edited.insert(
                 path.clone(),
@@ -4548,14 +4608,80 @@ fn existing_file_owned_managed_form_membership_on_both_exact_profiles() {
             } else {
                 assert_ne!(current[0], before_caches[0]);
                 assert_ne!(current[1], before_caches[1]);
-                assert_eq!(current[2], before_caches[2]);
+                if nonpersistent && !original_registry {
+                    use ibcmd_restructure_engine::restructure::caches::synonyms::{
+                        EXTENDED_PRESENTATION_PROPERTY, PROPERTY_SECTIONS, Synonyms,
+                    };
+                    let synonyms = Synonyms::parse(&current[2]).unwrap();
+                    let (_, section) = PROPERTY_SECTIONS
+                        .iter()
+                        .find(|(property, _)| *property == EXTENDED_PRESENTATION_PROPERTY)
+                        .unwrap();
+                    for (_, _, _, id) in owners {
+                        assert!(
+                            synonyms.sections[*section]
+                                .entries
+                                .iter()
+                                .any(|(key, value)| key == id
+                                    && value
+                                        == &Synonyms::value(&[(
+                                            "ru".into(),
+                                            "Form presentation".into()
+                                        )]))
+                        );
+                    }
+                } else {
+                    assert_eq!(current[2], before_caches[2]);
+                }
                 let help =
                     ibcmd_restructure_engine::restructure::caches::help_props::HelpProps::parse(
                         &current[1],
                     )
                     .unwrap();
-                for (_, _, _, id) in owners {
-                    assert_eq!(help.entries.iter().find(|entry|entry.key==id),role.map(|role|ibcmd_restructure_engine::restructure::caches::help_props::HelpProps::owned_form_entry(id,role)).as_ref());
+                if nonpersistent {
+                    use ibcmd_restructure_engine::restructure::caches::{
+                        facts::ObjectFacts, help_props::HelpProps,
+                    };
+                    for (folder, family, _, _) in owners {
+                        let owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(
+                            &expected[&format!("{folder}/CovTemplate.xml")],
+                        )
+                        .unwrap()
+                        .uuid;
+                        let mut parts = rows
+                            .iter()
+                            .filter(|row| row.file_name.eq_ignore_ascii_case(&owner))
+                            .collect::<Vec<_>>();
+                        parts.sort_by_key(|row| row.part_no);
+                        let packed = parts
+                            .into_iter()
+                            .flat_map(|row| row.binary.iter().copied())
+                            .collect::<Vec<_>>();
+                        let tree = ibcmd_restructure::brace::parse_row_strict(
+                            &inflate_complete_row(&packed).unwrap(),
+                        )
+                        .unwrap();
+                        let expected_owner = HelpProps::nonpersistent_entry(
+                            &ObjectFacts::parse(family, &tree).unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            help.entries.iter().find(|entry| entry.key == owner),
+                            Some(&expected_owner)
+                        );
+                    }
+                }
+                for (_, family, _, id) in owners {
+                    let effective_role = role.map(|role| {
+                        if !nonpersistent {
+                            role
+                        } else if role == Choice && family == "Report" {
+                            ibcmd_restructure::service_cache::OwnedFormRole::ReportSettings
+                        } else {
+                            ibcmd_restructure::service_cache::OwnedFormRole::Report
+                        }
+                    });
+                    assert_eq!(help.entries.iter().find(|entry|entry.key==id), effective_role.map(|role|ibcmd_restructure_engine::restructure::caches::help_props::HelpProps::owned_form_entry(id,role)).as_ref());
                 }
                 if let Some(first) = &added_caches {
                     assert_eq!(current[0] == first[0], original_registry);

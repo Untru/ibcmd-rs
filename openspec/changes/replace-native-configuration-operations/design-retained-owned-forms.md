@@ -29,3 +29,19 @@ application table preservation; no platform process is called by the own
 runtime. Initial verification covers compact Catalog and Document controls
 on 8.3.27.2214 and 8.5.1.1529, extending to other schema-owned classes only
 where the same exact validation and independent evidence hold.
+
+### Nonpersistent owner extension
+
+Report and DataProcessor use the schema-owned Presentation Form envelope
+and nonpersistent reference priority. Their owner HelpProps entry carries
+the actual main/auxiliary form UUIDs (and the unchanged Report composition
+reference), in addition to role entries belonging to individual Forms.
+Bind both old owner entries and old selected Form entries before ordering
+the new cache. Admit the measured AuxiliaryVariantForm reference on the
+8.5 Report only as a declared-Form reference; it adds no search role.
+Form presentation changes use the existing ordered Synonyms section. All
+unrelated owner properties, templates, generated types, physical data and
+DBNames remain identical. The generated first-publication planner is an
+independent expected cache oracle for these typed transitions; historical
+initial native witnesses establish envelope and cache rules, not an
+unmeasured native existing-owner execution claim.

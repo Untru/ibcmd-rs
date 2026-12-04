@@ -9,12 +9,12 @@ use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::{inflate_complete_row, parse_root_plain},
     descriptor::owned_forms,
-    service_cache::{FORM_KIND, OWNED_FORM_REFERENCES, configuration_rows, rows},
+    service_cache::{FORM_KIND, configuration_rows, rows},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ExistingOwnedFormsInput, ExistingOwnedFormsProjection,
-    owned_form_body_suffix, owned_form_owner_supported, owned_form_root_footer_refresh,
-    project_existing_owned_forms,
+    owned_form_body_suffix, owned_form_owner_supported, owned_form_reference_property,
+    owned_form_root_footer_refresh, project_existing_owned_forms,
 };
 
 use super::{check::Rows, root_registry::ordinary_stage_inventory};
@@ -96,7 +96,7 @@ pub(crate) fn admit_owned_forms(
         return Ok(None);
     }
     let has_form = changed.iter().any(|object| object.kind == FORM_KIND);
-    let has_reference=verdict.notes.iter().any(|note|matches!(&note.evidence,NoteEvidence::Descriptor{kind,path,..} if owned_form_owner_supported(kind) && path.iter().any(|segment|OWNED_FORM_REFERENCES.iter().any(|(name,_)|*name==segment.name))));
+    let has_reference=verdict.notes.iter().any(|note|matches!(&note.evidence,NoteEvidence::Descriptor{kind,path,..} if owned_form_owner_supported(kind) && path.iter().any(|segment|owned_form_reference_property(kind,&segment.name))));
     let membership = verdict.stats.added_files != 0 || verdict.stats.removed_files != 0;
     let body_hint =
         ibcmd_apply_check::apply_check::roles::body_role(FORM_KIND, owned_form_body_suffix()?)

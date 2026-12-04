@@ -72,6 +72,42 @@ fn add_member_uses(
     Ok(())
 }
 
+fn pattern_refs(pattern: &Brace, declared: &BTreeMap<Uuid, &str>) -> Result<Vec<String>> {
+    let pattern = pattern
+        .as_list()
+        .context("type-use owner has no complete pattern")?;
+    let Some((header, items)) = pattern.split_first() else {
+        anyhow::bail!("type-use owner pattern is empty");
+    };
+    ensure!(
+        header.as_str() == Some("Pattern"),
+        "type-use owner pattern header differs"
+    );
+    direct_refs(items, declared)
+}
+
+/// The exact ordinary owner property, including repeated uses by distinct
+/// members, from the same initial declared-type projection. Retained Form
+/// changes cannot alter these member patterns or their declared type IDs.
+pub(super) fn member_owner_property(
+    facts: &ObjectFacts,
+    members: &Members,
+    declared: &BTreeMap<Uuid, &str>,
+) -> Result<Option<Brace>> {
+    let mut refs = Vec::new();
+    add_member_uses(
+        facts,
+        members,
+        &|pattern| pattern_refs(pattern, declared),
+        &mut |owner, uses| {
+            if owner == facts.uuid {
+                refs.extend(uses);
+            }
+        },
+    )?;
+    Ok((!refs.is_empty()).then(|| property(refs.iter().map(String::as_str))))
+}
+
 impl Dependencies {
     pub(super) fn build(
         constants: &[Constant],
@@ -106,19 +142,7 @@ impl Dependencies {
         let mut use_positions = BTreeMap::<String, usize>::new();
         let mut positions = BTreeMap::<String, usize>::new();
         let mut dependants = Vec::<(String, Vec<String>)>::new();
-        let pattern_refs = |pattern: &Brace| -> Result<Vec<String>> {
-            let pattern = pattern
-                .as_list()
-                .context("type-use owner has no complete pattern")?;
-            let Some((header, items)) = pattern.split_first() else {
-                anyhow::bail!("type-use owner pattern is empty");
-            };
-            ensure!(
-                header.as_str() == Some("Pattern"),
-                "type-use owner pattern header differs"
-            );
-            direct_refs(items, &declared)
-        };
+        let pattern_refs = |pattern: &Brace| pattern_refs(pattern, &declared);
         let mut add_use = |owner: &str, referenced: Vec<String>| {
             if referenced.is_empty() {
                 return;
