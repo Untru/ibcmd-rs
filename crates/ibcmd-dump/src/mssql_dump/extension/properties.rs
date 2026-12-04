@@ -344,7 +344,6 @@ pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
         "37f2fa9d-b276-11d4-9435-004095e12fc7",
         "37f2fa9e-b276-11d4-9435-004095e12fc7",
         "37f2fa9f-b276-11d4-9435-004095e12fc7",
-        ExtensionControlledFormPropertyIds::CONSTANT_DEFAULT_FORM,
         "3a5cca5c-0675-43df-80ca-2cf5163335f2",
         "41721fe8-6dcb-4585-9ec2-5577d430cf6b",
         "436af77a-e846-4084-818b-740a3378518e",
@@ -371,7 +370,6 @@ pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
         "b0ec341d-eede-4bb4-b303-ed50020b4c7f",
         "b1053250-abe6-11d4-9434-004095e12fc7",
         "b69601f0-4cf6-11d4-9415-008048da11f9",
-        ExtensionControlledFormPropertyIds::INFORMATION_REGISTER_DEFAULT_LIST_FORM,
         "bd533460-4001-11d6-a3c7-0050bae0a776",
         "bf9cc511-eb2a-48b6-a666-7afb78b83f36",
         "c474bab9-d13a-4fbd-bfb0-9214d6dc2fde",
@@ -392,13 +390,20 @@ pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
         "ee705b5d-dd16-46e4-b613-3a7edba5ba84",
         "f440939a-f130-413b-9c9a-2b18c4af69c6",
     ];
-    IDS.iter().copied().find(|id| match meaning(element, id) {
-        Some(Meaning::Property(value) | Meaning::Block(value) | Meaning::Multi(value)) => {
-            value == name
-        }
-        Some(Meaning::ExtendedObject) => name == "ExtendedConfigurationObject",
-        _ => false,
-    })
+    const CONTROLLED_FORM_IDS: &[&str] = &[
+        ExtensionControlledFormPropertyIds::CONSTANT_DEFAULT_FORM,
+        ExtensionControlledFormPropertyIds::INFORMATION_REGISTER_DEFAULT_LIST_FORM,
+    ];
+    IDS.iter()
+        .chain(CONTROLLED_FORM_IDS)
+        .copied()
+        .find(|id| match meaning(element, id) {
+            Some(Meaning::Property(value) | Meaning::Block(value) | Meaning::Multi(value)) => {
+                value == name
+            }
+            Some(Meaning::ExtendedObject) => name == "ExtendedConfigurationObject",
+            _ => false,
+        })
 }
 
 #[cfg(test)]
