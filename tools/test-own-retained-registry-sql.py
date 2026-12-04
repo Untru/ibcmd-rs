@@ -45,6 +45,17 @@ EVENT = '<Metadata name="EventSubscription.CovEvent_OnWrite" id="00000000-0000-0
 
 
 class RegistryPlanTests(unittest.TestCase):
+    def test_custody_consumers_pin_the_exact_reviewed_helper(self):
+        tools = Path(__file__).parent
+        expected = digest((tools / 'own-retained-registry-sql.py').read_bytes().replace(b'\r\n', b'\n'))
+        for consumer, key in (
+            ('own-generated-managed-form-sql.py', 'HELPER'),
+            ('own-owned-form-pg-lifecycle.py', 'HELPER'),
+            ('own-scheduled-job-sql.py', "'own-retained-registry-sql.py'"),
+        ):
+            with self.subTest(consumer=consumer):
+                self.assertIn(f"{key}: '{expected}'", (tools / consumer).read_text(encoding='utf-8'))
+
     def test_retained_edit_uses_only_independently_bound_selected_path(self):
         for case, (relative, prior, next_value) in own.SQL.fixture.RETAINED_DESCRIPTORS.items():
             with self.subTest(case=case):

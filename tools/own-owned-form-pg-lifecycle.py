@@ -18,7 +18,7 @@ import zlib
 LAB = Path('F:/ibcmd-autonomy-817').resolve(strict=True)
 HELPER = Path(__file__).with_name('own-retained-registry-sql.py')
 HELPERS = {
-    HELPER: 'cfe3762327df4caa2b59dd9ea1dc6323f3b4c635794cd11221007ad7b6de0027',
+    HELPER: '02de8a5b43e4a5f7e90a51b3fc0244c48ec759fca3198f072eaaa9dd807c2123',
     HELPER.with_name('native-retained-registry-sql.py'): '0f7ed4f6b52a2f517bd15776986a0a336e227653c2bc68fb562b4b015f854503',
 }
 FROZEN = LAB / 'native-owned-form-existing-lifecycle-ab42db6ace'

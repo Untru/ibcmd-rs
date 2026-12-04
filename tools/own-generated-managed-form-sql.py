@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET
 HELPER = Path(__file__).with_name('own-retained-registry-sql.py')
 # Includes owned registry preflight and immediate per-case scratch cleanup;
 # the historical custody/executable-admission helper remains pinned.
-HELPERS = {HELPER: 'cfe3762327df4caa2b59dd9ea1dc6323f3b4c635794cd11221007ad7b6de0027',
+HELPERS = {HELPER: '02de8a5b43e4a5f7e90a51b3fc0244c48ec759fca3198f072eaaa9dd807c2123',
            HELPER.with_name('native-retained-registry-sql.py'): '0f7ed4f6b52a2f517bd15776986a0a336e227653c2bc68fb562b4b015f854503'}
 for path, digest in HELPERS.items():
     if hashlib.sha256(path.read_bytes().replace(b'\r\n', b'\n')).hexdigest() != digest:
