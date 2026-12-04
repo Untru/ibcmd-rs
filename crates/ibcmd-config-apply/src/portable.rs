@@ -13,6 +13,7 @@ pub(crate) mod display;
 pub(crate) mod dynamic_help;
 pub(crate) mod eds_files;
 mod enum_order;
+pub(crate) mod enum_reference;
 pub(crate) use enum_order::replan_existing_enum_order;
 pub(crate) mod help_props;
 pub(crate) mod help_search;

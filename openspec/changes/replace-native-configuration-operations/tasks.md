@@ -500,8 +500,14 @@ and `verify-change` / `review-change` to each integrated increment.
       subsequent reference creation; all six populated backend/profile
       combinations passed.
       [Evidence](evidence/existing-enum-membership-20261205.md).
-    - [ ] Ordinary deletion/reference migration and arbitrary qualified
-      mixed edits; independently measure those retained transitions.
+    - [x] Shared retained reduction projection and File reference conversion
+      on both profiles; cover primitive/typed-reference and generic-reference
+      field layouts, exact previous-generation recovery, and repair retained
+      composite Constant compilation and CF/XML roundtrip.
+      [Evidence](evidence/existing-enum-reduction-file-20261205.md).
+    - [ ] PostgreSQL and MSSQL populated reference migration with exact
+      recovery on both profiles, arbitrary qualified mixed edits, and
+      independent same-stage measurements of retained reductions.
 - [ ] 6b2. Add initial CommonPicture and TextDocument/BinaryData CommonTemplate
   generation in a mixed configuration with common and owned managed forms.
   First observe permanent valid-family refusals, extract the existing scalar

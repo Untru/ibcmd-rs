@@ -851,7 +851,13 @@ pub(super) fn plan(
             |reason| {
                 (reason.rule == crate::apply_check::RuleId::EnumValuesReordered
                     || (reason.rule == crate::apply_check::RuleId::EnumValueAddedOrDropped
-                        && reason.op == Some(crate::apply_check::ChangeOp::Added)))
+                        && matches!(
+                            reason.op,
+                            Some(
+                                crate::apply_check::ChangeOp::Added
+                                    | crate::apply_check::ChangeOp::Removed
+                            )
+                        )))
                     && reason.class == crate::apply_check::ReasonClass::Data
                     && reason.kind == ENUM_KIND
                     && descriptors.contains(&reason.file_name.to_ascii_lowercase())

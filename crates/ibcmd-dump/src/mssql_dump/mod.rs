@@ -34642,26 +34642,11 @@ fn parse_constant_properties_from_text(
 ) -> Option<ConstantProperties> {
     let marker = format!("{{1,0,{uuid}}}");
     let marker_start = text.find(&marker)?;
-    // A constant may declare more than one type: `do`
-    // `Constants/ОтветственныйЗаУдалениеНеактивныхВерсий` and
-    // `СотрудникДляЗаданияРаспознавания` each name two catalogs and the
-    // platform writes both inside one `<Type>` element. Of the 3 378
-    // constants on the stand those two are the only ones with more than one,
-    // and both name references only. A set that mixes in a qualifier-bearing
-    // primitive would also have to place its `<v8:StringQualifiers>` and
-    // friends somewhere inside that one element; nothing on the stand shows
-    // where, so such a set still fails closed rather than guessing.
+    // A Constant uses the same complete type pattern as other metadata
+    // fields. The typed source compiler and model writer support unions;
+    // the container export must not omit these valid descriptors.
     let value_types = parse_typed_metadata_value_types_before(text, marker_start, type_index)?;
-    if value_types.is_empty()
-        || (value_types.len() > 1
-            && !value_types.iter().all(|value_type| {
-                matches!(
-                    value_type,
-                    ConstantValueType::Reference { .. }
-                        | ConstantValueType::ReferenceTypeSet { .. }
-                )
-            }))
-    {
+    if value_types.is_empty() {
         return None;
     }
 
@@ -45668,12 +45653,9 @@ fn format_constant_types_xml(value_types: &[ConstantValueType]) -> String {
     if let [value_type] = value_types {
         return format_constant_type_xml(value_type);
     }
-    let mut xml = "\t\t\t<Type>\r\n".to_string();
-    for value_type in value_types {
-        xml.push_str(&format_constant_type_member_xml(value_type));
-    }
-    xml.push_str("\t\t\t</Type>\r\n");
-    xml
+    // The shared type-description writer emits all type names first and
+    // then the qualifiers, matching the typed model's union representation.
+    format_metadata_types_xml(value_types)
 }
 
 fn format_constant_type_xml(value_type: &ConstantValueType) -> String {

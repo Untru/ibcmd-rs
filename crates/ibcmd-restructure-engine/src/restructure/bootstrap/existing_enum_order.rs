@@ -7,7 +7,7 @@ use ibcmd_restructure::{
     brace::Brace,
     configuration_service::inflate_complete_row,
     descriptor::{Coll, owner_collections},
-    initial::{InitialTableRows, InitialValue, enumeration},
+    initial::{InitialTableRows, InitialValue, enumeration, reference_storage_bytes},
     names::DbNames,
     schema::{DbSchema, SqlType},
     service_cache::{DB_NAMES, ENUM_KIND, FORM_KIND, TEMPLATE_KIND, configuration_rows, rows},
@@ -87,8 +87,8 @@ fn ordinal_map(group: &InitialTableRows) -> Result<Ordinals> {
 
 impl EnumOrderTransition {
     /// Exact generated reference/ordinal maps for the locked backend DML.
-    /// Forward publication retains every existing identity; recovery may undo
-    /// additions only using the separately validated original postimage.
+    /// Membership may change, but a backend must additionally consume the
+    /// reference-migration plan before publishing a reduction.
     pub fn ordinal_maps(&self) -> Result<(Ordinals, Ordinals)> {
         ensure!(
             self.before.definition() == self.after.definition(),
@@ -97,10 +97,19 @@ impl EnumOrderTransition {
         let before = ordinal_map(&self.before)?;
         let after = ordinal_map(&self.after)?;
         ensure!(
-            before.keys().all(|id| after.contains_key(id)) && before != after,
-            "Enum transition is not a retained permutation or addition"
+            before != after,
+            "Enum transition has identical identity/ordinal maps"
         );
         Ok((before, after))
+    }
+
+    pub fn removed_references(&self) -> Result<BTreeSet<[u8; 16]>> {
+        let (before, after) = self.ordinal_maps()?;
+        Ok(before
+            .keys()
+            .filter(|id| !after.contains_key(*id))
+            .copied()
+            .collect())
     }
 }
 
@@ -168,10 +177,10 @@ fn require_retained_values(
     let old_members = value_members(before, old)?;
     let new_members = value_members(after, new)?;
     ensure!(
-        old_members
-            .iter()
-            .all(|(id, member)| new_members.get(id) == Some(member)),
-        "Enum transition removes a retained value or changes its metadata"
+        old_members.iter().all(|(id, member)| new_members
+            .get(id)
+            .is_none_or(|retained| retained == member)),
+        "Enum transition changes retained value metadata"
     );
     let previous = before.as_list().context("invalid old Enum")?;
     let next = after.as_list().context("invalid new Enum")?;
@@ -317,7 +326,16 @@ fn reorder_registry(
         .iter()
         .map(|header| header.uuid.as_str())
         .collect::<BTreeSet<_>>();
-    let mut intermediate = direct.clone();
+    let new_ids = new
+        .values
+        .iter()
+        .map(|header| header.uuid.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut intermediate = direct
+        .iter()
+        .filter(|member| member.class != old.class || new_ids.contains(member.uuid.as_str()))
+        .cloned()
+        .collect::<Vec<_>>();
     let new_records = new.records(&mut classes, root, root_class)?;
     let added = new_records
         .into_iter()
@@ -333,7 +351,7 @@ fn reorder_registry(
             flags: record.flags,
         })
         .collect::<Vec<_>>();
-    let text = if added.is_empty() {
+    let text = if added.is_empty() && intermediate == direct {
         text.to_vec()
     } else {
         // Value leaves precede owned forms/templates in native owner preorder.
@@ -347,10 +365,11 @@ fn reorder_registry(
                 .all(|member| member.class == old.class),
             "Enum value registry family is not the measured owner prefix"
         );
-        intermediate.splice(
-            values.len()..values.len(),
-            added.iter().map(|leaf| leaf.member.clone()),
-        );
+        let prefix = intermediate
+            .iter()
+            .take_while(|member| member.class == old.class)
+            .count();
+        intermediate.splice(prefix..prefix, added.iter().map(|leaf| leaf.member.clone()));
         si::transition_owned_leaves(text, root, owner, &direct, &intermediate, &added)?
     };
     let mut next = intermediate.clone();
@@ -371,6 +390,42 @@ fn reorder_registry(
     } else {
         si::reorder_owned_leaf_family(&text, root, owner, &intermediate, &next, old.class)
     }
+}
+
+/// The removed inline identities must not remain in the effective metadata.
+/// Ordinary configuration bodies are stored as complete compressed rows too;
+/// inspect their decoded bytes, including binary reference encodings.
+fn require_no_removed_metadata_references(
+    effective: &BTreeMap<String, &Vec<u8>>,
+    removed: &BTreeSet<Uuid>,
+    control: &[&str],
+) -> Result<()> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    for (name, packed) in effective {
+        if control.contains(&name.as_str()) {
+            continue;
+        }
+        let plain = inflate_complete_row(packed).with_context(|| {
+            format!("cannot inspect retained Enum-dependent metadata row {name}")
+        })?;
+        for uuid in removed {
+            let text = uuid.to_string();
+            let wire = reference_storage_bytes(uuid.as_bytes());
+            let little = uuid.to_bytes_le();
+            ensure!(
+                !plain
+                    .windows(text.len())
+                    .any(|window| window.eq_ignore_ascii_case(text.as_bytes()))
+                    && !plain.windows(16).any(|window| window == uuid.as_bytes()
+                        || window == wire
+                        || window == little),
+                "retained metadata row {name} references a removed EnumValue {uuid}"
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn project_existing_enum_order(
@@ -430,6 +485,7 @@ pub fn project_existing_enum_order(
     ensure!(xdto.render() == raw_xdto, "noncanonical enum XDTO envelope");
     let mut tables = Vec::new();
     let mut added_identities = BTreeSet::new();
+    let mut removed_identities = BTreeSet::new();
     for owner in changed {
         let (a, old_enum) = decode(&old, &before, &owner)?;
         let (b, new_enum) = decode(&new, &after, &owner)?;
@@ -439,6 +495,26 @@ pub fn project_existing_enum_order(
             .iter()
             .map(|header| header.uuid.as_str())
             .collect::<BTreeSet<_>>();
+        let effective = new_enum
+            .values
+            .iter()
+            .map(|header| header.uuid.as_str())
+            .collect::<BTreeSet<_>>();
+        for value in old_enum
+            .values
+            .iter()
+            .filter(|header| !effective.contains(header.uuid.as_str()))
+        {
+            ensure!(
+                !new.secondary_ids.contains(&value.uuid)
+                    && !new.descriptor_ids().any(|id| id == value.uuid),
+                "removed EnumValue aliases retained metadata"
+            );
+            ensure!(
+                removed_identities.insert(Uuid::parse_str(&value.uuid)?),
+                "duplicate removed EnumValue identity"
+            );
+        }
         for value in new_enum
             .values
             .iter()
@@ -485,6 +561,7 @@ pub fn project_existing_enum_order(
             after: next,
         });
     }
+    require_no_removed_metadata_references(&after, &removed_identities, &control)?;
     Ok(ExistingEnumOrderProjection {
         tables,
         params: vec![
@@ -498,4 +575,28 @@ pub fn project_existing_enum_order(
             },
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_metadata_reference_census_checks_text_and_wire_encodings() {
+        let id = Uuid::from_u128(0x3fa9c011_8c83_471f_b542_db12badd119a);
+        let removed = BTreeSet::from([id]);
+        let clean = deflate(b"unrelated body").unwrap();
+        let rows = BTreeMap::from([("body".into(), &clean)]);
+        assert!(require_no_removed_metadata_references(&rows, &removed, &[]).is_ok());
+        for payload in [
+            id.to_string().to_uppercase().into_bytes(),
+            id.as_bytes().to_vec(),
+            id.to_bytes_le().to_vec(),
+            reference_storage_bytes(id.as_bytes()).to_vec(),
+        ] {
+            let stored = deflate(&payload).unwrap();
+            let rows = BTreeMap::from([("body".into(), &stored)]);
+            assert!(require_no_removed_metadata_references(&rows, &removed, &[]).is_err());
+        }
+    }
 }

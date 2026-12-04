@@ -390,6 +390,96 @@ fn existing_enum_reorder_matches_independent_initial_projections() {
 }
 
 #[test]
+fn existing_enum_removal_matches_independent_initial_projections() {
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict, serialize_row},
+        service_cache::rows,
+    };
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        ExistingEnumOrderInput, project_existing_enum_order,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for mixed in [false, true] {
+            let before = generated(profile, mixed);
+            let opts = BootstrapOptions {
+                profile,
+                ..options()
+            };
+            let initial = plan(&before, &opts).unwrap();
+            let params = initial
+                .params
+                .iter()
+                .map(|r| (r.name.clone(), r.bytes.clone()))
+                .collect::<BTreeMap<_, _>>();
+            for (all, add) in [(false, false), (true, false), (false, true)] {
+                let mut after = before.clone();
+                changed_value(&mut after, |fields| {
+                    if all {
+                        fields.truncate(2);
+                        fields[1] = Brace::Atom("0".into());
+                    } else {
+                        let removed = fields.remove(3);
+                        fields[1] = Brace::Atom("2".into());
+                        fields[2..].reverse();
+                        if add {
+                            let serialized = String::from_utf8(serialize_row(&removed)).unwrap();
+                            let fresh = serialized
+                                .replace(
+                                    &Uuid::from_u128(0xc001).to_string(),
+                                    &Uuid::from_u128(0xc006).to_string(),
+                                )
+                                .replace("Первый", "Новый");
+                            fields.insert(3, parse_row_strict(fresh.as_bytes()).unwrap());
+                            fields[1] = Brace::Atom("3".into());
+                        }
+                    }
+                });
+                let expected = plan(&after, &opts).unwrap();
+                assert_eq!(initial.schema, expected.schema);
+                assert_eq!(initial.names, expected.names);
+                let projection = project_existing_enum_order(&ExistingEnumOrderInput {
+                    before: &before.staged_rows,
+                    effective: &after.staged_rows,
+                    params: &params,
+                    schema: &initial.schema,
+                    profile,
+                })
+                .unwrap();
+                let [transition] = projection.tables.as_slice() else {
+                    panic!("one expected Enum transition")
+                };
+                assert_eq!(
+                    &transition.after,
+                    expected
+                        .initial_rows
+                        .iter()
+                        .find(|r| r.table() == transition.after.table())
+                        .unwrap()
+                );
+                let (old, new) = transition.ordinal_maps().unwrap();
+                assert_eq!(
+                    new.keys().filter(|id| !old.contains_key(*id)).count(),
+                    usize::from(add)
+                );
+                assert_eq!(
+                    transition.removed_references().unwrap().len(),
+                    if all { 3 } else { 1 }
+                );
+                for name in [rows::REGISTRY, rows::XDTO] {
+                    let actual = projection.params.iter().find(|r| r.name == name).unwrap();
+                    let rebuilt = expected.params.iter().find(|r| r.name == name).unwrap();
+                    assert_eq!(
+                        inflate(&actual.bytes).unwrap(),
+                        inflate(&rebuilt.bytes).unwrap(),
+                        "{profile:?} mixed={mixed} all={all} add={add}: {name}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn existing_enum_addition_matches_independent_initial_projections() {
     use ibcmd_restructure::{
         brace::{Brace, parse_row_strict, serialize_row},
@@ -460,18 +550,6 @@ fn existing_enum_addition_matches_independent_initial_projections() {
                     "{profile:?} mixed={mixed}: {name}"
                 );
             }
-            let mut removal = before.clone();
-            changed_value(&mut removal, |fields| {
-                fields[1] = Brace::Atom("2".into());
-                fields.pop();
-            });
-            assert!(
-                project_existing_enum_order(&ExistingEnumOrderInput {
-                    effective: &removal.staged_rows,
-                    ..input
-                })
-                .is_err()
-            );
             let mut alias = after.clone();
             changed_value(&mut alias, |fields| {
                 let member = &mut fields[3];

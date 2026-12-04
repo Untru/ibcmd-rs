@@ -42,15 +42,15 @@ pub(super) fn prove(
         return Ok(None);
     }
     // Do not absorb unrelated structural/data refusal reasons into this route.
+    let supported = verdict.reasons.iter().all(|reason| {
+        (reason.rule == RuleId::EnumValuesReordered
+            || (reason.rule == RuleId::EnumValueAddedOrDropped
+                && matches!(reason.op, Some(ChangeOp::Added | ChangeOp::Removed))))
+            && reason.class == ReasonClass::Data
+            && reason.kind == ENUM_KIND
+    });
     ensure!(
-        verdict
-            .reasons
-            .iter()
-            .all(|reason| (reason.rule == RuleId::EnumValuesReordered
-                || (reason.rule == RuleId::EnumValueAddedOrDropped
-                    && reason.op == Some(ChangeOp::Added)))
-                && reason.class == ReasonClass::Data
-                && reason.kind == ENUM_KIND),
+        supported,
         "Enum value-order transition mixes unrelated restructuring"
     );
     let inventory = super::root_registry::ordinary_stage_inventory(source)?;

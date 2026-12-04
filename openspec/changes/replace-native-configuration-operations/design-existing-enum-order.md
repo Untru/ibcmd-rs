@@ -80,3 +80,36 @@ a subsequently written reference to the added value. File recovery is the
 complete previous generation backup rather than an unguarded in-place row
 deletion. Ordinary metadata-directed removal and reference migration are
 not implied by the recovery proof; they require their own complete contract.
+
+## Reduction and reference conversion
+
+The semantic rule is specified by the platform's [Developer Guide 8.3.27,
+§4.7.10, "Converting values when changing the type"](https://1c-dn.com/library/tutorials/1c_enterprise_developer_guide_8_3_27/?sphrase_id=1678862):
+reducing a value set converts affected simple enumeration fields to empty
+references, and affected union fields to Undefined. The official
+[composite storage description](https://its.1c.ru/db/content/metod8dev/src/developers/platform/metod/other/i8101828.htm)
+defines the reference discriminator and individual type-number/reference
+components, including their inactive zero values. The
+[8.3.18 platform changes](https://dl04.1c.ru/content/Platform/8_3_18_1128/1cv8upd_8_3_18_1128.htm)
+also explicitly distinguish reductions that require actual data conversion
+from those where no dependent records contain affected values. These are
+semantic and storage specifications, not independent same-stage traces on
+both current profiles.
+
+An exact raw descriptor difference binds removed, retained and added value
+identities. Retained raw member records must be unmodified, and the removed
+identities must no longer appear in effective metadata. The registry leaf
+transition removes only those members, preserving and reordering retained
+records, and the generated relation and XDTO block are updated together.
+Lower every candidate dependent field from its declared DBSchema reference
+type and physical column layout. A single reference type must bind the
+actual Enum allocation; a generic reference must additionally match the
+stored table-number component. A union must have its reference type active.
+Its inactive scalar components already have their native empty values and
+are not rewritten gratuitously. Do not scan arbitrary B(16) fields as
+references or apply a UUID-only update across tables. Any migration of
+application data is part of the same publication transaction and requires
+an exact recovery preimage. File uses the complete prior generation;
+PostgreSQL and MSSQL must capture dependent records and seal their inverse
+alongside the generated-row and service-cache journal before enabling
+ordinary reduction on those backends.

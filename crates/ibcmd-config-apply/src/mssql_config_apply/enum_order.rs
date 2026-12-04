@@ -100,6 +100,12 @@ impl BoundRuntime {
         scope_guard: &str,
     ) -> Result<Self> {
         ensure!(!proof.tables.is_empty(), "Enum order projection is empty");
+        for change in &proof.tables {
+            ensure!(
+                change.removed_references()?.is_empty(),
+                "SQL Server Enum reduction requires the dependent reference migration executor and recovery proof"
+            );
+        }
         let mut names: BTreeSet<String> = [
             "Config",
             "ConfigSave",

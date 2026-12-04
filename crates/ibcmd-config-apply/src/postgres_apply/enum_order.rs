@@ -24,6 +24,10 @@ pub(super) fn verify(
     physical::verify_metadata(connection, &context.enum_order_preimages(changes)?)?;
     for change in changes {
         change.ordinal_maps()?;
+        ensure!(
+            change.removed_references()?.is_empty(),
+            "PostgreSQL Enum reduction requires the dependent reference migration executor and recovery proof"
+        );
         let group = if postimage {
             &change.after
         } else {

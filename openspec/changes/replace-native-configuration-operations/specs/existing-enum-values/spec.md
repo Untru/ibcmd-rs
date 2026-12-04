@@ -57,3 +57,37 @@ cannot affect subsequently written application data.
   altered existing value metadata, or a changed recovery postimage
 - **WHEN** the publisher plans, applies or recovers the addition
 - **THEN** it SHALL refuse the unproven transition without publishing a partial change
+
+### Requirement: Existing enumeration value reduction
+
+The publisher SHALL derive removed value identities from the complete old
+and effective Enum descriptor, preserving retained UUIDs and metadata. It
+SHALL remove their generated relation records and Registry/XDTO memberships
+and atomically apply the documented data conversion to each affected
+schema-owned reference field: a purely enumeration-typed field becomes an
+empty reference, and a union-typed field becomes Undefined. It SHALL bind
+the reference type, not match arbitrary binary values by UUID alone. It
+SHALL keep unrelated fields and records unchanged, validate retained
+metadata dependencies and preserve physical uniqueness constraints. Recovery
+SHALL restore the exact previous generated rows, reference fields and
+configuration generation; a changed or foreign postimage SHALL refuse.
+
+#### Scenario: Remove values with and without stored references
+
+- **GIVEN** retained enumeration values and schema-bound fields of simple,
+  typed union and multiple-reference union types with populated data
+- **WHEN** the staged configuration removes one or all values, optionally
+  reordering or adding values
+- **THEN** only matching active references SHALL become the documented empty
+  reference or Undefined; surviving value identities and selected unrelated
+  types SHALL remain unchanged
+- **AND** the generated rows and service caches SHALL match the effective
+  descriptor; recovery SHALL preserve the complete original data
+
+#### Scenario: Referential or uniqueness conflict
+
+- **GIVEN** retained metadata references or data that cannot be converted
+  without violating the physical type or unique key constraints
+- **WHEN** the publisher plans or applies the reduction
+- **THEN** it SHALL refuse before committing any partial configuration or
+  application-data change
