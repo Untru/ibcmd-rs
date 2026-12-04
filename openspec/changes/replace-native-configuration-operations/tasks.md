@@ -293,7 +293,10 @@ and `verify-change` / `review-change` to each integrated increment.
   extends ordered registry edits to retained owner subtrees; the four
   native-preimage File cycles match complete native registry/HelpProps and
   physical table data/definitions, with four SQL/portable plans passing.
-  Other owner classes, live SQL and mixed security/structural scopes are open.
+  The measured Report pair also passes all four own-only live MSSQL/PG
+  backend/profile cases (eight directed states, 36 exact frozen service
+  comparisons, source/CDI inverse and repeat with verified cleanup).
+  Other arbitrary owner variants and mixed security/structural scopes are open.
   [Catalog/Document-owned Template publication](evidence/physical-owned-template-membership-20261204.md)
   shares the ordered direct-member registry proof with Report/DataProcessor,
   without touching physical owner data or HelpProps. First publication and
@@ -405,7 +408,10 @@ and `verify-change` / `review-change` to each integrated increment.
   Template parent families. The sealed omission correction passes 36/36
   File, 36/36 PostgreSQL and 18/18 MSSQL owned-Template directed states on
   both exact profiles. MSSQL root omission is proved on 8.3.27; independent
-  restoration and 8.5.1 body-only publication failures remain under repair.
+  prior-row compilation and 8.5.1 body-only publication blockers are fixed
+  in the next sealed matrix, which additionally exposes CommonModule
+  attribute staging on restoration and 8.5.1 retained descriptor routing.
+  The final complete MSSQL root cycles remain under repair.
   Every SQL candidate is dropped immediately and all disposable source
   trees are removed; no native source operation is used.
   Existing ScheduledJob lifecycle remains open: exact independent native

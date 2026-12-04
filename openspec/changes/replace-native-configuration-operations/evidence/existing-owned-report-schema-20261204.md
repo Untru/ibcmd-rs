@@ -90,7 +90,43 @@ reader, with no field excluded.
   guard pass. Two zero-occurrence file records extend the policy inventory;
   all 463 prior records are byte-identical, with no new literal allowance.
 
-Native same-stage live SQL, nonpersistent-owner variants beyond the measured
-Report, Catalog/Document initial and owned Template lifecycle, mixed
-structural/security/runtime stages and the overall #817 acceptance remain
-open. The SQL tests are planning/binding evidence rather than live execution.
+## Own-only live SQL acceptance of the measured Report pair
+
+`tools/own-report-schema-sql.py` derives canonical plain/composed sources
+by exporting verified disposable copies of the four frozen controls above
+with the sealed own executable. Their complete source trees differ only in
+the three authored Report paths. The candidate creates real MSSQL/PG
+databases, imports and applies the plain seed, adds the declared main
+composition schema, removes it again, and repeats apply after each state.
+Each transition checks the exact source tree, ConfigDumpInfo member
+identity, ordered unrelated Registry records, active descriptor/body
+census, DBNames, no stage, unchanged catalog and nonservice tables.
+The entire inflated Registry and both other inverse SI cache payloads
+also compare byte-for-byte against the frozen plain and composed native
+service snapshots (three comparisons in each of three states per case).
+The historical inputs are rehashed before and after use.
+
+The clean candidate `4732c6d014917114a6a517a00f9a4b80eda7c7c9`, executable
+SHA256 `56ea4f2a28854d8d855ed169244486b89ae814659c3c22e3e7c295d50406bbc0`,
+passed all four backend/profile cases, eight directed states and 36 exact
+historical service comparisons. Reproduction:
+
+```text
+python -B tools/own-report-schema-sql.py --binary <sealed> --binary-sha256 <sha> --commit <commit> --backend mssql --execute --confirm-owned-targets
+python -B tools/own-report-schema-sql.py --binary <sealed> --binary-sha256 <sha> --commit <commit> --backend postgres --execute --confirm-owned-targets
+```
+
+| Backend | 8.3.27.2214 | 8.5.1.1529 | Immutable manifest SHA256 |
+| --- | --- | --- | --- |
+| MSSQL | add/remove pass | add/remove pass | `a5f1b601e149865b0976aa27d34bf038de70d701302817aa6f98a7244943bad0` |
+| PostgreSQL | add/remove pass | add/remove pass | `0c3fad86bb762d3e87246c419dd922473e4635a4f6399ddecb36f0a6211d06db` |
+
+Run directories: `own-report-schema-sql-0392b9dc56af4729a271354d17f54ea2`
+and `own-report-schema-sql-1b90218cbfef406c862800046ac1ab68`.
+Both manifests report `native_invocations=0`; all four owned SQL
+databases were dropped and verified absent, and their disposable source,
+seed/donor, scratch and SQL intermediate trees were removed per case.
+This is actual live own SQL execution against historical service oracles,
+not newly captured native SQL same-stage execution. Other arbitrary
+Report variants, mixed structural/security/runtime stages and full #817
+acceptance remain open.

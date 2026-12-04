@@ -131,6 +131,31 @@ Verification (base `9a589e2557121cc75e9fd33ccf239a562d4e8272`):
 - `cargo xtask check --base 9a589e2557121cc75e9fd33ccf239a562d4e8272`: 4/4 steps, including 477 passing config-apply tests, zero failures, 47 pre-existing ignored tests. Both new retained root module and Style copy regressions pass on both profiles.
 - Strict OpenSpec validation and physical-adapter policy: passed.
 
-The next sealed live matrix will verify the actual previously refused
-root restoration/replacement states. Unit/compile gates alone do not
-establish that live acceptance.
+## Third sealed matrix: typed body corrections and next independent refusals
+
+Clean candidate `4732c6d014917114a6a517a00f9a4b80eda7c7c9`, executable
+SHA256 `56ea4f2a28854d8d855ed169244486b89ae814659c3c22e3e7c295d50406bbc0`:
+
+| Backend | 8.3.27 root/owned | 8.5.1 root/owned | Manifest SHA256 |
+| --- | --- | --- | --- |
+| File | pass/pass | pass/pass | `316316cfdaf8f40eb1bf11f44087ca89eedb28ca4933ee99b909b9c2847de275` |
+| PostgreSQL | pass/pass | pass/pass | `00274cc897e571ddcccdfb86e875360165daf7a5012f6b7be53a618e4ba71626` |
+| MSSQL | safe refusal/pass | safe refusal/pass | `f25c490b3dccbb66790e8c538e82a00531c7f7a6131d1cec66a2e375343d6d0c` |
+
+MSSQL 8.5.1 now passes the first two root states (replacement and inverse
+of existing resource bodies); the third `edit-descriptor-apply` correctly
+preserves the image on refusal, exposing selection of the unrelated Help
+descriptor route. Restoration of omitted root bodies on 8.3.27 now
+passes source compilation and strict candidate verification and reaches
+the transactional import stage. The bulk attribute guard refuses the
+newly restored CommonModule body because no active physical row exists.
+Both retained MSSQL owned cohorts still pass all 18 directed states;
+File and PostgreSQL again pass all 36 states each and all four negative
+controls. The MSSQL root failures are not counted as accepted cases.
+
+Run directories, in the table's order:
+`own-retained-resources-sql-4f4e89a95074471c8e5c2084484d521b`,
+`own-retained-resources-sql-ab25f22a776d4c07b3978b8eb4d90148`,
+`own-retained-resources-sql-fef787da01d4455b9a4a36d2195de819`.
+Zero native invocations, verified deletion of every SQL candidate, and
+per-case disposable cleanup on all three backends.
