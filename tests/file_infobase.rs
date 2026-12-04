@@ -566,7 +566,12 @@ fn functional_option_programmatic_and_catalog_location_preserve_populated_rows()
                 let rows = image.rows(&table.name).unwrap();
                 assert_eq!(rows.len(), expected.len());
                 assert!(expected.iter().all(|row| rows.contains(row)));
-                assert_eq!(image.verify_table_indexes(&table.name).unwrap(), rows.len());
+                // The reader verifies every index against the full live row
+                // census and returns the total entries across all indexes.
+                assert_eq!(
+                    image.verify_table_indexes(&table.name).unwrap(),
+                    rows.len() * table.indexes.len()
+                );
             }
         };
         physical();
