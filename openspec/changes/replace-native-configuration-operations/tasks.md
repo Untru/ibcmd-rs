@@ -299,9 +299,14 @@ and `verify-change` / `review-change` to each integrated increment.
   backends and both profiles; the same sealed build independently verifies
   actual allowed/denied Read/View outcomes in four authenticated File
   controls and all four no-user SQL initial cycles, with cleanup.
-  Actual successful assigned-user SQL and structural/rights
-  lifecycle, independent same-stage reference and complete family
-  matrix remain open.
+  [Retained assigned-user Rights](evidence/retained-role-assigned-rights-20261205.md)
+  now passes all four actual authenticated File controls (eight forward/
+  inverse publications, both profiles) with exact unchanged security and
+  nonservice data. The shared stable-assignment route and SQL Server
+  transaction-sealed security preservation pass all four no-user SQL
+  Rights cycles on the corrected candidate. Actual populated-user SQL,
+  assignment-changing membership/default transitions, independent
+  same-stage reference and complete family matrix remain open.
   [Existing Style membership and body lifecycle](evidence/existing-style-membership-20261204.md)
   now binds typed Style additions/removals through the shared root leaf
   transaction, with both exact File profile cycles, sixteen SQL plan
