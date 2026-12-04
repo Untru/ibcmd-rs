@@ -226,3 +226,84 @@ policy passed. `cargo test --locked -p ibcmd-rs --lib graphical
 --no-default-features`: 2 passed, zero failed. The cleanup-receipt test
 module ran 13 tests (12 passed,
 one platform-specific skip).
+
+## Fifth sealed MSSQL replay: complete mixed root lifecycle
+
+Candidate `3be9c81357aa04ab6f1b30f3e50cefb0db41ff50`, `dirty: false`,
+SHA256 `14fbbcaea5e4572f26ae5c6a8a7c088d6e6b46c485fc700e09da2ed9ac8fe4e6`.
+The tools-only follow-up `458552ed6a492653272258f3876fad7a6ace10a3`
+refreshes the three exact normalized custody-helper digest pins; the
+initial preflight stopped before creating any target when the old pin
+differed. The offline receipt suite then ran 14 tests (13 passed, 1 skip).
+
+```text
+python -B tools/own-retained-resources-sql.py --backend mssql --scope root-all --binary <sealed> --binary-sha256 <sha> --commit 3be9c81357aa04ab6f1b30f3e50cefb0db41ff50 --execute --confirm-owned-targets
+```
+
+| Platform | Directed states | ConfigDumpInfo and source | Negative controls | Steps | Cleanup |
+| --- | ---: | --- | ---: | ---: | --- |
+| 8.3.27.2214 | 9/9 | exact | 1/1 unchanged | 179 | dropped, verified |
+| 8.5.1.1529 | 9/9 | exact | 1/1 unchanged | 179 | dropped, verified |
+
+All nine states on each platform include edit/inverse body, edit/inverse
+descriptor, omission/restoration of bodies, membership removal, addition
+of bodyless members, and restoration of their bodies. Each checks held
+application/schema/cache data, source export and no-op repeat. Both
+incomplete Picture imports refuse without changing their preimages. Zero
+native invocations; both scratch inventories completely removed
+(39,562,888 bytes); no retained scratch in either case. The candidate
+build cache was cleaned before the test; 24.2 GiB of debug and 3.7 GiB of
+iter artifacts removed, retaining only a 79,066,112-byte sealed executable.
+
+Run `own-retained-resources-sql-2a0db0b2e9204859a9dd95adc9a4fbb9`,
+manifest SHA256 `2b970eff7c5f73c53a9849075e118e011843cd617f8291c68f245f2f569aef72`.
+This completes the previously failing MSSQL mixed-root cohort; it does
+not prove the full #817 application/structure/Role acceptance matrix.
+
+An independent `--backend mssql --scope owned` replay of the same sealed
+executable also passes all 18/18 directed states across the two platforms
+(nine states and 182 steps per profile, eleven owned Template parent
+families). Each source and ConfigDumpInfo comparison is exact, including
+omission/restoration and first/member lifecycle; both targets are dropped
+with verified absence and the 50,659,126-byte scratch inventory is fully
+removed. Run `own-retained-resources-sql-63e601bae8af4599b8a37bbbd1f657d5`,
+manifest SHA256 `b7af58c9457675254ca23e6737e711c205c70d6cb5a7da912c5c854f71a8204c`.
+The combined MSSQL checkpoint is thus 36/36 directed states, two negative
+controls and zero platform source invocations.
+
+## Single sealed candidate, all three backends and both profiles
+
+The same `3be9c8135` executable and pinned fixture `0b42ad11c12cbeda47e11495a2dfcabd8171ac9f`
+completed the File `--scope all` replay using the independently sealed,
+counts-only comparator (SHA256
+`4a681297628bd66a1783d16a17be2ed36d72aeca7cace91678ea5079cd27cfed`), then
+the PostgreSQL `--scope all` replay. Each matrix uses isolated compact
+generated sources, no commercial application and no platform source I/O.
+
+| Backend | 8.3.27 root / owned | 8.5.1 root / owned | Unchanged-preimage negative controls | Steps |
+| --- | --- | --- | ---: | ---: |
+| File | 9/9 + 9/9 | 9/9 + 9/9 | 4/4 | 202 |
+| PostgreSQL | 9/9 + 9/9 | 9/9 + 9/9 | 4/4 | 910 |
+| MSSQL | 9/9 + 9/9 | 9/9 + 9/9 | 2/2 | 722 |
+| **Total** | **54/54** | **54/54** | **10/10** | **1834** |
+
+All twelve cases completed source roundtrip and repeated no-op checks;
+the SQL source and ConfigDumpInfo comparisons were exact in every state.
+All eight SQL targets were dropped and absence verified, all four File
+scratch roots removed and absence verified, and every case confirmed its
+cleanup before the following case. The combined scratch inventory removed
+was 247,208,810 bytes (not including the database-server allocation freed
+by dropping its databases). All immutable seeds and compact receipts are
+retained; zero native invocations. No additional shared or user directory
+was removed.
+
+| Run | Manifest SHA256 |
+| --- | --- |
+| `own-retained-resources-sql-4ccdf954be1942f4a35cb3c5d0b2e39c` (File, all) | `ed54fb7b2779434a03e9c2389c8a9ce7dda5d8b4f8dfdec5263e42b0a7526702` |
+| `own-retained-resources-sql-653e0fea5abd45e7b324a42755288bac` (PostgreSQL, all) | `3731f1fc12772fece8b8295e7dfef89e6d45180aa7291851e2a4d06ad7e454a5` |
+| `own-retained-resources-sql-2a0db0b2e9204859a9dd95adc9a4fbb9` (MSSQL, root-all) | `2b970eff7c5f73c53a9849075e118e011843cd617f8291c68f245f2f569aef72` |
+| `own-retained-resources-sql-63e601bae8af4599b8a37bbbd1f657d5` (MSSQL, owned) | `b7af58c9457675254ca23e6737e711c205c70d6cb5a7da912c5c854f71a8204c` |
+
+This is a complete own-only resource lifecycle matrix for the specified
+root and owned-template cohorts, not independent new native parity or
+completion of unrelated #817 structural, runtime and command families.

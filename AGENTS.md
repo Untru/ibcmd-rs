@@ -66,6 +66,12 @@ cargo build --locked --profile iter                                      # binar
   the owned root; refuse junctions/symlinks and ambiguous custody. No broad
   recursive cleanup or permission bypass. Subagents must follow the same
   rule, and the handoff must state what was removed and what remains.
+  Treat verified cleanup as an inter-run gate: do not begin another
+  resource-intensive case until the preceding owned scratch is removed,
+  except for explicitly necessary, sized and recorded artifacts. Estimate
+  peak disk use including concurrent jobs and keep the reserve; if cleanup
+  is blocked, stop accumulating similar scratch and report the exact
+  retained target, size and blocker. Apply the same gate to subagents.
 
 ## The loop
 

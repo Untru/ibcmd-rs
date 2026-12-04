@@ -411,11 +411,11 @@ and `verify-change` / `review-change` to each integrated increment.
   measure the mixed four-family root cohort and all eleven supported owned
   Template parent families. The sealed omission correction passes 36/36
   File, 36/36 PostgreSQL and 18/18 MSSQL owned-Template directed states on
-  both exact profiles. MSSQL root omission is proved on 8.3.27; independent
-  prior-row compilation and 8.5.1 body-only publication blockers are fixed
-  in the next sealed matrix, which additionally exposes CommonModule
-  attribute staging on restoration and 8.5.1 retained descriptor routing.
-  The final complete MSSQL root cycles remain under repair.
+  both exact profiles. The final restoration correction on sealed
+  `3be9c8135` completes the **108/108** own-only directed states on the
+  same executable: File, PostgreSQL and MSSQL (36 each), including mixed
+  root lifecycle and the eleven owned Template families on both exact
+  profiles, with 10 unchanged-preimage negative controls and 1834 steps.
   Every SQL candidate is dropped immediately and all disposable source
   trees are removed; no native source operation is used.
   Existing ScheduledJob lifecycle remains open: exact independent native
