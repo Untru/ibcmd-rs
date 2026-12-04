@@ -19,6 +19,7 @@ import subprocess
 import sys
 import uuid
 import zlib
+from xml.etree import ElementTree
 
 sys.dont_write_bytecode = True
 LAB = Path('F:/ibcmd-autonomy-817')
@@ -147,6 +148,18 @@ def metadata_identity(path):
 def storage_identity(identity):
     octets = uuid.UUID(identity).bytes
     return octets[8:] + octets[6:8] + octets[4:6] + octets[:4]
+
+
+def descriptor_defaults(path):
+    root=ElementTree.parse(path).getroot()
+    matching=[element for element in root.iter() if element.tag.split('}')[-1]=='ScheduledJob']
+    require(len(matching)==1,'incomplete ScheduledJob descriptor')
+    properties=[element for element in matching[0] if element.tag.split('}')[-1]=='Properties']
+    require(len(properties)==1,'incomplete ScheduledJob property census')
+    wanted={'Description','Key','Use','RestartCountOnFailure','RestartIntervalOnFailure'}
+    found={element.tag.split('}')[-1]:element.text or '' for element in properties[0] if element.tag.split('}')[-1] in wanted}
+    require(set(found)==wanted and found['Use'] in ('true','false'),'incomplete ScheduledJob effective defaults')
+    return found
 
 
 def split_brace(text):
@@ -414,6 +427,8 @@ def case_type(own, definition_membership=False, schedule_body=False):
                 self.config(label + '-reapply', db, 'config', 'apply', '--dynamic=disable', '--force', '--i-have-a-backup')
                 reapplied = self.capture(label + '-reapplied')
                 require(job_inventory(reapplied, sql) == job_inventory(applied, sql), 'replayed runtime identity/value differs')
+                if self.args.definition_membership:
+                    require(reapplied['catalog']==applied['catalog'] and schema_generation(reapplied)==schema_generation(applied) and own.dbnames(reapplied)==own.dbnames(applied) and sql.registry_plain(reapplied)==sql.registry_plain(applied),'MSSQL reapply changed physical/registry/allocation postimage')
                 applied = reapplied
             elif self.backend == 'postgres':
                 created = set(recovery_root.iterdir()) - previous
@@ -428,6 +443,8 @@ def case_type(own, definition_membership=False, schedule_body=False):
                 self.config(label + '-reapply', db, 'config', 'apply', '--dynamic=disable', '--force')
                 reapplied = self.capture(label + '-reapplied')
                 require(job_inventory(reapplied, sql) == job_inventory(applied, sql), 'PG replan changed runtime value/identity')
+                if self.args.definition_membership:
+                    require(reapplied['catalog']==applied['catalog'] and schema_generation(reapplied)==schema_generation(applied) and own.dbnames(reapplied)==own.dbnames(applied) and sql.registry_plain(reapplied)==sql.registry_plain(applied),'PG reapply changed physical/registry/allocation postimage')
                 applied = reapplied
             return applied
 
@@ -603,6 +620,11 @@ def case_type(own, definition_membership=False, schedule_body=False):
                 if seeded:
                     row = fields(values[0])
                     require(predefined(values[0]) and binary(row['_metadataid']) == storage_identity(owner), 'new predefined row owner differs')
+                    effective=self.expected_seed_defaults
+                    require(row['_description']==effective['Description'] and row['_jobkey']==effective['Key'] and bool_value(row['_use'])==(effective['Use']=='true') and numeric(row['_restartcount'])==int(effective['RestartCountOnFailure']) and numeric(row['_restartperiod'])==int(effective['RestartIntervalOnFailure']), 'new predefined row defaults differ')
+                    identity=binary(row['_id'])
+                    require(identity not in self.predefined_ids,'reintroduced definition reused retired runtime instance')
+                    self.predefined_ids.add(identity)
             registry_before = sql.registry_plain(before).lower()
             registry_after = sql.registry_plain(after).lower()
             identity = owner.encode()
@@ -669,6 +691,8 @@ def case_type(own, definition_membership=False, schedule_body=False):
             donor = self.seed()
             first_path = donor / JOB
             first = metadata_identity(first_path)
+            self.expected_seed_defaults=descriptor_defaults(first_path)
+            self.predefined_ids=set()
             fixture = (Path(__file__).resolve().parents[1] / 'tests' / 'fixtures' / '1c-fixtures' / 'coverage' /
                        self.profile / 'combined' / 'native' / 'ScheduledJobs' / (self.ordinary_name + '.xml'))
             ordinary = metadata_identity(fixture)
