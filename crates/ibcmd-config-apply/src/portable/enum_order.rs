@@ -1,8 +1,8 @@
-//! Admit only the complete measured EnumValue permutation, never a generic
+//! Admit only the complete measured EnumValue permutation/addition, never a generic
 //! copy of changed metadata or an inferred data replacement.
 use crate::snapshot::{ConfigurationSnapshot, logical_stored_row};
 use anyhow::{Context, Result, ensure};
-use ibcmd_apply_check::apply_check::{ReasonClass, RuleId, Verdict};
+use ibcmd_apply_check::apply_check::{ChangeOp, ReasonClass, RuleId, Verdict};
 use ibcmd_restructure::{
     schema::DbSchema,
     service_cache::{DB_NAMES, ENUM_KIND, rows},
@@ -33,11 +33,12 @@ pub(super) fn prove(
     profile: BootstrapProfile,
     verdict: &Verdict,
 ) -> Result<Option<ExistingEnumOrderProjection>> {
-    if !verdict
-        .reasons
-        .iter()
-        .any(|reason| reason.rule == RuleId::EnumValuesReordered)
-    {
+    if !verdict.reasons.iter().any(|reason| {
+        matches!(
+            reason.rule,
+            RuleId::EnumValuesReordered | RuleId::EnumValueAddedOrDropped
+        )
+    }) {
         return Ok(None);
     }
     // Do not absorb unrelated structural/data refusal reasons into this route.
@@ -45,7 +46,9 @@ pub(super) fn prove(
         verdict
             .reasons
             .iter()
-            .all(|reason| reason.rule == RuleId::EnumValuesReordered
+            .all(|reason| (reason.rule == RuleId::EnumValuesReordered
+                || (reason.rule == RuleId::EnumValueAddedOrDropped
+                    && reason.op == Some(ChangeOp::Added)))
                 && reason.class == ReasonClass::Data
                 && reason.kind == ENUM_KIND),
         "Enum value-order transition mixes unrelated restructuring"

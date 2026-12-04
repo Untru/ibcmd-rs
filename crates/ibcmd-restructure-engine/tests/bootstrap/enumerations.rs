@@ -254,11 +254,19 @@ fn changed_value(
     input: &mut BootstrapInput,
     change: impl FnOnce(&mut Vec<ibcmd_restructure::brace::Brace>),
 ) {
+    changed_value_at(input, 0xa001, change);
+}
+
+fn changed_value_at(
+    input: &mut BootstrapInput,
+    owner: u128,
+    change: impl FnOnce(&mut Vec<ibcmd_restructure::brace::Brace>),
+) {
     use ibcmd_restructure::{
         brace::{Brace, parse_row_strict},
         descriptor::{Coll, layout},
     };
-    let id = Uuid::from_u128(0xa001).to_string();
+    let id = Uuid::from_u128(owner).to_string();
     let mut tree = parse_row_strict(&inflate(&input.staged_rows[&id]).unwrap()).unwrap();
     let class = layout("Enum")
         .unwrap()
@@ -375,6 +383,159 @@ fn existing_enum_reorder_matches_independent_initial_projections() {
                 assert_eq!(
                     inflate(&service.bytes).unwrap(),
                     inflate(&params[&service.name]).unwrap()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn existing_enum_addition_matches_independent_initial_projections() {
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict, serialize_row},
+        service_cache::rows,
+    };
+    use ibcmd_restructure_engine::restructure::bootstrap::{
+        ExistingEnumOrderInput, project_existing_enum_order,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for mixed in [false, true] {
+            let before = generated(profile, mixed);
+            let mut after = before.clone();
+            changed_value(&mut after, |fields| {
+                let serialized = String::from_utf8(serialize_row(&fields[2])).unwrap();
+                let added = serialized
+                    .replace(
+                        &Uuid::from_u128(0xc003).to_string(),
+                        &Uuid::from_u128(0xc004).to_string(),
+                    )
+                    .replace("Третий", "Четвертый");
+                assert_ne!(serialized, added);
+                fields[1] = Brace::Atom("4".into());
+                fields[2..].rotate_left(1);
+                fields.insert(3, parse_row_strict(added.as_bytes()).unwrap());
+            });
+            let opts = BootstrapOptions {
+                profile,
+                ..options()
+            };
+            let initial = plan(&before, &opts).unwrap();
+            let expected = plan(&after, &opts).unwrap();
+            assert_eq!(initial.schema, expected.schema);
+            assert_eq!(initial.names, expected.names);
+            let params = initial
+                .params
+                .iter()
+                .map(|r| (r.name.clone(), r.bytes.clone()))
+                .collect::<BTreeMap<_, _>>();
+            let input = ExistingEnumOrderInput {
+                before: &before.staged_rows,
+                effective: &after.staged_rows,
+                params: &params,
+                schema: &initial.schema,
+                profile,
+            };
+            let projection = project_existing_enum_order(&input).unwrap();
+            let [transition] = projection.tables.as_slice() else {
+                panic!("expected one Enum transition")
+            };
+            assert_eq!(transition.before.rows().len(), 3);
+            assert_eq!(transition.after.rows().len(), 4);
+            assert_eq!(
+                &transition.after,
+                expected
+                    .initial_rows
+                    .iter()
+                    .find(|g| g.table() == transition.after.table())
+                    .unwrap()
+            );
+            let (old, new) = transition.ordinal_maps().unwrap();
+            assert!(old.keys().all(|id| new.contains_key(id)));
+            for name in [rows::REGISTRY, rows::XDTO] {
+                let projected = projection.params.iter().find(|r| r.name == name).unwrap();
+                let rebuilt = expected.params.iter().find(|r| r.name == name).unwrap();
+                assert_eq!(
+                    inflate(&projected.bytes).unwrap(),
+                    inflate(&rebuilt.bytes).unwrap(),
+                    "{profile:?} mixed={mixed}: {name}"
+                );
+            }
+            let mut removal = before.clone();
+            changed_value(&mut removal, |fields| {
+                fields[1] = Brace::Atom("2".into());
+                fields.pop();
+            });
+            assert!(
+                project_existing_enum_order(&ExistingEnumOrderInput {
+                    effective: &removal.staged_rows,
+                    ..input
+                })
+                .is_err()
+            );
+            let mut alias = after.clone();
+            changed_value(&mut alias, |fields| {
+                let member = &mut fields[3];
+                let data = String::from_utf8(serialize_row(member)).unwrap();
+                *member = parse_row_strict(
+                    data.replace(
+                        &Uuid::from_u128(0xc004).to_string(),
+                        &Uuid::from_u128(0xa000).to_string(),
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+            });
+            assert!(
+                project_existing_enum_order(&ExistingEnumOrderInput {
+                    effective: &alias.staged_rows,
+                    ..input
+                })
+                .is_err()
+            );
+            // First value in a previously empty owner introduces a class if
+            // it was not used before, and must preserve later owner records.
+            let mut empty = before.clone();
+            let mut donor = None;
+            changed_value(&mut empty, |fields| {
+                donor = Some(fields[2].clone());
+            });
+            let data = String::from_utf8(serialize_row(&donor.unwrap())).unwrap();
+            let member = parse_row_strict(
+                data.replace(
+                    &Uuid::from_u128(0xc003).to_string(),
+                    &Uuid::from_u128(0xc005).to_string(),
+                )
+                .replace("Третий", "Новый")
+                .as_bytes(),
+            )
+            .unwrap();
+            changed_value_at(&mut empty, 0xa000, |fields| {
+                fields[1] = Brace::Atom("1".into());
+                fields.push(member);
+            });
+            let empty_expected = plan(&empty, &opts).unwrap();
+            let empty_projection = project_existing_enum_order(&ExistingEnumOrderInput {
+                effective: &empty.staged_rows,
+                ..input
+            })
+            .unwrap();
+            assert_eq!(empty_projection.tables[0].before.rows().len(), 0);
+            assert_eq!(empty_projection.tables[0].after.rows().len(), 1);
+            for name in [rows::REGISTRY, rows::XDTO] {
+                let projected = empty_projection
+                    .params
+                    .iter()
+                    .find(|r| r.name == name)
+                    .unwrap();
+                let rebuilt = empty_expected
+                    .params
+                    .iter()
+                    .find(|r| r.name == name)
+                    .unwrap();
+                assert_eq!(
+                    inflate(&projected.bytes).unwrap(),
+                    inflate(&rebuilt.bytes).unwrap(),
+                    "empty {profile:?} mixed={mixed}: {name}"
                 );
             }
         }

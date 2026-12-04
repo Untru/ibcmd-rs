@@ -35,6 +35,7 @@ pub(super) fn prepare(
     let schema = DbSchema::parse(&source.published_schema)?;
     let mut result = Vec::new();
     for change in plan.enum_order_transitions() {
+        change.ordinal_maps()?;
         ensure!(
             change.before.definition() == change.after.definition(),
             "Enum order changes typed relation definition"

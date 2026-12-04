@@ -1,4 +1,4 @@
-//! Retained enumeration order and generated relation preimages. No backend I/O.
+//! Retained enumeration value order/addition and generated relation preimages. No backend I/O.
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
@@ -87,7 +87,8 @@ fn ordinal_map(group: &InitialTableRows) -> Result<Ordinals> {
 
 impl EnumOrderTransition {
     /// Exact generated reference/ordinal maps for the locked backend DML.
-    /// Both directions retain the identical typed relation and identity set.
+    /// Forward publication retains every existing identity; recovery may undo
+    /// additions only using the separately validated original postimage.
     pub fn ordinal_maps(&self) -> Result<(Ordinals, Ordinals)> {
         ensure!(
             self.before.definition() == self.after.definition(),
@@ -96,8 +97,8 @@ impl EnumOrderTransition {
         let before = ordinal_map(&self.before)?;
         let after = ordinal_map(&self.after)?;
         ensure!(
-            before.keys().eq(after.keys()) && before != after,
-            "Enum transition is not a retained permutation"
+            before.keys().all(|id| after.contains_key(id)) && before != after,
+            "Enum transition is not a retained permutation or addition"
         );
         Ok((before, after))
     }
@@ -154,7 +155,7 @@ fn value_members<'a>(tree: &'a Brace, model: &Enumeration) -> Result<BTreeMap<St
     Ok(result)
 }
 
-fn require_permutation(
+fn require_retained_values(
     before: &Brace,
     after: &Brace,
     old: &Enumeration,
@@ -164,9 +165,13 @@ fn require_permutation(
         old.class == new.class && old.facts.uuid == new.facts.uuid,
         "retained Enum class or owner differs"
     );
+    let old_members = value_members(before, old)?;
+    let new_members = value_members(after, new)?;
     ensure!(
-        value_members(before, old)? == value_members(after, new)?,
-        "Enum permutation changes value membership or metadata"
+        old_members
+            .iter()
+            .all(|(id, member)| new_members.get(id) == Some(member)),
+        "Enum transition removes a retained value or changes its metadata"
     );
     let previous = before.as_list().context("invalid old Enum")?;
     let next = after.as_list().context("invalid new Enum")?;
@@ -307,7 +312,48 @@ fn reorder_registry(
         others == declared && direct.len() == values.len() + others.len(),
         "retained Enum owned registry census differs"
     );
-    let mut next = direct.clone();
+    let old_ids = old
+        .values
+        .iter()
+        .map(|header| header.uuid.as_str())
+        .collect::<BTreeSet<_>>();
+    let mut intermediate = direct.clone();
+    let new_records = new.records(&mut classes, root, root_class)?;
+    let added = new_records
+        .into_iter()
+        .skip(1)
+        .filter(|record| !old_ids.contains(record.uuid.as_str()))
+        .map(|record| si::RootLeafAddition {
+            member: RootMember {
+                uuid: record.uuid,
+                class: old.class.to_owned(),
+            },
+            name: record.name,
+            synonyms: record.synonyms,
+            flags: record.flags,
+        })
+        .collect::<Vec<_>>();
+    let text = if added.is_empty() {
+        text.to_vec()
+    } else {
+        // Value leaves precede owned forms/templates in native owner preorder.
+        // Append fresh leaves to that family before reordering the final set;
+        // the membership editor requires every retained sibling to keep its
+        // relative order and validates/canonicalizes the shared class table.
+        ensure!(
+            direct
+                .iter()
+                .take(values.len())
+                .all(|member| member.class == old.class),
+            "Enum value registry family is not the measured owner prefix"
+        );
+        intermediate.splice(
+            values.len()..values.len(),
+            added.iter().map(|leaf| leaf.member.clone()),
+        );
+        si::transition_owned_leaves(text, root, owner, &direct, &intermediate, &added)?
+    };
+    let mut next = intermediate.clone();
     let mut ids = new.values.iter();
     for member in next.iter_mut().filter(|member| member.class == old.class) {
         member.uuid = ids
@@ -320,7 +366,11 @@ fn reorder_registry(
         ids.next().is_none(),
         "Enum value permutation census differs"
     );
-    si::reorder_owned_leaf_family(text, root, owner, &direct, &next, old.class)
+    if intermediate == next {
+        Ok(text)
+    } else {
+        si::reorder_owned_leaf_family(&text, root, owner, &intermediate, &next, old.class)
+    }
 }
 
 pub fn project_existing_enum_order(
@@ -379,10 +429,31 @@ pub fn project_existing_enum_order(
     let mut xdto = XdtoModel::parse(&raw_xdto)?;
     ensure!(xdto.render() == raw_xdto, "noncanonical enum XDTO envelope");
     let mut tables = Vec::new();
+    let mut added_identities = BTreeSet::new();
     for owner in changed {
         let (a, old_enum) = decode(&old, &before, &owner)?;
         let (b, new_enum) = decode(&new, &after, &owner)?;
-        require_permutation(&a, &b, &old_enum, &new_enum)?;
+        require_retained_values(&a, &b, &old_enum, &new_enum)?;
+        let retained = old_enum
+            .values
+            .iter()
+            .map(|header| header.uuid.as_str())
+            .collect::<BTreeSet<_>>();
+        for value in new_enum
+            .values
+            .iter()
+            .filter(|header| !retained.contains(header.uuid.as_str()))
+        {
+            let id = Uuid::parse_str(&value.uuid)?.to_string();
+            ensure!(
+                id == value.uuid
+                    && id != *root
+                    && !old.secondary_ids.contains(&id)
+                    && !old.descriptor_ids().any(|other| other == id)
+                    && added_identities.insert(id),
+                "fresh EnumValue aliases an existing or newly declared identity"
+            );
+        }
         let previous = relation(input, &names, &owner, &old_enum)?;
         let next = relation(input, &names, &owner, &new_enum)?;
         registry = reorder_registry(&registry, &old, &old_enum, &new_enum)?;

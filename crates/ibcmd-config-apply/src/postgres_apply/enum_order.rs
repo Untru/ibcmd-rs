@@ -62,8 +62,8 @@ pub(super) fn prepare(
 }
 
 /// The ByOrder uniqueness key includes the reference identity. Update only
-/// the changed ordinal for that exact old reference/ordinal pair. Do not
-/// replace, delete or introduce any application records or relation objects.
+/// the changed ordinal for that exact old reference/ordinal pair. Insert new
+/// identities; remove them only in recovery after the full postimage guard.
 pub(super) fn execute(
     connection: &mut PgConnection,
     changes: &[EnumOrderTransition],
@@ -84,27 +84,64 @@ pub(super) fn execute(
         let sql = format!(
             "UPDATE {relation} SET {ordinal}=$1::{ty} WHERE {id}=$2 AND {ordinal}=$3::{ty} RETURNING {id}"
         );
-        for (reference, old) in before {
-            let next = after[&reference];
-            if old == next {
+        let delete =
+            format!("DELETE FROM {relation} WHERE {id}=$1 AND {ordinal}=$2::{ty} RETURNING {id}");
+        let insert =
+            format!("INSERT INTO {relation} ({id},{ordinal}) VALUES ($1,$2::{ty}) RETURNING {id}");
+        for (reference, old) in &before {
+            let next = after.get(reference);
+            if next == Some(old) {
                 continue;
             }
             crate::cancel::check()?;
             let old = old.to_string();
-            let next = next.to_string();
+            let next_text = next.map(u64::to_string);
+            let mut count = 0;
+            let (statement, params) = if let Some(next) = &next_text {
+                (
+                    sql.as_str(),
+                    vec![
+                        SqlParam::Text(next),
+                        SqlParam::Binary(reference),
+                        SqlParam::Text(&old),
+                    ],
+                )
+            } else {
+                ensure!(reverse, "forward Enum transition cannot remove an identity");
+                (
+                    delete.as_str(),
+                    vec![SqlParam::Binary(reference), SqlParam::Text(&old)],
+                )
+            };
+            query_on(connection, statement, &params, &mut |mut row| {
+                ensure!(
+                    row.take_binary(0)?.as_slice() == reference.as_slice(),
+                    "Enum order update returned a different identity"
+                );
+                count += 1;
+                Ok(())
+            })?;
+            ensure!(
+                count == 1,
+                "Enum order update did not match the complete bound row"
+            );
+        }
+        for (reference, ordinal) in after.iter().filter(|(id, _)| !before.contains_key(*id)) {
+            crate::cancel::check()?;
+            ensure!(
+                !reverse,
+                "Enum addition recovery cannot introduce an identity"
+            );
+            let ordinal = ordinal.to_string();
             let mut count = 0;
             query_on(
                 connection,
-                &sql,
-                &[
-                    SqlParam::Text(&next),
-                    SqlParam::Binary(&reference),
-                    SqlParam::Text(&old),
-                ],
+                &insert,
+                &[SqlParam::Binary(reference), SqlParam::Text(&ordinal)],
                 &mut |mut row| {
                     ensure!(
-                        row.take_binary(0)?.as_slice() == reference,
-                        "Enum order update returned a different identity"
+                        row.take_binary(0)?.as_slice() == reference.as_slice(),
+                        "Enum insertion returned a different identity"
                     );
                     count += 1;
                     Ok(())
@@ -112,7 +149,7 @@ pub(super) fn execute(
             )?;
             ensure!(
                 count == 1,
-                "Enum order update did not match the complete bound row"
+                "Enum insertion did not return the single new bound row"
             );
         }
     }

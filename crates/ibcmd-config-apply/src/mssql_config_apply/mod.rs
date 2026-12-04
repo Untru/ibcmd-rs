@@ -27,6 +27,7 @@ mod dynamic_metadata;
 mod dynamic_overlay;
 pub mod dynamic_platform85;
 mod empty_registration;
+mod enum_membership_recovery;
 mod enum_order;
 pub mod errors;
 mod existing_catalog;

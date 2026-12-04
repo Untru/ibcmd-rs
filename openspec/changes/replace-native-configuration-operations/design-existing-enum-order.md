@@ -47,7 +47,36 @@ keeps the proof without an executable inverse, like existing recovery.
 
 Use the independent frozen initial File/SQL contracts and the existing clean
 generated Enum tests for order, inverse and corrupt controls. This does not
-infer the behavior of deleting an enum value with retained references, adding
-values, or arbitrary mixed structural changes; these remain required follow-on
-work. The same-plan implementation and exact cross-backend live acceptance
-are separate from the independent native same-stage permutation evidence.
+infer the behavior of deleting an enum value with retained references or
+arbitrary mixed structural changes; these remain required follow-on work.
+The same-plan implementation and exact cross-backend live acceptance are
+separate from the independent native same-stage permutation evidence.
+
+## Additive membership transition
+
+An EnumValue addition changes neither the logical relation identity nor its
+schema. Bind the complete retained descriptor records by UUID (old records
+must be an exact subset of new records). Reject collisions against known
+descriptor/secondary/generated identities and other newly introduced values.
+The typed old/new generated rows contain complete contiguous ordinals and
+identical retained reference bytes. The common projection composes the
+existing registry leaf membership editor with the value-family permutation:
+insert fresh records at the measured owner prefix, remap the shared class
+table, then permute only the bound values to the declared order. Regenerate
+the complete corresponding XDTO block. This handles both an initially empty
+owner and insertion among retained values, without re-creating its relation.
+
+All three backends use the same typed transition; File writes the exact row
+set in its private generation, PostgreSQL and SQL Server insert only new
+rows and update only bound retained ordinals (with a one-row match assert).
+SQL recovery may delete a newly added row only while the complete sealed
+postimage holds. PostgreSQL's existing full preserved-data/context proof
+already covers this; SQL Server additionally binds the actual dbo table
+census/catalog and every unaffected table's row multiset using a locked,
+order-independent SHA-256 chain of null-tagged per-field binary hashes.
+Only counts and digests, not application row payloads, enter the recovery
+script. The inverse rejects an altered unrelated data postimage, including
+a subsequently written reference to the added value. File recovery is the
+complete previous generation backup rather than an unguarded in-place row
+deletion. Ordinary metadata-directed removal and reference migration are
+not implied by the recovery proof; they require their own complete contract.

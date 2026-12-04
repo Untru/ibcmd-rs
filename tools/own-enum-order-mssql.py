@@ -54,6 +54,14 @@ class Case(PG.Case):
         count=self.ms(label,f"SET NOCOUNT ON; UPDATE [{db.name}].dbo.[{table}] SET [_EnumOrder]={new} WHERE [_EnumOrder]={old}; SELECT @@ROWCOUNT;")
         require(count=='1','ordinal control did not affect exactly one generated row')
 
+    def set_control_reference(self,label,added):
+        db=self.own_db
+        require(re.fullmatch(r'ibcmd_rs_autonomy_817_[0-9a-f]{8}',db.name),'unowned control database')
+        self.custody(label+'-custody',db)
+        value='0x'+PG.reference(PG.ADDED_ID)[2:] if added else 'NULL'
+        count=self.ms(label,f'SET NOCOUNT ON; UPDATE [{db.name}].dbo.ibcmd817_enum_control SET rref={value} WHERE id=5; SELECT @@ROWCOUNT;')
+        require(count=='1','unrelated reference control did not match one row')
+
     def recover(self,label,artifact,accepted=(0,)):
         db=self.own_db
         self.custody(label+'-custody',db)
@@ -83,7 +91,7 @@ class Case(PG.Case):
         self.apply('initial-apply',self.capture('initial-staged'))
         self.custody('control-custody',db)
         require(re.fullmatch(r'ibcmd_rs_autonomy_817_[0-9a-f]{8}',db.name),'unowned control database')
-        self.ms('unrelated-control',f"SET NOCOUNT ON; USE [{db.name}]; CREATE TABLE dbo.ibcmd817_enum_control(id int NOT NULL PRIMARY KEY); INSERT INTO dbo.ibcmd817_enum_control VALUES(5);")
+        self.ms('unrelated-control',f"SET NOCOUNT ON; USE [{db.name}]; CREATE TABLE dbo.ibcmd817_enum_control(id int NOT NULL PRIMARY KEY, rref varbinary(16) NULL); INSERT INTO dbo.ibcmd817_enum_control VALUES(5,NULL);")
         before=self.capture('initial-applied')
         table=self.check_order('initial-order',before,IDS)
         require(SQL.stage_empty(before),'initial stage not empty')
@@ -91,7 +99,7 @@ class Case(PG.Case):
         self.export('initial-export',baseline)
         original=source_tree(baseline)
         old_ids,_=OWN.dump_info((baseline/'ConfigDumpInfo.xml').read_bytes(),self.profile)
-        updated=PG.reorder(original)
+        updated=PG.reorder(original,self.args.addition)
         target=self.run/'reordered-source'
         write_tree(target,updated)
         self.import_source('reordered-import',target)
@@ -107,28 +115,39 @@ class Case(PG.Case):
         delta=SQL.differences(before,after)
         self.receipt['publication']=delta
         require(delta['catalog_equal'] and delta['nonservice_tables_changed']==[table] and SQL.stage_empty(after),'reorder changed unrelated data/schema or left stage')
-        self.check_order('reordered-order',after,(IDS[1],IDS[2],IDS[0]))
+        self.check_order('reordered-order',after,PG.target_ids(self.args.addition))
         require(SQL.dbnames_payloads(before)==SQL.dbnames_payloads(after),'DBNames changed')
         require(all(SQL.param_plain(before,name)!=SQL.param_plain(after,name) for name in (SQL.REGISTRY,PG.XDTO)),'Registry/XDTO not both updated')
         output=self.run/'reordered-export'
         self.export('reordered-export',output)
         ids,_=OWN.dump_info((output/'ConfigDumpInfo.xml').read_bytes(),self.profile)
-        require(source_tree(output)==updated and ids==old_ids,'reordered source or identity census differs')
+        require(source_tree(output)==updated and ids==PG.target_identity_census(old_ids,self.args.addition),'reordered source or identity census differs')
         self.update_ordinal('drift-postimage',table,0,10)
         drift=self.capture('drift-postimage')
         require(self.recover('refuse-drifted-recovery',artifact,None).returncode!=0,'drifted recovery admitted')
         self.exact('drifted-recovery-unchanged',drift,self.capture('drift-recovery-refused'))
         self.update_ordinal('restore-postimage',table,10,0)
         self.exact('clean-postimage-exact',after,self.capture('clean-postimage'))
+        if self.args.addition:
+            self.set_control_reference('introduce-added-reference',True)
+            drift=self.capture('referenced-addition')
+            require(self.recover('refuse-referenced-addition',artifact,None).returncode!=0,'recovery deleted a subsequently referenced value')
+            self.exact('referenced-recovery-unchanged',drift,self.capture('reference-refusal'))
+            self.set_control_reference('remove-control-reference',False)
+            self.exact('exact-unrelated-postimage-restored',after,self.capture('clean-reference-control'))
         self.recover('recover-order',artifact)
         self.exact('complete-recovery',staged,self.capture('recovered-stage'))
         require(self.recover('refuse-repeat-recovery',artifact,None).returncode!=0,'already recovered postimage admitted')
         self.exact('repeat-recovery-unchanged',staged,self.capture('repeat-recovery-refused'))
         self.apply('reapply-order',staged)
         fresh=self.capture('reapplied')
-        self.check_order('reapplied-order',fresh,(IDS[1],IDS[2],IDS[0]))
+        self.check_order('reapplied-order',fresh,PG.target_ids(self.args.addition))
         self.apply('repeat-order',fresh)
         self.exact('repeat-noop',fresh,self.capture('repeat-snapshot'))
+        if self.args.addition:
+            self.receipt.update(success=True,source_identity_sha256=OWN.identity_digest(ids),native_invocations=0,scenario='addition')
+            self.record()
+            return
         self.import_source('inverse-import',baseline)
         pending=self.capture('inverse-staged')
         self.stage_change('inverse-only-stage',fresh,pending)
@@ -159,6 +178,7 @@ def main():
     parser.add_argument('--binary',type=Path,required=True)
     parser.add_argument('--binary-sha256',required=True)
     parser.add_argument('--commit',required=True)
+    parser.add_argument('--addition',action='store_true')
     parser.add_argument('--sqlcmd',type=Path,default=shutil.which('sqlcmd'))
     parser.add_argument('--execute',action='store_true')
     parser.add_argument('--confirm-owned-targets',action='store_true')
@@ -186,7 +206,7 @@ def main():
     if not args.execute:return 0
     require(args.confirm_owned_targets and eligible,'owned target confirmation and reserve required')
     root=LAB/('own-enum-order-mssql-'+uuid.uuid4().hex);root.mkdir()
-    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'source_runner_sha256':HELPER.sha(Path(PG.__file__)),'fixture_commit':pin[2],'native_invocations':0,'complete':False,'cases':[]}
+    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'source_runner_sha256':HELPER.sha(Path(PG.__file__)),'fixture_commit':pin[2],'native_invocations':0,'scenario':'addition' if args.addition else 'permutation','complete':False,'cases':[]}
     SQL.save(root/'manifest.json',manifest)
     print(root,flush=True)
     for profile in profiles:

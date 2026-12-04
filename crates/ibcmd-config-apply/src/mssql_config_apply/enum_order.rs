@@ -57,16 +57,34 @@ fn updates(changes: &[EnumOrderTransition], reverse: bool) -> Result<String> {
         let table = quote_ident(change.before.table())?;
         let id = quote_ident(&id.name)?;
         let order = quote_ident(&order.name)?;
-        for (reference, ordinal) in before {
+        for (reference, ordinal) in &before {
             crate::cancel::check()?;
-            let next = after[&reference];
-            if next != ordinal {
+            if let Some(next) = after.get(reference) {
+                if next == ordinal {
+                    continue;
+                }
                 writeln!(
                     sql,
                     "UPDATE dbo.{table} SET {order}={next} WHERE {id}=0x{} AND {order}={ordinal}; IF @@ROWCOUNT<>1 THROW 57304,'Enum order update did not match exactly one bound row',1;",
-                    hex_upper(&reference)
+                    hex_upper(reference)
+                )?;
+            } else {
+                ensure!(reverse, "forward Enum transition cannot remove an identity");
+                writeln!(
+                    sql,
+                    "DELETE FROM dbo.{table} WHERE {id}=0x{} AND {order}={ordinal}; IF @@ROWCOUNT<>1 THROW 57304,'Enum recovery did not delete exactly one bound row',1;",
+                    hex_upper(reference)
                 )?;
             }
+        }
+        for (reference, ordinal) in after.iter().filter(|(id, _)| !before.contains_key(*id)) {
+            crate::cancel::check()?;
+            ensure!(!reverse, "Enum recovery cannot introduce an identity");
+            writeln!(
+                sql,
+                "INSERT INTO dbo.{table}({id},{order}) VALUES (0x{},{ordinal}); IF @@ROWCOUNT<>1 THROW 57304,'Enum addition did not insert exactly one bound row',1;",
+                hex_upper(reference)
+            )?;
         }
     }
     exact_rows(&mut sql, changes, !reverse)?;
@@ -188,6 +206,26 @@ impl BoundRuntime {
         first::assert_snapshot(&mut restore, &post)?;
         restore.push_str(&self.post_guard);
         restore.push_str(&catalog.guard_sql());
+        // An inverse that removes newly introduced identities must also
+        // prove that application data has not changed since publication.
+        // Capture under the still-held transaction and keep only digests.
+        let membership_changed = self
+            .changes
+            .iter()
+            .any(|change| change.before.rows().len() != change.after.rows().len());
+        let keeps = options.recovery_blobs == RecoveryBlobs::Changed;
+        let data_guard = if membership_changed && keeps {
+            let excluded = self
+                .catalog
+                .names
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            super::enum_membership_recovery::capture(session, &excluded)?
+        } else {
+            String::new()
+        };
+        restore.push_str(&data_guard);
         for (table, before, after) in [
             ("Config", &self.source.active, &post.active),
             ("ConfigSave", &self.source.staged, &post.staged),
@@ -204,7 +242,6 @@ impl BoundRuntime {
             quote_string(&catalog.guard_sql())
         )?;
         first::finish(&mut restore, false);
-        let keeps = options.recovery_blobs == RecoveryBlobs::Changed;
         let manifest = serde_json::json!({"schema_version":1,"kind":"sqlserver_retained_enum_order","state":"sealed_before_commit","database":options.database,"token":token,"source_sha256":hex_lower(&self.source.fingerprint()?),"output_sha256":hex_lower(&post.fingerprint()?),"catalog_sha256":catalog.digest,"catalog_relations":catalog.names,"transitions":self.changes.as_ref(),"restore_sql_sha256":keeps.then(||hex_lower(&Sha256::digest(restore.as_bytes()))),"includes_preimage_bytes":keeps});
         if keeps {
             write_new(dir, "enum-order-restore.sql", restore.as_bytes())?;

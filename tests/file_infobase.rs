@@ -2879,6 +2879,73 @@ fn own_file_existing_enum_value_order_roundtrip() {
         let before_repeat = fs::read(db.join("1Cv8.1CD")).unwrap();
         ok(&apply());
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before_repeat);
+        // Add a fresh value between retained values and permute their order.
+        // Verify complete generated rows, source, caches and transactional
+        // backup; no second initial database or full typical configuration.
+        let added_id = uuid::Uuid::from_u128(0xee4);
+        let added = xml[ranges[0].clone()]
+            .replace(
+                &uuid::Uuid::from_u128(0xee3).to_string(),
+                &added_id.to_string(),
+            )
+            .replace("Третий", "Четвертый");
+        let addition = format!(
+            "{}{}{gap}{added}{gap}{}{gap}{}{}",
+            &xml[..positions[0]],
+            &xml[ranges[1].clone()],
+            &xml[ranges[2].clone()],
+            &xml[ranges[0].clone()],
+            &xml[end..]
+        );
+        let added_source = dir.join("added-source");
+        let mut target = initial.clone();
+        target.insert(ENUM.into(), addition.into_bytes());
+        for (name, bytes) in &target {
+            write(&added_source, name, bytes);
+        }
+        ok(&import(&added_source));
+        let staged = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), staged);
+        let added_export = dir.join("added-export");
+        ok(&export(&added_export));
+        let mut actual = files(&added_export);
+        actual.remove("ConfigDumpInfo.xml");
+        assert_eq!(actual, target);
+        let mut reader = FileDb::open(&db).unwrap();
+        let values = ordered(&mut reader);
+        assert_eq!(values.len(), 4);
+        let reference = ibcmd_restructure::initial::reference_storage_bytes(added_id.as_bytes());
+        assert_eq!(
+            values[1],
+            vec![Cell::Binary(reference.to_vec()), Cell::Number("1".into())]
+        );
+        for (at, old) in [(0, 1), (2, 2), (3, 0)] {
+            assert_eq!(values[at][0], before[old][0]);
+        }
+        reader.verify_table_indexes(table).unwrap();
+        assert_eq!(unrelated(&mut reader), old_unrelated);
+        let next_cache = cache(&mut reader);
+        assert_ne!(next_cache[0], old_cache[0]);
+        assert_ne!(next_cache[1], old_cache[1]);
+        assert_eq!(next_cache[2..], old_cache[2..]);
+        drop(reader);
+        let addition_recovery = scratch("enum-addition-recovery");
+        let restored_db = addition_recovery.join("restored-db");
+        fs::create_dir(&restored_db).unwrap();
+        fs::copy(ibcmd_filedb::backup_file(&db), restored_db.join("1Cv8.1CD")).unwrap();
+        let mut restored = FileDb::open(&restored_db).unwrap();
+        assert_eq!(ordered(&mut restored), before);
+        assert_eq!(cache(&mut restored), old_cache);
+        assert_eq!(unrelated(&mut restored), old_unrelated);
+        assert!(!restored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        drop(restored);
+        let restore_path = addition_recovery.0.clone();
+        drop(addition_recovery);
+        assert!(!restore_path.exists());
+        let added_image = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), added_image);
         let own = dir.0.clone();
         drop(dir);
         assert!(!own.exists(), "{profile}: enum case cleanup failed");

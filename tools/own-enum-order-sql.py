@@ -26,6 +26,7 @@ require, write_tree, source_tree = HELPER.require, HELPER.write_tree, HELPER.sou
 ENUM = 'Enums/CovTemplate.xml'
 XDTO = 'ea13a2c9-0c2f-40fa-b855-710387e3271d.si'
 IDS = tuple(uuid.UUID(int=0xee0 + number) for number in (3, 1, 2))
+ADDED_ID = uuid.UUID(int=0xee4)
 
 
 def reference(identity):
@@ -44,7 +45,7 @@ def initial_source(profile):
     return {'Configuration.xml':root, ENUM:descriptor, **{name:data for name,data in base.items() if name.startswith('Languages/')}}
 
 
-def reorder(tree):
+def reorder(tree, addition=False):
     data = tree[ENUM]
     blocks = list(re.finditer(rb'<EnumValue uuid="[^"]+">.*?</EnumValue>', data, re.S))
     require(len(blocks) == 3, 'unexpected canonical Enum value count')
@@ -52,8 +53,24 @@ def reorder(tree):
     require(gap == data[blocks[1].end():blocks[2].start()], 'nonuniform value separation')
     require(all(str(identity).encode() in block.group() for identity,block in zip(IDS,blocks,strict=True)), 'canonical value identities differ')
     result = dict(tree)
-    result[ENUM] = data[:blocks[0].start()] + gap.join(blocks[i].group() for i in (1,2,0)) + data[blocks[-1].end():]
+    members = [blocks[i].group() for i in (1,2,0)]
+    if addition:
+        members.insert(1, blocks[0].group().replace(str(IDS[0]).encode(),str(ADDED_ID).encode()).replace(b'<Name>Third</Name>',b'<Name>Fourth</Name>'))
+        require(str(ADDED_ID).encode() in members[1] and b'<Name>Fourth</Name>' in members[1], 'invalid addition fixture')
+    result[ENUM] = data[:blocks[0].start()] + gap.join(members) + data[blocks[-1].end():]
     return result
+
+
+def target_ids(addition):
+    return (IDS[1],ADDED_ID,IDS[2],IDS[0]) if addition else (IDS[1],IDS[2],IDS[0])
+
+
+def target_identity_census(old, addition):
+    expected = dict(old)
+    if addition:
+        _,parent,versioned = old['Enum.CovTemplate.EnumValue.Third']
+        expected['Enum.CovTemplate.EnumValue.Fourth'] = (str(ADDED_ID),parent,versioned)
+    return expected
 
 
 def order_rows(snapshot):
@@ -106,6 +123,11 @@ class Case(OWN.OwnCase):
         count = self.pg(label,self.own_db.name,f'WITH changed AS (UPDATE public.{table} SET _enumorder={new} WHERE _enumorder={old} RETURNING 1) SELECT count(*) FROM changed;')
         require(count=='1','ordinal control did not affect exactly one generated row')
 
+    def set_control_reference(self, label, added):
+        value = "decode('"+reference(ADDED_ID)[2:]+"','hex')" if added else 'NULL'
+        count = self.pg(label,self.own_db.name,f'WITH changed AS (UPDATE public.ibcmd817_enum_control SET rref={value} WHERE id=5 RETURNING 1) SELECT count(*) FROM changed;')
+        require(count=='1','unrelated reference control did not match one row')
+
     def run_case(self):
         db = self.own_db
         authored = self.run/'initial-source'
@@ -114,7 +136,7 @@ class Case(OWN.OwnCase):
         self.config('own-create',db,'create','--create-database','--locale=en_US')
         self.import_source('initial-import',authored)
         self.apply('initial-apply',self.capture('initial-staged'))
-        self.pg('unrelated-control',db.name,'CREATE TABLE public.ibcmd817_enum_control(id integer PRIMARY KEY); INSERT INTO public.ibcmd817_enum_control VALUES(5);')
+        self.pg('unrelated-control',db.name,'CREATE TABLE public.ibcmd817_enum_control(id integer PRIMARY KEY, rref bytea); INSERT INTO public.ibcmd817_enum_control VALUES(5,NULL);')
         before = self.capture('initial-applied')
         require(SQL.stage_empty(before),'initial stage not empty')
         table = self.check_order('initial-order',before,IDS)
@@ -122,7 +144,7 @@ class Case(OWN.OwnCase):
         self.export('initial-export',baseline)
         original = source_tree(baseline)
         old_ids,_ = OWN.dump_info((baseline/'ConfigDumpInfo.xml').read_bytes(),self.profile)
-        updated = reorder(original)
+        updated = reorder(original,self.args.addition)
         target = self.run/'reordered-source'
         write_tree(target,updated)
         self.import_source('reordered-import',target)
@@ -140,13 +162,13 @@ class Case(OWN.OwnCase):
         delta = SQL.differences(before,after)
         self.receipt['publication'] = delta
         require(delta['catalog_equal'] and delta['nonservice_tables_changed']==[table] and SQL.stage_empty(after),'reorder changed unrelated records/schema or left stage')
-        self.check_order('reordered-order',after,(IDS[1],IDS[2],IDS[0]))
+        self.check_order('reordered-order',after,target_ids(self.args.addition))
         require(SQL.dbnames_payloads(before)==SQL.dbnames_payloads(after),'reorder changed DBNames')
         require(all(SQL.param_plain(before,name)!=SQL.param_plain(after,name) for name in (SQL.REGISTRY,XDTO)), 'Registry/XDTO not both updated')
         output = self.run/'reordered-export'
         self.export('reordered-export',output)
         ids,_ = OWN.dump_info((output/'ConfigDumpInfo.xml').read_bytes(),self.profile)
-        require(source_tree(output)==updated and ids==old_ids,'reordered source or identity census differs')
+        require(source_tree(output)==updated and ids==target_identity_census(old_ids,self.args.addition),'reordered source or identity census differs')
         # Recovery with a drifted generated row must preserve the live DB.
         self.update_ordinal('drift-postimage',table,0,10)
         drift = self.capture('drift-postimage')
@@ -154,6 +176,13 @@ class Case(OWN.OwnCase):
         self.exact('drifted-recovery-unchanged',drift,self.capture('drift-recovery-refused'))
         self.update_ordinal('restore-postimage',table,10,0)
         self.exact('recovery-postimage-restored',after,self.capture('clean-postimage'))
+        if self.args.addition:
+            self.set_control_reference('introduce-added-reference',True)
+            drift=self.capture('referenced-addition')
+            require(self.recover('refuse-referenced-addition',artifact,None).returncode!=0,'recovery deleted a subsequently referenced value')
+            self.exact('referenced-recovery-unchanged',drift,self.capture('reference-refusal'))
+            self.set_control_reference('remove-control-reference',False)
+            self.exact('exact-unrelated-postimage-restored',after,self.capture('clean-reference-control'))
         # An altered artifact cannot downgrade the generated-row proof.
         altered = self.run/'invalid-recovery-artifact'
         shutil.copytree(artifact,altered)
@@ -177,9 +206,13 @@ class Case(OWN.OwnCase):
         self.exact('exact-preimage-restored',staged,self.capture('clean-active'))
         self.apply('reapply-order',staged)
         fresh = self.capture('reapplied')
-        self.check_order('reapplied-order',fresh,(IDS[1],IDS[2],IDS[0]))
+        self.check_order('reapplied-order',fresh,target_ids(self.args.addition))
         self.apply('repeat-order',fresh)
         self.exact('repeat-noop',fresh,self.capture('repeat-snapshot'))
+        if self.args.addition:
+            self.receipt.update(success=True,source_identity_sha256=OWN.identity_digest(ids),native_invocations=0,scenario='addition')
+            self.record()
+            return
         self.import_source('inverse-import',baseline)
         pending = self.capture('inverse-staged')
         self.stage_change('inverse-only-stage',fresh,pending)
@@ -203,6 +236,7 @@ def main():
     parser.add_argument('--binary',type=Path,required=True)
     parser.add_argument('--binary-sha256',required=True)
     parser.add_argument('--commit',required=True)
+    parser.add_argument('--addition',action='store_true')
     parser.add_argument('--execute',action='store_true')
     parser.add_argument('--confirm-owned-targets',action='store_true')
     args = parser.parse_args()
@@ -229,7 +263,7 @@ def main():
     require(args.confirm_owned_targets and eligible,'owned target confirmation and disk reserve required')
     root=LAB/('own-enum-order-sql-'+uuid.uuid4().hex)
     root.mkdir()
-    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'fixture_commit':pin[2],'native_invocations':0,'complete':False,'cases':[]}
+    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'fixture_commit':pin[2],'native_invocations':0,'scenario':'addition' if args.addition else 'permutation','complete':False,'cases':[]}
     SQL.save(root/'manifest.json',manifest)
     print(root,flush=True)
     for profile in profiles:
