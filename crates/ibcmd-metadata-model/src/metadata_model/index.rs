@@ -53,6 +53,14 @@ pub struct ConfigIndex {
     pub configuration_uuid: Option<String>,
     /// `<CompatibilityMode>` of `Configuration.xml` (`Version8_3_24`, ...).
     pub compatibility_mode: Option<String>,
+    /// A separate lookup for names in the main configuration an extension
+    /// extends. These identities never enter the extension's object roster.
+    pub external_types: HashMap<String, String>,
+    pub external_objects: HashMap<String, String>,
+    /// Actual type patterns of main-configuration constants, keyed by their
+    /// object UUID. An adopted constant may omit its uncontrolled Type in
+    /// the extension XML even though its stored typed header needs it.
+    pub external_constant_patterns: HashMap<String, super::brace::Brace>,
 }
 
 /// The kinds that have a root family in a configuration, as `(folder, kind)`:
@@ -293,6 +301,7 @@ impl ConfigIndex {
             .get(full_name)
             .map(|entry| entry.uuid.as_str())
             .or_else(|| self.children.get(full_name).map(String::as_str))
+            .or_else(|| self.external_objects.get(full_name).map(String::as_str))
     }
 
     /// The actual root identity, distinct from its internal index key.
@@ -325,6 +334,12 @@ impl ConfigIndex {
 
     pub fn generated_type(&self, name: &str) -> Option<&GeneratedType> {
         self.generated_types.get(name)
+    }
+
+    pub fn generated_type_id(&self, name: &str) -> Option<&str> {
+        self.generated_type(name)
+            .map(|entry| entry.type_id.as_str())
+            .or_else(|| self.external_types.get(name).map(String::as_str))
     }
 
     /// The configuration's compatibility mode as `(major, minor, release)`

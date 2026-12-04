@@ -117,6 +117,25 @@ pub(crate) fn compile_edit(
         keys,
         SourceOperationPolicy::Bounded,
         false,
+        None,
+    )
+}
+
+pub(crate) fn compile_edit_with_base_references(
+    edited: &Path,
+    base_rows: HashMap<String, Vec<u8>>,
+    whole_diff: &TreeDiff,
+    keys: &BTreeMap<String, String>,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+) -> std::result::Result<CompiledEdit, LoadError> {
+    compile_edit_with_policy(
+        edited,
+        base_rows,
+        whole_diff,
+        keys,
+        SourceOperationPolicy::Bounded,
+        false,
+        base,
     )
 }
 
@@ -127,6 +146,7 @@ fn compile_edit_with_policy(
     keys: &BTreeMap<String, String>,
     policy: SourceOperationPolicy,
     rewrite_root_members: bool,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> std::result::Result<CompiledEdit, LoadError> {
     // Module text is overlaid on the base's body as `cf load` always did
     // (a form's module into its base body); only the other edits compile --
@@ -248,7 +268,7 @@ fn compile_edit_with_policy(
             .cloned()
             .collect::<BTreeSet<_>>();
         crate::mssql::compile_source_rows_offline_for_edits_with_policy(
-            edited, base_rows, &prefixes, &fresh, &edits, policy,
+            edited, base_rows, &prefixes, &fresh, &edits, policy, base,
         )
         .context("failed to compile the edited objects")?
     };
@@ -416,6 +436,7 @@ pub(super) fn load_compiled(
     report: &mut LoadReport,
     policy: SourceOperationPolicy,
     moved: Option<&super::identity_moves::IdentityMoves>,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> std::result::Result<(), LoadError> {
     let (archive, limits) = decode_base_with_policy(base, policy)?;
     let mut base_rows = HashMap::new();
@@ -442,6 +463,7 @@ pub(super) fn load_compiled(
         compile_keys,
         policy,
         moved.is_some(),
+        main,
     )?;
     write_edit_with_policy(&archive, edit.rows, &edit.dropped, output, limits, policy)?;
     report.compiled_objects = edit.prefixes.into_iter().collect();

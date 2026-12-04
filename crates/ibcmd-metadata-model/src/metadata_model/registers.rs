@@ -530,7 +530,16 @@ impl InformationRegister {
                 field.code("DataHistory", DATA_HISTORY)?,
             ];
             if modern {
-                items.push(field.code("TypeReductionMode", TYPE_REDUCTION_MODE)?);
+                // The native importer materializes TransformValues when a
+                // dimension omits TypeReductionMode (Coverage extension on
+                // 8.3.27.2214 and both 8.5.1 builds). An explicitly supplied
+                // unsupported value remains an error.
+                let mode = field.properties.child_text("TypeReductionMode");
+                items.push(code(
+                    "TypeReductionMode",
+                    mode.unwrap_or("TransformValues").trim(),
+                    TYPE_REDUCTION_MODE,
+                )?);
             }
             dimensions.push(wrap(items));
         }

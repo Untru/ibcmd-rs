@@ -23,7 +23,8 @@ use ibcmd_core::storage::StorageImage;
 
 use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::load::compiled::{
-    compile_edit, is_dropped, new_owned_entry as new_entry, with_owned_payload as with_payload,
+    compile_edit_with_base_references, is_dropped, new_owned_entry as new_entry,
+    with_owned_payload as with_payload,
 };
 use crate::load::{TreeDiff, keys_by_output, relative_files};
 use crate::mssql_extension_stage::ExtensionStageRow;
@@ -133,12 +134,14 @@ pub(crate) fn compile_tree_edit_for_restructure(
             report.storage.opaque
         );
     }
+    let main = crate::mssql_dump::extension::base_index_provider(sql, database, source_version)();
     compile_tree_edit_from_export(
         input_dir,
         active,
         prefixes,
         &base_export.0,
         keys_by_output(&report),
+        main.as_ref(),
         |image, expected| {
             verify_export(
                 image,
@@ -160,6 +163,7 @@ fn compile_tree_edit_from_export(
     prefixes: &[String],
     base_export: &Path,
     mut keys: BTreeMap<String, String>,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<()>,
 ) -> Result<Option<TreeEdit>> {
     let mut diff = diff_trees_normalized(base_export, input_dir)?;
@@ -218,20 +222,26 @@ fn compile_tree_edit_from_export(
     } else {
         None
     };
-    let mut edit = compile_edit(input_dir, base_rows, &compile_diff, &keys)
-        .map_err(|error| {
-            let text = error.to_string();
-            if text.contains("has already run in this process") {
-                anyhow!(
-                    "the staging compiler reads its base rows from a process-wide table, so one \
+    let mut edit = compile_edit_with_base_references(
+        input_dir,
+        base_rows,
+        &compile_diff,
+        &keys,
+        main,
+    )
+    .map_err(|error| {
+        let text = error.to_string();
+        if text.contains("has already run in this process") {
+            anyhow!(
+                "the staging compiler reads its base rows from a process-wide table, so one \
                      process compiles one extension's tree; load each changed extension with its \
                      own --extension"
-                )
-            } else {
-                anyhow!("{text}")
-            }
-        })
-        .context("failed to compile the changed objects")?;
+            )
+        } else {
+            anyhow!("{text}")
+        }
+    })
+    .context("failed to compile the changed objects")?;
     if let Some((key, base, old, new)) = version_row {
         let current = edit.rows.get(&key).unwrap_or(&base);
         let packed = patch_root_version(current, &key, &old, &new)?;
@@ -1571,6 +1581,7 @@ mod tests {
             &[],
             &base.0,
             keys_by_output(&report),
+            None,
             |image, expected| {
                 verify_export(image, expected, version, None)?;
                 let native_check = Scratch::new("dialog-native-compare");

@@ -47,6 +47,7 @@ pub fn compile_source_rows_offline(
         fresh,
         None,
         StageResources::bounded(),
+        None,
     )
 }
 
@@ -60,6 +61,7 @@ pub(crate) fn compile_source_rows_offline_for_edits_with_policy(
     fresh: &[String],
     edits: &std::collections::BTreeSet<String>,
     policy: SourceOperationPolicy,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<CompiledContainerRows> {
     compile_source_rows_offline_inner(
         source_root,
@@ -68,6 +70,7 @@ pub(crate) fn compile_source_rows_offline_for_edits_with_policy(
         fresh,
         Some(edits),
         StageResources::for_operation(policy),
+        main,
     )
 }
 
@@ -101,6 +104,7 @@ fn compile_source_rows_offline_inner(
     fresh: &[String],
     edits: Option<&std::collections::BTreeSet<String>>,
     resources: StageResources<'_>,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<CompiledContainerRows> {
     resources.check()?;
     let has_versions = base.contains_key("versions");
@@ -388,7 +392,10 @@ fn compile_source_rows_offline_inner(
         }
     }
     let (metadata_xmls, common_module_xmls) = (metadata_xmls_in_base, common_module_xmls_in_base);
-    let source = MetadataSourceContext::new(source_root.to_path_buf());
+    let mut source = MetadataSourceContext::new(source_root.to_path_buf());
+    if let Some(main) = main {
+        crate::extension::base_context::install_source(&mut source, main)?;
+    }
     // Every row comes from PREFETCHED_BASE_ROWS; a request that reaches
     // the database is a bug and fails.
     let sql = SqlExec::detached("an offline compile reads no database");
@@ -467,6 +474,7 @@ fn compile_source_rows_offline_inner(
             source_root,
             &new_xmls,
             resources,
+            main,
         )? {
             if let Some(failure) = object.failures.first() {
                 bail!(

@@ -28332,6 +28332,121 @@ fn information_register_design_time_ref_uses_typed_generated_owner_kinds() {
 }
 
 #[test]
+fn external_enum_design_time_value_requires_exact_owner_and_value_without_conflicts() {
+    use super::extension::ResolvedIndexes;
+
+    let owner_uuid = "11111111-1111-4111-8111-111111111111";
+    let value_uuid = "22222222-2222-4222-8222-222222222222";
+    let wrong_owner_uuid = "33333333-3333-4333-8333-333333333333";
+    let owner = "Enum.Status";
+    let value = "Enum.Status.EnumValue.Active";
+    let qualified = metadata_owner_value_reference_key(owner, value_uuid);
+    let wrong_qualified = metadata_owner_value_reference_key("Enum.Other", value_uuid);
+    let base = ResolvedIndexes {
+        type_index: BTreeMap::from([(owner_uuid.to_owned(), "cfg:EnumRef.Status".to_owned())]),
+        object_refs: BTreeMap::from([(value_uuid.to_owned(), value.to_owned())]),
+        ..ResolvedIndexes::default()
+    };
+    let empty = BTreeMap::new();
+    let resolve = |base: &ResolvedIndexes, local: &BTreeMap<String, String>| {
+        external_enum_design_time_value(owner, owner_uuid, value_uuid, &empty, local, base)
+    };
+    assert_eq!(resolve(&base, &empty).as_deref(), Some(value));
+    assert!(external_enum_design_time_value(
+        owner,
+        wrong_owner_uuid,
+        value_uuid,
+        &empty,
+        &empty,
+        &base,
+    )
+    .is_none());
+    let mut changed = base.clone();
+    changed.object_refs = BTreeMap::from([(qualified.clone(), value.to_owned())]);
+    assert_eq!(resolve(&changed, &empty).as_deref(), Some(value));
+    changed.object_refs.insert(
+        value_uuid.to_owned(),
+        "Enum.Status.EnumValue.Closed".to_owned(),
+    );
+    assert!(resolve(&changed, &empty).is_none());
+    let mut changed = base.clone();
+    changed.object_refs.insert(
+        wrong_qualified.clone(),
+        "Enum.Other.EnumValue.Active".to_owned(),
+    );
+    assert!(resolve(&changed, &empty).is_none());
+    let conflict = BTreeMap::from([(wrong_qualified, "Enum.Other.EnumValue.Active".to_owned())]);
+    assert!(resolve(&base, &conflict).is_none());
+    let mut changed = base.clone();
+    changed.object_refs.insert(
+        value_uuid.to_owned(),
+        "Enum.Other.EnumValue.Active".to_owned(),
+    );
+    assert!(resolve(&changed, &empty).is_none());
+    let mut changed = base.clone();
+    changed.object_refs.clear();
+    assert!(resolve(&changed, &empty).is_none());
+}
+
+#[test]
+fn external_enum_design_time_values_read_base_context_without_raw_conflict_fallback() {
+    // The extension export provider is process-wide, so isolate activation.
+    const CHILD: &str = "IBCMD_RS_EXTERNAL_ENUM_DESIGN_TIME_CONTEXT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mssql_dump::tests::external_enum_design_time_values_read_base_context_without_raw_conflict_fallback",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use super::extension::{BaseIndexProvider, ExtensionContext, ResolvedIndexes, activate};
+    let owner_uuid = "11111111-1111-4111-8111-111111111111";
+    let value_uuid = "22222222-2222-4222-8222-222222222222";
+    let cross_owner_uuid = "33333333-3333-4333-8333-333333333333";
+    let provider: BaseIndexProvider = std::sync::Arc::new(move || {
+        Some(ResolvedIndexes {
+            type_index: BTreeMap::from([(owner_uuid.to_owned(), "cfg:EnumRef.Status".to_owned())]),
+            object_refs: BTreeMap::from([
+                (
+                    value_uuid.to_owned(),
+                    "Enum.Status.EnumValue.Active".to_owned(),
+                ),
+                (
+                    cross_owner_uuid.to_owned(),
+                    "Enum.Other.EnumValue.Active".to_owned(),
+                ),
+            ]),
+            ..ResolvedIndexes::default()
+        })
+    });
+    let _guard = activate(ExtensionContext::new([]).with_base_provider(Some(provider))).unwrap();
+    let empty = BTreeMap::new();
+    let raw =
+        |value| format!(r##"{{"#",{DESIGN_TIME_REF_TYPE_UUID},{{0,{owner_uuid},{value}}}}}"##);
+    assert_eq!(
+        parse_information_register_design_time_ref(&raw(value_uuid), &empty, &empty).as_deref(),
+        Some("Enum.Status.EnumValue.Active")
+    );
+    assert!(
+        parse_information_register_design_time_ref(&raw(cross_owner_uuid), &empty, &empty)
+            .is_none()
+    );
+    assert!(dangling_value_design_time_ref(owner_uuid, cross_owner_uuid, &empty, &empty).is_none());
+}
+
+#[test]
 fn parses_information_register_choice_form_reference_variants_fail_closed() {
     let owner_uuid = "11111111-1111-4111-8111-111111111111";
     let form_uuid = "22222222-2222-4222-8222-222222222222";

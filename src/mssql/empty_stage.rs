@@ -761,12 +761,19 @@ pub(super) fn prepare_empty_objects_with_resources(
     root: &Path,
     selected: &[PathBuf],
     resources: StageResources<'_>,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<Vec<EmptyStageObject>> {
     resources.check()?;
     let walked = source_listing::walk(root);
     let paths = descriptor_xmls_of(root, &walked.files);
     let files = read_descriptor_xmls_with_resources(&paths, resources)?;
-    let context = EmptyStageContext::new(root, None, &files, walked.listing)?;
+    let mut context = EmptyStageContext::new(root, None, &files, walked.listing)?;
+    if let Some(base) = base {
+        if !context.extension {
+            bail!("a main-configuration reference context is only for extensions");
+        }
+        crate::extension::base_context::install_descriptor(&mut context.descriptors, base)?;
+    }
     drop(files);
     let mut objects = Vec::new();
     resources.reserve(&mut objects, selected.len(), "offline compiled objects")?;
@@ -787,6 +794,23 @@ pub(super) fn prepare_empty_stage_with_resources(
     version: Option<&str>,
     resources: StageResources<'_>,
 ) -> Result<EmptyStage> {
+    prepare_empty_stage_inner(root, version, resources, None)
+}
+
+pub(crate) fn prepare_empty_stage_with_base(
+    root: &Path,
+    version: Option<&str>,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+) -> Result<EmptyStage> {
+    prepare_empty_stage_inner(root, version, StageResources::bounded(), base)
+}
+
+fn prepare_empty_stage_inner(
+    root: &Path,
+    version: Option<&str>,
+    resources: StageResources<'_>,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+) -> Result<EmptyStage> {
     resources.check()?;
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
@@ -797,7 +821,13 @@ pub(super) fn prepare_empty_stage_with_resources(
     let files = read_descriptor_xmls_with_resources(&paths, resources)?;
     stage_timing::record(setup, "setup: descriptor reads", "", "");
     let setup = stage_timing::start();
-    let context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    if let Some(base) = base {
+        if !context.extension {
+            bail!("a main-configuration reference context is only for extensions");
+        }
+        crate::extension::base_context::install_descriptor(&mut context.descriptors, base)?;
+    }
     drop(files);
     stage_timing::record(setup, "setup: context", "", "");
     let started = std::time::Instant::now();

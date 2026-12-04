@@ -361,6 +361,10 @@ pub trait OriginalSourceTree: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct MetadataSourceContext {
     source_root: PathBuf,
+    /// Read-only names of the main configuration an extension extends, used
+    /// only when an object file is absent from the extension's tree.
+    external_types: Arc<HashMap<String, String>>,
+    external_objects: Arc<HashMap<String, String>>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
     ///
     /// A field id is the field's own `uuid=`, so placing a dotted data path
@@ -418,6 +422,8 @@ impl MetadataSourceContext {
         Self {
             role_rights_source: Arc::new(SourceTreeRoleRightsSource::new(source_root.clone())),
             source_root,
+            external_types: Arc::default(),
+            external_objects: Arc::default(),
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
             generated_type_ids: Arc::new(Mutex::new(BTreeMap::new())),
@@ -429,6 +435,15 @@ impl MetadataSourceContext {
             preloaded: PreloadedSourceFiles::default(),
             original_source: None,
         }
+    }
+
+    pub fn set_external_references(
+        &mut self,
+        types: HashMap<String, String>,
+        objects: HashMap<String, String>,
+    ) {
+        self.external_types = Arc::new(types);
+        self.external_objects = Arc::new(objects);
     }
 
     /// A context whose resolvers read the given files from memory: `files`
@@ -683,9 +698,17 @@ impl MetadataSourceContext {
             .source_root
             .join("DefinedTypes")
             .join(format!("{name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read DefinedType XML {}", path.display()))?;
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_types.get(&format!("DefinedType.{name}")) {
+                    return Ok(id.clone());
+                }
+                return Err(error)
+                    .with_context(|| format!("failed to read DefinedType XML {}", path.display()));
+            }
+            other => other
+                .with_context(|| format!("failed to read DefinedType XML {}", path.display()))?,
+        };
         parse_defined_type_type_id(&xml, name)
             .with_context(|| format!("failed to resolve TypeId from {}", path.display()))
     }
@@ -748,9 +771,19 @@ impl MetadataSourceContext {
             .strip_prefix(prefix)
             .ok_or_else(|| anyhow!("unsupported {expected_kind} reference: {reference}"))?;
         let path = self.source_root.join(folder).join(format!("{name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read {expected_kind} XML {}", path.display()))?;
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_objects.get(reference.trim()) {
+                    return Ok(id.clone());
+                }
+                return Err(error).with_context(|| {
+                    format!("failed to read {expected_kind} XML {}", path.display())
+                });
+            }
+            other => other.with_context(|| {
+                format!("failed to read {expected_kind} XML {}", path.display())
+            })?,
+        };
         let properties = parse_simple_metadata_xml_properties(&xml)?;
         if properties.kind != expected_kind {
             return Err(anyhow!(
@@ -858,9 +891,18 @@ impl MetadataSourceContext {
             }
         }
         let path = self.source_root.join(folder).join(format!("{name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read metadata XML {}", path.display()))?;
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_types.get(generated_type_name) {
+                    return Ok(id.clone());
+                }
+                return Err(error)
+                    .with_context(|| format!("failed to read metadata XML {}", path.display()));
+            }
+            other => {
+                other.with_context(|| format!("failed to read metadata XML {}", path.display()))?
+            }
+        };
         parse_generated_type_type_id(&xml, generated_type_name)
             .with_context(|| format!("failed to resolve TypeId from {}", path.display()))
     }
