@@ -1502,7 +1502,10 @@ mod role_tests {
     #[test]
     fn ordinary_role_rights_publication_keeps_schema_and_typed_cache_payloads() {
         use crate::{
-            portable::{ChangeContext, plan_change, plan_first},
+            portable::{
+                ChangeContext, RoleSecurityCensus, StructuralFacts, plan_change, plan_first,
+            },
+            restructure::extensions::ExtensionInputs,
             snapshot::{file, logical_stored_row},
             test_scratch::TestScratch,
         };
@@ -1575,15 +1578,26 @@ mod role_tests {
                 physical(&role, changed.clone()),
                 physical("versions", version),
             ];
-            let context = ChangeContext::verified(
-                &source,
-                "role planner synthetic stage".to_owned(),
-                profile,
-                false,
-            )
-            .unwrap();
+            let binding = "role planner synthetic stage".to_owned();
+            let context =
+                ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
             let before = source.fingerprint().unwrap();
             let now = StoredTimestamp::File(Timestamp::now_local().unwrap().0);
+            assert!(plan_change(&source, &context, &now).is_err());
+            assert_eq!(source.fingerprint().unwrap(), before);
+            let empty = RoleSecurityCensus::read(|_, _| Ok(0)).unwrap();
+            let facts = StructuralFacts::verified(
+                &source,
+                binding,
+                BTreeSet::new(),
+                ExtensionInputs {
+                    adoptions_read: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .with_role_security(empty);
+            let context = context.with_structural_facts(&source, facts).unwrap();
             let plan = plan_change(&source, &context, &now).unwrap();
             let out = plan.output();
             assert!(out.staged.is_empty());
