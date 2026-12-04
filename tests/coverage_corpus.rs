@@ -127,8 +127,20 @@ fn combined_functional_option_preserves_qualified_form_references_both_profiles(
             .unwrap();
         }
         content.push_str("\t\t\t</Content>");
-        let expected = original.replace("<Content/>", &content).into_bytes();
-        tree.insert(OPTION.to_owned(), expected.clone());
+        let authored = original.replace("<Content/>", &content);
+        // The source deliberately uses the legacy bare root reference. The
+        // native readback spells the actual declared Configuration name;
+        // only that bound identity is canonicalized, not owned Form names.
+        let root =
+            ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&tree["Configuration.xml"])
+                .unwrap();
+        let expected = authored
+            .replace(
+                "<xr:Object>Configuration</xr:Object>",
+                &format!("<xr:Object>Configuration.{}</xr:Object>", root.name),
+            )
+            .into_bytes();
+        tree.insert(OPTION.to_owned(), authored.into_bytes());
         tree.remove(DUMP_INFO);
         let temp = TempDirectory::new();
         let source = temp.0.join("source");
