@@ -7,6 +7,7 @@ created viewer normally. No existing account, credential, or security store
 is read or changed. The disposable test password is never logged or saved.
 """
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -110,7 +111,7 @@ def run_case(args, root, control, initially_revoked):
     scratch_identity = OWN.path_identity(scratch)
     runtime = Path(f'C:/Program Files/1cv8/{profile}/bin/1cv8.exe').resolve(strict=True)
     SQL.require(runtime.parent.parent.name == profile, 'wrong runtime path')
-    receipt = {'profile': profile, 'initially_revoked': initially_revoked, 'frozen_sha256': frozen_sha,
+    receipt = {'profile': profile, 'initially_revoked': initially_revoked, 'retained_edit': args.retained_edit, 'frozen_sha256': frozen_sha,
                'runtime_sha256': SQL.fixture.sha(runtime), 'steps': [], 'runtime_observations': [],
                'native_source_invocations': 0, 'success': False}
     record = lambda: SQL.save(folder / 'manifest.json', receipt)
@@ -153,6 +154,19 @@ def run_case(args, root, control, initially_revoked):
         record()
         SQL.require(marker == expected and result.returncode == 0, label + ' runtime observable differs')
 
+    def preserved(label, before, after):
+        SQL.reserve()
+        result = subprocess.run([str(args.compare), str(before), str(after), '--require-assigned-users'],
+                                cwd=scratch, env=env, capture_output=True, timeout=900,
+                                creationflags=subprocess.CREATE_NO_WINDOW)
+        # This comparator emits aggregate counts only, never user or authentication values.
+        receipt['steps'].append({'label': label, 'exit': result.returncode,
+                                 'stdout_sha256': hashlib.sha256(result.stdout).hexdigest(),
+                                 'stderr_sha256': hashlib.sha256(result.stderr).hexdigest()})
+        record()
+        SQL.require(result.returncode == 0, label + ' user/application state differs')
+        return result.stdout.decode('utf-8', 'replace').strip()
+
     try:
         copied = scratch / 'seed-file'; copied.mkdir()
         frozen_copy = copied / '1Cv8.1CD'; shutil.copyfile(seed, frozen_copy)
@@ -162,7 +176,8 @@ def run_case(args, root, control, initially_revoked):
         SQL.require(SQL.fixture.sha(frozen_copy) == SQL.fixture.sha(seed) == frozen_sha, 'seed changed')
         write_generated_module(source / 'Ext/ManagedApplicationModule.bsl', APP)
         write_generated_module(source / 'CommonModules/CovHandlers/Ext/Module.bsl', MODULE)
-        expected_rights = (source / FILE.RIGHTS).read_bytes()
+        allowed_rights = (source / FILE.RIGHTS).read_bytes()
+        expected_rights = allowed_rights
         if initially_revoked:
             path = source / FILE.RIGHTS
             path.write_bytes(FILE.revoke_synthetic_catalog_rights(expected_rights))
@@ -186,6 +201,45 @@ def run_case(args, root, control, initially_revoked):
         record()
         enterprise(db, 'provision', ADMIN_MARKER, provisioning=True)
         enterprise(db, 'viewer-startup', DENY_MARKER if initially_revoked else ALLOW_MARKER)
+        if args.retained_edit:
+            image = db / '1Cv8.1CD'
+            baseline = output
+            receipt['retained_directions'] = []
+            for label, revoked in (('forward', not initially_revoked), ('inverse', initially_revoked)):
+                selected = scratch / (label + '-source')
+                shutil.copytree(baseline, selected)
+                authored = FILE.revoke_synthetic_catalog_rights(allowed_rights) if revoked else allowed_rights
+                canonical = FILE.expected_canonical_revocation(allowed_rights) if revoked else allowed_rights
+                (selected / FILE.RIGHTS).write_bytes(authored)
+                before = scratch / (label + '-before.1CD')
+                shutil.copyfile(image, before)
+                candidate(label + '-import', ['infobase', 'config', 'import', *common, selected])
+                staged_sha = SQL.fixture.sha(image)
+                result = candidate(label + '-apply', ['infobase', 'config', 'apply', *common, '--dynamic=disable', '--force'], accepted=False)
+                if result.returncode:
+                    unchanged = SQL.fixture.sha(image) == staged_sha
+                    receipt['refusal'] = {'direction': label, 'unchanged': unchanged, 'exit': result.returncode}
+                    record()
+                    SQL.require(unchanged, label + ' refused apply changed the staged image')
+                    raise RuntimeError(label + ' retained Rights apply refused')
+                counts = preserved(label + '-preserved-data', before, image)
+                current = scratch / (label + '-export')
+                candidate(label + '-export', ['infobase', 'config', 'export', *common, current])
+                expected, actual = FILE.source(selected), FILE.source(current)
+                SQL.require((current / FILE.RIGHTS).read_bytes() == canonical and
+                            {name: digest for name, digest in actual.items() if name != FILE.RIGHTS} ==
+                            {name: digest for name, digest in expected.items() if name != FILE.RIGHTS},
+                            label + ' retained source differs')
+                census = FILE.metadata_replay(baseline, current, profile, 'Role.ProbeViewer.Rights')
+                applied_sha = SQL.fixture.sha(image)
+                candidate(label + '-repeat', ['infobase', 'config', 'apply', *common, '--dynamic=disable', '--force'])
+                SQL.require(SQL.fixture.sha(image) == applied_sha, label + ' repeat changed the image')
+                enterprise(db, label + '-viewer', DENY_MARKER if revoked else ALLOW_MARKER)
+                receipt['retained_directions'].append({'direction': label, 'revoked': revoked,
+                                                     'metadata': census, 'nonservice_counts': counts,
+                                                     'source_exact': True, 'repeat_exact': True})
+                record()
+                baseline = current
         receipt['success'] = True
     except Exception as error:
         receipt['error'] = str(error).replace(password, '<redacted>')
@@ -204,7 +258,7 @@ def run_case(args, root, control, initially_revoked):
         except Exception as error:
             receipt.update(success=False, cleanup_error=str(error).replace(password, '<redacted>'))
         record()
-    return {'profile': profile, 'initially_revoked': initially_revoked, 'success': receipt['success'],
+    return {'profile': profile, 'initially_revoked': initially_revoked, 'retained_edit': args.retained_edit, 'success': receipt['success'],
             'error': receipt.get('error'), 'observations': receipt['runtime_observations'],
             'cleanup': receipt.get('cleanup'), 'receipt_sha256': SQL.fixture.sha(folder / 'manifest.json')}
 
@@ -215,6 +269,9 @@ def main():
     parser.add_argument('--binary-sha256', required=True)
     parser.add_argument('--commit', required=True)
     parser.add_argument('--profile', action='append', choices=SQL.fixture.PROFILES)
+    parser.add_argument('--retained-edit', action='store_true', help='Change and restore Rights in the populated synthetic database')
+    parser.add_argument('--compare', type=Path, help='Counts-only preserved-data comparator (required for --retained-edit)')
+    parser.add_argument('--compare-sha256')
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
     args = parser.parse_args()
@@ -225,6 +282,10 @@ def main():
     env['PATH'] = ''
     build = json.loads(subprocess.check_output([str(args.binary), 'build-info'], env=env, timeout=30))
     SQL.require(build.get('package') == 'ibcmd-rs' and build.get('commit') == args.commit and build.get('dirty') is False, 'wrong clean candidate')
+    if args.retained_edit:
+        SQL.require(args.compare is not None and args.compare_sha256 is not None, 'retained edit requires the sealed counts-only comparator')
+        args.compare = args.compare.resolve(strict=True)
+        SQL.require(args.compare.name == 'laboratory_preserved_data.exe' and SQL.fixture.sha(args.compare) == args.compare_sha256.lower(), 'wrong counts-only comparator')
     controls = [x for x in FILE.CONTROLS if x[1] == 'isolated' and (not args.profile or x[0] in args.profile)]
     SQL.require(controls, 'no isolated controls')
     for profile, _, relative, digest in controls:

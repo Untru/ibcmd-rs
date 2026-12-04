@@ -156,7 +156,14 @@ def run_case(args, parent, plan):
             output = scratch / direction
             config(direction + '-export', 'export', output)
             expected, actual = source(selected), source(output)
-            SQL.require(expected == actual, 'source files differ')
+            if args.edit_kind == 'rights-revoke' and direction == 'forward':
+                canonical = expected_canonical_revocation((baseline / RIGHTS).read_bytes())
+                SQL.require((output / RIGHTS).read_bytes() == canonical and
+                            {name: digest for name, digest in expected.items() if name != RIGHTS} ==
+                            {name: digest for name, digest in actual.items() if name != RIGHTS},
+                            'canonical Rights or unrelated source differs')
+            else:
+                SQL.require(expected == actual, 'source files differ')
             metadata = metadata_replay(baseline, output, profile, changed_metadata)
             published = SQL.fixture.sha(image)
             config(direction + '-repeat', 'apply', '--dynamic=disable', '--force')

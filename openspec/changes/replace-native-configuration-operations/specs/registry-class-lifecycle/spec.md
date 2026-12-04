@@ -93,6 +93,14 @@ than treating Role metadata as harmless opaque copy rows.
 - **WHEN** the backend binds publication facts
 - **THEN** it SHALL NOT treat this as a registry-only update or discard permissions or user records
 
+#### Scenario: An assigned user's retained Role changes its Rights
+
+- **GIVEN** the locked security relations contain assigned users and the complete staged graph retains the same Role identities, names, default references and body membership
+- **WHEN** exclusive apply changes a retained valid Rights body without a separate security, extension or schema transition
+- **THEN** the planner SHALL publish the measured Rights and registry changes without changing any user assignment or unrelated application data
+- **AND** a normally authenticated synthetic user assigned to that Role SHALL observe the new effective permissions on each supported backend and profile; the inverse edit SHALL restore the prior permissions while preserving the same security records
+- **AND** an unrecognized or changed security preimage SHALL cause refusal before publication
+
 ### Requirement: Shared root membership editing preserves unrelated registry records
 
 The registry writer SHALL bind additions and removals of root leaf records to
