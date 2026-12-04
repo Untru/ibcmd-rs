@@ -50,8 +50,8 @@ class Case(PG.Case):
     def update_ordinal(self,label,table,old,new):
         db=self.own_db
         require(re.fullmatch(r'ibcmd_rs_autonomy_817_[0-9a-f]{8}',db.name) and re.fullmatch(r'_enum[0-9]+',table,re.I) and (old,new) in ((0,10),(10,0)),'unbound generated DB/test row')
-        self.custody(label+'-custody',db)
-        count=self.ms(label,f"SET NOCOUNT ON; USE [{db.name}]; UPDATE dbo.[{table}] SET [_EnumOrder]={new} WHERE [_EnumOrder]={old}; SELECT @@ROWCOUNT;")
+        self.custody(label+'-control-custody',db)
+        count=self.ms(label,f"SET NOCOUNT ON; UPDATE [{db.name}].dbo.[{table}] SET [_EnumOrder]={new} WHERE [_EnumOrder]={old}; SELECT @@ROWCOUNT;")
         require(count=='1','ordinal control did not affect exactly one generated row')
 
     def recover(self,label,artifact,accepted=(0,)):
