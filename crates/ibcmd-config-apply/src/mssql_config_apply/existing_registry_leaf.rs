@@ -563,9 +563,22 @@ pub(super) fn candidate_scope(
         return Ok(RegistryCandidate::None);
     };
     let next_tree = ibcmd_restructure::brace::parse_row_strict(&inflate_complete_row(&next)?)?;
-    use ibcmd_metadata_model::metadata_model::root::export::configuration_default_role_ids;
+    use ibcmd_metadata_model::metadata_model::root::export::{
+        configuration_default_role_ids, configuration_service_facts,
+    };
     if configuration_default_role_ids(&tree)? != configuration_default_role_ids(&next_tree)? {
         return Ok(RegistryCandidate::Optional);
+    }
+    let option_order = |tree: &_| -> Result<Vec<String>> {
+        Ok(configuration_service_facts(tree)?
+            .children
+            .into_iter()
+            .filter(|(kind, _)| kind == ibcmd_restructure::service_cache::FUNCTIONAL_OPTION_KIND)
+            .flat_map(|(_, ids)| ids)
+            .collect())
+    };
+    if option_order(&tree)? != option_order(&next_tree)? {
+        return Ok(true);
     }
     let next = crate::metadata_model::export::names::root_kinds(&next_tree);
     let membership = kinds
@@ -1275,6 +1288,7 @@ fn bind_with_registration(
         || !proof.removed_rows.is_empty()
         || role_lifecycle
         || resource_lifecycle
+        || proof.registry.functional_option_order_changed
     {
         let root = logical_stored_row("Config", &source.active, configuration_rows::ROOT)?
             .context("registry membership root missing")?;
@@ -3656,6 +3670,26 @@ mod tests {
         reference_option: bool,
         secondary: bool,
     ) -> BTreeMap<String, Vec<u8>> {
+        functional_option_store_stage_options(
+            profile,
+            location,
+            resource_boolean,
+            reference_option,
+            secondary,
+            false,
+            None,
+        )
+    }
+
+    fn functional_option_store_stage_options(
+        profile: BootstrapProfile,
+        location: Option<&str>,
+        resource_boolean: bool,
+        reference_option: bool,
+        secondary: bool,
+        reverse: bool,
+        privileged: Option<bool>,
+    ) -> BTreeMap<String, Vec<u8>> {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -3665,9 +3699,24 @@ mod tests {
         let scaffold = fixtures.join("file-infobase").join(empty);
         let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
         let anchor = PathBuf::from("existing-fo-store");
+        let first = if location.is_some() {
+            "<FunctionalOption>CovTemplate_FO</FunctionalOption>"
+        } else {
+            ""
+        };
+        let second = if secondary {
+            "<FunctionalOption>CovPrivilegedGetMode_false_FO</FunctionalOption>"
+        } else {
+            ""
+        };
+        let option_members = if reverse {
+            format!("{second}{first}")
+        } else {
+            format!("{first}{second}")
+        };
         let root_xml = fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace(
             "</ChildObjects>",
-            &format!("<Catalog>CovTemplate</Catalog><Constant>CovFlag</Constant><InformationRegister>CovNetworkOptions</InformationRegister>{}{}{}</ChildObjects>", if location.is_some() { "<FunctionalOption>CovTemplate_FO</FunctionalOption>" } else { "" }, if secondary { "<FunctionalOption>CovPrivilegedGetMode_false_FO</FunctionalOption>" } else { "" }, if reference_option { "<FunctionalOptionsParameter>CovTemplate</FunctionalOptionsParameter>" } else { "" }),
+            &format!("<Catalog>CovTemplate</Catalog><Constant>CovFlag</Constant><InformationRegister>CovNetworkOptions</InformationRegister>{option_members}{}</ChildObjects>", if reference_option { "<FunctionalOptionsParameter>CovTemplate</FunctionalOptionsParameter>" } else { "" }),
         );
         let mut files = vec![(
             anchor.join("Configuration.xml"),
@@ -3717,7 +3766,7 @@ mod tests {
                     .count(),
                 1
             );
-            let xml = source
+            let mut xml = source
                 .replace(
                     "<Location>Constant.CovFlag</Location>",
                     &format!("<Location>{location}</Location>"),
@@ -3726,6 +3775,17 @@ mod tests {
                     "<Content/>",
                     "<Content><xr:Object>Catalog.CovTemplate</xr:Object></Content>",
                 );
+            if let Some(privileged) = privileged {
+                assert_eq!(
+                    xml.matches("<PrivilegedGetMode>true</PrivilegedGetMode>")
+                        .count(),
+                    1
+                );
+                xml = xml.replace(
+                    "<PrivilegedGetMode>true</PrivilegedGetMode>",
+                    &format!("<PrivilegedGetMode>{privileged}</PrivilegedGetMode>"),
+                );
+            }
             files.push((anchor.join(path), Arc::new(xml.into_bytes())));
         }
         if secondary {
@@ -4005,6 +4065,117 @@ mod tests {
                 assert_eq!(
                     inflate_complete_row(&projected.bytes).unwrap(),
                     inflate_complete_row(&actual_expected).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn functional_option_retained_privilege_and_order_bind_exact_registry_and_inverse() {
+        use ibcmd_restructure::service_cache::CACHE_CF8B5E0F;
+        let location = Some("Constant.CovFlag");
+        let cache = |source: &ConfigurationSnapshot, name: &str| {
+            logical_stored_row("Params", &source.params, name)
+                .unwrap()
+                .unwrap()
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            for (reverse, privileged) in [(false, Some(false)), (true, None), (true, Some(false))] {
+                let before = functional_option_store_stage_options(
+                    profile, location, true, false, true, false, None,
+                );
+                let after = functional_option_store_stage_options(
+                    profile, location, true, false, true, reverse, privileged,
+                );
+                let expected = first_packed(profile, after.clone());
+                let (mut source, added, removed) = transition_packed(profile, before, after);
+                assert!(added.is_empty() && removed.is_empty());
+                let proof = crate::portable::project_root_registry_stage(&source, profile)
+                    .unwrap_or_else(|err| {
+                        panic!("{profile:?} reverse={reverse} privileged={privileged:?}: {err:#}")
+                    });
+                assert!(proof.registry.functional_option_stores.is_empty());
+                let old = cache(&source, REGISTRY);
+                let next = cache(&expected, REGISTRY);
+                assert_eq!(
+                    inflate_complete_row(&proof.registry.registry.bytes).unwrap(),
+                    inflate_complete_row(&next).unwrap()
+                );
+                assert_eq!(
+                    inflate_complete_row(&old).unwrap() != inflate_complete_row(&next).unwrap(),
+                    reverse
+                );
+                let prior = cache(&source, CACHE_CF8B5E0F);
+                let next_cache = cache(&expected, CACHE_CF8B5E0F);
+                assert_eq!(proof.functional_option_cache.is_some(), reverse);
+                let projected = proof.functional_option_cache.map_or(prior, |row| row.bytes);
+                assert_eq!(
+                    inflate_complete_row(&projected).unwrap(),
+                    inflate_complete_row(&next_cache).unwrap()
+                );
+                let rows = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = rows
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|r| names.contains(r.name.as_str()))
+                    .map(|r| {
+                        let m = meta(r);
+                        (m.key(), m)
+                    })
+                    .collect();
+                assert!(
+                    candidate(&SelectedSnapshot(&source), "synthetic", &rows, &active).unwrap(),
+                    "missing exact MSSQL option scope"
+                );
+                let bound = bind(&source, profile, &rows, &active)
+                    .unwrap_or_else(|err| panic!("MSSQL exact option scope: {err:#}"))
+                    .unwrap();
+                assert_eq!(
+                    inflate_complete_row(&bound.registry.bytes).unwrap(),
+                    inflate_complete_row(&next).unwrap()
+                );
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic existing option property/order".to_owned();
+                let facts = crate::portable::StructuralFacts::verified(
+                    &source,
+                    binding.clone(),
+                    BTreeSet::new(),
+                    crate::restructure::extensions::ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context =
+                    crate::portable::ChangeContext::verified(&source, binding, profile, false)
+                        .unwrap()
+                        .with_structural_facts(&source, facts)
+                        .unwrap();
+                let plan = crate::portable::plan_change(&source, &context, &stamp)
+                    .unwrap_or_else(|err| panic!("portable exact option scope: {err:#}"));
+                assert!(plan.created_tables().is_empty() && plan.output().staged.is_empty());
+                assert_eq!(plan.output().published_schema, source.published_schema);
+                assert_eq!(
+                    inflate_complete_row(&cache(plan.output(), REGISTRY)).unwrap(),
+                    inflate_complete_row(&next).unwrap()
+                );
+                assert_eq!(
+                    inflate_complete_row(&cache(plan.output(), CACHE_CF8B5E0F)).unwrap(),
+                    inflate_complete_row(&next_cache).unwrap()
                 );
             }
         }

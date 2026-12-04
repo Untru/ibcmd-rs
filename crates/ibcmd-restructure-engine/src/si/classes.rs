@@ -325,6 +325,82 @@ pub fn transition_root_leaves(
     transition_scoped_leaves(text, root, root, before, after, additions)
 }
 
+/// Move complete already-verified leaf records within one root family.
+/// Other class positions and all unaffected bytes remain unchanged.
+pub(crate) fn reorder_root_leaf_family(
+    text: &[u8],
+    root: &str,
+    before: &[RootMember],
+    after: &[RootMember],
+    family: &str,
+) -> Result<Vec<u8>> {
+    let main = parse(text)?;
+    ensure!(
+        order(&main)? == (0..main.classes.len()).collect::<Vec<_>>()
+            && root_members(&main, root)? == before,
+        "registry does not match ordered active root membership"
+    );
+    let identity = |members: &[RootMember]| -> BTreeMap<String, String> {
+        members
+            .iter()
+            .map(|m| (m.uuid.clone(), m.class.clone()))
+            .collect()
+    };
+    ensure!(
+        before.len() == after.len()
+            && identity(before) == identity(after)
+            && identity(after).len() == after.len(),
+        "root leaf permutation changes identity or class"
+    );
+    let mut edits = Vec::new();
+    for (old, new) in before.iter().zip(after) {
+        if old == new {
+            continue;
+        }
+        ensure!(
+            old.class == family && new.class == family,
+            "root leaf permutation moves an unrelated family"
+        );
+        let old_index = main
+            .index_of(&old.uuid)
+            .context("permuted old leaf absent")?;
+        let new_index = main
+            .index_of(&new.uuid)
+            .context("permuted next leaf absent")?;
+        ensure!(
+            main.subtree_end(old_index) == old_index + 1
+                && main.subtree_end(new_index) == new_index + 1,
+            "root leaf permutation includes a subtree"
+        );
+        let old_record = &main.records[old_index];
+        let new_record = &main.records[new_index];
+        edits.push((
+            old_record.start,
+            old_record.end,
+            &text[new_record.start..new_record.end],
+        ));
+    }
+    let mut result = Vec::new();
+    let mut cursor = 0;
+    for (start, end, replacement) in edits {
+        ensure!(
+            start >= cursor,
+            "root leaf permutation has overlapping records"
+        );
+        result.extend_from_slice(&text[cursor..start]);
+        result.extend_from_slice(replacement);
+        cursor = end;
+    }
+    result.extend_from_slice(&text[cursor..]);
+    let verified = parse(&result)?;
+    ensure!(
+        order(&verified)? == (0..verified.classes.len()).collect::<Vec<_>>()
+            && root_members(&verified, root)? == after,
+        "root leaf permutation did not round-trip"
+    );
+    Ok(result)
+}
+
 /// Edit the leaf membership of a retained non-root owner. The caller binds
 /// the complete direct children (including unchanged nonleaf siblings) to
 /// the source descriptor graph and independently validates every removed

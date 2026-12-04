@@ -31,12 +31,23 @@ fn location(tree: &Brace) -> Result<&Brace> {
         .context("FunctionalOption descriptor lacks its measured Location slot")
 }
 
+fn privileged(tree: &Brace) -> Result<&Brace> {
+    let value = tree
+        .at(DescriptorLayout::PRIVILEGED_PATH)
+        .context("FunctionalOption descriptor lacks its measured PrivilegedGetMode slot")?;
+    ensure!(
+        matches!(value.as_atom(), Some("0" | "1")),
+        "invalid FunctionalOption PrivilegedGetMode"
+    );
+    Ok(value)
+}
+
 /// Routing only; the exact store and descriptor proofs remain mandatory.
 pub fn functional_option_transition_changes(before: &[u8], after: &[u8]) -> Result<(bool, bool)> {
     let prior = parse_row_strict(before)?;
     let next = parse_row_strict(after)?;
     Ok((
-        content(&prior)? != content(&next)?,
+        content(&prior)? != content(&next)? || privileged(&prior)? != privileged(&next)?,
         location(&prior)? != location(&next)?,
     ))
 }
@@ -44,10 +55,13 @@ pub fn functional_option_transition_changes(before: &[u8], after: &[u8]) -> Resu
 pub(super) fn require_retained_fields_only(before: &Brace, after: &Brace) -> Result<bool> {
     let next_content = content(after)?;
     let next_location = location(after)?;
+    let next_privileged = privileged(after)?;
     let location_changed = location(before)? != next_location;
     ensure!(
-        content(before)? != next_content || location_changed,
-        "FunctionalOption Content or Location did not change"
+        content(before)? != next_content
+            || location_changed
+            || privileged(before)? != next_privileged,
+        "FunctionalOption Content, Location or PrivilegedGetMode did not change"
     );
     let mut projected = before.clone();
     let payload = projected
@@ -61,9 +75,13 @@ pub(super) fn require_retained_fields_only(before: &Brace, after: &Brace) -> Res
     *payload
         .get_mut(DescriptorLayout::LOCATION_SLOT)
         .context("FunctionalOption Location path is incomplete")? = next_location.clone();
+    *payload
+        .get_mut(DescriptorLayout::PRIVILEGED_SLOT)
+        .context("FunctionalOption PrivilegedGetMode path is incomplete")? =
+        next_privileged.clone();
     ensure!(
         &projected == after,
-        "FunctionalOption also changes a non-Content/Location field"
+        "FunctionalOption also changes an unproved property"
     );
     Ok(location_changed)
 }

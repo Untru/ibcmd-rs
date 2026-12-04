@@ -8,15 +8,17 @@
 
 /// Stored FunctionalOption descriptor envelope from the shared XML writer
 /// and reader: `{1,{2,<header>,<Location>,<Content>,<PrivilegedGetMode>},0}`.
-/// Keep Content-only replacement separate from other metadata properties.
+/// Keep the measured optional visibility properties separate from other metadata.
 pub struct DescriptorLayout;
 
 impl DescriptorLayout {
     pub const PAYLOAD_SLOT: usize = 1;
     pub const LOCATION_SLOT: usize = 2;
     pub const CONTENT_SLOT: usize = 3;
+    pub const PRIVILEGED_SLOT: usize = 4;
     pub const LOCATION_PATH: &'static [usize] = &[Self::PAYLOAD_SLOT, Self::LOCATION_SLOT];
     pub const CONTENT_PATH: &'static [usize] = &[Self::PAYLOAD_SLOT, Self::CONTENT_SLOT];
+    pub const PRIVILEGED_PATH: &'static [usize] = &[Self::PAYLOAD_SLOT, Self::PRIVILEGED_SLOT];
 }
 
 const VISIBLE: &[&str] = &[

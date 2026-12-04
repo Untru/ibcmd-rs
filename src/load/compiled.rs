@@ -249,6 +249,16 @@ fn compile_edit_with_policy(
     let base_root = root_key
         .as_ref()
         .and_then(|key| base_rows.get(key).cloned());
+    // An edited root can permute a whole existing FunctionalOption family
+    // with no added or removed descriptor. Preserve that authored order
+    // rather than carrying the base's stale order through a header patch.
+    let root_children_changed = root_children_changed
+        || (diff.changed.iter().any(|path| path == "Configuration.xml")
+            && base_root
+                .as_ref()
+                .map(|root| functional_option_order_changed(edited, root))
+                .transpose()?
+                .unwrap_or(false));
     let base_version = base_rows
         .get(ibcmd_restructure::service_cache::configuration_rows::VERSION)
         .cloned();
@@ -316,7 +326,7 @@ fn compile_edit_with_policy(
             dropped.insert(key.clone());
         }
     }
-    // Objects came or went at the top: the root row's family lists follow
+    // Objects came, went, or were reordered at the top: the root row's family lists follow
     // the tree's <ChildObjects> (a patch of the row keeps the base's lists).
     if root_children_changed {
         let key = root_key.context("the base export does not name the configuration's entry")?;
@@ -691,32 +701,76 @@ fn rebuilt_image(
 /// The root's child objects in the tree: family kind -> the objects' uuids
 /// in `<ChildObjects>` order, read from their own XML files.
 fn tree_root_children(edited: &Path) -> Result<BTreeMap<String, Vec<String>>> {
-    let xml = fs::read_to_string(edited.join("Configuration.xml"))
-        .context("failed to read Configuration.xml")?;
-    let section = xml
-        .split_once("<ChildObjects>")
-        .and_then(|(_, rest)| rest.split_once("</ChildObjects>"))
-        .map_or("", |(inner, _)| inner);
+    let xml =
+        fs::read(edited.join("Configuration.xml")).context("failed to read Configuration.xml")?;
+    let doc = crate::metadata_model::xml::MetadataXml::parse(&xml)?;
+    let root = doc.object()?;
+    let entries = root
+        .child("ChildObjects")
+        .map_or(&[][..], |section| section.children.as_slice());
     let mut children = BTreeMap::<String, Vec<String>>::new();
-    for line in section.lines() {
-        let line = line.trim();
-        let Some((kind, rest)) = line.strip_prefix('<').and_then(|rest| rest.split_once('>'))
-        else {
-            continue;
-        };
-        let Some(name) = rest.strip_suffix(&format!("</{kind}>")) else {
-            continue;
-        };
-        let Some(folder) = crate::mssql_dump::root_family_folder(kind) else {
-            anyhow::bail!("Configuration.xml names a child kind `{kind}` no family holds");
-        };
-        let path = edited.join(folder).join(format!("{name}.xml"));
-        let bytes =
-            fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
-        let uuid = crate::module_blob::parse_simple_metadata_xml_properties(&bytes)?.uuid;
-        children.entry(kind.to_owned()).or_default().push(uuid);
+    let mut identities = BTreeSet::new();
+    for child in entries {
+        let uuid = tree_child_identity(edited, child)?;
+        anyhow::ensure!(
+            identities.insert(uuid.clone()),
+            "Configuration.xml duplicates a child identity"
+        );
+        children.entry(child.name.clone()).or_default().push(uuid);
     }
     Ok(children)
+}
+
+fn tree_child_identity(
+    edited: &Path,
+    child: &crate::metadata_model::xml::Element,
+) -> Result<String> {
+    let kind = &child.name;
+    let name = child.text.trim();
+    anyhow::ensure!(
+        child.children.is_empty()
+            && !name.is_empty()
+            && !name.contains(['/', '\\', ':'])
+            && name != "."
+            && name != "..",
+        "invalid Configuration child declaration"
+    );
+    let folder = crate::mssql_dump::root_family_folder(kind).with_context(|| {
+        format!("Configuration.xml names a child kind `{kind}` no family holds")
+    })?;
+    let path = edited.join(folder).join(format!("{name}.xml"));
+    let bytes = fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let properties = crate::module_blob::parse_simple_metadata_xml_properties(&bytes)?;
+    anyhow::ensure!(
+        properties.kind == *kind && properties.name == name,
+        "Configuration child does not match its declared source identity"
+    );
+    Ok(properties.uuid)
+}
+
+fn functional_option_order_changed(edited: &Path, base: &[u8]) -> Result<bool> {
+    use ibcmd_restructure::service_cache::FUNCTIONAL_OPTION_KIND;
+    let tree = ibcmd_restructure::brace::parse_row_strict(&inflate_raw(base)?)?;
+    let prior = crate::metadata_model::root::export::configuration_service_facts(&tree)?
+        .children
+        .into_iter()
+        .find_map(|(kind, ids)| (kind == FUNCTIONAL_OPTION_KIND).then_some(ids))
+        .unwrap_or_default();
+    if prior.len() < 2 {
+        return Ok(false);
+    }
+    let xml = fs::read(edited.join("Configuration.xml"))?;
+    let doc = crate::metadata_model::xml::MetadataXml::parse(&xml)?;
+    let Some(section) = doc.object()?.child("ChildObjects") else {
+        return Ok(false);
+    };
+    let next = section
+        .children_named(FUNCTIONAL_OPTION_KIND)
+        .map(|child| tree_child_identity(edited, child))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(prior != next
+        && prior.len() == next.len()
+        && prior.iter().collect::<BTreeSet<_>>() == next.iter().collect::<BTreeSet<_>>())
 }
 
 /// The root row (`plain`, its text) with every family list

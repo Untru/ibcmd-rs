@@ -211,6 +211,8 @@ pub struct ExistingRootRegistryProjection {
     /// Exact published logical Boolean store definitions. Backend-held
     /// physical verification is mandatory before a plan may publish.
     pub functional_option_stores: Vec<ibcmd_restructure::schema::PhysicalTable>,
+    /// Exact same-family root permutation, with no changed membership.
+    pub functional_option_order_changed: bool,
     common_form_caches: Option<CommonFormCacheTransition>,
     functional_option_cache: Option<FunctionalOptionCacheTransition>,
 }
@@ -845,6 +847,28 @@ pub fn project_existing_root_registry_with_option_stores(
         .copied()
         .collect::<BTreeSet<_>>();
     let mut selected = added.union(&removed).copied().collect::<BTreeSet<_>>();
+    let option_class = before
+        .iter()
+        .find(|member| kind_of_class(&member.class) == Some(super::functional_options::KIND))
+        .map(|member| member.class.as_str());
+    let functional_option_order_changed = added.is_empty()
+        && removed.is_empty()
+        && before != after
+        && before.iter().zip(&after).all(|(old, new)| {
+            old == new
+                || (Some(old.class.as_str()) == option_class
+                    && Some(new.class.as_str()) == option_class)
+        });
+    let reordered = if functional_option_order_changed {
+        before
+            .iter()
+            .zip(&after)
+            .filter_map(|(old, new)| (old != new).then_some(old.uuid.as_str()))
+            .collect::<BTreeSet<_>>()
+    } else {
+        BTreeSet::new()
+    };
+    selected.extend(reordered.iter().copied());
     let old_stored = super::normalized("active root registry", input.before)?;
     let new_stored = super::normalized("effective root registry", input.effective)?;
     let old_versions = versions(&old_stored)?;
@@ -957,6 +981,29 @@ pub fn project_existing_root_registry_with_option_stores(
     }
     let registry = inflate_complete_row(input.registry)?;
     let main = si::parse(&registry)?;
+    for member in before
+        .iter()
+        .filter(|member| reordered.contains(member.uuid.as_str()))
+    {
+        let (leaf, _) = verify_leaf(&previous, &old_stored, &old_versions, member, &old_roles)?;
+        verify_leaf(&effective, &new_stored, &new_versions, member, &new_roles)?;
+        let index = main
+            .index_of(&member.uuid)
+            .context("reordered leaf missing from active registry")?;
+        let record = &main.records[index];
+        let expected = NewRecord {
+            uuid: member.uuid.clone(),
+            parent: previous.facts.uuid.clone(),
+            kind: record.kind,
+            name: leaf.name,
+            synonyms: leaf.synonyms,
+            flags: leaf.flags,
+        };
+        ensure!(
+            &registry[record.start..record.end] == expected.render(main.eol).as_bytes(),
+            "active reordered registry record differs from its verified descriptor"
+        );
+    }
     let mut removals = Vec::new();
     let mut option_locations = BTreeSet::new();
     let mut removed_options = BTreeSet::new();
@@ -1090,8 +1137,17 @@ pub fn project_existing_root_registry_with_option_stores(
             &verified_flag_changes,
         )?
     };
-    let result =
-        si::transition_root_leaves(&edited, &previous.facts.uuid, &before, &after, &additions)?;
+    let result = if functional_option_order_changed {
+        si::reorder_root_leaf_family(
+            &edited,
+            &previous.facts.uuid,
+            &before,
+            &after,
+            option_class.context("reordered FunctionalOption class absent")?,
+        )?
+    } else {
+        si::transition_root_leaves(&edited, &previous.facts.uuid, &before, &after, &additions)?
+    };
     let changed_forms = changes
         .iter()
         .chain(&removals)
@@ -1108,9 +1164,10 @@ pub fn project_existing_root_registry_with_option_stores(
             changed: changed_forms,
         })
     };
-    let functional_option_changed = modifications
-        .iter()
-        .any(|change| change.before.kind == super::functional_options::KIND)
+    let functional_option_changed = functional_option_order_changed
+        || modifications
+            .iter()
+            .any(|change| change.before.kind == super::functional_options::KIND)
         || !option_locations.is_empty();
     if !removed_options.is_empty() {
         for id in effective.descriptor_ids() {
@@ -1236,6 +1293,7 @@ pub fn project_existing_root_registry_with_option_stores(
         modified: modifications,
         scheduled_jobs,
         functional_option_stores,
+        functional_option_order_changed,
         dependency_free_property_ids,
         registration_free_node_ids: super::exchange_plans::registration_free_nodes(
             &previous,

@@ -700,17 +700,22 @@ fn functional_option_hints(source: &ConfigurationSnapshot) -> Result<(bool, bool
     let old = Rows::new(&source.active);
     let pending = Rows::new(&source.staged);
     let facts = super::help_props::configuration_facts(&old)?;
+    let mut content = false;
     if pending.contains(&facts.uuid) || pending.contains(rows::ROOT) {
         let next =
             super::help_props::configuration_facts(&old.overlay(&pending, &BTreeSet::new()))?;
-        let members = |facts: &ibcmd_metadata_model::metadata_model::root::export::ConfigurationServiceFacts| -> BTreeSet<String> {
+        let members = |facts: &ibcmd_metadata_model::metadata_model::root::export::ConfigurationServiceFacts| -> Vec<String> {
             facts.children.iter().filter(|(kind,_)| kind==FUNCTIONAL_OPTION_KIND).flat_map(|(_,ids)|ids.iter().cloned()).collect()
         };
-        if members(&facts) != members(&next) {
-            return Ok((true, true));
+        let previous = members(&facts);
+        let next = members(&next);
+        if previous != next {
+            if previous.iter().collect::<BTreeSet<_>>() != next.iter().collect::<BTreeSet<_>>() {
+                return Ok((true, true));
+            }
+            content = true;
         }
     }
-    let mut content = false;
     let mut stores = false;
     for identity in facts
         .children
@@ -880,7 +885,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
     let mut projected = BTreeMap::new();
     let mut role_change = proof.registry.default_roles.is_some();
     let mut resource_change = false;
-    let mut functional_option_change = false;
+    let mut functional_option_change = proof.registry.functional_option_order_changed;
     for (changes, op, rows) in [
         (&proof.registry.added, ObjectOp::Added, &mut expected_added),
         (
@@ -1028,6 +1033,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
         "optional root leaf lifecycle does not bind its complete physical delta or locked security scope"
     );
     let root_required = proof.registry.default_roles.is_some()
+        || proof.registry.functional_option_order_changed
         || !proof.registry.added.is_empty()
         || !proof.registry.removed.is_empty();
     let mut root_checked = false;
