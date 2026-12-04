@@ -355,8 +355,12 @@ fn attempt(
         if !job_created.is_empty() {
             catalog::reserve_types(transaction.connection(), &job_created, &[], true)?;
         }
-        let job_dropped = scheduled_jobs::dropped_names(plan.scheduled_job_transitions());
-        physical::require_recreation_proofs(&preserved, &job_dropped)?;
+        physical::require_job_recreation_proofs(&preserved, plan.scheduled_job_transitions())?;
+        scheduled_jobs::witness_dropped(
+            transaction.connection(),
+            plan.scheduled_job_transitions(),
+            &renderer,
+        )?;
     }
     let current = read(transaction.connection())?;
     ensure!(
@@ -623,9 +627,11 @@ fn recover_on(
         .as_ref()
         .map(|plan| plan.names())
         .unwrap_or_default();
-    let job_dropped = scheduled_jobs::dropped_names(&recovery.scheduled_jobs);
-    replaced.extend(job_dropped.iter().cloned());
     physical::require_recreation_proofs(&recovery.preserved, &replaced)?;
+    let job_dropped = scheduled_jobs::dropped_names(&recovery.scheduled_jobs);
+    let job_recreation =
+        physical::require_job_recreation_proofs(&recovery.preserved, &recovery.scheduled_jobs)?;
+    replaced.extend(job_dropped.iter().cloned());
     let seeded = physical::seed_names(&recovery.existing_initial_rows);
     let changed = replaced
         .iter()
@@ -754,9 +760,9 @@ fn recover_on(
             current.fingerprint()? == recovery.source.fingerprint()?,
             "PostgreSQL recovery did not restore exact preimages"
         );
-        physical::verify_restored(connection, &recovery.preserved, &replaced)?;
+        physical::verify_restored(connection, &recovery.preserved, &replaced, &job_recreation)?;
         if let Some(context) = &recovery.physical_context {
-            context.verify_restoration(connection, &replaced)?;
+            context.verify_restoration(connection, &replaced, &job_recreation)?;
         }
         Ok(())
     })

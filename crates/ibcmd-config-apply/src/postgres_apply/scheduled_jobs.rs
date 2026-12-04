@@ -140,6 +140,25 @@ pub(super) fn has_membership(transitions: &[jobs::Transition]) -> bool {
         .any(|transition| transition.table.created() || transition.table.dropped())
 }
 
+/// Before destructive publication, prove the exact live relation can be
+/// reconstructed by the same typed DDL used during recovery. Do not drop an
+/// unrepresented custom catalog property merely because rows are typed.
+pub(super) fn witness_dropped(
+    connection: &mut PgConnection,
+    transitions: &[jobs::Transition],
+    renderer: &Renderer,
+) -> Result<()> {
+    for transition in transitions
+        .iter()
+        .filter(|transition| transition.table.dropped())
+    {
+        let definition = &transition.table.definition;
+        let facts = super::shape::read(connection, definition)?;
+        super::shape::witness_created(connection, definition, &facts, renderer)?;
+    }
+    Ok(())
+}
+
 fn create(
     connection: &mut PgConnection,
     table: &jobs::Table,

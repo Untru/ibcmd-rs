@@ -120,3 +120,30 @@ fn only_owned_oid_regeneration_is_normalized_in_empty_restoration() -> Result<()
     assert!(before.recreated(&after).is_err());
     Ok(())
 }
+
+#[test]
+fn populated_job_restoration_requires_its_exact_row_count_and_complete_catalog() -> Result<()> {
+    let state = TableState {
+        name: "_scheduledjobs53".into(),
+        definition: definition(),
+        rows: 2,
+        digest: [0x81; 32],
+    };
+    // An ordinary structural recreation still cannot authorize populated data.
+    assert!(
+        require_recreation_proofs(
+            std::slice::from_ref(&state),
+            std::slice::from_ref(&state.name)
+        )
+        .is_err()
+    );
+    require_recreation_rows(&state, 2)?;
+    assert!(require_recreation_rows(&state, 1).is_err());
+    assert!(require_recreation_rows(&state, 3).is_err());
+    assert!(recreation_table(&[], &state.name).is_err());
+    assert!(recreation_table(&[state.clone(), state.clone()], &state.name).is_err());
+    let mut incomplete = state;
+    incomplete.definition.catalog_facts = None;
+    assert!(require_recreation_rows(&incomplete, 2).is_err());
+    Ok(())
+}

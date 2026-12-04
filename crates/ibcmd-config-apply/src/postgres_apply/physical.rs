@@ -565,18 +565,29 @@ pub(super) fn verify_untouched(
     Ok(())
 }
 
-/// Only the typed empty restore path may regenerate proven own index OIDs.
+/// Only a typed recreation path may regenerate proven own index OIDs. The
+/// ordinary structural path remains empty; a dropped job has its exact
+/// separately reconstructed old instance census.
 pub(super) fn verify_restored(
     connection: &mut PgConnection,
     expected: &[TableState],
     recreated: &[String],
+    job_recreation: &JobRecreationProof,
 ) -> Result<()> {
+    ensure!(
+        job_recreation
+            .rows
+            .keys()
+            .all(|name| recreated.contains(name)),
+        "restored ScheduledJob relation missing from recreation scope"
+    );
     for table in expected {
         let actual = state(connection, &table.name)?;
         let matches = if recreated.contains(&table.name) {
+            let rows = job_recreation.rows.get(&table.name).copied().unwrap_or(0);
             ensure!(
-                table.rows == 0 && actual.rows == 0,
-                "recreated recovery table contains application data"
+                table.rows == rows && actual.rows == rows,
+                "recreated recovery row census differs from the typed restoration"
             );
             table.definition.recreated(&actual.definition)?
         } else {
@@ -591,22 +602,66 @@ pub(super) fn verify_restored(
     Ok(())
 }
 
+fn recreation_table<'a>(expected: &'a [TableState], name: &str) -> Result<&'a TableState> {
+    let matches = expected
+        .iter()
+        .filter(|table| table.name == name)
+        .collect::<Vec<_>>();
+    ensure!(
+        matches.len() == 1,
+        "recovery original table proof missing or duplicated"
+    );
+    Ok(matches[0])
+}
+
+fn require_recreation_rows(table: &TableState, rows: u64) -> Result<()> {
+    ensure!(
+        table.rows == rows
+            && table.definition.index_types.is_some()
+            && table.definition.catalog_facts.is_some(),
+        "PostgreSQL restoration lacks exact rows or complete original catalog proof"
+    );
+    Ok(())
+}
+
 pub(super) fn require_recreation_proofs(expected: &[TableState], names: &[String]) -> Result<()> {
     for name in names {
-        let matches = expected
-            .iter()
-            .filter(|t| t.name == *name)
-            .collect::<Vec<_>>();
-        ensure!(matches.len() == 1, "recovery original table proof missing");
-        let table = matches[0];
-        ensure!(
-            table.rows == 0
-                && table.definition.index_types.is_some()
-                && table.definition.catalog_facts.is_some(),
-            "empty PostgreSQL restoration lacks complete original catalog proof"
-        );
+        require_recreation_rows(recreation_table(expected, name)?, 0)?;
     }
     Ok(())
+}
+
+/// Populated recreation is permitted exclusively for a verified whole-job
+/// removal. The count comes from the typed old instance values, never a
+/// requested relation name or an untyped artifact row count.
+pub(super) struct JobRecreationProof {
+    rows: BTreeMap<String, u64>,
+}
+
+pub(super) fn require_job_recreation_proofs(
+    expected: &[TableState],
+    transitions: &[crate::portable::scheduled_jobs::Transition],
+) -> Result<JobRecreationProof> {
+    let mut rows = BTreeMap::new();
+    for transition in transitions
+        .iter()
+        .filter(|transition| transition.table.dropped())
+    {
+        let name = transition.table.definition.name.to_ascii_lowercase();
+        ensure!(
+            transition.after.is_empty()
+                && transition.seed.is_none()
+                && transition.removed.is_none(),
+            "whole ScheduledJob definition drop has a mixed instance transition"
+        );
+        let count = u64::try_from(transition.before.len())?;
+        require_recreation_rows(recreation_table(expected, &name)?, count)?;
+        ensure!(
+            rows.insert(name, count).is_none(),
+            "duplicate ScheduledJob recreation owner"
+        );
+    }
+    Ok(JobRecreationProof { rows })
 }
 
 pub(super) fn verify_created(

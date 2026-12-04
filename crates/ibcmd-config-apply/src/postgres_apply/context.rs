@@ -196,6 +196,7 @@ impl PhysicalContext {
         &self,
         connection: &mut PgConnection,
         recreated: &[String],
+        job_recreation: &physical::JobRecreationProof,
     ) -> Result<()> {
         self.verify_transition(connection, &[], recreated)?;
         let restored = self
@@ -204,7 +205,7 @@ impl PhysicalContext {
             .filter(|table| recreated.contains(&table.name))
             .cloned()
             .collect::<Vec<_>>();
-        physical::verify_restored(connection, &restored, recreated)
+        physical::verify_restored(connection, &restored, recreated, job_recreation)
     }
 
     pub(super) fn verify_finalization(
