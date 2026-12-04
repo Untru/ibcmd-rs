@@ -175,9 +175,18 @@ pub fn plan_change(
         let expected = form.proof.registration_free_node_ids.as_ref();
         if form.proof.retained_body_only() && expected.is_some_and(BTreeSet::is_empty) {
             !context.registration_work
+                && super::registrationless_node_scope(
+                    source,
+                    expected,
+                    context.node_relations.as_ref(),
+                )?
         } else {
             context.configuration_registration_absent == Some(true)
-                && super::registrationless_node_scope(source, expected)?
+                && super::registrationless_node_scope(
+                    source,
+                    expected,
+                    context.node_relations.as_ref(),
+                )?
         }
     } else if let Some(template) = &owned_templates {
         context.configuration_registration_absent == Some(true)

@@ -734,6 +734,7 @@ fn bind_with_node_relations(
         crate::portable::registrationless_node_scope(
             source,
             stage.proof.registration_free_node_ids.as_ref(),
+            node_relations,
         )?
     } else if let Some(stage) = &owned {
         // plan() and the transactional guard independently establish
@@ -857,6 +858,9 @@ fn bind_with_node_relations(
             append_registration_absence_guard(&mut guard);
         } else {
             append_empty_scope_guard(&mut guard);
+        }
+        if let Some(census) = node_relations {
+            append_node_relation_guard(&mut guard, census)?;
         }
         return Ok(Some(BoundRegistryEdit {
             descriptors,
@@ -3402,7 +3406,8 @@ mod tests {
                 let context = context
                     .with_structural_facts(&source, facts)
                     .unwrap()
-                    .with_configuration_registration_absent(true);
+                    .with_configuration_registration_absent(true)
+                    .with_node_relations(NodeRelationCensus::from_fixture_schema(&source).unwrap());
                 let applied = plan_change(&source, &context, &stamp)
                     .unwrap_or_else(|err| panic!("{profile:?}/{from}->{to} portable {err:#}"));
                 assert!(applied.output().staged.is_empty() && applied.created_tables().is_empty());
