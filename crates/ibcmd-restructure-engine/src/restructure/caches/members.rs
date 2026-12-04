@@ -101,7 +101,7 @@ impl Members {
             let members = list.get(2..).unwrap_or(&[]);
             if class == attributes_class {
                 for item in members {
-                    let mut attribute = member(item)?;
+                    let mut attribute = attribute_member(item)?;
                     if kind != "Catalog" {
                         attribute.usage = None;
                     }
@@ -168,7 +168,7 @@ fn header(node: &Brace) -> Result<(String, String, Pairs)> {
 }
 
 /// An attribute item `{<record>,0}`, `record = {<v>,<body>,...}` (catalogs: `{v,body,Indexing,Use,...}`).
-fn member(item: &Brace) -> Result<Member> {
+pub fn attribute_member(item: &Brace) -> Result<Member> {
     let record = item
         .as_list()
         .and_then(|item| item.first())
@@ -233,7 +233,7 @@ fn section(item: &Brace) -> Result<SectionMember> {
     for list in collections {
         for attribute in list.get(2..).unwrap_or(&[]) {
             let mut attribute =
-                member(attribute).with_context(|| format!("tabular section {name}"))?;
+                attribute_member(attribute).with_context(|| format!("tabular section {name}"))?;
             attribute.usage = None;
             attributes.push(attribute);
         }

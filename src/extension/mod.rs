@@ -15,6 +15,7 @@ pub mod adopted;
 pub use ibcmd_dump_readers::extension::{adoption, predefined};
 pub mod root;
 
+pub(crate) mod borrowed_fields;
 pub(crate) mod build;
 
 use std::path::Path;

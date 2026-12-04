@@ -37,3 +37,19 @@ Extension import SHALL support changes to the text of existing localized entries
 - **GIVEN** a changed description with malformed XML, unexpected storage, changed language membership, or a different old value from the active source
 - **WHEN** the caller attempts to stage the extension
 - **THEN** the import rejects the proposal before modifying the stage.
+
+### Requirement: Compile newly borrowed fields in an existing adopted object
+
+The extension compiler SHALL preserve the stored parent and retained members when a supported collection gains a borrowed field. The field's descriptor SHALL carry its extension identity, base identity and recorded type. Compilation SHALL remain a proposal until round-trip and deployment safety checks succeed.
+
+#### Scenario: A document adopts an existing field from its base
+
+- **GIVEN** a supported descriptor and an incoming document that adds a borrowed attribute with a declared base identity
+- **WHEN** the compiler builds the proposed extension image
+- **THEN** it adds the encoded field in source order and preserves the other stored collections.
+
+#### Scenario: The input removes a member or adds an unmodeled field
+
+- **GIVEN** an adopted object with a removed member or an unsupported addition
+- **WHEN** the caller attempts to stage the extension
+- **THEN** the compiler rejects the proposal before writing any stage rows.

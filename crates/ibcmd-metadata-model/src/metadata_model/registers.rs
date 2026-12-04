@@ -83,7 +83,7 @@ const NUMBER_PERIODICITY: &[(&str, i64)] = &[
 // Collection class ids, in the order the rows keep them (sorted).
 const TEMPLATES: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
 
-const IR_RESOURCES: &str = "13134202-f60b-11d5-a3c7-0050bae0a776";
+pub const IR_RESOURCES: &str = "13134202-f60b-11d5-a3c7-0050bae0a776";
 const IR_DIMENSIONS: &str = "13134203-f60b-11d5-a3c7-0050bae0a776";
 const IR_FORMS: &str = "13134204-f60b-11d5-a3c7-0050bae0a776";
 const IR_ATTRIBUTES: &str = "a2207540-1400-11d6-a3c7-0050bae0a776";

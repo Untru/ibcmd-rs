@@ -10,6 +10,7 @@
 //! it has not got is compiled against no base row and fails, naming it.
 
 use super::*;
+use crate::extension::borrowed_fields::BorrowedFields;
 
 /// The name the prefetched rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
@@ -86,7 +87,8 @@ pub fn compile_source_rows_offline(
         .iter()
         .map(|path| path.replace('\\', "/"))
         .collect::<std::collections::HashSet<_>>();
-    let in_base = |xml: &PathBuf| -> Result<bool> {
+    let mut borrowed_fields = std::collections::HashMap::new();
+    let mut in_base = |xml: &PathBuf| -> Result<bool> {
         if fresh.contains(&relative(xml)) {
             return Ok(false);
         }
@@ -116,14 +118,23 @@ pub fn compile_source_rows_offline(
         };
         // The root's child lists are the caller's (`cf load` rewrites its
         // families); its row is always patched.
-        if properties.kind == "Configuration" || same_children(&bytes, row) {
+        if properties.kind == "Configuration" {
             return Ok(true);
         }
-        // A patch of the base row keeps its children (attributes, tabular
-        // sections, ...): an object whose children came or went is compiled
-        // base-free -- which an adopted object's XML, holding only what the
-        // extension controls, cannot be.
+        let before_children = child_identities(row.as_bytes(), "{1,0,");
+        let after_children = child_identities(&bytes, "uuid=\"");
+        if before_children == after_children {
+            return Ok(true);
+        }
+        // An adopted descriptor carries native controls that source can omit.
+        // Keep its stored row and encode only a proven borrowed-field addition.
         if adopted && properties.kind != "Form" {
+            if let Some(fields) =
+                BorrowedFields::identify(metadata.object()?, &before_children, &after_children)?
+            {
+                borrowed_fields.insert(properties.uuid, (fields, bytes));
+                return Ok(true);
+            }
             bail!(
                 "{}: children added to or removed from an adopted object are not loaded yet",
                 relative(xml)
@@ -183,10 +194,36 @@ pub fn compile_source_rows_offline(
             Ok((id, xml))
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
+    let borrowed_context = if !borrowed_fields.is_empty() {
+        let root_xml = fs::read(source_root.join("Configuration.xml"))?;
+        let root = crate::metadata_model::xml::MetadataXml::parse(&root_xml)?;
+        Some(crate::metadata_model::DescriptorContext::new(
+            source_root,
+            root.version()
+                .context("configuration has no source dialect")?,
+        )?)
+    } else {
+        None
+    };
     let mut rows = Vec::new();
     for object in &metadata_objects {
-        let descriptor =
+        let patched =
             patch_child_headers(child_xmls.get(&object.object_id), &object.metadata_blob)?;
+        let descriptor = if let Some((fields, xml)) = borrowed_fields.get(&object.object_id) {
+            let context = borrowed_context
+                .as_ref()
+                .context("borrowed fields have no source context")?;
+            fields
+                .compile(&object.kind, &object.xml, xml, context, &patched)
+                .with_context(|| {
+                    format!(
+                        "failed to merge borrowed fields in {}",
+                        relative(&object.xml)
+                    )
+                })?
+        } else {
+            patched
+        };
         rows.push((object.object_id.clone(), descriptor));
         for body in &object.body_rows {
             rows.push((body.body_id.clone(), body.blob.clone()));
@@ -231,22 +268,14 @@ pub fn compile_source_rows_offline(
     Ok(CompiledContainerRows { rows, versions })
 }
 
-/// The object XML's own and child uuids (`uuid="..."`) are the headers
-/// (`{1,0,<uuid>}`) of its base row, no more and no fewer.
-fn same_children(xml: &[u8], row: &str) -> bool {
-    let xml = String::from_utf8_lossy(xml);
-    let in_xml = xml
-        .match_indices("uuid=\"")
-        .filter_map(|(at, marker)| xml.get(at + marker.len()..at + marker.len() + 36))
-        .map(str::to_ascii_lowercase)
-        .collect::<std::collections::BTreeSet<_>>();
-    let in_row = row
-        .match_indices("{1,0,")
-        .filter_map(|(at, marker)| row.get(at + marker.len()..at + marker.len() + 36))
+/// The object and child identities in source attributes or native headers.
+fn child_identities(bytes: &[u8], marker: &str) -> std::collections::BTreeSet<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.match_indices(marker)
+        .filter_map(|(at, marker)| text.get(at + marker.len()..at + marker.len() + 36))
         .filter(|uuid| uuid::Uuid::parse_str(uuid).is_ok())
         .map(str::to_ascii_lowercase)
-        .collect::<std::collections::BTreeSet<_>>();
-    in_xml == in_row
+        .collect()
 }
 
 /// The staging patch preserves child collections, including their headers.
@@ -320,6 +349,94 @@ fn patch_child_headers(
 #[cfg(test)]
 mod child_header_tests {
     use super::*;
+
+    #[test]
+    fn adds_an_adopted_field_to_an_existing_adopted_document() -> Result<()> {
+        const CHILD: &str = "IBCMD_RS_ADOPTED_DOCUMENT_FIELD_TEST";
+        const CASE: &str = "mssql::offline_compile::child_header_tests::adds_an_adopted_field_to_an_existing_adopted_document";
+        const DOCUMENT: &str = include_str!(
+            "../../tests/fixtures/external/adopted/document_children/Documents/Документ.xml"
+        );
+        const ARCHIVE: &[u8] =
+            include_bytes!("../../tests/fixtures/external/adopted/document_children/input.cfe");
+        const DOCUMENT_ID: &str = "e1000000-0000-4000-8000-000000000001";
+        const FIELD_ID: &str = "e1000000-0000-4000-8000-000000000005";
+        const BASE_FIELD: &str = "b1000000-0000-4000-8000-000000000005";
+
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", CASE, "--nocapture"])
+                .env(CHILD, "1")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{stderr}"
+            );
+            return Ok(());
+        }
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root =
+            Scratch(std::env::temp_dir().join(format!("adopted-field-{}", uuid::Uuid::new_v4())));
+        fs::create_dir_all(root.0.join("Documents"))?;
+        fs::write(
+            root.0.join("Configuration.xml"),
+            include_bytes!(
+                "../../tests/fixtures/native-evidence/extension-empty/native-8.3.27/Configuration.xml"
+            ),
+        )?;
+        let field = format!(
+            r#"<Attribute uuid="{FIELD_ID}"><InternalInfo/><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>CheckedFlag</Name><Comment/><ExtendedConfigurationObject>{BASE_FIELD}</ExtendedConfigurationObject><Type><v8:Type>xs:boolean</v8:Type></Type></Properties></Attribute>"#
+        );
+        let document = DOCUMENT.replacen("<ChildObjects>", &format!("<ChildObjects>{field}"), 1);
+        fs::write(root.0.join("Documents/Документ.xml"), document)?;
+        let archive = ibcmd_cf::archive::decode_archive_uniform(
+            std::io::Cursor::new(ARCHIVE),
+            ibcmd_core::limits::ResourceLimits::for_input_bytes(ARCHIVE.len() as u64),
+            ibcmd_core::artifact::StorageProfileId::parse("mssql-extension-8.3.27")?,
+            ibcmd_core::storage::StorageProvenance::new("generated adopted document baseline")?,
+            ibcmd_cf::payload::PayloadEncoding::RawDeflate,
+        )?;
+        let baseline = archive
+            .image()
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.logical_key().as_str().to_owned(),
+                    entry.packed_payload().to_vec(),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let before = crate::module_blob::inflate_raw(&baseline[DOCUMENT_ID])?;
+        let result =
+            compile_source_rows_offline(&root.0, baseline, &["Documents/Документ".into()], &[])?;
+        let row = result
+            .rows
+            .iter()
+            .find(|(key, _)| key == DOCUMENT_ID)
+            .context("document was not compiled")?;
+        let text = String::from_utf8(crate::module_blob::inflate_raw(&row.1)?)?;
+        assert!(text.contains(FIELD_ID) && text.contains(BASE_FIELD));
+        assert!(text.contains("e1000000-0000-4000-8000-000000000002"));
+        assert!(text.contains("e1000000-0000-4000-8000-000000000004"));
+        let parse = crate::metadata_model::brace::parse_row;
+        let row = parse(text.as_bytes())?;
+        let before = parse(&before)?;
+        let attributes =
+            crate::restructure::caches::members::Members::parse("Document", &row)?.attributes;
+        assert_eq!(attributes[0].uuid, FIELD_ID);
+        assert_eq!(attributes[0].name, "CheckedFlag");
+        assert_eq!(row.at(&[1]), before.at(&[1]));
+        Ok(())
+    }
 
     #[test]
     fn edited_child_comment_preserves_unexported_header_fields() {
