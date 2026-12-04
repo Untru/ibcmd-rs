@@ -172,6 +172,7 @@ const SAFE_BY_KIND: &[(&str, &[&str])] = &[
         "Constant",
         &[
             "UseStandardCommands",
+            "ToolTip",
             "ExtendedEdit",
             "FillChecking",
             "MarkNegatives",
@@ -185,6 +186,8 @@ const SAFE_BY_KIND: &[(&str, &[&str])] = &[
         "InformationRegister",
         &[
             "UseStandardCommands",
+            "RecordPresentation",
+            "ExtendedRecordPresentation",
             "UpdateDataHistoryImmediatelyAfterWrite",
             "ExecuteAfterWriteDataHistoryVersionProcessing",
         ],
@@ -229,6 +232,8 @@ const SAFE_ATTRIBUTE_PROPERTIES: &[&str] = &[
     "Synonym",
     "Comment",
     "ToolTip",
+    "Format",
+    "EditFormat",
     "FillChecking",
     "QuickChoice",
     "ChoiceHistoryOnInput",
@@ -763,6 +768,52 @@ mod tests {
                 Class::Data,
                 "{tag}"
             );
+        }
+    }
+
+    #[test]
+    fn formatting_and_localized_labels_do_not_change_storage() {
+        for (kind, property) in [
+            ("Constant", "ToolTip"),
+            ("InformationRegister", "RecordPresentation"),
+            ("InformationRegister", "ExtendedRecordPresentation"),
+        ] {
+            assert_eq!(
+                class(kind, &["Properties", property, "item"], ChangeOp::Removed),
+                Class::Safe,
+                "{kind}.{property}"
+            );
+        }
+        for (kind, prefix) in [
+            (
+                "InformationRegister",
+                &["ChildObjects", "Dimension", "Properties"][..],
+            ),
+            (
+                "Document",
+                &["Properties", "StandardAttributes", "StandardAttribute"][..],
+            ),
+            (
+                "Document",
+                &[
+                    "ChildObjects",
+                    "TabularSection",
+                    "ChildObjects",
+                    "Attribute",
+                    "Properties",
+                ][..],
+            ),
+        ] {
+            for property in ["Format", "EditFormat"] {
+                let path = [prefix, &[property, "item"]].concat();
+                assert_eq!(
+                    class(kind, &path, ChangeOp::Removed),
+                    Class::Safe,
+                    "{path:?}"
+                );
+            }
+            let path = [prefix, &["Type"]].concat();
+            assert_eq!(class(kind, &path, modified()), Class::Structure, "{path:?}");
         }
     }
 }
