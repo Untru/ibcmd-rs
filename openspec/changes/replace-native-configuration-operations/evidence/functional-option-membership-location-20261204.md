@@ -80,5 +80,23 @@ reuses the existing exact candidate/hash and owned SQL custody guards. Dry-run
 binds four backend/profile cases (one DB per case; no frozen application
 base, no native executable). Generator preflight produced five files and
 25,480 bytes of baseline XML on 27 and 26,446 bytes on 1529; the option
-descriptor adds 1,279/1,334 bytes respectively. Live SQL evidence remains
-pending.
+descriptor adds 1,279/1,334 bytes respectively.
+
+## Sealed actual SQL matrix
+
+The exact integration commit `baf5456f424b794d3b8efadbfc28864b6447a1a2`,
+clean build and SHA-256
+`76c46c8c8c02a56c3a4a8972bedc8b3a8016c9c1a99982f01d78a1252eec0b62`,
+passed all four compact own-only cases (MSSQL and PostgreSQL on both
+profiles). Each own-created database performed baseline import/apply/export,
+first FunctionalOption addition, simultaneous Location + Content migration
+to the retained register, last-option removal and no-stage repeat, with
+exact source readbacks, complete held physical catalog, application rows,
+DBNames, complete inverse cache and registry preservation/projection. Exact
+custody checks verified all four disposable databases were dropped and absent.
+No platform invoked. Immutable complete manifest
+`own-functional-option-stores-sql-90d3b6b1f68847dea8a6bfe55b54f2d7`,
+SHA-256 `62e0ec14e50fbb27cc71cae53741030595bfc49074b2e3651c956792c100f1ef`.
+The SQL application rows are the own-initialized empty/register and default
+Constant state; the permanent File test independently proves preservation of
+the populated Boolean stores. No new native same-stage SQL parity is claimed.
