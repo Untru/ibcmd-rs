@@ -10,7 +10,7 @@
 //! it has not got is compiled against no base row and fails, naming it.
 
 use super::*;
-use crate::extension::borrowed_fields::BorrowedFields;
+use crate::extension::borrowed_members::BorrowedMembers;
 
 /// The name the prefetched rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
@@ -87,7 +87,7 @@ pub fn compile_source_rows_offline(
         .iter()
         .map(|path| path.replace('\\', "/"))
         .collect::<std::collections::HashSet<_>>();
-    let mut borrowed_fields = std::collections::HashMap::new();
+    let mut borrowed_members = std::collections::HashMap::new();
     let mut in_base = |xml: &PathBuf| -> Result<bool> {
         if fresh.contains(&relative(xml)) {
             return Ok(false);
@@ -127,12 +127,12 @@ pub fn compile_source_rows_offline(
             return Ok(true);
         }
         // An adopted descriptor carries native controls that source can omit.
-        // Keep its stored row and encode only a proven borrowed-field addition.
+        // Keep its stored row and encode only a supported borrowed member addition.
         if adopted && properties.kind != "Form" {
             if let Some(fields) =
-                BorrowedFields::identify(metadata.object()?, &before_children, &after_children)?
+                BorrowedMembers::identify(metadata.object()?, &before_children, &after_children)?
             {
-                borrowed_fields.insert(properties.uuid, (fields, bytes));
+                borrowed_members.insert(properties.uuid, (fields, bytes));
                 return Ok(true);
             }
             bail!(
@@ -194,7 +194,7 @@ pub fn compile_source_rows_offline(
             Ok((id, xml))
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
-    let borrowed_context = if !borrowed_fields.is_empty() {
+    let borrowed_context = if !borrowed_members.is_empty() {
         let root_xml = fs::read(source_root.join("Configuration.xml"))?;
         let root = crate::metadata_model::xml::MetadataXml::parse(&root_xml)?;
         Some(crate::metadata_model::DescriptorContext::new(
@@ -209,15 +209,15 @@ pub fn compile_source_rows_offline(
     for object in &metadata_objects {
         let patched =
             patch_child_headers(child_xmls.get(&object.object_id), &object.metadata_blob)?;
-        let descriptor = if let Some((fields, xml)) = borrowed_fields.get(&object.object_id) {
+        let descriptor = if let Some((members, xml)) = borrowed_members.get(&object.object_id) {
             let context = borrowed_context
                 .as_ref()
-                .context("borrowed fields have no source context")?;
-            fields
+                .context("borrowed members have no source context")?;
+            members
                 .compile(&object.kind, &object.xml, xml, context, &patched)
                 .with_context(|| {
                     format!(
-                        "failed to merge borrowed fields in {}",
+                        "failed to merge borrowed members in {}",
                         relative(&object.xml)
                     )
                 })?

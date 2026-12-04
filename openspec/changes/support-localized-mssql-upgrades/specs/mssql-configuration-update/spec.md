@@ -38,9 +38,9 @@ Extension import SHALL support changes to the text of existing localized entries
 - **WHEN** the caller attempts to stage the extension
 - **THEN** the import rejects the proposal before modifying the stage.
 
-### Requirement: Compile newly borrowed fields in an existing adopted object
+### Requirement: Compile newly borrowed members in an existing adopted object
 
-The extension compiler SHALL preserve the stored parent and retained members when a supported collection gains a borrowed field. The field's descriptor SHALL carry its extension identity, base identity and recorded type. Compilation SHALL remain a proposal until round-trip and deployment safety checks succeed.
+The extension compiler SHALL preserve the stored parent and retained members when a supported collection gains a borrowed member. The member's descriptor SHALL carry its extension identity and base identity. A borrowed field SHALL retain its recorded type. Compilation SHALL remain a proposal until round-trip and deployment safety checks succeed.
 
 #### Scenario: A document adopts an existing field from its base
 
@@ -53,3 +53,9 @@ The extension compiler SHALL preserve the stored parent and retained members whe
 - **GIVEN** an adopted object with a removed member or an unsupported addition
 - **WHEN** the caller attempts to stage the extension
 - **THEN** the compiler rejects the proposal before writing any stage rows.
+
+#### Scenario: An enumeration adopts a value from its base
+
+- **GIVEN** an adopted enumeration that retains all existing values in their original order and adds a value with a declared base identity
+- **WHEN** the compiler builds the proposed extension image
+- **THEN** it preserves the existing value records and places the new adopted value in source order.

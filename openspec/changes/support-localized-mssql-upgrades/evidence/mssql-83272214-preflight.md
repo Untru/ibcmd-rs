@@ -22,6 +22,10 @@ The full localization dry run with this comparison passed the root check and rea
 
 A clean-room addition to the retained adopted-document fixture reproduced this refusal. With the fix, the existing compiler emits the new borrowed field, and the merge keeps the parent record, existing members, and other collections. The test verifies the new extension and base identities and the incoming order. This compiler route creates a proposal. The loader still requires the full export and safety checks before any stage write.
 
+The next full dry run compiled past the adopted document and refused a newly borrowed enumeration value. The target changes two adopted enumerations, each with one added value and the same retained order. A targeted export of the document from the active main configuration also confirmed that the new borrowed attribute and its owner correspond to the active base identities and the same Boolean type. Both staging tables remained empty.
+
+The same merge accepts an added borrowed enumeration value through the native value collection layout. A fixture test compares the entire retained descriptor after removing the compiled addition and checks the new value's extension and base identities separately. The test also rejects a removal from the retained value set.
+
 A `Configuration.xml`-only control used the active extension tree and changed the version and description to the requested values. The first dry run found a mismatch because the stored text uses CRLF and the exporter renders it with LF. The correction compares the exact text in the exporter's newline form and preserves the stored line endings of the changed entry and the bytes of the untouched language entries. The repeat dry run compiled one target, re-exported the proposed image and reported `executed: false`. A separate repeat dry run of the test extension compiled 26 targets and reported `executed: false`. The copy's two staging tables were empty after both runs.
 
 ## Main configuration and localization
@@ -35,6 +39,8 @@ The shared independent-register entry builder now reproduces the main table layo
 Both new registers belong to an exchange plan with automatic registration denied. All 371 existing nonperiodical independent members with the same policy still have their own `InfoRgChngR` number. Across 378 members of that register shape, the change-registration key matches the `MainFilter` dimensions. The 11 controls with dimensions and all `MainFilter` flags false store `Node`, `MessageNo`, and any common-attribute separator, and declare only `ByNodeMsg`. The corresponding SQL tables are heaps with one unique nonclustered index. Its physical key includes the reference type and ID columns, the message number, and the separator when present. Both new registers have that flag combination. The writer must include these companion tables even with automatic registration disabled.
 
 The pipeline's language-tool preferences are real workload inputs. It enables the back-translation check and fills empty help, HTML and interface translations from the source text. `Default.cset` is a separate editor check profile. Neither rejecting the preferences nor omitting them proves pipeline parity.
+
+Read-only SQL checks confirmed that both existing enumeration tables contain the exact ordered prefix of their requested values and that the stored orders are contiguous from zero. Each requested tail value is absent. The tables store the binary value identity and numeric order used by the existing extension enum append writer. This proves the data shape for the two additions. Main-configuration apply still needs to use that shape under its own transactional checks.
 
 ## Remaining gaps
 
