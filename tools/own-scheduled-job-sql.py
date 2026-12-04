@@ -24,7 +24,7 @@ LAB = Path('F:/ibcmd-autonomy-817')
 FROZEN = LAB / 'native-existing-scheduledjob-2c906c4f78b8475f9cb1257766687f7a'
 FROZEN_HASH = '27cb23fc61f506340d81b507c3046d271edb9f008228a28fdb9aed244c8c190e'
 HELPERS = {
-    'own-retained-registry-sql.py': '26e5b2d66cfc82ecff7c55220c9113bb6318891b2cf218ee862ec01dec6643f3',
+    'own-retained-registry-sql.py': '7f012989b62338598a200b1f2a70e121dae66df271cf08769bfe6ef7d42adb5e',
     'native-retained-registry-sql.py': '0f7ed4f6b52a2f517bd15776986a0a336e227653c2bc68fb562b4b015f854503',
     'native-role-lifecycle.py': '0efea399f10b246a8d1b06bcdb614331c9bc505f2c75aa3309235c202fa3d9ad',
     'native-common-form-lifecycle.py': 'bc87443178814ccfbd011d848c933207971b1fb9bf6ea914132ff541c9d18476',
