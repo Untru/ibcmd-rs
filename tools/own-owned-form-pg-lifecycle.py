@@ -18,8 +18,8 @@ import zlib
 LAB = Path('F:/ibcmd-autonomy-817').resolve(strict=True)
 HELPER = Path(__file__).with_name('own-retained-registry-sql.py')
 HELPERS = {
-    HELPER: 'dedf1fae6b01f973d311828a45a608b0dcc33c307c7271e257e4696e99d4f658',
-    HELPER.with_name('native-retained-registry-sql.py'): '3d03151f4eda620f955f081b13ccc545e7c798952c58923d6dcdc2be703f7f0a',
+    HELPER: '26e5b2d66cfc82ecff7c55220c9113bb6318891b2cf218ee862ec01dec6643f3',
+    HELPER.with_name('native-retained-registry-sql.py'): '0f7ed4f6b52a2f517bd15776986a0a336e227653c2bc68fb562b4b015f854503',
 }
 FROZEN = LAB / 'native-owned-form-existing-lifecycle-ab42db6ace'
 INVERSE = LAB / 'native-owned-form-27-inverse-be07a91648'

@@ -180,3 +180,49 @@ All four were reported FAIL; none exercised the retained edits in that run.
 The revised driver preserves this absolute reference score but independently
 tests the candidate's own baseline roundtrip, so an export difference cannot
 hide a separate apply failure or prevent discovery of further failures.
+
+## Sealed own-only replay and exact physical comparison (2026-12-04)
+
+Sealed `482c486f10cb6c0d52173d82e68c20d4108ff11f`, binary SHA-256
+`2f270c294c4f087e372880da2e62483cc2ddc0b7122d4544f9fc9a964ed939e0`,
+reader SHA-256 `488366024398f890a97d472efc89604f5825cd2c39658c2e46e1c56103ceeedf`,
+manifest `own-existing-common-form-d22563fd05dd4c2184bbe593cf967ba9`,
+SHA-256 `baff6a2a3a246e1a75894d8e0c4d7177c3ebb891a2ab9bd39275f75277515c90`.
+The binary was the only configuration executable in all four controls.
+Sparse-form export is now exact: both presentation native-reference trees
+had no changed, missing or extra XML files; both composition trees had only
+the separately identified FunctionalOption Configuration-name reference.
+
+On the frozen presentation preimages all four body/flags forward and inverse
+cycles passed exact own source, application state, cache, stage and repeat
+checks. Both removals and inverses also exported exact source, but the prior
+reader comparator included `keys.verified` (a live row count) in the table
+definition. A read-only recalculation bound the eight declared CommonForm
+identities and their exact nine removed CONFIG part keys on each profile.
+All table definitions, all nonservice rows/keys, both DBNames rows and the
+rest of the service-key inventory were identical; all service keys agreed
+with their complete index-readback count. Thus **6/6 own presentation
+forward/inverse cycles** satisfy the separately defined physical/source
+acceptance, with the original raw score and manifests retained. Two new
+offline comparator tests reject an unrelated key deletion, an incomplete
+index census, a changed actual schema or a changed application row.
+
+The four saved first-stage comparisons also have exactly equal logical
+table field/index definitions and decompressed DBNames; the previous raw
+definition score differed only in the physical page-address suffix and
+the DBNames compression/generation UUID. Both presentation initial stages
+have exact nonservice data and keys; the composition controls still differ
+in `_Node53` (one row on each side, `_IDRREF` and `_LASTUPDATE` differ).
+The raw physical score is retained, and the revised comparator distinguishes
+same-database preservation from independent initial page allocation. No
+composition data difference was silently normalized away.
+
+The composition body and flags applies on both profiles explicitly refused
+pending distributed change registration, bytes unchanged. The original
+removal source also retained `FunctionalOption.CovTemplate_FO`'s reference
+to the missing CommonForm; its import refusal was correct and unchanged.
+The revised driver keeps that invalid source as a separate negative control
+and removes the exact referring Content entry in the new valid-cohort
+removal. Mixed FunctionalOption/Form lifecycle plus distributed registration
+remains open until the corrected source executes successfully. No new native
+source I/O was performed.

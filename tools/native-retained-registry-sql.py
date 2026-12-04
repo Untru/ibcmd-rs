@@ -376,8 +376,7 @@ class Case:
         if form_case:
             actual_changed=common_form.source_delta(original,source_tree(edit))
             stage=form_case[1]
-            paths=({common_form.BODY} if stage=='body' else {common_form.BODY,common_form.DESCRIPTOR} if stage=='flags' else
-                   {'Configuration.xml'}|{name for name in original if name.startswith('CommonForms/')})
+            paths=common_form.expected_edit_paths(original_source, stage)
             require(set(actual_changed)==paths and source_tree(edit)==expected,'unexpected CommonForm source delta')
         else:
             actual_changed=fixture.verified_delta(self.case,original,source_tree(edit))

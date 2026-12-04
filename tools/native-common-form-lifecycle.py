@@ -11,6 +11,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import time
 import uuid
 import zlib
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 
 sys.dont_write_bytecode = True
@@ -57,6 +59,87 @@ def source_delta(left, right):
     return sorted(name for name in left.keys() | right.keys() if left.get(name) != right.get(name))
 
 
+def form_owner_ids(baseline):
+    owners = {}
+    for path in sorted((baseline / 'CommonForms').glob('*.xml')):
+        obj, = ET.parse(path).getroot()
+        assert obj.tag.rsplit('}', 1)[-1] == 'CommonForm'
+        identity = str(uuid.UUID(obj.attrib['uuid']))
+        assert path.stem not in owners and identity not in owners.values()
+        owners[path.stem] = identity
+    assert set(owners) == set(FORMS), 'unexpected generated CommonForm membership'
+    return frozenset(owners.values())
+
+
+def bound_own_physical_delta(before, after, removed_owners=frozenset()):
+    """Do not confuse a verified row-key count with a physical table definition.
+
+    Preserve the old full raw score and additionally require exact table schema,
+    complete reader key verification, and the only authored owner removals.
+    """
+    delta = HARNESS.file_snapshot_delta(before, after)
+    definitions = lambda snapshot: {
+        table['name']: {key: value for key, value in table.items() if key not in ('data', 'keys')}
+        for table in snapshot['tables']
+    }
+    def checked_keys(snapshot):
+        tables = {table['name']: table for table in snapshot['tables']}
+        result = {}
+        for name, rows in snapshot['services'].items():
+            keys = {(row['name'].lower(), row['part']) for row in rows}
+            table = tables[name]
+            assert len(keys) == len(rows) == len(table['data']['rows'])
+            assert table['keys'] == {'verified': len(keys)}, 'incomplete physical service-key verification'
+            result[name] = keys
+        assert set(result) == {'CONFIG', 'CONFIGSAVE', 'PARAMS', 'FILES'}
+        return result
+    old, new = checked_keys(before), checked_keys(after)
+    expected_removed = {
+        key for key in old['CONFIG']
+        if key[0].split('.', 1)[0] in removed_owners
+    }
+    assert all((owner, 0) in expected_removed for owner in removed_owners), 'unbound removed Form owner'
+    expected = dict(old)
+    expected['CONFIG'] = old['CONFIG'] - expected_removed
+    delta['table_schema_equal'] = definitions(before) == definitions(after)
+    delta['expected_removed_config_keys'] = sorted(expected_removed)
+    delta['service_key_inventory_equal_to_plan'] = expected == new
+    delta['unexpected_service_keys'] = {
+        table: {'missing': sorted(expected[table] - new[table]), 'extra': sorted(new[table] - expected[table])}
+        for table in expected if expected[table] != new[table]
+    }
+    return delta, (delta['table_schema_equal'] and not delta['nonservice_tables_changed']
+                   and delta['service_key_inventory_equal_to_plan']
+                   and dbnames_payloads(before) == dbnames_payloads(after))
+
+
+def removed_reference_files(original):
+    """Only the generated FunctionalOption's direct known Form references."""
+    edits = {}
+    for path in sorted((original / 'FunctionalOptions').glob('*.xml')):
+        data = path.read_bytes()
+        changed = data
+        for form in FORMS:
+            line = f'\t\t\t\t<xr:Object>CommonForm.{form}</xr:Object>\r\n'.encode()
+            if line in changed:
+                changed = HARNESS.replace_bytes_once(changed, line, b'')
+        if changed != data:
+            edits[path.relative_to(original).as_posix()] = changed
+    return edits
+
+
+def expected_edit_paths(original, stage):
+    if stage == 'body':
+        return {BODY}
+    if stage == 'flags':
+        return {BODY, DESCRIPTOR}
+    assert stage in ('remove', 'remove-stale')
+    result = {'Configuration.xml'} | {name for name in source_tree(original) if name.startswith('CommonForms/')}
+    if stage == 'remove':
+        result.update(removed_reference_files(original))
+    return result
+
+
 def dbnames_payloads(snapshot):
     rows = [row for row in snapshot['services']['PARAMS'] if row['name'].lower() in NAME_ROWS]
     by_key = {(row['name'].lower(), row['part']): (row['size'], row['attributes'], row['hex']) for row in rows}
@@ -65,6 +148,42 @@ def dbnames_payloads(snapshot):
         parts = sorted(part for key, part in by_key if key == name)
         assert parts == list(range(len(parts)))
     return by_key
+
+
+def logical_initial_physical_delta(before, after):
+    """Compare same-stage independent initial publications, not page addresses.
+
+    The historical reader's Table Debug form has an exact physical-page
+    suffix. Retain its entire field/index prefix, refuse any other spelling,
+    and report all actual data differences. DBNames generation UUIDs and
+    compression representation remain in the separate raw score.
+    """
+    layout = re.compile(r'^(Table \{.*), records_page: \d+, blob_page: \d+, index_page: \d+ \}$', re.S)
+    def physical(snapshot):
+        result = {}
+        for table in snapshot['tables']:
+            matched = layout.fullmatch(table['definition'])
+            assert matched is not None, 'unknown physical snapshot table definition representation'
+            assert table['name'] not in result and 'rows' in table['data'] and 'verified' in table['keys'], 'incomplete table readback'
+            result[table['name']] = (matched.group(1), table['field_names'], table['data'], table['keys'])
+        return result
+    def dbnames_plain(snapshot):
+        payloads = dbnames_payloads(snapshot)
+        packed = bytes.fromhex(''.join(value[2] for key, value in sorted(payloads.items()) if key[0] == 'dbnames'))
+        decoder = zlib.decompressobj(-15)
+        plain = decoder.decompress(packed) + decoder.flush()
+        assert decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail
+        return plain
+    a, b = physical(before), physical(after)
+    changed = sorted(name for name in a.keys() & b.keys() if a[name][:2] != b[name][:2])
+    nonservice = (a.keys() & b.keys()) - {'CONFIG', 'CONFIGSAVE', 'PARAMS', 'FILES'}
+    data_changed = sorted(name for name in nonservice if a[name][2:] != b[name][2:])
+    return {
+        'schema_equal': a.keys() == b.keys() and not changed,
+        'schema_changed': changed, 'missing_tables': sorted(a.keys() - b.keys()), 'extra_tables': sorted(b.keys() - a.keys()),
+        'nonservice_data_or_key_changes': data_changed,
+        'dbnames_logical_equal': dbnames_plain(before) == dbnames_plain(after),
+    }
 
 
 def cache(snapshot, name):
@@ -83,7 +202,7 @@ def create_source(original, target, stage, profile):
         if not path.is_file():
             continue
         relative = path.relative_to(original)
-        if relative.as_posix() == 'ConfigDumpInfo.xml' or (stage == 'remove' and relative.parts[0] == 'CommonForms'):
+        if relative.as_posix() == 'ConfigDumpInfo.xml' or (stage in ('remove', 'remove-stale') and relative.parts[0] == 'CommonForms'):
             continue
         out = target / relative
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -102,13 +221,16 @@ def create_source(original, target, stage, profile):
         ):
             data = HARNESS.replace_bytes_once(data, before, after)
         path.write_bytes(data)
-    if stage == 'remove':
+    if stage in ('remove', 'remove-stale'):
         path = target / 'Configuration.xml'
         data = path.read_bytes()
         for form in FORMS:
             line = f'\t\t\t<CommonForm>{form}</CommonForm>\r\n'.encode()
             data = HARNESS.replace_bytes_once(data, line, b'')
         path.write_bytes(data)
+        if stage == 'remove':
+            for name, content in removed_reference_files(original).items():
+                (target / name).write_bytes(content)
     return source_tree(target)
 
 
@@ -246,11 +368,6 @@ def main():
             invoke('read-' + label, [reader, base / '1Cv8.1CD', out])
             return json.loads(out.read_bytes())
 
-        def unchanged(before, after):
-            comparison = HARNESS.file_snapshot_delta(before, after)
-            return (comparison, comparison['table_definitions_equal'] and not comparison['nonservice_tables_changed']
-                    and dbnames_payloads(before) == dbnames_payloads(after))
-
         try:
             # Historical native ConfigSave and applied postimage are immutable,
             # already recorded. The candidate is the only configuration tool.
@@ -280,20 +397,40 @@ def main():
                 initial_receipt['physical_delta'] = HARNESS.file_snapshot_delta(historical_rows,initial_rows)
                 initial_receipt['dbnames_equal'] = dbnames_payloads(historical_rows)==dbnames_payloads(initial_rows)
                 initial_receipt['cache_equal'] = historical_cache=={kind:cache(initial_rows,name) for kind,name in CACHES.items()}
+                initial_receipt['logical_physical_delta'] = logical_initial_physical_delta(historical_rows, initial_rows)
+                measured = initial_receipt['logical_physical_delta']
                 initial_receipt['logical_pass'] = (not initial_receipt['full_xml_delta']
-                    and initial_receipt['physical_delta']['table_definitions_equal']
-                    and initial_receipt['dbnames_equal'] and initial_receipt['cache_equal']
+                    and measured['schema_equal'] and not measured['nonservice_data_or_key_changes']
+                    and measured['dbnames_logical_equal'] and initial_receipt['cache_equal']
                     and not initial_rows['services']['CONFIGSAVE'])
                 initial_receipt['strict_pass'] = (initial_receipt['logical_pass']
+                    and initial_receipt['dbnames_equal'] and initial_receipt['physical_delta']['table_definitions_equal']
                     and not initial_receipt['physical_delta']['nonservice_tables_changed']
                     and not any(initial_receipt['physical_delta']['service_raw_differences'].values()))
             record['historical_initial_replay'] = initial_receipt
             save()
+            # An authored deletion that leaves another descriptor pointing at
+            # the missing Form is invalid, not a positive lifecycle case.
+            # Preserve the negative control; exercise the valid combined source
+            # separately with the referring declarations explicitly edited.
+            stale_refs = removed_reference_files(baseline)
+            if stale_refs:
+                invalid_base = copy_base('remove-stale-base', folder/'applied.1CD', entry['applied_sha256'])
+                invalid_source = case/'source-remove-stale'
+                create_source(baseline, invalid_source, 'remove-stale', profile)
+                original_sha = HARNESS.sha(invalid_base/'1Cv8.1CD')
+                invalid_rc = config('remove-stale-import', invalid_base, 'import', invalid_source, accepted=None)
+                record['invalid_remove_control'] = {
+                    'referring_files': sorted(stale_refs), 'exit': invalid_rc,
+                    'preimage_unchanged': HARNESS.sha(invalid_base/'1Cv8.1CD') == original_sha,
+                }
+                save()
             for stage in ('body', 'flags', 'remove'):
                 base = copy_base(stage+'-base', folder/'applied.1CD', entry['applied_sha256'])
                 source = case/('source-'+stage)
                 authored = create_source(baseline, source, stage, profile)
                 row = {'stage': stage, 'source_delta': source_delta(source_tree(baseline), authored)}
+                assert set(row['source_delta']) == expected_edit_paths(baseline, stage), 'unexpected authored Form edit paths'
                 record['edits'].append(row)
                 before_sha = HARNESS.sha(base/'1Cv8.1CD')
                 rc = config(stage+'-import', base, 'import', source, accepted=None)
@@ -311,7 +448,8 @@ def main():
                 out = case/(stage+'-export')
                 config(stage+'-export',base,'export',out)
                 row['xml_delta'] = source_delta(authored, source_tree(out))
-                row['physical_delta'], row['physical_unchanged'] = unchanged(historical_rows,after)
+                row['physical_delta'], row['physical_unchanged'] = bound_own_physical_delta(
+                    historical_rows, after, form_owner_ids(baseline) if stage == 'remove' else frozenset())
                 row['caches'] = {kind:cache(after,name) for kind,name in CACHES.items()}
                 row['body_caches_unchanged'] = stage!='body' or row['caches']==historical_cache
                 row['stage_empty'] = not after['services']['CONFIGSAVE']
@@ -326,7 +464,7 @@ def main():
                 reverse_out = case/(stage+'-reverse-export')
                 config(stage+'-reverse-export',base,'export',reverse_out)
                 row['inverse_xml_delta'] = source_delta(expected_reverse,source_tree(reverse_out))
-                row['inverse_delta'],row['inverse_physical_unchanged'] = unchanged(historical_rows,reverted)
+                row['inverse_delta'],row['inverse_physical_unchanged'] = bound_own_physical_delta(historical_rows,reverted)
                 row['inverse_cache_equal'] = historical_cache=={kind:cache(reverted,name) for kind,name in CACHES.items()}
                 row['inverse_stage_empty'] = not reverted['services']['CONFIGSAVE']
                 row['source_unchanged'] = source_tree(source)==authored
@@ -339,7 +477,9 @@ def main():
                 and HARNESS.sha(folder/'applied-rows.json') == entry['readback_sha256']
                 and HARNESS.tree(folder/'source') == entry['source'] and HARNESS.tree(reference)==reference_tree)
             record['own_edit_logical_pass'] = (len(record['edits'])==3 and all(e['logical_pass'] for e in record['edits'])
-                                                and record['frozen_inputs_unchanged'])
+                                                and record['frozen_inputs_unchanged']
+                                                and (not stale_refs or (record['invalid_remove_control']['exit'] != 0
+                                                    and record['invalid_remove_control']['preimage_unchanged'])))
         except Exception as error:
             record['error'] = f'{type(error).__name__}: {error}'
             record['own_edit_logical_pass'] = False

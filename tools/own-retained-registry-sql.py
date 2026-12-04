@@ -228,7 +228,7 @@ class OwnCase(SQL.Case):
             _, stage = SQL.COMMON_FORM_CASES[self.case]
             expected = SQL.common_form.create_source(baseline, edit, stage, self.profile)
             changed = SQL.common_form.source_delta(original, expected)
-            paths = ({SQL.common_form.BODY} if stage == 'body' else {SQL.common_form.BODY, SQL.common_form.DESCRIPTOR} if stage == 'flags' else {'Configuration.xml'} | {name for name in original if name.startswith('CommonForms/')})
+            paths = SQL.common_form.expected_edit_paths(baseline, stage)
             SQL.require(set(changed) == paths, 'unexpected CommonForm source delta')
         self.receipt['changed_source_paths'] = changed
         self.receipt['expected_source_hashes'] = expected
