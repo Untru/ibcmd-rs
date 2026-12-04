@@ -268,9 +268,17 @@ fn compile_source_rows_offline_inner(
                     ibcmd_restructure::descriptor::owned_forms(&properties.kind, &tree).ok()
                 })
                 .is_some_and(|forms| !forms.identities.is_empty());
+        // ScheduledJob defaults have a complete typed descriptor writer,
+        // but are not registry-only properties: their retained runtime
+        // instance semantics are decided independently at apply. A selected
+        // descriptor edit must not silently become a legacy header patch.
+        let complete_scheduled_job = !adopted
+            && properties.kind == ibcmd_restructure::service_cache::SCHEDULED_JOB_KIND
+            && edits.is_none_or(|edits| edits.contains(&relative(xml)));
         if !adopted
             && (new_root_template_body
                 || retained_form_parent
+                || complete_scheduled_job
                 || (matches!(properties.kind.as_str(), ibcmd_restructure::service_cache::COMMON_FORM_KIND | ibcmd_restructure::service_cache::FORM_KIND)
                     && edits.is_some_and(|edits| edits.contains(&relative(xml))))
                 || ibcmd_restructure_engine::restructure::bootstrap::is_registry_only_root_leaf_kind(
@@ -320,6 +328,10 @@ fn compile_source_rows_offline_inner(
             anyhow::ensure!(
                 !new_root_template_body,
                 "new CommonTemplate body cannot be compiled without reconstructing its active owner"
+            );
+            anyhow::ensure!(
+                !complete_scheduled_job,
+                "retained ScheduledJob descriptor cannot be compiled without reconstructing its active stored row"
             );
         }
         if same_children(&bytes, row) {

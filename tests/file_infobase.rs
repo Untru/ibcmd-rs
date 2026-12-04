@@ -4699,6 +4699,15 @@ fn existing_file_owned_managed_forms(nonpersistent: bool) {
 
 #[test]
 fn retained_file_scheduled_job_runtime_lifecycle_on_both_exact_profiles() {
+    retained_scheduled_job_lifecycle(false);
+}
+
+#[test]
+fn retained_file_scheduled_job_xml_overlay_on_both_exact_profiles() {
+    retained_scheduled_job_lifecycle(true);
+}
+
+fn retained_scheduled_job_lifecycle(xml_overlay: bool) {
     use ibcmd_filedb::{Cell, FileDb, Mutation, Row, open_for_write};
     use ibcmd_restructure::scheduled_jobs::JobLayout;
     use sha2::{Digest, Sha256};
@@ -4830,7 +4839,7 @@ fn retained_file_scheduled_job_runtime_lifecycle_on_both_exact_profiles() {
         ordinary[column(JobLayout::PREDEFINED)] = Cell::Bool(false);
         ordinary[column("Description")] = Cell::String("Ordinary runtime job".into());
         let write_rows = |rows: &[Row]| {
-            let mut held = open_for_write(&base).unwrap();
+            let held = open_for_write(&base).unwrap();
             let snapshot = held.snapshot().unwrap();
             held.mutate_at_snapshot(&snapshot, &[Mutation::Rows { table, rows }])
                 .unwrap();
@@ -4890,6 +4899,11 @@ fn retained_file_scheduled_job_runtime_lifecycle_on_both_exact_profiles() {
             // separate XML roundtrip gate is not bypassed or weakened.
             let number = sequence.get();
             sequence.set(number + 1);
+            if xml_overlay {
+                eprintln!("{version}: import own retained ScheduledJob XML stage {number}");
+                ok(&cli("import", Some(&stage_root)));
+                return;
+            }
             let stage_cf = dir.join(format!("job-stage-{number}.cf"));
             ok(&run_without_platform(&[
                 "cf".into(),

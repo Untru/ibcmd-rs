@@ -71,8 +71,40 @@ fingerprints are unchanged. No policy relaxation is used.
 --all-targets -- -D warnings` passed in the isolated target directory.
 
 The isolated generated File lifecycle regression uses own CF bootstrap/load,
-own apply and own export; its actual binary receipt and result are recorded
-separately after the sealed candidate run. In the pre-fix source overlay,
-retained XML imports fail their own exact readable-roundtrip verification
-before applying; this is a separate source compiler transition, not a reason
-to turn off verification or to classify the entire XML lifecycle as complete.
+own apply and own export. The actual clean candidate's `build-info` reports
+commit `ebc7a343988d804e6941d1e21074454169189ef7`, `dirty=false`; binary
+SHA-256 `791962c67d0135bcacb48168512b06b2632bd988b5b03ec44f19e8703a6b7790`.
+`cargo test --locked -p ibcmd-rs --test integration
+file_infobase::retained_file_scheduled_job_runtime_lifecycle_on_both_exact_profiles
+--no-default-features -- --nocapture` passed 1/1 (27.22 s), exercising **both**
+8.3.27.2214 and 8.5.1.1529. Each generated disposable base retained a
+customized predefined instance and an unrelated ordinary instance: three
+malformed preimages refused without one changed byte, the metadata-default
+edit preserved both complete rows, Predefined off removed only the designated
+runtime instance, Predefined on produced a fresh descriptor-bound instance
+without changing the ordinary one, repeated no-stage apply kept identical
+database bytes, and own final XML export verified the new metadata.
+
+The narrow engine suite `cargo test --locked -p ibcmd-restructure-engine
+--test bootstrap scheduled_jobs::` also passed 5/5, including the exact raw
+retained projection and rejection of unmeasured Use change, initial typed
+seeds, multiline text and unbound handlers.
+
+## Retained XML source overlay
+
+RED: the directed
+`file_infobase::retained_file_scheduled_job_xml_overlay_on_both_exact_profiles`
+test on the runtime checkpoint with only the new regression present
+(`build-info` commit `ebc7a343988d804e6941d1e21074454169189ef7`, dirty=true,
+SHA-256 `fdb8129a43532ed9a50319a127348a608cd05fd1395ddb449b00e8434a0c6006`)
+refused the first existing XML metadata-default stage before apply, with
+`the loaded file does not export back to the edited tree` naming the synthetic
+ScheduledJob descriptor. This reproduced the legacy header-only overlay loss.
+
+The source correction routes only a selected, non-adopted ScheduledJob
+descriptor through the existing exact active AST reconstruction proof in
+`offline_compile.rs`, then its complete typed descriptor writer. An
+unrepresented old stored field refuses the edit; no header-patch fallback
+can silently lose a default. This does not designate the job registry-only,
+admit new lifecycle semantics at apply, or disable the own readable-roundtrip
+gate. A body-only edit does not acquire this descriptor-replacement route.
