@@ -59,6 +59,7 @@ pub(super) fn inputs(old: &[u8], new: &[u8]) -> Inputs {
         },
         objects: Default::default(),
         extensions: Default::default(),
+        exchange_contents: Default::default(),
     }
 }
 

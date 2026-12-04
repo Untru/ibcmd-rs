@@ -31,6 +31,7 @@ pub mod common;
 pub mod create;
 pub mod entry;
 pub mod enumeration;
+pub mod exchange_membership;
 pub mod exec;
 pub mod extensions;
 pub mod names;

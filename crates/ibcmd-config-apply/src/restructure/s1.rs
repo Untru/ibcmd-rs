@@ -38,6 +38,7 @@ use crate::mssql_config_apply::gate::{
 };
 use crate::mssql_config_apply::sqlgen::ParamsRewrite;
 use crate::restructure::enumeration::{self, Append};
+use crate::restructure::exchange_membership::{ExistingMemberships, read_content};
 use crate::restructure::names::{deflate, inflate};
 use crate::restructure::plan::{Inputs, Plan, PlanOptions, plan};
 use crate::restructure::reader::{ClientSource, read_inputs};
@@ -293,6 +294,7 @@ pub fn decide(
                 | S1Operation::AddSectionAttribute { .. }
                 | S1Operation::AppendEnumValue { .. }
                 | S1Operation::AppendRegisterResource { .. }
+                | S1Operation::AddExchangeMembers { .. }
         ) {
             unbuilt = true;
             verdict.block(
@@ -369,10 +371,35 @@ pub fn decide(
         .iter()
         .map(|(row, _, _)| row.as_str())
         .collect();
+    let membership_operations: Vec<_> = classification
+        .operations
+        .iter()
+        .filter_map(|operation| match operation {
+            S1Operation::AddExchangeMembers { object } => {
+                Some((object.row.as_str(), object.name.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    let memberships = if membership_operations.is_empty() {
+        None
+    } else {
+        match ExistingMemberships::plan(inputs, &membership_operations) {
+            Ok(memberships) => Some(memberships),
+            Err(error) => return refuse(verdict, "", format!("{error:#}")),
+        }
+    };
+    let membership_rows: BTreeSet<_> = memberships
+        .iter()
+        .flat_map(|plan| plan.rows())
+        .map(String::as_str)
+        .collect();
     let legacy = classification.operations.iter().any(|operation| {
         !matches!(
             operation,
-            S1Operation::AppendEnumValue { .. } | S1Operation::AppendRegisterResource { .. }
+            S1Operation::AppendEnumValue { .. }
+                | S1Operation::AppendRegisterResource { .. }
+                | S1Operation::AddExchangeMembers { .. }
         )
     });
     if legacy && !register_operations.is_empty() {
@@ -461,7 +488,9 @@ pub fn decide(
         .into_iter()
         .filter(|(object, _)| {
             let row = object.row.to_ascii_lowercase();
-            !enum_rows.contains(&row) && !register_rows.contains(row.as_str())
+            !enum_rows.contains(&row)
+                && !register_rows.contains(row.as_str())
+                && !membership_rows.contains(row.as_str())
         })
         .map(|(object, operations)| {
             let names = |wanted: fn(&S1Operation) -> Option<String>| -> BTreeSet<String> {
@@ -553,6 +582,7 @@ pub fn decide(
         let answered = planned.contains_key(&row)
             || enum_rows.contains(&row)
             || register_rows.contains(row.as_str())
+            || membership_rows.contains(row.as_str())
             || created_files.contains(&row)
             || (blocker.reason == DESCRIPTOR_DIFFERS && !refused_by_the_check.contains(&row))
             || (has_deleted && row == "deleted")
@@ -594,6 +624,11 @@ pub fn decide(
             ));
         }
         add_enum_phase(&mut phase, inputs, &appends)?;
+        if let Some(memberships) = &memberships {
+            phase.sql.insert_str(0, &memberships.guard_sql(inputs));
+            phase.objects.extend_from_slice(memberships.descriptions());
+            phase.answered_rows.extend_from_slice(memberships.rows());
+        }
         Ok(phase)
     })();
     match phase {
@@ -696,6 +731,17 @@ impl StructuralGate for S1Gate<'_> {
             database: input.database,
         };
         let (mut inputs, storage) = read_inputs(&mut source)?;
+        for operation in classify(&check).operations {
+            if let S1Operation::AddExchangeMembers { object } = operation {
+                let row = object.row.to_ascii_lowercase();
+                match read_content(&mut source, &row) {
+                    Ok(content) => {
+                        inputs.exchange_contents.insert(row, content);
+                    }
+                    Err(error) => return Ok(own_refusal(verdict, &row, format!("S1: {error:#}"))),
+                }
+            }
+        }
         // The names of the `deleted` list that the apply has executed itself (the rows of removed forms
         // and templates) are not the plan's to judge: it reads the attributes that are left.
         if !input.removed_rows.is_empty() {

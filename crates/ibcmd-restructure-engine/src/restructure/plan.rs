@@ -90,6 +90,8 @@ pub struct Inputs {
     /// The extensions of the infobase and the objects they adopt (S1-I). The default is an infobase
     /// without extensions; a reader that fills it must fill `adoptions` too, or the plan refuses.
     pub extensions: ExtensionInputs,
+    /// Precise active and staged exchange plan content rows the S1 gate is assessing.
+    pub exchange_contents: BTreeMap<String, super::exchange_membership::ContentChange>,
 }
 
 /// Choices that keep a plan reproducible.

@@ -132,6 +132,10 @@ pub enum S1Operation {
         object: ObjectId,
         resource: String,
     },
+    /// An exchange plan content row, to be checked against its complete native body.
+    AddExchangeMembers {
+        object: ObjectId,
+    },
 }
 
 impl S1Operation {
@@ -147,6 +151,7 @@ impl S1Operation {
             Self::AddObject { .. } => "add-object",
             Self::AppendEnumValue { .. } => "append-enum-value",
             Self::AppendRegisterResource { .. } => "append-register-resource",
+            Self::AddExchangeMembers { .. } => "add-exchange-members",
         }
     }
 
@@ -161,7 +166,8 @@ impl S1Operation {
             | Self::AddSectionAttribute { object, .. }
             | Self::AddObject { object }
             | Self::AppendEnumValue { object, .. }
-            | Self::AppendRegisterResource { object, .. } => object,
+            | Self::AppendRegisterResource { object, .. }
+            | Self::AddExchangeMembers { object } => object,
         }
     }
 }
@@ -463,6 +469,22 @@ fn one(reason: &Reason) -> Taken {
     }
     if reason.rule == RuleId::Unspecified {
         return Taken::Refused(refuse(RefusalCode::RuleUnspecified, reason, ""));
+    }
+    if reason.rule == RuleId::BodyContentChanged
+        && reason.property == "Content"
+        && reason.path.is_empty()
+        && reason.file_name.ends_with(".1")
+        && let Some(name) = reason.object.strip_prefix("ExchangePlan.")
+        && !name.is_empty()
+        && !name.contains('.')
+    {
+        return Taken::Operation(S1Operation::AddExchangeMembers {
+            object: ObjectId {
+                kind: "ExchangePlan".to_owned(),
+                name: name.to_owned(),
+                row: reason.file_name.clone(),
+            },
+        });
     }
     match reason.rule {
         RuleId::RootRowChanged | RuleId::VersionRowChanged => {
