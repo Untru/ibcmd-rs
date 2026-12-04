@@ -280,3 +280,42 @@ plan and recovery roundtrip are checked. These are own-runtime controls,
 not new native observations of populated standalone Use or rename.
 The separate optional `Ext/Schedule.xml` body (`.0`) and physical definition
 membership still require their own source/runtime/schema transitions.
+
+Clean sealed `aa1ae5d1d782a1a17787b923e28e8ac31174cfa0` (SHA-256
+`f8c8ea28da9d9b7bcebbbef8e861f15966bbb2be6f6f42e1243bc49f05a7542a`)
+passed the two actual File CF/XML regression tests in 94.09 s. Each exact
+profile used nine own source stages, preserving the complete ordinary and
+predefined row values over standalone Use in both directions, the paired
+disabled seed, and the stable-UUID rename+MethodName change. Own export moved
+to the renamed path and read the exact new method and Use; no-stage repeat
+was physically unchanged. The three malformed runtime preimage refusals
+remain byte-identical.
+
+## Real integrated SQL Server 27 standard retained lifecycle
+
+The integrated clean `3b7667df94b45f2d60316e2dfd77c1e6f51772b4`
+candidate (SHA-256
+`fecf2473cbf79e2eaa400576112a9bda95357101a3da3617bbbb814e22abecaa`)
+includes the distinct selected guard namespace and exact runtime gate fixes.
+The standard retained defaults/off/on/inverse matrix completed successfully
+in actual SQL Server on profile 8.3.27.2214. All three directed negative
+preimages refused without changing the full challenged catalog or rows.
+All four transactional rehearsals rolled back to the exact staged preimage.
+Off/on membership operations produced durable own backup artifacts, checked
+by `RESTORE VERIFYONLY`; each restore returned the complete staged source,
+schema, catalog and runtime rows, then reapplication reproduced the exact
+runtime values and generated identity. Every applied source export and
+no-stage repeat was exact; runtime row counts were 2/1/2/2 with the customized
+ordinary instance retained throughout. The owned transport database used
+explicit F MDF/LDF files and no default-volume fallback; the unique
+database was dropped and verified absent. No native source I/O occurred.
+
+Immutable matrix manifest SHA-256
+`13084fa9da09a8a63059511680274db39af946c7da703cab5e5c63f4601b6264`,
+case receipt SHA-256
+`ebf9f409141eb0ec53fc97af2a6d7e00037520fde80c337666991ad7b8e1a6f7`,
+runner SHA-256
+`b2cb8807d0d4c3e31f48bfdfed00fb36ba9964b999a0b348eaf65eede9109528`.
+This candidate excludes the subsequent standalone Use/rename/method and
+paired Use extension; their SQL live controls remain separate, as does
+actual SQL Server 8.5.1.1529 on the exact profile capability.
