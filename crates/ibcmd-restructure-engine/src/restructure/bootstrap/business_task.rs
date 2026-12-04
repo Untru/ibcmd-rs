@@ -4,7 +4,7 @@ use crate::{
         caches::{
             facts::ObjectFacts,
             help_props::{Entry as HelpEntry, initial_ref_type_property},
-            names_tables::{Entry as NameEntry, NamesTables, TableRef},
+            names_tables::{NamesTables, NewTable, business_process_point_entry},
             order::iteration_order,
             registry::initial_class,
             root::{Collection, kind_of_class},
@@ -76,12 +76,6 @@ impl Kind {
         match self {
             Self::Process => l::PROCESS_TABLE,
             Self::Task => l::TASK_TABLE,
-        }
-    }
-    fn russian(self) -> &'static str {
-        match self {
-            Self::Process => l::RUSSIAN_PROCESS,
-            Self::Task => l::RUSSIAN_TASK,
         }
     }
 }
@@ -484,35 +478,27 @@ impl Owner {
             .context("process/task DBNames relation missing")
     }
     pub(super) fn append_names(&self, names: &DbNames, tables: &mut NamesTables) -> Result<()> {
-        let name = format!("{}.{}", self.kind.kind(), self.header.name);
-        let ru = format!("{}.{}", self.kind.russian(), self.header.name);
         let number = self.number(names, self.kind.table())?;
-        tables.entries.push(NameEntry {
-            name: name.clone(),
-            russian_name: ru.clone(),
-            object: self.header.uuid.clone(),
-            a: 1,
-            b: 0,
-            table: Some(TableRef {
-                sql: format!("{}{number}", self.kind.table()),
-                number,
-                type_id: self.slot(l::REF_SLOT)?.into(),
-            }),
-        });
+        tables.entries.push(
+            NewTable {
+                kind: self.kind.kind(),
+                name: &self.header.name,
+                object: &self.header.uuid,
+                table_number: number,
+                ref_type_id: self.slot(l::REF_SLOT)?,
+                predecessor: None,
+                successor: None,
+            }
+            .entry()?,
+        );
         if self.kind == Kind::Process {
             let number = self.number(names, l::POINT_TABLE)?;
-            tables.entries.push(NameEntry {
-                name: format!("{name}.{}", l::POINTS_SUFFIX),
-                russian_name: format!("{ru}.{}", l::RUSSIAN_POINTS),
-                object: self.header.uuid.clone(),
-                a: 2,
-                b: 0,
-                table: Some(TableRef {
-                    sql: format!("{}{number}", l::POINT_TABLE),
-                    number,
-                    type_id: self.slot(l::POINT_REF_SLOT)?.into(),
-                }),
-            });
+            tables.entries.push(business_process_point_entry(
+                &self.header.name,
+                &self.header.uuid,
+                number,
+                self.slot(l::POINT_REF_SLOT)?,
+            ));
         }
         Ok(())
     }

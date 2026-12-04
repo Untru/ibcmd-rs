@@ -19,7 +19,7 @@ use crate::metadata_model::brace::{Brace, parse_row_strict};
 use crate::restructure::{
     caches::{
         facts::ObjectFacts,
-        names_tables::{Entry, NamesTables, kind_names},
+        names_tables::{Entry, NamesTables, NewTable, business_process_point_entry, kind_names},
         plan::rows,
         xdto_types::{RefNames, attribute_property},
     },
@@ -29,6 +29,7 @@ use crate::restructure::{
     schema::{DbSchema, SqlType, TypeEntry, physical_tables},
     xdto,
 };
+use ibcmd_restructure::schema::business_task_layout as process_layout;
 
 fn wire_id(text: &str) -> Result<Uuid> {
     ensure!(
@@ -44,6 +45,47 @@ fn unique<T>(mut items: impl Iterator<Item = T>, message: &str) -> Result<T> {
     let result = items.next().context(message.to_owned())?;
     ensure!(items.next().is_none(), "duplicate {message}");
     Ok(result)
+}
+
+fn matches_entry(actual: &Entry, expected: &Entry) -> Result<bool> {
+    // UUID spelling is not a second identity. Keep names, flags and table
+    // allocation exact while comparing the two UUIDs semantically.
+    let mut normalized = actual.clone();
+    normalized.object = wire_id(&normalized.object)?.to_string();
+    if let Some(table) = &mut normalized.table {
+        table.type_id = wire_id(&table.type_id)?.to_string();
+    }
+    Ok(&normalized == expected)
+}
+
+fn declared_pair(
+    image: &DescriptorGraph<'_>,
+    facts: &ObjectFacts,
+    owner: Uuid,
+    id: Uuid,
+    category: &str,
+) -> Result<GeneratedPair> {
+    let generated = unique(
+        facts.generated.iter().filter(|generated| {
+            Uuid::parse_str(&generated.type_id).ok() == Some(id)
+                || Uuid::parse_str(&generated.value_id).ok() == Some(id)
+        }),
+        "reference descriptor generated type binding",
+    )?;
+    ensure!(
+        generated.category == category
+            && wire_id(&generated.type_id)? == id
+            && wire_id(&generated.value_id)? != id,
+        "reference descriptor does not declare the bound {category} type"
+    );
+    let pair = GeneratedPair {
+        owner,
+        type_id: id,
+        value_id: wire_id(&generated.value_id)?,
+        category: category.to_owned(),
+    };
+    image.bind(&pair)?;
+    Ok(pair)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -222,6 +264,87 @@ impl<'a> References<'a> {
         }
     }
 
+    fn allocation(
+        &self,
+        entries: &[Entry],
+        entry: &Entry,
+        table_kind: &str,
+        owner: Uuid,
+    ) -> Result<()> {
+        let table = entry
+            .table
+            .as_ref()
+            .context("reference allocation has no table")?;
+        ensure!(table.number > 0, "reference table number is zero");
+        let identity = wire_id(&table.type_id)?;
+        unique(
+            entries.iter().filter(|candidate| {
+                candidate
+                    .table
+                    .as_ref()
+                    .is_some_and(|other| Uuid::parse_str(&other.type_id).ok() == Some(identity))
+            }),
+            "reference type NamesTables binding",
+        )?;
+        unique(
+            entries.iter().filter(|candidate| {
+                candidate
+                    .table
+                    .as_ref()
+                    .is_some_and(|other| other.sql.eq_ignore_ascii_case(&table.sql))
+            }),
+            "reference physical NamesTables binding",
+        )?;
+        let names = unique(
+            self.names
+                .entries_of(&entry.object)
+                .filter(|record| record.kind == table_kind),
+            "reference DBNames object binding",
+        )?;
+        let numbered = unique(
+            self.names
+                .entries
+                .iter()
+                .filter(|record| record.kind == table_kind && record.number == table.number),
+            "reference DBNames table binding",
+        )?;
+        ensure!(
+            names.number == table.number && wire_id(&numbered.uuid)? == owner,
+            "reference DBNames binding differs"
+        );
+        let mut views = Vec::new();
+        for position in 0..self.schema.len() {
+            let view = self.schema.view(position)?;
+            if view.name().eq_ignore_ascii_case(&table.sql) {
+                views.push(view);
+            }
+        }
+        let view = unique(views.into_iter(), "reference DBSchema table binding")?;
+        ensure!(
+            view.name() == table.sql
+                && view.number()? == table.number
+                && view.is_object_table()
+                && view.owner_name().is_empty(),
+            "reference DBSchema relation identity differs"
+        );
+        let tables = physical_tables(&view)?;
+        let main = tables.first().context("missing reference physical table")?;
+        let key = unique(
+            main.columns
+                .iter()
+                .filter(|column| column.name.eq_ignore_ascii_case("_IDRRef")),
+            "reference physical identity column",
+        )?;
+        ensure!(
+            main.name == format!("_{}", table.sql)
+                && key.sql_type == SqlType::Reference
+                && !key.nullable
+                && !key.identity,
+            "reference physical identity differs from native reference storage"
+        );
+        Ok(())
+    }
+
     fn binding(&self, pattern: &Brace) -> Result<Entry> {
         let Some([head, item]) = pattern.as_list() else {
             anyhow::bail!("not a single direct reference pattern");
@@ -261,40 +384,64 @@ impl<'a> References<'a> {
             "reference cache type differs"
         );
         let owner = wire_id(&entry.object)?;
-        unique(
-            entries
-                .iter()
-                .filter(|candidate| Uuid::parse_str(&candidate.object).ok() == Some(owner)),
-            "reference object NamesTables binding",
-        )?;
-        unique(
-            entries.iter().filter(|candidate| {
-                candidate
-                    .table
-                    .as_ref()
-                    .is_some_and(|other| other.sql.eq_ignore_ascii_case(&table.sql))
-            }),
-            "reference physical NamesTables binding",
-        )?;
-
         let (kind, name) = entry
             .name
             .split_once('.')
             .context("reference has no metadata kind and name")?;
+        let (_, table_kind) = kind_names(kind).context("missing reference table kind")?;
+        let expected = NewTable {
+            kind,
+            name,
+            object: &entry.object,
+            table_number: table.number,
+            ref_type_id: &table.type_id,
+            predecessor: None,
+            successor: None,
+        }
+        .entry()?;
+        let ref_name = format!("{kind}Ref.{name}");
+        let xdto = RefNames::build(&NamesTables {
+            entries: vec![entry.clone()],
+            rest: Vec::new(),
+        });
         ensure!(
-            matches!(
-                kind,
-                ibcmd_restructure::service_cache::CATALOG_KIND
-                    | ibcmd_restructure::service_cache::DOCUMENT_KIND
-            ),
-            "direct incremental reference target family is not measured"
-        );
-        let (russian, table_kind) = kind_names(kind).context("missing reference table kind")?;
-        ensure!(
-            entry.russian_name == format!("{russian}.{name}")
-                && table.sql == format!("{table_kind}{}", table.number),
+            matches_entry(entry, &expected)? && xdto.get(&table.type_id) == Some(ref_name.as_str()),
             "reference NamesTables identity is inconsistent"
         );
+        let mut companions = entries.iter().filter(|candidate| {
+            Uuid::parse_str(&candidate.object).ok() == Some(owner)
+                && !std::ptr::eq(*candidate, entry)
+        });
+        let point = if kind == process_layout::BUSINESS_PROCESS {
+            let secondary = unique(
+                companions,
+                "BusinessProcess route-point NamesTables binding",
+            )?;
+            let points = secondary
+                .table
+                .as_ref()
+                .context("route-point NamesTables entry lacks a table")?;
+            ensure!(
+                matches_entry(
+                    secondary,
+                    &business_process_point_entry(
+                        name,
+                        &entry.object,
+                        points.number,
+                        &points.type_id
+                    )
+                )?,
+                "BusinessProcess route-point NamesTables identity differs"
+            );
+            self.allocation(entries, secondary, process_layout::POINT_TABLE, owner)?;
+            Some(wire_id(&points.type_id)?)
+        } else {
+            ensure!(
+                companions.next().is_none(),
+                "duplicate reference object NamesTables binding"
+            );
+            None
+        };
         let mut bound_pair = None;
         for image in [&context.active, &context.staged] {
             let group = unique(
@@ -314,26 +461,14 @@ impl<'a> References<'a> {
                 wire_id(&facts.uuid)? == owner && facts.name == name,
                 "reference descriptor identity differs"
             );
-            let generated = unique(
-                facts.generated.iter().filter(|generated| {
-                    Uuid::parse_str(&generated.type_id).ok() == Some(id)
-                        || Uuid::parse_str(&generated.value_id).ok() == Some(id)
-                }),
-                "reference descriptor generated type binding",
-            )?;
-            ensure!(
-                generated.category == "Ref"
-                    && wire_id(&generated.type_id)? == id
-                    && wire_id(&generated.value_id)? != id,
-                "reference descriptor does not declare the bound Ref type"
+            let pair = (
+                declared_pair(image, &facts, owner, id, "Ref")?,
+                point
+                    .map(|id| {
+                        declared_pair(image, &facts, owner, id, process_layout::POINT_REF_CATEGORY)
+                    })
+                    .transpose()?,
             );
-            let pair = GeneratedPair {
-                owner,
-                type_id: wire_id(&generated.type_id)?,
-                value_id: wire_id(&generated.value_id)?,
-                category: generated.category.to_owned(),
-            };
-            image.bind(&pair)?;
             if let Some(active) = &bound_pair {
                 ensure!(
                     active == &pair,
@@ -343,50 +478,7 @@ impl<'a> References<'a> {
                 bound_pair = Some(pair);
             }
         }
-        let names = unique(
-            self.names
-                .entries_of(&entry.object)
-                .filter(|record| record.kind == table_kind),
-            "reference DBNames object binding",
-        )?;
-        let numbered = unique(
-            self.names
-                .entries
-                .iter()
-                .filter(|record| record.kind == table_kind && record.number == table.number),
-            "reference DBNames table binding",
-        )?;
-        ensure!(
-            names.number == table.number && wire_id(&numbered.uuid)? == owner,
-            "reference DBNames binding differs"
-        );
-        let mut views = Vec::new();
-        for position in 0..self.schema.len() {
-            let view = self.schema.view(position)?;
-            if view.name().eq_ignore_ascii_case(&table.sql) {
-                views.push(view);
-            }
-        }
-        let view = unique(views.into_iter(), "reference DBSchema table binding")?;
-        ensure!(
-            view.name() == table.sql,
-            "reference DBSchema table spelling differs"
-        );
-        let tables = physical_tables(&view)?;
-        let main = tables.first().context("missing reference physical table")?;
-        let key = unique(
-            main.columns
-                .iter()
-                .filter(|column| column.name.eq_ignore_ascii_case("_IDRRef")),
-            "reference physical identity column",
-        )?;
-        ensure!(
-            main.name == format!("_{}", table.sql)
-                && key.sql_type == SqlType::Reference
-                && !key.nullable
-                && !key.identity,
-            "reference physical identity differs from native reference storage"
-        );
+        self.allocation(entries, entry, table_kind, owner)?;
         self.bindings.borrow_mut().insert(id, entry.clone());
         Ok(entry.clone())
     }

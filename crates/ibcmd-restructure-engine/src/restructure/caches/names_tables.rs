@@ -77,6 +77,38 @@ pub struct Entry {
     pub table: Option<TableRef>,
 }
 
+/// A BusinessProcess has a second NamesTables entry for route points with
+/// the same owner UUID. Its generated Ref category and table are distinct
+/// from the primary Process reference.
+pub(crate) fn business_process_point_entry(
+    name: &str,
+    owner: &str,
+    number: u64,
+    type_id: &str,
+) -> Entry {
+    use ibcmd_restructure::schema::business_task_layout as layout;
+    Entry {
+        name: format!(
+            "{}.{name}.{}",
+            layout::BUSINESS_PROCESS,
+            layout::POINTS_SUFFIX
+        ),
+        russian_name: format!(
+            "{}.{name}.{}",
+            layout::RUSSIAN_PROCESS,
+            layout::RUSSIAN_POINTS
+        ),
+        object: owner.to_ascii_lowercase(),
+        a: 2,
+        b: 0,
+        table: Some(TableRef {
+            sql: format!("{}{number}", layout::POINT_TABLE),
+            number,
+            type_id: type_id.to_ascii_lowercase(),
+        }),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamesTables {
     pub entries: Vec<Entry>,

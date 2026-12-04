@@ -26,6 +26,7 @@ pub const RUSSIAN_TASK: &str = "Задача";
 pub const POINTS_SUFFIX: &str = "Points";
 pub const RUSSIAN_POINTS: &str = "Точки";
 pub const POINT_REF: &str = "BusinessProcessRoutePointRef";
+pub const POINT_REF_CATEGORY: &str = "RoutePointRef";
 pub const PROCESS_LINK_PROPERTY: &str = "18";
 pub const OBJECT_SLOT: u32 = 0;
 pub const REF_SLOT: u32 = 2;
@@ -36,7 +37,7 @@ pub const PROCESS_SLOTS: &[(&str, u32)] = &[
     ("Selection", 4),
     ("List", 6),
     ("Manager", 8),
-    ("RoutePointRef", POINT_REF_SLOT),
+    (POINT_REF_CATEGORY, POINT_REF_SLOT),
 ];
 pub const TASK_SLOTS: &[(&str, u32)] = &[
     ("Object", OBJECT_SLOT),

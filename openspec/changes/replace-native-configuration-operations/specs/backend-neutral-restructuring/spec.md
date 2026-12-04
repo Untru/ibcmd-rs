@@ -57,12 +57,27 @@ new column with the native empty reference representation.
 - **AND** native-free execution on each represented backend preserves the
   original application values and exact preimage/recovery conditions
 
+#### Scenario: A retained reference target belongs to another represented family
+
+- **GIVEN** complete active and effective metadata graphs and a native-shaped reference binding for a retained document, enumeration, exchange plan, characteristic/account/calculation chart, business process or task
+- **WHEN** an existing object's stage adds a direct reference attribute to that generated Ref identity
+- **THEN** the common planner SHALL select the exact declared target table and reference type without specializing the physical executor by metadata family
+- **AND** a legitimate multi-table owner SHALL have its main Ref and secondary generated table bindings distinguished and validated; ambiguous aliases, missing secondary identities and wrong categories SHALL refuse before publication
+- **AND** the new field, XDTO property, empty values, preserved records and recovery SHALL be verified on all three backends and both selected profiles
+
 #### Scenario: The reference graph is inconsistent
 
 - **WHEN** a required type, target, table allocation or descriptor binding is
   missing, ambiguous, changed or not represented by the measured rules
 - **THEN** publication SHALL refuse before any mutation rather than guessing
   a table or treating the reference type as a primitive type
+
+#### Scenario: A structural edit retains ordinary ExchangePlan owners
+
+- **GIVEN** the stage retains the exact non-distributed ExchangePlan descriptor census, and the locked DBNames, NamesTables, DBSchema and physical Node namespace agree with it while actual configuration-registration relations are absent
+- **WHEN** a separately verified structural addition changes another object
+- **THEN** the planner SHALL preserve every Node relation and its records while publishing the typed addition
+- **AND** an unproved Node owner, changed ExchangePlan, distributed plan or present configuration-registration relation SHALL require its own transition rather than treating registration as absent
 
 ### Requirement: Defined type expansion has no invented nesting ceiling
 

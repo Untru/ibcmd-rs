@@ -38,6 +38,29 @@ unrelated rows, storage widths/indexes, old source/restore behavior and the
 existing tested layout for every primitive operation. Reference target
 resolution may not silently fall back to an unknown type.
 
+The initial NamesTables/descriptor/XDTO/physical-schema builders already
+represent more reference families than Catalog and Document. Extend the
+retained direct-reference binding from their shared typed vocabulary:
+prove the generated Ref type/value pair belongs to the main table entry,
+and require the same declared XDTO reference type and exact physical
+identity. In particular a BusinessProcess legitimately has its primary
+table and separate RoutePointRef table sharing the owner UUID; do not
+collapse that pair into a single record or accept unrelated aliases. Bind
+the secondary entry to its schema-owned category, table kind and exact
+active/effective generated identities and DBNames allocation. Retain the
+full uniqueness, physical schema and complete descriptor graph checks for
+every family, including absence of a readable binding for non-reference
+objects such as document journals. No metadata-family-specific backend
+default or table migration is needed for the shared empty reference.
+
+Ordinary non-distributed ExchangePlans may allocate Node relations without
+configuration change-registration relations. Such retained owners must
+not block an otherwise proved structural update merely because DBNames
+contains a Node number. Reuse the closed, source-bound retained ExchangePlan
+descriptor census and the backend's locked exact physical node namespace,
+requiring actual absence of configuration registration tables. This does
+not admit a changed ExchangePlan or distributed registration write.
+
 ## Verification
 
 Start with the generated public File stage reproducing the real direct

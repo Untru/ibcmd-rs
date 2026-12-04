@@ -273,6 +273,11 @@ pub fn plan_change(
     if let Some(proof) = &registered_display {
         proof.require_source(source)?;
     }
+    let needs_structural = display.is_none()
+        && enum_order.is_none()
+        && registry_leaf.is_none()
+        && owned_templates.is_none()
+        && owned_forms.is_none();
     let typed_registration = if let Some(scope) = &context.distributed_live_registration
         && (registry_leaf.is_some()
             || owned_forms.is_some()
@@ -347,6 +352,14 @@ pub fn plan_change(
         }
     } else {
         !context.registration_work
+            || (needs_structural
+                && lifecycle.is_none()
+                && context.configuration_registration_absent == Some(true)
+                && super::registrations::registrationless_descriptor_scope(
+                    source,
+                    context.profile,
+                    context.node_relations.as_ref(),
+                )?)
     };
     ensure!(
         registration_free,
@@ -412,11 +425,6 @@ pub fn plan_change(
         verdict.reasons.clear();
         verdict.needs_restructuring = false;
     }
-    let needs_structural = display.is_none()
-        && enum_order.is_none()
-        && registry_leaf.is_none()
-        && owned_templates.is_none()
-        && owned_forms.is_none();
     ensure!(
         !changed_templates || (!needs_structural && lifecycle.is_none()),
         "changed existing Template or Style body cannot mix with an unmeasured structural or lifecycle publication"

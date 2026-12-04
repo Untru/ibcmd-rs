@@ -94,6 +94,45 @@ fn rows_with_target(
     extra_attribute: &str,
     include_target: bool,
 ) -> BTreeMap<String, Vec<u8>> {
+    rows_with_reference_targets(
+        scratch,
+        profile,
+        width,
+        extra_attribute,
+        include_target,
+        &[],
+    )
+}
+
+type ReferenceTarget = (&'static str, &'static str, &'static str);
+
+const EXTRA_REFERENCE_TARGETS: &[ReferenceTarget] = &[
+    ("Document", "Documents", "CovTemplate"),
+    ("Enum", "Enums", "CovTemplate"),
+    (
+        "ChartOfCharacteristicTypes",
+        "ChartsOfCharacteristicTypes",
+        "CovTemplate",
+    ),
+    ("ChartOfAccounts", "ChartsOfAccounts", "CovTemplate"),
+    (
+        "ChartOfCalculationTypes",
+        "ChartsOfCalculationTypes",
+        "CovTemplate",
+    ),
+    ("BusinessProcess", "BusinessProcesses", "CovTemplate"),
+    ("Task", "Tasks", "CovTask"),
+    ("ExchangePlan", "ExchangePlans", "CovTemplate"),
+];
+
+fn rows_with_reference_targets(
+    scratch: &Scratch,
+    profile: BootstrapProfile,
+    width: u32,
+    extra_attribute: &str,
+    include_target: bool,
+    targets: &[ReferenceTarget],
+) -> BTreeMap<String, Vec<u8>> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let (folder, version, catalog) = match profile {
         BootstrapProfile::Platform83 => (
@@ -116,6 +155,12 @@ fn rows_with_target(
             "<Catalog>CovTemplate</Catalog><Catalog>CovTarget</Catalog>",
         );
     }
+    for (kind, _, name) in targets {
+        configuration = configuration.replace(
+            "</ChildObjects>",
+            &format!("<{kind}>{name}</{kind}></ChildObjects>"),
+        );
+    }
     let mut files = vec![(
         source.join("Configuration.xml"),
         Arc::new(configuration.as_bytes().to_vec()),
@@ -128,6 +173,18 @@ fn rows_with_target(
         ));
     }
     let catalog = fs::read_to_string(fixtures.join(catalog)).unwrap();
+    let runtime = match profile {
+        BootstrapProfile::Platform83 => "8.3.27.2214",
+        BootstrapProfile::Platform85 => "8.5.1.1529",
+    };
+    let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
+    for (_, folder, name) in targets {
+        let path = PathBuf::from(folder).join(format!("{name}.xml"));
+        files.push((
+            source.join(&path),
+            Arc::new(fs::read(public.join(path)).unwrap()),
+        ));
+    }
     if include_target {
         let doc = ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(catalog.as_bytes())
             .unwrap();
@@ -402,6 +459,15 @@ fn staged_with_target(
         rows_with_target(&scratch, profile, 12, "", include_target),
     );
     file_apply::apply(&scratch.0, Some(profile)).unwrap();
+    let (table, record) = seed_catalog_record(&scratch);
+    stage(
+        &scratch,
+        rows_with_target(&scratch, profile, 30, "", include_target),
+    );
+    (scratch, table, record)
+}
+
+fn seed_catalog_record(scratch: &Scratch) -> (String, Vec<Cell>) {
     let mut db = FileDb::open(&scratch.0).unwrap();
     let params = db.config_rows("PARAMS").unwrap();
     let names = DbNames::parse_row(
@@ -459,22 +525,22 @@ fn staged_with_target(
     let mut db = FileDb::open(&scratch.0).unwrap();
     record = db.rows(&table).unwrap().remove(0);
     drop(db);
-    stage(
-        &scratch,
-        rows_with_target(&scratch, profile, 30, "", include_target),
-    );
-    (scratch, table, record)
+    (table, record)
 }
 
 const REFERENCE_ID: &str = "e7dceab2-4d6f-4d72-917e-fa9c12a1b4da";
 
 fn reference_attribute(target: &str) -> String {
+    named_reference_attribute("Catalog", target, "CovReference", REFERENCE_ID)
+}
+
+fn named_reference_attribute(kind: &str, target: &str, name: &str, id: &str) -> String {
     let mut attribute = ATTRIBUTE
-        .replace("9ce70b7a-323a-4aee-b905-14c77f7acba5", REFERENCE_ID)
-        .replace("<Name>StableText</Name>", "<Name>CovReference</Name>")
+        .replace("9ce70b7a-323a-4aee-b905-14c77f7acba5", id)
+        .replace("<Name>StableText</Name>", &format!("<Name>{name}</Name>"))
         .replace(
             "<v8:Type>xs:string</v8:Type>",
-            &format!("<v8:Type>cfg:CatalogRef.{target}</v8:Type>"),
+            &format!("<v8:Type>cfg:{kind}Ref.{target}</v8:Type>"),
         )
         .replace(
             "<FillValue xsi:type=\"xs:string\"/>",
@@ -484,6 +550,364 @@ fn reference_attribute(target: &str) -> String {
     let end = attribute.find("</v8:StringQualifiers>").unwrap() + "</v8:StringQualifiers>".len();
     attribute.replace_range(begin..end, "");
     attribute
+}
+
+#[test]
+fn populated_reference_additions_bind_every_retained_reference_family() {
+    verify_retained_reference_families(
+        &EXTRA_REFERENCE_TARGETS[..EXTRA_REFERENCE_TARGETS.len() - 1],
+    );
+}
+
+#[test]
+fn populated_reference_additions_preserve_registrationless_exchange_plan() {
+    verify_retained_reference_families(EXTRA_REFERENCE_TARGETS);
+}
+
+fn verify_retained_reference_families(targets: &[ReferenceTarget]) {
+    use crate::restructure::{caches::names_tables::NamesTables, xdto::Model};
+    use ibcmd_restructure::{
+        schema::{DbSchema, TypeEntry},
+        service_cache::rows,
+    };
+
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let scratch = fixture();
+        stage(
+            &scratch,
+            rows_with_reference_targets(&scratch, profile, 12, "", false, targets),
+        );
+        file_apply::apply(&scratch.0, Some(profile)).unwrap_or_else(|error| {
+            panic!("{profile:?} initial reference family fixture: {error:#}")
+        });
+        let (table, record) = seed_catalog_record(&scratch);
+        let old_fields = FileDb::open(&scratch.0)
+            .unwrap()
+            .table(&table)
+            .unwrap()
+            .fields
+            .clone();
+        let attrs = targets
+            .iter()
+            .enumerate()
+            .map(|(index, (kind, _, target))| {
+                let id = uuid::Uuid::from_u128(0x8750_1000 + index as u128).to_string();
+                (id, format!("Ref{kind}"), kind, target)
+            })
+            .collect::<Vec<_>>();
+        let added = attrs
+            .iter()
+            .map(|(id, name, kind, target)| named_reference_attribute(kind, target, name, id))
+            .collect::<String>();
+        stage(
+            &scratch,
+            rows_with_reference_targets(&scratch, profile, 12, &added, false, targets),
+        );
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let report = file_apply::apply(&scratch.0, Some(profile)).unwrap_or_else(|error| {
+            panic!("{profile:?} retained reference family publication: {error:#}")
+        });
+        assert_eq!(report.restructured_tables, 1);
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let params = db.config_rows("PARAMS").unwrap();
+        let row = |name: &str| {
+            &params
+                .iter()
+                .find(|row| row.file_name == name)
+                .unwrap()
+                .binary
+        };
+        let names = DbNames::parse_row(row("DBNames")).unwrap();
+        let bindings = NamesTables::parse(
+            &crate::restructure::names::inflate(row(rows::NAMES_TABLES)).unwrap(),
+        )
+        .unwrap();
+        let xdto = crate::restructure::names::inflate(row(rows::XDTO)).unwrap();
+        let model = Model::open(&xdto).unwrap();
+        let xml = std::str::from_utf8(model.xml()).unwrap();
+        let actual = db.rows(&table).unwrap().remove(0);
+        let definition = db.table(&table).unwrap().clone();
+        for (field, expected) in old_fields.iter().zip(&record) {
+            let position = definition
+                .fields
+                .iter()
+                .position(|next| next.name == field.name)
+                .unwrap();
+            if field.kind != FieldKind::RowVersion {
+                assert_eq!(&actual[position], expected);
+            }
+        }
+        db.verify_table_indexes(&table).unwrap();
+        assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+        drop(db);
+        let mut session = open_for_write(&scratch.0).unwrap();
+        let source = file::read(&mut session).unwrap();
+        let schema = DbSchema::parse(
+            &source
+                .configuration
+                .schema_storage
+                .iter()
+                .find(|row| row.id == 0)
+                .unwrap()
+                .current_schema,
+        )
+        .unwrap();
+        let fields = schema
+            .named(table.trim_start_matches('_'))
+            .unwrap()
+            .fields()
+            .unwrap();
+        for (id, name, kind, target) in &attrs {
+            let binding = bindings
+                .entries
+                .iter()
+                .find(|entry| entry.name == format!("{kind}.{target}"))
+                .unwrap()
+                .table
+                .as_ref()
+                .unwrap();
+            let number = names.number_of(id, "Fld").unwrap();
+            let field = fields
+                .iter()
+                .find(|field| field.name == format!("Fld{number}"))
+                .unwrap();
+            assert_eq!(
+                field.types,
+                vec![TypeEntry::new("R", 0, 0, &binding.sql, 3)],
+                "{kind}"
+            );
+            assert!(!field.nullable, "{kind}");
+            let position = definition
+                .fields
+                .iter()
+                .position(|field| field.name == format!("_FLD{number}RREF"))
+                .unwrap();
+            assert_eq!(definition.fields[position].length, 16);
+            assert_eq!(actual[position], Cell::Binary(vec![0; 16]), "{kind}");
+            assert!(
+                xml.contains(&crate::restructure::caches::xdto_types::reference_property(
+                    name,
+                    &format!("{kind}Ref.{target}"),
+                    false
+                )),
+                "{kind} XDTO property"
+            );
+        }
+        drop(session);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            before
+        );
+        // Compare every unrelated physical relation, including the seeded
+        // ExchangePlan own node and the process/task companion relations.
+        let restored = scratch.0.join("restored-preimage");
+        fs::create_dir(&restored).unwrap();
+        fs::copy(
+            ibcmd_filedb::backup_file(&scratch.0),
+            restored.join("1Cv8.1CD"),
+        )
+        .unwrap();
+        let mut prior = FileDb::open(&restored).unwrap();
+        let mut current = FileDb::open(&scratch.0).unwrap();
+        let preserved = prior
+            .tables()
+            .filter(|relation| {
+                !relation.name.eq_ignore_ascii_case(&table)
+                    && ![
+                        "CONFIG",
+                        "CONFIGSAVE",
+                        "PARAMS",
+                        "FILES",
+                        "SCHEMASTORAGE",
+                        "DBSCHEMA",
+                    ]
+                    .contains(&relation.name.as_str())
+            })
+            .map(|relation| relation.name.clone())
+            .collect::<Vec<_>>();
+        for name in preserved {
+            let old = prior.table(&name).unwrap();
+            let next = current.table(&name).unwrap();
+            assert_eq!(old.fields, next.fields, "{name}");
+            assert_eq!(old.indexes, next.indexes, "{name}");
+            assert_eq!(
+                prior.rows(&name).unwrap(),
+                current.rows(&name).unwrap(),
+                "{name}"
+            );
+            assert_eq!(
+                prior.verify_table_indexes(&name).unwrap(),
+                current.verify_table_indexes(&name).unwrap(),
+                "{name}"
+            );
+        }
+        drop(prior);
+        drop(current);
+        let after = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        assert!(
+            file_apply::apply(&scratch.0, Some(profile))
+                .unwrap()
+                .nothing_to_apply
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), after);
+    }
+}
+
+#[test]
+fn inconsistent_process_point_reference_binding_never_publishes() {
+    use crate::restructure::caches::names_tables::NamesTables;
+    use ibcmd_restructure::{
+        schema::business_task_layout as process, service_cache::rows::NAMES_TABLES,
+    };
+    // A process and its actual task form a closed minimal target graph.
+    let targets = EXTRA_REFERENCE_TARGETS
+        .iter()
+        .copied()
+        .filter(|(kind, _, _)| *kind == process::BUSINESS_PROCESS || *kind == process::TASK)
+        .collect::<Vec<_>>();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for drift in ["missing", "alias", "wrong-allocation", "duplicate"] {
+            let scratch = fixture();
+            stage(
+                &scratch,
+                rows_with_reference_targets(&scratch, profile, 12, "", false, &targets),
+            );
+            file_apply::apply(&scratch.0, Some(profile)).unwrap();
+            let attribute = named_reference_attribute(
+                process::BUSINESS_PROCESS,
+                "CovTemplate",
+                "CovReference",
+                REFERENCE_ID,
+            );
+            stage(
+                &scratch,
+                rows_with_reference_targets(&scratch, profile, 12, &attribute, false, &targets),
+            );
+            let mut db = FileDb::open(&scratch.0).unwrap();
+            let mut params = db.config_rows("PARAMS").unwrap();
+            drop(db);
+            let row = params
+                .iter_mut()
+                .find(|row| row.file_name == NAMES_TABLES)
+                .unwrap();
+            let mut names =
+                NamesTables::parse(&crate::restructure::names::inflate(&row.binary).unwrap())
+                    .unwrap();
+            let point_name = format!(
+                "{}.CovTemplate.{}",
+                process::BUSINESS_PROCESS,
+                process::POINTS_SUFFIX
+            );
+            let position = names
+                .entries
+                .iter()
+                .position(|entry| entry.name == point_name)
+                .unwrap();
+            let expected = match drift {
+                "missing" => {
+                    names.entries.remove(position);
+                    "BusinessProcess route-point NamesTables binding"
+                }
+                "alias" => {
+                    let main = names
+                        .entries
+                        .iter()
+                        .find(|entry| {
+                            entry.name == format!("{}.CovTemplate", process::BUSINESS_PROCESS)
+                        })
+                        .unwrap()
+                        .table
+                        .as_ref()
+                        .unwrap()
+                        .type_id
+                        .clone();
+                    names.entries[position].table.as_mut().unwrap().type_id = main;
+                    "duplicate reference type NamesTables binding"
+                }
+                "wrong-allocation" => {
+                    names.entries[position].table.as_mut().unwrap().number += 1;
+                    "BusinessProcess route-point NamesTables identity differs"
+                }
+                "duplicate" => {
+                    names.entries.push(names.entries[position].clone());
+                    "duplicate BusinessProcess route-point NamesTables binding"
+                }
+                _ => unreachable!(),
+            };
+            row.binary = deflate(&names.render()).unwrap();
+            row.data_size = row.binary.len() as u64;
+            open_for_write(&scratch.0)
+                .unwrap()
+                .replace("PARAMS", &params)
+                .unwrap();
+            let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+            let backup = fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap();
+            let error = file_apply::apply(&scratch.0, Some(profile)).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{profile:?} {drift}: {error:#}"
+            );
+            assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+                backup
+            );
+        }
+    }
+}
+
+#[test]
+fn structural_reference_edit_refuses_a_drifted_registrationless_node_census() {
+    use crate::restructure::caches::names_tables::NamesTables;
+    use ibcmd_restructure::service_cache::rows::NAMES_TABLES;
+    let targets = &EXTRA_REFERENCE_TARGETS[EXTRA_REFERENCE_TARGETS.len() - 1..];
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let scratch = fixture();
+        stage(
+            &scratch,
+            rows_with_reference_targets(&scratch, profile, 12, "", false, targets),
+        );
+        file_apply::apply(&scratch.0, Some(profile)).unwrap();
+        let attribute =
+            named_reference_attribute("ExchangePlan", "CovTemplate", "RefExchange", REFERENCE_ID);
+        stage(
+            &scratch,
+            rows_with_reference_targets(&scratch, profile, 12, &attribute, false, targets),
+        );
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let mut params = db.config_rows("PARAMS").unwrap();
+        drop(db);
+        let row = params
+            .iter_mut()
+            .find(|row| row.file_name == NAMES_TABLES)
+            .unwrap();
+        let mut names =
+            NamesTables::parse(&crate::restructure::names::inflate(&row.binary).unwrap()).unwrap();
+        let entry = names
+            .entries
+            .iter_mut()
+            .find(|entry| entry.name == "ExchangePlan.CovTemplate")
+            .unwrap();
+        entry.table.as_mut().unwrap().number += 1;
+        row.binary = deflate(&names.render()).unwrap();
+        row.data_size = row.binary.len() as u64;
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("PARAMS", &params)
+            .unwrap();
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let backup = fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap();
+        let error = file_apply::apply(&scratch.0, Some(profile)).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("registration") || format!("{error:#}").contains("Node"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            backup
+        );
+    }
 }
 
 #[test]
