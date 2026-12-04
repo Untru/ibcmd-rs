@@ -162,3 +162,14 @@ the separate Form cohort must not masquerade as an inline resource.
 Prove both correspondence variants in the public recorder's complete
 declared scope without altering accounting movements, indexes or type
 services. No unmeasured list-role is synthesized.
+
+### Specialized CalculationRegister owner
+
+Bind the seven stored classes including separate Recalculation, Template
+and Form membership, with semantic Resource/Attribute/Dimension/
+Recalculation/Form/Template/Command order. Retain the verified initial
+chart/recorder graph and generated register identities. Admit only the
+existing no-inline-members calculation model plus individually bound Form
+declarations; do not broaden unrelated schedule, recalculation or action
+period semantics. Exercise the base-period on/off public scope, including
+all four recorder-bound registers, without inferring list-form role codes.

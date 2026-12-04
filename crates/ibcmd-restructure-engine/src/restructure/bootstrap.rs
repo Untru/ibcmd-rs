@@ -676,6 +676,7 @@ pub fn plan_with_clock(
                             "calculation register identity differs from staged owner"
                         );
                         records.push(register.record(&mut classes, &uuid)?);
+                        records.extend(owned.records_for_parent(&object, &mut classes)?);
                         calculation_registers.push(register);
                         continue;
                     }

@@ -6,8 +6,9 @@ use super::super::{DescriptorContext, types::object_uuid, xml::Element};
 use super::{
     ACCOUNTING_ATTRIBUTES, ACCOUNTING_COMMANDS, ACCOUNTING_DIMENSIONS, ACCOUNTING_FORMS,
     ACCOUNTING_RESOURCES, ACCUM_ATTRIBUTES, ACCUM_COMMANDS, ACCUM_DIMENSIONS, ACCUM_FORMS,
-    ACCUM_RESOURCES, IR_ATTRIBUTES, IR_COMMANDS, IR_DIMENSIONS, IR_FORMS, IR_RESOURCES, TEMPLATES,
-    parts::collection,
+    ACCUM_RESOURCES, CALC_ATTRIBUTES, CALC_COMMANDS, CALC_DIMENSIONS, CALC_FORMS,
+    CALC_RECALCULATIONS, CALC_RESOURCES, IR_ATTRIBUTES, IR_COMMANDS, IR_DIMENSIONS, IR_FORMS,
+    IR_RESOURCES, TEMPLATES, parts::collection,
 };
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::{
@@ -20,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const INFORMATION: &str = ibcmd_schema::metadata_storage_facts::INFORMATION_REGISTER_KIND;
 const ACCUMULATION: &str = ibcmd_schema::accumulation_register::KIND;
 const ACCOUNTING: &str = ibcmd_schema::accounting_register::KIND;
+const CALCULATION: &str = ibcmd_schema::calculation_families::REGISTER_KIND;
 #[derive(Clone, Copy)]
 struct GroupSpec {
     class: &'static str,
@@ -112,11 +114,34 @@ const ACCOUNTING_LAYOUT: Layout = Layout {
     form_class: ACCOUNTING_FORMS,
     references: &["DefaultListForm", "AuxiliaryListForm"],
 };
+const CALCULATION_LAYOUT: Layout = Layout {
+    stored: &[
+        inline(CALC_ATTRIBUTES, "Attribute"),
+        separate(CALC_RECALCULATIONS, "Recalculation"),
+        separate(TEMPLATES, TEMPLATE_KIND),
+        inline(CALC_RESOURCES, "Resource"),
+        separate(CALC_FORMS, FORM_KIND),
+        inline(CALC_COMMANDS, "Command"),
+        inline(CALC_DIMENSIONS, "Dimension"),
+    ],
+    registry: &[
+        CALC_RESOURCES,
+        CALC_ATTRIBUTES,
+        CALC_DIMENSIONS,
+        CALC_RECALCULATIONS,
+        CALC_FORMS,
+        TEMPLATES,
+        CALC_COMMANDS,
+    ],
+    form_class: CALC_FORMS,
+    references: &["DefaultListForm", "AuxiliaryListForm"],
+};
 fn layout(kind: &str) -> Option<&'static Layout> {
     match kind {
         INFORMATION => Some(&INFORMATION_LAYOUT),
         ACCUMULATION => Some(&ACCUMULATION_LAYOUT),
         ACCOUNTING => Some(&ACCOUNTING_LAYOUT),
+        CALCULATION => Some(&CALCULATION_LAYOUT),
         _ => None,
     }
 }

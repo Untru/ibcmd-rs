@@ -6373,6 +6373,42 @@ fn existing_file_owned_accounting_register_managed_forms_on_both_exact_profiles(
     );
 }
 
+#[test]
+fn existing_file_owned_calculation_register_managed_forms_on_both_exact_profiles() {
+    existing_file_specialty_nil_form_owners(
+        &[
+            (
+                "CalculationRegisters",
+                "CalculationRegister",
+                "CovTemplate_Calc",
+            ),
+            (
+                "CalculationRegisters",
+                "CalculationRegister",
+                "CovBasePeriod_true_Calc",
+            ),
+        ],
+        &[
+            (
+                "ChartsOfCalculationTypes",
+                "ChartOfCalculationTypes",
+                "CovCalculationTypes",
+            ),
+            ("Documents", "Document", "CovCalculationRecorder"),
+            (
+                "CalculationRegisters",
+                "CalculationRegister",
+                "CovIncludeHelpInContents_true_Calc",
+            ),
+            (
+                "CalculationRegisters",
+                "CalculationRegister",
+                "CovUseStandardCommands_false_Calc",
+            ),
+        ],
+    );
+}
+
 fn existing_file_specialty_nil_form_owners(
     families: &[(&str, &str, &str)],
     companions: &[(&str, &str, &str)],

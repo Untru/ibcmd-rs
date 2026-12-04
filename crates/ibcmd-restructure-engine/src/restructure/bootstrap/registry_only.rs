@@ -415,6 +415,14 @@ pub(super) fn verify(
                     || kind == super::accumulation_registers::KIND
                     || super::business_task::admitted(kind)
                     || kind == super::accounting_registers::KIND
+                    || (kind == super::calculation_families::REGISTER
+                        && element
+                            .child("ChildObjects")
+                            .is_some_and(|children| children
+                                .children
+                                .iter()
+                                .all(|child| child.name
+                                    == ibcmd_restructure::service_cache::FORM_KIND)))
                     || (ibcmd_metadata_model::metadata_model::simple::specialized_form_owner(kind)
                         && element
                             .child("ChildObjects")
@@ -664,11 +672,14 @@ pub(super) fn verify(
             .transpose()?;
         let calculation_register = (candidate.kind == super::calculation_families::REGISTER)
             .then(|| {
+                let forms =
+                    bound_register_forms(&candidate.kind, &header.uuid, &candidate.tree, owned)?;
                 super::calculation_families::decode_register(
                     &candidate.xml,
                     header.clone(),
                     object_names(&candidate.kind, &candidate.tree)?,
                     &compiler,
+                    &forms.identities,
                 )
             })
             .transpose()?;

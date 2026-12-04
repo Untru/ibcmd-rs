@@ -5644,7 +5644,10 @@ mod tests {
                         } else {
                             "DefaultRecordForm"
                         }
-                    } else if matches!(kind, "AccumulationRegister" | "AccountingRegister") {
+                    } else if matches!(
+                        kind,
+                        "AccumulationRegister" | "AccountingRegister" | "CalculationRegister"
+                    ) {
                         if state == 2 {
                             "AuxiliaryListForm"
                         } else {
@@ -5879,6 +5882,56 @@ mod tests {
         );
     }
 
+    const CALCULATION_FORM_OWNERS: &[(&str, &str, &str)] = &[
+        (
+            "CalculationRegisters",
+            "CalculationRegister",
+            "CovTemplate_Calc",
+        ),
+        (
+            "CalculationRegisters",
+            "CalculationRegister",
+            "CovBasePeriod_true_Calc",
+        ),
+    ];
+    const CALCULATION_FORM_COMPANIONS: &[(&str, &str, &str)] = &[
+        (
+            "ChartsOfCalculationTypes",
+            "ChartOfCalculationTypes",
+            "CovCalculationTypes",
+        ),
+        ("Documents", "Document", "CovCalculationRecorder"),
+        (
+            "CalculationRegisters",
+            "CalculationRegister",
+            "CovIncludeHelpInContents_true_Calc",
+        ),
+        (
+            "CalculationRegisters",
+            "CalculationRegister",
+            "CovUseStandardCommands_false_Calc",
+        ),
+    ];
+
+    #[test]
+    fn owned_calculation_register_managed_forms_bind_initial_and_existing_sql_plans() {
+        exercise_owned_managed_form(|profile, state| {
+            reference_form_stage_with_companions(
+                profile,
+                state,
+                false,
+                CALCULATION_FORM_OWNERS,
+                CALCULATION_FORM_COMPANIONS,
+            )
+        });
+    }
+
+    #[test]
+    fn owned_calculation_register_managed_forms_refuse_roles_and_wrong_groups() {
+        // This generated register scope has no inline fields or separate recalculation.
+        exercise_register_form_refusals(CALCULATION_FORM_OWNERS, CALCULATION_FORM_COMPANIONS, "");
+    }
+
     #[test]
     fn owned_information_register_managed_forms_refuse_roles_and_unrelated_member_groups() {
         exercise_register_form_refusals(
@@ -5980,6 +6033,9 @@ mod tests {
                 let mut changed = after.clone();
                 changed.insert(owner.clone(), deflate(&serialize_row(&swapped)).unwrap());
                 assert!(project(&changed).is_err());
+                if unrelated.is_empty() {
+                    continue;
+                }
                 let member = declared
                     .direct
                     .iter()

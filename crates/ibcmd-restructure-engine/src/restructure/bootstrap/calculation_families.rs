@@ -5,6 +5,7 @@ use ibcmd_metadata_model::metadata_model::{
     common::{Header, Localized},
     export::ObjectNames,
     native_text,
+    registers::owned_forms as register_forms,
     xml::{Element, MetadataXml},
     xml_names::is_ncname,
 };
@@ -343,6 +344,7 @@ pub(super) fn decode_register(
     mut header: Header,
     names: ObjectNames,
     compiler: &DescriptorContext,
+    form_ids: &[String],
 ) -> Result<Register> {
     // Registry verification has already reproduced the complete stored AST.
     // Register names and generated pairs come from its dedicated raw decoder;
@@ -355,10 +357,21 @@ pub(super) fn decode_register(
     ensure!(
         names.uuid == header.uuid
             && names.full_name == format!("{REGISTER}.{}", header.name)
-            && object
-                .child("ChildObjects")
-                .is_some_and(|c| c.children.is_empty()),
+            && object.child("ChildObjects").is_some(),
         "calculation register identity or own children are unrepresented"
+    );
+    let declared_forms = object
+        .child("ChildObjects")
+        .context("calculation register ChildObjects")?
+        .children
+        .iter()
+        .map(|child| {
+            register_forms::source_member_identity(REGISTER, &header.name, child, compiler)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ensure!(
+        declared_forms == form_ids,
+        "calculation register Form declaration differs from closed graph"
     );
     validate_empty(props, l::REGISTER_EMPTY_PROPERTIES)?;
     ensure!(
