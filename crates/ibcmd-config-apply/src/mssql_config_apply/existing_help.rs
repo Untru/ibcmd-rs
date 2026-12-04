@@ -498,12 +498,22 @@ fn read_inputs(
             "Role/Help asset name collision"
         );
         let staged_rights = read_named_rows(client, database, SelectedTable::ConfigSave, &rights)?;
-        let active_rights = crate::portable::active_role_body_names(
-            &rights,
-            &staged_rights,
-            active_versions,
-            staged_versions,
-        )?;
+        let active_rights = if include_eds
+            && !rights.is_empty()
+            && eds_files::table_field_removal_hint(&active, &effective(&active, &staged))?
+        {
+            // A retained Role may refer to an inline Field even when its own
+            // body was not staged. Bind every declared body/absence to the
+            // transaction guard, rather than selecting changed Rights alone.
+            rights.clone()
+        } else {
+            crate::portable::active_role_body_names(
+                &rights,
+                &staged_rights,
+                active_versions,
+                staged_versions,
+            )?
+        };
         active.extend(read_named_rows(
             client,
             database,

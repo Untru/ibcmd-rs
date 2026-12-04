@@ -47,6 +47,7 @@ pub(super) fn candidate(check: &Verdict) -> bool {
                 &note.evidence,
                 NoteEvidence::NativeDimensionFieldRegeneration
                     | NoteEvidence::NativeEdsTableFieldAppend { .. }
+                    | NoteEvidence::NativeEdsTableFieldRemoval { .. }
             )
         })
 }

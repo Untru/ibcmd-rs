@@ -145,6 +145,9 @@ pub enum NoteEvidence {
     NativeEdsTableFieldAppend {
         fields: Vec<String>,
     },
+    NativeEdsTableFieldRemoval {
+        fields: Vec<String>,
+    },
     Descriptor {
         kind: String,
         path: Vec<Seg>,
@@ -263,6 +266,7 @@ impl Verdict {
             &note.evidence,
             NoteEvidence::NativeDimensionFieldRegeneration
                 | NoteEvidence::NativeEdsTableFieldAppend { .. }
+                | NoteEvidence::NativeEdsTableFieldRemoval { .. }
         ) {
             self.stats.eds_service_changes += 1;
         }
@@ -468,7 +472,16 @@ mod tests {
                 fields: vec!["new field".into()],
             },
         });
+        verdict.push_note(Note {
+            object: String::new(),
+            file_name: String::new(),
+            property: String::new(),
+            change: String::new(),
+            evidence: NoteEvidence::NativeEdsTableFieldRemoval {
+                fields: vec!["removed field".into()],
+            },
+        });
         assert_eq!(verdict.notes.len(), MAX_NOTES);
-        assert_eq!(verdict.stats.eds_service_changes, 2);
+        assert_eq!(verdict.stats.eds_service_changes, 3);
     }
 }

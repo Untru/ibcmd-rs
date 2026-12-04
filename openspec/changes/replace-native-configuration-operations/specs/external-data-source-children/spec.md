@@ -84,3 +84,34 @@ or restoring forms. No external data-source connection shall be established.
 - **WHEN** the source or staged graph is validated
 - **THEN** it SHALL refuse before publishing rather than using a different
   family's wrapper, discarding the form or changing unrelated EDS records
+
+### Requirement: Existing external Table field membership
+
+For a retained virtual Table the planner SHALL reconcile changes in its
+declared inline Field membership with the complete source-bound Registry,
+XDTO and EDB owner payloads. It SHALL preserve unrelated metadata,
+DBNames, physical relations, data and all other source identities, without
+connecting to the external data source. The checker SHALL distinguish a
+proved membership transition from unclassified changes to the Table.
+
+#### Scenario: A trailing field is appended and then removed
+
+- **GIVEN** a complete measured existing Table and an otherwise unchanged
+  Table descriptor with additional trailing Field records
+- **WHEN** the candidate publishes the append and then restores the exact
+  earlier descriptor using its ordinary guarded apply route
+- **THEN** the logical Registry, XDTO and EDB owner payloads SHALL return to
+  the independent initial projection, with all retained metadata identities,
+  physical definitions and unrelated data unchanged
+- **AND** the next identical apply SHALL be a no-op on both profiles and
+  every qualified backend
+
+#### Scenario: A field still has a retained metadata reference
+
+- **GIVEN** a removed Field with an unresolved retained descriptor or Rights
+  reference, a non-leaf Registry record, stale service preimage or an
+  inconsistent membership identity
+- **WHEN** the candidate plans the removal
+- **THEN** it SHALL refuse before publication and retain the complete staged
+  preimage; no guessed field removal, altered Rights body or orphaned
+  Registry record SHALL be published

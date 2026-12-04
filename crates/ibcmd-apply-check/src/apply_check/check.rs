@@ -835,9 +835,11 @@ pub(super) fn compare_descriptor(
             if kind == eds::DIMENSION_TABLE_KIND {
                 Ok(eds::dimension_builtin_regeneration(&before, &after, name)?
                     .then_some(NoteEvidence::NativeDimensionFieldRegeneration))
+            } else if let Some(fields) = eds::appended_table_fields(&before, &after, name)? {
+                Ok(Some(NoteEvidence::NativeEdsTableFieldAppend { fields }))
             } else {
-                Ok(eds::appended_table_fields(&before, &after, name)?
-                    .map(|fields| NoteEvidence::NativeEdsTableFieldAppend { fields }))
+                Ok(eds::removed_table_fields(&before, &after, name)?
+                    .map(|fields| NoteEvidence::NativeEdsTableFieldRemoval { fields }))
             }
         });
         match transition {
@@ -849,7 +851,10 @@ pub(super) fn compare_descriptor(
                     NoteEvidence::NativeEdsTableFieldAppend { .. } => {
                         "EDS virtual Table appended Field records; derived Registry/XDTO/EDB service update required"
                     }
-                    _ => unreachable!("only the two typed EDS transitions are returned"),
+                    NoteEvidence::NativeEdsTableFieldRemoval { .. } => {
+                        "EDS virtual Table removed trailing Field records; derived Registry/XDTO/EDB service update required"
+                    }
+                    _ => unreachable!("only typed EDS transitions are returned"),
                 };
                 verdict.push_note(Note {
                     object: label,
@@ -870,7 +875,7 @@ pub(super) fn compare_descriptor(
                     name,
                     "",
                     &format!(
-                        "invalid EDS descriptor identity or append-only field binding: {error:#}"
+                        "invalid EDS descriptor identity or trailing field membership binding: {error:#}"
                     ),
                 ));
                 descriptor::unresolved(

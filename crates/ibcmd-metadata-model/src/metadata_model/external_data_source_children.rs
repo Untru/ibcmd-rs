@@ -1424,6 +1424,18 @@ pub fn appended_table_fields(
     ))
 }
 
+/// Classify the exact inverse of the stored trailing Field append; all
+/// surviving records and every non-membership token must remain identical.
+/// Publication still has to prove that no retained references or cache
+/// records depend on the removed Field identities.
+pub fn removed_table_fields(
+    before: &Brace,
+    after: &Brace,
+    owner: &str,
+) -> Result<Option<Vec<String>>> {
+    appended_table_fields(after, before, owner)
+}
+
 /// Verify a stored DimensionTable against its exact projected Designer XML.
 /// Native XML import generates a new pair of hidden field UUIDs on each
 /// compilation. Reconstruct using only the two identities actually found in
@@ -1704,7 +1716,16 @@ mod tests {
             Brace::atom(fields.len() - schema::COLLECTION_ITEMS_START);
         assert_eq!(
             appended_table_fields(&before, &after, &owner).unwrap(),
+            Some(vec![id.clone()])
+        );
+        assert_eq!(
+            removed_table_fields(&after, &before, &owner).unwrap(),
             Some(vec![id])
+        );
+        assert!(
+            removed_table_fields(&before, &after, &owner)
+                .unwrap()
+                .is_none()
         );
         // A changed existing member is not an append-only transition.
         let mut changed = after.clone();
@@ -1716,6 +1737,11 @@ mod tests {
         node.as_list_mut().unwrap()[HeaderLayout::COMMENT] = Brace::str("unrelated edit");
         assert!(
             appended_table_fields(&before, &changed, &owner)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            removed_table_fields(&changed, &before, &owner)
                 .unwrap()
                 .is_none()
         );

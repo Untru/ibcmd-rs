@@ -34,6 +34,10 @@ PROBES = (
 
 # Frozen, generated Coverage control; no application data or source connection.
 APPEND_RECEIPT = '51beaa26903d91b4fe1b0d2ca4a3eb4edda9d8a74c6782fbf700579a7925034e'
+INITIAL_RECEIPTS = {
+    PROFILES[0]: 'b5ba193e86c696bbb6ae2f55e5aeb39ff6cce230503e0051c61d7d48ff47a2ab',
+    PROFILES[1]: 'ed6e5b8f652aa78c5478ebed00a14174ee3e5bda5e5209c2f017a0af48c0f1f8',
+}
 APPEND_PATH = 'ExternalDataSources/CovNestedEDS_Full/Tables/CovTable.xml'
 APPEND_REFERENCE = 'ExternalDataSource.CovNestedEDS_Full.Table.CovTable.Field.CovExtraField'
 XDTO = 'ea13a2c9-0c2f-40fa-b855-710387e3271d.si'
@@ -44,6 +48,7 @@ def append_control(profile):
     original = LAB/'native-original-nested-eds-coverage-oracle-20261203'/profile
     oracle = LAB/'existing-nested-eds-update-fc6b93b1a-663290ae'/profile/'extra-field'
     require(HELPER.sha(replay/'manifest.json') == APPEND_RECEIPT, 'appended field replay receipt differs')
+    require(HELPER.sha(original/'receipt.json') == INITIAL_RECEIPTS[profile], 'native initial control receipt differs')
     case, = [item for item in json.loads((replay/'manifest.json').read_text(encoding='utf8'))['cases'] if item['profile'] == profile]
     require(case['strict_pass'] and HELPER.sha(original/'applied.1CD') == case['frozen_sha256'], 'frozen initial File control differs')
     require(HELPER.sha(oracle/'manifest.json') == case['oracle_receipt_sha256'], 'native append receipt differs')
@@ -60,6 +65,25 @@ def append_control(profile):
     require(len(rows) == 1 and rows[0]['part'] == 0, 'native EDB owner is not unique')
     expected_edb = inflate(bytes.fromhex(rows[0]['hex']))
     return original/'applied.1CD', baseline, target, name, expected_edb
+
+
+def native_initial_cache_control(profile):
+    original = LAB/'native-original-nested-eds-coverage-oracle-20261203'/profile
+    require(HELPER.sha(original/'receipt.json') == INITIAL_RECEIPTS[profile], 'native initial control receipt differs')
+    receipt = json.loads((original/'receipt.json').read_text(encoding='utf8'))
+    snapshot = original/'applied.json'
+    require(HELPER.sha(snapshot) == receipt['applied_snapshot_sha256'], 'native initial snapshot differs')
+    services = json.loads(snapshot.read_text(encoding='utf8'))['services']
+    def bodies(rows, selected):
+        result = {}
+        for row in rows:
+            name = row['name'].lower()
+            if not selected(name):
+                continue
+            require(row['part'] == 0 and name not in result, 'native control has unexpected multipart body')
+            result[name] = inflate(bytes.fromhex(row['hex']))
+        return result
+    return bodies(services['FILES'], lambda name:name.startswith('edb_')), bodies(services['PARAMS'], lambda name:name in (SQL.REGISTRY,XDTO))
 
 
 def inflate(packed):
@@ -331,15 +355,50 @@ class AppendFieldCase(OWN.OwnCase):
         repeated = self.capture('append-repeated')
         repeat = SQL.differences(after, repeated)
         require(repeat['catalog_equal'] and not repeat['tables_changed'], 'repeat changed published database')
+        if self.args.scenario == 'field-inverse':
+            self.inverse(initial, baseline, before, before_ids, old_edbs, owner, repeated)
         require(HELPER.sha(frozen) == frozen_hash and append_control(self.profile)[1:] == (baseline,target,owner,expected_edb), 'immutable append control changed')
         self.receipt.update(success=True, repeat_exact=True, stage_empty=True, repeat=repeat)
+        self.record()
+
+    def inverse(self, initial, baseline, before, before_ids, old_edbs, owner, appended):
+        self.import_source('inverse-import', initial)
+        staged = self.capture('inverse-staged')
+        self.stage_change('inverse-stage-delta', appended, staged)
+        self.apply('inverse-apply', staged)
+        after = self.capture('inverse-applied')
+        delta = SQL.differences(appended, after)
+        require(delta['catalog_equal'] and not delta['nonservice_tables_changed'] and SQL.stage_empty(after), 'inverse changed schema/nonservice data or left stage')
+        require(SQL.dbnames_payloads(before) == SQL.dbnames_payloads(after), 'inverse changed DBNames')
+        restored = edb_rows(after)
+        require(restored.keys() == old_edbs.keys(), 'inverse EDB census differs')
+        exact = {name: inflate(row[2]) == inflate(restored[name][2]) for name,row in old_edbs.items()}
+        require(all(exact.values()) and all(restored[name] == old_edbs[name] for name in restored if name != owner), 'inverse EDB payloads differ')
+        caches = {name: SQL.param_plain(before, name) == SQL.param_plain(after, name) for name in (SQL.REGISTRY,XDTO)}
+        require(all(caches.values()), 'inverse Registry/XDTO differs from initial state')
+        native_edbs, native_caches = native_initial_cache_control(self.profile)
+        require(native_edbs.keys() == restored.keys() and set(native_caches) == set(caches), 'native initial cache census differs')
+        native_edb_exact = {name: inflate(restored[name][2]) == payload for name,payload in native_edbs.items()}
+        native_cache_exact = {name: SQL.param_plain(after, name) == payload for name,payload in native_caches.items()}
+        self.receipt['inverse_native_file_comparison'] = {'edb_logical_exact':native_edb_exact,'cache_logical_exact':native_cache_exact}
+        self.record()
+        output = self.run/'inverse-export'
+        self.export('inverse-export', output)
+        require(HELPER.hashes(source_tree(output)) == baseline, 'inverse source differs')
+        ids, _ = OWN.dump_info((output/'ConfigDumpInfo.xml').read_bytes(), self.profile)
+        require(ids == before_ids, 'inverse ConfigDumpInfo identities differ')
+        self.apply('inverse-repeat', after)
+        repeated = self.capture('inverse-repeated')
+        repeat = SQL.differences(after, repeated)
+        require(repeat['catalog_equal'] and not repeat['tables_changed'], 'inverse repeat changed published database')
+        self.receipt['inverse'] = {'cache_exact':caches,'edb_logical_exact':exact,'identity_sha256':OWN.identity_digest(ids),'publication':delta,'repeat':repeat,'success':True}
         self.record()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=('mssql','postgres','all'), default='all')
-    parser.add_argument('--scenario', choices=('forms','append-field'), default='forms')
+    parser.add_argument('--scenario', choices=('forms','append-field','field-inverse'), default='forms')
     parser.add_argument('--ingress', choices=('xml','cf','all'), default='all')
     parser.add_argument('--profile', action='append', choices=PROFILES)
     parser.add_argument('--binary', type=Path, required=True)
@@ -363,7 +422,7 @@ def main():
     profiles = args.profile or PROFILES
     backends = ('mssql','postgres') if args.backend == 'all' else (args.backend,)
     ingress = ('xml','cf') if args.ingress == 'all' else (args.ingress,)
-    if args.scenario == 'append-field':
+    if args.scenario in ('append-field','field-inverse'):
         require(args.ingress in ('all','xml'), 'appended-field control uses the measured XML ingress')
         ingress = ('xml',)
     require(len(set(profiles)) == len(profiles), 'duplicate profile')
@@ -376,7 +435,10 @@ def main():
         args.sqlcmd = None
     if 'postgres' in backends:
         require(SQL.PG.is_file() and SQL.PG_ROOT.resolve(strict=True).is_relative_to(LAB.resolve()), 'owned PostgreSQL unavailable')
-    plans = {profile: (append_control(profile)[1] if args.scenario == 'append-field' else HELPER.hashes(source(profile)[1])) for profile in profiles}
+    plans = {profile: (append_control(profile)[1] if args.scenario in ('append-field','field-inverse') else HELPER.hashes(source(profile)[1])) for profile in profiles}
+    if args.scenario == 'field-inverse':
+        for profile in profiles:
+            native_initial_cache_control(profile)
     free = shutil.disk_usage(LAB).free
     eligible = free >= SQL.RESERVE + 3*SQL.GIB
     print(json.dumps({'native_invocations':0,'profiles':profiles,'backend':backends,'fixture_commit':pin[2],
@@ -395,7 +457,7 @@ def main():
     for profile in profiles:
         for backend in backends:
             for route in ingress:
-                case_type = AppendFieldCase if args.scenario == 'append-field' else Case
+                case_type = AppendFieldCase if args.scenario in ('append-field','field-inverse') else Case
                 case = case_type(args,root,backend,(profile,'eds-'+args.scenario+'-lifecycle-'+route,REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
                 try:
                     case.run_case()

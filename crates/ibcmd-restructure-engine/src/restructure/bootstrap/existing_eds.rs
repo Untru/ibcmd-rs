@@ -51,6 +51,8 @@ pub struct ExistingEdsCachePlan {
     pub owner_states: BTreeMap<String, EdsOwnerState>,
     /// Table UUID -> appended inline Field UUIDs in native descriptor order.
     pub added_fields: BTreeMap<String, Vec<String>>,
+    /// Table UUID -> removed trailing inline Field UUIDs in old descriptor order.
+    pub removed_fields: BTreeMap<String, Vec<String>>,
 }
 
 struct BoundGraphs {
@@ -233,12 +235,18 @@ fn without_comments(d: &Descriptor) -> Descriptor {
     result
 }
 
-fn added_fields(
+#[derive(Default)]
+struct FieldChanges {
+    added: BTreeMap<String, Vec<String>>,
+    removed: BTreeMap<String, Vec<String>>,
+}
+
+fn field_changes(
     old: &BoundGraphs,
     new: &BoundGraphs,
     main: &SiMain,
     names: &DbNames,
-) -> Result<BTreeMap<String, Vec<String>>> {
+) -> Result<FieldChanges> {
     ensure!(
         old.configuration == new.configuration,
         "EDS root configuration changed"
@@ -247,7 +255,7 @@ fn added_fields(
         old.graphs.len() == new.graphs.len(),
         "EDS graph census changed"
     );
-    let mut result = BTreeMap::new();
+    let mut result = FieldChanges::default();
     let mut fresh = BTreeSet::new();
     for (before, after) in old.graphs.iter().zip(&new.graphs) {
         let a = before.nodes();
@@ -273,9 +281,35 @@ fn added_fields(
                     .all(|m| m.kind == eds::FIELD_KIND),
                 "unmeasured EDS table member class"
             );
+            if a_members.len() > b_members.len() && a_members.starts_with(&b_members) {
+                let mut removed = Vec::new();
+                for field in &a_members[b_members.len()..] {
+                    let id = &field.header.uuid;
+                    ensure!(
+                        crate::text::is_uuid_text(id)
+                            && !Uuid::parse_str(id)?.is_nil()
+                            && fresh.insert(id.clone())
+                            && old.identities.contains(id)
+                            && !old.generated_or_descriptor_ids.contains(id)
+                            && !new.identities.contains(id)
+                            && main.index_of(id).is_some()
+                            && !names
+                                .entries
+                                .iter()
+                                .any(|entry| entry.uuid.eq_ignore_ascii_case(id)),
+                        "EDS removed field identity is not an isolated retained leaf"
+                    );
+                    removed.push(id.clone());
+                }
+                ensure!(
+                    result.removed.insert(a.header.uuid, removed).is_none(),
+                    "duplicate EDS table transition"
+                );
+                continue;
+            }
             ensure!(
                 b_members.starts_with(&a_members),
-                "existing EDS table fields changed, moved or removed"
+                "existing EDS table fields changed or moved outside a trailing membership transition"
             );
             let mut added = Vec::new();
             for field in &b_members[a_members.len()..] {
@@ -299,13 +333,42 @@ fn added_fields(
             }
             if !added.is_empty() {
                 ensure!(
-                    result.insert(a.header.uuid, added).is_none(),
+                    result.added.insert(a.header.uuid, added).is_none(),
                     "duplicate EDS table transition"
                 );
             }
         }
     }
     Ok(result)
+}
+
+/// Inline Field identities are persisted as textual UUIDs in native descriptor
+/// rows. Even a descriptor outside the selected EDS graph must not retain the
+/// removed identity. The caller separately validates declared asset references
+/// (in particular the retained Rights bodies) against the effective graph.
+fn require_no_retained_descriptor_references(
+    effective: &BTreeMap<String, Vec<u8>>,
+    removed: &BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    let ids = removed.values().flatten().collect::<Vec<_>>();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    for (name, packed) in effective {
+        if Uuid::parse_str(name).is_err() {
+            continue;
+        }
+        let plain = inflate_complete_row(packed)?;
+        for id in &ids {
+            ensure!(
+                !plain
+                    .windows(id.len())
+                    .any(|window| window.eq_ignore_ascii_case(id.as_bytes())),
+                "retained descriptor {name} references removed EDS Field {id}"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn records(graph: &Graph, configuration: &str, classes: &[String]) -> Result<Vec<NewRecord>> {
@@ -419,8 +482,13 @@ pub fn project_existing_eds_fields(
     );
     let old = bind_graphs(input.before, &owners, input.profile)?;
     let new = bind_graphs(input.effective, &owners, input.profile)?;
-    let added_fields = added_fields(&old, &new, &main, &names)?;
+    let FieldChanges {
+        added: added_fields,
+        removed: removed_fields,
+    } = field_changes(&old, &new, &main, &names)?;
+    require_no_retained_descriptor_references(input.effective, &removed_fields)?;
     let mut insertions = Vec::new();
+    let mut removals = Vec::new();
     let mut expected_after = Vec::new();
     for (before, after) in old.graphs.iter().zip(&new.graphs) {
         let old_records = records(before, &old.configuration, &main.classes)?;
@@ -450,9 +518,24 @@ pub fn project_existing_eds_fields(
                     at: main.subtree_end(index),
                     records,
                 });
+            }
+            if let Some(fields) = removed_fields.get(table) {
+                for field in fields {
+                    let index = main
+                        .index_of(field)
+                        .context("EDS removed Registry field missing")?;
+                    ensure!(
+                        main.records[index].parent == *table
+                            && main.subtree_end(index) == index + 1,
+                        "EDS removed Registry field is not a leaf of the bound Table"
+                    );
+                    removals.push(index);
+                }
+            }
+            if added_fields.contains_key(table) || removed_fields.contains_key(table) {
                 ensure!(
                     old_group != new_group,
-                    "EDS field addition did not change XDTO"
+                    "EDS field membership did not change XDTO"
                 );
                 model
                     .xml
@@ -464,13 +547,20 @@ pub fn project_existing_eds_fields(
         expected_after.push(new_records);
     }
     let mut updates = Vec::new();
-    if !insertions.is_empty() {
-        let rewritten = si::insert_records(&registry, &main, &insertions)?;
+    if !insertions.is_empty() || !removals.is_empty() {
+        let rewritten = si::edit_records(&registry, &main, &insertions, &removals)?;
         let parsed = si::parse(&rewritten)?;
         let duplicates = duplicate_registry_ids(&parsed);
         for records in &expected_after {
             require_registry_subtree(&rewritten, &parsed, &duplicates, records)?;
         }
+        ensure!(
+            removed_fields
+                .values()
+                .flatten()
+                .all(|id| parsed.index_of(id).is_none()),
+            "removed EDS Field survives in Registry"
+        );
         updates.push(ServiceRow {
             name: rows::REGISTRY.to_owned(),
             bytes: deflate(&rewritten)?,
@@ -500,17 +590,17 @@ pub fn project_existing_eds_fields(
         let after = new_states
             .remove(&owner)
             .context("EDS projected owner missing")?;
-        // Only a typed appended table field is entitled to change its EDB
+        // Only a typed table-field membership change is entitled to change its EDB
         // body; descriptor-only and hidden-identity changes remain exact.
         let graph = old
             .graphs
             .iter()
             .find(|g| g.root.descriptor.header.uuid == owner)
             .context("EDS owner graph missing")?;
-        let structural = graph
-            .nodes()
-            .iter()
-            .any(|n| added_fields.contains_key(&n.descriptor.header.uuid));
+        let structural = graph.nodes().iter().any(|n| {
+            added_fields.contains_key(&n.descriptor.header.uuid)
+                || removed_fields.contains_key(&n.descriptor.header.uuid)
+        });
         ensure!(
             (before != after) == structural,
             "unclassified EDS owner payload change"
@@ -521,5 +611,6 @@ pub fn project_existing_eds_fields(
         params: updates,
         owner_states: states,
         added_fields,
+        removed_fields,
     })
 }

@@ -30,6 +30,93 @@ fn source(profile: BootstrapProfile, extra: bool) -> BootstrapInput {
 }
 
 #[test]
+fn existing_eds_trailing_field_removal_restores_initial_service_projection() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let initial = source(profile, false);
+        let expanded = source(profile, true);
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        // Both expected states come from the independent initial compiler,
+        // not a round-trip through the existing-field transition under test.
+        let original = plan(&initial, &options).unwrap();
+        let published = plan(&expanded, &options).unwrap();
+        let params = published
+            .params
+            .into_iter()
+            .map(|r| (r.name, r.bytes))
+            .collect::<BTreeMap<_, _>>();
+        let files = published
+            .files
+            .into_iter()
+            .map(|r| (r.name, r.bytes))
+            .collect::<BTreeMap<_, _>>();
+        let owners = BTreeSet::from([OWNER.to_owned()]);
+        let input = ExistingEdsCacheInput {
+            before: &expanded.staged_rows,
+            effective: &initial.staged_rows,
+            params: &params,
+            files: &files,
+            owners: &owners,
+            profile,
+        };
+        let result = project_existing_eds_fields(&input).unwrap();
+        assert!(result.added_fields.is_empty());
+        assert_eq!(
+            result.removed_fields,
+            BTreeMap::from([(TABLE.to_owned(), vec![FIELD.to_owned()])])
+        );
+        let original_params = original
+            .params
+            .into_iter()
+            .map(|r| (r.name, r.bytes))
+            .collect::<BTreeMap<_, _>>();
+        let updates = result
+            .params
+            .into_iter()
+            .map(|r| (r.name, r.bytes))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            updates.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            BTreeSet::from([rows::REGISTRY, rows::XDTO])
+        );
+        for name in [rows::REGISTRY, rows::XDTO] {
+            assert_eq!(
+                inflate(&updates[name]).unwrap(),
+                inflate(&original_params[name]).unwrap(),
+                "{profile:?}: {name}"
+            );
+        }
+        let original_owner = original
+            .files
+            .into_iter()
+            .find(|r| r.name.contains(OWNER))
+            .unwrap();
+        assert_eq!(
+            result.owner_states[OWNER].after,
+            inflate(&original_owner.bytes).unwrap()
+        );
+        // An otherwise valid expanded source with a stale retained reference
+        // to the removed identity cannot receive the inverse projection.
+        let mut referenced = initial.staged_rows.clone();
+        referenced.insert(
+            "deed0000-0000-4000-8000-000000000099".into(),
+            deflate(format!("{{\"{FIELD}\"}}").as_bytes()).unwrap(),
+        );
+        let error = project_existing_eds_fields(&ExistingEdsCacheInput {
+            effective: &referenced,
+            ..input
+        })
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("references removed EDS Field"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
 fn existing_eds_table_field_transition_is_source_bound() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         let before = source(profile, false);

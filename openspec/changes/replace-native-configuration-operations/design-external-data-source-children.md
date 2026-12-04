@@ -58,3 +58,33 @@ The [read-only public CF census](evidence/eds-form-envelope-20261204.md)
 independently confirms both direct revision-13 descriptor records in one
 immutable upstream archive; the current-profile generated source tests
 also exercise revision 14 without claiming a current native service match.
+
+## Existing virtual Table Field membership and inverse
+
+The independently retained native initial/append File controls establish
+the two logical owner states. The inverse must use the same raw descriptor
+prefix proof, in reverse; it must not regenerate a Table or allocate a
+physical relation. Select the old Registry leaf indices only after proving
+the entire owner subtree, remove those records through the existing ordered
+SI editor, and independently rebuild and compare the complete new owner
+subtree. Replace exactly the one typed XDTO Table group and its complete
+EDB owner payload. Existing virtual DBNames allocations, the physical
+definition and every other owner remain untouched. The ordinary publisher
+continues to own the generation vector, cache epochs, lock and recovery.
+
+The removed UUID must disappear from the effective metadata identity
+census and must not remain in a retained packed descriptor. This conservative
+descriptor-reference proof does not attempt BSL compilation or validation
+of arbitrary application code. A retained Role can keep a reference even
+when its descriptor and Rights body are unchanged: validate all declared
+effective Rights bodies against the complete effective graph, verify their
+physical/version presence, and bind the full selected preimages in SQL.
+The transition never rewrites a Role body or a user-security relation.
+No inference from an empty or missing role body is allowed.
+
+The exact-profile MSSQL scoped admission is not extended by this inverse.
+Ordinary qualified publication and the portable plan can consume the typed
+inverse, but declaring an unqualified MSSQL profile still requires its
+independent native SQL witness. Nontrailing edits and other member families
+remain the broader implementation and acceptance work, rather than being
+silently treated as the measured append/inverse.

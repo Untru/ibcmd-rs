@@ -11,7 +11,8 @@ use ibcmd_metadata_model::metadata_model::{
     brace::parse_row_strict,
     external_data_source_children::{
         BoundChild, appended_table_fields, bound_children, dimension_builtin_regeneration,
-        dimension_table_builtin_field_ids, owned_form_members, without_owned_forms,
+        dimension_table_builtin_field_ids, owned_form_members, removed_table_fields,
+        without_owned_forms,
     },
     root::export::configuration_service_facts,
 };
@@ -23,8 +24,8 @@ use ibcmd_restructure::{
 };
 use ibcmd_restructure_engine::restructure::{
     bootstrap::{
-        BootstrapProfile, ExistingEdsCacheInput, ExistingEdsCachePlan, ServiceRow,
-        project_existing_eds_fields,
+        BootstrapProfile, ExistingEdsCacheInput, ExistingEdsCachePlan, ExistingRoleRightsInventory,
+        ServiceRow, project_existing_eds_fields,
     },
     external_source_vector::{decode_owner_vector, encode_owner_vector},
 };
@@ -141,6 +142,7 @@ struct Changes {
     exact_scope_rows: BTreeSet<String>,
     outside_exact_scope: bool,
     appended_fields: BTreeMap<String, Vec<String>>,
+    removed_fields: BTreeMap<String, Vec<String>>,
 }
 
 /// The measured comment-only control changes the root's own header, not an
@@ -242,6 +244,15 @@ fn changes(
             result.affected.insert(Uuid::parse_str(root)?);
             result.exact_scope_rows.insert(id.clone());
             result.appended_fields.insert(id.clone(), fields);
+        } else if kind == child::TABLE_KIND
+            && let Some(fields) = removed_table_fields(&before, &after, id)?
+        {
+            require_changed_version(old, new, id)?;
+            result.affected.insert(Uuid::parse_str(root)?);
+            result.removed_fields.insert(id.clone(), fields);
+            // The narrower MSSQL exact-profile capability still requires an
+            // independent SQL witness for the inverse.
+            result.outside_exact_scope = true;
         } else if form_owners.is_some_and(|owners| owners.contains(id))
             && [child::TABLE_KIND, child::CUBE_KIND].contains(&kind)
         {
@@ -274,6 +285,75 @@ fn changes(
         }
     }
     Ok(result)
+}
+
+/// Selected SQL readers must capture *all* retained Role bodies when an EDS
+/// field may be removed. A hint only: publication independently validates the
+/// full transition, source references and actual stored Rights inventory.
+pub(crate) fn table_field_removal_hint(
+    active: &[StoredRow],
+    effective: &[StoredRow],
+) -> Result<bool> {
+    let before = Rows::new(active);
+    let after = Rows::new(effective);
+    let roots = root_ids(&before)?;
+    for node in graph(&before, &roots)?.values() {
+        if node.kind != child::TABLE_KIND
+            || !after.contains(&node.id)
+            || before.same_payload(&after, &node.id)
+        {
+            continue;
+        }
+        let old = parse_row_strict(&read_descriptor(&before, &node.id)?)?;
+        let new = parse_row_strict(&read_descriptor(&after, &node.id)?)?;
+        if removed_table_fields(&old, &new, &node.id)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn require_retained_role_references(
+    effective: &[StoredRow],
+    versions: &VersionsRow,
+    profile: BootstrapProfile,
+) -> Result<()> {
+    use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout;
+    let rows = Rows::new(effective);
+    let facts = super::help_props::configuration_facts(&rows)?;
+    let roles = facts
+        .children
+        .iter()
+        .filter(|(kind, _)| kind == Layout::KIND)
+        .flat_map(|(_, ids)| ids)
+        .collect::<Vec<_>>();
+    if roles.is_empty() {
+        return Ok(());
+    }
+    let entries = super::check::version_entries(versions)?;
+    let mut bodies = Vec::new();
+    for owner in roles {
+        let name = format!("{}.{}", owner.to_ascii_lowercase(), Layout::BODY_SUFFIX);
+        ensure!(
+            entries.contains_key(&name) == rows.contains(&name),
+            "retained Role Rights physical/version census differs: {name}"
+        );
+        if let Some(body) = rows.stored(&name) {
+            bodies.push((owner, body));
+        }
+    }
+    if !bodies.is_empty() {
+        let inventory = ExistingRoleRightsInventory::from_effective(
+            &rows.packed_descriptor_inventory()?,
+            profile,
+        )?;
+        for (owner, body) in bodies {
+            inventory.validate_stored(owner, &body).with_context(|| {
+                format!("retained Role Rights cannot bind EDS field removal: {owner}")
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Additional exact-build MSSQL admission is intentionally narrower than the
@@ -347,6 +427,9 @@ pub(crate) fn plan(
     if changes.affected.is_empty() {
         return Ok(Publication::default());
     }
+    if !changes.removed_fields.is_empty() {
+        require_retained_role_references(effective, new, profile)?;
+    }
     let descriptors = |stored: &[StoredRow]| -> Result<BTreeMap<String, Vec<u8>>> {
         let rows = Rows::new(stored);
         rows.names()
@@ -415,16 +498,17 @@ fn materialize(
         owners,
         affected: changed,
         appended_fields,
+        removed_fields,
         ..
     } = changes;
     if changed.is_empty() {
         return Ok(Publication::default());
     }
     ensure!(
-        cache.added_fields == appended_fields,
-        "EDS raw appended field identities differ from typed cache projection"
+        cache.added_fields == appended_fields && cache.removed_fields == removed_fields,
+        "EDS raw field membership identities differ from typed cache projection"
     );
-    let expected_params = if appended_fields.is_empty() {
+    let expected_params = if appended_fields.is_empty() && removed_fields.is_empty() {
         BTreeSet::new()
     } else {
         BTreeSet::from([rows::REGISTRY, rows::XDTO])
@@ -686,6 +770,101 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn retained_table_field_removal_has_a_separate_raw_and_profile_proof() {
+        let (initial, root, _) = fixture();
+        let (table, field) = append_test_table_field(&initial, &root);
+        let mut expanded = initial.clone();
+        *expanded
+            .iter_mut()
+            .find(|row| row.name == table.name)
+            .unwrap() = table.clone();
+        let old = VersionsRow {
+            generation: Uuid::new_v4(),
+            count: expanded.len() + 1,
+            entries: expanded
+                .iter()
+                .map(|row| (row.name.clone(), Uuid::new_v4()))
+                .collect(),
+        };
+        let mut next = old.clone();
+        next.generation = Uuid::new_v4();
+        next.entries
+            .iter_mut()
+            .find(|(name, _)| name == &table.name)
+            .unwrap()
+            .1 = Uuid::new_v4();
+        assert!(table_field_removal_hint(&expanded, &initial).unwrap());
+        assert!(!table_field_removal_hint(&initial, &expanded).unwrap());
+        let change = changes(
+            &Rows::new(&expanded),
+            &Rows::new(&initial),
+            &old,
+            &next,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            change.removed_fields,
+            BTreeMap::from([(table.name, vec![field])])
+        );
+        assert!(change.appended_fields.is_empty());
+        assert_eq!(
+            change.affected,
+            BTreeSet::from([Uuid::parse_str(&root).unwrap()])
+        );
+        assert!(
+            exact_scope_rows(&expanded, &initial, &old, &next).is_err(),
+            "unqualified exact SQL profile must not acquire a removal capability"
+        );
+    }
+
+    #[test]
+    fn eds_removal_rejects_missing_or_stale_retained_rights_bodies() {
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let fixture = crate::role_fixture::role_stage(profile);
+            let mut rows: Vec<_> = fixture
+                .packed
+                .iter()
+                .map(|(name, bytes)| row(name, bytes.clone()))
+                .collect();
+            let versions = VersionsRow {
+                generation: Uuid::new_v4(),
+                count: rows.len() + 1,
+                entries: rows
+                    .iter()
+                    .map(|row| (row.name.clone(), Uuid::new_v4()))
+                    .collect(),
+            };
+            require_retained_role_references(&rows, &versions, profile).unwrap();
+            let rights = rows.iter_mut().find(|row| row.name == fixture.row).unwrap();
+            let plain = String::from_utf8(inflate_complete_row(&rights.bytes).unwrap()).unwrap();
+            assert!(plain.contains(&fixture.catalog));
+            rights.bytes = deflate(
+                plain
+                    .replace(&fixture.catalog, &Uuid::new_v4().to_string())
+                    .as_bytes(),
+            )
+            .unwrap();
+            rights.data_size = rights.bytes.len() as u64;
+            let error = require_retained_role_references(&rows, &versions, profile).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("retained Role Rights cannot bind"),
+                "{error:#}"
+            );
+            rows.retain(|row| row.name != fixture.row);
+            let error = require_retained_role_references(&rows, &versions, profile).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("physical/version census differs"),
+                "{error:#}"
+            );
+        }
+    }
+
+    #[test]
     fn only_regenerated_dimension_owners_refresh_the_vector() {
         let (active, root, dimension_id) = fixture();
         let owner = Uuid::parse_str(&root).unwrap();
@@ -764,6 +943,7 @@ pub(crate) mod tests {
             )]),
             params: Vec::new(),
             added_fields: BTreeMap::new(),
+            removed_fields: BTreeMap::new(),
         };
         let updates = materialize(&files, &old, &next, classified(), cache()).unwrap();
         assert_eq!(updates.files.len(), 2);

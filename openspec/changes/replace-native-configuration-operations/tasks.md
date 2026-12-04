@@ -209,6 +209,12 @@ and `verify-change` / `review-change` to each integrated increment.
   the undeclared exact-profile capability, with unchanged staged preimage.
   Other existing metadata mutations and independent exact-build MSSQL
   qualification remain open.
+  - [ ] Reverse the measured trailing EDS Table Field append through the
+    same typed cache and owner plan; reconcile exact Registry membership and
+    XDTO/EDB payloads against the earlier independent projection, reject
+    stale or retained references before publication, and prove full own-only
+    inverse/repeat on each qualified backend. Do not broaden the independent
+    MSSQL exact-profile qualification from a File proof.
   Typed EDT remains RED on both exact profiles at nested Cube membership;
   the installed model and writer rules and exact pending vendor adaptation
   scope are recorded in [nested EDT writer evidence](evidence/nested-eds-edt-writer-scope-20261203.md).

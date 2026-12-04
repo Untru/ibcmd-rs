@@ -2573,6 +2573,264 @@ fn own_file_module_change_roundtrips_on_both_profiles_without_platform_tools() {
 }
 
 #[test]
+fn own_file_eds_trailing_field_append_and_inverse_preserve_complete_state() {
+    use ibcmd_filedb::{ConfigRow, FileDb, Row, TableDefinition};
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row,
+        service_cache::{DB_NAMES, DB_NAMES_VERSION, rows},
+    };
+    use ibcmd_xml::config_dump_info::ConfigDumpInfo;
+
+    const OWNER: &str = "CovNestedEDS_Full";
+    const TABLE: &str = "ExternalDataSources/CovNestedEDS_Full/Tables/CovTable.xml";
+    const FIELD: &str = "deed0000-0000-4000-8000-000000000021";
+    fn logical(mut values: Vec<ConfigRow>) -> BTreeMap<String, Vec<u8>> {
+        values.sort_by_key(|row| (row.file_name.to_ascii_lowercase(), row.part_no));
+        let mut packed = BTreeMap::<String, Vec<u8>>::new();
+        for row in values {
+            packed
+                .entry(row.file_name.to_ascii_lowercase())
+                .or_default()
+                .extend(row.binary);
+        }
+        packed
+    }
+    type Physical = BTreeMap<String, (TableDefinition, Vec<Row>, usize)>;
+    fn physical(db: &mut FileDb) -> Physical {
+        let definitions: Vec<_> = db
+            .tables()
+            .filter(|table| {
+                !matches!(
+                    table.name.as_str(),
+                    "CONFIG" | "CONFIGSAVE" | "PARAMS" | "FILES"
+                )
+            })
+            .map(|table| TableDefinition {
+                name: table.name.clone(),
+                fields: table.fields.clone(),
+                indexes: table.indexes.clone(),
+            })
+            .collect();
+        definitions
+            .into_iter()
+            .map(|definition| {
+                let name = definition.name.clone();
+                let data = db.rows(&name).unwrap();
+                let indexes = db.verify_table_indexes(&name).unwrap();
+                (name, (definition, data, indexes))
+            })
+            .collect()
+    }
+    fn identity_census(root: &Path) -> ConfigDumpInfo {
+        let mut dump =
+            ConfigDumpInfo::parse(&fs::read(root.join("ConfigDumpInfo.xml")).unwrap()).unwrap();
+        for entry in &mut dump.entries {
+            entry.config_version.clear();
+        }
+        dump
+    }
+    let write = |root: &Path, relative: &str, content: &[u8]| {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    };
+    for (profile, empty) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("eds-trailing-field-inverse");
+        let db = dir.join("base");
+        let platform = std::ffi::OsString::from(format!("--platform={profile}"));
+        let mut data = std::ffi::OsString::from("--data=");
+        data.push(dir.join("data"));
+        let run = |mut args: Vec<std::ffi::OsString>| {
+            args.extend([db_path(&db), platform.clone(), data.clone()]);
+            run_without_platform(&args)
+        };
+        let source = dir.join("initial");
+        let empty = fixtures().join(empty);
+        let public = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "tests/fixtures/1c-fixtures/coverage/{profile}/combined/native"
+        ));
+        let root = fs::read_to_string(empty.join("Configuration.xml")).unwrap();
+        assert_eq!(root.matches("</ChildObjects>").count(), 1);
+        write(
+            &source,
+            "Configuration.xml",
+            root.replace(
+                "</ChildObjects>",
+                &format!("<ExternalDataSource>{OWNER}</ExternalDataSource></ChildObjects>"),
+            )
+            .as_bytes(),
+        );
+        for (name, bytes) in files(&empty.join("Languages")) {
+            write(&source, &format!("Languages/{name}"), &bytes);
+        }
+        for name in [
+            format!("ExternalDataSources/{OWNER}.xml"),
+            TABLE.into(),
+            format!("ExternalDataSources/{OWNER}/Cubes/CovCube.xml"),
+            format!(
+                "ExternalDataSources/{OWNER}/Cubes/CovCube/DimensionTables/CovDimensionTable.xml"
+            ),
+        ] {
+            write(&source, &name, &fs::read(public.join(&name)).unwrap());
+        }
+        let import = |path: &Path| {
+            run(vec![
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                path.as_os_str().to_owned(),
+            ])
+        };
+        let apply = || {
+            run(vec![
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                "--dynamic=disable".into(),
+                "--force".into(),
+            ])
+        };
+        let export = |path: &Path| {
+            run(vec![
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                path.as_os_str().to_owned(),
+            ])
+        };
+        ok(&run(vec![
+            "infobase".into(),
+            "create".into(),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+        ]));
+        ok(&import(&source));
+        ok(&apply());
+        let baseline = dir.join("baseline");
+        ok(&export(&baseline));
+        let original_identities = identity_census(&baseline);
+        let mut expected = files(&baseline);
+        expected.remove("ConfigDumpInfo.xml");
+        let mut reader = FileDb::open(&db).unwrap();
+        let before_params = logical(reader.config_rows("PARAMS").unwrap());
+        let before_files = logical(reader.config_rows("FILES").unwrap());
+        let before_data = physical(&mut reader);
+        drop(reader);
+        let xml = std::str::from_utf8(&expected[TABLE]).unwrap();
+        let start = xml.find("\t\t\t<Field uuid=\"").unwrap();
+        let end = start + xml[start..].find("</Field>").unwrap() + "</Field>".len();
+        let original = &xml[start..end];
+        let prefix = original.find("uuid=\"").unwrap() + 6;
+        let suffix = prefix + original[prefix..].find('"').unwrap();
+        let donor = original
+            .replace(&original[prefix..suffix], FIELD)
+            .replace("<Name>CovField</Name>", "<Name>ProbeExtraField</Name>")
+            .replace(
+                "<NameInDataSource>FixtureData</NameInDataSource>",
+                "<NameInDataSource>ProbeExtraSource</NameInDataSource>",
+            );
+        assert!(
+            donor.contains("<Name>ProbeExtraField</Name>")
+                && donor.contains("<NameInDataSource>ProbeExtraSource</NameInDataSource>")
+        );
+        let eol = if xml.contains("\r\n") { "\r\n" } else { "\n" };
+        let mut updated = xml.to_owned();
+        updated.insert_str(end, &format!("{eol}{donor}"));
+        let edited = dir.join("edited");
+        let mut expected_expanded = expected.clone();
+        expected_expanded.insert(TABLE.into(), updated.into_bytes());
+        for (name, bytes) in &expected_expanded {
+            write(&edited, name, bytes);
+        }
+        ok(&import(&edited));
+        ok(&apply());
+        let append = dir.join("append-export");
+        ok(&export(&append));
+        let mut expanded_ids = identity_census(&append);
+        let mut added = Vec::new();
+        for entry in &mut expanded_ids.entries {
+            entry.children.retain(|part| {
+                if part.id == FIELD {
+                    added.push(part.name.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        assert_eq!(
+            added,
+            [format!(
+                "ExternalDataSource.{OWNER}.Table.CovTable.Field.ProbeExtraField"
+            )]
+        );
+        assert_eq!(expanded_ids, original_identities);
+        let mut actual = files(&append);
+        actual.remove("ConfigDumpInfo.xml");
+        assert_eq!(actual, expected_expanded, "{profile}: exact append source");
+        let mut reader = FileDb::open(&db).unwrap();
+        assert_eq!(physical(&mut reader), before_data);
+        let added_params = logical(reader.config_rows("PARAMS").unwrap());
+        for name in [rows::REGISTRY, rows::XDTO] {
+            assert_ne!(
+                inflate_complete_row(&before_params[name]).unwrap(),
+                inflate_complete_row(&added_params[name]).unwrap()
+            );
+        }
+        drop(reader);
+        ok(&import(&baseline));
+        ok(&apply());
+        let inverse = dir.join("inverse-export");
+        ok(&export(&inverse));
+        assert_eq!(identity_census(&inverse), original_identities);
+        let mut actual = files(&inverse);
+        actual.remove("ConfigDumpInfo.xml");
+        assert_eq!(actual, expected, "{profile}: exact inverse source");
+        let mut reader = FileDb::open(&db).unwrap();
+        assert!(reader.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert_eq!(physical(&mut reader), before_data);
+        let inverse_params = logical(reader.config_rows("PARAMS").unwrap());
+        for name in [rows::REGISTRY, rows::XDTO] {
+            assert_eq!(
+                inflate_complete_row(&before_params[name]).unwrap(),
+                inflate_complete_row(&inverse_params[name]).unwrap(),
+                "{profile}: inverse cache {name}"
+            );
+        }
+        for name in [DB_NAMES, DB_NAMES_VERSION] {
+            let name = name.to_ascii_lowercase();
+            assert_eq!(
+                before_params[&name], inverse_params[&name],
+                "{profile}: inverse DBNames {name}"
+            );
+        }
+        let inverse_files = logical(reader.config_rows("FILES").unwrap());
+        for (name, payload) in before_files
+            .iter()
+            .filter(|(name, _)| name.starts_with("edb_"))
+        {
+            assert_eq!(
+                inflate_complete_row(payload).unwrap(),
+                inflate_complete_row(&inverse_files[name]).unwrap()
+            );
+        }
+        drop(reader);
+        let repeated = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), repeated);
+        let own_scratch = dir.0.clone();
+        drop(dir);
+        assert!(
+            !own_scratch.exists(),
+            "{profile}: disposable EDS cycle was not cleaned before the next profile"
+        );
+    }
+}
+
+#[test]
 fn own_file_role_rights_change_preserves_native_dependency_and_unrelated_state() {
     use ibcmd_filedb::{ConfigRow, FileDb, Row};
     use ibcmd_metadata_blob::role_rights_writer::{RightsObject, RightsRight, parse_rights_xml};
