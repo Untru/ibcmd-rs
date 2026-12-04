@@ -158,5 +158,17 @@ readback; the inverse restores the empty cache and exact previous source.
 DBNames, physical definitions and all populated rows remain unchanged;
 no-stage repeat preserves the complete File image. No platform invocation.
 
+All four actual File FunctionalOption regressions also passed together:
+retained Content, ordered privilege, Boolean membership/Location, and the
+populated programmatic/Catalog transition. The independently relevant
+clean-room combined Coverage CF regression initially expected the legacy
+bare root reference to be reproduced literally. The prior native root
+alias evidence establishes the actual qualified spelling. Commit
+`975e8a64327af8f2036da5f34a42a196e0199639` leaves the authored bare input
+and both distinct owned Form references intact, and checks full output
+descriptor bytes against the exact qualified declared Configuration name.
+The corrected own-only `combined_functional_option_preserves_qualified_form_references_both_profiles`
+passed **1/1** on both exact profiles (98.97 seconds in the debug harness).
+
 Sealed SQL runtime acceptance remains required; task 6-fo-programmatic
 is not yet checked.
