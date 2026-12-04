@@ -8,7 +8,7 @@ use anyhow::Result;
 use super::{
     enum_membership_recovery::{RowDigest, typed_digest_body},
     existing_registry_leaf::role_definition_mismatch,
-    first::catalog::Catalog,
+    first::catalog::{Catalog, SwitchCatalog},
     model::{quote_ident, quote_string},
 };
 use crate::{portable::ROLE_SECURITY_RELATIONS, sql::SqlClient};
@@ -73,7 +73,10 @@ pub(super) fn bind(client: &dyn SqlClient, database: &str) -> Result<Preservatio
         capture(&mut after, &resulting, &query, None)?;
         compare(&mut after, &original, &resulting)?;
     }
-    let query = catalog.storage_query(&names)?;
+    // The selected catalog query returns exactly (digest, table census).
+    // The first-boot storage proof has a different result contract: it
+    // appends the three IBVersion identity fields.
+    let query = catalog.switch_query(&names, "dbo", SwitchCatalog::Exact)?;
     capture(
         &mut before,
         "@ibcmd_role_catalog_before",

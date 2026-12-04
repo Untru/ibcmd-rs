@@ -292,7 +292,7 @@ impl Catalog {
     pub(super) fn query(&self, names: &[String]) -> Result<String> {
         self.query_columns(names, "dbo", false, SwitchCatalog::Exact)
     }
-    pub(in crate::mssql_config_apply) fn storage_query(&self, names: &[String]) -> Result<String> {
+    pub(super) fn storage_query(&self, names: &[String]) -> Result<String> {
         self.query_columns(names, "dbo", true, SwitchCatalog::Exact)
     }
     pub(in crate::mssql_config_apply) fn switch_query(
