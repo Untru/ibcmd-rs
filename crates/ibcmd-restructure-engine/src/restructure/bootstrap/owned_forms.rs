@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     brace::parse_row_strict as parse_row,
-    common::{FormServiceFacts, owned_form_service_facts_for},
+    common::{FormServiceFacts, owned_form_envelope_for_owner, owned_form_service_facts_for},
     export::{ExportContext, owned_object_names},
 };
 use ibcmd_restructure::{
@@ -54,13 +54,7 @@ impl InitialOwnedForms {
             owner,
             FormFamily {
                 class: collection.class,
-                envelope: if super::nonpersistent::admitted(kind) {
-                    OwnedFormEnvelope::Presentation
-                } else if kind == ibcmd_restructure::schema::business_task_layout::TASK {
-                    OwnedFormEnvelope::Direct
-                } else {
-                    OwnedFormEnvelope::Versioned
-                },
+                envelope: owned_form_envelope_for_owner(kind)?,
             },
             collection.identities,
             staged,

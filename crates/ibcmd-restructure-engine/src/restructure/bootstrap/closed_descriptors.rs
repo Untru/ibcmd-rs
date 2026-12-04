@@ -178,13 +178,23 @@ impl Graph {
         kind: &str,
         id: &str,
     ) -> Result<Brace> {
+        self.exact_descriptor_matching(stored, kind, id, |old, rebuilt| Ok(old == rebuilt))
+    }
+
+    pub(super) fn exact_descriptor_matching(
+        &self,
+        stored: &BTreeMap<String, &Vec<u8>>,
+        kind: &str,
+        id: &str,
+        compare: impl FnOnce(&Brace, &Brace) -> Result<bool>,
+    ) -> Result<Brace> {
         let tree = parse_row_strict(&inflate_complete_row(
             stored.get(id).context("closed descriptor row missing")?,
         )?)?;
         let (path, xml) = self.descriptor(id)?;
         let compiled = compile_descriptor(kind, path, xml, &self.compiler)?;
         ensure!(
-            tree == parse_row_strict(&compiled)?,
+            compare(&tree, &parse_row_strict(&compiled)?)?,
             "closed {kind} descriptor graph has unrepresented stored fields"
         );
         Ok(tree)

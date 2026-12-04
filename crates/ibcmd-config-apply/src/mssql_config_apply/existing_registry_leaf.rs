@@ -3505,6 +3505,15 @@ mod tests {
         state: usize,
         nonpersistent: bool,
     ) -> BTreeMap<String, Vec<u8>> {
+        owned_form_stage_for_cohort(profile, state, nonpersistent, false)
+    }
+
+    fn owned_form_stage_for_cohort(
+        profile: BootstrapProfile,
+        state: usize,
+        nonpersistent: bool,
+        process_task: bool,
+    ) -> BTreeMap<String, Vec<u8>> {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -3514,7 +3523,9 @@ mod tests {
         let scaffold = fixtures.join("file-infobase").join(empty);
         let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
         let anchor = PathBuf::from("owned-form-lifecycle");
-        let declarations = if nonpersistent {
+        let declarations = if process_task {
+            "<BusinessProcess>CovTemplate</BusinessProcess><Task>CovTask</Task></ChildObjects>"
+        } else if nonpersistent {
             "<Report>CovTemplate</Report><DataProcessor>CovTemplate</DataProcessor><DefinedType>CovTemplate</DefinedType></ChildObjects>"
         } else {
             "<Catalog>CovTemplate</Catalog><Document>CovTemplate</Document></ChildObjects>"
@@ -3550,15 +3561,26 @@ mod tests {
             public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
         )
         .unwrap();
-        let owners = if nonpersistent {
-            [("Reports", "Report"), ("DataProcessors", "DataProcessor")]
+        let owners = if process_task {
+            [
+                ("BusinessProcesses", "BusinessProcess", "CovTemplate"),
+                ("Tasks", "Task", "CovTask"),
+            ]
+        } else if nonpersistent {
+            [
+                ("Reports", "Report", "CovTemplate"),
+                ("DataProcessors", "DataProcessor", "CovTemplate"),
+            ]
         } else {
-            [("Catalogs", "Catalog"), ("Documents", "Document")]
+            [
+                ("Catalogs", "Catalog", "CovTemplate"),
+                ("Documents", "Document", "CovTemplate"),
+            ]
         };
-        for (i, (folder, family)) in owners.into_iter().enumerate() {
-            let path = format!("{folder}/CovTemplate.xml");
+        for (i, (folder, family, owner_name)) in owners.into_iter().enumerate() {
+            let path = format!("{folder}/{owner_name}.xml");
             let mut owner = fs::read_to_string(public.join(&path)).unwrap();
-            if state != 0 {
+            if state != 0 && (!process_task || family == "Task") {
                 let id =
                     uuid::Uuid::from_u128(0x817a_f100_0000_4000_8000_0000_0000_0000 + i as u128)
                         .to_string();
@@ -3574,15 +3596,16 @@ mod tests {
                 } else {
                     "DefaultObjectForm"
                 };
-                owner = owner
-                    .replace(
-                        "<ChildObjects/>",
-                        &format!("<ChildObjects><Form>{name}</Form></ChildObjects>"),
-                    )
-                    .replace(
+                owner = owner.replace(
+                    "<ChildObjects/>",
+                    &format!("<ChildObjects><Form>{name}</Form></ChildObjects>"),
+                );
+                if !process_task {
+                    owner = owner.replace(
                         &format!("<{default}/>"),
-                        &format!("<{default}>{family}.CovTemplate.Form.{name}</{default}>"),
+                        &format!("<{default}>{family}.{owner_name}.Form.{name}</{default}>"),
                     );
+                }
                 let mut xml = donor
                     .replace("0bea80ba-0214-5714-8e41-451e8bbd69ea", &id)
                     .replace("CovOwnedScalarButtonCheck_true", name);
@@ -3612,7 +3635,7 @@ mod tests {
                         );
                 }
                 files.push((
-                    anchor.join(format!("{folder}/CovTemplate/Forms/{name}.xml")),
+                    anchor.join(format!("{folder}/{owner_name}/Forms/{name}.xml")),
                     Arc::new(xml.into_bytes()),
                 ));
                 if state != 4 {
@@ -3654,11 +3677,25 @@ mod tests {
                 .find(|(path, _)| path == &entry.path)
                 .unwrap()
                 .1;
-            packed.insert(
-                entry.uuid.clone(),
-                deflate(&compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap())
-                    .unwrap(),
-            );
+            let mut plain = compile_descriptor(&entry.kind, &entry.path, xml, &compiler).unwrap();
+            if process_task && entry.kind == "Task" {
+                use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+                use ibcmd_restructure::schema::business_task_layout::TASK_RESERVED_UUID_SLOTS;
+                let mut tree = parse_row_strict(&plain).unwrap();
+                let [_, owner, ..] = tree.as_list_mut().unwrap().as_mut_slice() else {
+                    panic!("Task envelope")
+                };
+                for (i, slot) in TASK_RESERVED_UUID_SLOTS.into_iter().enumerate() {
+                    owner.as_list_mut().unwrap()[slot] = Brace::atom(
+                        uuid::Uuid::from_u128(
+                            0x817a_f300_0000_4000_8000_0000_0000_0000 + i as u128,
+                        )
+                        .to_string(),
+                    );
+                }
+                plain = serialize_row(&tree);
+            }
+            packed.insert(entry.uuid.clone(), deflate(&plain).unwrap());
         }
         let names = packed.keys().cloned().collect::<Vec<_>>();
         packed.insert(
@@ -3673,15 +3710,95 @@ mod tests {
 
     #[test]
     fn owned_managed_form_binds_sql_and_portable_service_effects() {
-        exercise_owned_managed_form(false);
+        exercise_owned_managed_form(false, false);
     }
 
     #[test]
     fn owned_nonpersistent_managed_form_binds_sql_and_portable_service_effects() {
-        exercise_owned_managed_form(true);
+        exercise_owned_managed_form(true, false);
     }
 
-    fn exercise_owned_managed_form(nonpersistent: bool) {
+    #[test]
+    fn owned_process_task_managed_form_binds_sql_and_portable_service_effects() {
+        exercise_owned_managed_form(false, true);
+    }
+
+    #[test]
+    fn owned_unreferenced_task_managed_form_refuses_lost_or_aliased_reserved_uuids() {
+        use ibcmd_restructure::{
+            brace::{Brace, parse_row_strict, serialize_row},
+            schema::business_task_layout::TASK_RESERVED_UUID_SLOTS,
+            service_cache::rows::SYNONYMS,
+        };
+        use ibcmd_restructure_engine::restructure::{
+            bootstrap::{ExistingOwnedFormsInput, project_existing_owned_forms},
+            caches::slots::{RecordMap, owner_record},
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = owned_form_stage_for_cohort(profile, 0, false, true);
+            let after = owned_form_stage_for_cohort(profile, 1, false, true);
+            let source = first_packed(profile, before.clone());
+            let service = |name| {
+                logical_stored_row("Params", &source.params, name)
+                    .unwrap()
+                    .unwrap()
+            };
+            let (registry, help, synonyms) =
+                (service(REGISTRY), service(HELP_PROPS), service(SYNONYMS));
+            let project = |old: &BTreeMap<String, Vec<u8>>, next: &BTreeMap<String, Vec<u8>>| {
+                project_existing_owned_forms(&ExistingOwnedFormsInput {
+                    before: old,
+                    effective: next,
+                    registry: &registry,
+                    help_props: &help,
+                    synonyms: &synonyms,
+                    profile,
+                })
+            };
+            assert!(project(&before, &after).is_ok());
+            let config = parse_root_plain(&inflate_complete_row(&before["root"]).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let root = crate::metadata_model::root::export::configuration_service_facts(
+                &parse_row_strict(&inflate_complete_row(&before[&config]).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let owner = &root
+                .children
+                .iter()
+                .find(|(kind, _)| kind == "Task")
+                .unwrap()
+                .1[0];
+            let form = uuid::Uuid::from_u128(0x817a_f100_0000_4000_8000_0000_0000_0001).to_string();
+            let mutate = |source: &BTreeMap<String, Vec<u8>>, slot: usize, value: Brace| {
+                let mut result = source.clone();
+                let mut tree =
+                    parse_row_strict(&inflate_complete_row(&source[owner]).unwrap()).unwrap();
+                let [_, record, ..] = tree.as_list_mut().unwrap().as_mut_slice() else {
+                    panic!("Task envelope")
+                };
+                record.as_list_mut().unwrap()[slot] = value;
+                result.insert(owner.clone(), deflate(&serialize_row(&tree)).unwrap());
+                result
+            };
+            let slot = TASK_RESERVED_UUID_SLOTS[0];
+            assert!(project(&before, &mutate(&after, slot, Brace::nil_uuid())).is_err());
+            let alias = Brace::atom(form.clone());
+            assert!(
+                project(
+                    &mutate(&before, slot, alias.clone()),
+                    &mutate(&after, slot, alias)
+                )
+                .is_err()
+            );
+            let tree = parse_row_strict(&inflate_complete_row(&after[owner]).unwrap()).unwrap();
+            let (_, tag) = owner_record(&tree).unwrap();
+            let form_slot = RecordMap::new("Task", tag).unwrap().names["DefaultObjectForm"];
+            assert!(project(&before, &mutate(&after, form_slot, Brace::atom(form))).is_err());
+        }
+    }
+
+    fn exercise_owned_managed_form(nonpersistent: bool, process_task: bool) {
         use crate::{
             portable::{ChangeContext, StructuralFacts, plan_change},
             restructure::extensions::ExtensionInputs,
@@ -3689,12 +3806,12 @@ mod tests {
         use ibcmd_restructure::service_cache::{DB_NAMES, rows::SYNONYMS};
         for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
             for (from, to) in [(0, 1), (1, 0), (1, 2), (2, 1), (1, 3), (3, 1), (1, 4)] {
-                let a = owned_form_stage_for(profile, from, nonpersistent);
-                let b = owned_form_stage_for(profile, to, nonpersistent);
+                let a = owned_form_stage_for_cohort(profile, from, nonpersistent, process_task);
+                let b = owned_form_stage_for_cohort(profile, to, nonpersistent, process_task);
                 let expectation = first_packed(
                     profile,
                     if to == 4 {
-                        owned_form_stage_for(profile, 1, nonpersistent)
+                        owned_form_stage_for_cohort(profile, 1, nonpersistent, process_task)
                     } else {
                         b.clone()
                     },

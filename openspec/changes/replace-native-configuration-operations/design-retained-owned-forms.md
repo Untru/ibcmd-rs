@@ -45,3 +45,21 @@ DBNames remain identical. The generated first-publication planner is an
 independent expected cache oracle for these typed transitions; historical
 initial native witnesses establish envelope and cache rules, not an
 unmeasured native existing-owner execution claim.
+
+### Existing unreferenced Task form cohort
+
+The existing initial BusinessProcess/Task contract admits the measured
+declared Task managed forms but deliberately does not assign a nonnil
+default/auxiliary owner Form reference. Apply can therefore extend only the same unreferenced
+managed membership and body/descriptor lifecycle, preserving every other
+owner field, generated route/point/addressing identity, relation and cache.
+Task uses the direct Form envelope selected by the same schema-owned
+family rule as source compilation and initial publication. BusinessProcess
+uses that envelope in source compilation too, but its current initial
+child-class admission has no independent managed-form service witness.
+It remains outside this retained Form route.
+The schema-owned dormant Task UUID pair must remain identical in the old and
+effective raw descriptors and collision-free. XML cannot express those two
+fields; a reconstructing source overlay must carry them from the existing
+complete Task rather than manufacture/reset them. Nonnil owner Form refs
+remain a distinct unmeasured service capability, not a guessed role.

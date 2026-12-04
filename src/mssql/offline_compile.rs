@@ -116,21 +116,7 @@ fn compile_source_rows_offline_inner(
     }
     for (key, packed) in base.iter().filter(|(key, _)| !key.contains('.')) {
         resources.check()?;
-        let plain = if resources.is_source() {
-            use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
-            let mut decoder = PayloadDecoder::with_policy(
-                ibcmd_core::limits::ResourceLimits::for_input_bytes(packed.len() as u64),
-                resources.policy,
-            );
-            decoder
-                .decode_with_check(PayloadEncoding::RawDeflate, packed, &mut || {
-                    resources.check()
-                })
-                .map(|decoded| decoded.into_bytes())
-                .map_err(anyhow::Error::new)
-        } else {
-            crate::module_blob::inflate_raw(packed)
-        };
+        let plain = inflate_offline_descriptor(resources, packed);
         // Binary non-descriptors do not participate in the structure index.
         // In Source operation a resource refusal cannot be hidden as absence.
         if let Ok(plain) = resources.classify(plain)?
@@ -473,7 +459,7 @@ fn compile_source_rows_offline_inner(
     if !new_xmls.is_empty() {
         new_xmls.sort();
         new_xmls.dedup();
-        for object in super::empty_stage::prepare_empty_objects_with_resources(
+        for mut object in super::empty_stage::prepare_empty_objects_with_resources(
             source_root,
             &new_xmls,
             resources,
@@ -486,6 +472,39 @@ fn compile_source_rows_offline_inner(
                     failure.file_name.as_deref().unwrap_or(""),
                     failure.error
                 );
+            }
+            if object.kind == ibcmd_restructure::schema::business_task_layout::TASK
+                && let Some(stored) = base_rows_for_structure.get(&object.uuid)
+            {
+                use ibcmd_restructure::brace::{parse_row_strict, serialize_row};
+                let prior = parse_row_strict(stored.as_bytes())?;
+                let mut descriptors = object
+                    .rows
+                    .iter_mut()
+                    .filter(|row| row.file_name == object.uuid && row.family == "descriptor");
+                let row = descriptors
+                    .next()
+                    .context("retained Task descriptor reconstruction missing")?;
+                anyhow::ensure!(
+                    descriptors.next().is_none(),
+                    "ambiguous retained Task descriptor reconstruction"
+                );
+                let decoded = match row.plain.as_deref() {
+                    Some(plain) => std::borrow::Cow::Borrowed(plain),
+                    None => {
+                        std::borrow::Cow::Owned(inflate_offline_descriptor(resources, &row.blob)?)
+                    }
+                };
+                let mut next = parse_row_strict(&decoded)?;
+                if crate::metadata_model::objects::retain_native_task_reserved_uuids(
+                    &prior, &mut next,
+                )? {
+                    let plain = serialize_row(&next);
+                    row.blob = resources.deflate(&plain)?;
+                    if row.plain.is_some() {
+                        row.plain = Some(plain);
+                    }
+                }
             }
             resources.reserve(&mut rows, object.rows.len(), "offline compiled rows")?;
             rows.extend(object.rows.into_iter().map(|row| (row.file_name, row.blob)));
@@ -506,6 +525,23 @@ fn compile_source_rows_offline_inner(
         None
     };
     Ok(CompiledContainerRows { rows, versions })
+}
+
+fn inflate_offline_descriptor(resources: StageResources, packed: &[u8]) -> Result<Vec<u8>> {
+    if !resources.is_source() {
+        return crate::module_blob::inflate_raw(packed);
+    }
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    let mut decoder = PayloadDecoder::with_policy(
+        ibcmd_core::limits::ResourceLimits::for_input_bytes(packed.len() as u64),
+        resources.policy,
+    );
+    decoder
+        .decode_with_check(PayloadEncoding::RawDeflate, packed, &mut || {
+            resources.check()
+        })
+        .map(|decoded| decoded.into_bytes())
+        .map_err(anyhow::Error::new)
 }
 
 /// The object XML's own and child uuids (`uuid="..."`) are the headers

@@ -2189,6 +2189,24 @@ fn form_wrapper(owner_folder: &str) -> Result<FormWrapper> {
     })
 }
 
+/// The stored envelope selected by the exact same owner-family rule as the
+/// source descriptor compiler. Initial and retained service projection must
+/// not maintain an independent (potentially contradictory) family list.
+pub fn owned_form_envelope_for_owner(
+    kind: &str,
+) -> Result<ibcmd_restructure::descriptor::OwnedFormEnvelope> {
+    use ibcmd_restructure::descriptor::OwnedFormEnvelope;
+    let folder = super::index::ROOT_COLLECTIONS
+        .iter()
+        .find_map(|(folder, candidate)| (*candidate == kind).then_some(*folder))
+        .ok_or_else(|| anyhow!("no source folder for owned Form family {kind}"))?;
+    Ok(match form_wrapper(folder)? {
+        FormWrapper::Bare => OwnedFormEnvelope::Direct,
+        FormWrapper::Versioned => OwnedFormEnvelope::Versioned,
+        FormWrapper::WithPresentation => OwnedFormEnvelope::Presentation,
+    })
+}
+
 /// The first folder of an object's path under the tree (`Catalogs`).
 fn owner_folder(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<String> {
     let relative = object

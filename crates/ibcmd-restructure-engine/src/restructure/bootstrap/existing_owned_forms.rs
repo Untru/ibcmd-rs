@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
-    common::{FormServiceFacts, owned_form_service_facts_for},
+    common::{FormServiceFacts, owned_form_envelope_for_owner, owned_form_service_facts_for},
     export::object_names,
+    objects::{matches_native_task_projection, task_reserved_uuids},
     root::export::{
         UnsignedConfigurationFooter, configuration_descriptor_footer, unsigned_configuration_footer,
     },
@@ -16,9 +17,9 @@ use ibcmd_restructure::{
     brace::{Brace, parse_row_strict},
     configuration_service::{ConfigurationVersions, inflate_complete_row},
     descriptor::{
-        Coll, OwnedFormEnvelope, layout, owned_forms, owner_collections,
-        validate_complete_member_collections,
+        Coll, layout, owned_forms, owner_collections, validate_complete_member_collections,
     },
+    schema::business_task_layout::TASK,
     service_cache::{
         CATALOG_KIND, DOCUMENT_KIND, FORM_KIND, NONPERSISTENT_FORM_REFERENCES,
         OWNED_FORM_REFERENCES, OwnedFormRole, REPORT_AUXILIARY_VARIANT_PROPERTY, REPORT_KIND,
@@ -106,7 +107,7 @@ impl ExistingOwnedFormsProjection {
 /// Measured native layouts. The collection class is always derived from the
 /// actual schema and raw parent, not the display family name of a Form.
 pub fn owned_form_owner_supported(kind: &str) -> bool {
-    (matches!(kind, CATALOG_KIND | DOCUMENT_KIND) || super::nonpersistent::admitted(kind))
+    (matches!(kind, CATALOG_KIND | DOCUMENT_KIND | TASK) || super::nonpersistent::admitted(kind))
         && layout(kind).is_some_and(|schema| {
             schema
                 .collections
@@ -126,10 +127,11 @@ fn form_references(kind: &str) -> &'static [(&'static str, OwnedFormRole)] {
 /// Only schema-owned properties of the exact declaring family may select
 /// the retained Form route; the planner still binds their UUID values.
 pub fn owned_form_reference_property(kind: &str, property: &str) -> bool {
-    form_references(kind)
-        .iter()
-        .any(|(name, _)| *name == property)
-        || (kind == REPORT_KIND && property == REPORT_AUXILIARY_VARIANT_PROPERTY)
+    kind != TASK
+        && (form_references(kind)
+            .iter()
+            .any(|(name, _)| *name == property)
+            || (kind == REPORT_KIND && property == REPORT_AUXILIARY_VARIANT_PROPERTY))
 }
 
 pub fn owned_form_body_suffix() -> Result<&'static str> {
@@ -226,11 +228,7 @@ fn verify_leaf(
         "owned Form aliases a hidden descriptor identity"
     );
     let tree = graph.exact_descriptor(stored, FORM_KIND, id)?;
-    let envelope = if super::nonpersistent::admitted(kind) {
-        OwnedFormEnvelope::Presentation
-    } else {
-        OwnedFormEnvelope::Versioned
-    };
+    let envelope = owned_form_envelope_for_owner(kind)?;
     let mut facts = owned_form_service_facts_for(&tree, &graph.export, envelope)?;
     ensure!(
         facts.header.uuid.eq_ignore_ascii_case(id) && facts.is_managed,
@@ -275,6 +273,7 @@ fn roles(
         if properties.contains(property)
             && let Some(id) = super::owned_forms::referenced_role(facts, property)?
         {
+            ensure!(facts.kind != TASK, "unmeasured nonnil Task form reference");
             ensure!(
                 leaves.contains_key(id),
                 "owner form reference is outside its declared Form collection"
@@ -293,6 +292,56 @@ fn roles(
         );
     }
     Ok(roles)
+}
+
+fn exact_owner(graph: &Graph, stored: &Stored<'_>, kind: &str, owner: &str) -> Result<Brace> {
+    if kind == TASK {
+        graph.exact_descriptor_matching(stored, kind, owner, matches_native_task_projection)
+    } else {
+        graph.exact_descriptor(stored, kind, owner)
+    }
+}
+
+/// Reserved Task IDs are not carried by XML. Prove their complete closed
+/// namespace before admitting a Task form change, including all retained
+/// Task roots and the stored/version/registry census on each side.
+fn task_reserved_namespace(
+    graph: &Graph,
+    stored: &Stored<'_>,
+    versions: &ConfigurationVersions,
+    registry: &[u8],
+) -> Result<BTreeSet<String>> {
+    let mut seen = BTreeSet::new();
+    let registered = si::parse(registry)?;
+    let registry_ids = registered
+        .classes
+        .iter()
+        .map(String::as_str)
+        .chain(registered.records.iter().map(|record| record.uuid.as_str()))
+        .collect::<BTreeSet<_>>();
+    for (kind, owners) in &graph.facts.children {
+        if kind != TASK {
+            continue;
+        }
+        for owner in owners {
+            let tree = parse_row_strict(&inflate_complete_row(
+                stored
+                    .get(owner)
+                    .context("Task reserved namespace owner missing")?,
+            )?)?;
+            for id in task_reserved_uuids(&tree)? {
+                let id = id.to_string();
+                ensure!(
+                    seen.insert(id.clone())
+                        && !graph.secondary_ids.contains(&id)
+                        && !registry_ids.contains(id.as_str()),
+                    "Task reserved UUID aliases a declared metadata identity or class"
+                );
+                owner_absent(stored, versions, &id)?;
+            }
+        }
+    }
+    Ok(seen)
 }
 
 #[derive(Clone)]
@@ -526,6 +575,7 @@ pub fn project_existing_owned_forms(
     let mut old_cache = CacheFacts::default();
     let mut new_cache = CacheFacts::default();
     let mut defined_types = None;
+    let mut selected_task = false;
     for (kind, ids) in old_graph
         .facts
         .children
@@ -563,11 +613,12 @@ pub fn project_existing_owned_forms(
                 "Form owner selection has no declared managed forms"
             );
             ensure!(
-                old_graph.exact_descriptor(&old, kind, owner)? == old_tree
-                    && new_graph.exact_descriptor(&new, kind, owner)? == new_tree,
+                exact_owner(&old_graph, &old, kind, owner)? == old_tree
+                    && exact_owner(&new_graph, &new, kind, owner)? == new_tree,
                 "owned Form owner descriptor roundtrip differs"
             );
             owner_delta(kind, &old_tree, &new_tree)?;
+            selected_task |= kind == TASK;
             if changed.remove(owner) {
                 proof.owner_descriptors.insert(owner.clone());
             }
@@ -727,6 +778,13 @@ pub fn project_existing_owned_forms(
         changed.is_empty(),
         "unrelated stored rows changed in owned Form transition: {changed:?}"
     );
+    if selected_task {
+        ensure!(
+            task_reserved_namespace(&old_graph, &old, &old_versions, &original_registry)?
+                == task_reserved_namespace(&new_graph, &new, &new_versions, &registry)?,
+            "retained Task reserved UUID inventory changed"
+        );
+    }
     ensure!(
         !old_cache.forms.is_empty() || !new_cache.forms.is_empty(),
         "no owned Form transition selected"

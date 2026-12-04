@@ -4982,6 +4982,253 @@ fn retained_scheduled_job_lifecycle(xml_overlay: bool) {
     assert_eq!(Sha256::digest(fs::read(binary).unwrap()), binary_hash);
 }
 
+#[test]
+fn existing_file_owned_unreferenced_task_form_preserves_reserved_uuids() {
+    use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_metadata_model::metadata_model::objects::task_reserved_uuids;
+    use ibcmd_restructure::{
+        brace::{Brace, parse_row_strict, serialize_row},
+        configuration_service::inflate_complete_row,
+        service_cache::{
+            DB_NAMES,
+            rows::{HELP_PROPS, REGISTRY, SYNONYMS},
+        },
+    };
+    use ibcmd_schema::business_task::TASK_RESERVED_UUID_SLOTS;
+    let physical = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let defs = db
+            .tables()
+            .map(|table| TableDefinition {
+                name: table.name.clone(),
+                fields: table.fields.clone(),
+                indexes: table.indexes.clone(),
+            })
+            .collect::<Vec<_>>();
+        let rows = defs
+            .iter()
+            .filter(|def| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&def.name.as_str()))
+            .map(|def| (def.name.clone(), db.rows(&def.name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        (defs, rows)
+    };
+    let service = |base: &Path, table: &str, name: &str| {
+        let mut db = FileDb::open(base).unwrap();
+        let mut rows = db
+            .config_rows(table)
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.file_name.eq_ignore_ascii_case(name))
+            .collect::<Vec<_>>();
+        assert!(!rows.is_empty(), "missing {table}/{name}");
+        rows.sort_by_key(|row| row.part_no);
+        rows.into_iter()
+            .flat_map(|row| row.binary)
+            .collect::<Vec<_>>()
+    };
+    let write = |root: &Path, source: &BTreeMap<String, Vec<u8>>| {
+        for (name, bytes) in source {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+    };
+    const OWNER: &str = "Tasks/CovTask.xml";
+    const FORM: &str = "Tasks/CovTask/Forms/OwnTaskForm.xml";
+    const BODY: &str = "Tasks/CovTask/Forms/OwnTaskForm/Ext/Form.xml";
+    const FORM_ID: &str = "817af300-0000-4000-8000-000000000001";
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (profile, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("existing-owned-task-form");
+        let base = dir.join("base");
+        let public = repo
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(profile)
+            .join("combined/native");
+        let mut initial = files(&fixtures().join(fixture));
+        initial.remove("ConfigDumpInfo.xml");
+        initial.insert("Configuration.xml".into(), String::from_utf8(initial["Configuration.xml"].clone()).unwrap().replace("\t\t</ChildObjects>","\t\t\t<BusinessProcess>CovTemplate</BusinessProcess>\r\n\t\t\t<Task>CovTask</Task>\r\n\t\t</ChildObjects>").into_bytes());
+        for path in ["BusinessProcesses/CovTemplate.xml", OWNER] {
+            initial.insert(path.into(), fs::read(public.join(path)).unwrap());
+        }
+        let owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&initial[OWNER])
+            .unwrap()
+            .uuid;
+        let platform: std::ffi::OsString = format!("--platform={profile}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let run = |command: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                command.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if command == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.as_os_str().to_owned());
+            }
+            run_without_platform(&args)
+        };
+        let start = dir.join("start");
+        write(&start, &initial);
+        ok(&run("import", Some(&start)));
+        ok(&run("apply", None));
+        // The retained native Task descriptor has two schema-owned dormant
+        // UUID positions not expressible in XML. This generated image
+        // exercises the same concrete layout without using a native tool.
+        let mut db = FileDb::open(&base).unwrap();
+        let mut rows = db.config_rows("CONFIG").unwrap();
+        drop(db);
+        let matching = rows
+            .iter_mut()
+            .filter(|row| row.file_name.eq_ignore_ascii_case(&owner))
+            .collect::<Vec<_>>();
+        let [row] = matching.as_slice() else {
+            panic!("expected one compact Task descriptor part")
+        };
+        let mut tree = parse_row_strict(&inflate_complete_row(&row.binary).unwrap()).unwrap();
+        let [_, record, ..] = tree.as_list_mut().unwrap().as_mut_slice() else {
+            panic!("Task envelope")
+        };
+        let record = record.as_list_mut().unwrap();
+        let retained = [
+            uuid::Uuid::from_u128(0x817af300_0000_4000_8000_000000000002),
+            uuid::Uuid::from_u128(0x817af300_0000_4000_8000_000000000003),
+        ];
+        for (slot, id) in TASK_RESERVED_UUID_SLOTS.into_iter().zip(retained) {
+            record[slot] = Brace::atom(id.to_string());
+        }
+        assert_eq!(task_reserved_uuids(&tree).unwrap(), retained);
+        let packed = ibcmd_module_blob::deflate_raw(&serialize_row(&tree)).unwrap();
+        let target = rows
+            .iter_mut()
+            .find(|row| row.file_name.eq_ignore_ascii_case(&owner))
+            .unwrap();
+        target.data_size = packed.len() as u64;
+        target.binary = packed;
+        ibcmd_filedb::replace_config_table(&base, "CONFIG", &rows).unwrap();
+        let baseline = dir.join("baseline");
+        ok(&run("export", Some(&baseline)));
+        let mut plain = files(&baseline);
+        plain.remove("ConfigDumpInfo.xml");
+        let physical_before = physical(&base);
+        let caches = |base: &Path| {
+            [DB_NAMES, REGISTRY, HELP_PROPS, SYNONYMS]
+                .map(|name| inflate_complete_row(&service(base, "PARAMS", name)).unwrap())
+        };
+        let before = caches(&base);
+        let mut added = plain.clone();
+        added.insert(
+            OWNER.into(),
+            String::from_utf8(plain[OWNER].clone())
+                .unwrap()
+                .replace(
+                    "<ChildObjects/>",
+                    "<ChildObjects>\r\n\t\t\t<Form>OwnTaskForm</Form>\r\n\t\t</ChildObjects>",
+                )
+                .into_bytes(),
+        );
+        let donor = fs::read_to_string(
+            public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
+        )
+        .unwrap()
+        .replace("0bea80ba-0214-5714-8e41-451e8bbd69ea", FORM_ID)
+        .replace("CovOwnedScalarButtonCheck_true", "OwnTaskForm");
+        added.insert(FORM.into(), donor.into_bytes());
+        added.insert(
+            BODY.into(),
+            fs::read(public.join("CommonForms/CovBoundButtonCheck_true/Ext/Form.xml")).unwrap(),
+        );
+        let mut edited = added.clone();
+        edited.insert(
+            BODY.into(),
+            String::from_utf8(added[BODY].clone())
+                .unwrap()
+                .replace("\t\t\t<Check>true</Check>\r\n", "")
+                .into_bytes(),
+        );
+        let mut flags = edited.clone();
+        flags.insert(
+            FORM.into(),
+            String::from_utf8(added[FORM].clone())
+                .unwrap()
+                .replace(
+                    "<IncludeHelpInContents>false",
+                    "<IncludeHelpInContents>true",
+                )
+                .replace(
+                    "<v8:content>DeepForm</v8:content>",
+                    "<v8:content>Changed task form</v8:content>",
+                )
+                .into_bytes(),
+        );
+        let mut bodyless = added.clone();
+        assert!(bodyless.remove(BODY).is_some());
+        for (index, expected) in [&added, &edited, &flags, &added, &bodyless, &added, &plain]
+            .into_iter()
+            .enumerate()
+        {
+            let source = dir.join(format!("edit-{index}"));
+            write(&source, expected);
+            ok(&run("import", Some(&source)));
+            let staged = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let applied = run("apply", None);
+            if !applied.status.success() {
+                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), staged);
+                panic!(
+                    "{profile}/{index}: {}",
+                    String::from_utf8_lossy(&applied.stderr)
+                );
+            }
+            let actual_owner =
+                parse_row_strict(&inflate_complete_row(&service(&base, "CONFIG", &owner)).unwrap())
+                    .unwrap();
+            assert_eq!(
+                task_reserved_uuids(&actual_owner).unwrap(),
+                retained,
+                "{profile}/{index} hidden Task identities"
+            );
+            assert_eq!(physical(&base), physical_before);
+            let current = caches(&base);
+            assert_eq!(current[0], before[0]);
+            assert_eq!(&current[2..], &before[2..]);
+            assert_eq!(current[1] == before[1], !expected.contains_key(FORM));
+            assert!(
+                FileDb::open(&base)
+                    .unwrap()
+                    .config_rows("CONFIGSAVE")
+                    .unwrap()
+                    .is_empty()
+            );
+            let output = dir.join(format!("out-{index}"));
+            ok(&run("export", Some(&output)));
+            let mut actual = files(&output);
+            actual.remove("ConfigDumpInfo.xml");
+            let delta = expected
+                .keys()
+                .chain(actual.keys())
+                .filter(|key| expected.get(*key) != actual.get(*key))
+                .collect::<BTreeSet<_>>();
+            assert!(delta.is_empty(), "{profile}/{index} {delta:?}");
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&run("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+}
+
 fn existing_file_common_resource_lifecycle(form: bool, exchange_node: bool) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{

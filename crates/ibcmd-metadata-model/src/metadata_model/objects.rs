@@ -108,6 +108,36 @@ pub fn matches_native_task_projection(stored: &Brace, rebuilt: &Brace) -> Result
     Ok(projected == *rebuilt)
 }
 
+/// Carry the exact schema-owned dormant UUID pair over a full Task XML
+/// reconstruction. No other field may be copied from the old wire shape;
+/// the caller still validates the complete effective descriptor graph.
+pub fn retain_native_task_reserved_uuids(stored: &Brace, rebuilt: &mut Brace) -> Result<bool> {
+    let prior = task_reserved_uuids(stored)?;
+    ensure!(
+        task_reserved_uuids(rebuilt)?.is_empty(),
+        "Task XML reconstruction has a nonnil reserved UUID"
+    );
+    if prior.is_empty() {
+        return Ok(false);
+    }
+    let [_, owner, ..] = stored.as_list().context("Task descriptor envelope")? else {
+        anyhow::bail!("invalid Task descriptor envelope");
+    };
+    let old = owner.as_list().context("Task descriptor owner")?;
+    let [_, owner, ..] = rebuilt
+        .as_list_mut()
+        .context("Task descriptor envelope")?
+        .as_mut_slice()
+    else {
+        anyhow::bail!("invalid Task descriptor envelope");
+    };
+    let next = owner.as_list_mut().context("Task descriptor owner")?;
+    for slot in task_layout::TASK_RESERVED_UUID_SLOTS {
+        next[slot] = old[slot].clone();
+    }
+    Ok(true)
+}
+
 /// Body-owning collection identities from the existing typed layouts.
 /// This reader does not alter encoding or admit a new dynamic body family.
 #[doc(hidden)]
