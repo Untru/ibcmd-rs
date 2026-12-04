@@ -10,7 +10,7 @@ use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
 use ibcmd_compiler_families::compiler::bodies::style::Layout as Style;
 use ibcmd_restructure::{
     configuration_service::{inflate_complete_row, parse_root_plain},
-    service_cache::{configuration_rows, rows::REGISTRY},
+    service_cache::{COMMON_TEMPLATE_KIND, configuration_rows, rows::REGISTRY},
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, RootLeafService, ServiceRow, is_registry_only_root_leaf_kind,
@@ -37,7 +37,7 @@ pub(super) struct BoundRegistryEdit {
     pub(super) removed_parts: usize,
     pub(super) palette_version_changed: bool,
     pub(super) role_lifecycle: bool,
-    pub(super) style_lifecycle: bool,
+    pub(super) resource_lifecycle: bool,
     pub(super) role_default_root: Option<String>,
     pub(super) optional_leaf_bodies: BTreeSet<String>,
     pub(super) new_leaf_kinds: HashMap<String, &'static str>,
@@ -102,7 +102,8 @@ pub(super) fn candidate(
     )?)?)?;
     let kinds = crate::metadata_model::export::names::root_kinds(&tree);
     let recognized = |kind: &str| {
-        is_registry_only_root_leaf_kind(kind) || matches!(kind, Role::KIND | Style::KIND)
+        is_registry_only_root_leaf_kind(kind)
+            || matches!(kind, Role::KIND | Style::KIND | COMMON_TEMPLATE_KIND)
     };
     if changed
         .iter()
@@ -115,10 +116,18 @@ pub(super) fn candidate(
             let RowName::Body { owner, suffix } = classify_name(&row.name) else {
                 return false;
             };
-            matches!(
-                (kinds.get(&owner.to_ascii_lowercase()).copied(), suffix),
-                (Some(Role::KIND), Role::BODY_SUFFIX) | (Some(Style::KIND), Style::SUFFIX)
-            ) && !active.contains_key(&row.key())
+            let kind = kinds.get(&owner.to_ascii_lowercase()).copied();
+            let optional_suffix = match kind {
+                Some(Role::KIND) => Some(Role::BODY_SUFFIX),
+                Some(Style::KIND) => Some(Style::SUFFIX),
+                Some(COMMON_TEMPLATE_KIND) => {
+                    ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(
+                        COMMON_TEMPLATE_KIND,
+                    )
+                }
+                _ => None,
+            };
+            optional_suffix == Some(suffix) && !active.contains_key(&row.key())
         })
     {
         return Ok(true);
@@ -126,7 +135,7 @@ pub(super) fn candidate(
     if has_deleted
         && kinds
             .values()
-            .any(|kind| matches!(*kind, Role::KIND | Style::KIND))
+            .any(|kind| matches!(*kind, Role::KIND | Style::KIND | COMMON_TEMPLATE_KIND))
     {
         let deleted = mssql::read_named_rows(
             client,
@@ -144,7 +153,7 @@ pub(super) fn candidate(
                     .map_or(name.as_str(), |(owner, _)| owner);
                 matches!(
                     kinds.get(&owner.to_ascii_lowercase()).copied(),
-                    Some(Role::KIND | Style::KIND)
+                    Some(Role::KIND | Style::KIND | COMMON_TEMPLATE_KIND)
                 )
             })
         {
@@ -312,9 +321,9 @@ fn bind(
     let role_lifecycle = optional_leaf
         .as_ref()
         .is_some_and(|leaf| leaf.role_lifecycle);
-    let style_lifecycle = optional_leaf
+    let resource_lifecycle = optional_leaf
         .as_ref()
-        .is_some_and(|leaf| leaf.style_lifecycle);
+        .is_some_and(|leaf| leaf.resource_lifecycle);
     let proof = if let Some(leaf) = optional_leaf {
         Some(leaf.proof)
     } else {
@@ -401,7 +410,7 @@ fn bind(
     if !proof.added_rows.is_empty()
         || !proof.removed_rows.is_empty()
         || role_lifecycle
-        || style_lifecycle
+        || resource_lifecycle
     {
         let root = logical_stored_row("Config", &source.active, configuration_rows::ROOT)?
             .context("registry membership root missing")?;
@@ -431,12 +440,13 @@ fn bind(
     );
     let mut optional_leaf_bodies = BTreeSet::new();
     let mut new_leaf_kinds = HashMap::new();
-    if role_lifecycle || style_lifecycle {
+    if role_lifecycle || resource_lifecycle {
         for change in &proof.registry.added {
             if let Some((suffix, has_body)) = change.service.optional_body() {
                 let kind = match change.service {
                     RootLeafService::RoleSecurity { .. } => Role::KIND,
                     RootLeafService::StyleResource { .. } => Style::KIND,
+                    RootLeafService::CommonTemplateResource { .. } => COMMON_TEMPLATE_KIND,
                     _ => unreachable!("only typed optional bodies"),
                 };
                 new_leaf_kinds.insert(change.uuid.clone(), kind);
@@ -468,7 +478,7 @@ fn bind(
         removed_parts,
         palette_version_changed: proof.palette_version_changed,
         role_lifecycle,
-        style_lifecycle,
+        resource_lifecycle,
         role_default_root,
         optional_leaf_bodies,
         new_leaf_kinds,
@@ -1118,7 +1128,7 @@ mod tests {
                 let proof = bind(&source, profile, &staged, &active)
                     .unwrap_or_else(|err| panic!("{profile:?} Style {from}->{to}: {err:#}"))
                     .expect("Style projection");
-                assert!(proof.style_lifecycle && !proof.role_lifecycle);
+                assert!(proof.resource_lifecycle && !proof.role_lifecycle);
                 assert_eq!(proof.added_rows, added);
                 assert_eq!(
                     proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
@@ -1224,6 +1234,157 @@ mod tests {
                 bind(&source, profile, &staged, &active),
                 Ok(None) | Err(_)
             ));
+        }
+    }
+
+    #[test]
+    fn common_template_lifecycle_binds_sql_and_shared_postgres_publication() {
+        use crate::{
+            portable::{ChangeContext, StructuralFacts, plan_change},
+            restructure::extensions::ExtensionInputs,
+            template_fixture,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let stage = |state| {
+                let (member, body) = match state {
+                    0 => (false, false),
+                    1 => (true, false),
+                    2 => (true, true),
+                    _ => unreachable!(),
+                };
+                template_fixture::template_stage_membership(
+                    profile,
+                    "TextDocument",
+                    None,
+                    member,
+                    body,
+                    false,
+                )
+            };
+            for (from, to) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
+                let before = stage(from);
+                let after = stage(to);
+                let body = after.common.clone();
+                let catalog = after.catalog.clone();
+                let (mut source, added, removed) =
+                    transition_packed(profile, before.packed, after.packed);
+                let staged = source.staged.iter().map(meta).collect::<Vec<_>>();
+                let names = staged
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let active = source
+                    .active
+                    .iter()
+                    .filter(|r| names.contains(r.name.as_str()))
+                    .map(|r| {
+                        let m = meta(r);
+                        (m.key(), m)
+                    })
+                    .collect();
+                let proof = bind(&source, profile, &staged, &active)
+                    .unwrap_or_else(|err| {
+                        panic!("{profile:?} CommonTemplate {from}->{to}: {err:#}")
+                    })
+                    .expect("CommonTemplate projection");
+                assert!(proof.resource_lifecycle && !proof.role_lifecycle);
+                assert_eq!(proof.added_rows, added);
+                assert_eq!(
+                    proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
+                    removed
+                );
+                assert_eq!(
+                    proof.optional_leaf_bodies.contains(&body),
+                    added.contains(&body)
+                );
+                assert!(proof.role_default_root.is_none());
+                assert!(
+                    !proof.added_rows.contains(&catalog) && !proof.removed_rows.contains(&catalog)
+                );
+                let old = logical_stored_row("Params", &source.params, REGISTRY)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(proof.registry.bytes == old, from != 0 && to != 0);
+                let mut drifted = staged.clone();
+                drifted[0].sha256.clear();
+                assert!(bind(&source, profile, &drifted, &active).is_err());
+                let stamp = StoredTimestamp::PostgreSql("4026-12-04 01:02:03".into());
+                for row in source
+                    .active
+                    .iter_mut()
+                    .chain(&mut source.staged)
+                    .chain(&mut source.params)
+                    .chain(&mut source.files)
+                {
+                    row.creation = stamp.clone();
+                    row.modified = stamp.clone();
+                }
+                let binding = "synthetic locked Template registry facts".to_owned();
+                let context =
+                    ChangeContext::verified(&source, binding.clone(), profile, false).unwrap();
+                let facts = StructuralFacts::verified(
+                    &source,
+                    binding,
+                    BTreeSet::new(),
+                    ExtensionInputs {
+                        adoptions_read: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let context = context.with_structural_facts(&source, facts).unwrap();
+                let plan = plan_change(&source, &context, &stamp).unwrap();
+                assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
+                assert_eq!(plan.output().published_schema, source.published_schema);
+                assert_eq!(plan.output().schema_storage, source.schema_storage);
+                assert_eq!(
+                    logical_stored_row("Params", &plan.output().params, REGISTRY)
+                        .unwrap()
+                        .unwrap(),
+                    proof.registry.bytes
+                );
+                assert_eq!(
+                    logical_stored_row("Config", &plan.output().active, &catalog).unwrap(),
+                    logical_stored_row("Config", &source.active, &catalog).unwrap()
+                );
+                for name in &added {
+                    assert!(plan.output().active.iter().any(|row| &row.name == name));
+                }
+                for name in &removed {
+                    assert!(!plan.output().active.iter().any(|row| &row.name == name));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_common_template_body_must_have_complete_codec_framing() {
+        use crate::template_fixture;
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let before = template_fixture::template_stage_membership(
+                profile,
+                "TextDocument",
+                None,
+                true,
+                false,
+                false,
+            );
+            let mut after = template_fixture::template_stage_membership(
+                profile,
+                "TextDocument",
+                None,
+                true,
+                true,
+                false,
+            );
+            after.packed.get_mut(&after.common).unwrap().pop();
+            let (source, _, _) = transition_packed(profile, before.packed, after.packed);
+            let check = check_change(&source, profile).unwrap();
+            assert!(check.needs_restructuring && check.stats.unreadable == 1);
+            assert!(
+                check.reasons.iter().any(|reason| reason.rule
+                    == ibcmd_apply_check::apply_check::RuleId::BodyRowUnreadable)
+            );
         }
     }
 

@@ -478,6 +478,21 @@ fn edited_source_matches_export(path: &str, edited: &[u8], exported: &[u8]) -> b
             && ibcmd_xml::equal_ignoring_structural_line_endings(edited, exported)
 }
 
+fn native_dcs_import_matches_export(
+    path: &str,
+    edited: &[u8],
+    exported: &[u8],
+    context: ibcmd_xml::dcs_parameters::ImportSourceContext,
+) -> bool {
+    path.to_ascii_lowercase().ends_with("/ext/template.xml")
+        && ibcmd_xml::dcs_parameters::normalize_native_schema_import(
+            edited,
+            context,
+            ibcmd_platform_spec::platform::export_writes_readable_empty_dcs_picture(),
+        )
+        .is_ok_and(|expected| edited_source_matches_export(path, &expected, exported))
+}
+
 /// The loaded file exported back: the files of every object the load
 /// compiled (all of them for an external object) must be the tree's.
 fn verify_loaded(
@@ -529,6 +544,7 @@ fn verify_loaded(
             Ok(fs::read(path)?)
         }
     };
+    let dcs_context = std::sync::OnceLock::new();
     let mut differ = Vec::new();
     for path in tree.union(&back).filter(|path| in_scope(path)) {
         let same = match (tree.contains(path), back.contains(path)) {
@@ -538,6 +554,20 @@ fn verify_loaded(
                     read(&scratch.0.join(path)).context("exported file")?,
                 );
                 edited_source_matches_export(path, &mine, &theirs)
+                    || (path.to_ascii_lowercase().ends_with("/ext/template.xml")
+                        && dcs_context
+                            .get_or_init(|| {
+                                use ibcmd_xml::dcs_parameters::configuration_import_context;
+                                let source_root = read(&edited.join("Configuration.xml")).ok()?;
+                                let exported_root =
+                                    read(&scratch.0.join("Configuration.xml")).ok()?;
+                                let context = configuration_import_context(&source_root)?;
+                                (configuration_import_context(&exported_root) == Some(context))
+                                    .then_some(context)
+                            })
+                            .is_some_and(|context| {
+                                native_dcs_import_matches_export(path, &mine, &theirs, context)
+                            }))
                     || matches!(path.split('/').collect::<Vec<_>>().as_slice(), ["Roles", owner, "Ext", "Rights.xml"] if !owner.is_empty())
                         && ibcmd_metadata_blob::role_rights_writer::role_source_matches_export(
                             &mine,
@@ -1265,6 +1295,44 @@ mod tests {
             "Ext/Module.bsl",
             raw,
             b"\xef\xbb\xbfProcedure Changed() Export\r\nEndProcedure\r\n",
+        ));
+    }
+
+    #[test]
+    fn filesystem_dcs_verification_accepts_only_the_native_script_variant_spelling() {
+        let root =
+            include_bytes!("../tests/fixtures/file-infobase/empty-xml-8.3.27/Configuration.xml");
+        let context = ibcmd_xml::dcs_parameters::configuration_import_context(root).unwrap();
+        let source = include_bytes!(
+            "../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/combined/native/CommonTemplates/CovEnglishComposition/Ext/Template.xml"
+        );
+        let original = std::str::from_utf8(source).unwrap();
+        assert_eq!(original.matches(">Title</dcscor:parameter>").count(), 1);
+        let native = original.replace(">Title</dcscor:parameter>", ">Заголовок</dcscor:parameter>");
+        let path = "CommonTemplates/CovEnglishComposition/Ext/Template.xml";
+        assert!(super::native_dcs_import_matches_export(
+            path,
+            source,
+            native.as_bytes(),
+            context
+        ));
+        assert!(!super::native_dcs_import_matches_export(
+            "Ext/Form.xml",
+            source,
+            native.as_bytes(),
+            context
+        ));
+        assert!(!super::native_dcs_import_matches_export(
+            path,
+            source,
+            native.replace(">Coverage<", ">Different<").as_bytes(),
+            context
+        ));
+        assert!(!super::native_dcs_import_matches_export(
+            path,
+            source,
+            native.replace(">Заголовок<", ">Custom<").as_bytes(),
+            context
         ));
     }
 

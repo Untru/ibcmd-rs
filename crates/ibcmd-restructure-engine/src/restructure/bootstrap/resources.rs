@@ -332,11 +332,30 @@ impl ExistingResourceInventory {
         Ok(())
     }
 
-    /// Validate a newly present optional Style body against its complete
-    /// declared effective graph. Publication still requires the separate
-    /// root registry, inventory and deletion binding.
-    pub fn validate_style_body(&self, name: &str, suffix: &str, packed: &[u8]) -> Result<()> {
-        self.style_cohort.validate_body(name, suffix, packed)
+    /// Validate an optional typed root resource body against this complete
+    /// declared graph. Publication still requires the separate root registry,
+    /// inventory and deletion binding.
+    pub fn validate_optional_root_body(
+        &self,
+        name: &str,
+        kind: &str,
+        suffix: &str,
+        packed: &[u8],
+    ) -> Result<()> {
+        if kind == StyleLayout::KIND {
+            return self.style_cohort.validate_body(name, suffix, packed);
+        }
+        let body = self
+            .templates
+            .get(name)
+            .context("body is not a declared root Template resource")?;
+        ensure!(
+            kind == COMMON_TEMPLATE_KIND
+                && body.kind == COMMON_TEMPLATE_KIND
+                && body_row_suffix(kind) == Some(suffix),
+            "optional resource body requires an exact CommonTemplate route"
+        );
+        validate(kind, &body.facts, suffix, packed, &self.styles)
     }
 }
 

@@ -103,15 +103,17 @@ impl TemplateAdmission {
             .get(name)
             .context("staged template body has no version")?;
         let previous = old.stored(name);
-        if kind == StyleLayout::KIND && previous.is_none() {
+        if matches!(kind, StyleLayout::KIND | COMMON_TEMPLATE_KIND) && previous.is_none() {
             ensure!(
                 !self.old_versions.contains_key(name) && !new_version.is_nil(),
-                "new Style body has an inconsistent prior or staged version"
+                "new root resource body has an inconsistent prior or staged version"
             );
             let graphs = self.graphs(old, effective)?;
             // This only proves the copy payload. The root lifecycle
             // planner must admit the exact new owner/body inventory.
-            return graphs.effective.validate_style_body(name, suffix, &next);
+            return graphs
+                .effective
+                .validate_optional_root_body(name, kind, suffix, &next);
         }
         let previous = previous.context("changed existing template has no active body")?;
         let old_version = self
@@ -206,6 +208,10 @@ impl TemplateAdmission {
             ensure!(
                 !has_dynamic_history,
                 "existing Template or Style publication with active dynamic history is not measured on this route"
+            );
+            ensure!(
+                old.stored(name).is_some(),
+                "selected retained resource reader cannot admit a newly present root body"
             );
             ensure!(
                 allow_changed || old.same_payload(&staged, name),

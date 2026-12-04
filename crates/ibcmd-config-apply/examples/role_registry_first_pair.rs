@@ -90,7 +90,7 @@ fn closed_cohort(
     profile: BootstrapProfile,
     old: &Path,
     new: &Path,
-    retained_roles: bool,
+    retained_family: Option<(&str, &str)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use ibcmd_compiler_families::compiler::families::assets::{
         SourceAssetRegistry, SourceAssetRole,
@@ -124,14 +124,13 @@ fn closed_cohort(
     let new = read(new)?;
     let before = packed_table(&old, "CONFIG")?;
     let after = packed_table(&new, "CONFIG")?;
-    if retained_roles {
-        use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
+    if let Some((kind, suffix)) = retained_family {
         let mut retained = 0;
         for (&id, &class) in &old_kinds {
-            if kind_of_class(class) != Some(Role::KIND) || new_kinds.get(id) != Some(&class) {
+            if kind_of_class(class) != Some(kind) || new_kinds.get(id) != Some(&class) {
                 continue;
             }
-            let body = format!("{id}.{}", Role::BODY_SUFFIX);
+            let body = format!("{id}.{suffix}");
             if before.get(id) != after.get(id) || before.get(&body) != after.get(&body) {
                 retained += 1;
                 selected.insert(id);
@@ -139,7 +138,7 @@ fn closed_cohort(
         }
         assert!(
             retained != 0,
-            "retained Role control must change an actual descriptor or body"
+            "retained {kind} control must change an actual descriptor or body"
         );
     }
     let original_params = packed_table(&old, "PARAMS")?;
@@ -285,6 +284,17 @@ fn closed_cohort(
         .chain(forward.modified.iter().map(|change| &change.after))
         .filter(|change| matches!(change.service, RootLeafService::StyleResource { .. }))
         .count();
+    let templates = forward
+        .added
+        .iter()
+        .chain(forward.modified.iter().map(|change| &change.after))
+        .filter(|change| {
+            matches!(
+                change.service,
+                RootLeafService::CommonTemplateResource { .. }
+            )
+        })
+        .count();
     let predefined = forward
         .added
         .iter()
@@ -297,7 +307,7 @@ fn closed_cohort(
         })
         .count();
     println!(
-        "{profile:?}: complete stored descriptor graphs, {} added / {} removed / {} retained modifications, Role security {role}, Style resource {style}, WebSocket runtime {websocket} (predefined {predefined}), independent root property transition {}, other root property transition {}, {independently_changed_modules} independently changed module bodies preserved from their own preimage, entire registry exact both directions",
+        "{profile:?}: complete stored descriptor graphs, {} added / {} removed / {} retained modifications, Role security {role}, Style resource {style}, CommonTemplate resource {templates}, WebSocket runtime {websocket} (predefined {predefined}), independent root property transition {}, other root property transition {}, {independently_changed_modules} independently changed module bodies preserved from their own preimage, entire registry exact both directions",
         forward.added.len(),
         forward.removed.len(),
         forward.modified.len(),
@@ -456,7 +466,10 @@ fn check_first_use(main: &si::SiMain) {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let root = PathBuf::from(args.next().ok_or("expected frozen Role control root")?);
-    if root.as_os_str() == "--closed-cohort" || root.as_os_str() == "--closed-role-retained" {
+    if matches!(
+        root.to_str(),
+        Some("--closed-cohort" | "--closed-role-retained" | "--closed-common-template-retained")
+    ) {
         let profile = match args.next().as_deref().and_then(|value| value.to_str()) {
             Some("8.3.27.2214") => BootstrapProfile::Platform83,
             Some("8.5.1.1529") => BootstrapProfile::Platform85,
@@ -465,12 +478,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let old = PathBuf::from(args.next().ok_or("expected old cohort case")?);
         let new = PathBuf::from(args.next().ok_or("expected new cohort case")?);
         assert!(args.next().is_none());
-        return closed_cohort(
-            profile,
-            &old,
-            &new,
-            root.as_os_str() == "--closed-role-retained",
-        );
+        use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as Role;
+        use ibcmd_restructure::service_cache::COMMON_TEMPLATE_KIND;
+        let retained = match root.to_str() {
+            Some("--closed-role-retained") => Some((Role::KIND, Role::BODY_SUFFIX)),
+            Some("--closed-common-template-retained") => Some((
+                COMMON_TEMPLATE_KIND,
+                ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(
+                    COMMON_TEMPLATE_KIND,
+                )
+                .ok_or("CommonTemplate storage suffix missing")?,
+            )),
+            _ => None,
+        };
+        return closed_cohort(profile, &old, &new, retained);
     }
     if root.as_os_str() == "--cohort" {
         let old = PathBuf::from(args.next().ok_or("expected old cohort case")?);

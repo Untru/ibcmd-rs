@@ -24,9 +24,9 @@ parser.add_argument('--binary-sha256', required=True)
 parser.add_argument('--reader', type=Path, required=True)
 parser.add_argument('--reader-sha256', required=True)
 parser.add_argument('--execute', action='store_true', help='write disposable own File copies; default validates frozen inputs only')
-parser.add_argument('--matrix', choices=('retained','membership','roles','styles','all'), default='retained',
-                    help='select retained descriptor edits, isolated membership cohorts, Role or Style controls')
-parser.add_argument('--controls', type=Path, help='immutable Role or Style first-state controls')
+parser.add_argument('--matrix', choices=('retained','membership','roles','styles','templates','all'), default='retained',
+                    help='select retained descriptor edits, isolated membership cohorts, Role, Style or CommonTemplate controls')
+parser.add_argument('--controls', type=Path, help='immutable Role, Style or CommonTemplate first-state controls')
 parser.add_argument('--role-free-from-valid', action='store_true',
                     help='only first-Role cases, with a role-free preimage produced by own removal from a valid frozen empty-role control')
 args = parser.parse_args()
@@ -46,6 +46,9 @@ registry = '1a621f0f-5568-4183-bd9f-f6ef670e7090.si'
 style_descriptor = 'Styles/CovErpParityStyle.xml'
 style_body = 'Styles/CovErpParityStyle/Ext/Style.xml'
 style_empty = 'Styles/CovTemplate.xml'
+template_assets = frozenset(f'CommonTemplates/{name}/Ext/Template.xml' for name in
+    ('CovEnglishComposition','CovGraphicalSchemaBody','CovMxlFontValue06'))
+dcs_template = 'CommonTemplates/CovEnglishComposition/Ext/Template.xml'
 env = dict(os.environ, PATH='')
 for key in list(env):
     if key.upper().startswith(('IBCMD_', 'V8', 'ONEC', 'JAVA_', 'JDK_', 'EDT_')):
@@ -159,6 +162,49 @@ def style_export_differences(source,readback,expected,actual,changed):
             differences.append(relative)
     return differences
 
+def template_plans(controls):
+    controls=controls.resolve(strict=True)
+    assert controls.is_relative_to(lab)
+    manifest=controls/'manifest.json'
+    assert native.sha(manifest)=='764e79c0a5b7daaa586c42e1965ef4b6db53f60ed2a49d3c882f5b34a1da13c1'
+    evidence=json.loads(manifest.read_bytes())
+    for profile in native.PROFILES:
+        empty,a=native.control(controls,evidence,profile,'templates-empty')
+        body,b=native.control(controls,evidence,profile,'templates-body')
+        assert changed_paths(a['source'],b['source'])==template_assets
+        yield profile,'add-template-bodies',empty,body,a,b,None
+        yield profile,'remove-template-bodies',body,empty,b,a,None
+
+def prepare_template_edit(case,target,initial,source):
+    shutil.copytree(initial,source)
+    for relative in sorted(template_assets):
+        edit=source/relative
+        assert edit.resolve().is_relative_to(source.resolve())
+        if case=='add-template-bodies':
+            assert not edit.exists()
+            edit.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copyfile(target/'source'/relative,edit)
+        else:
+            assert case=='remove-template-bodies' and edit.is_file()
+            edit.unlink()
+    authored=tree(source)
+    assert changed_paths(tree(initial),authored)==template_assets
+    expected=authored.copy()
+    # This is the single measured DCS spelling change in the pinned public
+    # control, not a comparison rule for unknown XML. Leave authored input
+    # untouched and record the expected canonical export hash separately.
+    if case=='add-template-bodies':
+        root=ET.parse(source/'Configuration.xml').getroot()
+        variant=root.find(native.MD+'Configuration').find(native.MD+'Properties').find(native.MD+'ScriptVariant').text
+        assert variant in ('Russian','English')
+        if variant=='Russian':
+            body=(source/dcs_template).read_bytes()
+            marker=b'>Title</dcscor:parameter>'
+            assert body.count(marker)==1
+            native_bytes=body.replace(marker,'>Заголовок</dcscor:parameter>'.encode())
+            expected[dcs_template]=hashlib.sha256(native_bytes).hexdigest()
+    return expected,sorted(template_assets),sorted(changed_paths(authored,expected))
+
 if args.matrix=='roles':
     if not args.controls:
         parser.error('--controls is required for the Role matrix')
@@ -172,6 +218,10 @@ elif args.matrix=='styles':
     if not args.controls or args.role_free_from_valid:
         parser.error('styles requires --controls and does not accept --role-free-from-valid')
     plans=list(style_plans(args.controls))
+elif args.matrix=='templates':
+    if not args.controls or args.role_free_from_valid:
+        parser.error('templates requires --controls and does not accept --role-free-from-valid')
+    plans=list(template_plans(args.controls))
 else:
     if args.role_free_from_valid:
         parser.error('--role-free-from-valid requires --matrix roles')
@@ -254,7 +304,12 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
             membership=case in native.REGISTRY_ONLY_CASES
             role_case=args.matrix=='roles'
             style_case=args.matrix=='styles'
-            if style_case:
+            template_case=args.matrix=='templates'
+            if template_case:
+                expected,changed,canonicalized=prepare_template_edit(case,target,initial_source,source)
+                row['changed_source_paths']=changed
+                row['native_canonicalized_paths']=canonicalized
+            elif style_case:
                 expected,changed=prepare_style_edit(case,old,target,initial_source,source)
                 row['changed_source_paths']=changed
             elif role_case:
@@ -318,7 +373,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 required=['data_and_schema_exact','semantic_export_equal','stage_empty','repeat_exact']
             elif style_case:
                 required=['data_and_schema_exact',registry_check,'semantic_export_equal','stage_empty','repeat_exact']
-            if membership or role_case or style_case:
+            if membership or role_case or style_case or template_case:
                 config('import',initial_source)
                 config('apply','--force','--dynamic=disable')
                 reverse=snapshot('reverse')
@@ -341,7 +396,7 @@ for profile, case, old, target, old_entry, target_entry, donor in plans:
                 row['reverse_repeat_exact']=native.sha(db)==reverse_image
                 required.extend(['reverse_data_schema_exact','reverse_registry_exact','reverse_stage_empty','reverse_xml_exact','reverse_repeat_exact'])
             row['strict_pass']=all(row[name] for name in required)
-            if membership or role_case or style_case:
+            if membership or role_case or style_case or template_case:
                 row['logical_pass']=all(row[name] for name in required if name!='reverse_registry_exact') and row['reverse_registry_plain_exact']
                 row['native_source_complete']=row['strict_pass'] and row.get('baseline_native_equal',False)
         except Exception as e:

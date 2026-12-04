@@ -284,6 +284,38 @@ assigned-user or runtime transition.
 - **WHEN** the staged projection is requested
 - **THEN** the planner SHALL refuse before writing any data
 
+### Requirement: Publish existing CommonTemplate optional-body and membership changes
+
+For a declared CommonTemplate whose storage codec is validated, the ordinary
+existing publication SHALL bind the complete active and staged descriptor,
+typed body, versions and deletion census to its root registry transition.
+It SHALL preserve application schema and data and all unrelated service
+payloads. CommonTemplate insertion and deletion SHALL create or remove the
+exact owner and optional body identities, including the first or last class.
+Body insertion or removal with unchanged descriptor membership SHALL retain
+the registry. The same proof SHALL be used for File, PostgreSQL and MSSQL.
+
+#### Scenario: Previously empty template receives its body
+
+- **GIVEN** a valid applied CommonTemplate descriptor and no body
+- **WHEN** a new versioned body of the declared type is imported and applied
+- **THEN** only the proved body and service generation changes SHALL publish
+- **AND** the complete registry, unrelated schema and application data SHALL remain unchanged
+
+#### Scenario: Remove the body or the complete template
+
+- **GIVEN** a valid CommonTemplate member with a typed body and no unrelated dependency changes
+- **WHEN** the optional body or owner is removed
+- **THEN** the exact physical and version identities SHALL be removed
+- **AND** the registry membership SHALL be updated only if the owner is removed
+- **AND** the original owner and body SHALL be restorable by a reverse import
+
+#### Scenario: Body is not bound to its declared codec
+
+- **GIVEN** an added, changed or removed body with an unsupported type, wrong owner, malformed payload or inconsistent version
+- **WHEN** the complete lifecycle projection is requested
+- **THEN** publication SHALL refuse before any active data is modified
+
 ### Requirement: Publish the first attribute class without native apply
 
 The shared S1 registry writer SHALL support adding the first own attribute

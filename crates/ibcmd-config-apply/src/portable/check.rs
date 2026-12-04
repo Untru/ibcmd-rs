@@ -544,8 +544,7 @@ pub(super) fn check_change_with_lifecycle(
 use crate::role_fixture;
 
 #[cfg(test)]
-#[path = "../../tests/support/templates.rs"]
-mod template_fixture;
+use crate::template_fixture;
 
 #[cfg(test)]
 use crate::style_fixture;
@@ -1131,6 +1130,20 @@ mod template_tests {
                 admission
                     .validate_selected(&absent_old, &stage, &names, true, false)
                     .is_err()
+            );
+            let mut no_body = packed.clone();
+            no_body.remove(&common);
+            let absent_before = versions(&no_body, &[]);
+            let lifecycle = TemplateAdmission::new(profile, &absent_before, &after).unwrap();
+            let absent_active = rows(&no_body);
+            let names = lifecycle
+                .retained_body_names(&absent_active, &stage)
+                .unwrap();
+            assert!(
+                lifecycle
+                    .validate_selected(&absent_active, &stage, &names, true, false)
+                    .is_err(),
+                "a new optional CommonTemplate body requires the complete root lifecycle proof"
             );
             let guard = guard_named_rows(SelectedTable::ConfigSave, &names, &stage).unwrap();
             assert!(

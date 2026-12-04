@@ -40,3 +40,6 @@ mod style_fixture;
 #[cfg(test)]
 #[path = "../tests/support/role_rights.rs"]
 mod role_fixture;
+#[cfg(test)]
+#[path = "../tests/support/templates.rs"]
+mod template_fixture;

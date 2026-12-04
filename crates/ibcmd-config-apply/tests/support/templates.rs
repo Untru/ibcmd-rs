@@ -23,6 +23,18 @@ pub(crate) fn template_stage_variant(
     template_type: &str,
     replace_catalog: Option<&str>,
 ) -> TemplateStage {
+    template_stage_membership(profile, template_type, replace_catalog, true, true, true)
+}
+
+pub(crate) fn template_stage_membership(
+    profile: BootstrapProfile,
+    template_type: &str,
+    replace_catalog: Option<&str>,
+    common_member: bool,
+    common_body: bool,
+    owned_template: bool,
+) -> TemplateStage {
+    assert!(!common_body || common_member);
     let (runtime, dialect, empty) = match profile {
         BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
         BootstrapProfile::Platform85 => ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
@@ -41,20 +53,35 @@ pub(crate) fn template_stage_variant(
     let owned_xml = format!(
         "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"{dialect}\"><Template uuid=\"6fb2622e-dcba-4996-87e5-54f859e5ff9d\"><Properties><Name>OwnedText</Name><Synonym/><Comment/><TemplateType>{template_type}</TemplateType></Properties></Template></MetaDataObject>"
     );
-    let configuration=fs::read_to_string(scaffold.join("Configuration.xml")).unwrap().replace("</ChildObjects>","<Catalog>CovTemplate</Catalog><CommonTemplate>CovTemplateType_TextDocument</CommonTemplate></ChildObjects>");
-    let mut catalog_xml = fs::read_to_string(public.join("Catalogs/CovTemplate.xml"))
+    let common_owner =
+        ibcmd_metadata_blob::parse_simple_metadata_xml_properties(common_xml.as_bytes())
+            .unwrap()
+            .uuid;
+    let member = if common_member {
+        "<CommonTemplate>CovTemplateType_TextDocument</CommonTemplate>"
+    } else {
+        ""
+    };
+    let configuration = fs::read_to_string(scaffold.join("Configuration.xml"))
         .unwrap()
         .replace(
+            "</ChildObjects>",
+            &format!("<Catalog>CovTemplate</Catalog>{member}</ChildObjects>"),
+        );
+    let mut catalog_xml = fs::read_to_string(public.join("Catalogs/CovTemplate.xml")).unwrap();
+    if owned_template {
+        catalog_xml = catalog_xml.replace(
             "<ChildObjects/>",
             "<ChildObjects><Template>OwnedText</Template></ChildObjects>",
         );
+    }
     if let Some(uuid) = replace_catalog {
         let marker = "<Catalog uuid=\"";
         let start = catalog_xml.find(marker).unwrap() + marker.len();
         let end = start + catalog_xml[start..].find('"').unwrap();
         catalog_xml.replace_range(start..end, uuid);
     }
-    let files = vec![
+    let mut files = vec![
         (
             anchor.join("Configuration.xml"),
             Arc::new(configuration.as_bytes().to_vec()),
@@ -67,20 +94,29 @@ pub(crate) fn template_stage_variant(
             anchor.join("Catalogs/CovTemplate.xml"),
             Arc::new(catalog_xml.into_bytes()),
         ),
-        (
+    ];
+    if common_member {
+        files.push((
             anchor.join("CommonTemplates/CovTemplateType_TextDocument.xml"),
             Arc::new(common_xml.into_bytes()),
-        ),
-        (
+        ));
+    }
+    if owned_template {
+        files.push((
             anchor.join("Catalogs/CovTemplate/Templates/OwnedText.xml"),
-            Arc::new(owned_xml.into_bytes()),
-        ),
-    ];
+            Arc::new(owned_xml.as_bytes().to_vec()),
+        ));
+    }
     let compiler = DescriptorContext::with_files(&anchor, dialect, &files).unwrap();
     let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
     let id = |name: &str| compiler.index.uuid_of(name).unwrap().to_owned();
-    let common = format!("{}.0", id("CommonTemplate.CovTemplateType_TextDocument"));
-    let owned = format!("{}.0", id("Catalog.CovTemplate.Template.OwnedText"));
+    let common = format!("{common_owner}.0");
+    let owned = format!(
+        "{}.0",
+        ibcmd_metadata_blob::parse_simple_metadata_xml_properties(owned_xml.as_bytes())
+            .unwrap()
+            .uuid
+    );
     let catalog = id("Catalog.CovTemplate");
     let mut packed = BTreeMap::from([
         ("root".to_owned(), deflate(&root::root_row(&facts)).unwrap()),
@@ -101,7 +137,13 @@ pub(crate) fn template_stage_variant(
                 .unwrap(),
         );
     }
-    for name in [&common, &owned] {
+    for name in [
+        common_body.then_some(&common),
+        owned_template.then_some(&owned),
+    ]
+    .into_iter()
+    .flatten()
+    {
         packed.insert(
             name.clone(),
             deflate(b"\xef\xbb\xbfsmall native TextDocument").unwrap(),

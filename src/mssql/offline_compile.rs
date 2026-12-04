@@ -232,10 +232,35 @@ fn compile_source_rows_offline_inner(
         if properties.kind == "Configuration" {
             return Ok(true);
         }
+        // Adding an optional root Template body has no native body to patch.
+        // The complete typed compiler already writes GraphicalSchema, MXL
+        // and the other resource codecs. Keep the legacy retained-body
+        // adapter for actual pre-existing bodies.
+        let new_root_template_body = !adopted
+            && properties.kind == ibcmd_restructure::service_cache::COMMON_TEMPLATE_KIND
+            && edits.is_some_and(|edits| {
+                let relative = relative(xml);
+                relative.strip_suffix(".xml").is_some_and(|stem| {
+                    let prefix = format!("{stem}/Ext/");
+                    edits
+                        .range(prefix.clone()..)
+                        .next()
+                        .is_some_and(|path| path.starts_with(&prefix))
+                })
+            })
+            && {
+                let suffix = crate::metadata_model::bodies_rows::body_row_suffix(&properties.kind)
+                    .context("CommonTemplate body route missing")?;
+                let body = format!("{}.{suffix}", properties.uuid);
+                !prefetched_base_rows(OFFLINE_DATABASE)
+                    .context("offline base row census missing")?
+                    .contains_key(&body)
+            };
         if !adopted
-            && ibcmd_restructure_engine::restructure::bootstrap::is_registry_only_root_leaf_kind(
-                &properties.kind,
-            )
+            && (new_root_template_body
+                || ibcmd_restructure_engine::restructure::bootstrap::is_registry_only_root_leaf_kind(
+                    &properties.kind,
+                ))
         {
             // The legacy header patch cannot express the complete properties
             // of descriptor-only leaves (e.g. EventSubscription.Event).
@@ -272,6 +297,10 @@ fn compile_source_rows_offline_inner(
             if resources.classify(attempt())?.unwrap_or(false) {
                 return Ok(false);
             }
+            anyhow::ensure!(
+                !new_root_template_body,
+                "new CommonTemplate body cannot be compiled without reconstructing its active owner"
+            );
         }
         if same_children(&bytes, row) {
             // The stored-row patch changes headers, not attribute types,

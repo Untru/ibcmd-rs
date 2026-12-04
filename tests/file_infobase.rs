@@ -3857,6 +3857,216 @@ fn existing_file_style_membership_and_optional_body_roundtrip_on_both_profiles()
 }
 
 #[test]
+fn existing_file_common_template_optional_body_cycle_on_both_exact_profiles() {
+    use ibcmd_filedb::{FileDb, TableDefinition};
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row, service_cache::rows::REGISTRY,
+    };
+    const TEMPLATES: [&str; 3] = [
+        "CovEnglishComposition",
+        "CovGraphicalSchemaBody",
+        "CovMxlFontValue06",
+    ];
+    let physical = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let defs = db
+            .tables()
+            .map(|table| TableDefinition {
+                name: table.name.clone(),
+                fields: table.fields.clone(),
+                indexes: table.indexes.clone(),
+            })
+            .collect::<Vec<_>>();
+        let rows = defs
+            .iter()
+            .filter(|def| !["CONFIG", "CONFIGSAVE", "FILES", "PARAMS"].contains(&def.name.as_str()))
+            .map(|def| (def.name.clone(), db.rows(&def.name).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        (defs, rows)
+    };
+    let registry = |base: &Path| {
+        let mut db = FileDb::open(base).unwrap();
+        let mut rows = db
+            .config_rows("PARAMS")
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.file_name.eq_ignore_ascii_case(REGISTRY))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|row| row.part_no);
+        inflate_complete_row(
+            &rows
+                .into_iter()
+                .flat_map(|row| row.binary)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    for (version, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("own-common-template-membership");
+        let base = dir.join("base");
+        let source = dir.join("source");
+        let public = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(version)
+            .join("combined/native");
+        let platform: std::ffi::OsString = format!("--platform={version}").into();
+        let mut input = files(&fixtures().join(fixture));
+        input.remove("ConfigDumpInfo.xml");
+        let root = String::from_utf8(input["Configuration.xml"].clone()).unwrap();
+        let members = TEMPLATES
+            .iter()
+            .map(|name| format!("\t\t\t<CommonTemplate>{name}</CommonTemplate>\r\n"))
+            .collect::<String>();
+        input.insert(
+            "Configuration.xml".into(),
+            root.replace(
+                "\t\t</ChildObjects>",
+                &format!("{members}\t\t</ChildObjects>"),
+            )
+            .into_bytes(),
+        );
+        for name in TEMPLATES {
+            let relative = format!("CommonTemplates/{name}.xml");
+            input.insert(relative.clone(), fs::read(public.join(relative)).unwrap());
+        }
+        let write = |root: &Path, values: &BTreeMap<String, Vec<u8>>| {
+            for (relative, bytes) in values {
+                let file = root.join(relative);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, bytes).unwrap();
+            }
+        };
+        write(&source, &input);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform.clone(),
+            "--create-database".into(),
+        ]));
+        let run = |command: &str, path: Option<&Path>| {
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                command.into(),
+                db_path(&base),
+                platform.clone(),
+            ];
+            if command == "apply" {
+                args.extend(["--dynamic=disable".into(), "--force".into()]);
+            }
+            if let Some(path) = path {
+                args.push(path.to_owned().into_os_string());
+            }
+            run_without_platform(&args)
+        };
+        ok(&run("import", Some(&source)));
+        ok(&run("apply", None));
+        let baseline = dir.join("baseline");
+        ok(&run("export", Some(&baseline)));
+        let before_registry = registry(&base);
+        let before_physical = physical(&base);
+        let mut empty = files(&baseline);
+        empty.remove("ConfigDumpInfo.xml");
+        let mut populated = empty.clone();
+        for name in TEMPLATES {
+            let relative = format!("CommonTemplates/{name}/Ext/Template.xml");
+            populated.insert(relative.clone(), fs::read(public.join(relative)).unwrap());
+        }
+        let mut graphical = empty.clone();
+        let graphical_body = "CommonTemplates/CovGraphicalSchemaBody/Ext/Template.xml";
+        graphical.insert(graphical_body.to_owned(), populated[graphical_body].clone());
+        let mut removed = empty.clone();
+        let config = String::from_utf8(empty["Configuration.xml"].clone()).unwrap();
+        assert_eq!(config.matches(&members).count(), 1);
+        removed.insert(
+            "Configuration.xml".into(),
+            config.replace(&members, "").into_bytes(),
+        );
+        for name in TEMPLATES {
+            removed.remove(&format!("CommonTemplates/{name}.xml"));
+        }
+        for (number, (expected, has_members)) in [
+            (&graphical, true),
+            (&empty, true),
+            (&graphical, true),
+            (&removed, false),
+            (&graphical, true),
+            (&populated, true),
+            (&empty, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let edit = dir.join(format!("edit-{number}"));
+            write(&edit, expected);
+            ok(&run("import", Some(&edit)));
+            let staged = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let applied = run("apply", None);
+            if !applied.status.success() {
+                assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), staged);
+                panic!(
+                    "{version} CommonTemplate lifecycle step {number}: {}",
+                    String::from_utf8_lossy(&applied.stderr)
+                );
+            }
+            let mut db = FileDb::open(&base).unwrap();
+            let rows = db.config_rows("CONFIG").unwrap();
+            for name in TEMPLATES {
+                let descriptor =
+                    fs::read(public.join(format!("CommonTemplates/{name}.xml"))).unwrap();
+                let owner = ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&descriptor)
+                    .unwrap()
+                    .uuid;
+                assert_eq!(
+                    rows.iter()
+                        .any(|r| r.file_name.eq_ignore_ascii_case(&owner)),
+                    has_members
+                );
+                assert_eq!(
+                    rows.iter()
+                        .any(|r| r.file_name.eq_ignore_ascii_case(&format!("{owner}.0"))),
+                    expected.contains_key(&format!("CommonTemplates/{name}/Ext/Template.xml"))
+                );
+            }
+            assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+            drop(db);
+            assert_eq!(physical(&base), before_physical);
+            if has_members {
+                assert_eq!(registry(&base), before_registry);
+            } else {
+                assert_ne!(registry(&base), before_registry);
+            }
+            let exported = dir.join(format!("readback-{number}"));
+            ok(&run("export", Some(&exported)));
+            let mut actual = files(&exported);
+            actual.remove("ConfigDumpInfo.xml");
+            let mut canonical = expected.clone();
+            let dcs = "CommonTemplates/CovEnglishComposition/Ext/Template.xml";
+            let context = ibcmd_xml::dcs_parameters::configuration_import_context(
+                &canonical["Configuration.xml"],
+            )
+            .unwrap();
+            if let Some(body) = canonical.get_mut(dcs) {
+                *body =
+                    ibcmd_xml::dcs_parameters::normalize_native_schema_import(body, context, false)
+                        .unwrap();
+            }
+            assert_eq!(
+                actual, canonical,
+                "{version} CommonTemplate source step {number}"
+            );
+            let settled = fs::read(base.join("1Cv8.1CD")).unwrap();
+            ok(&run("apply", None));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), settled);
+        }
+    }
+}
+
+#[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");
     let db = infobase(&dir, "tiny");

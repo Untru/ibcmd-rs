@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_apply_check::apply_check::{ObjectOp, RuleId, Verdict};
 use ibcmd_module_blob::DeletedEntryKind;
 use ibcmd_restructure::service_cache::{
-    CONFIGURATION_KIND, configuration_rows as rows, rows::REGISTRY,
+    COMMON_TEMPLATE_KIND, CONFIGURATION_KIND, configuration_rows as rows, rows::REGISTRY,
 };
 use ibcmd_restructure_engine::restructure::bootstrap::{
     BootstrapProfile, ExistingRootRegistryInput, ExistingRootRegistryProjection, RootLeafService,
@@ -240,10 +240,10 @@ pub(crate) fn role_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool
 pub(crate) struct OptionalLeafLifecycle {
     pub(crate) proof: RootRegistryStageProjection,
     pub(crate) role_lifecycle: bool,
-    pub(crate) style_lifecycle: bool,
+    pub(crate) resource_lifecycle: bool,
 }
 
-fn style_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
+fn resource_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
     use ibcmd_compiler_families::compiler::bodies::style::Layout as Style;
     let state = source.validate()?;
     let ActiveConfiguration::Applied(active) = state.active else {
@@ -252,8 +252,15 @@ fn style_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
     let Some(staged) = state.staged else {
         return Ok(false);
     };
-    let names =
+    let mut names =
         super::check::root_body_names(&source.active, &source.staged, Style::KIND, Style::SUFFIX)?;
+    names.extend(super::check::root_body_names(
+        &source.active,
+        &source.staged,
+        COMMON_TEMPLATE_KIND,
+        ibcmd_metadata_model::metadata_model::bodies_rows::body_row_suffix(COMMON_TEMPLATE_KIND)
+            .context("CommonTemplate body route missing")?,
+    )?);
     if names.is_empty() {
         return Ok(false);
     }
@@ -264,7 +271,7 @@ fn style_lifecycle_hint(source: &ConfigurationSnapshot) -> Result<bool> {
     for body in &names {
         let owner = body
             .split_once('.')
-            .context("Style body name has no owner")?
+            .context("root resource body name has no owner")?
             .0;
         if before.contains_key(owner) != after.contains_key(owner)
             || before.contains_key(body) != after.contains_key(body)
@@ -296,8 +303,8 @@ pub(crate) fn admit_optional_leaf_lifecycle(
         return Ok(None);
     }
     let role_hint = role_lifecycle_hint(source)?;
-    let style_hint = style_lifecycle_hint(source)?;
-    if !(role_hint || style_hint) {
+    let resource_hint = resource_lifecycle_hint(source)?;
+    if !(role_hint || resource_hint) {
         return Ok(None);
     }
     let proof = project_root_registry_stage(source, profile)?;
@@ -317,7 +324,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
     let mut expected_removed = BTreeSet::new();
     let mut projected = BTreeMap::new();
     let mut role_change = proof.registry.default_roles.is_some();
-    let mut style_change = false;
+    let mut resource_change = false;
     for (changes, op, rows) in [
         (&proof.registry.added, ObjectOp::Added, &mut expected_added),
         (
@@ -334,7 +341,8 @@ pub(crate) fn admit_optional_leaf_lifecycle(
             match &change.service {
                 RootLeafService::RegistryOnly => {}
                 RootLeafService::RoleSecurity { .. } => role_change = true,
-                RootLeafService::StyleResource { .. } => style_change = true,
+                RootLeafService::StyleResource { .. }
+                | RootLeafService::CommonTemplateResource { .. } => resource_change = true,
                 _ => anyhow::bail!(
                     "optional root leaf lifecycle mixes a distinct runtime transition"
                 ),
@@ -361,7 +369,11 @@ pub(crate) fn admit_optional_leaf_lifecycle(
                 "optional root leaf lifecycle mixes a distinct leaf transition"
             ),
             (RootLeafService::RoleSecurity { .. }, RootLeafService::RoleSecurity { .. })
-            | (RootLeafService::StyleResource { .. }, RootLeafService::StyleResource { .. }) => {
+            | (RootLeafService::StyleResource { .. }, RootLeafService::StyleResource { .. })
+            | (
+                RootLeafService::CommonTemplateResource { .. },
+                RootLeafService::CommonTemplateResource { .. },
+            ) => {
                 ensure!(
                     change.before.uuid == change.after.uuid
                         && change.before.kind == change.after.kind,
@@ -369,8 +381,11 @@ pub(crate) fn admit_optional_leaf_lifecycle(
                 );
                 role_change |=
                     matches!(change.before.service, RootLeafService::RoleSecurity { .. });
-                style_change |=
-                    matches!(change.before.service, RootLeafService::StyleResource { .. });
+                resource_change |= matches!(
+                    change.before.service,
+                    RootLeafService::StyleResource { .. }
+                        | RootLeafService::CommonTemplateResource { .. }
+                );
                 renamed |= change.before_name != change.after_name;
                 let (suffix, before) = change
                     .before
@@ -415,7 +430,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
         }
     }
     ensure!(
-        (role_change || style_change)
+        (role_change || resource_change)
             && (!role_change || role_hint)
             && proof.added_rows == expected_added
             && proof.removed_rows == expected_removed,
@@ -477,7 +492,7 @@ pub(crate) fn admit_optional_leaf_lifecycle(
     Ok(Some(OptionalLeafLifecycle {
         proof,
         role_lifecycle: role_change,
-        style_lifecycle: style_change,
+        resource_lifecycle: resource_change,
     }))
 }
 

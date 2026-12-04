@@ -5,6 +5,7 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_compiler_families::compiler::bodies::rights::initial::{self as rights, Layout as Role};
 use ibcmd_compiler_families::compiler::bodies::style::{self, Layout as Style, StyleItemKind};
 use ibcmd_metadata_model::metadata_model::{
+    bodies_rows::body_row_suffix,
     common::{Header, validate_registry_identity},
     compile_descriptor,
     export::object_names,
@@ -18,7 +19,7 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::{
     brace::parse_row_strict,
     configuration_service::{ConfigurationVersions, inflate_complete_row, parse_versions_plain},
-    service_cache::{WebSocketClientLayout, configuration_rows},
+    service_cache::{COMMON_TEMPLATE_KIND, WebSocketClientLayout, configuration_rows},
 };
 
 use super::{BootstrapProfile, ServiceRow, closed_descriptors::Graph};
@@ -44,6 +45,9 @@ pub enum RootLeafService {
     StyleResource {
         has_body: bool,
     },
+    CommonTemplateResource {
+        has_body: bool,
+    },
     RoleSecurity {
         has_body: bool,
     },
@@ -56,6 +60,9 @@ impl RootLeafService {
     pub fn optional_body(&self) -> Option<(&'static str, bool)> {
         match self {
             Self::StyleResource { has_body } => Some((Style::SUFFIX, *has_body)),
+            Self::CommonTemplateResource { has_body } => {
+                body_row_suffix(COMMON_TEMPLATE_KIND).map(|suffix| (suffix, *has_body))
+            }
             Self::RoleSecurity { has_body } => Some((Role::BODY_SUFFIX, *has_body)),
             _ => None,
         }
@@ -284,7 +291,8 @@ fn same_row(left: Option<&&Vec<u8>>, right: Option<&&Vec<u8>>) -> Result<bool> {
 }
 
 fn supported_root_leaf_kind(kind: &str) -> bool {
-    super::registry_only::admitted(kind) || matches!(kind, Role::KIND | Style::KIND)
+    super::registry_only::admitted(kind)
+        || matches!(kind, Role::KIND | Style::KIND | COMMON_TEMPLATE_KIND)
 }
 
 fn verify_leaf(
@@ -359,6 +367,19 @@ fn verify_leaf(
             "Style leaf owns an unmeasured auxiliary body"
         );
         RootLeafService::StyleResource {
+            has_body: physical.contains(&body),
+        }
+    } else if kind == COMMON_TEMPLATE_KIND {
+        let suffix =
+            body_row_suffix(kind).context("CommonTemplate family has no declared body route")?;
+        let body = format!("{}.{suffix}", member.uuid);
+        ensure!(
+            physical
+                .iter()
+                .all(|name| name == &member.uuid || name == &body),
+            "CommonTemplate leaf owns an unmeasured auxiliary body"
+        );
+        RootLeafService::CommonTemplateResource {
             has_body: physical.contains(&body),
         }
     } else {
@@ -511,6 +532,44 @@ pub fn project_existing_root_registry(
     }) {
         verify_style_bodies(&previous, &old_stored, &old_versions)?;
         verify_style_bodies(&effective, &new_stored, &new_versions)?;
+    }
+    // A Template body has a codec selected by its declared type, not
+    // by its filename. Validate all selected root template bodies in both
+    // complete generations, including those that will be removed.
+    if selected.iter().any(|owner| {
+        before_members
+            .get(*owner)
+            .or_else(|| after_members.get(*owner))
+            .is_some_and(|member| kind_of_class(&member.class) == Some(COMMON_TEMPLATE_KIND))
+    }) {
+        let suffix = body_row_suffix(COMMON_TEMPLATE_KIND)
+            .context("CommonTemplate family has no body route")?;
+        for (packed, members, stored) in [
+            (input.before, &before_members, &old_stored),
+            (input.effective, &after_members, &new_stored),
+        ] {
+            let resources =
+                super::ExistingResourceInventory::from_effective(packed, input.profile)?;
+            for owner in &selected {
+                if members.get(*owner).is_some_and(|member| {
+                    kind_of_class(&member.class) == Some(COMMON_TEMPLATE_KIND)
+                }) {
+                    let body = format!("{owner}.{suffix}");
+                    ensure!(
+                        resources.kind(&body) == Some(COMMON_TEMPLATE_KIND),
+                        "CommonTemplate resource does not bind the declared owner"
+                    );
+                    if let Some(bytes) = stored.get(&body) {
+                        resources.validate_optional_root_body(
+                            &body,
+                            COMMON_TEMPLATE_KIND,
+                            suffix,
+                            bytes,
+                        )?;
+                    }
+                }
+            }
+        }
     }
     let registry = inflate_complete_row(input.registry)?;
     let main = si::parse(&registry)?;
