@@ -542,3 +542,26 @@ was dropped, and its absence in the exact F-owned cluster verified.
 No native source executable ran. Immutable manifest
 `own-scheduled-job-sql-068a2f1730a94fb6ba5c4d73ea1a7d69/manifest.json`
 SHA-256 `dd744468150dec778be214e512bba4450a3d46dd38e02d57f480d9ae64176a53`.
+
+### Corrected real PostgreSQL85 definition membership
+
+The first `177e2bd9` PostgreSQL85 trial passed both additions, both directed
+negative preimages and populated drop, recovery and deterministic reapply.
+Its unstaged repeat then failed closed on transient `55P03` lock contention
+on `public.params`; full database preimage remained exact and the disposable
+database was dropped with absence verified. That partial manifest is
+`own-scheduled-job-sql-52e6d72461944b7d80b7784a27ccbe60/manifest.json`
+SHA-256 `9d00640a74ac9b07c7b7451c8073743ab6969d343e434ffc9b87e8cae0372441`.
+No server configuration or process/session changes were made. The harness
+now permits only a bounded retry of an unstaged repeat with exactly that
+diagnostic and proven unchanged full preimage; the full subsequent trial
+actually needed no retry. It completed all six actual PostgreSQL 8.5.1.1529
+stages, the same exact six recovery/reapply/export/repeat cycles and both
+wrong retained metadata and unrepresented dropped table comment negatives.
+Original definition allocation persisted on removal/reintroduction and the
+new predefined instance identity was distinct, with exact effective source
+defaults; the unrelated application data and catalog were exact. Final
+source returned to job-free. Unique F-owned database dropped and absence
+verified. No native executable ran. Immutable complete manifest
+`own-scheduled-job-sql-f5f6f994760449e0a37b60e2c291770f/manifest.json`
+SHA-256 `e645c4621172e9d4816d208da274bb4e6d11aaaa27e0e9fc74517f68fbb2bdeb`.
