@@ -4305,6 +4305,7 @@ fn stage_source_objects_patch(
                 let key = name.to_ascii_lowercase();
                 !plan.removed_form_bodies.contains_key(&key)
                     && !plan.removed_schedule_bodies.contains_key(&key)
+                    && !plan.removed_role_bodies.contains_key(&key)
             }),
             "an omitted retained body cannot also be staged"
         );

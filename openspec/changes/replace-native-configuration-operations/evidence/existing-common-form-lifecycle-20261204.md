@@ -226,3 +226,35 @@ and removes the exact referring Content entry in the new valid-cohort
 removal. Mixed FunctionalOption/Form lifecycle plus distributed registration
 remains open until the corrected source executes successfully. No new native
 source I/O was performed.
+
+## Executed full owned SQL CommonForm matrix (2026-12-04)
+
+The clean sealed candidate `0c8b470d5625b362b4c8a9dba25940da4d14edfd`
+(SHA-256 `edf34855a1e85dd7c1821dbb48504d80817ca5d3133b0bf3772b4273580f877a`)
+completed the full selector:
+
+```text
+python -B tools/own-retained-registry-sql.py --matrix common-forms --backend all --binary <sealed-executable> --binary-sha256 <sha> --commit <exact-commit> --execute --confirm-owned-targets
+```
+
+| Backend | Platform | Body, descriptor flags and removal/inverse for both composition and presentation cohorts |
+| --- | --- | ---: |
+| MSSQL | 8.3.27.2214 | 6/6 |
+| MSSQL | 8.5.1.1529 | 6/6 |
+| PostgreSQL | 8.3.27.2214 | 6/6 |
+| PostgreSQL | 8.5.1.1529 | 6/6 |
+| Total | | 24/24 |
+
+Every case requires exact own canonical XML forward and inverse, all
+CommonForm cache plaintext restored, exact FunctionalOption inverse map,
+DBNames preserved, schema/nonservice data unchanged, empty staging and
+no-op repeat. The composition controls are included, not silently excluded.
+The canonical source comparison excludes generated ConfigDumpInfo.xml;
+this run does not certify independent native XML or every possible form
+layout. The earlier immutable raw stage/control receipts are retained.
+
+Aggregate receipt SHA-256:
+`5ee935f3f0f434c4057371ccabdea2425ef61760f96fd0b1d5bf2b44274207b3`.
+All 24 created databases were dropped and independently verified absent;
+all 24 owned scratch cleanup receipts completed (213,072,834 bytes removed).
+Zero native invocations and no external application data were used.

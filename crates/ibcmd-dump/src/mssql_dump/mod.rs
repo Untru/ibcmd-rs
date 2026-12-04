@@ -7365,6 +7365,7 @@ fn build_direct_code14_form_source_reference_index(
         return BTreeMap::new();
     }
 
+    let eds_dirs = eds_export::owner_dirs(rows);
     let mut owner_paths_by_ref = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     for row in rows {
         if is_form_metadata_text(&row.text, &row.file_name)
@@ -7383,7 +7384,9 @@ fn build_direct_code14_form_source_reference_index(
         let Some(references) = owned_form_uuid_values_matching(&row.text, &form_uuids) else {
             continue;
         };
-        let owner_path = PathBuf::from(folder).join(sanitize_source_path_segment(&header.name));
+        let owner_path = eds_dirs.get(&header.uuid).cloned().unwrap_or_else(|| {
+            PathBuf::from(folder).join(sanitize_source_path_segment(&header.name))
+        });
         for reference in references {
             owner_paths_by_ref
                 .entry(reference)

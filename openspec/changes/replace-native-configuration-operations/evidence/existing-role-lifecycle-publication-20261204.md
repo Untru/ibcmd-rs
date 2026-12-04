@@ -171,3 +171,38 @@ Aggregate receipt `own-retained-registry-sql-f511980e5d7a40c190c51e5cd9a509fe/ma
 SHA256 `f2f0c9d2590a78fef6a9ae6415926d94f1756f7c96ed455eb0fea62ae23c40d2`.
 This is live own-only SQL evidence for the four specified cases, not
 same-stage native parity or assigned-user structural transition proof.
+
+## Expanded retained Role body matrix (2026-12-04)
+
+The clean sealed `0c8b470d5625b362b4c8a9dba25940da4d14edfd`
+candidate (SHA256 `edf34855a1e85dd7c1821dbb48504d80817ca5d3133b0bf3772b4273580f877a`)
+ran the following additional no-assigned-user transitions:
+
+| Transition (forward, repeat, inverse) | MSSQL 27 | MSSQL 85 | PostgreSQL 27 | PostgreSQL 85 |
+| --- | --- | --- | --- | --- |
+| Add empty / Rights Role | PASS (2) | PASS (2) | PASS (2) | PASS (2) |
+| Remove Rights / default Role | PASS (2) | PASS (2) | PASS (2) | PASS (2) |
+| Clear / set / rename default | PASS (3) | PASS (3) | PASS (3) | PASS (3) |
+| Remove all Roles | PASS | PASS | PASS | PASS |
+| Add first empty / default Role | PASS (2) | PASS (2) | PASS (2) | PASS (2) |
+| Remove Rights body, keep owner | Import refused | Import refused | PASS | PASS |
+| Add body to retained Role | Inverse import refused | Inverse import refused | PASS | PASS |
+
+All 48 cases finished, 44 passed; all 48 owned databases were dropped,
+their absence verified and their case scratch cleaned (398,306,212 bytes).
+No native invocation occurred. Aggregate receipt
+`own-retained-registry-sql-f97e920e7eb44d268175ed62c9165220/manifest.json`,
+SHA256 `cb866f05650aac813466c6f8a1a41ad5e055a87b26ba5a19f32dddd299714cc9`.
+
+The four refusals isolate the same MSSQL source-intent gap: a missing
+`Rights.xml` of an existing Role was not represented as a typed body
+removal, even though its unchanged descriptor remained in the tree.
+The import guard refused before writing ConfigSave. The regression
+`mssql::delta_stage::tests::missing_retained_role_rights_requires_actual_prior_descriptor`
+failed first (empty removal set instead of the exact retained Role row).
+The source-bound omission planner now requires the prior descriptor and
+body version, exact descriptor identity, unique row and supported typed
+source route; whole-object removal and unproved omission remain refusals.
+Targeted regression results: two delta-stage tests, three stage-guard
+tests and one override-stage removal test passed. The four live MSSQL
+failures still require replay on the corrected sealed build.

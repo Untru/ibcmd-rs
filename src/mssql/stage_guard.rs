@@ -1664,6 +1664,58 @@ mod tests {
     }
 
     #[test]
+    fn retained_rights_omission_captures_actual_prior_role_descriptor() {
+        const ROLE: &str = "Roles/Retained.xml";
+        const BODY: &str = "Roles/Retained/Ext/Rights.xml";
+        let owner = "817af800-0000-4000-8000-000000000081";
+        let source = format!(
+            r#"<MetaDataObject version="2.21"><Role uuid="{owner}"><Properties><Name>Retained</Name></Properties></Role></MetaDataObject>"#
+        );
+        for actual in [
+            source.clone(),
+            source.replace(owner, "817af800-0000-4000-8000-000000000082"),
+        ] {
+            let (mut comparer, root) = comparer(&[(ROLE, source.as_bytes())], &[]);
+            let manifest = crate::source::scan_sources(&root).unwrap();
+            let descriptor = root.join(ROLE);
+            let census =
+                super::super::retained_form_omission::Census::new(&root, &[&descriptor], &manifest)
+                    .unwrap();
+            comparer.capture_descriptors = census.target_paths();
+            produce(&comparer, ROLE, actual.as_bytes());
+            produce(&comparer, BODY, b"<Rights/>");
+            let compared = comparer.finish().unwrap();
+            assert_eq!(
+                compared.target_descriptors[&ROLE.to_lowercase()],
+                DescriptorIdentity::read(actual.as_bytes()).unwrap()
+            );
+            assert_eq!(
+                compared
+                    .differences
+                    .iter()
+                    .filter(|entry| entry.difference == Difference::OnlyInState)
+                    .map(|entry| entry.path.as_str())
+                    .collect::<Vec<_>>(),
+                [BODY]
+            );
+            let removed = census
+                .removed_role_rows(
+                    &root,
+                    &compared.differences,
+                    &compared.target_descriptors,
+                    |path| Ok(fs::read(path)?),
+                )
+                .unwrap();
+            let expected = if actual == source {
+                BTreeMap::from([(format!("{owner}.0"), owner.into())])
+            } else {
+                BTreeMap::new()
+            };
+            assert_eq!(removed, expected);
+        }
+    }
+
+    #[test]
     fn retained_schedule_omission_captures_actual_prior_job_descriptor() {
         const JOB: &str = "ScheduledJobs/Retained.xml";
         const BODY: &str = "ScheduledJobs/Retained/Ext/Schedule.xml";

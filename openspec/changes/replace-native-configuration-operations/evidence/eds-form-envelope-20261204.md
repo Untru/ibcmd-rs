@@ -1,0 +1,102 @@
+# EDS Table/Cube Form envelope source and independent CF census (#817)
+
+## Failing-first descriptor and owner binding
+
+The generated closed-source regression
+`eds_separate_form_envelope_binds_the_actual_declaring_owner` originally
+failed on the first Table Form with `no form wrapper for owner folder
+ExternalDataSources`. The adapter had used the first folder, not the
+separate Form's declaring Table or Cube. Both source profiles now use the
+closed identity index, the exact descriptor/folder path, and uniquely
+declared standalone child references from the source and owner XML. Missing
+or ambiguous declarations, stale identities, wrong owner collection,
+and an unrepresented extended presentation refuse. The direct envelope
+uses the existing common Form record revision appropriate to the storage
+profile; the compiler does not introduce another numeric layout.
+
+The independent MIT-licensed v8unpack source pinned at
+[`deba8926fab78f67b8c362c010397a38967a2820`](https://github.com/saby-integration/v8unpack/tree/deba8926fab78f67b8c362c010397a38967a2820)
+selects `Form0` for both
+[ExternalDataSourceTableForm](https://github.com/saby-integration/v8unpack/blob/deba8926fab78f67b8c362c010397a38967a2820/src/v8unpack/MetaDataObject/ExternalDataSourceTableForm.py)
+and [ExternalDataSourceCubeForm](https://github.com/saby-integration/v8unpack/blob/deba8926fab78f67b8c362c010397a38967a2820/src/v8unpack/MetaDataObject/ExternalDataSourceCubeForm.py),
+in contrast to `Form1` for Catalog. Its
+[shared Form hierarchy](https://github.com/saby-integration/v8unpack/blob/deba8926fab78f67b8c362c010397a38967a2820/src/v8unpack/MetaDataObject/Form/__init__.py)
+distinguishes the two payload positions. This is corroborated by a real
+public CF, not inferred from family names.
+
+## Independent read-only public CF witness
+
+All four public test CFs at the pinned upstream commit were read in memory,
+bound to the Git blob SHA-1 and byte length, and inspected using our own
+packed archive reader and existing typed EDS owner/managed Form decoders.
+The new `laboratory_eds_form_envelopes` example consumes bytes on stdin and
+emits only immutable artifact identities, aggregate counts and the matched
+envelope/revision. It does not create an archive, source export or database.
+No external source executable, platform or native source I/O is used.
+
+| Upstream fixture | Bytes | Decoded UUID rows | Table / Cube / DimensionTable Forms |
+| --- | ---: | ---: | --- |
+| tests/Configuration803/1Cv8-16.cf | 403373 | 32 | 0 / 0 / 0 |
+| tests/Configuration803/1Cv8.cf | 478122 | 99 | 1 / 1 / 0 |
+| tests/data/apam.cf | 119514 | 7 | 0 / 0 / 0 |
+| tests/data/apam_old.cf | 44785 | 7 | 0 / 0 / 0 |
+
+No UUID row failed inflation and no candidate declaring owner failed the
+typed decoder for any of these archives. The positive artifact
+[`tests/Configuration803/1Cv8.cf`](https://github.com/saby-integration/v8unpack/blob/deba8926fab78f67b8c362c010397a38967a2820/tests/Configuration803/1Cv8.cf)
+has Git blob `5868bcbc62c9c8e92da43013db4980d4f3761fa9`, SHA-256
+`332add3f64fefc9d7754eb94cd9575fa08b4818844d782b94213a295293fe0e2`
+and stored compatibility `80315`. Both full form descriptor records match
+**only** `OwnedFormEnvelope::Direct`, with the revision-13 payload.
+
+| Family | Declaring row SHA-256 | Form descriptor plaintext SHA-256 |
+| --- | --- | --- |
+| Table | `f15893950364ac507b3fc6574bf3c8e84b7e0c62dbae0c32901a4afede0d1164` | `6bee4fbb3d8d35ded7fba4a75df6aac7be03ce47a9512a8dfb68412ad1d90395` |
+| Cube | `dd8d82a72aa6205d791ba8a75525be9b513e035b2b37e1bb795832fb88ca2342` | `a6cf9059eacd5c88a0af6e49506f83bac6e1ce4a6369736ea402b78562adc0f8` |
+
+Other artifact SHA-256 digests, in the table's order excluding the positive
+artifact: `250cf7c5623fba453fed6b0b3dc11bc21d17982eceecc38127a7d7ae7d5c477b`,
+`4cc0f75e56d1776a94069ff0579485763902a3db0683c0826f21732f25808a1e`,
+`1b45fbe048b6bcc87903e102808f5e19dffba16dfbb43fa3f2261cddc7494e80`.
+
+No fixture bytes, generated source, Form UUIDs, raw rows or application
+paths are committed. A proposed temporary download-and-cleanup operation
+was blocked before any files were created; the read-only stdin census
+requires no scratch directory or cleanup workaround.
+
+## Local verification and remaining acceptance
+
+- `cargo test --locked -p ibcmd-metadata-model --lib eds_separate_form_envelope -- --nocapture`:
+  failing-first line above, then passed. The expanded library run
+  `cargo test --locked -p ibcmd-metadata-model --lib` passed 118/118,
+  including both profiles and the negative declaration cases.
+- `cargo build --locked -p ibcmd-restructure-engine --example laboratory_eds_form_envelopes`:
+  passed; all four immutable in-memory CF probes succeeded.
+- `cargo test --locked -p ibcmd-rs --test integration
+  nested_eds_table_cube_managed_form_source_compiles_and_reads_back_on_both_profiles
+  --no-default-features -- --nocapture`: failed first during
+  ConfigDumpInfo generation with "form ... has no canonical metadata reference".
+  The direct-record form index had flattened EDS to the child collection;
+  the complete exporter now uses the same EDS owner graph for direct and
+  ordinary envelopes, retaining the full typed Table/Cube and member chain.
+  The canonical source reference and owner reference are shared by Form
+  and Template lookup. The corrected generated test passed 1/1 on both
+  profiles: actual XML compilation, named owner lists, direct record,
+  CF bootstrap, CF export including ConfigDumpInfo, both nested Form paths
+  and bundle paths, and exact inflated owner/Form/bundle inverse.
+  Test-created source/CF trees were removed at completion by the guard.
+- `cargo xtask affected --base aa7cd7574c782d89edcafc352ed9ae396897fe1d`
+  and `cargo xtask check --base aa7cd7574c782d89edcafc352ed9ae396897fe1d`:
+  seven steps passed (format, workspace-crate Clippy, root compile,
+  dump 1367 passed / 1 existing ignored, metadata model 118 passed,
+  restructure engine 240 passed across its four suites, EDS integration
+  5 passed). Physical-adapter policy passed without any baseline change;
+  strict OpenSpec validation passed. The separate root MSSQL omission
+  regressions passed 2 + 3 + 1.
+
+The public archive's compatibility is historical, not an exact new
+8.3.27.2214 or 8.5.1.1529 native execution. The source adapter is now
+evidenced for Table and Cube descriptors; complete generated service
+registry order, HelpProps role projection, initial and existing publication
+on all three backends, and the DimensionTable envelope remain separate
+open acceptance requirements. No service-layer refusal has been weakened.

@@ -23,3 +23,27 @@ state of the native-free apply on File, PostgreSQL and MSSQL. Use the same
 source controls for XML and saved CF routes; test missing children, stale
 references and malformed generated identities before any publication. No
 additional fixed count or byte ceiling is part of this design.
+
+## Separate Forms nested under EDS members
+
+The top-level owned Form source writer currently selects its descriptor
+envelope from the first source folder. This cannot classify forms under
+`ExternalDataSources/<source>/Tables/<owner>/Forms` or `Cubes/<owner>/Forms`.
+Use the closed descriptor identity index, exact parent path and declaring
+member instead; never treat `ExternalDataSources` as the form owner itself.
+The independent MIT-licensed v8unpack implementation pinned at
+[`deba8926fab78f67b8c362c010397a38967a2820`](https://github.com/saby-integration/v8unpack/tree/deba8926fab78f67b8c362c010397a38967a2820)
+selects the direct `Form0` payload for both
+[Table](https://github.com/saby-integration/v8unpack/blob/deba8926fab78f67b8c362c010397a38967a2820/src/v8unpack/MetaDataObject/ExternalDataSourceTableForm.py)
+and [Cube](https://github.com/saby-integration/v8unpack/blob/deba8926fab78f67b8c362c010397a38967a2820/src/v8unpack/MetaDataObject/ExternalDataSourceCubeForm.py);
+the [shared hierarchy](https://github.com/saby-integration/v8unpack/blob/deba8926fab78f67b8c362c010397a38967a2820/src/v8unpack/MetaDataObject/Form/__init__.py)
+distinguishes that direct envelope from the versioned Catalog/Document
+envelope. This demonstrates an independent source-level rule, not a new
+native physical execution on either required platform. DimensionTable is a
+separate class and its envelope must be independently established. All three
+families still require complete service and publication evidence; do not
+infer HelpProps role codes or registry preorder from display names.
+The [read-only public CF census](evidence/eds-form-envelope-20261204.md)
+independently confirms both direct revision-13 descriptor records in one
+immutable upstream archive; the current-profile generated source tests
+also exercise revision 14 without claiming a current native service match.

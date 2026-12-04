@@ -167,6 +167,38 @@ alias evidence establishes the actual qualified spelling. Commit
 `975e8a64327af8f2036da5f34a42a196e0199639` leaves the authored bare input
 and both distinct owned Form references intact, and checks full output
 descriptor bytes against the exact qualified declared Configuration name.
+
+## Actual SQL backend cycles (2026-12-04)
+
+The four order/privilege and four programmatic/Catalog SQL cases now
+have successful own-only receipts, with no platform invocation.
+
+| Scenario | MSSQL 27 | MSSQL 85 | PostgreSQL 27 | PostgreSQL 85 |
+| --- | --- | --- | --- | --- |
+| Privilege, order, combined inverse | PASS | PASS | PASS | PASS |
+| Programmatic string, refuse visibility, Catalog location, inverse | PASS | PASS | PASS | PASS |
+
+The first PostgreSQL 27 order case used clean `0f7bb6a1b96cc2c871154946e4240e8e36976354`,
+binary SHA256 `6e9037abf1a61eb5761df4965ff960f81059b92b043bb11656412a9cefab06e5`,
+receipt `own-functional-option-stores-sql-0143887c31814bfe937148c6dccfd5aa/manifest.json`,
+SHA256 `7ae0cb50ac50a2bf0c3167032b9ad11eae9f2146c7d210b071f7a190a3e2b1a7`.
+The remaining seven cases use clean `0c8b470d5625b362b4c8a9dba25940da4d14edfd`,
+binary SHA256 `edf34855a1e85dd7c1821dbb48504d80817ca5d3133b0bf3772b4273580f877a`:
+
+| Receipt under the lab root | SHA256 |
+| --- | --- |
+| `own-functional-option-stores-sql-e31ff60094d04607b8875bf9e4402804/manifest.json` | `9fda44e9b81047b11da67f526a223a3005763f43b06762c29f4027f25a458716` |
+| `own-functional-option-stores-sql-fbde00344ce44c1fad1af469adaff20b/manifest.json` | `6fa088ac4d3a5b8aae138a7d1108b1b3fb94b79086fc78cb6447292122e3ebff` |
+| `own-functional-option-stores-sql-50fa77c40ac2436bb65f056675c9f0b4/manifest.json` | `9c5ef17a6d8a2a5a18d86fd38ad2cb8be216c4323c5acbfae2b9e0c100b443ae` |
+
+Every case had its candidate database dropped and absence verified; the
+immediate cleanup removed 38,479,799 bytes of case scratch plus all six
+generated source seeds. Complete source readback, ordered/inverse caches,
+held physical catalog/application state, unchanged negative preimage,
+reset, repeat and inverse are covered by the respective scenarios.
+The programmatic SQL cases use the own-initialized store state; populated
+application store preservation is independently proved by the File
+regression above and still needs an actual populated SQL run.
 The corrected own-only `combined_functional_option_preserves_qualified_form_references_both_profiles`
 passed **1/1** on both exact profiles (98.97 seconds in the debug harness).
 

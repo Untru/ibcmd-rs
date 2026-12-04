@@ -5,9 +5,11 @@ reuse the existing strict SQL custody, executable, census and cleanup guards.
 There is no native source I/O, frozen application base or external data source.
 """
 import argparse
+import base64
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import uuid
@@ -117,6 +119,135 @@ def preserved(before, after):
 
 
 class OptionCase(RUNNER.OwnCase):
+    def populate_programmatic_stores(self, initial):
+        """Populate only the compact, owned string/Catalog fixture relations.
+
+        Bind their complete measured catalog before writing, then prove that
+        the seeded state differs only in these two application relations.
+        """
+        def relation(prefix, count):
+            matches = [(name, rows) for name, rows in initial['tables'].items()
+                       if re.fullmatch(prefix + r'[0-9]+', name, re.I)]
+            SQL.require(len(matches) == 1 and len(matches[0][1]) == count,
+                        'unexpected generated FunctionalOption store relation')
+            return matches[0]
+
+        def columns(table):
+            rows = [row for row in initial['catalog']['columns']
+                    if row.get('table', row.get('table_name')) == table]
+            result = {row.get('column', row.get('column_name')).lower(): row for row in rows}
+            SQL.require(len(result) == len(rows), 'duplicate generated store column')
+            return result
+
+        def field_of(rows):
+            fields = [name for name in rows if re.fullmatch(r'_fld[0-9]+', name)]
+            SQL.require(len(fields) == 1, 'ambiguous generated store field')
+            return fields[0]
+
+        def identifier(name):
+            SQL.require(re.fullmatch(r'_[A-Za-z0-9]+', name) is not None,
+                        'invalid generated store identifier')
+            return '[' + name + ']' if self.backend == 'mssql' else '"' + name + '"'
+
+        def qualified(name):
+            return ('dbo.' if self.backend == 'mssql' else 'public.') + identifier(name)
+
+        def spelling(rows, name):
+            row = rows[name]
+            return row.get('column', row.get('column_name'))
+
+        def literal(data):
+            return '0x' + data.hex() if self.backend == 'mssql' else "decode('" + data.hex() + "','hex')"
+
+        def boolean(value):
+            return literal(bytes([int(value)])) if self.backend == 'mssql' else ('TRUE' if value else 'FALSE')
+
+        def string(value):
+            SQL.require(re.fullmatch(r'[a-z0-9-]+', value) is not None, 'invalid generated fixture text')
+            return ('N' if self.backend == 'mssql' else '') + "'" + value + "'"
+
+        constant, constant_rows = relation(r'_const', 1)
+        catalog, _ = relation(r'_reference', 0)
+        c, r = columns(constant), columns(catalog)
+        cf, rf = field_of(c), field_of(r)
+        SQL.require(set(c) == {cf, '_recordkey'} and
+                    set(r) == {rf, '_idrref', '_version', '_marked', '_predefinedid', '_code', '_description'},
+                    'generated store schema differs from measured fixture')
+        string_columns = (c[cf], r['_code'], r['_description'])
+        binary_columns = (c['_recordkey'], r['_idrref'], r['_predefinedid'])
+        flag_columns = (r['_marked'], r[rf])
+        if self.backend == 'mssql':
+            SQL.require(all(col['type'] == 'nvarchar' for col in string_columns)
+                        and [col['max_length'] for col in string_columns] == [20, 18, 50]
+                        and [(col['type'], col['max_length']) for col in binary_columns] == [('binary', 1), ('binary', 16), ('binary', 16)]
+                        and all(col['type'] == 'binary' and col['max_length'] == 1 for col in flag_columns)
+                        and r['_version']['type'] == 'timestamp',
+                        'MSSQL generated store types differ')
+        else:
+            SQL.require(all(col['udt_name'] == 'mvarchar' for col in string_columns)
+                        and all(col['udt_name'] == 'bytea' for col in binary_columns)
+                        and all(col['udt_name'] == 'bool' for col in flag_columns)
+                        and r['_version']['udt_name'] == 'int4',
+                        'PostgreSQL generated store types differ')
+
+        key = spelling(c, '_recordkey')
+        value = spelling(c, cf)
+        statement = f'UPDATE {qualified(constant)} SET {identifier(value)}={string("probe-text")};'
+        fields = ['_idrref', '_marked', '_predefinedid', '_code', '_description', rf]
+        if self.backend == 'postgres':
+            fields.append('_version')
+        field_list = ','.join(identifier(spelling(r, name)) for name in fields)
+        for index in range(2):
+            values = [literal(bytes([0x61 + index]) * 16), boolean(False),
+                      literal(bytes(16)), string(str(index + 1)), string(f'probe-{index}'),
+                      boolean(index == 1)]
+            if self.backend == 'postgres':
+                values.append(str(index + 10))
+            statement += f' INSERT INTO {qualified(catalog)} ({field_list}) VALUES ({",".join(values)});'
+
+        db = self.own_db
+        self.custody('populate-stores-custody', db)
+        if self.backend == 'mssql':
+            self.ms('populate-stores', f'USE [{db.name}]; SET XACT_ABORT ON; BEGIN TRANSACTION; {statement} COMMIT;')
+        else:
+            self.pg('populate-stores', db.name, f'BEGIN; {statement} COMMIT;')
+        populated = self.capture('before')
+        delta = SQL.differences(initial, populated)
+        SQL.require(delta['catalog_equal'] and set(delta['tables_changed']) == {constant, catalog}
+                    and RUNNER.dbnames(initial) == RUNNER.dbnames(populated),
+                    'populating fixture changed an unrelated relation or schema')
+        actual_constant = populated['tables'][constant]
+        SQL.require(len(actual_constant) == 1 and actual_constant[0][key] == constant_rows[0][key]
+                    and actual_constant[0][value] == 'probe-text', 'string Constant probe differs')
+
+        def binary_value(data):
+            if self.backend == 'mssql':
+                return base64.b64decode(data['binary'], validate=True)
+            SQL.require(isinstance(data, str) and data.startswith('\\x'),
+                        'invalid generated store bytea')
+            return bytes.fromhex(data[2:])
+
+        actual_catalog = populated['tables'][catalog]
+        actual_flags = {}
+        for row in actual_catalog:
+            reference = binary_value(row[spelling(r, '_idrref')])
+            flag = row[spelling(r, rf)]
+            if self.backend == 'mssql':
+                flag = binary_value(flag)
+                SQL.require(flag in (b'\x00', b'\x01'), 'invalid generated Boolean value')
+                flag = flag == b'\x01'
+            else:
+                SQL.require(isinstance(flag, bool), 'invalid generated Boolean value')
+            actual_flags[reference] = flag
+        SQL.require(len(actual_catalog) == 2 and actual_flags == {b'a' * 16: False, b'b' * 16: True},
+                    'Boolean Catalog attribute probes differ')
+        self.receipt['populated_stores'] = {'constant_rows': 1, 'catalog_rows': 2,
+                                            'different_boolean_values': True,
+                                            'unrelated_relations_unchanged': True,
+                                            'schema_unchanged': True}
+        self.record()
+        return populated
+
     def run_case(self, seed, option):
         target = self.own_db
         self.create(target)
@@ -248,7 +379,7 @@ class OptionCase(RUNNER.OwnCase):
         self.config('own-create', target, 'create', '--create-database', '--locale=en_US')
         self.import_source('own-import-baseline', seed)
         self.apply('own-apply-baseline', self.capture('baseline-staged'))
-        before = self.capture('before')
+        before = self.populate_programmatic_stores(self.capture('empty-generated-stores'))
         SQL.require(SQL.stage_empty(before) and cache(before) == {}, 'programmatic option has visibility cache entries')
         baseline = self.run / 'baseline-export'
         self.export('own-export-baseline', baseline)

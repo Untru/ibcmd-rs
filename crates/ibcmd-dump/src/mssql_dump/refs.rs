@@ -2265,7 +2265,11 @@ pub(super) fn template_source_reference_name(
             "{owner_kind}.{owner_name}.Template.{template_name}"
         ));
     }
-    None
+    super::eds_export::owned_member_reference(
+        &template_ref.relative_path,
+        ibcmd_schema::external_data_source_children::TEMPLATE_KIND,
+    )
+    .map(|(_, reference)| reference)
 }
 
 pub(super) fn subsystem_source_reference_name(

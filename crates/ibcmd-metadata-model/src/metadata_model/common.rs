@@ -2157,7 +2157,7 @@ impl FormRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormWrapper {
     /// `{1,<record>,0}`: business processes, tasks, charts of accounts and of
-    /// characteristic types, accounting registers.
+    /// characteristic types, accounting registers, EDS tables and cubes.
     Bare,
     /// `{1,{0,<record>},0}`: catalogs, documents, registers, ...
     Versioned,
@@ -2167,6 +2167,12 @@ pub enum FormWrapper {
 }
 
 fn form_wrapper(owner_folder: &str) -> Result<FormWrapper> {
+    // Independent v8unpack Form0 rule: separately stored EDS Table/Cube
+    // forms select the same direct record as AccountingRegisterForm. The
+    // typed nested-family lookup cannot select an individual object name.
+    if eds_direct_form_owner(owner_folder) {
+        return Ok(FormWrapper::Bare);
+    }
     Ok(match owner_folder {
         "BusinessProcesses"
         | "Tasks"
@@ -2189,6 +2195,14 @@ fn form_wrapper(owner_folder: &str) -> Result<FormWrapper> {
     })
 }
 
+fn eds_direct_form_owner(folder: &str) -> bool {
+    use ibcmd_schema::external_data_source_children as eds;
+    matches!(
+        super::index::kind_of_collection(folder),
+        Some(eds::TABLE_KIND | eds::CUBE_KIND)
+    )
+}
+
 /// The stored envelope selected by the exact same owner-family rule as the
 /// source descriptor compiler. Initial and retained service projection must
 /// not maintain an independent (potentially contradictory) family list.
@@ -2198,6 +2212,7 @@ pub fn owned_form_envelope_for_owner(
     use ibcmd_restructure::descriptor::OwnedFormEnvelope;
     let folder = super::index::ROOT_COLLECTIONS
         .iter()
+        .chain(super::index::NESTED_COLLECTIONS)
         .find_map(|(folder, candidate)| (*candidate == kind).then_some(*folder))
         .ok_or_else(|| anyhow!("no source folder for owned Form family {kind}"))?;
     Ok(match form_wrapper(folder)? {
@@ -2207,17 +2222,129 @@ pub fn owned_form_envelope_for_owner(
     })
 }
 
-/// The first folder of an object's path under the tree (`Catalogs`).
+/// Select the direct declaring family, not the top-level external source.
 fn owner_folder(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<String> {
     let relative = object
         .path
         .strip_prefix(&context.root)
         .unwrap_or(object.path);
-    relative
+    let folder = relative
         .components()
         .next()
         .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .ok_or_else(|| anyhow!("{} {} has no owner folder", object.kind, object.name))
+        .ok_or_else(|| anyhow!("{} {} has no owner folder", object.kind, object.name))?;
+    if super::index::kind_of_collection(&folder) == Some(ibcmd_schema::external_data_source::KIND) {
+        return eds_form_owner_folder(object, context);
+    }
+    Ok(folder)
+}
+
+/// The published EDS Table/Cube wrapper rule applies only to their own
+/// separate Form descriptors. The closed index and each declaring XML must
+/// establish the complete source -> owner -> form chain.
+fn eds_form_owner_folder(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<String> {
+    use ibcmd_schema::external_data_source_children as eds;
+    let index = &context.index;
+    let entry = index
+        .objects_by_uuid
+        .get(&object.uuid)
+        .and_then(|name| index.objects.get(name))
+        .context("EDS Form is not a bound descriptor")?;
+    anyhow::ensure!(
+        entry.kind == eds::FORM_KIND && entry.path == object.path && entry.name == object.name,
+        "EDS Form descriptor identity differs from its path"
+    );
+    let owner_name = entry
+        .full_name
+        .strip_suffix(&format!(".{}.{}", eds::FORM_KIND, entry.name))
+        .context("EDS Form has no declaring owner")?;
+    let owner = index
+        .objects
+        .get(owner_name)
+        .context("EDS Form declaring descriptor is missing")?;
+    let evidenced_owner = matches!(owner.kind.as_str(), eds::TABLE_KIND | eds::CUBE_KIND);
+    anyhow::ensure!(
+        evidenced_owner,
+        "no evidenced EDS Form wrapper for owner kind {}",
+        owner.kind
+    );
+    let folder = object.path.parent().context("EDS Form has no folder")?;
+    let owner_dir = folder.parent().context("EDS Form owner has no folder")?;
+    let owner_collection = owner_dir.parent().context("EDS owner collection missing")?;
+    let source_dir = owner_collection
+        .parent()
+        .context("EDS source folder missing")?;
+    let family = owner_collection
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("EDS Form owner collection is not UTF-8")?;
+    anyhow::ensure!(
+        folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(super::index::kind_of_collection)
+            == Some(eds::FORM_KIND)
+            && object.path.file_stem().and_then(|name| name.to_str()) == Some(&entry.name)
+            && owner_dir.file_name().and_then(|name| name.to_str()) == Some(&owner.name)
+            && owner.path == owner_dir.with_extension("xml")
+            && super::index::kind_of_collection(family) == Some(owner.kind.as_str()),
+        "EDS Form path does not match its declaring owner"
+    );
+    let source_name = owner
+        .full_name
+        .strip_suffix(&format!(".{}.{}", owner.kind, owner.name))
+        .context("EDS Form owner has no external source identity")?;
+    let source = index
+        .objects
+        .get(source_name)
+        .context("EDS Form external source descriptor is missing")?;
+    let root_folder = super::index::collection_of_kind(ibcmd_schema::external_data_source::KIND)
+        .context("EDS root collection missing")?;
+    anyhow::ensure!(
+        source.kind == ibcmd_schema::external_data_source::KIND
+            && source_dir.parent() == Some(context.root.join(root_folder).as_path())
+            && source.path == source_dir.with_extension("xml")
+            && source_dir.file_name().and_then(|name| name.to_str()) == Some(&source.name),
+        "EDS Form owner is outside its declaring external source"
+    );
+    require_eds_file_declaration(context, source, &owner.kind, &owner.name)?;
+    require_eds_file_declaration(context, owner, eds::FORM_KIND, &entry.name)?;
+    Ok(family.to_owned())
+}
+
+fn require_eds_file_declaration(
+    context: &DescriptorContext,
+    owner: &super::index::ObjectEntry,
+    kind: &str,
+    name: &str,
+) -> Result<()> {
+    use ibcmd_metadata_blob::MetadataSource;
+    let bytes = MetadataSource::read_source(&context.source, &owner.path)?;
+    let document = MetadataXml::parse(&bytes)?;
+    let object = document.object()?;
+    anyhow::ensure!(
+        object.name == owner.kind
+            && object
+                .attr("uuid")
+                .is_some_and(|id| id.eq_ignore_ascii_case(&owner.uuid))
+            && object
+                .path(&["Properties", "Name"])
+                .is_some_and(|value| value.text == owner.name),
+        "EDS declaring descriptor changed identity"
+    );
+    let mut matches = object
+        .child("ChildObjects")
+        .into_iter()
+        .flat_map(|children| children.children_named(kind))
+        .filter(|child| child.text == name);
+    let declared = matches
+        .next()
+        .context("EDS file-owned child is not declared")?;
+    anyhow::ensure!(
+        declared.attrs.is_empty() && declared.children.is_empty() && matches.next().is_none(),
+        "EDS file-owned child declaration is ambiguous or inline"
+    );
+    Ok(())
 }
 
 /// An object's form (`Catalogs/X/Forms/F.xml`).
@@ -2231,9 +2358,17 @@ pub struct Form {
 impl Form {
     pub fn from_xml(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Self> {
         let p = object.properties()?;
+        let owner = owner_folder(object, context)?;
+        if eds_direct_form_owner(&owner) {
+            anyhow::ensure!(
+                p.child("ExtendedPresentation")
+                    .is_none_or(|value| value.text.is_empty() && value.children.is_empty()),
+                "EDS Form direct envelope has no extended presentation field"
+            );
+        }
         Ok(Self {
             record: FormRecord::from_xml(object, context)?,
-            wrapper: form_wrapper(&owner_folder(object, context)?)?,
+            wrapper: form_wrapper(&owner)?,
             extended_presentation: localized_of(p, "ExtendedPresentation"),
         })
     }
@@ -2389,6 +2524,123 @@ mod tests {
     use crate::metadata_model::xml::parse_element_tree;
 
     const NIL: &str = "00000000-0000-0000-0000-000000000000";
+
+    #[test]
+    fn eds_separate_form_envelope_binds_the_actual_declaring_owner() {
+        use crate::metadata_model::root::ConfigurationShape;
+        use ibcmd_restructure::descriptor::{OwnedFormEnvelope, owned_form_record_with_envelope};
+        use std::sync::Arc;
+
+        const SOURCE_ID: &str = "e16a0000-0000-4000-8000-000000000001";
+        const OWNER_ID: &str = "e16a0000-0000-4000-8000-000000000002";
+        const FORM_ID: &str = "e16a0000-0000-4000-8000-000000000003";
+        let root = PathBuf::from("closed-eds-form-test");
+        for (version, shape) in [
+            ("2.20", ConfigurationShape::V68),
+            ("2.21", ConfigurationShape::V76),
+        ] {
+            for (kind, folder) in [("Table", "Tables"), ("Cube", "Cubes")] {
+                let descriptor = |kind: &str, uuid: &str, name: &str, children: &str| {
+                    Arc::new(format!("<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"{version}\"><{kind} uuid=\"{uuid}\"><Properties><Name>{name}</Name></Properties><ChildObjects>{children}</ChildObjects></{kind}></MetaDataObject>").into_bytes())
+                };
+                let source = root.join("ExternalDataSources/ProbeSource.xml");
+                let owner = root.join(format!(
+                    "ExternalDataSources/ProbeSource/{folder}/ProbeOwner.xml"
+                ));
+                let form = root.join(format!(
+                    "ExternalDataSources/ProbeSource/{folder}/ProbeOwner/Forms/ProbeForm.xml"
+                ));
+                let form_xml = Arc::new(format!("<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"{version}\"><Form uuid=\"{FORM_ID}\"><Properties><Name>ProbeForm</Name><FormType>Managed</FormType><IncludeHelpInContents>false</IncludeHelpInContents></Properties></Form></MetaDataObject>").into_bytes());
+                let mut files = vec![
+                    (
+                        source,
+                        descriptor(
+                            "ExternalDataSource",
+                            SOURCE_ID,
+                            "ProbeSource",
+                            &format!("<{kind}>ProbeOwner</{kind}>"),
+                        ),
+                    ),
+                    (
+                        owner.clone(),
+                        descriptor(kind, OWNER_ID, "ProbeOwner", "<Form>ProbeForm</Form>"),
+                    ),
+                    (form.clone(), form_xml.clone()),
+                ];
+                let context =
+                    DescriptorContext::with_closed_files(&root, version, &files, shape).unwrap();
+                let row = compile_descriptor("Form", &form, &form_xml, &context).unwrap();
+                let stored_row = crate::metadata_model::brace::parse_row_strict(&row).unwrap();
+                let envelope = owned_form_envelope_for_owner(kind).unwrap();
+                assert!(matches!(envelope, OwnedFormEnvelope::Direct));
+                let stored = owned_form_record_with_envelope(&stored_row, envelope).unwrap();
+                assert_eq!(Header::from_stored(stored.header).unwrap().uuid, FORM_ID);
+                assert_eq!(
+                    stored.interface_compatibility_mode.is_some(),
+                    version == "2.21"
+                );
+                assert!(
+                    owned_form_record_with_envelope(&stored_row, OwnedFormEnvelope::Versioned)
+                        .is_err()
+                );
+                // A directory name alone cannot authorize a nested form.
+                let original_owner = files[1].1.clone();
+                let original_source = files[0].1.clone();
+                for children in ["", "<Form>ProbeForm</Form><Form>ProbeForm</Form>"] {
+                    files[1].1 = descriptor(kind, OWNER_ID, "ProbeOwner", children);
+                    let context =
+                        DescriptorContext::with_closed_files(&root, version, &files, shape)
+                            .unwrap();
+                    assert!(compile_descriptor("Form", &form, &form_xml, &context).is_err());
+                }
+                files[1].1 = original_owner;
+                files[0].1 = descriptor("ExternalDataSource", SOURCE_ID, "ProbeSource", "");
+                let context =
+                    DescriptorContext::with_closed_files(&root, version, &files, shape).unwrap();
+                assert!(compile_descriptor("Form", &form, &form_xml, &context).is_err());
+                files[0].1 = original_source;
+                let mut wrong_paths = files.clone();
+                let other_folder = if folder == "Tables" {
+                    "Cubes"
+                } else {
+                    "Tables"
+                };
+                wrong_paths[1].0 = root.join(format!(
+                    "ExternalDataSources/ProbeSource/{other_folder}/ProbeOwner.xml"
+                ));
+                let wrong_form = root.join(format!(
+                    "ExternalDataSources/ProbeSource/{other_folder}/ProbeOwner/Forms/ProbeForm.xml"
+                ));
+                wrong_paths[2].0 = wrong_form.clone();
+                let context =
+                    DescriptorContext::with_closed_files(&root, version, &wrong_paths, shape)
+                        .unwrap();
+                assert!(compile_descriptor("Form", &wrong_form, &form_xml, &context).is_err());
+                let extended = Arc::new(
+                    String::from_utf8(form_xml.as_ref().clone())
+                        .unwrap()
+                        .replace(
+                            "</Properties>",
+                            "<ExtendedPresentation>unexpected</ExtendedPresentation></Properties>",
+                        )
+                        .into_bytes(),
+                );
+                files[2].1 = extended.clone();
+                let context =
+                    DescriptorContext::with_closed_files(&root, version, &files, shape).unwrap();
+                assert!(compile_descriptor("Form", &form, &extended, &context).is_err());
+                files[2].1 = form_xml.clone();
+                files.remove(1);
+                let context =
+                    DescriptorContext::with_closed_files(&root, version, &files, shape).unwrap();
+                assert!(compile_descriptor("Form", &form, &form_xml, &context).is_err());
+            }
+        }
+        assert!(
+            owned_form_envelope_for_owner("DimensionTable").is_err(),
+            "do not infer a separate EDS family's envelope"
+        );
+    }
 
     #[test]
     fn common_form_service_flags_use_checked_logical_properties() {

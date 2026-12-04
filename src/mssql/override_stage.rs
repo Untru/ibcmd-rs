@@ -90,6 +90,8 @@ pub(super) struct Plan {
     pub removed_form_bodies: BTreeMap<String, String>,
     /// Exact retained Schedule body -> ScheduledJob descriptor UUID.
     pub removed_schedule_bodies: BTreeMap<String, String>,
+    /// Exact retained Rights body -> Role descriptor UUID.
+    pub removed_role_bodies: BTreeMap<String, String>,
 }
 
 impl Plan {
@@ -100,6 +102,7 @@ impl Plan {
             && self.removed_modules.is_empty()
             && self.removed_form_bodies.is_empty()
             && self.removed_schedule_bodies.is_empty()
+            && self.removed_role_bodies.is_empty()
     }
 
     /// Whether the patch loop must leave this tree file to the build: the
@@ -563,7 +566,10 @@ pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) ->
             .filter(|name| plan.removed_modules.contains(&name.to_ascii_lowercase()))
             .cloned(),
     );
-    if !plan.removed_form_bodies.is_empty() || !plan.removed_schedule_bodies.is_empty() {
+    if !plan.removed_form_bodies.is_empty()
+        || !plan.removed_schedule_bodies.is_empty()
+        || !plan.removed_role_bodies.is_empty()
+    {
         let mut by_name = HashMap::<String, Vec<&String>>::new();
         for name in versions {
             by_name
@@ -587,19 +593,32 @@ pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) ->
             object_rows.push(by_name[body][0].clone());
             removed.insert(body.clone());
         }
-        for (body, owner) in &plan.removed_schedule_bodies {
-            use ibcmd_restructure::scheduled_jobs::JobLayout;
-            anyhow::ensure!(
-                uuid::Uuid::parse_str(owner).is_ok_and(|id| !id.is_nil())
-                    && *body == format!("{owner}{}", JobLayout::SCHEDULE_STORAGE_SUFFIX)
-                    && [body.as_str(), owner.as_str()]
-                        .into_iter()
-                        .all(|id| by_name.get(id).is_some_and(|names| names.len() == 1)
-                            && !removed.contains(id)),
-                "omitted ScheduledJob Schedule and descriptor must have exact retained versions entries"
-            );
-            object_rows.push(by_name[body][0].clone());
-            removed.insert(body.clone());
+        use super::retained_form_omission::RootBody;
+        for (family, bodies, label) in [
+            (
+                RootBody::Schedule,
+                &plan.removed_schedule_bodies,
+                "ScheduledJob Schedule",
+            ),
+            (
+                RootBody::RoleRights,
+                &plan.removed_role_bodies,
+                "Role Rights",
+            ),
+        ] {
+            for (body, owner) in bodies {
+                anyhow::ensure!(
+                    uuid::Uuid::parse_str(owner).is_ok_and(|id| !id.is_nil())
+                        && *body == format!("{owner}{}", family.suffix()?)
+                        && [body.as_str(), owner.as_str()]
+                            .into_iter()
+                            .all(|id| by_name.get(id).is_some_and(|names| names.len() == 1)
+                                && !removed.contains(id)),
+                    "omitted {label} and descriptor must have exact retained versions entries"
+                );
+                object_rows.push(by_name[body][0].clone());
+                removed.insert(body.clone());
+            }
         }
     }
     let mut deleted = object_rows.clone();

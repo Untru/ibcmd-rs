@@ -1,20 +1,21 @@
-//! Source-side admission of an omitted managed Form or ScheduledJob Schedule body in a whole
-//! configuration import. The actual exported prior descriptors establish
-//! the retained owner and Form identities; path resemblance alone cannot
-//! authorize deletion of a Config row.
+//! Source-side admission of an omitted managed Form, ScheduledJob Schedule
+//! or Role Rights body in a whole configuration import. The actual exported
+//! prior descriptors establish retained identities; path resemblance alone
+//! cannot authorize deletion of a Config row.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use ibcmd_metadata_model::metadata_model::{index::ROOT_COLLECTIONS, xml::MetadataXml};
-use ibcmd_restructure::{
-    scheduled_jobs::JobLayout,
-    service_cache::{FORM_KIND, SCHEDULED_JOB_KIND},
+use ibcmd_compiler_families::compiler::families::assets::{
+    SourceAssetRegistry, SourceAssetRole, SourceAssetRoute,
 };
+use ibcmd_metadata_model::metadata_model::{index::ROOT_COLLECTIONS, xml::MetadataXml};
+use ibcmd_restructure::service_cache::{FORM_KIND, SCHEDULED_JOB_KIND};
 use ibcmd_restructure_engine::restructure::bootstrap::{
     owned_form_body_suffix, owned_form_owner_supported,
 };
+use ibcmd_schema::role_rights::RoleRightsLayout;
 
 use super::stage_guard::{Difference, FileDifference};
 use crate::module_blob::hex_sha256;
@@ -81,19 +82,57 @@ struct Candidate {
     form_name: String,
 }
 
-struct ScheduleCandidate {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RootBody {
+    Schedule,
+    RoleRights,
+}
+
+impl RootBody {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Schedule => SCHEDULED_JOB_KIND,
+            Self::RoleRights => RoleRightsLayout::KIND,
+        }
+    }
+
+    fn for_folder(folder: &str) -> Option<Self> {
+        [Self::Schedule, Self::RoleRights].into_iter().find(|body| {
+            ROOT_COLLECTIONS.iter().any(|(collection, kind)| {
+                *kind == body.kind() && collection.eq_ignore_ascii_case(folder)
+            })
+        })
+    }
+
+    fn route(self) -> Result<&'static SourceAssetRoute> {
+        let role = match self {
+            Self::Schedule => SourceAssetRole::Schedule,
+            Self::RoleRights => SourceAssetRole::Rights,
+        };
+        SourceAssetRegistry
+            .route(self.kind(), role)
+            .context("retained root body route missing")
+    }
+
+    pub(super) fn suffix(self) -> Result<&'static str> {
+        Ok(self.route()?.suffix())
+    }
+}
+
+struct RootBodyCandidate {
+    family: RootBody,
     descriptor: String,
     body: String,
     name: String,
 }
 
 /// Paths are discovered only among already retained, stage-prepared
-/// descriptors. The source manifest binds absence of the typed Schedule
+/// descriptors. The source manifest binds absence of a typed optional root
 /// asset or every companion of a single managed Form's physical body.
 pub(super) struct Census<'a> {
     files: BTreeMap<String, &'a crate::source::SourceFile>,
     candidates: Vec<Candidate>,
-    schedules: Vec<ScheduleCandidate>,
+    root_bodies: Vec<RootBodyCandidate>,
 }
 
 impl<'a> Census<'a> {
@@ -107,7 +146,7 @@ impl<'a> Census<'a> {
             }
         }
         let mut candidates = Vec::new();
-        let mut schedules = Vec::new();
+        let mut root_bodies = Vec::new();
         for xml in xmls {
             let relative = xml
                 .strip_prefix(root)
@@ -117,21 +156,23 @@ impl<'a> Census<'a> {
                 .to_string_lossy()
                 .replace('\\', "/");
             let parts = relative.split('/').collect::<Vec<_>>();
-            if let [folder, job_file] = parts.as_slice()
-                && ROOT_COLLECTIONS.iter().any(|(collection, kind)| {
-                    *kind == SCHEDULED_JOB_KIND && collection.eq_ignore_ascii_case(folder)
-                })
-                && let Some(name) = Path::new(job_file)
+            if let [folder, descriptor_file] = parts.as_slice()
+                && let Some(family) = RootBody::for_folder(folder)
+                && let Some(name) = Path::new(descriptor_file)
                     .file_stem()
                     .and_then(|name| name.to_str())
             {
                 let descriptor = key(&relative);
-                let body = key(&format!("{folder}/{name}/{}", JobLayout::SCHEDULE_PATH));
+                let body = key(&format!(
+                    "{folder}/{name}/{}",
+                    family.route()?.relative_path()
+                ));
                 if files.contains_key(&descriptor)
                     && !ambiguous.contains(&descriptor)
                     && !files.contains_key(&body)
                 {
-                    schedules.push(ScheduleCandidate {
+                    root_bodies.push(RootBodyCandidate {
+                        family,
                         descriptor,
                         body,
                         name: name.to_owned(),
@@ -195,7 +236,7 @@ impl<'a> Census<'a> {
         Ok(Self {
             files,
             candidates,
-            schedules,
+            root_bodies,
         })
     }
 
@@ -204,7 +245,7 @@ impl<'a> Census<'a> {
             .iter()
             .flat_map(|candidate| [candidate.owner.clone(), candidate.form.clone()])
             .chain(
-                self.schedules
+                self.root_bodies
                     .iter()
                     .map(|candidate| candidate.descriptor.clone()),
             )
@@ -292,12 +333,34 @@ impl<'a> Census<'a> {
         Ok(rows)
     }
 
-    /// An omitted Schedule is not a whole definition removal. Bind the
-    /// retained root descriptor from both the pinned source and the actual
-    /// target export; the exact old body and owner versions are required by
-    /// the stage's removal binder before staging any deletion marker.
+    /// An omitted Schedule is not a whole definition removal.
     pub(super) fn removed_schedule_rows<B: std::ops::Deref<Target = [u8]>>(
         &self,
+        root: &Path,
+        differences: &[FileDifference],
+        before: &BTreeMap<String, DescriptorIdentity>,
+        read: impl FnMut(&Path) -> Result<B>,
+    ) -> Result<BTreeMap<String, String>> {
+        self.removed_root_rows(RootBody::Schedule, root, differences, before, read)
+    }
+
+    /// An omitted Rights body retains the Role descriptor. Apply still
+    /// requires its existing assigned-user/security admission proof.
+    pub(super) fn removed_role_rows<B: std::ops::Deref<Target = [u8]>>(
+        &self,
+        root: &Path,
+        differences: &[FileDifference],
+        before: &BTreeMap<String, DescriptorIdentity>,
+        read: impl FnMut(&Path) -> Result<B>,
+    ) -> Result<BTreeMap<String, String>> {
+        self.removed_root_rows(RootBody::RoleRights, root, differences, before, read)
+    }
+
+    /// Bind the retained root descriptor to both the pinned source and
+    /// actual target export before producing a typed optional body removal.
+    fn removed_root_rows<B: std::ops::Deref<Target = [u8]>>(
+        &self,
+        family: RootBody,
         root: &Path,
         differences: &[FileDifference],
         before: &BTreeMap<String, DescriptorIdentity>,
@@ -310,15 +373,15 @@ impl<'a> Census<'a> {
             .collect::<HashSet<_>>();
         let mut rows = BTreeMap::new();
         for candidate in self
-            .schedules
+            .root_bodies
             .iter()
-            .filter(|candidate| missing.contains(&candidate.body))
+            .filter(|candidate| candidate.family == family && missing.contains(&candidate.body))
         {
             let Some(old) = before.get(&candidate.descriptor) else {
                 continue;
             };
             let new = self.source_identity(root, &candidate.descriptor, &mut read)?;
-            if new.kind != SCHEDULED_JOB_KIND
+            if new.kind != family.kind()
                 || old.kind != new.kind
                 || old.uuid != new.uuid
                 || old.name != new.name
@@ -329,12 +392,10 @@ impl<'a> Census<'a> {
                 continue;
             }
             ensure!(
-                rows.insert(
-                    format!("{}{}", new.uuid, JobLayout::SCHEDULE_STORAGE_SUFFIX),
-                    new.uuid
-                )
-                .is_none(),
-                "duplicate omitted retained ScheduledJob Schedule identity"
+                rows.insert(format!("{}{}", new.uuid, family.suffix()?), new.uuid)
+                    .is_none(),
+                "duplicate omitted retained {} body identity",
+                family.kind()
             );
         }
         Ok(rows)

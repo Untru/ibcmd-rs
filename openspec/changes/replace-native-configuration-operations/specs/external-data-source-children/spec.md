@@ -57,3 +57,30 @@ or coincidentally named directory SHALL NOT become an external descriptor.
 - **WHEN** the canonical inventory is built
 - **THEN** it SHALL refuse instead of silently publishing an incomplete or
   incorrect metadata ownership graph
+
+### Requirement: Managed forms of external-source members
+
+The compiler and publication planner SHALL bind Form descriptors and managed
+bodies to the exact declaring Table, Cube or DimensionTable, using the
+owner-specific stored envelope and collection class. They SHALL preserve
+the containing external-source graph, virtual table/type identities,
+other service payloads and nonservice data when adding, editing, removing
+or restoring forms. No external data-source connection shall be established.
+
+#### Scenario: A nested external-source managed form is changed
+
+- **GIVEN** a complete, schema-evidenced external-source owner and its declared
+  managed Form on either supported platform profile
+- **WHEN** the candidate first publishes or subsequently changes the form on
+  File, PostgreSQL or MSSQL
+- **THEN** its exact descriptor and body, registry owner/class, role/service
+  state, XML roundtrip and inverse SHALL agree with the independent evidence,
+  and repeat publication SHALL be a no-op
+
+#### Scenario: Ownership or the physical envelope is not established
+
+- **GIVEN** an orphan, misplaced or ambiguously declared form, a foreign
+  reference, or an owner envelope/service layout without evidence
+- **WHEN** the source or staged graph is validated
+- **THEN** it SHALL refuse before publishing rather than using a different
+  family's wrapper, discarding the form or changing unrelated EDS records

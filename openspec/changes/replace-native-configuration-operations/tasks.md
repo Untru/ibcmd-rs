@@ -206,6 +206,12 @@ and `verify-change` / `review-change` to each integrated increment.
   now resolves the complete standalone Table/Cube/DimensionTable graph on
   both native Coverage profiles and rejects inconsistent ownership. This
   does not substitute for the pending independently witnessed vendor codec.
+  [EDS Form descriptor envelope](evidence/eds-form-envelope-20261204.md)
+  binds actual declared Table and Cube owners in the source compiler and
+  uses an independently verified direct record; the raw public CF witness
+  and both-profile 118-test metadata-model run pass. DimensionTable's
+  envelope, service projection and all-backend initial/existing publication
+  remain open under the managed external-source Form requirement.
   Existing Role Rights now have closed descriptor/target graph validation,
   native dependent field denial projection and guarded source readback.
   [Planner evidence](evidence/existing-role-rights-20261203.md),
@@ -296,8 +302,11 @@ and `verify-change` / `review-change` to each integrated increment.
   binds common-form membership, retained flags and presentations, managed
   optional bodies, complete registry and exact active HelpProps/Synonyms
   to the portable and SQL Server plans on both profiles. The real File
-  cycles and offline SQL plans pass; live same-stage SQL/native, ordinary
-  body/help assets and general owned Form transitions remain open.
+  cycles and offline SQL plans pass; the full own SQL CommonForm selector
+  now passes 24/24 live MSSQL/PG cases across both exact profiles (both
+  composition and presentation cohorts, explicit inverse FunctionalOption
+  cache and no-op repeat checks). Independent same-stage native comparison,
+  ordinary/unmeasured body and Help assets remain open.
   The [Catalog/Document managed Form lifecycle](evidence/existing-owned-managed-form-lifecycle-20261204.md)
   passed all twelve frozen File stage comparisons and fourteen own-only live
   PostgreSQL states across both profiles; the complete integrated SQL binder
@@ -306,7 +315,7 @@ and `verify-change` / `review-change` to each integrated increment.
   now passes all 18 measured managed Form family classes / 21 individual
   owners: File 420/420 owner scores, live MSSQL and PostgreSQL on both exact
   profiles 840/840 owner scores plus 84/84 unchanged-preimage refusals.
-  CommonForm, EDS Table/Cube/DimensionTable, other layouts/role variants,
+  EDS Table/Cube/DimensionTable, other layouts/role variants,
   distributed registration and mixed structural stages remain separate
   acceptance scopes.
   - [ ] Retained distributed registration row transition: shared typed census,
@@ -560,15 +569,17 @@ and `verify-change` / `review-change` to each integrated increment.
   last inverse-cache membership, reject stale references and unsafe drift;
   prove own-only lifecycle across File/PostgreSQL/MSSQL on both profiles.
   [Design](design-functional-option-membership-location.md).
-- [ ] 6-fo-order. Prove exact retained PrivilegedGetMode and same-family
+- [x] 6-fo-order. Prove exact retained PrivilegedGetMode and same-family
   option permutation in the root descriptor, SI and complete inverse
-  cache, on all three backends and both exact profiles. The first actual
-  PostgreSQL 8.3.27.2214 order/privilege/inverse cycle now passes with
-  immediate scratch cleanup; the other SQL combinations remain open.
+  cache, on all three backends and both exact profiles. Both File and all
+  four SQL combinations pass privilege/order/inverse and repeat with
+  immediate scratch cleanup. [Evidence](evidence/functional-option-native-domain-order-20261204.md).
 - [ ] 6-fo-programmatic. Bind measured direct Catalog.Attribute Boolean
   visibility locations and exact scalar programmatic no-Content locations
   for first and retained publication, preserving physical store state and
   refusing unproved type/location combinations.
+  Four own-only SQL programmatic/Catalog cases pass on both profiles;
+  populated SQL preservation remains open.
   [Design](design-functional-option-order-privilege-programmatic.md).
 - [ ] 9a. Run affected tests, staged corpus/policy guards and required CI;
   obtain independent review and audit the full objective against the

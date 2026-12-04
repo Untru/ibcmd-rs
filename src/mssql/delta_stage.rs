@@ -230,6 +230,12 @@ pub(super) fn plan(
                 &comparison.target_descriptors,
                 &mut read_source,
             )?;
+            overrides.removed_role_bodies = omitted_forms.removed_role_rows(
+                &args.source_root,
+                &comparison.differences,
+                &comparison.target_descriptors,
+                &mut read_source,
+            )?;
         }
     }
     if std::env::var(ALL_ROWS_ENV).is_ok_and(|value| value.trim() == "1") {
@@ -671,6 +677,136 @@ mod tests {
             rows,
             HashSet::from(["f9c81679-fe0f-428b-a0d5-5137e68c2913.0".into()])
         );
+    }
+
+    #[test]
+    fn missing_retained_role_rights_requires_actual_prior_descriptor() {
+        use super::super::retained_form_omission::{DescriptorIdentity, RootBody};
+        let owner = "817af800-0000-4000-8000-000000000081";
+        let path = "Roles/Retained.xml";
+        let rights = "Roles/Retained/Ext/Rights.xml";
+        for version in ["2.20", "2.21"] {
+            let root = crate::test_scratch::TestScratch::new("ibcmd-817-omitted-role-rights");
+            let xml = root.join(path);
+            fs::create_dir_all(xml.parent().unwrap()).unwrap();
+            let descriptor = format!(
+                r#"<MetaDataObject version="{version}"><Role uuid="{owner}"><Properties><Name>Retained</Name></Properties></Role></MetaDataObject>"#
+            );
+            fs::write(&xml, &descriptor).unwrap();
+            let manifest = crate::source::scan_sources(&root).unwrap();
+            let census = Census::new(&root, &[&xml], &manifest).unwrap();
+            assert_eq!(
+                census.target_paths(),
+                HashSet::from([lower(path)]),
+                "a retained Role without Rights.xml must bind its actual preimage before omission"
+            );
+            let differences = [
+                rights,
+                "Roles/Other/Ext/Rights.xml",
+                "ScheduledJobs/Retained/Ext/Schedule.xml",
+            ]
+            .map(|path| FileDifference {
+                path: path.into(),
+                difference: Difference::OnlyInState,
+            });
+            let prior = BTreeMap::from([(
+                lower(path),
+                DescriptorIdentity::read(descriptor.as_bytes()).unwrap(),
+            )]);
+            let body = format!("{owner}{}", RootBody::RoleRights.suffix().unwrap());
+            let removed = census
+                .removed_role_rows(&root, &differences, &prior, |path| Ok(fs::read(path)?))
+                .unwrap();
+            assert_eq!(removed, BTreeMap::from([(body.clone(), owner.into())]));
+            assert!(
+                census
+                    .removed_schedule_rows(&root, &differences, &prior, |path| Ok(fs::read(path)?))
+                    .unwrap()
+                    .is_empty()
+            );
+            for absent in [
+                census
+                    .removed_role_rows(&root, &differences, &BTreeMap::new(), |path| {
+                        Ok(fs::read(path)?)
+                    })
+                    .unwrap(),
+                census
+                    .removed_role_rows(&root, &[], &prior, |path| Ok(fs::read(path)?))
+                    .unwrap(),
+            ] {
+                assert!(absent.is_empty());
+            }
+            for stale in [
+                descriptor.replace(owner, "817af800-0000-4000-8000-000000000082"),
+                descriptor.replace("Role", "ScheduledJob"),
+                descriptor.replace("Retained", "Other"),
+            ] {
+                let stale = BTreeMap::from([(
+                    lower(path),
+                    DescriptorIdentity::read(stale.as_bytes()).unwrap(),
+                )]);
+                assert!(
+                    census
+                        .removed_role_rows(&root, &differences, &stale, |path| Ok(fs::read(path)?))
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            assert!(
+                census
+                    .removed_role_rows(&root, &differences, &prior, |_| Ok(descriptor
+                        .replace("Retained", "Changed")
+                        .into_bytes()))
+                    .is_err()
+            );
+            let plan = Plan {
+                removed_role_bodies: removed,
+                ..Default::default()
+            };
+            let names = vec![
+                "root".into(),
+                owner.into(),
+                body.to_ascii_uppercase(),
+                "other.0".into(),
+            ];
+            let result = super::super::override_stage::removal(&names, &plan, Vec::new()).unwrap();
+            assert_eq!(result.object_rows, [body.to_ascii_uppercase()]);
+            assert_eq!(result.deleted, result.object_rows);
+            for removed_index in [1, 2] {
+                let mut missing = names.clone();
+                missing.remove(removed_index);
+                assert!(
+                    super::super::override_stage::removal(&missing, &plan, Vec::new()).is_err()
+                );
+                let mut duplicate = names.clone();
+                duplicate.push(names[removed_index].to_ascii_lowercase());
+                assert!(
+                    super::super::override_stage::removal(&duplicate, &plan, Vec::new()).is_err()
+                );
+            }
+            let whole = Plan {
+                removed: vec![owner.into()],
+                ..plan.clone()
+            };
+            assert!(super::super::override_stage::removal(&names, &whole, Vec::new()).is_err());
+            let wrong = Plan {
+                removed_role_bodies: BTreeMap::from([(format!("{owner}.1"), owner.into())]),
+                ..Default::default()
+            };
+            assert!(super::super::override_stage::removal(&names, &wrong, Vec::new()).is_err());
+            let present = root.join(rights);
+            fs::create_dir_all(present.parent().unwrap()).unwrap();
+            fs::write(present, b"<Rights/>").unwrap();
+            let complete = crate::source::scan_sources(&root).unwrap();
+            let present = Census::new(&root, &[&xml], &complete).unwrap();
+            assert!(present.target_paths().is_empty());
+            assert!(
+                present
+                    .removed_role_rows(&root, &differences, &prior, |path| Ok(fs::read(path)?))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

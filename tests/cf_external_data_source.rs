@@ -158,6 +158,170 @@ fn version(value: &str) -> InfobaseConfigSourceVersion {
 }
 
 #[test]
+fn nested_eds_table_cube_managed_form_source_compiles_and_reads_back_on_both_profiles() {
+    use ibcmd_compiler_families::compiler::families::assets::{
+        SourceAssetRegistry, SourceAssetRole,
+    };
+    use ibcmd_metadata_model::metadata_model::{
+        external_data_source_children::owned_source_members, xml::MetadataXml,
+    };
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row,
+        descriptor::{OwnedFormEnvelope, owned_form_record_with_envelope},
+    };
+
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR"));
+    const EDS: &str = "CovNestedEDS_Full";
+    const FORM_DONOR: &str = "Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml";
+    const BODY_DONOR: &str = "CommonForms/CovBoundButtonCheck_true/Ext/Form.xml";
+    const FORMS: [(&str, &str, &str, &str); 2] = [
+        (
+            "Table",
+            "Tables/CovTable",
+            "ProbeTableForm",
+            "e16a0000-0000-4000-8000-000000000011",
+        ),
+        (
+            "Cube",
+            "Cubes/CovCube",
+            "ProbeCubeForm",
+            "e16a0000-0000-4000-8000-000000000012",
+        ),
+    ];
+    let write = |root: &Path, relative: &str, bytes: &[u8]| {
+        let file = root.join(relative);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, bytes).unwrap();
+    };
+    for (dialect, profile, empty) in [
+        ("2.20", "8.3.27.2214", "empty-xml-8.3.27"),
+        ("2.21", "8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let fixture = repository.join(format!(
+            "tests/fixtures/1c-fixtures/coverage/{profile}/combined/native"
+        ));
+        let empty = repository.join(format!("tests/fixtures/file-infobase/{empty}"));
+        let tree = Tree::new();
+        let source = tree.0.join("source");
+        fs::create_dir(&source).unwrap();
+        let root = fs::read_to_string(empty.join("Configuration.xml")).unwrap();
+        assert_eq!(root.matches("</ChildObjects>").count(), 1);
+        write(
+            &source,
+            "Configuration.xml",
+            root.replace(
+                "</ChildObjects>",
+                &format!("<ExternalDataSource>{EDS}</ExternalDataSource></ChildObjects>"),
+            )
+            .as_bytes(),
+        );
+        for language in fs::read_dir(empty.join("Languages")).unwrap() {
+            let language = language.unwrap();
+            let relative = format!("Languages/{}", language.file_name().to_string_lossy());
+            write(&source, &relative, &fs::read(language.path()).unwrap());
+        }
+        for relative in [
+            format!("ExternalDataSources/{EDS}.xml"),
+            format!(
+                "ExternalDataSources/{EDS}/Cubes/CovCube/DimensionTables/CovDimensionTable.xml"
+            ),
+        ] {
+            write(
+                &source,
+                &relative,
+                &fs::read(fixture.join(&relative)).unwrap(),
+            );
+        }
+        let donor = fs::read_to_string(fixture.join(FORM_DONOR)).unwrap();
+        let donor_id = MetadataXml::parse(donor.as_bytes())
+            .unwrap()
+            .object()
+            .unwrap()
+            .attr("uuid")
+            .unwrap()
+            .to_owned();
+        let body = fs::read(fixture.join(BODY_DONOR)).unwrap();
+        let mut ids = Vec::new();
+        for (kind, owner, name, form_id) in FORMS {
+            let relative = format!("ExternalDataSources/{EDS}/{owner}.xml");
+            let xml = fs::read_to_string(fixture.join(&relative)).unwrap();
+            assert_eq!(xml.matches("</ChildObjects>").count(), 1);
+            let owner_id = MetadataXml::parse(xml.as_bytes())
+                .unwrap()
+                .object()
+                .unwrap()
+                .attr("uuid")
+                .unwrap()
+                .to_owned();
+            write(
+                &source,
+                &relative,
+                xml.replace(
+                    "</ChildObjects>",
+                    &format!("<Form>{name}</Form></ChildObjects>"),
+                )
+                .as_bytes(),
+            );
+            let form = format!("ExternalDataSources/{EDS}/{owner}/Forms/{name}");
+            write(
+                &source,
+                &format!("{form}.xml"),
+                donor
+                    .replace(&donor_id, form_id)
+                    .replace("CovOwnedScalarButtonCheck_true", name)
+                    .as_bytes(),
+            );
+            write(&source, &format!("{form}/Ext/Form.xml"), &body);
+            ids.push((kind, owner_id, form_id, form));
+        }
+        let entries = base_free_entries(&source, version(dialect)).unwrap();
+        for (kind, owner, id, _) in &ids {
+            let owner = inflate_complete_row(&entries[owner]).unwrap();
+            let members = owned_source_members(kind, std::str::from_utf8(&owner).unwrap()).unwrap();
+            assert_eq!(members, [("Form", id.to_string())]);
+            let form = parse_row(&inflate_complete_row(&entries[*id]).unwrap()).unwrap();
+            assert!(owned_form_record_with_envelope(&form, OwnedFormEnvelope::Direct).is_ok());
+            let suffix = SourceAssetRegistry
+                .route("Form", SourceAssetRole::FormModule)
+                .unwrap()
+                .suffix();
+            assert!(entries.contains_key(&format!("{id}{suffix}")));
+        }
+        let cf = tree.0.join("generated.cf");
+        let restored = tree.0.join("restored");
+        succeeded(&bootstrap(&source, &cf, dialect));
+        // Compare complete own output for both separately named forms; a
+        // source/CF compiler receipt is not service or native-apply evidence.
+        let output = export(&cf, &restored, dialect, false);
+        succeeded(&output);
+        for (_, _, _, form) in &ids {
+            assert!(restored.join(format!("{form}.xml")).is_file());
+            assert!(restored.join(format!("{form}/Ext/Form.xml")).is_file());
+        }
+        let rebuilt = base_free_entries(&restored, version(dialect)).unwrap();
+        for (_, owner, id, _) in &ids {
+            for key in [owner.as_str(), *id] {
+                assert_eq!(
+                    inflate_complete_row(&entries[key]).unwrap(),
+                    inflate_complete_row(&rebuilt[key]).unwrap(),
+                    "{profile}: descriptor source/CF inverse"
+                );
+            }
+            let suffix = SourceAssetRegistry
+                .route("Form", SourceAssetRole::FormModule)
+                .unwrap()
+                .suffix();
+            let key = format!("{id}{suffix}");
+            assert_eq!(
+                inflate_complete_row(&entries[&key]).unwrap(),
+                inflate_complete_row(&rebuilt[&key]).unwrap(),
+                "{profile}: Form body inverse"
+            );
+        }
+    }
+}
+
+#[test]
 fn public_base_free_bootstrap_exports_all_eds_types_and_rebuilds_them_both_profiles() {
     for dialect in ["2.20", "2.21"] {
         for mode in ["Automatic", "Managed", "AutomaticAndManaged"] {
