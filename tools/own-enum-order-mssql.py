@@ -1,0 +1,170 @@
+"""Own-only retained Enum order control on a disposable SQL Server database.
+
+Shares the generated source and custody control with the PostgreSQL runner.
+Tests the actual CLI, complete catalog, all unrelated data, stale preimage
+refusal and the inverse source transition; no platform runtime registration.
+"""
+import argparse
+import base64
+from decimal import Decimal
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+
+sys.dont_write_bytecode = True
+SPEC = importlib.util.spec_from_file_location('enum_source',Path(__file__).with_name('own-enum-order-sql.py'))
+PG = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(PG)
+OWN, SQL, LAB, HELPER = PG.OWN, PG.SQL, PG.LAB, PG.HELPER
+REPO, PROFILES, IDS = PG.REPO, PG.PROFILES, PG.IDS
+require, source_tree, write_tree = PG.require, PG.source_tree, PG.write_tree
+
+
+class Case(PG.Case):
+    def check_order(self,label,snapshot,ids):
+        tables=[(name,rows) for name,rows in snapshot['tables'].items() if re.fullmatch(r'_enum[0-9]+',name,re.I)]
+        require(len(tables)==1,'generated Enum relation census differs')
+        name,rows=tables[0]
+        actual=[]
+        for record in rows:
+            row={key.lower():value for key,value in record.items()}
+            require(set(row)=={'_idrref','_enumorder'},'generated Enum columns differ')
+            order=row['_enumorder']
+            order=Decimal(order['$exact_decimal'] if isinstance(order,dict) else order)
+            require(order==int(order) and isinstance(row['_idrref'],dict),'invalid generated order row')
+            reference='\\x'+base64.b64decode(row['_idrref']['binary'],validate=True).hex()
+            actual.append((int(order),reference))
+        expected=list(enumerate(map(PG.reference,ids)))
+        actual.sort()
+        self.receipt[label]={'table':name,'rows':actual,'exact':actual==expected}
+        self.record()
+        require(actual==expected,label+': generated reference/ordinal differs')
+        return name
+
+    def update_ordinal(self,label,table,old,new):
+        db=self.own_db
+        require(re.fullmatch(r'ibcmd_rs_autonomy_817_[0-9a-f]{8}',db.name) and re.fullmatch(r'_enum[0-9]+',table,re.I) and (old,new) in ((0,10),(10,0)),'unbound generated DB/test row')
+        self.custody(label+'-custody',db)
+        count=self.ms(label,f"SET NOCOUNT ON; USE [{db.name}]; UPDATE dbo.[{table}] SET [_EnumOrder]={new} WHERE [_EnumOrder]={old}; SELECT @@ROWCOUNT;")
+        require(count=='1','ordinal control did not affect exactly one generated row')
+
+    def run_case(self):
+        db=self.own_db
+        source=self.run/'initial-source'
+        write_tree(source,PG.initial_source(self.profile))
+        self.create(db)
+        self.config('own-create',db,'create','--create-database','--locale=en_US')
+        self.import_source('initial-import',source)
+        self.apply('initial-apply',self.capture('initial-staged'))
+        self.custody('control-custody',db)
+        require(re.fullmatch(r'ibcmd_rs_autonomy_817_[0-9a-f]{8}',db.name),'unowned control database')
+        self.ms('unrelated-control',f"SET NOCOUNT ON; USE [{db.name}]; CREATE TABLE dbo.ibcmd817_enum_control(id int NOT NULL PRIMARY KEY); INSERT INTO dbo.ibcmd817_enum_control VALUES(5);")
+        before=self.capture('initial-applied')
+        table=self.check_order('initial-order',before,IDS)
+        require(SQL.stage_empty(before),'initial stage not empty')
+        baseline=self.run/'initial-export'
+        self.export('initial-export',baseline)
+        original=source_tree(baseline)
+        old_ids,_=OWN.dump_info((baseline/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+        updated=PG.reorder(original)
+        target=self.run/'reordered-source'
+        write_tree(target,updated)
+        self.import_source('reordered-import',target)
+        staged=self.capture('reordered-staged')
+        self.stage_change('only-stage',before,staged)
+        self.apply('reorder-apply',staged)
+        after=self.capture('reordered-applied')
+        delta=SQL.differences(before,after)
+        self.receipt['publication']=delta
+        require(delta['catalog_equal'] and delta['nonservice_tables_changed']==[table] and SQL.stage_empty(after),'reorder changed unrelated data/schema or left stage')
+        self.check_order('reordered-order',after,(IDS[1],IDS[2],IDS[0]))
+        require(SQL.dbnames_payloads(before)==SQL.dbnames_payloads(after),'DBNames changed')
+        require(all(SQL.param_plain(before,name)!=SQL.param_plain(after,name) for name in (SQL.REGISTRY,PG.XDTO)),'Registry/XDTO not both updated')
+        output=self.run/'reordered-export'
+        self.export('reordered-export',output)
+        ids,_=OWN.dump_info((output/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+        require(source_tree(output)==updated and ids==old_ids,'reordered source or identity census differs')
+        self.apply('repeat-order',after)
+        self.exact('repeat-noop',after,self.capture('repeat-snapshot'))
+        self.import_source('inverse-import',baseline)
+        pending=self.capture('inverse-staged')
+        self.stage_change('inverse-only-stage',after,pending)
+        self.update_ordinal('drift-active',table,0,10)
+        drift=self.capture('drift-active')
+        refused=self.config('refuse-stale-order',db,'config','apply','--dynamic=disable','--force',accepted=None)
+        require(refused.returncode!=0,'stale preimage admitted')
+        self.exact('stale-apply-unchanged',drift,self.capture('stale-apply-refused'))
+        self.update_ordinal('restore-active',table,10,0)
+        self.exact('exact-preimage-restored',pending,self.capture('clean-active'))
+        self.apply('inverse-order',pending)
+        inverse=self.capture('inverse-applied')
+        self.check_order('inverse-order',inverse,IDS)
+        require(SQL.differences(before,inverse)['catalog_equal'] and not SQL.differences(before,inverse)['nonservice_tables_changed'],'inverse changed unrelated data/schema')
+        require(all(SQL.param_plain(before,name)==SQL.param_plain(inverse,name) for name in (SQL.REGISTRY,PG.XDTO)) and SQL.dbnames_payloads(before)==SQL.dbnames_payloads(inverse),'inverse caches/DBNames differ')
+        final=self.run/'inverse-export'
+        self.export('inverse-export',final)
+        ids,_=OWN.dump_info((final/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+        require(source_tree(final)==original and ids==old_ids and SQL.stage_empty(inverse),'inverse source/identities/stage differs')
+        self.receipt.update(success=True,source_identity_sha256=OWN.identity_digest(ids),native_invocations=0)
+        self.record()
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--profile',action='append',choices=PROFILES)
+    parser.add_argument('--binary',type=Path,required=True)
+    parser.add_argument('--binary-sha256',required=True)
+    parser.add_argument('--commit',required=True)
+    parser.add_argument('--sqlcmd',type=Path,default=shutil.which('sqlcmd'))
+    parser.add_argument('--execute',action='store_true')
+    parser.add_argument('--confirm-owned-targets',action='store_true')
+    args=parser.parse_args()
+    require(__debug__ and os.name=='nt' and LAB.resolve(strict=True).drive.upper()=='F:','owned Windows laboratory required')
+    args.binary=args.binary.resolve(strict=True)
+    require(args.binary.name=='ibcmd-rs.exe' and HELPER.sha(args.binary)==args.binary_sha256.lower(),'sealed binary differs')
+    env={key:value for key,value in os.environ.items() if not key.upper().startswith(('IBCMD_','V8','ONEC','JAVA_','JDK_','EDT_'))}
+    env['PATH']=''
+    build=json.loads(subprocess.check_output([str(args.binary),'build-info'],env=env,timeout=30))
+    require(build.get('package')=='ibcmd-rs' and build.get('commit')==args.commit and build.get('dirty') is False,'sealed build identity differs')
+    pin=subprocess.check_output(['git','-C',str(REPO),'ls-tree','HEAD','tests/fixtures/1c-fixtures'],text=True,timeout=30).split()
+    require(len(pin)==4 and pin[:2]==['160000','commit'],'fixture pin unavailable')
+    require(subprocess.check_output(['git','-C',str(REPO/'tests/fixtures/1c-fixtures'),'rev-parse','HEAD'],text=True,timeout=30).strip()==pin[2],'fixture checkout differs')
+    require(args.sqlcmd and args.sqlcmd.is_file() and SQL.PS.is_file(),'MSSQL custody tools unavailable')
+    args.sqlcmd=args.sqlcmd.resolve(strict=True)
+    for name,digest in SQL.SQL_HELPERS.items():
+        require(HELPER.sha(LAB/name)==digest,'MSSQL custody helper differs')
+    args.native27=args.native85=args.binary
+    profiles=args.profile or PROFILES
+    require(len(set(profiles))==len(profiles),'duplicate profile')
+    plans={profile:HELPER.hashes(PG.initial_source(profile)) for profile in profiles}
+    eligible=shutil.disk_usage(LAB).free>=SQL.RESERVE+3*SQL.GIB
+    print(json.dumps({'native_invocations':0,'profiles':profiles,'fixture_commit':pin[2],'eligible':eligible,'execute':args.execute}),flush=True)
+    if not args.execute:return 0
+    require(args.confirm_owned_targets and eligible,'owned target confirmation and reserve required')
+    root=LAB/('own-enum-order-mssql-'+uuid.uuid4().hex);root.mkdir()
+    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'source_runner_sha256':HELPER.sha(Path(PG.__file__)),'fixture_commit':pin[2],'native_invocations':0,'complete':False,'cases':[]}
+    SQL.save(root/'manifest.json',manifest)
+    print(root,flush=True)
+    for profile in profiles:
+        case=Case(args,root,'mssql',(profile,'enum-order',REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))
+        try:case.run_case()
+        except Exception as error:
+            case.receipt.update(success=False,error=str(error));case.record()
+        finally:case.cleanup()
+        manifest['cases'].append({'profile':profile,'success':case.receipt.get('success',False),'error':case.receipt.get('error'),'cleanup':case.receipt['cleanup'],'receipt_sha256':HELPER.sha(case.run/'manifest.json')})
+        SQL.save(root/'manifest.json',manifest)
+        if not OWN.cleanup_complete(case.receipt):
+            print('cleanup not verified; stopping cases',root/'manifest.json',flush=True);return 1
+    manifest['complete']=True;SQL.save(root/'manifest.json',manifest)
+    print('manifest',root/'manifest.json',HELPER.sha(root/'manifest.json'),flush=True)
+    return 0 if all(case['success'] for case in manifest['cases']) else 1
+
+
+if __name__=='__main__':
+    raise SystemExit(main())

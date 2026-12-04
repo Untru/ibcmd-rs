@@ -481,7 +481,11 @@ and `verify-change` / `review-change` to each integrated increment.
     exact profiles. [Design](design-existing-enum-order.md).
     Shared projection and real File cycles on both profiles (including stale
     row refusal and inverse) verified in [evidence](evidence/existing-enum-order-20261204.md).
-    The PostgreSQL and MSSQL locked row/recovery executors remain outstanding.
+    The PostgreSQL locked ordinal executor and exact recovery passed both
+    profiles in [live evidence](evidence/existing-enum-order-postgres-20261204.md).
+    MSSQL locked row/recovery executor and acceptance remain outstanding;
+    [real failing-first SQL Server control](evidence/existing-enum-order-mssql-failing-first-20261204.md)
+    is available for this exact transition.
 - [ ] 6b2. Add initial CommonPicture and TextDocument/BinaryData CommonTemplate
   generation in a mixed configuration with common and owned managed forms.
   First observe permanent valid-family refusals, extract the existing scalar
