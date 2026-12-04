@@ -171,18 +171,24 @@ fn normalize_adopted_descriptor(root: &XmlElement) -> Option<XmlElement> {
         return None;
     }
     let first_tags = elements(properties_node)
-        .take(3)
+        .take(4)
         .map(|element| element.name().raw())
         .collect::<Vec<_>>();
-    // Designer puts ownership first. EDT 2.20 places it after Name and Comment.
+    // Designer puts ownership first. EDT 2.20 places it after Name, any
+    // controlled Synonym, and Comment.
+    let edt_order = matches!(
+        first_tags.as_slice(),
+        ["Name", "Comment", "ObjectBelonging", ..]
+            | ["Name", "Synonym", "Comment", "ObjectBelonging"]
+    );
     let mut changed = false;
     let children = object.children().iter().map(|node| {
         if let XmlNode::Element(element) = node {
-            if element.name().raw() == "Properties" && first_tags == ["Name", "Comment", "ObjectBelonging"] {
+            if element.name().raw() == "Properties" && edt_order {
                 let mut children = element.children().to_vec();
                 let index = children.iter().position(|node| {
                     matches!(node, XmlNode::Element(child) if child.name().raw() == "ObjectBelonging")
-                }).expect("the ownership element is among the first three properties");
+                }).expect("the EDT header contains the ownership element");
                 let owner = children.remove(index);
                 children.insert(0, owner);
                 changed = true;
@@ -323,6 +329,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn adopted_edt_header_can_move_ownership_past_the_synonym() {
+        let wrap = |properties: &str| {
+            format!(
+                "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='2.20'><CommonModule><Properties>{properties}</Properties></CommonModule></MetaDataObject>"
+            )
+        };
+        let owner = "<ObjectBelonging>Adopted</ObjectBelonging>";
+        let header = "<Name>Example</Name><Synonym/><Comment/>";
+        let native = wrap(&format!("{owner}{header}<Server>true</Server>"));
+        let edt = wrap(&format!("{header}{owner}<Server>true</Server>"));
+        assert!(metadata_source_input_equal(
+            native.as_bytes(),
+            edt.as_bytes()
+        ));
+        let different = edt.replace("<Synonym/>", "<Synonym>different</Synonym>");
+        assert!(!metadata_source_input_equal(
+            native.as_bytes(),
+            different.as_bytes()
+        ));
     }
 
     #[test]

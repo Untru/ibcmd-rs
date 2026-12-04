@@ -69,3 +69,15 @@ The source comparison SHALL accept the measured EDT 2.20 placement of ObjectBelo
 - **GIVEN** two descriptors for the same adopted command or constant with the same settings
 - **WHEN** the XML differs only in the measured ownership placement or whitespace in its empty InternalInfo
 - **THEN** the loader regards the descriptors as equivalent.
+
+#### Scenario: A localized adopted common module overrides its synonym
+
+- **GIVEN** an adopted common module with an extended synonym and an extended module body
+- **WHEN** the active image is exported for source comparison
+- **THEN** the export includes the synonym's Extended state before the Module state and keeps the synonym value.
+
+#### Scenario: An adopted common module records a synonym without overriding it
+
+- **GIVEN** an adopted common module with a recorded synonym
+- **WHEN** the active image is exported for source comparison
+- **THEN** the export includes the synonym value without an Extended state for it.
