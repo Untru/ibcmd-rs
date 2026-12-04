@@ -6273,14 +6273,24 @@ fn existing_file_owned_reference_layout_managed_forms_on_both_exact_profiles() {
 
 #[test]
 fn existing_file_owned_settings_storage_managed_forms_on_both_exact_profiles() {
-    existing_file_specialty_nil_form_owners(&[(
-        "SettingsStorages",
-        "SettingsStorage",
-        "CovTemplate",
-    )]);
+    existing_file_specialty_nil_form_owners(
+        &[("SettingsStorages", "SettingsStorage", "CovTemplate")],
+        &[],
+    );
 }
 
-fn existing_file_specialty_nil_form_owners(families: &[(&str, &str, &str)]) {
+#[test]
+fn existing_file_owned_filter_criterion_managed_forms_on_both_exact_profiles() {
+    existing_file_specialty_nil_form_owners(
+        &[("FilterCriteria", "FilterCriterion", "CovTemplate")],
+        &[("Documents", "Document", "CovRecorder")],
+    );
+}
+
+fn existing_file_specialty_nil_form_owners(
+    families: &[(&str, &str, &str)],
+    companions: &[(&str, &str, &str)],
+) {
     use ibcmd_filedb::{FileDb, TableDefinition};
     use ibcmd_restructure::{
         configuration_service::inflate_complete_row,
@@ -6340,6 +6350,7 @@ fn existing_file_specialty_nil_form_owners(families: &[(&str, &str, &str)]) {
         plain.remove("ConfigDumpInfo.xml");
         let declarations = families
             .iter()
+            .chain(companions)
             .map(|(_, kind, owner)| format!("<{kind}>{owner}</{kind}>"))
             .collect::<String>();
         plain.insert(
@@ -6349,7 +6360,7 @@ fn existing_file_specialty_nil_form_owners(families: &[(&str, &str, &str)]) {
                 .replace("</ChildObjects>", &(declarations + "</ChildObjects>"))
                 .into_bytes(),
         );
-        for &(folder, _, owner) in families {
+        for &(folder, _, owner) in families.iter().chain(companions) {
             let path = format!("{folder}/{owner}.xml");
             plain.insert(path.clone(), fs::read(public.join(&path)).unwrap());
         }

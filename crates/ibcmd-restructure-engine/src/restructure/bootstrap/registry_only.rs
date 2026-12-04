@@ -390,8 +390,7 @@ pub(super) fn verify(
                     || kind == super::accumulation_registers::KIND
                     || super::business_task::admitted(kind)
                     || kind == super::accounting_registers::KIND
-                    || (kind
-                        == ibcmd_metadata_model::metadata_model::simple::SETTINGS_STORAGE_KIND
+                    || (ibcmd_metadata_model::metadata_model::simple::specialized_form_owner(kind)
                         && element
                             .child("ChildObjects")
                             .is_some_and(|children| children

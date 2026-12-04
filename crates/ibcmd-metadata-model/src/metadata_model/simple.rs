@@ -451,6 +451,13 @@ fn owned_object_uuids(
 const TEMPLATES: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
 const SETTINGS_STORAGE_FORMS: &str = "b8533c0c-2342-4db3-91a2-c2b08cbf6b23";
 pub const SETTINGS_STORAGE_KIND: &str = ibcmd_schema::metadata_storage_facts::SETTINGS_STORAGE_KIND;
+pub const FILTER_CRITERION_KIND: &str = ibcmd_schema::filter_service_cache::KIND;
+const FILTER_CRITERION_FORMS: &str = export::filter_criterion_form_class();
+pub const FILTER_CRITERION_COMMAND_CLASS: &str = export::filter_criterion_command_class();
+
+pub fn specialized_form_owner(kind: &str) -> bool {
+    matches!(kind, SETTINGS_STORAGE_KIND | FILTER_CRITERION_KIND)
+}
 
 /// A specialized owner whose stored order is Templates, Forms, but the
 /// semantic registry order is Forms, Templates (as in the XML writer).
@@ -459,7 +466,7 @@ pub struct SettingsStorageMembers {
     pub templates: Vec<String>,
 }
 
-fn exact_separate_group(group: &Brace, expected: &str) -> Result<Vec<String>> {
+fn exact_owned_group<'a>(group: &'a Brace, expected: &str) -> Result<&'a [Brace]> {
     let [class, count, values @ ..] = group.as_list().context("owned child group envelope")? else {
         bail!("owned child group envelope differs");
     };
@@ -471,6 +478,11 @@ fn exact_separate_group(group: &Brace, expected: &str) -> Result<Vec<String>> {
                 == Some(values.len()),
         "owned child class/count differs"
     );
+    Ok(values)
+}
+
+fn exact_separate_group(group: &Brace, expected: &str) -> Result<Vec<String>> {
+    let values = exact_owned_group(group, expected)?;
     let mut seen = std::collections::BTreeSet::new();
     values
         .iter()
@@ -507,7 +519,10 @@ pub fn settings_storage_owned_members(row: &Brace) -> Result<SettingsStorageMemb
     let templates = exact_separate_group(templates, TEMPLATES)?;
     let identities = exact_separate_group(forms, SETTINGS_STORAGE_FORMS)?;
     ensure!(
-        identities.iter().all(|id| !templates.contains(id)),
+        {
+            let template_ids = templates.iter().collect::<std::collections::BTreeSet<_>>();
+            identities.iter().all(|id| !template_ids.contains(id))
+        },
         "SettingsStorage Form/Template identity aliases"
     );
     Ok(SettingsStorageMembers {
@@ -568,10 +583,101 @@ pub fn settings_storage_form_references_empty(row: &Brace) -> Result<bool> {
         .all(|value| value.as_atom() == Some(NIL_UUID)))
 }
 
+pub struct FilterCriterionMembers {
+    pub forms: ibcmd_restructure::descriptor::OwnedForms,
+    pub command_count: usize,
+}
+
+pub fn filter_criterion_owned_members(row: &Brace) -> Result<FilterCriterionMembers> {
+    let [version, owner, count, forms, commands] = row
+        .as_list()
+        .context("FilterCriterion descriptor envelope")?
+    else {
+        bail!("FilterCriterion descriptor envelope differs");
+    };
+    ensure!(
+        version.as_atom() == Some("1")
+            && owner.as_list().is_some()
+            && count
+                .as_atom()
+                .and_then(|value| value.parse::<usize>().ok())
+                == Some(2),
+        "FilterCriterion collection census differs"
+    );
+    Ok(FilterCriterionMembers {
+        forms: ibcmd_restructure::descriptor::OwnedForms {
+            class: FILTER_CRITERION_FORMS,
+            identities: exact_separate_group(forms, FILTER_CRITERION_FORMS)?,
+        },
+        command_count: exact_owned_group(commands, FILTER_CRITERION_COMMAND_CLASS)?.len(),
+    })
+}
+
+pub fn filter_criterion_without_owned_forms(row: &Brace) -> Result<Brace> {
+    filter_criterion_owned_members(row)?;
+    let mut projected = row.clone();
+    let [_, _, _, forms, _] = projected
+        .as_list_mut()
+        .context("FilterCriterion descriptor envelope")?
+        .as_mut_slice()
+    else {
+        bail!("FilterCriterion descriptor envelope differs");
+    };
+    *forms = collection(FILTER_CRITERION_FORMS, Vec::new());
+    Ok(projected)
+}
+
+pub fn filter_criterion_form_references_empty(row: &Brace) -> Result<bool> {
+    filter_criterion_owned_members(row)?;
+    let [_, owner, ..] = row
+        .as_list()
+        .context("FilterCriterion descriptor envelope")?
+    else {
+        bail!("FilterCriterion descriptor envelope differs");
+    };
+    let [
+        revision,
+        manager_type,
+        manager_value,
+        list_type,
+        list_value,
+        header,
+        content,
+        standard,
+        default,
+        auxiliary,
+        list_presentation,
+        extended,
+        explanation,
+    ] = owner.as_list().context("FilterCriterion owner record")?
+    else {
+        bail!("FilterCriterion owner record differs");
+    };
+    ensure!(
+        revision.as_atom() == Some("14")
+            && [manager_type, manager_value, list_type, list_value, standard]
+                .iter()
+                .all(|value| value.as_atom().is_some())
+            && [header, content, list_presentation, extended, explanation]
+                .iter()
+                .all(|value| value.as_list().is_some()),
+        "FilterCriterion owner record differs"
+    );
+    Ok([default, auxiliary]
+        .into_iter()
+        .all(|value| value.as_atom() == Some(NIL_UUID)))
+}
+
 /// Canonical collection classes already used by the SettingsStorage encoder.
 pub(crate) fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'static str)>> {
-    (kind == "SettingsStorage")
-        .then(|| vec![(SETTINGS_STORAGE_FORMS, "Form"), (TEMPLATES, "Template")])
+    match kind {
+        SETTINGS_STORAGE_KIND => Some(vec![
+            (SETTINGS_STORAGE_FORMS, "Form"),
+            (TEMPLATES, "Template"),
+        ]),
+        FILTER_CRITERION_KIND => Some(vec![(FILTER_CRITERION_FORMS, "Form")]),
+        _ => None,
+    }
 }
 
 /// `{1,{2,{0,<md base>},<Manager ids>,<DefaultLoadForm>,<DefaultSaveForm>,
@@ -612,8 +718,6 @@ fn settings_storage(object: &ObjectXml<'_>, context: &DescriptorContext) -> Resu
 /// <AuxiliaryForm>,<ListPresentation>,<ExtendedListPresentation>,
 /// <Explanation>},2,{00867c40-...,<forms>},{23fa3b84-...,<commands>}}`
 fn filter_criterion(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Brace> {
-    const FORMS: &str = "00867c40-06b1-11d6-a3c7-0050bae0a776";
-    const COMMANDS: &str = "23fa3b84-220a-40e9-8331-e588bed87f7d";
     let properties = object.properties()?;
     let (manager_type, manager_value) = generated_ids(object.element, "Manager")?;
     let (list_type, list_value) = generated_ids(object.element, "List")?;
@@ -655,8 +759,11 @@ fn filter_criterion(object: &ObjectXml<'_>, context: &DescriptorContext) -> Resu
             localized_prop(properties, "Explanation"),
         ],
         Brace::num(2),
-        collection(FORMS, owned_object_uuids(object, "Form", context)?),
-        collection(COMMANDS, commands),
+        collection(
+            FILTER_CRITERION_FORMS,
+            owned_object_uuids(object, "Form", context)?
+        ),
+        collection(FILTER_CRITERION_COMMAND_CLASS, commands),
     ])
 }
 

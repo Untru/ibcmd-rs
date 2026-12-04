@@ -5564,6 +5564,16 @@ mod tests {
         with_refs: bool,
         owners: &[(&str, &str, &str)],
     ) -> BTreeMap<String, Vec<u8>> {
+        reference_form_stage_with_companions(profile, state, with_refs, owners, &[])
+    }
+
+    fn reference_form_stage_with_companions(
+        profile: BootstrapProfile,
+        state: usize,
+        with_refs: bool,
+        owners: &[(&str, &str, &str)],
+        companions: &[(&str, &str, &str)],
+    ) -> BTreeMap<String, Vec<u8>> {
         use ibcmd_metadata_model::metadata_model::root;
         let (runtime, dialect, empty) = match profile {
             BootstrapProfile::Platform83 => ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
@@ -5575,6 +5585,7 @@ mod tests {
         let anchor = PathBuf::from("wide-reference-owned-forms");
         let declarations = owners
             .iter()
+            .chain(companions)
             .map(|(_, kind, owner)| format!("<{kind}>{owner}</{kind}>"))
             .collect::<String>();
         let configuration = fs::read_to_string(scaffold.join("Configuration.xml"))
@@ -5598,6 +5609,13 @@ mod tests {
                 Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
             ),
         ];
+        for &(folder, _, owner) in companions {
+            let path = format!("{folder}/{owner}.xml");
+            files.push((
+                anchor.join(&path),
+                Arc::new(fs::read(public.join(path)).unwrap()),
+            ));
+        }
         let donor = fs::read_to_string(
             public.join("Catalogs/CovObservedOwner/Forms/CovOwnedScalarButtonCheck_true.xml"),
         )
@@ -5719,6 +5737,125 @@ mod tests {
                 &[("SettingsStorages", "SettingsStorage", "CovTemplate")],
             )
         });
+    }
+
+    #[test]
+    fn owned_filter_criterion_managed_forms_bind_initial_and_existing_sql_plans() {
+        exercise_owned_managed_form(|profile, state| {
+            reference_form_stage_with_companions(
+                profile,
+                state,
+                false,
+                &[("FilterCriteria", "FilterCriterion", "CovTemplate")],
+                &[("Documents", "Document", "CovRecorder")],
+            )
+        });
+    }
+
+    #[test]
+    fn owned_filter_criterion_managed_forms_refuse_roles_and_unrelated_owner_groups() {
+        use ibcmd_metadata_model::metadata_model::simple::{
+            filter_criterion_form_references_empty, filter_criterion_owned_members,
+        };
+        use ibcmd_restructure::{
+            brace::{Brace, parse_row_strict, serialize_row},
+            service_cache::rows::SYNONYMS,
+        };
+        use ibcmd_restructure_engine::restructure::bootstrap::{
+            ExistingOwnedFormsInput, project_existing_owned_forms,
+        };
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let build = |state| {
+                reference_form_stage_with_companions(
+                    profile,
+                    state,
+                    false,
+                    &[("FilterCriteria", "FilterCriterion", "CovTemplate")],
+                    &[("Documents", "Document", "CovRecorder")],
+                )
+            };
+            let before = build(1);
+            let after = build(2);
+            let source = first_packed(profile, before.clone());
+            let get = |name| {
+                logical_stored_row("Params", &source.params, name)
+                    .unwrap()
+                    .unwrap()
+            };
+            let registry = get(REGISTRY);
+            let help = get(HELP_PROPS);
+            let synonyms = get(SYNONYMS);
+            let root = parse_root_plain(&inflate_complete_row(&after["root"]).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let facts = crate::metadata_model::root::export::configuration_service_facts(
+                &parse_row_strict(&inflate_complete_row(&after[&root]).unwrap()).unwrap(),
+            )
+            .unwrap();
+            let owner = &facts
+                .children
+                .iter()
+                .find(|(kind, _)| kind == "FilterCriterion")
+                .unwrap()
+                .1[0];
+            let tree = parse_row_strict(&inflate_complete_row(&after[owner]).unwrap()).unwrap();
+            let form = filter_criterion_owned_members(&tree)
+                .unwrap()
+                .forms
+                .identities[0]
+                .clone();
+            let project = |changed: &BTreeMap<String, Vec<u8>>| {
+                project_existing_owned_forms(&ExistingOwnedFormsInput {
+                    before: &before,
+                    effective: changed,
+                    registry: &registry,
+                    help_props: &help,
+                    synonyms: &synonyms,
+                    profile,
+                })
+            };
+            assert!(project(&after).is_ok());
+            let mut nonnil = tree.clone();
+            let [_, record, ..] = nonnil.as_list_mut().unwrap().as_mut_slice() else {
+                panic!("owner")
+            };
+            let [_, _, _, _, _, _, _, _, default, ..] =
+                record.as_list_mut().unwrap().as_mut_slice()
+            else {
+                panic!("reference")
+            };
+            *default = Brace::atom(form);
+            assert!(!filter_criterion_form_references_empty(&nonnil).unwrap());
+            let mut changed = after.clone();
+            changed.insert(owner.clone(), deflate(&serialize_row(&nonnil)).unwrap());
+            assert!(project(&changed).is_err());
+            let mut bad_groups = tree.clone();
+            let [_, _, _, forms, commands] = bad_groups.as_list_mut().unwrap().as_mut_slice()
+            else {
+                panic!("groups")
+            };
+            std::mem::swap(forms, commands);
+            assert!(filter_criterion_owned_members(&bad_groups).is_err());
+            let mut changed = after.clone();
+            changed.insert(owner.clone(), deflate(&serialize_row(&bad_groups)).unwrap());
+            assert!(project(&changed).is_err());
+            let mut flags = tree.clone();
+            let [_, record, ..] = flags.as_list_mut().unwrap().as_mut_slice() else {
+                panic!("owner")
+            };
+            let [_, _, _, _, _, _, _, standard, ..] = record.as_list_mut().unwrap().as_mut_slice()
+            else {
+                panic!("flags")
+            };
+            *standard = Brace::num(if standard.as_atom() == Some("1") {
+                0
+            } else {
+                1
+            });
+            let mut changed = after.clone();
+            changed.insert(owner.clone(), deflate(&serialize_row(&flags)).unwrap());
+            assert!(project(&changed).is_err());
+        }
     }
 
     #[test]

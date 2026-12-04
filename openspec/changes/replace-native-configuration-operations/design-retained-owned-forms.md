@@ -120,3 +120,14 @@ bound unreferenced managed Form add/body/descriptor/remove/inverse
 controls on both profiles. Load/save Form role assignments require their
 own measured service-cache vocabulary; do not assign an unrelated role
 code merely because a source reference can be resolved.
+
+### Specialized FilterCriterion owner
+
+The FilterCriterion descriptor declares its Form and inline Command
+collections in a separate two-group envelope. Validate both groups,
+including the inline command identity census and exact order, and preserve
+the complete owner outside its Form collection. Initial FilterCriterion
+type/pattern/content caches, virtual allocation and retained physical
+relations are unaffected by unreferenced Form lifecycle. Its DefaultForm
+and AuxiliaryForm role wire values must be established independently;
+the initial filter service's existing nil-reference contract remains.

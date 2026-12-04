@@ -16,8 +16,11 @@ use ibcmd_metadata_model::metadata_model::{
         UnsignedConfigurationFooter, configuration_descriptor_footer, unsigned_configuration_footer,
     },
     simple::{
-        SETTINGS_STORAGE_KIND, settings_storage_form_references_empty,
+        FILTER_CRITERION_COMMAND_CLASS, FILTER_CRITERION_KIND, SETTINGS_STORAGE_KIND,
+        filter_criterion_form_references_empty, filter_criterion_owned_members,
+        filter_criterion_without_owned_forms, settings_storage_form_references_empty,
         settings_storage_owned_members, settings_storage_without_owned_forms,
+        specialized_form_owner,
     },
     xml::MetadataXml,
 };
@@ -117,7 +120,8 @@ impl ExistingOwnedFormsProjection {
 /// Typed owner layouts. The collection class is always derived from the
 /// actual schema and raw parent, not the display family name of a Form.
 pub fn owned_form_owner_supported(kind: &str) -> bool {
-    matches!(kind, JOURNAL | SETTINGS_STORAGE_KIND)
+    kind == JOURNAL
+        || specialized_form_owner(kind)
         || layout(kind).is_some_and(|schema| {
             schema
                 .collections
@@ -128,10 +132,8 @@ pub fn owned_form_owner_supported(kind: &str) -> bool {
 
 pub(super) fn form_reference_roles_supported(kind: &str) -> bool {
     owned_form_owner_supported(kind)
-        && !matches!(
-            kind,
-            BUSINESS_PROCESS | TASK | JOURNAL | SETTINGS_STORAGE_KIND
-        )
+        && !matches!(kind, BUSINESS_PROCESS | TASK | JOURNAL)
+        && !specialized_form_owner(kind)
 }
 
 /// Exact declaring parent collection of the supported owner families; the
@@ -141,6 +143,8 @@ pub fn owned_form_members(kind: &str, row: &Brace) -> Result<OwnedForms> {
         journal_owned_forms(row)
     } else if kind == SETTINGS_STORAGE_KIND {
         Ok(settings_storage_owned_members(row)?.forms)
+    } else if kind == FILTER_CRITERION_KIND {
+        Ok(filter_criterion_owned_members(row)?.forms)
     } else {
         owned_forms(kind, row)
     }
@@ -193,6 +197,19 @@ fn owner_delta(kind: &str, before: &Brace, after: &Brace) -> Result<()> {
             settings_storage_without_owned_forms(before)?
                 == settings_storage_without_owned_forms(after)?,
             "owned SettingsStorage Form transition changes an unrelated owner property or collection"
+        );
+        return Ok(());
+    }
+    if kind == FILTER_CRITERION_KIND {
+        ensure!(
+            filter_criterion_form_references_empty(before)?
+                && filter_criterion_form_references_empty(after)?,
+            "unmeasured FilterCriterion Form roles"
+        );
+        ensure!(
+            filter_criterion_without_owned_forms(before)?
+                == filter_criterion_without_owned_forms(after)?,
+            "owned FilterCriterion Form transition changes an unrelated owner property or collection"
         );
         return Ok(());
     }
@@ -365,6 +382,34 @@ fn parent_members(
     tree: &Brace,
     forms: &OwnedForms,
 ) -> Result<Vec<RootMember>> {
+    if kind == FILTER_CRITERION_KIND {
+        let names = object_names(kind, tree)?;
+        let declared = filter_criterion_owned_members(tree)?;
+        let prefix = format!("{}.Command.", names.full_name);
+        ensure!(
+            names.uuid == owner
+                && declared.forms.class == forms.class
+                && declared.forms.identities == forms.identities
+                && declares_direct_filter_commands(
+                    &names.children,
+                    &prefix,
+                    declared.command_count
+                ),
+            "FilterCriterion direct member census differs"
+        );
+        return Ok(forms
+            .identities
+            .iter()
+            .map(|uuid| RootMember {
+                uuid: uuid.clone(),
+                class: forms.class.to_owned(),
+            })
+            .chain(names.children.into_iter().map(|(_, uuid)| RootMember {
+                uuid,
+                class: FILTER_CRITERION_COMMAND_CLASS.to_owned(),
+            }))
+            .collect());
+    }
     if kind == SETTINGS_STORAGE_KIND {
         ensure!(
             object_names(kind, tree)?.uuid == owner,
@@ -420,6 +465,20 @@ fn parent_members(
         class: forms.class.to_owned(),
     }));
     Ok(members)
+}
+
+fn declares_direct_filter_commands(names: &[(String, String)], prefix: &str, count: usize) -> bool {
+    names.len() == count
+        && names.iter().all(|(name, _)| {
+            name.strip_prefix(prefix)
+                .is_some_and(|short| !short.is_empty() && !short.contains('.'))
+        })
+        && names
+            .iter()
+            .map(|(_, id)| id)
+            .collect::<BTreeSet<_>>()
+            .len()
+            == count
 }
 
 /// Reserved Task IDs are not carried by XML. Prove their complete closed
@@ -776,8 +835,7 @@ pub fn project_existing_owned_forms(
                     ))
                 })
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            let (old_roles, new_roles) = if matches!(kind.as_str(), JOURNAL | SETTINGS_STORAGE_KIND)
-            {
+            let (old_roles, new_roles) = if kind == JOURNAL || specialized_form_owner(kind) {
                 (BTreeMap::new(), BTreeMap::new())
             } else {
                 let old_facts = ObjectFacts::parse(kind, &old_tree)?;

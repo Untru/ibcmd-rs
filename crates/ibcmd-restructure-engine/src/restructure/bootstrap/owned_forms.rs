@@ -52,6 +52,8 @@ impl InitialOwnedForms {
         let collection = super::existing_owned_forms::owned_form_members(kind, tree)?;
         if kind == ibcmd_metadata_model::metadata_model::simple::SETTINGS_STORAGE_KIND {
             ensure!(ibcmd_metadata_model::metadata_model::simple::settings_storage_form_references_empty(tree)?, "unmeasured SettingsStorage Form roles");
+        } else if kind == ibcmd_metadata_model::metadata_model::simple::FILTER_CRITERION_KIND {
+            ensure!(ibcmd_metadata_model::metadata_model::simple::filter_criterion_form_references_empty(tree)?, "unmeasured FilterCriterion Form roles");
         } else if !collection.identities.is_empty()
             && !super::existing_owned_forms::form_reference_roles_supported(kind)
         {

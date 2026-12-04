@@ -496,6 +496,14 @@ const SETTINGS_STORAGE_FORMS: &str = "b8533c0c-2342-4db3-91a2-c2b08cbf6b23";
 const FILTER_CRITERION_FORMS: &str = "00867c40-06b1-11d6-a3c7-0050bae0a776";
 const FILTER_CRITERION_COMMANDS: &str = "23fa3b84-220a-40e9-8331-e588bed87f7d";
 
+pub(super) const fn filter_criterion_form_class() -> &'static str {
+    FILTER_CRITERION_FORMS
+}
+
+pub(super) const fn filter_criterion_command_class() -> &'static str {
+    FILTER_CRITERION_COMMANDS
+}
+
 /// The items of the row's collection `class` (after `{1,<payload>,<n>,...}`).
 fn collection<'a>(root: &'a [Brace], class: &str) -> Result<&'a [Brace]> {
     let count = number(item(root, 2)?)? as usize;

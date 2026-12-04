@@ -887,7 +887,7 @@ pub fn plan_with_clock(
                 synonyms: escaped_synonyms(header.synonym),
                 flags,
             });
-            if kind == ibcmd_metadata_model::metadata_model::simple::SETTINGS_STORAGE_KIND {
+            if ibcmd_metadata_model::metadata_model::simple::specialized_form_owner(&kind) {
                 records.extend(owned.records_for_parent(&object, &mut classes)?);
             }
         }
