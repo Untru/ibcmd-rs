@@ -277,6 +277,10 @@ and `verify-change` / `review-change` to each integrated increment.
   MSSQL 8.5.1 assigned-user control then confirmed ordinary runtime user
   provisioning and complete preservation on a descriptive-apply refusal;
   the isolated descriptor route now has a passing two-profile regression.
+  Explicit equal-default Rights now compile and publish on all three
+  backends and both profiles; the same sealed build independently verifies
+  actual allowed/denied Read/View outcomes in four authenticated File
+  controls and all four no-user SQL initial cycles, with cleanup.
   Actual successful assigned-user SQL and structural/rights
   lifecycle, independent same-stage reference and complete family
   matrix remain open.

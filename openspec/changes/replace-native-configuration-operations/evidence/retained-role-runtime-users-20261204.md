@@ -275,3 +275,49 @@ also passed (1 test, no failures). The fresh sealed runtime permission matrix is
 still required to prove the initially revoked case's actual application
 behavior; passing a compiler test is not a runtime or assigned-user
 transition acceptance claim.
+
+### Sealed positive initial Rights controls, all three backends
+
+Fresh own executable `85693825438881e816df18f7195819c69b8eb357`
+(`dirty: false`, SHA256
+`5953153e21d1228d59d77038af5ef5e72b7a15241d10a2a1af12dfd1e470ceba`).
+Both previously refused initial revoked sources now import, apply and
+export exactly the independently predicted canonical source (the single
+default-false Catalog block is omitted; every unrelated file is exact).
+The initially granted sources also remain exact. Four fresh File controls
+then use the normal application API and an authenticated ordinary reader
+session with the distinct synthetic test role, confirmed by role
+membership and the documented access-rights function:
+
+| Exact File runtime | Initial granted Read/View | Initial revoked Read/View | Exact source |
+| --- | --- | --- | --- |
+| 8.3.27.2214 | allowed | denied | 2/2 |
+| 8.5.1.1529 | allowed | denied | 2/2 |
+
+Each permission result comes from the actual Enterprise runtime, not an
+inferred metadata value. Only own candidate performs source/configuration
+operations. Four disposition checks and four permission observations pass.
+All four disposable File databases and temporary sources were removed,
+including the synthetic account data; the immutable seed hashes were
+unchanged. No account secret is in the receipt. Run
+`own-role-runtime-permissions-dbf70b0367ca4174ba3ebbc38877f2a5`, manifest
+SHA256 `99f7b1bea6526a2d7b54828780dfd03a44b0d0e908cddf34e4377aa70d136998`.
+
+The independent `tools/own-initial-role-default-rights-sql.py` runs the
+same explicit-default source on both SQL backends and both exact profiles.
+All four initial create/import/apply/export/repeat cases pass the exact
+canonical Rights and unrelated source comparison, ten ConfigDumpInfo
+identities and the complete unchanged database on no-stage repeat. All
+four security relation counts are zero: no synthetic SQL user is
+provisioned, no application registration or platform operation occurs.
+All SQL targets are dropped with verified absence. Run
+`own-initial-role-default-rights-sql-1396dfb7645345e6957a292acad3ef8f`,
+manifest SHA256 `d3bcd342cfb92b530420739a0d74860ec2599a3e5c107bcf1f22a6a90b7e2f38`.
+
+Combined final scratch cleanup: four File and four SQL cases,
+62,638,714 bytes of inventoried scratch; build cleanup 21.9 GiB debug and
+3.7 GiB iter, retaining only the 79,066,112-byte sealed candidate and
+compact evidence. This independently proves the source writer and initial
+runtime behavior without users at publication time. It does not yet
+prove a retained assigned-user Rights update or role membership/default
+changes; the separate security transition and its acceptance stay open.
