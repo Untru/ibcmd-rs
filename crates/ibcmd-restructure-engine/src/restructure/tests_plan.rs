@@ -25,6 +25,25 @@ fn lf(text: &str) -> String {
 }
 
 #[test]
+fn a_present_names_tables_cache_must_be_readable() {
+    let baseline = inputs(OLD_ROW, NEW_ROW);
+    assert!(plan(&baseline, &options()).is_ok());
+
+    let name = super::caches::plan::rows::NAMES_TABLES;
+    for (row, error) in [
+        (vec![0x07], "inflate the stored NamesTables cache"),
+        (
+            deflate(b"{0}").unwrap(),
+            "parse the stored NamesTables cache",
+        ),
+    ] {
+        let mut inputs = inputs(OLD_ROW, NEW_ROW);
+        inputs.cache_rows.push((name.to_owned(), row));
+        assert!(error_of(&inputs).contains(error));
+    }
+}
+
+#[test]
 fn the_fixtures_are_where_the_tests_expect_them() {
     assert!(
         std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))

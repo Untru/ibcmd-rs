@@ -233,21 +233,40 @@ pub(super) fn build(
         .collect::<Vec<_>>();
     let compiled = map_heaviest_first(root, &paths, |path| compile_descriptor_row(&context, path))?;
     for ((id, relative), compiled) in plan.changed.iter().zip(compiled) {
+        let patch_roster = plan.roster_change.as_ref() == Some(id);
         // A descriptor the compiler cannot write stays as it is: the guard
-        // compares the state with the tree either way.
-        let Ok((compiled_id, kind, mut plain)) = compiled else {
-            continue;
+        // compares the state with the tree. A roster patch must be explicit.
+        let (compiled_id, kind, mut plain) = match compiled {
+            Ok(descriptor) => descriptor,
+            Err(error) if patch_roster => {
+                return Err(error).with_context(|| {
+                    format!("cannot compile the Configuration child roster at {relative}")
+                });
+            }
+            Err(_) => continue,
         };
         if compiled_id != *id {
+            if patch_roster {
+                bail!("the compiled Configuration child roster at {relative} has a different ID");
+            }
             continue;
         }
         let staged = patched(id);
+        if patch_roster && staged.is_none() {
+            bail!("no prepared Configuration descriptor for the child roster at {relative}");
+        }
         let current = match &staged {
             Some(blob) => Some(blob.clone()),
             None => super::fetch_config_blob(sql, tree.database, id).ok(),
         };
-        let Some(current_plain) = current.and_then(|blob| inflate_raw(&blob).ok()) else {
-            continue;
+        let current_plain = match current.map(|blob| inflate_raw(&blob)) {
+            Some(Ok(plain)) => plain,
+            Some(Err(error)) if patch_roster => {
+                return Err(error).with_context(|| {
+                    format!("cannot read stored Configuration for child roster at {relative}")
+                });
+            }
+            _ => continue,
         };
         if kind == "Constant" {
             // The always-used flag is stored, not exported: keep the target's.
@@ -255,11 +274,10 @@ pub(super) fn build(
                 plain = grafted;
             }
         }
-        if plan.roster_change.as_ref() == Some(id)
-            && staged.is_some()
-            && let Ok(grafted) = replace_child_roster(&current_plain, &plain)
-        {
-            plain = grafted;
+        if patch_roster {
+            plain = replace_child_roster(&current_plain, &plain).with_context(|| {
+                format!("cannot update stored Configuration child roster at {relative}")
+            })?;
         }
         if plain == current_plain {
             continue;
@@ -837,6 +855,33 @@ mod tests {
         assert!(!is_buildable(&anyhow!(
             "failed to resolve ExchangePlanContent Catalog.Old"
         )));
+    }
+
+    #[test]
+    fn a_rejected_roster_patch_does_not_replace_the_configuration() -> Result<()> {
+        let root = fixture();
+        let id = "1994fb56-f288-4fd9-9e7b-a58bc0c84bb2".to_owned();
+        let plan = Plan {
+            changed: vec![(id.clone(), "Configuration.xml".to_owned())],
+            roster_change: Some(id),
+            ..Plan::default()
+        };
+        let existing = deflate_raw(b"{0}")?;
+        let tree = Tree {
+            root: &root,
+            version: Some("2.20"),
+            database: "unused",
+        };
+        let sql = SqlExec::detached("the roster patch must use the prepared row");
+        let Err(error) = build(&tree, &sql, &plan, &[], &|_| Some(existing.clone())) else {
+            anyhow::bail!("a rejected roster patch was accepted")
+        };
+        assert!(format!("{error:#}").contains("cannot update stored Configuration child roster"));
+        let Err(error) = build(&tree, &sql, &plan, &[], &|_| None) else {
+            anyhow::bail!("a roster patch with no prepared descriptor was accepted")
+        };
+        assert!(format!("{error:#}").contains("no prepared Configuration descriptor"));
+        Ok(())
     }
 
     #[test]

@@ -247,7 +247,7 @@ pub fn top_level_objects(row: &Brace) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-/// Updates the roster of a stored 8.3 Configuration descriptor while keeping
+/// Updates the roster of a supported stored Configuration descriptor while keeping
 /// its properties, contained identities and CF footer. Use only after the
 /// tree comparison proves that the roster is the entire change.
 pub fn replace_child_roster(stored: &[u8], compiled: &[u8]) -> Result<Vec<u8>> {
@@ -255,13 +255,11 @@ pub fn replace_child_roster(stored: &[u8], compiled: &[u8]) -> Result<Vec<u8>> {
     let desired_row = parse_row(compiled)?;
     let current = read_row(&row)?;
     let desired = read_row(&desired_row)?;
-    if current.shape != ConfigurationShape::V68
-        || desired.shape > ConfigurationShape::V68
-        || current.uuid != desired.uuid
+    if current.uuid != desired.uuid
         || current.contained != desired.contained
         || serialize_row(&row) != stored
     {
-        bail!("Configuration roster replacement requires a matching stored 8.3 descriptor");
+        bail!("Configuration roster replacement requires a matching stored descriptor");
     }
     let mut objects = desired.objects.into_iter().collect::<BTreeMap<_, _>>();
     let [_, _, _, sections @ .., _] = row.as_list_mut().unwrap().as_mut_slice() else {
@@ -1022,7 +1020,7 @@ mod tests {
     use super::super::super::objects::parts::compatibility;
     use super::super::super::{DescriptorContext, compile_descriptor};
     use super::super::{FUNCTIONALITIES, SECTIONS};
-    use super::{replace_child_roster, top_level_objects};
+    use super::{ConfigurationShape, replace_child_roster, stored_shape, top_level_objects};
 
     const NAMESPACES: &str = r#"xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#;
 
@@ -1226,5 +1224,43 @@ mod tests {
         let expected = staged.replace(&format!(",1,{language_uuid}}}"), ",0}");
         assert_ne!(expected, staged);
         assert_eq!(grafted, expected.as_bytes());
+    }
+
+    #[test]
+    fn a_roster_edit_preserves_the_properties_and_footer_of_other_stored_shapes() {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase");
+        for (dir, dialect, shape) in [
+            ("empty-xml-8.3.27", "2.20", ConfigurationShape::V67),
+            ("empty-xml-8.5.1", "2.21", ConfigurationShape::V76),
+        ] {
+            let root = fixtures.join(dir);
+            let path = root.join("Configuration.xml");
+            let context = DescriptorContext::new(&root, dialect).unwrap();
+            let xml = fs::read_to_string(&path).unwrap();
+            let xml = if shape == ConfigurationShape::V67 {
+                xml.replace("Version8_3_27", "Version8_3_24")
+            } else {
+                xml
+            };
+            let without_language = xml.replace("<Language>Русский</Language>", "");
+            assert_ne!(without_language, xml);
+            let compile = |xml: &str| {
+                let bytes =
+                    compile_descriptor("Configuration", &path, xml.as_bytes(), &context).unwrap();
+                assert_eq!(stored_shape(&parse_row(&bytes).unwrap()).unwrap(), shape);
+                bytes
+            };
+            let with_cf_footer = |bytes| {
+                let text = String::from_utf8(bytes).unwrap();
+                let text_with_footer = text.replace("{0,\"\",\"\"}", "{1,\"\",\"\"},\r\n{42}");
+                assert_ne!(text_with_footer, text);
+                text_with_footer.into_bytes()
+            };
+            let original = with_cf_footer(compile(&xml));
+            let compiled = compile(&without_language);
+            let grafted = replace_child_roster(&original, &compiled).unwrap();
+            assert_eq!(grafted, with_cf_footer(compiled), "{shape:?}");
+        }
     }
 }

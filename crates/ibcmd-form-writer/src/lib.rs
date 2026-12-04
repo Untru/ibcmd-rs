@@ -3103,10 +3103,10 @@ fn format_native_table_record(
 /// Keys 25 and 26 are constants that only 829 of 2 207 object forms carry,
 /// and no property says which. They are omitted, which is what the majority
 /// of the corpus does and what the export reads back either way.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct RootPatchDefaults {
     empty_group_list: bool,
-    catalog_storage_defaults: bool,
+    catalog_storage_values: [Option<String>; CATALOG_STORAGE_DEFAULTS.len()],
 }
 
 impl RootPatchDefaults {
@@ -3140,16 +3140,15 @@ impl RootPatchDefaults {
         }
         Some(Self {
             empty_group_list: values.get(group.property_bag_key()) == Some(&EMPTY_GROUP_LIST),
-            catalog_storage_defaults: CATALOG_STORAGE_DEFAULTS
-                .iter()
-                .all(|(key, value)| values.get(key) == Some(value)),
+            catalog_storage_values: CATALOG_STORAGE_DEFAULTS
+                .map(|(key, _)| values.get(key).map(|value| (*value).to_owned())),
         })
     }
 }
 
 const EMPTY_GROUP_LIST: &str = "{\"N\",0}";
-const CATALOG_STORAGE_DEFAULTS: &[(&str, &str)] =
-    &[("24", "{\"B\",0}"), ("25", "{\"U\"}"), ("26", "{\"B\",1}")];
+const CATALOG_STORAGE_DEFAULTS: [(&str, &str); 3] =
+    [("24", "{\"B\",0}"), ("25", "{\"U\"}"), ("26", "{\"B\",1}")];
 
 fn native_root_property_bag(
     properties: &FormXmlBodyProperties,
@@ -3249,13 +3248,18 @@ fn native_root_property_bag(
                     format!("{{\"#\",{FORM_USE_FOR_FOLDERS_AND_ITEMS_UUID},{code}}}"),
                 ));
             }
-            if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT
-                || defaults.catalog_storage_defaults
-            {
+            if main_attribute_class == CHARACTERISTIC_TYPE_OBJECT {
                 bag.extend(
                     CATALOG_STORAGE_DEFAULTS
-                        .iter()
-                        .map(|(key, value)| (*key, (*value).to_owned())),
+                        .into_iter()
+                        .map(|(key, value)| (key, value.to_owned())),
+                );
+            } else {
+                bag.extend(
+                    CATALOG_STORAGE_DEFAULTS
+                        .into_iter()
+                        .zip(defaults.catalog_storage_values)
+                        .filter_map(|((key, _), value)| value.map(|value| (key, value))),
                 );
             }
         }
@@ -25252,21 +25256,32 @@ mod tests {
             "{FORM_XML_HEAD}<UseForFoldersAndItems>Items</UseForFoldersAndItems><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
         );
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
-        let base = super::format_native_form_body(
-            None,
-            &properties,
-            "",
-            None,
-            None,
-            RootPatchDefaults {
-                catalog_storage_defaults: true,
-                ..Default::default()
-            },
-        )?;
-        let base = super::deflate_raw(base.as_bytes())?;
-        let defaults = RootPatchDefaults::from_base(&base).unwrap();
-        assert!(defaults.catalog_storage_defaults);
-        assert!(!defaults.empty_group_list);
+        let all_defaults = super::CATALOG_STORAGE_DEFAULTS.map(|(_, value)| Some(value.to_owned()));
+        let only_auto_fill = [Some("{\"B\",1}".to_owned()), None, None];
+        for expected in [all_defaults, only_auto_fill] {
+            let base = super::format_native_form_body(
+                None,
+                &properties,
+                "",
+                None,
+                None,
+                RootPatchDefaults {
+                    catalog_storage_values: expected.clone(),
+                    ..Default::default()
+                },
+            )?;
+            let base = super::deflate_raw(base.as_bytes())?;
+            let packed = super::pack_native_form_body_blob_for_patch(
+                xml.as_bytes(),
+                None,
+                None,
+                None,
+                Some(&base),
+            )?;
+            let defaults = RootPatchDefaults::from_base(&packed.blob).unwrap();
+            assert_eq!(defaults.catalog_storage_values, expected);
+            assert!(!defaults.empty_group_list);
+        }
         Ok(())
     }
 
