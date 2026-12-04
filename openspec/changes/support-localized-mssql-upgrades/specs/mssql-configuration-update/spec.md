@@ -1,5 +1,21 @@
 ## ADDED Requirements
 
+### Requirement: Verify the installed source against the deployment bundle
+
+The deployment verification SHALL export the active main configuration and each updated extension from the database using ibcmd-rs. It SHALL compare the complete trees with the exact deployment inputs, retaining the raw differences for review. It SHALL also compare the extension registry before and after the deployment and check the active roots of extensions outside the bundle.
+
+#### Scenario: The export contains an unexpected source object or asset
+
+- **GIVEN** a completed deployment on a disposable copy
+- **WHEN** the active export contains an unexpected, missing or changed file, an incomplete export, or an unexpected registry change
+- **THEN** the copy fails verification and the target deployment cannot use that verification as evidence.
+
+#### Scenario: The observed differences are generated metadata or verified representation differences
+
+- **GIVEN** a complete active export and a frozen deployment bundle
+- **WHEN** the trees differ only in generated export metadata or in individually verified representations of the same content
+- **THEN** the verification records those differences and confirms the source match.
+
 ### Requirement: Admit the verified EDT extension root layout
 
 Extension import SHALL compare the native and EDT positions of an unchanged scalar ObjectBelonging as equivalent at the extension root. It SHALL preserve the meaning of every property and the order and membership of the root's child objects during round-trip verification.

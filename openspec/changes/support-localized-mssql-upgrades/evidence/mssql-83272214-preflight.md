@@ -71,3 +71,9 @@ The existing register that gains four resources contains rows on the restored co
 - The observed additions to the main configuration still require storage layout, data and cache proofs. Do not activate a staged image on the strength of a presentation-only comparison.
 - A full upgrade still needs to compile the replacement trees and verify their round trip. Keep rejecting a complete load when any record or source change is unresolved.
 - The localized source must still be generated and compared in full. Matching the dictionary inputs is only one prerequisite.
+
+## Active export verification control
+
+The post-deployment verification compares an active export with the frozen input bundle in independent directories. Clean-room controls detect a changed body, a missing body and an extra body. They also verify that reviewing one exact pair of content hashes cannot waive another file or a subsequent change. A comparison of the pre-update extension with the candidate source produced all three kinds of difference. The control excludes only the root export manifest and the generated dump inventory from the source difference result.
+
+A strict baseline export of the existing main configuration on the restored copy emitted every descriptor in its full root inventory. The separate source-asset completeness check rejected the export with an incomplete candidate set. Several late-decoded categories, including role rights and command interfaces, have an emitted source path in the per-row manifest despite an earlier discovery failure. Some diagnostics still have no emitted file. The audit must reconcile verified records through their own row and typed owner path while retaining refusals for unresolved rows. This baseline remains a failed completeness check.
