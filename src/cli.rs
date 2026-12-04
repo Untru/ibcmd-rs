@@ -1779,7 +1779,7 @@ pub struct MssqlExtensionListArgs {
 
 #[derive(Debug, Args)]
 pub struct MssqlExtensionFirstInstallCheckArgs {
-    /// An exact bundled platform profile. Live SQL layouts require explicit native admission.
+    /// An exact bundled platform profile with evidence for read-only SQL checks.
     #[arg(long)]
     pub platform_profile: String,
     /// Inspect this standalone extension package (optionally verify its source).

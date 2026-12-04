@@ -22,7 +22,8 @@ use crate::cli::{
 use crate::extension::first_install_package::{FirstInstallPackage, compile_source};
 use crate::mssql_extensions::{MssqlExtensionPurpose, list_extensions};
 use crate::mssql_platform_profile::{
-    MssqlNativePlatformProfile, MssqlNativeProfileVerificationOptions, verify_mssql_native_profile,
+    MssqlNativePlatformProfile, MssqlNativeProfileVerificationOptions,
+    observe_mssql_bundled_profile_read_only,
 };
 
 #[derive(Debug, Serialize)]
@@ -129,11 +130,9 @@ pub fn check(args: &MssqlExtensionFirstInstallCheckArgs) -> Result<FirstInstallC
         .database
         .as_deref()
         .map(|database| {
-            let profile =
-                native_profile.context("live exact SQL profile is not admitted for this build")?;
             observe_registry(
                 args,
-                profile,
+                &profile_id,
                 database,
                 package.configuration_id(),
                 name.as_deref(),
@@ -161,13 +160,13 @@ pub fn check(args: &MssqlExtensionFirstInstallCheckArgs) -> Result<FirstInstallC
 
 fn observe_registry(
     args: &MssqlExtensionFirstInstallCheckArgs,
-    native_profile: MssqlNativePlatformProfile,
+    profile_id: &ProfileId,
     database: &str,
     configuration_id: Uuid,
     name: Option<&str>,
 ) -> Result<LiveRegistryObservation> {
-    let profile = verify_mssql_native_profile(
-        native_profile,
+    let profile = observe_mssql_bundled_profile_read_only(
+        profile_id,
         MssqlNativeProfileVerificationOptions {
             sqlcmd: args.sqlcmd.as_deref(),
             rac: &args.rac,

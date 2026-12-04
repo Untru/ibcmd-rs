@@ -11,7 +11,7 @@ use std::process::Command;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use ibcmd_core::artifact::ProfileId;
-use ibcmd_core::profile::{CapabilityId, CapabilityState, EffectiveProfile};
+use ibcmd_core::profile::{CapabilityId, CapabilityState, EffectiveProfile, ProfileSourceKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -261,6 +261,44 @@ pub fn verify_mssql_native_profile(
     options: MssqlNativeProfileVerificationOptions<'_>,
 ) -> Result<MssqlNativeProfileVerification> {
     verify_direct_mssql_native_profile(claimed, options)
+}
+
+/// An independent read-only RAS/SQL fingerprint observation. This is distinct
+/// from the native writer's verification type and conveys no write capability
+/// or proof that the logical RAS registration maps to the physical database.
+#[derive(Debug, Clone)]
+pub struct MssqlReadOnlyProfileObservation {
+    pub verified_platform_profile: String,
+    pub storage_schema_sha256: String,
+    pub ib_version: i32,
+    pub platform_version_req: i32,
+    pub identity_source: &'static str,
+    pub physical_database_binding_verified: bool,
+}
+
+/// Read exact bundled SQL profile evidence, including builds not admitted to
+/// the closed writer enum. This does not resolve or grant any write capability.
+pub fn observe_mssql_bundled_profile_read_only(
+    claimed: &ProfileId,
+    options: MssqlNativeProfileVerificationOptions<'_>,
+) -> Result<MssqlReadOnlyProfileObservation> {
+    let registry = ibcmd_compiler_families::profile_registry::load_bundled_profile_registry()?;
+    let profile = registry
+        .get(claimed)
+        .context("unknown bundled platform profile")?;
+    let agent_build = read_rac_agent_build(options.rac, options.ras_endpoint)?;
+    let binding = verify_ras_infobase_summary(
+        options.rac,
+        options.ras_endpoint,
+        options.cluster_id,
+        options.infobase_id,
+    )?;
+    observe_bundled_probe(
+        profile,
+        &agent_build,
+        parse_probe(&run_probe(&options)?)?,
+        binding,
+    )
 }
 
 /// Internal credentials created by the owned creator. This is neither a
@@ -1073,6 +1111,13 @@ fn check_probe_against_profile(
     claimed: MssqlNativePlatformProfile,
     probe: &NativeStorageProbe,
 ) -> Result<String> {
+    check_probe_against_declared_profile(&claimed.effective_profile()?, probe)
+}
+
+fn check_probe_against_declared_profile(
+    profile: &EffectiveProfile,
+    probe: &NativeStorageProbe,
+) -> Result<String> {
     let required_tables = [
         "Config",
         "ConfigCAS",
@@ -1114,10 +1159,56 @@ fn check_probe_against_profile(
     }
     let observed_fingerprint = format!("{:x}", digest.finalize());
     let observed_ib_version = format!("{}|{}", probe.ib_version, probe.platform_version_req);
-    let profile = claimed.effective_profile()?;
-    require_declared_fingerprint(&profile, FINGERPRINT_IB_VERSION, &observed_ib_version)?;
-    require_declared_fingerprint(&profile, FINGERPRINT_CONFIG_SCHEMA, &observed_fingerprint)?;
+    require_declared_fingerprint(profile, FINGERPRINT_IB_VERSION, &observed_ib_version)?;
+    require_declared_fingerprint(profile, FINGERPRINT_CONFIG_SCHEMA, &observed_fingerprint)?;
     Ok(observed_fingerprint)
+}
+
+fn observe_bundled_probe(
+    profile: &EffectiveProfile,
+    agent_build: &str,
+    probe: NativeStorageProbe,
+    binding: RasDatabaseBinding,
+) -> Result<MssqlReadOnlyProfileObservation> {
+    if !matches!(binding.evidence, RasIdentityEvidence::ClusterSummary) {
+        bail!("read-only observation requires the independent logical registration summary");
+    }
+    let build = profile
+        .platform_build
+        .as_ref()
+        .filter(|declared| {
+            declared.declared_by == profile.id
+                && declared.value.as_version().components().len() == 4
+        })
+        .context("read-only observation requires an exact bundled build declaration")?;
+    if profile.source_chain.is_empty()
+        || profile
+            .source_chain
+            .iter()
+            .any(|entry| entry.source.kind != ProfileSourceKind::Bundled)
+        || profile
+            .storage_profile
+            .as_ref()
+            .is_none_or(|storage| storage.value.as_str() != "storage:mssql-config-configsave")
+        || profile.id.as_str() != format!("platform-{}", build.value)
+    {
+        bail!("read-only observation requires bundled MSSQL platform evidence");
+    }
+    if agent_build != build.value.to_string() {
+        bail!(
+            "claimed platform profile `{}` does not match RAS agent build `{agent_build}`",
+            profile.id.as_str()
+        );
+    }
+    let storage_schema_sha256 = check_probe_against_declared_profile(profile, &probe)?;
+    Ok(MssqlReadOnlyProfileObservation {
+        verified_platform_profile: profile.id.to_string(),
+        storage_schema_sha256,
+        ib_version: probe.ib_version,
+        platform_version_req: probe.platform_version_req,
+        identity_source: binding.evidence.source(),
+        physical_database_binding_verified: false,
+    })
 }
 
 fn verify_probe(
@@ -1707,6 +1798,43 @@ esac
         MssqlNativePlatformProfile::Platform8_5_1_1150
             .require_extension_write_supported()
             .expect("exact 8.5 extension writes have independent native evidence");
+    }
+
+    #[test]
+    fn exact_851529_read_only_observation_does_not_admit_writes() {
+        let id = ProfileId::parse("platform-8.5.1.1529").unwrap();
+        let registry =
+            ibcmd_compiler_families::profile_registry::load_bundled_profile_registry().unwrap();
+        let profile = registry.get(&id).unwrap();
+        let binding = || RasDatabaseBinding {
+            cluster_id: Uuid::new_v4(),
+            infobase_id: Uuid::new_v4(),
+            evidence: RasIdentityEvidence::ClusterSummary,
+        };
+        let observed =
+            observe_bundled_probe(profile, "8.5.1.1529", evidenced_probe(), binding()).unwrap();
+        assert_eq!(observed.verified_platform_profile, "platform-8.5.1.1529");
+        assert_eq!(
+            observed.storage_schema_sha256,
+            profile.fingerprints[FINGERPRINT_CONFIG_SCHEMA].value
+        );
+        assert!(!observed.physical_database_binding_verified);
+        assert!(
+            profile
+                .capabilities
+                .get(&CapabilityId::parse(CAPABILITY_EXTENSION_WRITE).unwrap())
+                .is_none_or(|entry| entry.value != CapabilityState::Supported)
+        );
+        assert!(<MssqlNativePlatformProfile as ValueEnum>::from_str(id.as_str(), false).is_err());
+        assert!(
+            observe_bundled_probe(profile, "8.5.1.1150", evidenced_probe(), binding()).is_err()
+        );
+        let mut wrong_identity = evidenced_probe();
+        wrong_identity.platform_version_req = 80327;
+        assert!(observe_bundled_probe(profile, "8.5.1.1529", wrong_identity, binding()).is_err());
+        let mut wrong_schema = evidenced_probe();
+        wrong_schema.columns.pop();
+        assert!(observe_bundled_probe(profile, "8.5.1.1529", wrong_schema, binding()).is_err());
     }
 
     #[test]
