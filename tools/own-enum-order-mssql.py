@@ -54,6 +54,25 @@ class Case(PG.Case):
         count=self.ms(label,f"SET NOCOUNT ON; USE [{db.name}]; UPDATE dbo.[{table}] SET [_EnumOrder]={new} WHERE [_EnumOrder]={old}; SELECT @@ROWCOUNT;")
         require(count=='1','ordinal control did not affect exactly one generated row')
 
+    def recover(self,label,artifact,accepted=(0,)):
+        db=self.own_db
+        self.custody(label+'-custody',db)
+        artifact=artifact.resolve(strict=True)
+        require(artifact.parent==(self.temp/'ibcmd-rs/config-apply-recovery').resolve(strict=True),'recovery artifact outside owned case')
+        OWN.path_identity(artifact)
+        manifest=json.loads((artifact/'enum-order-runtime.json').read_text(encoding='utf8'))
+        confirmed=json.loads((artifact/'enum-order-commit-confirmed.json').read_text(encoding='utf8'))
+        script=artifact/'enum-order-restore.sql'
+        OWN.path_identity(script)
+        require(manifest['database']==db.name and manifest['kind']=='sqlserver_retained_enum_order' and manifest['state']=='sealed_before_commit'
+                and manifest['includes_preimage_bytes'] is True and confirmed['state']=='commit_confirmed'
+                and HELPER.sha(script)==manifest['restore_sql_sha256'],'unsealed or mismatched recovery artifact')
+        sql=script.read_text(encoding='utf8')
+        require(re.findall(r'(?im)^\s*USE\s+\[([^\]]+)\]\s*;',sql)==[db.name] and not re.search(r'(?m)^\s*(?::|!!)',sql),'restore SQL scope differs from disposable database')
+        self.receipt['recovery_artifact']={'manifest_sha256':HELPER.sha(artifact/'enum-order-runtime.json'),'restore_sha256':HELPER.sha(script),'catalog_sha256':manifest['catalog_sha256']}
+        self.record()
+        return self.call(label,[self.args.sqlcmd,'-S','localhost','-E','-C','-b','-d',db.name,'-f','65001','-i',script],accepted=accepted)
+
     def run_case(self):
         db=self.own_db
         source=self.run/'initial-source'
@@ -78,7 +97,12 @@ class Case(PG.Case):
         self.import_source('reordered-import',target)
         staged=self.capture('reordered-staged')
         self.stage_change('only-stage',before,staged)
+        recovery_root=self.temp/'ibcmd-rs/config-apply-recovery'
+        artifacts=set(recovery_root.iterdir())
         self.apply('reorder-apply',staged)
+        new=set(recovery_root.iterdir())-artifacts
+        require(len(new)==1 and next(iter(new)).is_dir(),'missing sealed Enum recovery artifact')
+        artifact=next(iter(new))
         after=self.capture('reordered-applied')
         delta=SQL.differences(before,after)
         self.receipt['publication']=delta
@@ -90,15 +114,29 @@ class Case(PG.Case):
         self.export('reordered-export',output)
         ids,_=OWN.dump_info((output/'ConfigDumpInfo.xml').read_bytes(),self.profile)
         require(source_tree(output)==updated and ids==old_ids,'reordered source or identity census differs')
-        self.apply('repeat-order',after)
-        self.exact('repeat-noop',after,self.capture('repeat-snapshot'))
+        self.update_ordinal('drift-postimage',table,0,10)
+        drift=self.capture('drift-postimage')
+        require(self.recover('refuse-drifted-recovery',artifact,None).returncode!=0,'drifted recovery admitted')
+        self.exact('drifted-recovery-unchanged',drift,self.capture('drift-recovery-refused'))
+        self.update_ordinal('restore-postimage',table,10,0)
+        self.exact('clean-postimage-exact',after,self.capture('clean-postimage'))
+        self.recover('recover-order',artifact)
+        self.exact('complete-recovery',staged,self.capture('recovered-stage'))
+        require(self.recover('refuse-repeat-recovery',artifact,None).returncode!=0,'already recovered postimage admitted')
+        self.exact('repeat-recovery-unchanged',staged,self.capture('repeat-recovery-refused'))
+        self.apply('reapply-order',staged)
+        fresh=self.capture('reapplied')
+        self.check_order('reapplied-order',fresh,(IDS[1],IDS[2],IDS[0]))
+        self.apply('repeat-order',fresh)
+        self.exact('repeat-noop',fresh,self.capture('repeat-snapshot'))
         self.import_source('inverse-import',baseline)
         pending=self.capture('inverse-staged')
-        self.stage_change('inverse-only-stage',after,pending)
+        self.stage_change('inverse-only-stage',fresh,pending)
         self.update_ordinal('drift-active',table,0,10)
         drift=self.capture('drift-active')
+        artifacts=set(recovery_root.iterdir())
         refused=self.config('refuse-stale-order',db,'config','apply','--dynamic=disable','--force',accepted=None)
-        require(refused.returncode!=0,'stale preimage admitted')
+        require(refused.returncode!=0 and set(recovery_root.iterdir())==artifacts,'stale preimage admitted or artifact created')
         self.exact('stale-apply-unchanged',drift,self.capture('stale-apply-refused'))
         self.update_ordinal('restore-active',table,10,0)
         self.exact('exact-preimage-restored',pending,self.capture('clean-active'))

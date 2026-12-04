@@ -10,7 +10,8 @@ use ibcmd_compiler_families::compiler::bodies::rights::initial::Layout as RoleLa
 use ibcmd_restructure::{
     configuration_service::{inflate_complete_row, parse_root_plain},
     service_cache::{
-        COMMON_FORM_KIND, DATA_PROCESSOR_KIND, REPORT_KIND, TEMPLATE_KIND, configuration_rows,
+        COMMON_FORM_KIND, DATA_PROCESSOR_KIND, ENUM_KIND, REPORT_KIND, TEMPLATE_KIND,
+        configuration_rows,
         rows::{HELP_PROPS, REGISTRY},
     },
 };
@@ -54,6 +55,7 @@ pub(super) struct BoundRegistryEdit {
     pub(super) header_changes: usize,
     pub(super) guard: String,
     pub(super) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
+    pub(super) enum_order: Option<super::enum_order::BoundRuntime>,
     functional_option_stores: Vec<ibcmd_restructure::schema::PhysicalTable>,
     property_gate_reasons: Option<super::check_gate::RegistryReasonProof>,
     pub(super) distributed_registration_bound: bool,
@@ -261,6 +263,11 @@ pub(super) fn candidate_scope(
     }
     if !ordinary {
         return Ok(RegistryCandidate::None);
+    }
+    if changed.iter().any(|id| kinds.get(id) == Some(&ENUM_KIND)) {
+        // The full retained permutation proof, not the changed-kind hint,
+        // owns admission and the exact generated ordinal-row preimage.
+        return Ok(RegistryCandidate::Optional);
     }
     if changed_role_owners
         .iter()
@@ -825,6 +832,81 @@ pub(super) fn plan(
     }
     let node_relations = read_node_relations(client, database)?;
     let registration_present = super::empty_registration::read_presence(client, database)?;
+    if let Some(proof) = crate::portable::replan_existing_enum_order(&source, profile)? {
+        ensure!(
+            !registration_present,
+            "Enum order requires no distributed registration relations"
+        );
+        bind_metadata_inventory(&source, staged, active)?;
+        let descriptors = proof
+            .tables
+            .iter()
+            .map(|change| change.owner.clone())
+            .collect::<BTreeSet<_>>();
+        let check = check_change(&source, profile)?;
+        let reasons = super::check_gate::RegistryReasonProof::verified(
+            &source,
+            source.fingerprint()?,
+            check.reasons,
+            |reason| {
+                reason.rule == crate::apply_check::RuleId::EnumValuesReordered
+                    && reason.class == crate::apply_check::ReasonClass::Data
+                    && reason.kind == ENUM_KIND
+                    && descriptors.contains(&reason.file_name.to_ascii_lowercase())
+            },
+        )?;
+        let old_registry = logical_stored_row("Params", &source.params, REGISTRY)?
+            .context("Enum Registry preimage missing")?;
+        let registry = proof
+            .params
+            .iter()
+            .find(|row| row.name == REGISTRY)
+            .context("Enum Registry projection missing")?
+            .clone();
+        let cache_preimages = proof
+            .params
+            .iter()
+            .filter(|row| row.name != REGISTRY)
+            .map(|row| {
+                Ok((
+                    logical_stored_row("Params", &source.params, &row.name)?
+                        .context("Enum cache preimage missing")?,
+                    row.clone(),
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut scope = String::new();
+        append_empty_scope_guard(&mut scope);
+        append_node_relation_guard(&mut scope, &node_relations)?;
+        let mut guard = mssql::guard_sql(&source)?;
+        guard.push_str(&scope);
+        let runtime =
+            super::enum_order::BoundRuntime::plan(client, database, source, proof, &scope)?;
+        return Ok(Some(BoundRegistryEdit {
+            descriptors,
+            owned_form_owners: BTreeSet::new(),
+            added_rows: BTreeSet::new(),
+            removed_rows: Vec::new(),
+            removed_parts: 0,
+            palette_version_changed: false,
+            role_lifecycle: false,
+            resource_lifecycle: false,
+            role_default_root: None,
+            optional_leaf_bodies: BTreeSet::new(),
+            new_leaf_kinds: HashMap::new(),
+            registry,
+            old_registry,
+            cache_preimages,
+            header_changes: 0,
+            guard,
+            scheduled_jobs: None,
+            enum_order: Some(runtime),
+            functional_option_stores: Vec::new(),
+            property_gate_reasons: Some(reasons),
+            distributed_registration_bound: false,
+            retained_registration: None,
+        }));
+    }
     let distributed_empty = if registration_present {
         let Some(scope) = super::empty_registration::read(client, database, &source, profile)?
         else {
@@ -912,6 +994,53 @@ fn bind_row(row: &StoredRow, meta: &RowMeta) -> Result<()> {
         "retained root leaf physical census changed for {}",
         row.name
     );
+    Ok(())
+}
+
+fn bind_metadata_inventory(
+    source: &ConfigurationSnapshot,
+    staged: &[RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+) -> Result<()> {
+    let metas = staged
+        .iter()
+        .map(|r| (r.key(), r))
+        .collect::<HashMap<_, _>>();
+    ensure!(
+        metas.len() == staged.len() && metas.len() == source.staged.len(),
+        "retained root leaf staged census differs"
+    );
+    for row in &source.staged {
+        bind_row(
+            row,
+            metas
+                .get(&(row.name.to_lowercase(), i32::try_from(row.part)?))
+                .context("retained root leaf staged part not in census")?,
+        )?;
+    }
+    // The active map is the exact set of parts for staged logical names,
+    // not every retained Config row.
+    let names = staged
+        .iter()
+        .map(|r| r.name.to_lowercase())
+        .collect::<BTreeSet<_>>();
+    let replaced = source
+        .active
+        .iter()
+        .filter(|r| names.contains(&r.name.to_lowercase()))
+        .collect::<Vec<_>>();
+    ensure!(
+        replaced.len() == active.len(),
+        "retained root leaf replaced census differs"
+    );
+    for row in replaced {
+        bind_row(
+            row,
+            active
+                .get(&(row.name.to_lowercase(), i32::try_from(row.part)?))
+                .context("retained root leaf active part not in census")?,
+        )?;
+    }
     Ok(())
 }
 
@@ -1137,45 +1266,7 @@ fn bind_with_registration(
         registration_free,
         "retained root leaf requires no pending registration service work"
     );
-    let metas = staged
-        .iter()
-        .map(|r| (r.key(), r))
-        .collect::<HashMap<_, _>>();
-    ensure!(
-        metas.len() == staged.len() && metas.len() == source.staged.len(),
-        "retained root leaf staged census differs"
-    );
-    for row in &source.staged {
-        bind_row(
-            row,
-            metas
-                .get(&(row.name.to_lowercase(), i32::try_from(row.part)?))
-                .context("retained root leaf staged part not in census")?,
-        )?;
-    }
-    // The ordinary SQL plan's active map contains exactly the parts of
-    // every active logical name represented in ConfigSave, not all Config.
-    let names = staged
-        .iter()
-        .map(|r| r.name.to_lowercase())
-        .collect::<BTreeSet<_>>();
-    let replaced = source
-        .active
-        .iter()
-        .filter(|r| names.contains(&r.name.to_lowercase()))
-        .collect::<Vec<_>>();
-    ensure!(
-        replaced.len() == active.len(),
-        "retained root leaf replaced census differs"
-    );
-    for row in replaced {
-        bind_row(
-            row,
-            active
-                .get(&(row.name.to_lowercase(), i32::try_from(row.part)?))
-                .context("retained root leaf active part not in census")?,
-        )?;
-    }
+    bind_metadata_inventory(source, staged, active)?;
     if let Some(display) = &registered_display {
         display.require_source(source)?;
     } else {
@@ -1226,6 +1317,7 @@ fn bind_with_registration(
             header_changes,
             guard,
             scheduled_jobs: None,
+            enum_order: None,
             functional_option_stores: Vec::new(),
             property_gate_reasons: None,
             distributed_registration_bound: distributed_empty.is_some(),
@@ -1306,6 +1398,7 @@ fn bind_with_registration(
             // This early route is reached only after the ScheduledJob
             // proof was absent; it owns no runtime publication plan.
             scheduled_jobs: None,
+            enum_order: None,
             functional_option_stores: Vec::new(),
             property_gate_reasons: None,
             distributed_registration_bound: distributed_empty.is_some(),
@@ -1372,6 +1465,7 @@ fn bind_with_registration(
             header_changes: proof.changed_templates.len(),
             guard,
             scheduled_jobs: None,
+            enum_order: None,
             functional_option_stores: Vec::new(),
             property_gate_reasons: None,
             distributed_registration_bound: distributed_empty.is_some(),
@@ -1534,6 +1628,7 @@ fn bind_with_registration(
         header_changes,
         guard,
         scheduled_jobs,
+        enum_order: None,
         functional_option_stores,
         property_gate_reasons,
         distributed_registration_bound: distributed_empty.is_some(),

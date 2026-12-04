@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::mssql_config_apply::model::{hex_upper, quote_ident, quote_string};
-use crate::sql::{Dbms, SqlClient, SqlRow};
+use crate::sql::{Dbms, SqlClient, SqlRow, SqlSession};
 
 use super::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp};
 
@@ -40,12 +40,26 @@ pub fn read(client: &dyn SqlClient, database: &str) -> Result<ConfigurationSnaps
         client.dbms() == Dbms::SqlServer,
         "SQL Server snapshot needs a SQL Server client"
     );
+    read_using(database, |query, each| client.read_rows(query, &[], each))
+}
+
+/// Observe the actual postimage on the caller's still-locked transaction.
+pub(crate) fn read_session(
+    session: &mut dyn SqlSession,
+    database: &str,
+) -> Result<ConfigurationSnapshot> {
+    read_using(database, |query, each| session.read_rows(query, &[], each))
+}
+
+fn read_using(
+    database: &str,
+    mut read: impl FnMut(&str, &mut dyn FnMut(SqlRow) -> Result<()>) -> Result<()>,
+) -> Result<ConfigurationSnapshot> {
     let db = quote_ident(database)?;
-    let rows = |table: &str| -> Result<Vec<StoredRow>> {
+    let mut rows = |table: &str| -> Result<Vec<StoredRow>> {
         let mut out = Vec::new();
-        client.read_rows(
+        read(
             &format!("SELECT FileName, PartNo, CONVERT(varchar(33), Creation, 126), CONVERT(varchar(33), Modified, 126), Attributes, DataSize, BinaryData, DATALENGTH(BinaryData) FROM {db}.dbo.{table} ORDER BY FileName, PartNo"),
-            &[],
             &mut |row| {
                 let length = usize::try_from(row.i64(7)?)?;
                 let row = decode_row(row)?;
@@ -61,9 +75,8 @@ pub fn read(client: &dyn SqlClient, database: &str) -> Result<ConfigurationSnaps
     let params = rows("Params")?;
     let files = rows("Files")?;
     let mut schemas = Vec::new();
-    client.read_rows(
+    read(
         &format!("SELECT SerializedData FROM {db}.dbo.DBSchema"),
-        &[],
         &mut |mut row| {
             schemas.push(row.take_binary(0)?);
             Ok(())
@@ -71,15 +84,21 @@ pub fn read(client: &dyn SqlClient, database: &str) -> Result<ConfigurationSnaps
     )?;
     ensure!(schemas.len() == 1, "DBSchema must contain exactly one row");
     let mut schema_storage = Vec::new();
-    client.read_rows(&format!("SELECT SchemaID, Status, CurrentSchema, NewGenCreated, NewGenDropped FROM {db}.dbo.SchemaStorage ORDER BY SchemaID"), &[], &mut |mut row| {
-        schema_storage.push(SchemaState {
-            id: row.i64(0)?, status: row.i64(1)?,
-            current_schema: row.take_binary(2)?,
-            new_generation_created: row.take_binary(3)?,
-            new_generation_dropped: row.take_binary(4)?,
-        });
-        Ok(())
-    })?;
+    read(
+        &format!(
+            "SELECT SchemaID, Status, CurrentSchema, NewGenCreated, NewGenDropped FROM {db}.dbo.SchemaStorage ORDER BY SchemaID"
+        ),
+        &mut |mut row| {
+            schema_storage.push(SchemaState {
+                id: row.i64(0)?,
+                status: row.i64(1)?,
+                current_schema: row.take_binary(2)?,
+                new_generation_created: row.take_binary(3)?,
+                new_generation_dropped: row.take_binary(4)?,
+            });
+            Ok(())
+        },
+    )?;
     Ok(ConfigurationSnapshot {
         active,
         staged,

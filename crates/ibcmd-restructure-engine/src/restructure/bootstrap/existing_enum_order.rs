@@ -7,9 +7,9 @@ use ibcmd_restructure::{
     brace::Brace,
     configuration_service::inflate_complete_row,
     descriptor::{Coll, owner_collections},
-    initial::{InitialTableRows, enumeration},
+    initial::{InitialTableRows, InitialValue, enumeration},
     names::DbNames,
-    schema::DbSchema,
+    schema::{DbSchema, SqlType},
     service_cache::{DB_NAMES, ENUM_KIND, FORM_KIND, TEMPLATE_KIND, configuration_rows, rows},
 };
 use uuid::Uuid;
@@ -46,6 +46,61 @@ pub struct EnumOrderTransition {
     pub owner: String,
     pub before: InitialTableRows,
     pub after: InitialTableRows,
+}
+
+type Ordinals = BTreeMap<[u8; 16], u64>;
+
+fn ordinal_map(group: &InitialTableRows) -> Result<Ordinals> {
+    group.validate(group.definition())?;
+    let [id, order] = group.columns() else {
+        anyhow::bail!("Enum order record width differs")
+    };
+    ensure!(
+        id.sql_type == SqlType::Reference
+            && order.sql_type == SqlType::Numeric(10, 0)
+            && !id.nullable
+            && !order.nullable,
+        "Enum order typed columns differ"
+    );
+    let mut values = BTreeMap::new();
+    for row in group.rows() {
+        let [
+            InitialValue::Reference(id),
+            InitialValue::UnsignedDecimal(ordinal),
+        ] = row.as_slice()
+        else {
+            anyhow::bail!("Enum order typed row differs")
+        };
+        ensure!(
+            values.insert(*id, *ordinal).is_none(),
+            "duplicate Enum reference"
+        );
+    }
+    let mut order = values.values().copied().collect::<Vec<_>>();
+    order.sort_unstable();
+    ensure!(
+        order.into_iter().eq(0..u64::try_from(values.len())?),
+        "Enum ordinal census differs"
+    );
+    Ok(values)
+}
+
+impl EnumOrderTransition {
+    /// Exact generated reference/ordinal maps for the locked backend DML.
+    /// Both directions retain the identical typed relation and identity set.
+    pub fn ordinal_maps(&self) -> Result<(Ordinals, Ordinals)> {
+        ensure!(
+            self.before.definition() == self.after.definition(),
+            "Enum transition changes physical schema"
+        );
+        let before = ordinal_map(&self.before)?;
+        let after = ordinal_map(&self.after)?;
+        ensure!(
+            before.keys().eq(after.keys()) && before != after,
+            "Enum transition is not a retained permutation"
+        );
+        Ok((before, after))
+    }
 }
 
 #[derive(Debug)]

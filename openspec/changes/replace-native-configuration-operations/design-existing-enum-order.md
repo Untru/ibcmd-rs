@@ -29,6 +29,22 @@ service caches against the derived projection before reverse updates. A
 drifted row, definition, cache or artifact refuses before overwriting any
 later work. Ordinary non-Enum recovery artifacts retain their old contract.
 
+SQL Server consumes the same exact reason proof through the ordinary
+exclusive registry/cache publisher. The retained table is locked and its
+complete generated preimage, columns, indexes and permitted relation
+behavior are checked before any publication write. Only the numeric order
+of the proven reference/ordinal pairs is updated, with the complete
+postimage checked in that transaction. For committed publication, the own
+connection leaves the transaction open long enough to capture the actual
+configuration postimage and original physical identities and durably seal
+the inverse recovery SQL and typed journal before committing. Recovery
+checks that exact database/catalog identity, complete configuration image,
+and affected Enum row postimage, restores only the affected configuration
+rows and ordinals, and rechecks the original state. It leaves unrelated
+application rows alone; no dropping/recreating Enum tables or indexes, no
+native fallback and no weakening of the S1 gate. A manifest-only request
+keeps the proof without an executable inverse, like existing recovery.
+
 Use the independent frozen initial File/SQL contracts and the existing clean
 generated Enum tests for order, inverse and corrupt controls. This does not
 infer the behavior of deleting an enum value with retained references, adding

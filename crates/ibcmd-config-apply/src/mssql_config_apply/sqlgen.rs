@@ -297,6 +297,7 @@ pub struct ScriptInputs {
     pub params_marker_guard_sql: String,
     pub(crate) help_services_guard_sql: String,
     pub(crate) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
+    pub(crate) enum_order: Option<super::enum_order::BoundRuntime>,
     pub(crate) retained_registration: Option<super::empty_registration::BoundTransition>,
     pub(crate) help_service_rewrites: Vec<LogicalServiceRewrite>,
     /// Complete, typed Params SI aliases bound by the Help fold proof.
@@ -443,6 +444,21 @@ fn assert_fingerprint(
 /// The whole apply as one T-SQL batch: one transaction that either leaves the
 /// database exactly as it was or moves every staged row into `Config`.
 pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
+    render_apply_script_mode(input, input.enum_order.is_some() && !input.rehearse)
+}
+
+pub(super) fn render_enum_order_work(input: &ScriptInputs) -> Result<String> {
+    ensure!(
+        input.enum_order.is_some() && !input.rehearse,
+        "Enum precommit work requires a committed typed transition"
+    );
+    render_apply_script_mode(input, true)
+}
+
+fn render_apply_script_mode(input: &ScriptInputs, leave_open: bool) -> Result<String> {
+    if let Some(runtime) = &input.enum_order {
+        runtime.require_script(input)?;
+    }
     if let Some(registration) = &input.retained_registration {
         registration.require_script(input)?;
     }
@@ -641,6 +657,9 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
     sql.push_str(&input.params_marker_guard_sql);
     sql.push_str(&input.help_services_guard_sql);
     if let Some(runtime) = &input.scheduled_jobs {
+        sql.push_str(&runtime.guard);
+    }
+    if let Some(runtime) = &input.enum_order {
         sql.push_str(&runtime.guard);
     }
     if let Some(proof) = &input.identical_generation {
@@ -872,6 +891,9 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
     if let Some(runtime) = &input.scheduled_jobs {
         sql.push_str(&runtime.publish);
     }
+    if let Some(runtime) = &input.enum_order {
+        sql.push_str(&runtime.publish);
+    }
     // ConfigSave is consumed.
     writeln!(sql, "DELETE FROM dbo.ConfigSave;").unwrap();
     throw(
@@ -892,8 +914,14 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
 
     if input.rehearse {
         writeln!(sql, "ROLLBACK TRANSACTION;").unwrap();
-    } else {
+    } else if !leave_open {
         writeln!(sql, "COMMIT TRANSACTION;").unwrap();
+    } else {
+        writeln!(
+            sql,
+            "-- Retained Enum: leave the transaction held for own recovery sealing before commit."
+        )
+        .unwrap();
     }
     writeln!(sql, "END TRY").unwrap();
     writeln!(sql, "BEGIN CATCH").unwrap();
@@ -1453,6 +1481,7 @@ mod tests {
             params_marker_guard_sql: String::new(),
             help_services_guard_sql: String::new(),
             scheduled_jobs: None,
+            enum_order: None,
             retained_registration: None,
             help_service_rewrites: Vec::new(),
             help_fold_aliases: Vec::new(),

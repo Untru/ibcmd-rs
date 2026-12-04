@@ -42,7 +42,7 @@ struct Field {
     kind: String,
 }
 #[derive(Clone, Debug)]
-pub(super) struct Catalog {
+pub(in crate::mssql_config_apply) struct Catalog {
     fields: BTreeMap<String, Vec<Field>>,
 }
 
@@ -90,7 +90,10 @@ pub(super) fn callback_admission(names: &[String]) -> Result<String> {
 }
 
 impl Catalog {
-    pub(super) fn generated_admission(&self, names: &[String]) -> Result<String> {
+    pub(in crate::mssql_config_apply) fn generated_admission(
+        &self,
+        names: &[String],
+    ) -> Result<String> {
         let xml = names_xml(names.iter().map(|n| n.as_str()));
         let selected = "s.name=N'dbo' AND EXISTS(SELECT 1 FROM @ibcmd_generated_names.nodes('/names/n') w(n) WHERE t.name=w.n.value('.','nvarchar(128)'))";
         let ids = format!(
@@ -175,7 +178,10 @@ impl Catalog {
         }
         Ok(Self { fields })
     }
-    pub(super) fn read(client: &dyn SqlClient, database: &str) -> Result<Self> {
+    pub(in crate::mssql_config_apply) fn read(
+        client: &dyn SqlClient,
+        database: &str,
+    ) -> Result<Self> {
         Self::parse(client.query_rows(
             &format!(
                 "USE {};{}{}",
@@ -482,7 +488,8 @@ impl Catalog {
     }
 }
 
-pub(super) struct GeneratedProof {
+#[derive(Debug)]
+pub(in crate::mssql_config_apply) struct GeneratedProof {
     pub digest: String,
     pub names: Vec<String>,
     pub query: String,
@@ -495,7 +502,47 @@ impl GeneratedProof {
             catalog.generated_admission(&names)?,
             catalog.query(&names)?
         );
+        Self::capture_query(session, names, query)
+    }
+
+    /// Retained relation identities, including already existing core tables.
+    /// The caller supplies their own behavioral and exact row assertions.
+    pub(in crate::mssql_config_apply) fn capture_retained(
+        session: &mut dyn SqlSession,
+        names: Vec<String>,
+    ) -> Result<Self> {
+        let catalog = Catalog::read_session(session)?;
+        let query = catalog.query(&names)?;
+        Self::capture_query(session, names, query)
+    }
+
+    /// Read-only preflight with a complete caller-supplied lock/row proof.
+    /// The same catalog identity is rechecked in the publication transaction.
+    pub(in crate::mssql_config_apply) fn retained_preflight(
+        client: &dyn SqlClient,
+        database: &str,
+        names: Vec<String>,
+        guard: &str,
+    ) -> Result<Self> {
+        let catalog = Catalog::read(client, database)?;
+        let query = catalog.query(&names)?;
+        let sql = format!(
+            "USE {}; SET XACT_ABORT ON; SET LOCK_TIMEOUT 30000; SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN TRY BEGIN TRANSACTION;\n{guard}\n{query}\nROLLBACK TRANSACTION; END TRY BEGIN CATCH IF @@TRANCOUNT>0 ROLLBACK TRANSACTION; THROW; END CATCH;",
+            quote_ident(database)?
+        );
+        Self::from_rows(names, query, client.query_rows(&sql, &[])?)
+    }
+
+    fn capture_query(
+        session: &mut dyn SqlSession,
+        names: Vec<String>,
+        query: String,
+    ) -> Result<Self> {
         let rows = session.query_rows(&query, &[])?;
+        Self::from_rows(names, query, rows)
+    }
+
+    fn from_rows(names: Vec<String>, query: String, rows: Vec<SqlRow>) -> Result<Self> {
         ensure!(
             rows.len() == 1 && rows[0].i64(1)? == i64::try_from(names.len())?,
             "generated relation inventory differs under transaction locks"
@@ -511,7 +558,7 @@ impl GeneratedProof {
             query,
         })
     }
-    pub(super) fn guard_sql(&self) -> String {
+    pub(in crate::mssql_config_apply) fn guard_sql(&self) -> String {
         format!(
             "DECLARE @ibcmd_generated_proof TABLE(Digest varchar(64),Tables bigint); INSERT INTO @ibcmd_generated_proof EXEC sys.sp_executesql N'{}'; IF NOT EXISTS(SELECT 1 FROM @ibcmd_generated_proof WHERE Digest='{}' AND Tables={}) THROW 57304,'generated physical generation or complete catalog definition changed',1;\n",
             quote_string(&self.query),

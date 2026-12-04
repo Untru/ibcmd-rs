@@ -1,13 +1,7 @@
 //! Retained generated enumeration ordinals, written in the same exclusive
 //! transaction as configuration/cache publication and recovery.
-use std::collections::BTreeMap;
-
 use anyhow::{Result, ensure};
-use ibcmd_restructure::{
-    initial::{InitialTableRows, InitialValue},
-    postgres::Renderer,
-    schema::SqlType,
-};
+use ibcmd_restructure::postgres::Renderer;
 use ibcmd_restructure_engine::restructure::bootstrap::EnumOrderTransition;
 
 use super::{PgConnection, context::PhysicalContext, physical, query_on};
@@ -20,57 +14,6 @@ pub(super) fn changed_names(changes: &[EnumOrderTransition]) -> Vec<String> {
         .collect()
 }
 
-type Ordinals = BTreeMap<[u8; 16], u64>;
-
-fn ordinals(group: &InitialTableRows) -> Result<Ordinals> {
-    group.validate(group.definition())?;
-    let [id, order] = group.columns() else {
-        anyhow::bail!("Enum order record width differs")
-    };
-    ensure!(
-        id.sql_type == SqlType::Reference
-            && order.sql_type == SqlType::Numeric(10, 0)
-            && !id.nullable
-            && !order.nullable,
-        "Enum order typed columns differ"
-    );
-    let mut values = BTreeMap::new();
-    for row in group.rows() {
-        let [
-            InitialValue::Reference(id),
-            InitialValue::UnsignedDecimal(ordinal),
-        ] = row.as_slice()
-        else {
-            anyhow::bail!("Enum order typed row differs")
-        };
-        ensure!(
-            values.insert(*id, *ordinal).is_none(),
-            "duplicate Enum reference"
-        );
-    }
-    let mut order = values.values().copied().collect::<Vec<_>>();
-    order.sort_unstable();
-    ensure!(
-        order.into_iter().eq(0..u64::try_from(values.len())?),
-        "Enum ordinal census differs"
-    );
-    Ok(values)
-}
-
-fn bind(change: &EnumOrderTransition) -> Result<(Ordinals, Ordinals)> {
-    ensure!(
-        change.before.definition() == change.after.definition(),
-        "Enum transition changes physical schema"
-    );
-    let before = ordinals(&change.before)?;
-    let after = ordinals(&change.after)?;
-    ensure!(
-        before.keys().eq(after.keys()) && before != after,
-        "Enum transition is not a retained permutation"
-    );
-    Ok((before, after))
-}
-
 pub(super) fn verify(
     connection: &mut PgConnection,
     changes: &[EnumOrderTransition],
@@ -80,7 +23,7 @@ pub(super) fn verify(
 ) -> Result<()> {
     physical::verify_metadata(connection, &context.enum_order_preimages(changes)?)?;
     for change in changes {
-        bind(change)?;
+        change.ordinal_maps()?;
         let group = if postimage {
             &change.after
         } else {
@@ -128,7 +71,7 @@ pub(super) fn execute(
     reverse: bool,
 ) -> Result<()> {
     for change in changes {
-        let (old, new) = bind(change)?;
+        let (old, new) = change.ordinal_maps()?;
         let (before, after) = if reverse { (new, old) } else { (old, new) };
         let group = &change.before;
         let [id, order] = group.columns() else {

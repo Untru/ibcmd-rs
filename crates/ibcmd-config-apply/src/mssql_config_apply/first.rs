@@ -3,7 +3,7 @@
 //! Configuration semantics come from the portable planner. This adapter owns
 //! SQL Server locks, physical DDL, publication, verification and recovery.
 
-mod catalog;
+pub(super) mod catalog;
 mod layout;
 mod recovery;
 
@@ -507,7 +507,7 @@ fn insert_rows(sql: &mut String, table: &str, rows: &[StoredRow]) -> Result<()> 
     Ok(())
 }
 
-fn services(
+pub(super) fn services(
     sql: &mut String,
     table: &str,
     before: &[StoredRow],
@@ -558,7 +558,7 @@ fn schema(sql: &mut String, value: &ConfigurationSnapshot) {
     }
 }
 
-fn assert_snapshot(sql: &mut String, value: &ConfigurationSnapshot) -> Result<()> {
+pub(super) fn assert_snapshot(sql: &mut String, value: &ConfigurationSnapshot) -> Result<()> {
     // Its declarations have their own scope; the transaction/locks remain
     // the caller's, including postconditions before COMMIT or ROLLBACK.
     writeln!(
@@ -617,7 +617,7 @@ pub(super) fn repair_empty_extension_guard(sql: &mut String, offset: i64) {
     layout::assert_row_state(sql, Some(offset));
 }
 
-fn transaction(database: &str) -> Result<String> {
+pub(super) fn transaction(database: &str) -> Result<String> {
     Ok(format!(
         "SET NOCOUNT ON;\nSET XACT_ABORT ON;\nSET LOCK_TIMEOUT 30000;\nUSE {};\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nBEGIN TRY\nBEGIN TRANSACTION;\nDECLARE @ibcmd817_lock int;\nEXEC @ibcmd817_lock=sys.sp_getapplock @Resource=N'ibcmd-rs:config-apply',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=0;\nIF @ibcmd817_lock<0 THROW {},'the config apply application lock is busy',1;\n",
         quote_ident(database)?,
@@ -625,7 +625,7 @@ fn transaction(database: &str) -> Result<String> {
     ))
 }
 
-fn finish(sql: &mut String, rehearse: bool) {
+pub(super) fn finish(sql: &mut String, rehearse: bool) {
     sql.push_str(if rehearse {
         "ROLLBACK TRANSACTION;\n"
     } else {

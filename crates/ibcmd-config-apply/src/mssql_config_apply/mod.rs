@@ -27,6 +27,7 @@ mod dynamic_metadata;
 mod dynamic_overlay;
 pub mod dynamic_platform85;
 mod empty_registration;
+mod enum_order;
 pub mod errors;
 mod existing_catalog;
 mod existing_eds;
@@ -2355,6 +2356,9 @@ pub fn plan_with_gate(
         scheduled_jobs: registry_leaf
             .as_ref()
             .and_then(|proof| proof.scheduled_jobs.clone()),
+        enum_order: registry_leaf
+            .as_ref()
+            .and_then(|proof| proof.enum_order.clone()),
         retained_registration: retained_registration.cloned(),
         help_service_rewrites: help.rewrites,
         help_fold_aliases: help.fold_aliases,
@@ -2580,18 +2584,33 @@ pub fn apply_with_gate(
     let started = Instant::now();
     crate::cancel::check()?;
     let dedicated_first = plan.first.is_some() && !options.rehearse;
+    let dedicated_enum = !options.rehearse
+        && plan
+            .inputs
+            .as_ref()
+            .is_some_and(|input| input.enum_order.is_some());
     let executed = if let Some(first) = plan.first.as_ref().filter(|_| !options.rehearse) {
         first.execute(client, options, &dir, &token).map(|warning| {
             if let Some(warning) = warning {
                 plan.report.warnings.push(warning);
             }
         })
+    } else if dedicated_enum {
+        let input = plan.inputs.as_ref().expect("dedicated Enum input");
+        let runtime = input.enum_order.as_ref().expect("dedicated Enum runtime");
+        runtime
+            .execute(client, input, options, &dir, &token)
+            .map(|warning| {
+                if let Some(warning) = warning {
+                    plan.report.warnings.push(warning);
+                }
+            })
     } else {
         client.run_script(&script, ScriptVariables::Refuse)
     };
     if let Err(error) = executed {
-        if dedicated_first {
-            return Err(error.context("first publication failed; inspect the dedicated transaction receipt and recovery artifact (an unknown COMMIT outcome is not a rollback confirmation)"));
+        if dedicated_first || dedicated_enum {
+            return Err(error.context("dedicated publication failed; inspect the transaction receipt and recovery artifact (an unknown COMMIT outcome is not a rollback confirmation)"));
         }
         // the refusals of the transaction's own checks are typed; a drifted
         // fingerprint or a failed postcondition stays an ordinary failure
@@ -2610,7 +2629,7 @@ pub fn apply_with_gate(
     plan.report.executed = !options.rehearse;
 
     // A last look, outside the transaction.
-    if !options.rehearse && !dedicated_first {
+    if !options.rehearse && !dedicated_first && !dedicated_enum {
         let db = quote_ident(&options.database)?;
         let left = scalar_i64(
             client,
