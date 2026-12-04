@@ -18,6 +18,8 @@ The full localization load on the copy passed active export and reached root com
 
 The native `extension-root-version/base.txt` witness stores the `DefaultRoles` control with state `3`. A read of the actual active root through the ibcmd-rs CAS reader confirmed the same state on the copy. The current dump renderer projects this control into the value and omits its marker. The comparison admits that marker only with an unchanged role list and the proven active state. It checks the proposed native state again before accepting the round trip.
 
+The full localization dry run with this comparison passed the root check and reached the object compiler. It stopped on a newly adopted attribute in an existing adopted document. The requested base tree contains that attribute and the active database already maps its base identity to a physical field. The document identity and its other child identities match. The offline compiler currently refuses changes to the child set of such a descriptor. Both staging tables remained empty.
+
 A `Configuration.xml`-only control used the active extension tree and changed the version and description to the requested values. The first dry run found a mismatch because the stored text uses CRLF and the exporter renders it with LF. The correction compares the exact text in the exporter's newline form and preserves the stored line endings of the changed entry and the bytes of the untouched language entries. The repeat dry run compiled one target, re-exported the proposed image and reported `executed: false`. A separate repeat dry run of the test extension compiled 26 targets and reported `executed: false`. The copy's two staging tables were empty after both runs.
 
 ## Main configuration and localization
