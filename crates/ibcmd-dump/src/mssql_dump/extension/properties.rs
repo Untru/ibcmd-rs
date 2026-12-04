@@ -76,6 +76,7 @@ pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
         // these states belong to their asset blocks, not scalar properties.
         ("Catalog", "f440939a-f130-413b-9c9a-2b18c4af69c6") => Block("Predefined"),
         ("ExchangePlan", "ee705b5d-dd16-46e4-b613-3a7edba5ba84") => Block("Content"),
+        ("ExchangePlan", "10a89e58-99bd-4f95-9a1f-5cf708839f4e") => Property("CodeLength"),
         (
             "Catalog" | "Document" | "Report" | "DataProcessor" | "ExchangePlan",
             "a637f77f-3840-441d-a1c3-699c8c5cb7e0",
@@ -88,17 +89,18 @@ pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
             | "Enum"
             | "Constant"
             | "InformationRegister"
-            | "AccumulationRegister",
+            | "AccumulationRegister"
+            | "ExchangePlan",
             "d1b64a2c-8078-4982-8190-8f81aefda192",
         ) => Block("ManagerModule"),
         ("Command" | "CommonCommand", "078a6af8-d22c-4248-9c33-7e90075a3d2c") => {
             Block("CommandModule")
         }
-        ("Catalog" | "Document", "b69601f3-4cf6-11d4-9415-008048da11f9") => {
+        ("Catalog" | "Document" | "ExchangePlan", "b69601f3-4cf6-11d4-9415-008048da11f9") => {
             PropertyWithState("DefaultObjectForm")
         }
         (
-            "Catalog" | "Document" | "InformationRegister",
+            "Catalog" | "Document" | "InformationRegister" | "ExchangePlan",
             "b69601f5-4cf6-11d4-9415-008048da11f9",
         ) => PropertyWithState("DefaultListForm"),
         ("Catalog" | "Document", "b69601f6-4cf6-11d4-9415-008048da11f9") => {
@@ -108,6 +110,7 @@ pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
             PropertyWithState("DefaultRecordForm")
         }
         ("Constant", "3e8c558e-64b4-405d-8ad3-7faf63b866ba") => PropertyWithState("DefaultForm"),
+        ("Constant", "3e58c91f-9aaa-4f42-8999-4baf33907b75") => Block("ValueManagerModule"),
         ("FunctionalOption", "98eafc16-765b-49e5-95c7-1f2a20625a01") => Property("Location"),
         ("FunctionalOption", "93a0e223-71ec-4c9d-8020-a62842ce0560") => {
             PropertyWithState("Content")
@@ -142,7 +145,10 @@ pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
             Property("ClientOrdinaryApplication")
         }
         ("CommonModule", "c474bab9-d13a-4fbd-bfb0-9214d6dc2fde") => Property("ServerCall"),
-        ("InformationRegister", "9f36fd70-4bf4-47f6-b235-935f73aab43f") => Block("RecordSetModule"),
+        (
+            "InformationRegister" | "AccumulationRegister",
+            "9f36fd70-4bf4-47f6-b235-935f73aab43f",
+        ) => Block("RecordSetModule"),
         // The same probes: `09c412e0` alone is `WriteMode`, `13134205` is the
         // periodicity (the first pass had them the other way round).
         ("InformationRegister", "09c412e0-0f30-11d6-a3c7-0050bae0a776") => Property("WriteMode"),
@@ -335,6 +341,7 @@ pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
         "078a6af8-d22c-4248-9c33-7e90075a3d2c",
         "353c5ce0-0b3c-11d6-a3c7-0050bae0a776",
         "3e8c558e-64b4-405d-8ad3-7faf63b866ba",
+        "3e58c91f-9aaa-4f42-8999-4baf33907b75",
         "93a0e223-71ec-4c9d-8020-a62842ce0560",
         "98eafc16-765b-49e5-95c7-1f2a20625a01",
         "a6284a90-aa5c-4d44-80e6-b7d30b01ae78",
@@ -343,6 +350,7 @@ pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
         "b69601f6-4cf6-11d4-9415-008048da11f9",
         "07ddee68-6fc0-4b88-9616-7792446d12b8",
         "09c412e0-0f30-11d6-a3c7-0050bae0a776",
+        "10a89e58-99bd-4f95-9a1f-5cf708839f4e",
         "13134205-f60b-11d5-a3c7-0050bae0a776",
         "15e3462b-bc9b-40cd-9d9f-dc0922f84560",
         "161bc4c0-4cc0-4382-a045-f58f25e24783",

@@ -517,12 +517,13 @@ fn always_printed(element: &str) -> &'static [&'static str] {
 /// and forms in, whatever the order of the header list (upstream PR 387,
 /// `src/extension/adopted.rs`; `RecordSetModule` sits before the manager module
 /// as it does in the two registers of the БСП 8.3.27 extension).
-const BLOCK_STATE_ORDER: [&str; 16] = [
+const BLOCK_STATE_ORDER: [&str; 17] = [
     "Predefined",
     "Module",
     "ObjectModule",
     "RecordSetModule",
     "DefaultForm",
+    "ValueManagerModule",
     "ManagerModule",
     "DefaultObjectForm",
     "DefaultRecordForm",
@@ -781,6 +782,7 @@ mod tests {
             "Enum",
             "Constant",
             "AccumulationRegister",
+            "ExchangePlan",
         ] {
             assert_eq!(
                 meaning(kind, manager),
@@ -804,6 +806,36 @@ mod tests {
                 Some(Meaning::Block("CommandModule")),
                 "{kind}"
             );
+        }
+        use crate::mssql_dump::extension::properties::guid_for;
+        for (kind, property, guid, name) in [
+            (
+                "AccumulationRegister",
+                Meaning::Block("RecordSetModule"),
+                "9f36fd70-4bf4-47f6-b235-935f73aab43f",
+                "RecordSetModule",
+            ),
+            (
+                "Constant",
+                Meaning::Block("ValueManagerModule"),
+                "3e58c91f-9aaa-4f42-8999-4baf33907b75",
+                "ValueManagerModule",
+            ),
+            (
+                "ExchangePlan",
+                Meaning::PropertyWithState("DefaultObjectForm"),
+                "b69601f3-4cf6-11d4-9415-008048da11f9",
+                "DefaultObjectForm",
+            ),
+            (
+                "ExchangePlan",
+                Meaning::PropertyWithState("DefaultListForm"),
+                "b69601f5-4cf6-11d4-9415-008048da11f9",
+                "DefaultListForm",
+            ),
+        ] {
+            assert_eq!(meaning(kind, guid), Some(property), "{kind}.{name}");
+            assert_eq!(guid_for(kind, name), Some(guid));
         }
     }
 
