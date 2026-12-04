@@ -506,7 +506,7 @@ and `verify-change` / `review-change` to each integrated increment.
   codec remain open; distinguish the native root locale from the service
   row and never claim parity for the relabeled POSIX seed. See
   [locale proof](evidence/resource-cycle-and-file-locale.md).
-- [ ] 6-fo. Retained FunctionalOption Content and complete inverse visibility
+- [x] 6-fo. Retained FunctionalOption Content and complete inverse visibility
   cache (#817), including simultaneous CommonForm removal, all three held
   backend routes and both exact platform profiles. Preserve all other
   fields/data/services and prove drift/stale/unbound refusal, inverse and

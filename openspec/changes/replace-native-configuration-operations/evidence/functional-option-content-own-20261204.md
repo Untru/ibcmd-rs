@@ -100,6 +100,21 @@ schema-owned FunctionalOption inverse-cache identity to the MSSQL typed
 epoch-composition whitelist. Cache derivation, old-row binding, duplicate
 and conflicting prior-rewrite rejection remain unchanged. The permanent
 cache epoch composition regression passes, including the bound CF8 payload
-and duplicate/unknown refusals. Actual integrated MSSQL rerun remains
-pending; 6-fo is not marked complete. Membership/Location changes remain a
-separate proof and task. No native same-stage SQL parity is claimed.
+and duplicate/unknown refusals.
+
+The integrated sealed candidate `baf5456f424b794d3b8efadbfc28864b6447a1a2`
+(SHA-256 `76c46c8c8c02a56c3a4a8972bedc8b3a8016c9c1a99982f01d78a1252eec0b62`,
+clean build, empty platform PATH) reran the same two MSSQL composition
+removals. Both profile cases passed own baseline import/apply/export,
+combined option reference and Form removal, exact active source/registry/cache
+and full physical catalog/application preservation, no-stage repeat, inverse
+import/apply/export and exact prior logical state. Both disposable F-owned
+databases were dropped after custody verification; absence was verified.
+The immutable manifest is `own-retained-registry-sql-91bdc68b07464c9c96e33e7932338f8f`,
+SHA-256 `8a75263d54884d170da428e22df2e481ca7f4ab710f4d2ec239f52c369c796fa`;
+`complete=true`, both case `success=true`, zero native invocations.
+
+This completes the scoped retained Content/combined CommonForm removal
+own-only matrix on File/PostgreSQL/MSSQL and both profiles. Membership/Location
+and other properties remain separate proofs and tasks. No newly measured
+native same-stage SQL parity is claimed.
