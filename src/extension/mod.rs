@@ -16,6 +16,7 @@ pub mod first_install_package;
 pub use ibcmd_dump_readers::extension::{adoption, predefined};
 pub mod root;
 
+pub(crate) mod base_context;
 pub(crate) mod build;
 
 use std::path::Path;
@@ -43,7 +44,40 @@ pub fn export_packed_cf_archive_to_source(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
+    export_packed_cf_archive_with_base(archive, output_dir, overwrite, source_version, None)
+}
+
+/// A CFE may need the main configuration's names for design-time values.
+pub(crate) fn export_packed_cf_archive_with_base(
+    archive: PackedCfArchive,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    base_source: Option<&Path>,
+) -> Result<StorageImageSourceExportReport> {
+    let base = base_source
+        .map(|root| base_context::read(root, source_version))
+        .transpose()?;
+    export_packed_cf_archive_with_reference_index(
+        archive,
+        output_dir,
+        overwrite,
+        source_version,
+        base.as_ref(),
+    )
+}
+
+pub(crate) fn export_packed_cf_archive_with_reference_index(
+    archive: PackedCfArchive,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    base: Option<&mssql_dump::extension::ResolvedIndexes>,
+) -> Result<StorageImageSourceExportReport> {
     if !is_extension(&archive) {
+        if base.is_some() {
+            anyhow::bail!("--base-source is only supported for extension (.cfe) export");
+        }
         return mssql_dump::export_packed_cf_archive_to_source(
             archive,
             output_dir,
@@ -52,7 +86,7 @@ pub fn export_packed_cf_archive_to_source(
         );
     }
     let (_, source_profile, entries) = archive.into_parts();
-    mssql_dump::extension::export_extension_entries_to_source(
+    mssql_dump::extension::export_extension_entries_with_base_to_source(
         source_profile.as_str(),
         entries
             .into_iter()
@@ -61,6 +95,7 @@ pub fn export_packed_cf_archive_to_source(
         output_dir,
         overwrite,
         source_version,
+        base.map(base_context::provider),
     )
 }
 
@@ -74,14 +109,33 @@ pub fn export_entries_to_source(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
+    export_entries_with_base_to_source(
+        source_profile,
+        entries,
+        output_dir,
+        overwrite,
+        source_version,
+        None,
+    )
+}
+
+pub(crate) fn export_entries_with_base_to_source(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    base: Option<&mssql_dump::extension::ResolvedIndexes>,
+) -> Result<StorageImageSourceExportReport> {
     let has = |wanted: &str| entries.iter().any(|(name, _)| name == wanted);
     if has("configinfo") && !has("root") {
-        return mssql_dump::extension::export_extension_entries_to_source(
+        return mssql_dump::extension::export_extension_entries_with_base_to_source(
             source_profile,
             entries,
             output_dir,
             overwrite,
             source_version,
+            base.map(base_context::provider),
         );
     }
     mssql_dump::export_packed_entries_to_source(

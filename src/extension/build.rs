@@ -16,6 +16,8 @@ use ibcmd_core::storage::{
 use std::collections::BTreeMap;
 use std::path::Path;
 
+mod source_equivalence;
+
 pub(crate) struct Compilation {
     pub patch: StoragePatch,
     pub(super) verified_configuration: Vec<u8>,
@@ -26,7 +28,22 @@ pub(crate) struct Compilation {
     pub non_source_files: usize,
 }
 pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
-    let stage = crate::mssql::empty_stage::prepare_empty_stage(root, Some(version.as_str()))?;
+    patch_with_base(root, version, None)
+}
+
+pub(crate) fn patch_with_base(
+    root: &Path,
+    version: InfobaseConfigSourceVersion,
+    base_source: Option<&Path>,
+) -> Result<Compilation> {
+    let base = base_source
+        .map(|root| super::base_context::read(root, version))
+        .transpose()?;
+    let stage = crate::mssql::empty_stage::prepare_empty_stage_with_base(
+        root,
+        Some(version.as_str()),
+        base.as_ref(),
+    )?;
     if !stage.context.extension {
         bail!("CFE compilation requires an extension source package");
     }
@@ -36,8 +53,13 @@ pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result
         .collect::<Vec<_>>();
     if !failures.is_empty() {
         bail!(
-            "{} extension rows cannot be compiled without a base:\n{}",
+            "{} extension rows cannot be compiled {}:\n{}",
             failures.len(),
+            if base.is_some() {
+                "with the supplied main-configuration reference context"
+            } else {
+                "without a base"
+            },
             failures.join("\n")
         );
     }
@@ -66,7 +88,13 @@ pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result
         "configinfo".into(),
         crate::module_blob::deflate_raw(&manifest)?,
     );
-    let verified_configuration = verify_source(root, &entries, version)?;
+    let verified_configuration = verify_source(
+        root,
+        &entries,
+        version,
+        base.as_ref(),
+        &stage.context.descriptors.index,
+    )?;
     let retained: usize = entries.values().map(Vec::len).sum();
     let patch = entries
         .into_iter()
@@ -479,13 +507,15 @@ pub(super) fn verify_source(
     root: &Path,
     entries: &BTreeMap<String, Vec<u8>>,
     version: InfobaseConfigSourceVersion,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    source_index: &crate::metadata_model::index::ConfigIndex,
 ) -> Result<Vec<u8>> {
     let out = ExportScratch(std::env::temp_dir().join(format!(
         "ibcmd-cfe-build-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()
     )));
-    let report = super::export_entries_to_source(
+    let report = super::export_entries_with_base_to_source(
         "storage:cfe-bootstrap",
         entries
             .iter()
@@ -494,6 +524,7 @@ pub(super) fn verify_source(
         &out.0,
         false,
         version,
+        base,
     )?;
     if report.storage.failed != 0 || report.storage.opaque != 0 {
         let errors = report
@@ -529,7 +560,15 @@ pub(super) fn verify_source(
         .collect::<std::collections::BTreeSet<_>>();
     let differences = names
         .into_iter()
-        .filter(|n| expected.get(*n) != actual.get(*n))
+        .filter(|n| match (expected.get(*n), actual.get(*n)) {
+            (Some(expected), Some(actual)) if expected == actual => false,
+            (Some(expected), Some(actual)) if n.ends_with(".xml") => {
+                !source_equivalence::native_normalization(expected, actual, base, |name| {
+                    source_index.generated_types.contains_key(name)
+                })
+            }
+            _ => true,
+        })
         .cloned()
         .collect::<Vec<_>>();
     if !differences.is_empty() {
@@ -540,7 +579,7 @@ pub(super) fn verify_source(
             out.0.display()
         );
     }
-    expected
+    actual
         .get("Configuration.xml")
         .cloned()
         .context("strict extension proof has no Configuration.xml")
@@ -571,6 +610,7 @@ mod tests {
         let verified = super::super::first_install_package::compile_source(
             &root.0,
             InfobaseConfigSourceVersion::V2_21,
+            None,
         )
         .unwrap();
         assert_eq!(verified.name(), "_ДемоПустоеРасширение");

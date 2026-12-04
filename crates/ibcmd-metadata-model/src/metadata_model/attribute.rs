@@ -67,6 +67,18 @@ pub fn attribute_body(
     properties: &Element,
     context: &DescriptorContext,
 ) -> Result<Brace> {
+    attribute_body_with_type_pattern(uuid, properties, context, None)
+}
+
+/// Compile the ordinary attribute body with an explicitly inherited pattern
+/// instead of a source Type. This is used for adopted constants whose Type
+/// is uncontrolled and omitted from the extension XML.
+pub(crate) fn attribute_body_with_type_pattern(
+    uuid: &str,
+    properties: &Element,
+    context: &DescriptorContext,
+    inherited_type_pattern: Option<&Brace>,
+) -> Result<Brace> {
     let fill_value = match properties.child("FillValue") {
         // Owners without a fill value (constants) store the empty string.
         None => empty_string_value(),
@@ -74,7 +86,10 @@ pub fn attribute_body(
     };
     Ok(brace_list![
         Brace::num(27),
-        typed_header(uuid, properties, context)?,
+        match inherited_type_pattern {
+            Some(pattern) => brace_list![Brace::num(2), md_base(uuid, properties), pattern.clone()],
+            None => typed_header(uuid, properties, context)?,
+        },
         bool_prop(properties, "PasswordMode")?,
         localized_prop(properties, "Format"),
         localized_prop(properties, "ToolTip"),

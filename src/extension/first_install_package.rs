@@ -115,13 +115,19 @@ impl FirstInstallPackage {
         self,
         root: &Path,
         version: InfobaseConfigSourceVersion,
+        base_source: Option<&Path>,
     ) -> Result<VerifiedFirstInstallPackage> {
         let entries = self
             .rows
             .iter()
             .map(|row| (row.logical_name.clone(), row.binary_data.clone()))
             .collect::<BTreeMap<_, _>>();
-        let verified_configuration = super::build::verify_source(root, &entries, version)?;
+        let base = base_source
+            .map(|root| super::base_context::read(root, version))
+            .transpose()?;
+        let context = crate::metadata_model::DescriptorContext::new(root, version.as_str())?;
+        let verified_configuration =
+            super::build::verify_source(root, &entries, version, base.as_ref(), &context.index)?;
         self.bind_verified_source(&verified_configuration, version)
     }
 
@@ -195,8 +201,9 @@ impl VerifiedFirstInstallPackage {
 pub fn compile_source(
     root: &Path,
     version: InfobaseConfigSourceVersion,
+    base_source: Option<&Path>,
 ) -> Result<VerifiedFirstInstallPackage> {
-    let compilation = super::build::patch(root, version)?;
+    let compilation = super::build::patch_with_base(root, version, base_source)?;
     let rows = compilation
         .patch
         .into_compiled()?

@@ -181,6 +181,7 @@ fn form_facts(lines: &[&str]) -> FormFacts {
 
 const DYNAMIC_LIST: &str = "cfg:DynamicList";
 const VALUE_LIST: &str = "v8:ValueListType";
+const VALUE_TREE: &str = "v8:ValueTree";
 
 /// The properties a dynamic-list table always writes, in the order it writes
 /// them (between its own properties and its context menu).
@@ -322,8 +323,10 @@ impl<'a> Upgrade<'a> {
             let text = self.lines[*child].trim_start_matches('\t');
             text.strip_prefix("<DataPath>")?.strip_suffix("</DataPath>")
         });
-        // A table over a dynamic list or a value list has no row filter; a
-        // dynamic list also writes its refresh and choice settings.
+        // A table over a dynamic list, value list or value tree has no row
+        // filter; a dynamic list also writes its refresh and choice settings.
+        // The native three-build Coverage CFE and a census of 205 directly
+        // bound value-tree tables (173 forms) all omit the nil RowFilter.
         let source_type = data_path
             .filter(|path| !path.contains('.'))
             .and_then(|path| {
@@ -337,7 +340,8 @@ impl<'a> Upgrade<'a> {
         let supports_row_filter = match data_path {
             None => false,
             Some(path) if path.contains('.') => true,
-            Some(_) => source_type.is_some_and(|name| name != DYNAMIC_LIST && name != VALUE_LIST),
+            Some(_) => source_type
+                .is_some_and(|name| !matches!(name, DYNAMIC_LIST | VALUE_LIST | VALUE_TREE)),
         };
         let needs_row_filter = supports_row_filter && !child_names.contains(&"RowFilter");
         let needs_dynamic_list_defaults = is_dynamic_list && !child_names.contains(&"AutoRefresh");
@@ -466,6 +470,25 @@ mod tests {
             "\t\t\t<DataPath>Объект.Строки</DataPath>\n\t\t\t<RowFilter xsi:nil=\"true\"/>\n\t\t\t<ContextMenu name=\"ТКонтекстноеМеню\" id=\"2\"/>\n\t\t\t<AutoCommandBar name=\"ТКоманднаяПанель\" id=\"3\"/>\n\t\t\t<ExtendedTooltip name=\"ТРасширеннаяПодсказка\" id=\"5\"/>\n\t\t\t<SearchStringAddition name=\"ТСтрокаПоиска\" id=\"4\">\n\t\t\t\t<AdditionSource>\n\t\t\t\t\t<Item>Т</Item>\n\t\t\t\t</AdditionSource>\n\t\t\t\t<ContextMenu name=\"ТСтрокаПоискаКонтекстноеМеню\" id=\"6\"/>\n\t\t\t\t<ExtendedTooltip name=\"ТСтрокаПоискаРасширеннаяПодсказка\" id=\"7\"/>\n\t\t\t</SearchStringAddition>",
         );
         assert!(upgraded.contains(&expected), "{upgraded}");
+    }
+
+    #[test]
+    fn row_filter_defaults_depend_on_the_direct_collection_type() {
+        for (kind, expected) in [
+            ("v8:ValueTable", true),
+            (VALUE_TREE, false),
+            (VALUE_LIST, false),
+        ] {
+            let xml = crlf(&format!(
+                "<Form>\n\t<ChildItems>\n\t\t<Table name=\"Grid\" id=\"1\">\n\t\t\t<DataPath>Rows</DataPath>\n\t\t\t<ContextMenu name=\"Menu\" id=\"2\"/>\n\t\t\t<AutoCommandBar name=\"Bar\" id=\"3\"/>\n\t\t</Table>\n\t</ChildItems>\n\t<Attributes>\n\t\t<Attribute name=\"Rows\" id=\"1\">\n\t\t\t<Type>\n\t\t\t\t<v8:Type>{kind}</v8:Type>\n\t\t\t</Type>\n\t\t</Attribute>\n\t</Attributes>\n</Form>"
+            ));
+            let upgraded = upgrade_items(&xml).unwrap();
+            assert_eq!(
+                upgraded.contains("<RowFilter xsi:nil=\"true\"/>"),
+                expected,
+                "{kind}"
+            );
+        }
     }
 
     #[test]

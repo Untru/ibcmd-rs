@@ -32,7 +32,7 @@ pub struct FirstInstallCheckReport {
     pub publication_supported: bool,
     pub publication_blocker: String,
     pub claimed_platform_profile: String,
-    pub configuration_id: Uuid,
+    pub configuration_id: String,
     pub storage_format: u32,
     pub graph_rows: usize,
     pub packed_bytes: u64,
@@ -87,8 +87,16 @@ pub fn check(args: &MssqlExtensionFirstInstallCheckArgs) -> Result<FirstInstallC
     // build to an older write profile.
     let native_profile = MssqlNativePlatformProfile::from_str(&args.platform_profile, false).ok();
     let verified = match (&args.cfe, &args.source_dir) {
-        (Some(cfe), Some(source)) => Some(read_package(cfe)?.verify_source(source, xml_version)?),
-        (None, Some(source)) => Some(compile_source(source, xml_version)?),
+        (Some(cfe), Some(source)) => Some(read_package(cfe)?.verify_source(
+            source,
+            xml_version,
+            args.base_source.as_deref(),
+        )?),
+        (None, Some(source)) => Some(compile_source(
+            source,
+            xml_version,
+            args.base_source.as_deref(),
+        )?),
         (Some(_), None) => None,
         (None, None) => bail!("first-install check needs --cfe or --source-dir"),
     };
@@ -138,7 +146,7 @@ pub fn check(args: &MssqlExtensionFirstInstallCheckArgs) -> Result<FirstInstallC
         publication_supported: false,
         publication_blocker,
         claimed_platform_profile: args.platform_profile.clone(),
-        configuration_id: package.configuration_id(),
+        configuration_id: package.configuration_id().to_string(),
         storage_format: package.manifest().storage_format,
         graph_rows: package.rows().len(),
         packed_bytes: package.packed_bytes(),
