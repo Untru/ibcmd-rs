@@ -199,6 +199,27 @@ reset, repeat and inverse are covered by the respective scenarios.
 The programmatic SQL cases use the own-initialized store state; populated
 application store preservation is independently proved by the File
 regression above and still needs an actual populated SQL run.
+
+### Populated SQL stores
+
+The expanded generated harness in `cb4a2840682b11cd8f162beb7fe5c810ecc8d9ab`
+binds the complete exact catalog of the compact Constant and Catalog
+relations before DML, using the existing disposable-target custody guard.
+It sets the single Constant to a nonempty string and inserts two Catalog
+rows with different identities and opposite Boolean attribute values.
+It verifies that only the two declared application relations changed.
+All four populated SQL runs with the same sealed `0c8b470d5` product
+binary passed the unchanged non-Boolean-activation refusal, reset,
+Catalog Boolean visibility location, complete inverse and repeat with
+exact source/cache readback, unchanged schema and every populated row.
+Receipt `own-functional-option-stores-sql-1e7c6a98c14a4ff0a19cc810d4252ad3/manifest.json`,
+SHA256 `00eaf1d1b307e0d021d3c37cf3c5f1a43fc86de21d8d82e55faab69e8701b3a3`.
+All four owned databases were dropped and absence verified; 18,672,400
+bytes of case scratch and both generated seeds were removed.
+This closes the measured programmatic/Catalog store preservation lane;
+the additional scalar variants have typed first/retained planner tests,
+not independent native or exhaustive populated SQL parity for every
+possible store type. Unmeasured nil Location remains outside this proof.
 The corrected own-only `combined_functional_option_preserves_qualified_form_references_both_profiles`
 passed **1/1** on both exact profiles (98.97 seconds in the debug harness).
 

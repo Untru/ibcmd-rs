@@ -206,3 +206,20 @@ source route; whole-object removal and unproved omission remain refusals.
 Targeted regression results: two delta-stage tests, three stage-guard
 tests and one override-stage removal test passed. The four live MSSQL
 failures still require replay on the corrected sealed build.
+
+### Corrected MSSQL replay
+
+The clean `cb4a2840682b11cd8f162beb7fe5c810ecc8d9ab` iter candidate
+(SHA256 `091569bd92bc7f432c312fc29ec2d89e222165f0e4897fc4bd2a4d381a4a0e38`)
+ran precisely the four previously refused cases: both directions of
+retained optional Rights removal/addition on both exact MSSQL profiles.
+**4/4 passed**, with exact staged/source readback, application, repeat,
+inverse source and inflated registry, and no native invocation.
+All four disposable databases were dropped and verified absent; their
+31,397,468 bytes of case scratch were removed.
+Receipt `own-retained-registry-sql-df093bef1783408e9c9fcbd6869f8773/manifest.json`,
+SHA256 `f133a43694083b14358b0f7080d8634e21f5f347d5858401ea09e497c1c0eecc`.
+This resolves all four failures from the expanded 48-case cohort: along
+with the prior 16/16 cases, every one of these 64 no-assigned-user SQL
+scenarios has passed across the exact sealed checkpoints. It is not a
+single-build complete Role or assigned-user structural acceptance claim.

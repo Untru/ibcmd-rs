@@ -209,7 +209,9 @@ and `verify-change` / `review-change` to each integrated increment.
   [EDS Form descriptor envelope](evidence/eds-form-envelope-20261204.md)
   binds actual declared Table and Cube owners in the source compiler and
   uses an independently verified direct record; the raw public CF witness
-  and both-profile 118-test metadata-model run pass. DimensionTable's
+  and both-profile 118-test metadata-model run pass. Both profiles also
+  pass the complete own Table/Cube Form XML/CF/XML inverse including
+  ConfigDumpInfo and correct nested paths. DimensionTable's
   envelope, service projection and all-backend initial/existing publication
   remain open under the managed external-source Form requirement.
   Existing Role Rights now have closed descriptor/target graph validation,
@@ -250,7 +252,11 @@ and `verify-change` / `review-change` to each integrated increment.
   removal/restoration regression pass. The completed live own SQL matrix
   adds 16/16 cases (MSSQL/PG, both profiles; retained rename, remove last,
   add first with Rights, retained Rights edit) and 974 successful steps,
-  with exact inverse/repeat and verified cleanup. The
+  with exact inverse/repeat and verified cleanup. The expanded 48-case
+  cohort passed 44 initially; the four retained Rights omission failures
+  were corrected and all four sealed MSSQL retests pass. Thus 64/64
+  specified no-assigned-user SQL cases have successful receipts across
+  checkpoints. The
   [populated Role File controls](evidence/retained-role-runtime-users-20261204.md)
   prove descriptive edits with assigned users, without changing any rights
   body or user assignment; all eight directions were replayed on clean
@@ -383,6 +389,10 @@ and `verify-change` / `review-change` to each integrated increment.
   first controls isolate the descriptor and runtime-instance differences.
   [Existing job oracle scope](evidence/existing-scheduled-job-oracle-scope-20261203.md)
   binds the next same-stage measurement, including user-edited runtime data.
+  [Own SQL schedule-body lifecycle](evidence/retained-scheduled-job-publication-20261204.md)
+  now passes all four backend/profile combinations and 20 directed stages
+  (replace, remove, re-add, off and on), with rollback/recovery, exact
+  source, repeat, populated runtime preservation and verified cleanup.
   Empty IntegrationService: [native Coverage relation contract](evidence/initial-integration-service-20261203.md);
   three exact schema layouts from four frozen native postimages and portable
   proof, standalone/multiple/channel and live backend acceptance remain open.
@@ -574,12 +584,13 @@ and `verify-change` / `review-change` to each integrated increment.
   cache, on all three backends and both exact profiles. Both File and all
   four SQL combinations pass privilege/order/inverse and repeat with
   immediate scratch cleanup. [Evidence](evidence/functional-option-native-domain-order-20261204.md).
-- [ ] 6-fo-programmatic. Bind measured direct Catalog.Attribute Boolean
+- [x] 6-fo-programmatic. Bind measured direct Catalog.Attribute Boolean
   visibility locations and exact scalar programmatic no-Content locations
   for first and retained publication, preserving physical store state and
   refusing unproved type/location combinations.
-  Four own-only SQL programmatic/Catalog cases pass on both profiles;
-  populated SQL preservation remains open.
+  Both File profiles, four own-only SQL programmatic/Catalog cases with
+  populated data and the typed scalar planner tests pass (both profiles).
+  [Evidence](evidence/functional-option-native-domain-order-20261204.md).
   [Design](design-functional-option-order-privilege-programmatic.md).
 - [ ] 9a. Run affected tests, staged corpus/policy guards and required CI;
   obtain independent review and audit the full objective against the

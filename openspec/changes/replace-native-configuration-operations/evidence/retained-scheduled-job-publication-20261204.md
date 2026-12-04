@@ -650,3 +650,27 @@ tests 3/3 including the former RED and prior Form/module controls; actual
 export TreeComparer Schedule identity test 1/1; override-stage 12/12;
 policy pass. A new full live body removal/re-addition/inverse must still
 be measured on the corrected sealed candidate.
+
+## Completed own SQL schedule-body matrix (2026-12-04)
+
+The corrected clean `0c8b470d5625b362b4c8a9dba25940da4d14edfd`
+candidate, SHA256 `edf34855a1e85dd7c1821dbb48504d80817ca5d3133b0bf3772b4273580f877a`,
+passed `tools/own-scheduled-job-sql.py --schedule-body` on both backends
+and both exact platform profiles. Every case binds the owned target,
+initial body and populated runtime rows; five actual transitions
+(replace, remove, re-add, off, on) each have exact source readback and
+repeat. The malformed ActivationCondition negative preserved the entire
+preimage on every route. The MSSQL rehearsal/backup/restore and PostgreSQL
+transactional recovery/reapply checks all passed. No native invocation.
+
+| Backend/profile | Receipt directory under the lab | SHA256 of manifest.json |
+| --- | --- | --- |
+| MSSQL 8.3.27.2214 | `own-scheduled-job-sql-ecbc880865834cb1b82f5928b646aba9` | `404bd9d70a2bdab3c1a6de4e33f8421761a3506c4ae77b144493eb44dffb8bab` |
+| PostgreSQL 8.3.27.2214 | `own-scheduled-job-sql-1c2679aea5014c0ba9a6a10c4c899897` | `b83c455086ed9f2f614f555cce27fca8b20ec7b87e65b905c59b4a489d23db0f` |
+| MSSQL 8.5.1.1529 | `own-scheduled-job-sql-5e0075ecee9c44859a25afe260d37376` | `f7334fb60abfe231b532c6b172f58636b03ee03e6b3c9af296f4149c57ef8089` |
+| PostgreSQL 8.5.1.1529 | `own-scheduled-job-sql-bc62c38f8fb44660805892bc59c9410c` | `fb79cb9fba6140dec8a80343d6c234a3080aad601b05591bbcf8044d404f164f` |
+
+All four disposable databases were dropped, absence verified, and
+88,191,886 bytes of disposable scratch removed immediately; compact receipts
+remain. This proves the measured own-only body lifecycle and does not claim
+new independent platform same-stage parity or arbitrary mixed stages.
