@@ -514,15 +514,33 @@ fn key(table: &Table, index: &IndexDefinition, row: &Row, collation: Collation) 
             .position(|field| field.name == component.name)
             .ok_or_else(|| corrupt("unknown index field"))?;
         let field = &table.fields[at];
-        if field.nullable {
-            return Err(refused(format!(
-                "{}: nullable index encoding needs native evidence",
-                index.name
-            )));
-        }
         let cell = row
             .get(at)
             .ok_or_else(|| refused("index record has too few fields"))?;
+        if field.nullable {
+            // Both independently observed File runtime registration indexes
+            // use a marker followed by the entire six-byte numeric(10,0)
+            // component. NULL is 00 01 00 00 00 00 00, not a zero-filled
+            // numeric payload. Non-null uses 01 and the ordinary numeric
+            // index encoding below. Other nullable types need their own
+            // measured serialization contract.
+            if field.kind != FieldKind::Numeric || field.length != 10 || field.precision != 0 {
+                return Err(refused(format!(
+                    "{}: nullable index encoding needs native evidence",
+                    index.name
+                )));
+            }
+            capacity += 1;
+            if cell == &Null {
+                let payload_width = field.size() - 1;
+                key.push(0);
+                key.push(1);
+                key.resize(key.len() + payload_width - 1, 0);
+                capacity += payload_width;
+                continue;
+            }
+            key.push(1);
+        }
         match (field.kind, cell) {
             (FieldKind::Binary, Binary(bytes)) => {
                 capacity += bytes.len();
@@ -845,6 +863,81 @@ pub(crate) fn binary_bytes(rows: &[Row]) -> u64 {
 mod tests {
     use super::*;
     use crate::IndexField;
+
+    #[test]
+    fn nullable_registration_message_index_matches_both_runtime_profiles() {
+        let field = |name: &str, kind, length, nullable| Field {
+            name: name.into(),
+            kind,
+            nullable,
+            length,
+            precision: 0,
+            case_insensitive: false,
+        };
+        let binary = |name, length| field(name, FieldKind::Binary, length, false);
+        let definition = IndexDefinition {
+            name: "BYNODEMESSAGE".into(),
+            unique: true,
+            fields: [
+                ("NODETYPE", 4),
+                ("NODE", 16),
+                ("MESSAGE", 0),
+                ("OBJECT", 16),
+            ]
+            .into_iter()
+            .map(|(name, length)| IndexField {
+                name: name.into(),
+                length,
+            })
+            .collect(),
+        };
+        let table = Table {
+            name: "REGISTRATION".into(),
+            fields: vec![
+                binary("NODETYPE", 4),
+                binary("NODE", 16),
+                field("MESSAGE", FieldKind::Numeric, 10, true),
+                binary("OBJECT", 16),
+            ],
+            index_names: vec![definition.name.clone()],
+            indexes: vec![definition],
+            records_page: 0,
+            blob_page: 0,
+            index_page: 0,
+        };
+        let definition = &table.indexes[0];
+        // Independent 8.3.27.2214 and 8.5.1.1529 native runtime data
+        // registration indexes: the same seven-byte MessageNo component,
+        // between NodeRRef and the registered object's sixteen bytes.
+        let prefix = vec![0, 0, 0, 53]
+            .into_iter()
+            .chain([0x42; 16])
+            .collect::<Vec<_>>();
+        let suffix = [0x71; 16];
+        let witness = [
+            (Null, [0, 1, 0, 0, 0, 0, 0]),
+            (Number("7".into()), [1, 0x10, 0, 0, 0, 0, 0x70]),
+        ];
+        for (message, component) in witness {
+            let row = vec![
+                Binary(vec![0, 0, 0, 53]),
+                Binary(vec![0x42; 16]),
+                message,
+                Binary(suffix.to_vec()),
+            ];
+            let expected = prefix
+                .iter()
+                .copied()
+                .chain(component)
+                .chain(suffix)
+                .collect::<Vec<_>>();
+            assert_eq!(index_width(&table, definition).unwrap(), expected.len());
+            assert_eq!(
+                key(&table, definition, &row, Collation::Russian).unwrap(),
+                expected
+            );
+        }
+    }
 
     fn indexed_text(length: u32, kind: FieldKind) -> Table {
         let definition = IndexDefinition {
