@@ -6821,14 +6821,15 @@ fn prepare_form_body_row(
     // restores the older order, in which a form with item assets first tries
     // to keep the target's own row unchanged.
     let native_items_root = form_path.with_file_name("Form").join("Items");
+    let base = if form_xml.is_empty() || base_free(sql) {
+        None
+    } else {
+        read_config_blob(sql, database, &body_id)
+            .with_context(|| format!("failed to read the base body of {}", form_path.display()))?
+    };
     let native = || {
         (!form_xml.is_empty())
             .then(|| {
-                let base = if base_free(sql) {
-                    None
-                } else {
-                    fetch_config_blob(sql, database, &body_id).ok()
-                };
                 ibcmd_form_writer::pack_native_form_body_blob_for_patch(
                     &form_xml,
                     module_text.as_deref(),
@@ -6873,7 +6874,8 @@ fn prepare_form_body_row(
             0,
             source.is_some(),
         )?;
-        if blockers.is_empty() {
+        // A stored body may have settings the source cannot express.
+        if blockers.is_empty() && base.is_none() {
             let packed = pack_form_body_blob_from_form_xml_base_free(
                 &form_xml,
                 module_text.as_deref(),
@@ -8637,6 +8639,12 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
     if base_free(sql) {
         bail!("{BASE_FREE_MISSING_ROW} {file_name}");
     }
+    read_config_blob(sql, database, file_name)?
+        .ok_or_else(|| anyhow!("Config row not found: {file_name}"))
+}
+
+/// A missing row is allowed when compiling a new object; read failures still abort the stage.
+fn read_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<Option<Vec<u8>>> {
     if let Some((prefetched_database, rows)) = PREFETCHED_BASE_ROWS.get()
         && prefetched_database == database
     {
@@ -8647,10 +8655,7 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
             .filter(|(aliased_database, _)| aliased_database == database)
             .and_then(|(_, aliases)| aliases.get(file_name))
             .map_or(file_name, String::as_str);
-        return rows
-            .get(stored)
-            .map(|bytes| bytes.as_ref().clone())
-            .ok_or_else(|| anyhow!("Config row not found: {file_name}"));
+        return Ok(rows.get(stored).map(|bytes| bytes.as_ref().clone()));
     }
     // A dry run over a large tree fetches thousands of base rows one query
     // at a time (ERP УХ: over an hour through sqlcmd).
@@ -8659,19 +8664,20 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
     // in place of the query.
     if let Some(dir) = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR") {
         let path = PathBuf::from(dir).join(format!("{file_name}__part0.bin"));
-        if let Ok(bytes) = fs::read(&path) {
-            return Ok(bytes);
-        }
-        // Offline, the directory is the whole table: what it lacks, the
-        // database lacks.
-        if OFFLINE_STAGE.load(std::sync::atomic::Ordering::Relaxed) {
-            bail!("Config row not found: {file_name}");
+        match fs::read(&path) {
+            Ok(bytes) => return Ok(Some(bytes)),
+            // Offline, the directory is the whole table.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if OFFLINE_STAGE.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Ok(None);
+                }
+            }
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         }
     }
     let history = active_generation_history(sql, database)?;
     if !history.is_empty() {
-        return fetch_effective_row(sql, database, file_name, &history)?
-            .ok_or_else(|| anyhow!("Config row not found: {file_name}"));
+        return fetch_effective_row(sql, database, file_name, &history);
     }
     if let SqlBackend::Client(client) = sql.backend() {
         ensure_online("run a query")?;
@@ -8686,14 +8692,16 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
             }
             Ok(())
         })?;
-        let (data_size, bytes) = row.ok_or_else(|| anyhow!("Config row not found: {file_name}"))?;
+        let Some((data_size, bytes)) = row else {
+            return Ok(None);
+        };
         if bytes.len() as i64 != data_size {
             bail!(
                 "Config row {file_name} DataSize {data_size} does not match BinaryData length {}",
                 bytes.len()
             );
         }
-        return Ok(bytes);
+        return Ok(Some(bytes));
     }
     let query = format!(
         "SET NOCOUNT ON; USE {db};\n\
@@ -8711,9 +8719,9 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
     let json = query_json_required(sql, &query, &format!("fetch_config_blob({file_name})"))?;
     let mut rows: Vec<BinaryBlobRow> = serde_json::from_str(&json)
         .with_context(|| format!("failed to parse Config blob JSON for {file_name}"))?;
-    let row = rows
-        .pop()
-        .ok_or_else(|| anyhow!("Config row not found: {file_name}"))?;
+    let Some(row) = rows.pop() else {
+        return Ok(None);
+    };
     let bytes = decode_hex(&row.binary_hex)?;
     if bytes.len() != row.data_size as usize {
         return Err(anyhow!(
@@ -8723,7 +8731,7 @@ fn fetch_config_blob(sql: &SqlExec, database: &str, file_name: &str) -> Result<V
             bytes.len()
         ));
     }
-    Ok(bytes)
+    Ok(Some(bytes))
 }
 
 fn database_exists(sql: &SqlExec, database: &str) -> Result<bool> {

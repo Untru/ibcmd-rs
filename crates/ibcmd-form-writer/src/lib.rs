@@ -24235,9 +24235,13 @@ pub fn pack_native_form_body_blob_for_patch(
     items_root: Option<&Path>,
     base: Option<&[u8]>,
 ) -> Result<PackedRawDeflatedBlob> {
-    let defaults = base
-        .and_then(RootPatchDefaults::from_base)
-        .unwrap_or_default();
+    let xml_2_21 = form::load_8_5_1::is_xml_2_21_form(form_xml);
+    let defaults = match base {
+        Some(base) if !xml_2_21 => {
+            RootPatchDefaults::from_base(base).context("cannot read stored Form root defaults")?
+        }
+        _ => RootPatchDefaults::default(),
+    };
     let body = compile_native_form_body_with_defaults(
         form_xml,
         module_text,
@@ -24245,7 +24249,7 @@ pub fn pack_native_form_body_blob_for_patch(
         items_root,
         defaults,
     )?;
-    let body = if form::load_8_5_1::is_xml_2_21_form(form_xml) {
+    let body = if xml_2_21 {
         body
     } else {
         form::load_8_5_1::format_8_3_form_storage(&body)?
@@ -25264,6 +25268,24 @@ mod tests {
         assert!(defaults.catalog_storage_defaults);
         assert!(!defaults.empty_group_list);
         Ok(())
+    }
+
+    #[test]
+    fn refuses_an_unreadable_existing_form_instead_of_using_defaults() {
+        let xml = format!("{FORM_XML_HEAD}</Form>");
+        let error = super::pack_native_form_body_blob_for_patch(
+            xml.as_bytes(),
+            None,
+            None,
+            None,
+            Some(b"not a stored form"),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot read stored Form root defaults")
+        );
     }
 
     #[test]
