@@ -10,6 +10,7 @@
 //! extension extends.
 
 pub mod adopted;
+pub mod first_install_package;
 // The readers of an object's adoption and of its predefined items' extension
 // state, moved to the dump readers' crate; their paths stay.
 pub use ibcmd_dump_readers::extension::{adoption, predefined};
@@ -17,6 +18,11 @@ pub mod root;
 
 pub(crate) mod base_context;
 pub(crate) mod build;
+
+// The extension exporter owns process-global model settings. In-process
+// tests in different root modules must not run it concurrently.
+#[cfg(test)]
+pub(crate) static TEST_EXPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use std::path::Path;
 

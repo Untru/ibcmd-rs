@@ -683,12 +683,7 @@ pub fn export_extension_entries_with_base_to_source(
     let root_payload = names.get(root_name.as_str()).with_context(|| {
         format!("CFE manifest maps missing row {root_name} (configuration root)")
     })?;
-    let root = normalize_row(root_payload)
-        .context("CFE configuration root descriptor")?
-        .context("CFE configuration root has no adopted header")?;
-    if !root.is_root {
-        bail!("CFE manifest identity {root_name} does not name a configuration root");
-    }
+    validate_cfe_root_descriptor(root_payload, &root_name)?;
     let mut mapped = BTreeSet::new();
     for entry in &manifest.entries {
         let payload = names
@@ -1046,6 +1041,18 @@ struct NormalizedRow {
     adopted: Vec<AdoptedHeader>,
     /// The row is the root `Configuration` record (`{2,...}`).
     is_root: bool,
+}
+
+/// Verify the CFE-specific adopted configuration envelope before using the
+/// manifest identity. This does not interpret or regenerate its signature.
+pub fn validate_cfe_root_descriptor(packed: &[u8], root_name: &str) -> Result<()> {
+    let root = normalize_row(packed)
+        .context("CFE configuration root descriptor")?
+        .context("CFE configuration root has no adopted header")?;
+    if !root.is_root {
+        bail!("CFE manifest identity {root_name} does not name a configuration root");
+    }
+    Ok(())
 }
 
 fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
