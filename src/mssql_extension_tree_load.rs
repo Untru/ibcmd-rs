@@ -632,6 +632,43 @@ fn metadata_descriptor(path: &str, bytes: &[u8]) -> bool {
     }
 }
 
+fn retained_module_descriptor(
+    path: &str,
+    active: &Path,
+    source: &Path,
+    wanted: &[u8],
+    proposed: Option<&[u8]>,
+) -> Result<bool> {
+    let Some(name) = path
+        .strip_prefix("CommonModules/")
+        .and_then(|file| file.strip_suffix(".xml"))
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+    else {
+        return Ok(false);
+    };
+    let descriptor = active.join(path);
+    if !descriptor.is_file() {
+        return Ok(false);
+    }
+    let stored = std::fs::read(descriptor)?;
+    if proposed.is_some_and(|back| !same_content(path, &stored, back))
+        || !ibcmd_xml::source_defaults::adopted_module_with_retained_body_equal(&stored, wanted)
+    {
+        return Ok(false);
+    }
+    let body = format!("CommonModules/{name}/Ext/Module.bsl");
+    let (old, new) = (active.join(&body), source.join(&body));
+    if !old.is_file() || !new.is_file() {
+        return Ok(false);
+    }
+    let old = std::fs::read(old)?;
+    let new = std::fs::read(new)?;
+    Ok(module_text_normalized(&old)
+        .iter()
+        .any(|byte| !byte.is_ascii_whitespace())
+        && same_content(&body, &old, &new))
+}
+
 /// `diff_trees` for a tree an editor may have saved: `ConfigDumpInfo.xml` is
 /// derived and left out, and a module counts as changed only by its text.
 fn diff_trees_normalized(base: &Path, edited: &Path) -> Result<TreeDiff> {
@@ -645,7 +682,8 @@ fn diff_trees_normalized(base: &Path, edited: &Path) -> Result<TreeDiff> {
             std::fs::read(base.join(path))?,
             std::fs::read(edited.join(path))?,
         );
-        if !same_content(path, &x, &y) {
+        if !same_content(path, &x, &y) && !retained_module_descriptor(path, base, edited, &y, None)?
+        {
             diff.changed.push(path.clone());
         }
     }
@@ -795,7 +833,8 @@ fn verify_export(
         if path == CONFIG_DUMP_INFO {
             continue;
         }
-        let want = expected.root_of(path).join(path);
+        let expected_root = expected.root_of(path);
+        let want = expected_root.join(path);
         let same = match (want.is_file(), back.contains(path)) {
             (true, true) => {
                 let want = std::fs::read(&want).context("expected file")?;
@@ -804,6 +843,13 @@ fn verify_export(
                     || (expected.roles_extended
                         && path == "Configuration.xml"
                         && equivalent_root_with_extended_default_roles(&back, &want))
+                    || retained_module_descriptor(
+                        path,
+                        expected.active_export,
+                        expected_root,
+                        &want,
+                        Some(&back),
+                    )?
             }
             (false, false) => true,
             _ => false,
@@ -1328,6 +1374,55 @@ mod tests {
         assert!(!same_content("М/Ext/Module.bsl", stored, other));
         // Only a module is compared by its text.
         assert!(!same_content("М/Ext/Form.xml", stored, lf));
+    }
+
+    #[test]
+    fn an_implicit_adopted_module_state_requires_the_same_body_and_retained_descriptor() {
+        let active = Scratch::new("active-module");
+        let target = Scratch::new("edt-module");
+        let descriptor = "CommonModules/Example.xml";
+        let body = "CommonModules/Example/Ext/Module.bsl";
+        let stored = br#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20"><CommonModule uuid="00000001-0000-4000-8000-000000000000"><InternalInfo><xr:PropertyState><xr:Property>Module</xr:Property><xr:State>Extended</xr:State></xr:PropertyState></InternalInfo><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Example</Name><Comment/></Properties></CommonModule></MetaDataObject>"#;
+        let edt = String::from_utf8_lossy(stored).replace(
+            "<xr:PropertyState><xr:Property>Module</xr:Property><xr:State>Extended</xr:State></xr:PropertyState>",
+            "\n\t",
+        );
+        for root in [&active.0, &target.0] {
+            std::fs::create_dir_all(root.join(body).parent().unwrap()).unwrap();
+        }
+        std::fs::write(active.0.join(descriptor), stored).unwrap();
+        std::fs::write(target.0.join(descriptor), &edt).unwrap();
+        let changed = || diff_trees_normalized(&active.0, &target.0).unwrap().changed;
+        assert_eq!(changed(), [descriptor]);
+
+        std::fs::write(active.0.join(body), b"Value = 1;\r\n").unwrap();
+        std::fs::write(target.0.join(body), b"Value = 1;\n").unwrap();
+        assert!(changed().is_empty());
+        assert!(
+            !retained_module_descriptor(
+                descriptor,
+                &active.0,
+                &target.0,
+                edt.as_bytes(),
+                Some(edt.as_bytes())
+            )
+            .unwrap()
+        );
+        assert!(
+            retained_module_descriptor(
+                descriptor,
+                &active.0,
+                &target.0,
+                edt.as_bytes(),
+                Some(stored)
+            )
+            .unwrap()
+        );
+
+        std::fs::write(target.0.join(body), b"Value = 2;\n").unwrap();
+        let changed = changed();
+        assert!(changed.iter().any(|path| path == descriptor));
+        assert!(changed.iter().any(|path| path == body));
     }
 
     #[test]

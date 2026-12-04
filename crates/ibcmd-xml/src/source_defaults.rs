@@ -275,6 +275,90 @@ pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
 pub fn metadata_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, false)
 }
+
+/// Compare a retained adopted common module when the caller has already
+/// established that its nonempty source body is unchanged. EDT can omit the
+/// body state that the active image stores and exports as Extended.
+pub fn adopted_module_with_retained_body_equal(native: &[u8], edt: &[u8]) -> bool {
+    const MD: &str = "http://v8.1c.ru/8.3/MDClasses";
+    const XR: &str = "http://v8.1c.ru/8.3/xcf/readable";
+
+    fn with_empty_info(root: &XmlElement, explicit: bool) -> Option<XmlElement> {
+        if root.name().raw() != "MetaDataObject"
+            || namespace(root) != Some(MD)
+            || attr(root, "version") != Some("2.20")
+            || attr(root, "xml:space").is_some()
+        {
+            return None;
+        }
+        let normalized = normalize_adopted_descriptor(root);
+        let root = normalized.as_ref().unwrap_or(root);
+        let mut objects = elements(root);
+        let object = objects.next()?;
+        if object.name().raw() != "CommonModule" || objects.next().is_some() {
+            return None;
+        }
+        let [info, properties] = elements(object).collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        if object.attributes().len() != 1
+            || attr(object, "uuid").is_none()
+            || info.name().raw() != "InternalInfo"
+            || !info.attributes().is_empty()
+            || properties.name().raw() != "Properties"
+            || scalar(properties, "ObjectBelonging") != Some("Adopted")
+        {
+            return None;
+        }
+        let state = XmlReader::from_slice(
+            b"<r xmlns:xr='http://v8.1c.ru/8.3/xcf/readable'><InternalInfo><xr:PropertyState><xr:Property>Module</xr:Property><xr:State>Extended</xr:State></xr:PropertyState></InternalInfo></r>",
+        ).ok()?;
+        let valid = if explicit {
+            root.attributes().iter().any(|attribute| {
+                matches!(attribute.kind(), AttributeKind::Namespace(Some(prefix)) if prefix == "xr")
+                    && attribute.value() == XR
+            }) && crate::source_comparison::source_elements_equal(
+                info,
+                elements(state.root()).next()?,
+            )
+        } else {
+            info.children().iter().all(|node| {
+                matches!(node, XmlNode::Text(text) if text.value().bytes().all(|byte| byte.is_ascii_whitespace()))
+            })
+        };
+        if !valid {
+            return None;
+        }
+        let replace = |parent: &XmlElement, name: &str, next: XmlElement| {
+            parent.with_children(
+                parent
+                    .children()
+                    .iter()
+                    .map(|node| match node {
+                        XmlNode::Element(element) if element.name().raw() == name => {
+                            XmlNode::Element(next.clone())
+                        }
+                        _ => node.clone(),
+                    })
+                    .collect(),
+            )
+        };
+        let object = replace(object, "InternalInfo", info.with_children(vec![]));
+        Some(replace(root, "CommonModule", object))
+    }
+
+    let (Ok(native), Ok(edt)) = (XmlReader::from_slice(native), XmlReader::from_slice(edt)) else {
+        return false;
+    };
+    let (Some(native_root), Some(edt_root)) = (
+        with_empty_info(native.root(), true),
+        with_empty_info(edt.root(), false),
+    ) else {
+        return false;
+    };
+    documents_equal(&native.with_root(native_root), &edt.with_root(edt_root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +434,44 @@ mod tests {
         assert!(!metadata_source_input_equal(
             native.as_bytes(),
             different.as_bytes()
+        ));
+    }
+
+    #[test]
+    fn an_implicit_module_body_state_preserves_other_source_properties() {
+        let owner = "<ObjectBelonging>Adopted</ObjectBelonging>";
+        let header = "<Name>Example</Name><Comment/>";
+        let wrap = |internal: &str, properties: &str| {
+            format!(
+                "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' xmlns:xr='http://v8.1c.ru/8.3/xcf/readable' version='2.20'><CommonModule uuid='00000001-0000-4000-8000-000000000000'><InternalInfo>{internal}</InternalInfo><Properties>{properties}<Server>true</Server></Properties></CommonModule></MetaDataObject>"
+            )
+        };
+        let state = "<xr:PropertyState><xr:Property>Module</xr:Property><xr:State>Extended</xr:State></xr:PropertyState>";
+        let native = wrap(state, &format!("{owner}{header}"));
+        let edt = wrap("\n\t", &format!("{header}{owner}"));
+        assert!(!metadata_source_input_equal(
+            native.as_bytes(),
+            edt.as_bytes()
+        ));
+        assert!(adopted_module_with_retained_body_equal(
+            native.as_bytes(),
+            edt.as_bytes()
+        ));
+        for changed in [
+            edt.replace("<Server>true", "<Server>false"),
+            edt.replace("Adopted", "Own"),
+            edt.replace("\n\t</InternalInfo>", "<!--note--></InternalInfo>"),
+            edt.replace("\n\t</InternalInfo>", &format!("{state}</InternalInfo>")),
+        ] {
+            assert!(!adopted_module_with_retained_body_equal(
+                native.as_bytes(),
+                changed.as_bytes()
+            ));
+        }
+        let unchecked = native.replace("Extended", "Checked");
+        assert!(!adopted_module_with_retained_body_equal(
+            unchecked.as_bytes(),
+            edt.as_bytes()
         ));
     }
 

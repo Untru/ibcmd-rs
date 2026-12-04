@@ -81,3 +81,11 @@ The source comparison SHALL accept the measured EDT 2.20 placement of ObjectBelo
 - **GIVEN** an adopted common module with a recorded synonym
 - **WHEN** the active image is exported for source comparison
 - **THEN** the export includes the synonym value without an Extended state for it.
+
+#### Scenario: EDT leaves a retained module body's Extended state implicit
+
+- **GIVEN** an existing adopted common module with an Extended body, a nonempty body file and an EDT descriptor that leaves the body state implicit
+- **WHEN** the source and active body text and all other descriptor properties match
+- **THEN** the loader preserves the active descriptor and body.
+- **AND** the proposed export must retain the active descriptor and match the source body text.
+- **AND** a missing or changed body, a different explicit state or a changed descriptor property remains a difference.
