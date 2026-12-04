@@ -141,6 +141,35 @@ fn adopted_form_event_edit_preserves_base_form_events() {
 }
 
 #[test]
+fn adopted_base_form_event_edit_is_refused_without_writing() {
+    let (base, tree) = exported(
+        "adopted/form_events_shared",
+        "input.cfe",
+        "load-adopted-base-event",
+    );
+    let form = tree.join("Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form.xml");
+    let original = fs::read_to_string(&form).unwrap();
+    let edited = original.replacen(
+        "<Event name=\"OnCreateAtServer\" callType=\"Before\">ПриСозданииНаСервере</Event>",
+        "<Event name=\"OnCreateAtServer\" callType=\"Before\">ПриСозданииИзменено</Event>",
+        1,
+    );
+    assert_ne!(original, edited);
+    fs::write(&form, edited).unwrap();
+
+    let output = fresh_output("load-adopted-base-event-out", "cfe");
+    let result = load(&tree, &output, &base);
+    assert!(!result.status.success());
+    let report = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(report.contains("does not export back"), "{report}");
+    assert!(!output.exists(), "unsupported edit published a file");
+}
+
+#[test]
 fn extension_module_edit_round_trips() {
     // A .cfe container has no `versions` entry; the edit must still load.
     let (base, tree) = exported("test_extension", "input.cfe", "load-cfe");
