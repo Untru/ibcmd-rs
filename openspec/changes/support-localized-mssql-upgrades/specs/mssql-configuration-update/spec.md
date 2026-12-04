@@ -15,3 +15,19 @@ Extension import SHALL compare the native and EDT positions of an unchanged scal
 - **GIVEN** a native and an EDT root that differ in the ownership value or purpose
 - **WHEN** the caller attempts to stage the extension
 - **THEN** the comparison reports the changed property and the stage remains unmodified.
+
+### Requirement: Update localized DetailedInformation in an extension root
+
+Extension import SHALL support changes to the text of existing localized entries in the root DetailedInformation property when the stored root matches a supported envelope. The import SHALL compare the existing text with the source before replacing it and SHALL verify the exact resulting text by exporting the proposed image before staging it.
+
+#### Scenario: An existing description changes with the extension version
+
+- **GIVEN** a root with a description in multiple languages and a supported storage envelope
+- **WHEN** the input updates text in an existing language, the version, or supported child membership
+- **THEN** the import preserves the other language entries and the other root properties and verifies the resulting source before staging.
+
+#### Scenario: The description does not match the supported layout
+
+- **GIVEN** a changed description with malformed XML, unexpected storage, changed language membership, or a different old value from the active source
+- **WHEN** the caller attempts to stage the extension
+- **THEN** the import rejects the proposal before modifying the stage.

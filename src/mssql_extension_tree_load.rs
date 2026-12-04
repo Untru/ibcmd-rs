@@ -178,6 +178,8 @@ fn compile_tree_edit_from_export(
     }
     let root_edit = compilation_root_edit(base_export, input_dir, &diff, &prefixes)?;
     let version_edit = root_edit.version;
+    let details_edit = root_edit.detailed_information;
+    let edits_root_properties = version_edit.is_some() || details_edit.is_some();
 
     let base_rows = active
         .entries()
@@ -189,19 +191,19 @@ fn compile_tree_edit_from_export(
             )
         })
         .collect::<HashMap<_, _>>();
-    // The generic configuration patcher edits its header, not Version. Keep
-    // the root out of that compile and replace only its evidenced scalar.
+    // The generic root compiler leaves these properties unchanged. Patch them
+    // on its result so membership changes and property edits compose.
     let compile_diff = TreeDiff {
         changed: diff
             .changed
             .iter()
-            .filter(|path| version_edit.is_none() || path.as_str() != "Configuration.xml")
+            .filter(|path| !edits_root_properties || path.as_str() != "Configuration.xml")
             .cloned()
             .collect(),
         added: diff.added.clone(),
         removed: diff.removed.clone(),
     };
-    let version_row = if let Some((old, new)) = &version_edit {
+    let root_row = if edits_root_properties {
         let key = keys
             .get("Configuration.xml")
             .context("the active export does not name the root row")?;
@@ -211,7 +213,7 @@ fn compile_tree_edit_from_export(
         // Keep the base only as a fallback. Added child descriptors cause
         // compile_edit to rewrite the root's collections; Version must be
         // applied to that result rather than replacing it with the old root.
-        Some((key.clone(), packed.clone(), old.clone(), new.clone()))
+        Some((key.clone(), packed.clone()))
     } else {
         None
     };
@@ -229,9 +231,14 @@ fn compile_tree_edit_from_export(
             }
         })
         .context("failed to compile the changed objects")?;
-    if let Some((key, base, old, new)) = version_row {
-        let current = edit.rows.get(&key).unwrap_or(&base);
-        let packed = patch_root_version(current, &key, &old, &new)?;
+    if let Some((key, base)) = root_row {
+        let mut packed = edit.rows.remove(&key).unwrap_or(base);
+        if let Some((old, new)) = version_edit {
+            packed = patch_root_version(&packed, &key, &old, &new)?;
+        }
+        if let Some(details) = details_edit {
+            packed = patch_root_detailed_information(&packed, &key, &details)?;
+        }
         edit.rows.insert(key, packed);
         edit.prefixes.insert("Configuration.xml".to_owned());
     }
@@ -932,7 +939,8 @@ fn root_policy(
 }
 #[cfg(test)]
 fn root_children_change(active: &str, tree: &str, all_families: bool) -> bool {
-    root_policy(active, tree, all_families).is_ok_and(|edit| edit.version.is_none())
+    root_policy(active, tree, all_families)
+        .is_ok_and(|edit| edit.version.is_none() && edit.detailed_information.is_none())
 }
 #[cfg(test)]
 fn root_version_edit(active: &str, tree: &str) -> Option<(String, String)> {
@@ -971,7 +979,61 @@ fn patch_root_version(packed: &[u8], key: &str, old: &str, new: &str) -> Result<
     crate::module_blob::deflate_raw(text.as_bytes())
 }
 
+fn patch_root_detailed_information(
+    packed: &[u8],
+    key: &str,
+    edit: &ibcmd_xml::extension_root::DetailedInformationEdit,
+) -> Result<Vec<u8>> {
+    use crate::metadata_model::brace::{Brace, serialize};
+    use crate::module_blob::{deflate_raw, scan_braced_fields};
+    let (mut text, span) = root_property_range(
+        packed,
+        key,
+        ExtensionRootVersionLayout::DETAILED_INFORMATION,
+    )?;
+    let fields = scan_braced_fields(&text, span.start)?;
+    let count = edit.before.len();
+    if fields.len() != 1 + 2 * count
+        || text[fields[0].clone()] != count.to_string()
+        || count != edit.after.len()
+    {
+        bail!("extension root DetailedInformation has a different stored language list");
+    }
+    let mut changes = Vec::new();
+    for (stored, ((language, old), (new_language, new))) in fields[1..]
+        .chunks_exact(2)
+        .zip(edit.before.iter().zip(&edit.after))
+    {
+        let quoted = |field: &std::ops::Range<usize>| {
+            crate::mssql_dump::parse_1c_quoted_string(&text[field.clone()])
+        };
+        if language != new_language
+            || quoted(&stored[0]).as_ref() != Some(language)
+            || quoted(&stored[1]).as_ref() != Some(old)
+        {
+            bail!("extension root DetailedInformation differs from the active source");
+        }
+        if old != new {
+            changes.push((stored[1].clone(), serialize(&Brace::str(new.clone()))));
+        }
+    }
+    for (span, new) in changes.into_iter().rev() {
+        text.replace_range(span, &new);
+    }
+    deflate_raw(text.as_bytes())
+}
+
+use ibcmd_schema::configuration_root::ExtensionRootVersionLayout;
+
 fn root_version_range(packed: &[u8], key: &str) -> Result<(String, std::ops::Range<usize>)> {
+    root_property_range(packed, key, ExtensionRootVersionLayout::VERSION)
+}
+
+fn root_property_range(
+    packed: &[u8],
+    key: &str,
+    property: usize,
+) -> Result<(String, std::ops::Range<usize>)> {
     use crate::module_blob::{inflate_raw, scan_braced_fields};
     let text =
         String::from_utf8(inflate_raw(packed)?).context("the extension root is not UTF-8")?;
@@ -1014,8 +1076,11 @@ fn root_version_range(packed: &[u8], key: &str) -> Result<(String, std::ops::Ran
     {
         bail!("unsupported extension root properties layout");
     }
-    let version = properties[L::VERSION].clone();
-    Ok((text, version))
+    let span = properties
+        .get(property)
+        .context("missing extension root property")?
+        .clone();
+    Ok((text, span))
 }
 
 pub(crate) fn stored_root_version(packed: &[u8], key: &str) -> Result<String> {
@@ -1066,6 +1131,42 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn root_description_patch_preserves_unchanged_language_bytes() {
+        use crate::module_blob::{deflate_raw, inflate_raw};
+        use ibcmd_xml::extension_root::DetailedInformationEdit;
+        const BASE: &str =
+            include_str!("../tests/fixtures/native-evidence/extension-root-version/base.txt");
+        let key = "771688e2-4830-4129-94b9-8b18fb96ae8f";
+        let packed = deflate_raw(BASE.as_bytes()).unwrap();
+        let (mut text, span) = root_property_range(
+            &packed,
+            key,
+            ExtensionRootVersionLayout::DETAILED_INFORMATION,
+        )
+        .unwrap();
+        text.replace_range(span, "{2,\n\"en\",\"before\",\n\"ro\",\" keep \"}");
+        let packed = deflate_raw(text.as_bytes()).unwrap();
+        let edit = DetailedInformationEdit {
+            before: vec![
+                ("en".into(), "before".into()),
+                ("ro".into(), " keep ".into()),
+            ],
+            after: vec![
+                ("en".into(), "after \"text\"".into()),
+                ("ro".into(), " keep ".into()),
+            ],
+        };
+        let patched = patch_root_detailed_information(&packed, key, &edit).unwrap();
+        assert_eq!(
+            inflate_raw(&patched).unwrap(),
+            text.replace("\"before\"", "\"after \"\"text\"\"\"")
+                .as_bytes()
+        );
+        assert!(patch_root_detailed_information(&patched, key, &edit).is_err());
+        assert!(patch_root_detailed_information(&packed, "foreign", &edit).is_err());
     }
 
     fn diff(changed: &[&str], added: &[&str], removed: &[&str]) -> TreeDiff {

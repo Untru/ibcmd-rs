@@ -143,6 +143,7 @@ impl ExtensionRootVersionLayout {
     pub const PAYLOAD_PROPERTIES: usize = 1;
     pub const PAYLOAD_MEMBERS: usize = 2;
     pub const PROPERTIES_TAG: usize = 0;
+    pub const DETAILED_INFORMATION: usize = 4;
     pub const VERSION: usize = 15;
 
     /// The complete V68 legacy tuple and the native V76 8.5 tuple are

@@ -1,6 +1,6 @@
 //! Semantic admission of extension root edits; it grants no SQL permission.
 use crate::source_comparison::{documents_equal, source_elements_equal};
-use crate::{QName, XmlDocument, XmlElement, XmlNode, XmlReader};
+use crate::{AttributeKind, QName, XmlDocument, XmlElement, XmlNode, XmlReader};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -11,9 +11,16 @@ pub struct RootChildReference {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ExtensionRootEdit {
     pub version: Option<(String, String)>,
+    pub detailed_information: Option<DetailedInformationEdit>,
     pub retained_children: Vec<RootChildReference>,
     pub added_children: Vec<RootChildReference>,
     pub removed_children: Vec<RootChildReference>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct DetailedInformationEdit {
+    pub before: Vec<(String, String)>,
+    pub after: Vec<(String, String)>,
 }
 fn references(configuration: &XmlElement) -> Result<Vec<RootChildReference>, Vec<String>> {
     let mut seen = BTreeSet::new();
@@ -116,13 +123,18 @@ fn placeholder(name: &str) -> XmlNode {
         QName::new(name).expect("static policy element name"),
     ))
 }
-fn mask_properties(properties: &XmlElement) -> XmlElement {
+fn mask_properties(properties: &XmlElement, edit_details: bool) -> XmlElement {
     let mut children = properties
         .children()
         .iter()
         .map(|node| match node {
             XmlNode::Element(element) if element.name().raw() == "Version" => {
                 placeholder("Version")
+            }
+            XmlNode::Element(element)
+                if edit_details && element.name().raw() == "DetailedInformation" =>
+            {
+                placeholder("DetailedInformation")
             }
             _ => node.clone(),
         })
@@ -167,13 +179,17 @@ fn mask_collections(collections: &XmlElement, allowed: &impl Fn(&str) -> bool) -
     children.push(placeholder("ComparedCollections"));
     collections.with_children(children)
 }
-fn mask(configuration: &XmlElement, allowed: &impl Fn(&str) -> bool) -> XmlElement {
+fn mask(
+    configuration: &XmlElement,
+    allowed: &impl Fn(&str) -> bool,
+    edit_details: bool,
+) -> XmlElement {
     let children = configuration
         .children()
         .iter()
         .map(|node| match node {
             XmlNode::Element(element) if element.name().raw() == "Properties" => {
-                XmlNode::Element(mask_properties(element))
+                XmlNode::Element(mask_properties(element, edit_details))
             }
             XmlNode::Element(element) if element.name().raw() == "ChildObjects" => {
                 XmlNode::Element(mask_collections(element, allowed))
@@ -183,9 +199,13 @@ fn mask(configuration: &XmlElement, allowed: &impl Fn(&str) -> bool) -> XmlEleme
         .collect();
     configuration.with_children(children)
 }
-fn masked_document(d: &XmlDocument, allowed: &impl Fn(&str) -> bool) -> XmlDocument {
+fn masked_document(
+    d: &XmlDocument,
+    allowed: &impl Fn(&str) -> bool,
+    edit_details: bool,
+) -> XmlDocument {
     if d.root().name().raw() == "Configuration" {
-        return d.with_root(mask(d.root(), allowed));
+        return d.with_root(mask(d.root(), allowed, edit_details));
     }
     d.with_root(
         d.root().with_children(
@@ -194,7 +214,7 @@ fn masked_document(d: &XmlDocument, allowed: &impl Fn(&str) -> bool) -> XmlDocum
                 .iter()
                 .map(|n| match n {
                     XmlNode::Element(e) if e.name().raw() == "Configuration" => {
-                        XmlNode::Element(mask(e, allowed))
+                        XmlNode::Element(mask(e, allowed, edit_details))
                     }
                     _ => n.clone(),
                 })
@@ -202,8 +222,65 @@ fn masked_document(d: &XmlDocument, allowed: &impl Fn(&str) -> bool) -> XmlDocum
         ),
     )
 }
-/// Compare complete roots after masking only Version and caller-admitted
-/// child collections. Membership deltas are proposals: callers must prove
+
+fn localized_details(
+    doc: &XmlDocument,
+    config: &XmlElement,
+    properties: &XmlElement,
+) -> Option<Vec<(String, String)>> {
+    fn container(element: &XmlElement) -> bool {
+        element.attributes().is_empty()
+            && element.children().iter().all(|node| match node {
+                XmlNode::Element(_) => true,
+                XmlNode::Text(text) => text.value().trim().is_empty(),
+                _ => false,
+            })
+    }
+
+    fn value(element: &XmlElement, name: &str) -> Option<String> {
+        if element.name().raw() != name || !element.attributes().is_empty() {
+            return None;
+        }
+        match element.children() {
+            [] => Some(String::new()),
+            [XmlNode::Text(text)] => Some(text.value().to_owned()),
+            _ => None,
+        }
+    }
+
+    let property = one(properties, "DetailedInformation").ok()?;
+    let namespace = [properties, config, doc.root()]
+        .into_iter()
+        .find_map(|element| {
+            element
+                .attributes()
+                .iter()
+                .find_map(|attr| match attr.kind() {
+                    AttributeKind::Namespace(Some(prefix)) if prefix == "v8" => Some(attr.value()),
+                    _ => None,
+                })
+        });
+    if namespace != Some("http://v8.1c.ru/8.1/data/core") || !container(property) {
+        return None;
+    }
+    let mut languages = BTreeSet::new();
+    elements(property)
+        .map(|item| {
+            if item.name().raw() != "v8:item" || !container(item) {
+                return None;
+            }
+            let mut fields = elements(item);
+            let language = value(fields.next()?, "v8:lang")?;
+            let content = value(fields.next()?, "v8:content")?;
+            if fields.next().is_some() || !languages.insert(language.clone()) {
+                return None;
+            }
+            Some((language, content))
+        })
+        .collect()
+}
+/// Compare complete roots after masking only Version, measured description
+/// edits and caller-admitted child collections. Membership deltas are proposals: callers must prove
 /// their descriptor counterparts, and the compiled image must reproduce the
 /// requested order. Errors name changed properties or malformed references.
 pub fn extension_root_edit(
@@ -233,14 +310,28 @@ pub fn extension_root_edit(
         }
         Some((old, new))
     };
+    let detailed_information = match (localized_details(&a, x, xp), localized_details(&b, y, yp)) {
+        (Some(before), Some(after))
+            if before != after
+                && before
+                    .iter()
+                    .map(|item| &item.0)
+                    .eq(after.iter().map(|item| &item.0)) =>
+        {
+            Some(DetailedInformationEdit { before, after })
+        }
+        _ => None,
+    };
+    let edit_details = detailed_information.is_some();
     if documents_equal(
-        &masked_document(&a, &allowed),
-        &masked_document(&b, &allowed),
+        &masked_document(&a, &allowed, edit_details),
+        &masked_document(&b, &allowed, edit_details),
     ) {
         let before = old_children.iter().collect::<BTreeSet<_>>();
         let after = new_children.iter().collect::<BTreeSet<_>>();
         return Ok(ExtensionRootEdit {
             version,
+            detailed_information,
             retained_children: old_children
                 .iter()
                 .filter(|child| after.contains(child))
@@ -262,7 +353,7 @@ pub fn extension_root_edit(
     let names = elements(xp)
         .chain(elements(yp))
         .map(|e| e.name().raw())
-        .filter(|n| *n != "Version")
+        .filter(|n| *n != "Version" && !(edit_details && *n == "DetailedInformation"))
         .collect::<BTreeSet<_>>();
     for name in names {
         let a = elements(xp)
@@ -288,12 +379,30 @@ pub fn extension_root_edit(
 /// Compare complete extension roots with unchanged Version and child order,
 /// accepting the native and EDT placements of ObjectBelonging.
 pub fn equivalent_extension_root_layout(active: &[u8], edited: &[u8]) -> bool {
-    extension_root_edit(active, edited, |_| false).is_ok_and(|edit| edit.version.is_none())
+    extension_root_edit(active, edited, |_| false)
+        .is_ok_and(|edit| edit.version.is_none() && edit.detailed_information.is_none())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn extension_root_admits_a_changed_detail_in_an_existing_language() {
+        let active = br#"<Configuration xmlns:v8="http://v8.1c.ru/8.1/data/core" uuid="root"><Properties><Name>Example</Name><DetailedInformation><v8:item><v8:lang>en</v8:lang><v8:content>Version 3</v8:content></v8:item><v8:item><v8:lang>ro</v8:lang><v8:content>Example</v8:content></v8:item></DetailedInformation></Properties><ChildObjects/></Configuration>"#;
+        let active_text = std::str::from_utf8(active).unwrap();
+        let next = active_text.replace("Version 3", "Version 5");
+        extension_root_edit(active, next.as_bytes(), |_| false).unwrap();
+        assert!(!equivalent_extension_root_layout(active, next.as_bytes()));
+        for rejected in [
+            next.replace(">ro<", ">en<"),
+            next.replace(">ro<", ">ru<"),
+            next.replace("<v8:item>", "<v8:item xmlns:v8='urn:other'>"),
+            next.replace("<v8:content>", "<v8:content xml:space='preserve'>"),
+            next.replace("<Name>Example</Name>", "<Name>Other</Name>"),
+        ] {
+            assert!(extension_root_edit(active, rejected.as_bytes(), |_| false).is_err());
+        }
+    }
     #[test]
     fn edt_object_belonging_layout_allows_version_and_common_module_additions() {
         let active = br#"<MetaDataObject version="2.20"><Configuration uuid="root"><Properties>
