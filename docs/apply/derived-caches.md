@@ -97,7 +97,8 @@ registry and the XDTO model are text edits and compose in any order.
 ## 4. `c4629235`: measured insertion order and legacy fallback
 
 The current planner reconstructs the native insertion order when it can
-replay the stored baseline from the registry and the property values. See
+classify the complete cache from the registry and the property values
+and reproduce both aggregate memberships. See
 [the 2342 measurement](evidence/derived-caches/issue403-2342.md). The earlier
 twin proof below covers the approximate placement retained for other baselines.
 

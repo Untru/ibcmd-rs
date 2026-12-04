@@ -151,9 +151,11 @@ pub(super) fn guard_predefined_state(sql: &mut String, table: &PhysicalTable) {
         sql,
         &format!(
             "EXISTS (SELECT 1 FROM sys.objects WHERE parent_object_id = {object}) OR \
+             EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = {object} AND index_id > 0) OR \
              EXISTS (SELECT 1 FROM sys.columns WHERE object_id = {object} AND \
                (is_identity = 1 OR is_computed = 1 OR default_object_id <> 0 OR rule_object_id <> 0)) OR \
              EXISTS (SELECT 1 FROM sys.stats WHERE object_id = {object} AND user_created = 1) OR \
+             EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 1 AND major_id = {object}) OR \
              EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND major_id = {object})"
         ),
         code::STRUCTURE,
