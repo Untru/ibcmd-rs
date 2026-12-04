@@ -382,3 +382,21 @@ The new directed two-job checker controls on both profiles accept genuine
 named additions/removals and refuse a substituted unmatched label. Config
 apply ScheduledJob tests pass 4/4 including that control and the prior
 physical/runtime/atomicity matrix.
+
+The clean `9f169304409a1a534cf961af68f5eab865924144` candidate
+(SHA-256 `c518855a2ff575372476e07e73681eb36bc60ccd6a414202afe22433709a2058`)
+completed the actual File definition-membership matrix in 47.26 seconds:
+six own source stages per exact profile and CF/XML route (24 in total).
+The previously job-free configuration allocated its first predefined
+relation, adding an ordinary second definition allocated the next number
+and left it empty, and the existing populated first relation was unchanged.
+Removal of the first definition dropped its entire owned populated relation
+while preserving a customized ordinary row in the remaining relation. A
+wrong metadata owner in that retained row refused with the full staged 1CD
+byte-identical. Reintroduction reused the original definition allocation
+and created exactly one fresh predefined instance; the retired ordinary
+definition was then removed without changing that instance. DBNames and
+both old allocations persisted after removal/reintroduction; own final
+source export had the exact expected definition inventory, and no-stage
+repeat was byte-identical. No native executable was invoked. Live SQL
+definition membership and native parity remain separate evidence.
