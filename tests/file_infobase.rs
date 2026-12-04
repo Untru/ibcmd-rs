@@ -557,7 +557,6 @@ fn functional_option_programmatic_and_catalog_location_preserve_populated_rows()
             ],
         )
         .unwrap();
-        drop(held);
         let physical = || {
             let mut image = FileDb::open(&db).unwrap();
             for (table, expected) in [(&constant, &constant_rows), (&catalog, &catalog_rows)] {
