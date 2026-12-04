@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, anyhow};
-use ibcmd_1c_text::format_1c_string as quoted;
+use ibcmd_1c_text::{format_1c_string as quoted, platform_base64, platform_base64_token};
 
 const CORE: &str = "http://v8.1c.ru/8.1/data/core";
 const SCHEMA: &str = "http://v8.1c.ru/8.1/data-composition-system/schema";
@@ -973,20 +973,10 @@ fn inner_of(raw: &str) -> Option<&str> {
     Some(&raw[open_end + 1..close])
 }
 
-fn base64_mime(bytes: &[u8]) -> String {
-    let encoded = ibcmd_1c_text::encode_base64(bytes);
-    encoded
-        .as_bytes()
-        .chunks(64)
-        .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\r\n")
-}
-
 fn document_field(kind: &str, document: &str) -> String {
     let mut payload = vec![0xEF, 0xBB, 0xBF];
     payload.extend_from_slice(document.as_bytes());
-    format!("{{\"#\",{kind},{{#base64:{}}}}}", base64_mime(&payload))
+    format!("{{\"#\",{kind},{}}}", platform_base64_token(&payload))
 }
 
 const DOCUMENT_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
@@ -1067,7 +1057,7 @@ fn server_state(
         position += size;
     }
     raw.extend_from_slice(b"  ");
-    Ok(format!("{{\"S\",\"{}\"}}", base64_mime(&raw)))
+    Ok(format!("{{\"S\",\"{}\"}}", platform_base64(&raw)))
 }
 
 const MAIN_TABLE_REF: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
@@ -1472,6 +1462,61 @@ pub(crate) fn dynamic_list_bag(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_server_state_matches_native_storage() -> Result<()> {
+        let native_body = ibcmd_1c_text::decode_base64_mime_lenient(include_str!(
+            "../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/form-body-unpacked.bin.b64"
+        ))
+        .expect("native form fixture is base64");
+        let native_body = std::str::from_utf8(&native_body)?;
+        let (_, native_value) = native_body.split_once("\"ServerState\",").unwrap();
+        let native_value = native_value.trim_start().split_once('}').unwrap().0;
+        let configuration = ListConfiguration {
+            type_id: &|name, _| Err(anyhow!("unexpected type lookup: {name}")),
+            style_item: &|_| None,
+            object: &|name| Err(anyhow!("unexpected object lookup: {name}")),
+        };
+        assert_eq!(
+            server_state(&[], &configuration)?,
+            format!("{native_value}}}")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_table_omits_default_bag_entries() -> Result<()> {
+        let xml = include_bytes!(
+            "../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/seed/Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml"
+        );
+        let form = crate::parse_form_xml_body_properties(xml)?;
+        let mut table = form
+            .child_items
+            .into_iter()
+            .find(|item| item.tag == "Table")
+            .unwrap();
+        let items = BTreeMap::new();
+        let bag = crate::native_table_property_bag(&table, &items, None)?;
+        let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            ["5", "6", "7", "8", "9", "10", "11", "12", "14", "20"]
+        );
+
+        table.row_filter_present = true;
+        table.user_settings_group = Some("101:02023637-7868-4a5f-8576-835a76e0c9ba".to_owned());
+        let bag = crate::native_table_property_bag(&table, &items, None)?;
+        let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "16", "20"
+            ]
+        );
+        assert_eq!(bag[8].1, "{\"U\"}");
+        assert_eq!(bag[10].1, "{\"N\",101}");
+        Ok(())
+    }
 
     fn list_path(text: &str) -> ListPath {
         parse_list_path(text, "Список", &[]).expect("a list path")

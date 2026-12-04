@@ -3540,6 +3540,9 @@ fn native_table_property_bag(
         bag.push(("10", "{\"U\"}".to_string()));
         bag.push(("11", flag("ShowRoot", true)));
         bag.push(("12", flag("AllowRootChoice", false)));
+        if item.row_filter_present {
+            bag.push(("13", "{\"U\"}".to_string()));
+        }
         let update = match scalar("UpdateOnDataChange") {
             None | Some("Auto") => "0",
             Some("DontUpdate") => "1",
@@ -3553,10 +3556,8 @@ fn native_table_property_bag(
             "14",
             format!("{{\"#\",eac7bfa0-10b4-4369-996c-d258871ad519,{update}}}"),
         ));
-        bag.push(("15", "{\"U\"}".to_string()));
-        let group = match item.user_settings_group.as_deref() {
-            None => "0".to_string(),
-            Some(name) => match items.get(name) {
+        if let Some(name) = item.user_settings_group.as_deref() {
+            let group = match items.get(name) {
                 Some(target) => target.id.clone(),
                 // The group is sometimes spelled as `<id>:<namespace>`.
                 None => match name.split_once(':') {
@@ -3567,10 +3568,9 @@ fn native_table_property_bag(
                         ));
                     }
                 },
-            },
-        };
-        bag.push(("16", format!("{{\"N\",{group}}}")));
-        bag.push(("19", "{\"S\",\"\"}".to_string()));
+            };
+            bag.push(("16", format!("{{\"N\",{group}}}")));
+        }
         bag.push(("20", flag("AllowGettingCurrentRowURL", true)));
     } else {
         // Key 3 `<ViewMode>` and key 4
