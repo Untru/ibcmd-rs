@@ -66,7 +66,7 @@ pub use errors::{
     NativeCommand, NeedsNativeApply,
 };
 use gate::{ConservativeGate, GateInput, GateVerdict, StructuralGate, StructurePhase};
-use model::{RowMeta, hex_lower, quote_ident, quote_string};
+use model::{RowMeta, RowName, classify_name, hex_lower, quote_ident, quote_string};
 use sqlgen::{
     AppendedFile, FilesRewrite, Fingerprint, NewRegistration, NodeLiteral, ParamsRewrite,
     ScriptInputs, fingerprint_select, render_apply_script, replaced_source, special_config_source,
@@ -1152,7 +1152,13 @@ pub fn plan_with_gate(
         !registry_candidate.requires_scheduled_job() || registry_ordinary,
         "ScheduledJob Schedule or definition removal requires the exact ordinary publication scope"
     );
-    let registry_leaf = if registry_ordinary && registry_candidate.selected() {
+    let distributed_display_hint = has_change_registrations
+        && staged
+            .iter()
+            .any(|row| matches!(classify_name(&row.name), RowName::Descriptor(_)));
+    let registry_leaf = if registry_ordinary
+        && (registry_candidate.selected() || distributed_display_hint)
+    {
         let proof =
             existing_registry_leaf::plan(client, database, bootstrap_profile, &staged, &active)?;
         if proof.is_some() && limited_existing {

@@ -1021,7 +1021,16 @@ fn bind_with_registration(
     let retained_owned_form_body = owned_form
         .as_ref()
         .is_some_and(|stage| stage.proof.retained_body_only());
-    if proof.is_none() && owned.is_none() && owned_form.is_none() {
+    let registered_display = if proof.is_none()
+        && owned.is_none()
+        && owned_form.is_none()
+        && distributed_empty.is_some()
+    {
+        crate::portable::display::admit_registered_descriptor(source, &check)?
+    } else {
+        None
+    };
+    if proof.is_none() && owned.is_none() && owned_form.is_none() && registered_display.is_none() {
         return Ok(None);
     }
     for state in source
@@ -1121,17 +1130,54 @@ fn bind_with_registration(
                 .context("retained root leaf active part not in census")?,
         )?;
     }
-    ensure!(
-        proof
-            .as_ref()
-            .map(|proof| proof.source_fingerprint())
-            .or_else(|| owned.as_ref().map(|plan| plan.source_fingerprint()))
-            .or_else(|| owned_form.as_ref().map(|plan| plan.source_fingerprint()))
-            == Some(source.fingerprint()?),
-        "retained root leaf snapshot changed"
-    );
+    if let Some(display) = &registered_display {
+        display.require_source(source)?;
+    } else {
+        ensure!(
+            proof
+                .as_ref()
+                .map(|proof| proof.source_fingerprint())
+                .or_else(|| owned.as_ref().map(|plan| plan.source_fingerprint()))
+                .or_else(|| owned_form.as_ref().map(|plan| plan.source_fingerprint()))
+                == Some(source.fingerprint()?),
+            "retained root leaf snapshot changed"
+        );
+    }
     let old_registry = logical_stored_row("Params", &source.params, REGISTRY)?
         .context("retained root leaf registry absent")?;
+    if let Some(display) = registered_display {
+        let bound = distributed_empty.context("registered display scope disappeared")?;
+        let (bytes, header_changes) =
+            crate::portable::display::registry_projection(&old_registry, &display.changes)?;
+        let mut guard = mssql::guard_sql(source)?;
+        append_retained_scope_guard(&mut guard, true, Some(bound));
+        let retained_registration = bound.transition(source, &[], &bytes)?;
+        return Ok(Some(BoundRegistryEdit {
+            descriptors: display.descriptors,
+            added_rows: BTreeSet::new(),
+            removed_rows: Vec::new(),
+            removed_parts: 0,
+            palette_version_changed: false,
+            role_lifecycle: false,
+            resource_lifecycle: false,
+            role_default_root: None,
+            optional_leaf_bodies: BTreeSet::new(),
+            new_leaf_kinds: HashMap::new(),
+            registry: ServiceRow {
+                name: REGISTRY.into(),
+                bytes,
+            },
+            old_registry,
+            cache_preimages: Vec::new(),
+            header_changes,
+            guard,
+            scheduled_jobs: None,
+            functional_option_stores: Vec::new(),
+            property_gate_reasons: None,
+            distributed_registration_bound: true,
+            retained_registration,
+        }));
+    }
     if let Some(owned_form) = owned_form {
         let proof = owned_form.proof;
         let physical_removed = source
@@ -3408,6 +3454,26 @@ mod tests {
         exchange: Option<bool>,
         option_content: Option<(&str, bool)>,
     ) -> (BTreeMap<String, Vec<u8>>, String, String) {
+        resource_stage_with_display(
+            profile,
+            leaf,
+            member,
+            body,
+            changed_property,
+            exchange,
+            (option_content, false),
+        )
+    }
+
+    fn resource_stage_with_display(
+        profile: BootstrapProfile,
+        leaf: FixtureLeaf,
+        member: bool,
+        body: bool,
+        changed_property: bool,
+        exchange: Option<bool>,
+        (option_content, changed_display): (Option<(&str, bool)>, bool),
+    ) -> (BTreeMap<String, Vec<u8>>, String, String) {
         use ibcmd_metadata_model::metadata_model::root;
         assert!(!body || member);
         let (runtime, dialect, empty) = match profile {
@@ -3496,6 +3562,15 @@ mod tests {
                     "<Catalog>CovTemplate</Catalog>{exchange_member}{membership}{option_members}</ChildObjects>"
                 ),
             );
+        let catalog_xml = fs::read_to_string(public.join("Catalogs/CovTemplate.xml")).unwrap();
+        let catalog_xml = if changed_display {
+            assert_eq!(catalog_xml.matches("<Comment/>").count(), 1);
+            assert_eq!(catalog_xml.matches("<Synonym/>").count(), 1);
+            catalog_xml.replace("<Comment/>", "<Comment>Display control</Comment>")
+                .replace("<Synonym/>", "<Synonym><v8:item><v8:lang>ru</v8:lang><v8:content>Display control</v8:content></v8:item></Synonym>")
+        } else {
+            catalog_xml
+        };
         let mut files = vec![
             (
                 anchor.join("Configuration.xml"),
@@ -3507,7 +3582,7 @@ mod tests {
             ),
             (
                 anchor.join("Catalogs/CovTemplate.xml"),
-                Arc::new(fs::read(public.join("Catalogs/CovTemplate.xml")).unwrap()),
+                Arc::new(catalog_xml.into_bytes()),
             ),
         ];
         if member {
@@ -5090,6 +5165,212 @@ mod tests {
                 let mut stale = source.clone();
                 stale.active[0].attributes ^= 1;
                 assert!(proof.require_source(&stale).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn distributed_descriptor_display_composes_without_body_or_schema_changes() {
+        use crate::portable::{
+            ChangeContext, StructuralFacts, plan_change,
+            registrations::{Layout, NodeRow, ObservedScope, RegisterRows, Registration},
+        };
+        use crate::restructure::extensions::ExtensionInputs;
+        for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+            let (before, _, catalog) = resource_stage_with_display(
+                profile,
+                FixtureLeaf::Form,
+                false,
+                false,
+                false,
+                Some(true),
+                (None, false),
+            );
+            let (after, _, _) = resource_stage_with_display(
+                profile,
+                FixtureLeaf::Form,
+                false,
+                false,
+                false,
+                Some(true),
+                (None, true),
+            );
+            let object = uuid::Uuid::parse_str(&catalog).unwrap().to_bytes_le();
+            assert_ne!(before, after);
+            for (old, new) in [
+                (before.clone(), after.clone()),
+                (after.clone(), before.clone()),
+            ] {
+                let (source, added, removed) = transition_packed(profile, old, new);
+                assert!(added.is_empty() && removed.is_empty());
+                let verdict = check_change(&source, profile).unwrap();
+                assert!(
+                    crate::portable::display::admit(&source, &verdict)
+                        .unwrap()
+                        .is_some()
+                );
+                let exact_display =
+                    crate::portable::display::admit_registered_descriptor(&source, &verdict)
+                        .unwrap()
+                        .unwrap();
+                let mut unbound = source.clone();
+                let mut version = source
+                    .active
+                    .iter()
+                    .find(|row| row.name == configuration_rows::VERSION)
+                    .unwrap()
+                    .clone();
+                assert!(!source.staged.iter().any(|row| row.name == version.name));
+                version.attributes ^= 1;
+                unbound.staged.push(version);
+                assert!(exact_display.require_source(&unbound).is_err());
+                assert!(
+                    crate::portable::display::admit_registered_descriptor(&unbound, &verdict)
+                        .unwrap()
+                        .is_none()
+                );
+                let relations = NodeRelationCensus::from_fixture_schema(&source).unwrap();
+                let inventory = relations
+                    .names()
+                    .map(str::to_owned)
+                    .chain([
+                        "_ConfigChngR".to_owned(),
+                        "_ConfigChngR_ExtProps".to_owned(),
+                    ])
+                    .collect::<Vec<_>>();
+                let layout = Layout::bind(&source, profile, &inventory).unwrap().unwrap();
+                let stamp = StoredTimestamp::SqlServer("4026-12-04T04:05:06".into());
+                let context = ChangeContext::verified(
+                    &source,
+                    "display-register fixture".into(),
+                    profile,
+                    true,
+                )
+                .unwrap()
+                .with_configuration_registration_absent(false)
+                .with_node_relations(relations.clone())
+                .with_structural_facts(
+                    &source,
+                    StructuralFacts::verified(
+                        &source,
+                        "display-register fixture".into(),
+                        BTreeSet::new(),
+                        ExtensionInputs {
+                            adoptions_read: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                assert!(plan_change(&source, &context, &stamp).is_err());
+                for live in [false, true] {
+                    let nodes = layout
+                        .nodes
+                        .iter()
+                        .map(|node| {
+                            let mut rows = vec![NodeRow {
+                                id: [1; 16],
+                                predefined: node.own_marker,
+                                marked: false,
+                            }];
+                            if node.distributed && live {
+                                rows.push(NodeRow {
+                                    id: [2; 16],
+                                    predefined: [0; 16],
+                                    marked: false,
+                                });
+                            }
+                            (node.definition.name.clone(), rows)
+                        })
+                        .collect();
+                    let kind = layout
+                        .nodes
+                        .iter()
+                        .find(|node| node.distributed)
+                        .unwrap()
+                        .number
+                        .to_be_bytes();
+                    let prior = if live {
+                        RegisterRows {
+                            registrations: vec![
+                                Registration {
+                                    id: [10; 16],
+                                    node_type: kind,
+                                    node: [2; 16],
+                                    object,
+                                    message: Some(7),
+                                },
+                                Registration {
+                                    id: [11; 16],
+                                    node_type: kind,
+                                    node: [2; 16],
+                                    object: [33; 16],
+                                    message: Some(9),
+                                },
+                            ],
+                            files: Vec::new(),
+                        }
+                    } else {
+                        RegisterRows::default()
+                    };
+                    let scope = ObservedScope::read(&layout, nodes, prior.clone()).unwrap();
+                    let sql_scope =
+                        super::super::empty_registration::BoundScope::fixture(scope.clone())
+                            .unwrap();
+                    let result = plan_change(
+                        &source,
+                        &context.clone().with_distributed_registration(Some(scope)),
+                        &stamp,
+                    )
+                    .unwrap();
+                    assert_eq!(result.output().published_schema, source.published_schema);
+                    assert_eq!(result.output().schema_storage, source.schema_storage);
+                    assert!(
+                        result.created_tables().is_empty() && result.output().staged.is_empty()
+                    );
+                    let mut expected = prior.clone();
+                    if live {
+                        expected.registrations[0].message = None;
+                        assert_eq!(result.registration_transition().unwrap().after, expected);
+                    } else {
+                        assert!(result.registration_transition().is_none());
+                    }
+                    let pending = source.staged.iter().map(meta).collect::<Vec<_>>();
+                    let names = pending
+                        .iter()
+                        .map(|row| row.name.as_str())
+                        .collect::<BTreeSet<_>>();
+                    let active = source
+                        .active
+                        .iter()
+                        .filter(|r| names.contains(r.name.as_str()))
+                        .map(|r| {
+                            let item = meta(r);
+                            (item.key(), item)
+                        })
+                        .collect();
+                    let sql_proof = bind_with_registration(
+                        &source,
+                        profile,
+                        &pending,
+                        &active,
+                        Some(&relations),
+                        None,
+                        Some(&sql_scope),
+                    )
+                    .unwrap()
+                    .expect("complete SQL display proof");
+                    assert!(sql_proof.distributed_registration_bound && !sql_proof.role_lifecycle);
+                    assert_eq!(sql_proof.header_changes, 1);
+                    assert_eq!(
+                        sql_proof.registry.bytes,
+                        logical_stored_row("Params", &result.output().params, REGISTRY)
+                            .unwrap()
+                            .unwrap()
+                    );
+                    assert_eq!(sql_proof.retained_registration.is_some(), live);
+                }
             }
         }
     }

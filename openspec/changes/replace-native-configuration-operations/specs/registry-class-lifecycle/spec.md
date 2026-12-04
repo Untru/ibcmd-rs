@@ -516,7 +516,7 @@ publication.
 
 - **GIVEN** the complete active and effective ExchangePlan descriptor sets are identical, the allocated Node and singleton change-register layout matches DBNames, NamesTables, DBSchema and the locked physical table inventory
 - **AND** every distributed plan has exactly its descriptor-bound current node (not marked for deletion), no remote nodes, and both physical configuration-registration relations are empty
-- **WHEN** a typed retained registry or managed-resource transition is published
+- **WHEN** a typed retained registry, managed-resource or proved descriptor-only display transition is published
 - **THEN** the engine SHALL prove the empty change-registration transition and leave the node tables and both registration relations untouched
 - **AND** a remote node, stale own-node marker, inconsistent allocation, incomplete relation pair or nonempty registration state SHALL require a separately bound row transition before this admission.
 
@@ -528,6 +528,13 @@ publication.
 - **THEN** the engine SHALL reset the affected message numbers, insert missing eligible remote-node/object pairs with unique registration identities, and append only measured newly gained or removed body names without reordering historical file keys
 - **AND** it SHALL preserve the current nodes, unrelated rows and file-list keys, and the complete previously admitted configuration, schema and cache decision
 - **AND** File, PostgreSQL and SQL Server SHALL bind the exact preimage and postimage in the same publication lock/transaction, including rollback or recovery of both registration relations; ambiguous identity, marked remote-node eligibility, an orphan file row or drift SHALL refuse before publication.
+
+#### Scenario: Retained descriptive metadata with distributed registration
+
+- **GIVEN** a complete ordinary staged metadata display edit whose changed descriptor bytes are proved to contain only the admitted presentation fields, with unchanged physical schema, registry membership, optional bodies and security semantics
+- **WHEN** a distributed ExchangePlan exists, including a base with populated application or user tables
+- **THEN** the engine SHALL compose the same descriptor and synonym decision with the separately bound empty or live configuration-registration decision, without modifying user assignments, rights bodies, application rows or Node rows
+- **AND** File, PostgreSQL and SQL Server SHALL refuse any unproved storage change, changed body, deletion, stale physical census or unsupported registration eligibility before publishing this composition.
 
 ### Requirement: Reconcile retained CommonForm generations
 

@@ -1,5 +1,5 @@
 //! Prove and publish nonstructural metadata header display changes.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
@@ -15,7 +15,7 @@ use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     descriptor::{HeaderSpelling, MetadataHeaderLayout as Layout},
     names::deflate,
-    service_cache::{CONFIGURATION_KIND, SI_VERSIONS},
+    service_cache::{CONFIGURATION_KIND, SI_VERSIONS, configuration_rows},
 };
 use uuid::Uuid;
 
@@ -264,6 +264,104 @@ pub(crate) fn admit(
     ))
 }
 
+/// A registration transition may be composed with a display edit only when
+/// every changed physical configuration payload belongs to the proved
+/// retained descriptor cohort. The ordinary display route also admits some
+/// body copies; those must use their own registration/lifecycle proof.
+pub(crate) struct RegisteredDisplay {
+    pub(crate) descriptors: BTreeSet<String>,
+    pub(crate) changes: Vec<SynonymChange>,
+    source: [u8; 32],
+}
+
+impl RegisteredDisplay {
+    pub(crate) fn require_source(&self, source: &ConfigurationSnapshot) -> Result<()> {
+        ensure!(
+            self.source == source.fingerprint()?,
+            "registered display proof is stale"
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn admit_registered_descriptor(
+    source: &ConfigurationSnapshot,
+    verdict: &Verdict,
+) -> Result<Option<RegisteredDisplay>> {
+    if verdict.stats.added_files != 0
+        || verdict.stats.removed_files != 0
+        || verdict.stats.format_upgrades != 0
+        || verdict.stats.eds_service_changes != 0
+    {
+        return Ok(None);
+    }
+    let Some(changes) = admit(source, verdict)? else {
+        return Ok(None);
+    };
+    let descriptors = verdict
+        .objects
+        .iter()
+        .filter(|object| object.changes != 0)
+        .map(|object| object.file_name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    if descriptors.is_empty()
+        || descriptors
+            .iter()
+            .any(|name| Uuid::parse_str(name).is_err())
+    {
+        return Ok(None);
+    }
+    let active = Rows::new(&source.active);
+    let staged = Rows::new(&source.staged);
+    if let Some(deleted) = staged.complete_content(configuration_rows::DELETED)?
+        && !ibcmd_module_blob::parse_deleted_plain(&deleted)?.is_empty()
+    {
+        return Ok(None);
+    }
+    for name in staged.names() {
+        if name == configuration_rows::VERSIONS
+            || name == configuration_rows::DELETED
+            || active.same_payload(&staged, name)
+        {
+            continue;
+        }
+        if !descriptors.contains(name) || !active.contains(name) {
+            return Ok(None);
+        }
+    }
+    ensure!(
+        descriptors
+            .iter()
+            .all(|name| active.contains(name) && staged.contains(name)),
+        "registered display descriptor census differs"
+    );
+    Ok(Some(RegisteredDisplay {
+        descriptors,
+        changes,
+        source: source.fingerprint()?,
+    }))
+}
+
+/// Keep the original packed registry if no header changes are required;
+/// otherwise use the same exact synonym rewrite for every backend.
+pub(crate) fn registry_projection(
+    stored: &[u8],
+    changes: &[SynonymChange],
+) -> Result<(Vec<u8>, usize)> {
+    if changes.is_empty() {
+        return Ok((stored.to_vec(), 0));
+    }
+    let (plain, count) = rewrite_registry(&inflate_complete_row(stored)?, changes)?;
+    Ok((
+        if count == 0 {
+            stored.to_vec()
+        } else {
+            deflate(&plain)?
+        },
+        count,
+    ))
+}
+
 pub(super) fn publish(
     output: &mut ConfigurationSnapshot,
     changes: &[SynonymChange],
@@ -273,12 +371,10 @@ pub(super) fn publish(
         return Ok(());
     }
     let params = Rows::new(&output.params);
-    let registry = inflate_complete_row(
-        &params
-            .stored(REGISTRY_ROW)
-            .context("metadata registry missing")?,
-    )?;
-    let (registry, count) = rewrite_registry(&registry, changes)?;
+    let stored = params
+        .stored(REGISTRY_ROW)
+        .context("metadata registry missing")?;
+    let (registry, count) = registry_projection(&stored, changes)?;
     if count == 0 {
         return Ok(());
     }
@@ -289,13 +385,7 @@ pub(super) fn publish(
         REGISTRY_ROW,
         Uuid::new_v4(),
     )?;
-    super::structural::replace(
-        &mut output.params,
-        REGISTRY_ROW,
-        &deflate(&registry)?,
-        true,
-        now,
-    )?;
+    super::structural::replace(&mut output.params, REGISTRY_ROW, &registry, true, now)?;
     super::structural::replace(&mut output.params, SI_VERSIONS, &versions, false, now)
 }
 

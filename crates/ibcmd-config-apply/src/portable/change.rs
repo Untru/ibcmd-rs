@@ -248,8 +248,24 @@ pub fn plan_change(
     if owned_forms.is_some() {
         display = None;
     }
+    let registered_display = if display.is_some()
+        && lifecycle.is_none()
+        && !changed_templates
+        && (context.distributed_live_registration.is_some()
+            || context.distributed_empty_registration.is_some())
+    {
+        super::display::admit_registered_descriptor(source, &verdict)?
+    } else {
+        None
+    };
+    if let Some(proof) = &registered_display {
+        proof.require_source(source)?;
+    }
     let typed_registration = if let Some(scope) = &context.distributed_live_registration
-        && (registry_leaf.is_some() || owned_forms.is_some() || owned_templates.is_some())
+        && (registry_leaf.is_some()
+            || owned_forms.is_some()
+            || owned_templates.is_some()
+            || registered_display.is_some())
     {
         scope.require_source(source)?;
         ensure!(
@@ -263,7 +279,10 @@ pub fn plan_change(
     let registration_free = if typed_registration.is_some() {
         true
     } else if let Some(scope) = &context.distributed_empty_registration
-        && (registry_leaf.is_some() || owned_forms.is_some() || owned_templates.is_some())
+        && (registry_leaf.is_some()
+            || owned_forms.is_some()
+            || owned_templates.is_some()
+            || registered_display.is_some())
     {
         scope.require_source(source)?;
         ensure!(
@@ -323,6 +342,7 @@ pub fn plan_change(
     );
     if (registry_leaf.is_some() && !retained_form_body)
         || owned_templates.is_some()
+        || registered_display.is_some()
         || owned_forms
             .as_ref()
             .is_some_and(|plan| !plan.proof.retained_body_only())

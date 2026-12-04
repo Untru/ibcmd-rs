@@ -305,6 +305,10 @@ and `verify-change` / `review-change` to each integrated increment.
     historical file-list and node-pair decision; atomic File/PG/MSSQL
     publication and exact recovery; actual positive and refusal cases on
     both exact profiles, without platform commands (#817).
+  - [ ] Compose complete retained descriptor-only display changes with the
+    locked empty/live distributed registration decision, including populated
+    user and application data preservation. Verify File, PostgreSQL and
+    MSSQL on both profiles, including inverse and repeat (#817).
   [Retained EventSubscription](evidence/retained-event-subscription-20261204.md)
   fixes the complete descriptor source overlay and ordinary portable
   publication on both exact File profiles; the native existing reference,

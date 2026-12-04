@@ -60,17 +60,12 @@ impl BoundScope {
 
     #[cfg(test)]
     pub(super) fn fixture(scope: ObservedScope) -> Result<Self> {
-        let ObservedScope::Live(live) = &scope else {
-            anyhow::bail!("expected a live registration fixture")
+        let before = match &scope {
+            ObservedScope::Live(live) => live.before.clone(),
+            ObservedScope::Empty(_) => RegisterRows::default(),
         };
         let mut guard = String::new();
-        rows_guard(
-            &mut guard,
-            reg::REGISTER,
-            reg::FILES,
-            &live.before,
-            "before",
-        )?;
+        rows_guard(&mut guard, reg::REGISTER, reg::FILES, &before, "before")?;
         Ok(Self {
             scope,
             guard,
