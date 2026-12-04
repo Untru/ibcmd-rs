@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 import zlib
 from xml.etree import ElementTree
@@ -291,6 +292,27 @@ def case_type(own, definition_membership=False, schedule_body=False):
             self.receipt[label] = delta
             self.record()
             require(delta['catalog_equal'] and not delta['tables_changed'], label + ' changed exact database preimage')
+
+        def apply(self, label, preimage):
+            # PG's NOWAIT scope can encounter an unrelated maintenance lock
+            # between committed stages. Only a no-stage repeat rejected with
+            # the exact lock-conflict code and unchanged full preimage can be
+            # retried. Do not obscure a publication failure or kill sessions.
+            for attempt in range(3):
+                attempt_label = label if attempt == 0 else f'{label}-lock-retry-{attempt}'
+                try:
+                    return super().apply(attempt_label, preimage)
+                except RuntimeError:
+                    failure = self.receipt.get('refused_apply', {})
+                    stderr = self.run / (attempt_label + '.stderr')
+                    transient = (self.backend == 'postgres' and label.endswith('-repeat') and
+                                 failure.get('label') == attempt_label and failure.get('unchanged') is True and
+                                 stderr.is_file() and 'ERROR 55P03: could not obtain lock on relation' in stderr.read_text(encoding='utf8',errors='replace'))
+                    if not transient or attempt == 2:
+                        raise
+                    self.receipt.setdefault('transient_repeat_lock_retries',[]).append(failure.copy())
+                    self.record()
+                    time.sleep(1.5)
 
         def relation(self, snapshot):
             table, values = rows(snapshot)
