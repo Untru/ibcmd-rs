@@ -95,3 +95,14 @@ The source comparison SHALL accept the measured EDT 2.20 placement of ObjectBelo
 - **GIVEN** a source and an active data composition schema whose UTF-8 text differs only by BOM and line ending spelling
 - **WHEN** the loader compares the template bodies
 - **THEN** the body requires no compilation and query text changes remain differences.
+
+### Requirement: Register interface languages from EDT Language Tool descriptors
+
+Interface translation of EDT projects SHALL recognize a typed `V8TranslateLanguage` descriptor with `INTERFACE_ONLY` in the project's normal `src/Languages` layout. The descriptor's name and code SHALL pass validation, and a conflicting registration SHALL be reported.
+
+#### Scenario: An extension inherits an interface language stored in a separate file
+
+- **GIVEN** an EDT source whose `Configuration.mdo` lacks a target language and a valid `.tlx` descriptor for that language in its base project
+- **WHEN** the interface translation validates the target language
+- **THEN** the target language is available to the extension.
+- **AND** a malformed descriptor or a file naming a different language does not register the requested language.

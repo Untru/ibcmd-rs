@@ -52,7 +52,11 @@ Bounded inspection of a control with a separator and one without confirmed the n
 
 The pipeline's language-tool preferences are real workload inputs. It enables the back-translation check and fills empty help, HTML and interface translations from the source text. `Default.cset` is a separate editor check profile. Neither rejecting the preferences nor omitting them proves pipeline parity.
 
+An interface preview with the actual dictionary projects passed the earlier inventory and project-intent checks, then refused an interface-only target language. Both the base and the extension register this language through a typed `V8TranslateLanguage` `.tlx` file. Their configuration descriptors have only the source language inline. The new test covers a target registered through this layout in the source and in the base, and rejects invalid namespaces, names and absent languages. Recognizing the descriptor alone does not establish parity with the pipeline's translation settings.
+
 Read-only SQL checks confirmed that both existing enumeration tables contain the exact ordered prefix of their requested values and that the stored orders are contiguous from zero. Each requested tail value is absent. The tables store the binary value identity and numeric order used by the existing extension enum append writer. This proves the data shape for the two additions. Main-configuration apply still needs to use that shape under its own transactional checks.
+
+The existing register that gains four resources contains rows on the restored copy. Its new resource types are date and time, decimal with zero fractional digits, variable-length string, and Boolean. The new plan must initialize those fields on the existing rows and preserve every retained field and key.
 
 ## Remaining gaps
 

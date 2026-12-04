@@ -4,10 +4,10 @@ use crate::inventory::{
 };
 use crate::template::{self, MXL_NAMESPACE};
 use crate::{DictionaryProject, Domain, Inventory, PreviewOptions, PreviewStatus};
-use ibcmd_core::source_policy::SourceOperationPolicy;
+use ibcmd_core::{identity::ObjectUuid, source_policy::SourceOperationPolicy};
 use ibcmd_edt::{TranslationResourceKind, TranslationSourceFormat, translation_resource};
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
-use ibcmd_xml::{LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlText, XmlWriter};
+use ibcmd_xml::{AttributeKind, LexicalPolicy, XmlElement, XmlNode, XmlReader, XmlText, XmlWriter};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub struct XmlTranslation {
@@ -104,9 +104,9 @@ fn interface_languages(
     base: Option<&SourceTree>,
     options: &PreviewOptions<'_>,
 ) -> Result<BTreeMap<String, String>, String> {
-    let mut languages = registered_languages(tree, options.format)?;
+    let mut languages = registered_interface_languages(tree, options.format)?;
     if let Some(base) = base {
-        for (code, name) in registered_languages(base, options.format)? {
+        for (code, name) in registered_interface_languages(base, options.format)? {
             languages.entry(code).or_insert(name);
         }
     }
@@ -116,6 +116,86 @@ fn interface_languages(
                 "target language {target:?} has no registered Language object in the configuration or its supplied base"
             ));
         }
+    }
+    Ok(languages)
+}
+
+fn registered_interface_languages(
+    tree: &SourceTree,
+    format: TranslationSourceFormat,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut languages = registered_languages(tree, format)?;
+    if format != TranslationSourceFormat::Edt {
+        return Ok(languages);
+    }
+    for file in tree.entries() {
+        let path = file.path().as_str();
+        let Some((directory, file_name)) = path
+            .strip_prefix("src/Languages/")
+            .and_then(|relative| relative.split_once('/'))
+        else {
+            continue;
+        };
+        if file_name.strip_suffix(".tlx") != Some(directory) {
+            continue;
+        }
+        let document =
+            XmlReader::from_slice(file.bytes()).map_err(|error| format!("{path}: {error}"))?;
+        let root = document.root();
+        let prefix = root.name().prefix();
+        let has_language_namespace = prefix.is_some() && root.attributes().iter().any(|attribute| {
+            matches!(attribute.kind(), AttributeKind::Namespace(Some(name)) if Some(name.as_str()) == prefix)
+                && attribute.value() == "http://1c.ru/langtool/v8/dt/lang/model"
+        });
+        let uuid = root
+            .attributes()
+            .iter()
+            .find_map(|attribute| match attribute.kind() {
+                AttributeKind::Ordinary(name) if name.raw() == "uuid" => Some(attribute.value()),
+                _ => None,
+            });
+        if root.name().local() != "V8TranslateLanguage"
+            || !has_language_namespace
+            || root.attributes().iter().any(|attribute| {
+                matches!(attribute.kind(), AttributeKind::Namespace(None))
+                    && !attribute.value().is_empty()
+            })
+            || !uuid.is_some_and(|uuid| ObjectUuid::parse(uuid).is_ok())
+        {
+            return Err(format!(
+                "{path}: invalid EDT translation language descriptor"
+            ));
+        }
+        let property = |name: &str| -> Result<String, String> {
+            let mut values = children(root).filter(|element| element.name().local() == name);
+            let value = values
+                .next()
+                .ok_or_else(|| format!("{path}: missing {name}"))?;
+            if values.next().is_some()
+                || value.name().prefix().is_some()
+                || !value.attributes().is_empty()
+            {
+                return Err(format!("{path}: invalid {name}"));
+            }
+            leaf_text(value).map_err(|error| format!("{path}: {error}"))
+        };
+        if property("option")? != "INTERFACE_ONLY" {
+            continue;
+        }
+        let name = property("name")?;
+        let code = property("languageCode")?.trim().to_ascii_lowercase();
+        if directory != name || !crate::language_code(&code) {
+            return Err(format!("{path}: invalid translation language name or code"));
+        }
+        if languages
+            .get(&code)
+            .is_some_and(|existing| *existing != name)
+        {
+            return Err(format!(
+                "{path}: conflicting registration for language {code}"
+            ));
+        }
+        languages.insert(code, name);
     }
     Ok(languages)
 }

@@ -1,7 +1,7 @@
 use ibcmd_edt::TranslationSourceFormat::{self, DesignerXml, Edt};
 use ibcmd_translation::{
     DictionaryProject, Domain, KeyCase, PreviewOptions, PreviewStatus, Storage,
-    apply_xml_translations, preview,
+    apply_xml_translations, preview, validate_interface_languages,
 };
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
 use std::{fs, path::Path};
@@ -86,6 +86,29 @@ fn options(format: TranslationSourceFormat) -> PreviewOptions<'static> {
         storages: &[Storage::Context],
         key_case: KeyCase::Exact,
         scopes: &[],
+    }
+}
+
+#[test]
+fn reads_interface_only_languages_from_edt_language_tool_descriptors() {
+    let extension = source(Edt, false);
+    let language = r#"<v8lang:V8TranslateLanguage xmlns:v8lang="http://1c.ru/langtool/v8/dt/lang/model" uuid="00000001-0000-4000-8000-000000000000"><name>Romanian</name><languageCode>ro</languageCode><option>INTERFACE_ONLY</option></v8lang:V8TranslateLanguage>"#;
+    let base = |descriptor: &str| {
+        let mut files = extension.entries().to_vec();
+        files.push(entry("src/Languages/Romanian/Romanian.tlx", descriptor));
+        SourceTree::new(files).unwrap()
+    };
+    let valid = base(language);
+    assert!(validate_interface_languages(&valid, None, &options(Edt)).is_ok());
+    assert!(validate_interface_languages(&extension, Some(&valid), &options(Edt)).is_ok());
+    assert!(validate_interface_languages(&extension, None, &options(Edt)).is_err());
+    for invalid in [
+        language.replace("/v8/dt/lang/model", "/v8/dt/not-language"),
+        language.replace(">Romanian<", ">Russian<"),
+        language.replace(">ro<", ">ru<"),
+    ] {
+        let invalid = base(&invalid);
+        assert!(validate_interface_languages(&extension, Some(&invalid), &options(Edt)).is_err());
     }
 }
 
