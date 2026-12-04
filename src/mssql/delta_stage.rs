@@ -38,10 +38,11 @@ use anyhow::Result;
 use rayon::prelude::*;
 
 use super::override_stage::Plan;
+use super::retained_form_omission::Census;
 use super::stage_guard::{Difference, FileDifference, compare_tree_with_target};
 use super::{PreparedCommonModuleObjectStage, PreparedMetadataObjectStage};
 use crate::cli::MssqlStageSourceObjectsArgs;
-use crate::module_blob::{hex_sha256, inflate_raw};
+use crate::module_blob::{SourceBytes, hex_sha256, inflate_raw};
 use crate::source::SourceManifest;
 use crate::sql::SqlExec;
 
@@ -202,11 +203,28 @@ pub(super) fn plan(
     xmls: &[&Path],
     overrides: &mut Plan,
     aliases: &BTreeMap<String, String>,
+    read_source: impl FnMut(&Path) -> Result<SourceBytes>,
 ) -> Result<Outcome> {
-    let comparison = compare_tree_with_target(args, sql, manifest)?;
+    let omitted_forms = args
+        .path_prefix
+        .is_empty()
+        .then(|| Census::new(&args.source_root, xmls, manifest))
+        .transpose()?;
+    let capture = omitted_forms
+        .as_ref()
+        .map_or_else(HashSet::new, Census::target_paths);
+    let comparison = compare_tree_with_target(args, sql, manifest, &capture)?;
     if args.path_prefix.is_empty() {
         overrides.removed_modules =
             removed_object_modules(&args.source_root, xmls, &comparison.differences)?;
+        if let Some(omitted_forms) = omitted_forms {
+            overrides.removed_form_bodies = omitted_forms.removed_rows(
+                &args.source_root,
+                &comparison.differences,
+                &comparison.target_descriptors,
+                read_source,
+            )?;
+        }
     }
     if std::env::var(ALL_ROWS_ENV).is_ok_and(|value| value.trim() == "1") {
         return Ok(Outcome::Off(format!("{ALL_ROWS_ENV}=1")));
@@ -647,6 +665,135 @@ mod tests {
             rows,
             HashSet::from(["f9c81679-fe0f-428b-a0d5-5137e68c2913.0".into()])
         );
+    }
+
+    #[test]
+    fn missing_managed_owned_form_body_preserves_its_descriptor_and_owner() {
+        use super::super::retained_form_omission::DescriptorIdentity;
+        let form_id = "817af800-0000-4000-8000-000000000001";
+        let parent_id = "817af800-0000-4000-8000-000000000002";
+        for version in ["2.20", "2.21"] {
+            for (folder, kind) in ibcmd_metadata_model::metadata_model::index::ROOT_COLLECTIONS
+                .iter()
+                .filter(|(_, kind)| {
+                    ibcmd_restructure_engine::restructure::bootstrap::owned_form_owner_supported(
+                        kind,
+                    )
+                })
+            {
+                let root = crate::test_scratch::TestScratch::new("ibcmd-817-omitted-managed-form");
+                let form_path = format!("{folder}/Retained/Forms/Owned.xml");
+                let parent_path = format!("{folder}/Retained.xml");
+                let xml = root.join(&form_path);
+                let parent = root.join(&parent_path);
+                fs::create_dir_all(xml.parent().unwrap()).unwrap();
+                let owner_xml = format!(
+                    r#"<MetaDataObject version="{version}"><{kind} uuid="{parent_id}"><Properties><Name>Retained</Name></Properties><ChildObjects><Form>Owned</Form></ChildObjects></{kind}></MetaDataObject>"#
+                );
+                let form_xml = format!(
+                    r#"<MetaDataObject version="{version}"><Form uuid="{form_id}"><Properties><Name>Owned</Name><FormType>Managed</FormType></Properties></Form></MetaDataObject>"#
+                );
+                fs::write(&xml, &form_xml).unwrap();
+                fs::write(&parent, &owner_xml).unwrap();
+                let differences = [FileDifference {
+                    path: format!("{folder}/Retained/Forms/Owned/Ext/Form.xml"),
+                    difference: Difference::OnlyInState,
+                }];
+                let manifest = crate::source::scan_sources(&root).unwrap();
+                let census = Census::new(&root, &[&xml, &parent], &manifest).unwrap();
+                let before = BTreeMap::from([
+                    (
+                        lower(&parent_path),
+                        DescriptorIdentity::read(owner_xml.as_bytes()).unwrap(),
+                    ),
+                    (
+                        lower(&form_path),
+                        DescriptorIdentity::read(form_xml.as_bytes()).unwrap(),
+                    ),
+                ]);
+                assert_eq!(census.target_paths(), before.keys().cloned().collect());
+                let rows = census
+                    .removed_rows(&root, &differences, &before, |path| Ok(fs::read(path)?))
+                    .unwrap();
+                let body_id = format!("{form_id}.0");
+                assert_eq!(
+                    rows,
+                    BTreeMap::from([(body_id.clone(), parent_id.to_owned())]),
+                    "{version}/{kind}"
+                );
+                let plan = Plan {
+                    removed_form_bodies: rows,
+                    ..Default::default()
+                };
+                let names = vec![
+                    "root".into(),
+                    parent_id.into(),
+                    form_id.into(),
+                    body_id.clone(),
+                    "other.0".into(),
+                ];
+                let removal =
+                    super::super::override_stage::removal(&names, &plan, Vec::new()).unwrap();
+                assert_eq!(removal.object_rows, [body_id.clone()]);
+                assert_eq!(removal.deleted, [body_id]);
+                // Actual prior type, identity and declaring owner must agree.
+                for (path, changed) in [
+                    (&form_path, form_xml.replace("Managed", "Ordinary")),
+                    (
+                        &form_path,
+                        form_xml.replace(form_id, "817af800-0000-4000-8000-000000000003"),
+                    ),
+                    (
+                        &parent_path,
+                        owner_xml.replace(parent_id, "817af800-0000-4000-8000-000000000003"),
+                    ),
+                    (
+                        &parent_path,
+                        owner_xml.replace("<Form>Owned</Form>", "<Form>Other</Form>"),
+                    ),
+                ] {
+                    let mut stale = before.clone();
+                    stale.insert(
+                        lower(path),
+                        DescriptorIdentity::read(changed.as_bytes()).unwrap(),
+                    );
+                    assert!(
+                        census
+                            .removed_rows(&root, &differences, &stale, |path| Ok(fs::read(path)?))
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+                assert!(
+                    census
+                        .removed_rows(&root, &[], &before, |path| Ok(fs::read(path)?))
+                        .unwrap()
+                        .is_empty()
+                );
+                // A replacement binary, residual module or embedded item is
+                // not an omitted body. Never delete if a companion remains.
+                for companion in ["Form.bin", "Form/Module.bsl", "Form/Items/asset.bin"] {
+                    let path = root.join(format!("{folder}/Retained/Forms/Owned/Ext/{companion}"));
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(&path, b"retained").unwrap();
+                    let manifest = crate::source::scan_sources(&root).unwrap();
+                    let census = Census::new(&root, &[&xml, &parent], &manifest).unwrap();
+                    assert!(census.target_paths().is_empty());
+                    fs::remove_file(path).unwrap();
+                }
+                fs::write(
+                    &xml,
+                    form_xml.replace("<Name>Owned</Name>", "<Name>Changed</Name>"),
+                )
+                .unwrap();
+                assert!(
+                    census
+                        .removed_rows(&root, &differences, &before, |path| Ok(fs::read(path)?))
+                        .is_err(),
+                    "source changed after census"
+                );
+            }
+        }
     }
 
     #[test]

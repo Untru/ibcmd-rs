@@ -28,7 +28,7 @@
 //! compares it with the tree, so whatever this module gets wrong still refuses
 //! the import.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -86,6 +86,8 @@ pub(super) struct Plan {
     pub removed: Vec<String>,
     /// Individual module rows of objects that stay in a full import.
     pub removed_modules: HashSet<String>,
+    /// Exact retained managed Form body -> retained parent descriptor UUID.
+    pub removed_form_bodies: BTreeMap<String, String>,
 }
 
 impl Plan {
@@ -94,6 +96,7 @@ impl Plan {
             && self.changed.is_empty()
             && self.removed.is_empty()
             && self.removed_modules.is_empty()
+            && self.removed_form_bodies.is_empty()
     }
 
     /// Whether the patch loop must leave this tree file to the build: the
@@ -549,7 +552,7 @@ pub(super) struct Removal {
     pub deleted: Vec<String>,
 }
 
-pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) -> Removal {
+pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) -> Result<Removal> {
     let mut object_rows = rows_of_objects(versions, &plan.removed);
     object_rows.extend(
         versions
@@ -557,16 +560,41 @@ pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) ->
             .filter(|name| plan.removed_modules.contains(&name.to_ascii_lowercase()))
             .cloned(),
     );
+    if !plan.removed_form_bodies.is_empty() {
+        let mut by_name = HashMap::<String, Vec<&String>>::new();
+        for name in versions {
+            by_name
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(name);
+        }
+        let mut removed = object_rows
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect::<HashSet<_>>();
+        for (body, owner) in &plan.removed_form_bodies {
+            let (form, _) = body.split_once('.').context("missing Form body suffix")?;
+            anyhow::ensure!(
+                [body.as_str(), form, owner.as_str()]
+                    .into_iter()
+                    .all(|id| by_name.get(id).is_some_and(|names| names.len() == 1)
+                        && !removed.contains(id)),
+                "omitted Form body, descriptor and owner must have exact retained versions entries"
+            );
+            object_rows.push(by_name[body][0].clone());
+            removed.insert(body.clone());
+        }
+    }
     let mut deleted = object_rows.clone();
     for name in dynamic {
         if !deleted.contains(&name) {
             deleted.push(name);
         }
     }
-    Removal {
+    Ok(Removal {
         object_rows,
         deleted,
-    }
+    })
 }
 
 /// A short report of what the stage built and removed, for the import's JSON.
@@ -681,7 +709,8 @@ mod tests {
                 "DynamicallyUpdated".to_string(),
                 "keep_dynupdate_x".to_string(),
             ],
-        );
+        )
+        .unwrap();
         assert_eq!(removal.object_rows, ["obj", "obj.0", "keep.0"]);
         assert_eq!(
             removal.deleted,
@@ -693,6 +722,42 @@ mod tests {
                 "keep_dynupdate_x"
             ]
         );
+    }
+
+    #[test]
+    fn omitted_form_body_versions_keep_exact_owner_and_descriptor() {
+        let plan = Plan {
+            removed_form_bodies: BTreeMap::from([("form.0".into(), "owner".into())]),
+            ..Default::default()
+        };
+        let names = ["root", "owner", "form", "FORM.0", "other.0"].map(str::to_owned);
+        let result = removal(&names, &plan, Vec::new()).unwrap();
+        assert_eq!(result.object_rows, ["FORM.0"]);
+        assert_eq!(result.deleted, ["FORM.0"]);
+        let blob = versions_blob(&["root", "owner", "form", "FORM.0", "other.0"]);
+        let remaining = drop_versions_entries(&blob, &result.object_rows).unwrap();
+        assert_eq!(
+            versions_names(&remaining).unwrap(),
+            ["root", "owner", "form", "other.0"]
+        );
+        for name in ["owner", "form", "FORM.0"] {
+            let missing = names
+                .iter()
+                .filter(|value| value.as_str() != name)
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(removal(&missing, &plan, Vec::new()).is_err());
+            let mut duplicate = names.to_vec();
+            duplicate.push(name.to_ascii_lowercase());
+            assert!(removal(&duplicate, &plan, Vec::new()).is_err());
+        }
+        for removed in ["owner", "form"] {
+            let bad = Plan {
+                removed: vec![removed.to_owned()],
+                ..plan.clone()
+            };
+            assert!(removal(&names, &bad, Vec::new()).is_err());
+        }
     }
 
     #[test]

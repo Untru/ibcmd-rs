@@ -34,6 +34,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use super::retained_form_omission::DescriptorIdentity;
 use crate::cli::{InfobaseConfigSourceVersion, MssqlStageSourceObjectsArgs};
 use crate::mssql_dump::{FileSink, StagedRow, StateBase, export_staged_state};
 use crate::plan::{
@@ -279,7 +280,7 @@ pub(crate) fn verify_staged_state(
     staged: &[StagedRow<'_>],
 ) -> Result<StageVerification> {
     let started = Instant::now();
-    let (outcome, export) = compare_state(request, base, staged).map_err(|error| {
+    let (outcome, export) = compare_state(request, base, staged, &HashSet::new()).map_err(|error| {
         let advice = if request.kind == StageKind::SparsePatch {
             SPARSE_PATCH_ADVICE
         } else {
@@ -318,6 +319,9 @@ pub(super) struct TargetComparison {
     /// files the export has and the tree lacks, and files the tree has and the
     /// export lacks.
     pub differences: Vec<FileDifference>,
+    /// Actual target descriptor identities requested by a retained body
+    /// omission census; the same export and state as the differences.
+    pub target_descriptors: BTreeMap<String, DescriptorIdentity>,
     pub compared: usize,
     pub identical: usize,
     pub seconds: f64,
@@ -329,6 +333,7 @@ pub(super) fn compare_tree_with_target(
     args: &MssqlStageSourceObjectsArgs,
     sql: &SqlExec,
     manifest: &SourceManifest,
+    capture_descriptors: &HashSet<String>,
 ) -> Result<TargetComparison> {
     let started = Instant::now();
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
@@ -349,9 +354,11 @@ pub(super) fn compare_tree_with_target(
             super::prefetched_base_rows(&args.database),
         ),
         &[],
+        capture_descriptors,
     )?;
     Ok(TargetComparison {
         differences: outcome.differences,
+        target_descriptors: outcome.target_descriptors,
         compared: outcome.compared,
         identical: outcome.identical,
         seconds: started.elapsed().as_secs_f64(),
@@ -364,9 +371,10 @@ fn compare_state(
     request: &GuardRequest<'_>,
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
+    capture_descriptors: &HashSet<String>,
 ) -> Result<(Compared, crate::mssql_dump::StateExportReport)> {
     let output_root = std::env::temp_dir().join("ibcmd-rs-verified-state");
-    let comparer = Arc::new(match &request.tree {
+    let mut comparer = match &request.tree {
         TreeFiles::Scanned(manifest) => TreeComparer::new(
             &output_root,
             request.source_root,
@@ -389,7 +397,9 @@ fn compare_state(
             source_listing::walk(request.source_root).files,
             request.path_prefix,
         ),
-    });
+    };
+    comparer.capture_descriptors = capture_descriptors.clone();
+    let comparer = Arc::new(comparer);
     let version = request.source_version.unwrap_or_else(|| {
         crate::metadata_model::export::tree_version(request.source_root)
             .and_then(|text| {
@@ -467,6 +477,7 @@ struct Outcome {
     compared: usize,
     identical: usize,
     differences: Vec<FileDifference>,
+    target_descriptors: BTreeMap<String, DescriptorIdentity>,
 }
 
 /// The sink of the verification export: each file the export would write is
@@ -475,6 +486,7 @@ struct TreeComparer {
     output_root: PathBuf,
     tree_root: PathBuf,
     scope: Vec<String>,
+    capture_descriptors: HashSet<String>,
     /// The tree's files: known at once, or read by a thread that was started
     /// with the export (`pending`) and is waited for by the first file that
     /// needs it.
@@ -491,6 +503,7 @@ struct Compared {
     compared: usize,
     identical: usize,
     differences: Vec<FileDifference>,
+    target_descriptors: BTreeMap<String, DescriptorIdentity>,
 }
 
 impl TreeComparer {
@@ -514,6 +527,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            capture_descriptors: HashSet::new(),
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
             dcs_import_context: OnceLock::new(),
@@ -544,6 +558,7 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            capture_descriptors: HashSet::new(),
             tree: OnceLock::new(),
             pending: Mutex::new(Some(handle)),
             dcs_import_context: OnceLock::new(),
@@ -678,6 +693,7 @@ impl TreeComparer {
             compared: outcome.compared,
             identical: outcome.identical,
             differences,
+            target_descriptors: std::mem::take(&mut outcome.target_descriptors),
         })
     }
 }
@@ -738,10 +754,31 @@ impl FileSink for TreeComparer {
                 }
             }
         };
+        let descriptor = if self.capture_descriptors.is_empty() {
+            None
+        } else {
+            let spelling = relative.to_lowercase();
+            if self.capture_descriptors.contains(&spelling) {
+                DescriptorIdentity::read(bytes)
+                    .ok()
+                    .map(|identity| (spelling, identity))
+            } else {
+                None
+            }
+        };
         let mut outcome = self
             .outcome
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((spelling, identity)) = descriptor {
+            anyhow::ensure!(
+                outcome
+                    .target_descriptors
+                    .insert(spelling, identity)
+                    .is_none(),
+                "duplicate target descriptor in retained Form omission proof"
+            );
+        }
         outcome.seen.insert(relative.clone());
         outcome.compared += 1;
         match difference {
@@ -1574,6 +1611,56 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn retained_form_omission_captures_actual_prior_descriptors_only() {
+        const PARENT: &str = "Catalogs/Retained.xml";
+        const FORM: &str = "Catalogs/Retained/Forms/Owned.xml";
+        const BODY: &str = "Catalogs/Retained/Forms/Owned/Ext/Form.xml";
+        let owner = br#"<MetaDataObject version="2.20"><Catalog uuid="817af800-0000-4000-8000-000000000002"><Properties><Name>Retained</Name></Properties><ChildObjects><Form>Owned</Form></ChildObjects></Catalog></MetaDataObject>"#;
+        let actual = br#"<MetaDataObject version="2.20"><Form uuid="817af800-0000-4000-8000-000000000001"><Properties><Name>Owned</Name><FormType>Managed</FormType></Properties></Form></MetaDataObject>"#;
+        let desired = br#"<MetaDataObject version="2.20"><Form uuid="817af800-0000-4000-8000-000000000003"><Properties><Name>Owned</Name><FormType>Managed</FormType></Properties></Form></MetaDataObject>"#;
+        let (mut comparer, root) = comparer(&[(PARENT, owner), (FORM, desired)], &[]);
+        let manifest = crate::source::scan_sources(&root).unwrap();
+        let parent_path = root.join(PARENT);
+        let form_path = root.join(FORM);
+        let census = super::super::retained_form_omission::Census::new(
+            &root,
+            &[&parent_path, &form_path],
+            &manifest,
+        )
+        .unwrap();
+        comparer.capture_descriptors = census.target_paths();
+        produce(&comparer, FORM, actual);
+        produce(&comparer, BODY, b"<Form/>");
+        produce(&comparer, PARENT, owner);
+        let compared = comparer.finish().unwrap();
+        assert_eq!(
+            compared.target_descriptors[&FORM.to_lowercase()],
+            DescriptorIdentity::read(actual).unwrap()
+        );
+        assert_eq!(
+            compared
+                .differences
+                .iter()
+                .filter(|entry| entry.difference == Difference::OnlyInState)
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            [BODY]
+        );
+        assert!(
+            census
+                .removed_rows(
+                    &root,
+                    &compared.differences,
+                    &compared.target_descriptors,
+                    |path| Ok(fs::read(path)?)
+                )
+                .unwrap()
+                .is_empty(),
+            "do not delete old body by the new descriptor's different UUID"
+        );
     }
 
     #[test]

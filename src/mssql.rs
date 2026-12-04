@@ -107,6 +107,7 @@ pub mod files_stage;
 pub(crate) mod offline_compile;
 mod override_stage;
 mod patch_refusal;
+mod retained_form_omission;
 mod stage_guard;
 // For the import into a file infobase (`crate::file_infobase`).
 pub(crate) use override_stage::deleted_row as stage_deleted_row;
@@ -4076,7 +4077,15 @@ fn stage_source_objects_patch(
             .map(PathBuf::as_path)
             .collect::<Vec<_>>();
         match timed_stage_step("compare the tree with the target's export", || {
-            delta_stage::plan(args, &sql, &manifest, &prepared, &mut plan, &aliases)
+            delta_stage::plan(
+                args,
+                &sql,
+                &manifest,
+                &prepared,
+                &mut plan,
+                &aliases,
+                |path| read_stage_source_with_resources(Some(&source), path, resources),
+            )
         })? {
             delta_stage::Outcome::Active(found) => delta = Some(found),
             delta_stage::Outcome::Off(reason) => all_rows_because = Some(reason),
@@ -4287,6 +4296,12 @@ fn stage_source_objects_patch(
         ensure_unique_source_stage_ids(&metadata_objects, &common_modules)?;
 
         let changes = source_stage_change_ids(&metadata_objects, &common_modules);
+        anyhow::ensure!(
+            changes.iter().all(|name| !plan
+                .removed_form_bodies
+                .contains_key(&name.to_ascii_lowercase())),
+            "an omitted managed Form body cannot also be staged"
+        );
         let versions_blob = fetch_classified_versions_blob(
             &sql,
             &args.database,
@@ -4309,9 +4324,9 @@ fn stage_source_objects_patch(
             } else {
                 Vec::new()
             };
-            override_stage::removal(&names, &plan, dynamic)
+            override_stage::removal(&names, &plan, dynamic)?
         } else {
-            override_stage::removal(&[], &plan, Vec::new())
+            override_stage::removal(&[], &plan, Vec::new())?
         };
         if !removal.object_rows.is_empty() {
             patched_versions.blob = override_stage::drop_versions_entries(
