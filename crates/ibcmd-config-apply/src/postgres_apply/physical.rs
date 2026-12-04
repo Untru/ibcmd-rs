@@ -469,6 +469,37 @@ pub(super) fn seed_names(groups: &[InitialTableRows]) -> Vec<String> {
         .collect()
 }
 
+/// Retained generated rows must have exactly one original physical table
+/// with the same complete row census, not an empty first-publication seed.
+pub(super) fn enum_order_preimages(
+    states: &[TableState],
+    changes: &[ibcmd_restructure_engine::restructure::bootstrap::EnumOrderTransition],
+) -> Result<Vec<TableState>> {
+    let mut names = BTreeSet::new();
+    changes
+        .iter()
+        .map(|change| {
+            let name = change.before.table().to_ascii_lowercase();
+            ensure!(
+                names.insert(name.clone()),
+                "duplicate Enum physical transition"
+            );
+            let matches = states
+                .iter()
+                .filter(|state| state.name == name)
+                .collect::<Vec<_>>();
+            let [before] = matches.as_slice() else {
+                anyhow::bail!("Enum physical preimage is missing or ambiguous")
+            };
+            ensure!(
+                before.rows == u64::try_from(change.before.rows().len())?,
+                "Enum original physical row census differs"
+            );
+            Ok((*before).clone())
+        })
+        .collect()
+}
+
 pub(super) fn state(connection: &mut PgConnection, name: &str) -> Result<TableState> {
     let definition = definition(connection, name)?;
     let (rows, digest) = row_digest(

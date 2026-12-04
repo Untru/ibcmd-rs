@@ -40,7 +40,8 @@ pub struct ExistingEnumOrderInput<'a> {
     pub profile: BootstrapProfile,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnumOrderTransition {
     pub owner: String,
     pub before: InitialTableRows,

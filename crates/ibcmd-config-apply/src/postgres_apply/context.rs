@@ -146,6 +146,13 @@ impl PhysicalContext {
         )
     }
 
+    pub(super) fn enum_order_preimages(
+        &self,
+        changes: &[ibcmd_restructure_engine::restructure::bootstrap::EnumOrderTransition],
+    ) -> Result<Vec<TableState>> {
+        physical::enum_order_preimages(&self.preserved, changes)
+    }
+
     pub(super) fn verify_transition(
         &self,
         connection: &mut PgConnection,

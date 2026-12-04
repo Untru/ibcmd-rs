@@ -4,6 +4,7 @@
 mod catalog;
 mod context;
 mod empty;
+mod enum_order;
 mod index_types;
 mod physical;
 mod populated;
@@ -251,15 +252,21 @@ fn attempt(
     let source = repair::planning_source(transaction.snapshot(), &preparation);
     plan.require_source(source)?;
     plan.require_context_binding(&context.binding(source)?)?;
-    ensure!(
-        plan.enum_order_transitions().is_empty(),
-        "PostgreSQL Enum order requires its separate locked ordinal-row execution and recovery plan"
-    );
     if let Some((_, pending)) = &preparation {
         pending.require_plan(&plan)?;
     }
     let bound = physical::identifier_bound(transaction.connection())?;
     let renderer = Renderer::new(bound)?;
+    {
+        let (raw, connection) = transaction.snapshot_connection();
+        enum_order::prepare(
+            connection,
+            repair::planning_source(raw, &preparation),
+            &plan,
+            &context,
+            &renderer,
+        )?;
+    }
     let mut populated = {
         let (raw, connection) = transaction.snapshot_connection();
         let source = repair::planning_source(raw, &preparation);
@@ -286,7 +293,7 @@ fn attempt(
     } else {
         None
     };
-    if structural.is_none() && populated.is_none() {
+    if structural.is_none() && populated.is_none() && plan.enum_order_transitions().is_empty() {
         plan.require_no_structural_operations()?;
     }
 
@@ -443,6 +450,12 @@ fn attempt(
         plan.scheduled_job_transitions(),
         &renderer,
     )?;
+    enum_order::execute(
+        transaction.connection(),
+        plan.enum_order_transitions(),
+        &renderer,
+        false,
+    )?;
     {
         let (raw, connection) = transaction.snapshot_connection();
         let source = repair::planning_source(raw, &preparation);
@@ -477,6 +490,7 @@ fn attempt(
         plan.scheduled_job_transitions(),
     ));
     touched.extend(registrations::changed_names(plan.registration_transition()));
+    touched.extend(enum_order::changed_names(plan.enum_order_transitions()));
     let created = touched
         .iter()
         .map(|name| physical::state(transaction.connection(), name))
@@ -569,6 +583,7 @@ fn verify(
         plan.scheduled_job_transitions(),
     ));
     replaced.extend(registrations::changed_names(plan.registration_transition()));
+    replaced.extend(enum_order::changed_names(plan.enum_order_transitions()));
     context.verify_membership_transition(
         connection,
         &names,
@@ -578,6 +593,13 @@ fn verify(
     context.verify_job_definitions(connection, plan.scheduled_job_transitions())?;
     scheduled_jobs::verify(connection, plan.scheduled_job_transitions(), renderer)?;
     registrations::verify(connection, plan.registration_transition(), renderer)?;
+    enum_order::verify(
+        connection,
+        plan.enum_order_transitions(),
+        context,
+        renderer,
+        true,
+    )?;
     context.verify_seeds(connection, plan.existing_initial_rows())?;
     for group in plan.existing_initial_rows() {
         physical::verify_created_definition(connection, group.definition(), renderer)?;
@@ -651,12 +673,18 @@ fn recover_on(
         physical::require_job_recreation_proofs(&recovery.preserved, &recovery.scheduled_jobs)?;
     replaced.extend(job_dropped.iter().cloned());
     let seeded = physical::seed_names(&recovery.existing_initial_rows);
+    let enum_changes = recovery
+        .enum_order
+        .as_ref()
+        .map(|proof| proof.tables.as_slice())
+        .unwrap_or_default();
     let changed = replaced
         .iter()
         .cloned()
         .chain(seeded)
         .chain(scheduled_jobs::changed_names(&recovery.scheduled_jobs))
         .chain(registrations::changed_names(recovery.registration.as_ref()))
+        .chain(enum_order::changed_names(enum_changes))
         .collect::<Vec<_>>();
     if let Some(context) = &recovery.physical_context {
         context.verify_membership_transition(
@@ -695,6 +723,18 @@ fn recover_on(
         recovery.registration.as_ref(),
         &renderer,
     )?;
+    if !enum_changes.is_empty() {
+        enum_order::verify(
+            transaction.connection(),
+            enum_changes,
+            recovery
+                .physical_context
+                .as_ref()
+                .context("Enum recovery missing physical context")?,
+            &renderer,
+            true,
+        )?;
+    }
     // Reject missing or changed destructive-target proofs before a typed
     // recovery witness can create even its disposable probe relation.
     physical::verify_preserved(transaction.connection(), &recovery.created_states)?;
@@ -782,6 +822,7 @@ fn recover_on(
         recovery.registration.as_ref(),
         &renderer,
     )?;
+    enum_order::execute(transaction.connection(), enum_changes, &renderer, true)?;
     physical::write(transaction.connection(), &recovery.source)?;
     transaction.commit(|connection, _| {
         let current = read(connection)?;
@@ -792,6 +833,7 @@ fn recover_on(
         physical::verify_restored(connection, &recovery.preserved, &replaced, &job_recreation)?;
         if let Some(context) = &recovery.physical_context {
             context.verify_restoration(connection, &replaced, &job_recreation)?;
+            enum_order::verify(connection, enum_changes, context, &renderer, false)?;
         }
         Ok(())
     })

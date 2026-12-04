@@ -8,7 +8,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::initial::{InitialDateTime, InitialTableRows, validate_initial_tables};
-use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
+use ibcmd_restructure_engine::restructure::bootstrap::{
+    BootstrapOptions, BootstrapProfile, EnumOrderTransition, ExistingEnumOrderProjection,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -107,6 +109,8 @@ struct Manifest {
     scheduled_jobs: Option<Vec<super::scheduled_jobs::Preimage>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     registration: Option<crate::portable::registrations::RecoveryRows>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enum_order: Option<Vec<EnumOrderTransition>>,
     /// Clock and generation needed to replan the generated Node identities.
     /// Both are bound to the exact live configuration postimage at recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +126,7 @@ const CORE_SEEDED_FIRST_FORMAT: &str = "ibcmd-postgres-seeded-first-recovery-v3"
 const SCHEDULED_JOBS_FORMAT: &str = "ibcmd-postgres-retained-jobs-recovery-v1";
 const SCHEDULED_JOB_MEMBERSHIP_FORMAT: &str = "ibcmd-postgres-job-membership-recovery-v1";
 const REGISTRATION_FORMAT: &str = "ibcmd-postgres-retained-registration-recovery-v1";
+const ENUM_ORDER_FORMAT: &str = "ibcmd-postgres-retained-enum-order-recovery-v1";
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -259,6 +264,7 @@ pub(super) fn save(
     let registration = plan
         .registration_transition()
         .filter(|transition| transition.changed());
+    let enum_order = !plan.enum_order_transitions().is_empty();
     let preparation = super::repair::project_settled(source)?;
     let planning_source = super::repair::planning_source(source, &preparation);
     if let Some((_, pending)) = &preparation {
@@ -302,8 +308,24 @@ pub(super) fn save(
                 && planning_source.published_schema == plan.output().published_schema),
         "retained registration recovery cannot mix an unrelated physical transition"
     );
+    ensure!(
+        !enum_order
+            || (!planning_source.validate()?.is_first_application()
+                && structural.is_none()
+                && populated.is_none()
+                && !seeded
+                && !core_seeded
+                && !scheduled_jobs
+                && registration.is_none()
+                && preparation.is_none()
+                && plan.created_tables().is_empty()
+                && planning_source.published_schema == plan.output().published_schema),
+        "retained Enum recovery cannot mix an unrelated physical transition"
+    );
     let manifest = Manifest {
-        format: if registration.is_some() {
+        format: if enum_order {
+            ENUM_ORDER_FORMAT
+        } else if registration.is_some() {
             REGISTRATION_FORMAT
         } else if super::scheduled_jobs::has_membership(plan.scheduled_job_transitions()) {
             SCHEDULED_JOB_MEMBERSHIP_FORMAT
@@ -353,6 +375,7 @@ pub(super) fn save(
             .then(|| super::scheduled_jobs::preimages(plan.scheduled_job_transitions())),
         registration: registration
             .map(crate::portable::registrations::RecoveryRows::from_transition),
+        enum_order: enum_order.then(|| plan.enum_order_transitions().to_vec()),
         node_seed_parameters,
     };
     // A recovery directory is complete only when this file exists and all
@@ -381,6 +404,7 @@ pub(super) struct Recovery {
     pub existing_initial_rows: Vec<InitialTableRows>,
     pub scheduled_jobs: Vec<crate::portable::scheduled_jobs::Transition>,
     pub registration: Option<crate::portable::registrations::Transition>,
+    pub enum_order: Option<ExistingEnumOrderProjection>,
     node_seed_parameters: Option<NodeSeedParameters>,
 }
 
@@ -448,6 +472,19 @@ impl Recovery {
                 "PostgreSQL registration recovery postimage is not derived from the exact staged configuration"
             );
         }
+        if let Some(proof) = &self.enum_order {
+            ensure!(
+                current.published_schema == self.source.published_schema,
+                "Enum recovery live schema differs"
+            );
+            for service in &proof.params {
+                ensure!(
+                    logical_stored_row("Params", &current.params, &service.name)?.as_ref()
+                        == Some(&service.bytes),
+                    "Enum recovery live cache differs from derived projection"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -497,6 +534,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     let job_membership = manifest.format == SCHEDULED_JOB_MEMBERSHIP_FORMAT;
     let scheduled_jobs = manifest.format == SCHEDULED_JOBS_FORMAT || job_membership;
     let registration_format = manifest.format == REGISTRATION_FORMAT;
+    let enum_order_format = manifest.format == ENUM_ORDER_FORMAT;
     let node_seeded = manifest.format == NODE_SEEDED_FIRST_FORMAT || core_seeded;
     let seeded = if core_seeded {
         manifest.initial_rows.is_some()
@@ -510,6 +548,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
             || core_seeded
             || scheduled_jobs
             || registration_format
+            || enum_order_format
             || manifest.format == PUBLICATION_FORMAT,
         "unsupported PostgreSQL recovery format"
     );
@@ -528,6 +567,10 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     ensure!(
         manifest.registration.is_some() == registration_format,
         "registration recovery preimage does not match its format"
+    );
+    ensure!(
+        manifest.enum_order.is_some() == enum_order_format,
+        "Enum order recovery proof does not match its format"
     );
     ensure!(
         manifest.node_seed_parameters.is_some() == node_seeded,
@@ -666,6 +709,40 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
     } else {
         None
     };
+    let enum_order = if let Some(expected) = manifest.enum_order {
+        let context = manifest
+            .physical_context
+            .as_ref()
+            .context("Enum recovery lacks physical context")?;
+        ensure!(
+            !source_state.is_first_application()
+                && preparation.is_none()
+                && manifest.structural.is_none()
+                && manifest.populated.is_none()
+                && manifest.created.is_empty()
+                && source.published_schema == output_schema
+                && !seeded
+                && !core_seeded
+                && scheduled_jobs.is_empty()
+                && registration.is_none(),
+            "Enum recovery mixes an unrelated physical transition"
+        );
+        let proof =
+            crate::portable::replan_existing_enum_order(&source, context.bootstrap_profile())?
+                .context("Enum recovery source has no projected permutation")?;
+        ensure!(
+            !expected.is_empty() && proof.tables == expected,
+            "Enum recovery rows differ from original staged projection"
+        );
+        ensure!(
+            super::physical::enum_order_preimages(&manifest.preserved, &proof.tables)?
+                == context.enum_order_preimages(&proof.tables)?,
+            "Enum recovery physical preimages differ from bound context"
+        );
+        Some(proof)
+    } else {
+        None
+    };
     ensure!(
         (needs_node_parameters(&initial_rows) || core_seeded) == node_seeded,
         "Node seed rows differ from recovery version"
@@ -765,6 +842,12 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         )
         .chain(super::scheduled_jobs::changed_names(&scheduled_jobs))
         .chain(super::registrations::changed_names(registration.as_ref()))
+        .chain(super::enum_order::changed_names(
+            enum_order
+                .as_ref()
+                .map(|proof| proof.tables.as_slice())
+                .unwrap_or_default(),
+        ))
         .collect::<std::collections::BTreeSet<_>>();
     ensure!(
         created_states.len() == expected.len()
@@ -789,6 +872,7 @@ pub(super) fn load(dir: &Path) -> Result<Recovery> {
         existing_initial_rows,
         scheduled_jobs,
         registration,
+        enum_order,
         node_seed_parameters: manifest.node_seed_parameters,
     })
 }

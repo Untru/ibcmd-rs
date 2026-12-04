@@ -13,6 +13,21 @@ use ibcmd_restructure_engine::restructure::bootstrap::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Derive the immutable recovery proof again from the saved original stage.
+pub(crate) fn replan_existing_enum_order(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+) -> Result<Option<ExistingEnumOrderProjection>> {
+    let (verdict, lifecycle, changed_templates) =
+        super::check::check_change_with_lifecycle(source, profile)?;
+    let proof = prove(source, profile, &verdict)?;
+    ensure!(
+        proof.is_none() || (lifecycle.is_none() && !changed_templates),
+        "Enum recovery mixes an independent lifecycle"
+    );
+    Ok(proof)
+}
+
 pub(super) fn prove(
     source: &ConfigurationSnapshot,
     profile: BootstrapProfile,
