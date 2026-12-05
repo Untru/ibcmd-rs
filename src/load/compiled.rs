@@ -1107,3 +1107,142 @@ fn entry_new(
     )
     .context("new entry")
 }
+
+#[cfg(test)]
+mod source_configinfo_tests {
+    use super::*;
+    use crate::mssql_extension_stage::{
+        ConfigInfoIdentity, ExtensionStageRow, generate_container_configinfo_manifest,
+        validate_configinfo_manifest_for_admission,
+    };
+
+    const ROOT: &str = "a1000000-0000-0000-0000-000000000001";
+    const OBJECT: &str = "a1000000-0000-0000-0000-000000000002";
+    const BODY: &str = "a1000000-0000-0000-0000-000000000002.0";
+    const RETAINED: &str = "a1000000-0000-0000-0000-000000000003";
+    const ADDED: &str = "a1000000-0000-0000-0000-000000000004";
+
+    fn packed(bytes: &[u8]) -> Vec<u8> {
+        crate::module_blob::deflate_raw(bytes).unwrap()
+    }
+
+    fn fixture(format: u32, root: &str) -> (String, BTreeMap<String, Vec<u8>>) {
+        let mut rows = [root, OBJECT, BODY, RETAINED]
+            .into_iter()
+            .map(|key| (key.to_owned(), packed(key.as_bytes())))
+            .collect::<BTreeMap<_, _>>();
+        let identity = ConfigInfoIdentity {
+            storage_format: format,
+            configuration_id: uuid::Uuid::parse_str(root).unwrap(),
+            // Larger than the old bounded 64 KiB descriptor limit.
+            descriptor: vec![17; 64 * 1024 + 1],
+        };
+        let content = rows
+            .iter()
+            .map(|(key, blob)| ExtensionStageRow::new(key.clone(), blob.clone()))
+            .collect::<Vec<_>>();
+        let text =
+            String::from_utf8(generate_container_configinfo_manifest(&identity, &content).unwrap())
+                .unwrap();
+        // The typed grammar admits whitespace; the non-mapping spelling is
+        // not ours to regenerate, even when the manifest's digests change.
+        let text = text.replace(",\r\n", ", \t ") + "\r\n";
+        rows.insert("configinfo".into(), packed(text.as_bytes()));
+        (text, rows)
+    }
+
+    fn rewrite(
+        base: &BTreeMap<String, Vec<u8>>,
+        edits: &BTreeMap<String, Vec<u8>>,
+        dropped: &BTreeSet<String>,
+    ) -> Result<Vec<u8>> {
+        rewrite_source_configinfo(
+            base.iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+            edits,
+            dropped,
+        )
+    }
+
+    #[test]
+    fn source_configinfo_preserves_opaque_spelling_and_exact_mapping_on_both_profiles() {
+        use sha1::{Digest, Sha1};
+        for format in [80_321, 80_501] {
+            let (text, base) = fixture(format, ROOT);
+            let empty = BTreeSet::new();
+            assert_eq!(
+                rewrite(&base, &BTreeMap::new(), &empty).unwrap(),
+                base["configinfo"]
+            );
+            let changed = packed(b"changed root");
+            let added = packed(b"added object");
+            let edits = BTreeMap::from([
+                (ROOT.into(), changed.clone()),
+                (ADDED.into(), added.clone()),
+            ]);
+            let dropped = BTreeSet::from([OBJECT.into()]);
+            let result = rewrite(&base, &edits, &dropped).unwrap();
+            let plain = super::super::source_overlay::unpack(&result, &mut || Ok(())).unwrap();
+            let actual = String::from_utf8(plain.clone()).unwrap();
+            let before_mapping = text.rfind("{4,").unwrap();
+            assert!(actual.starts_with(&text[..before_mapping]));
+            assert!(actual.ends_with("\r\n"));
+            let previous =
+                validate_configinfo_manifest_for_admission(text.as_bytes(), &mut || Ok(()))
+                    .unwrap();
+            let current =
+                validate_configinfo_manifest_for_admission(&plain, &mut || Ok(())).unwrap();
+            assert_eq!(current.identity, previous.identity);
+            let expected = [
+                (ROOT, changed.as_slice()),
+                (RETAINED, &base[RETAINED]),
+                (ADDED, added.as_slice()),
+            ]
+            .into_iter()
+            .map(|(name, bytes)| (name.to_owned(), <[u8; 20]>::from(Sha1::digest(bytes))))
+            .collect::<Vec<_>>();
+            let actual = current
+                .entries
+                .into_iter()
+                .map(|entry| (entry.logical_name, entry.packed_sha1))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn source_configinfo_refuses_incomplete_base_and_ambiguous_or_invalid_edits() {
+        let (_, base) = fixture(80_501, ROOT);
+        let empty = BTreeSet::new();
+        let no_edits = BTreeMap::new();
+        for key in ["configinfo", ROOT, BODY] {
+            let mut missing = base.clone();
+            missing.remove(key);
+            assert!(rewrite(&missing, &no_edits, &empty).is_err());
+        }
+        let mut extra = base.clone();
+        extra.insert(ADDED.into(), packed(b"unmapped row"));
+        assert!(rewrite(&extra, &no_edits, &empty).is_err());
+        let mut wrong = base.clone();
+        wrong.insert(RETAINED.into(), packed(b"wrong digest"));
+        assert!(rewrite(&wrong, &no_edits, &empty).is_err());
+        let repeated = base
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .chain(std::iter::once((ROOT, base[ROOT].as_slice())));
+        assert!(rewrite_source_configinfo(repeated, &no_edits, &empty).is_err());
+        for key in ["configinfo", "root", "versions"] {
+            let edits = BTreeMap::from([(key.to_owned(), packed(b"forged service row"))]);
+            assert!(rewrite(&base, &edits, &empty).is_err());
+        }
+        for gone in ["configinfo", ROOT] {
+            assert!(rewrite(&base, &no_edits, &BTreeSet::from([gone.into()])).is_err());
+        }
+        let body_edit = BTreeMap::from([(BODY.into(), packed(b"body edit"))]);
+        assert!(rewrite(&base, &body_edit, &BTreeSet::from([OBJECT.into()])).is_err());
+        let invalid = BTreeMap::from([(ADDED.into(), Vec::new())]);
+        assert!(rewrite(&base, &invalid, &empty).is_err());
+        let (_, nil_root) = fixture(80_501, "00000000-0000-0000-0000-000000000000");
+        assert!(rewrite(&nil_root, &no_edits, &empty).is_err());
+    }
+}
