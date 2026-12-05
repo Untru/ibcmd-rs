@@ -12,6 +12,60 @@ SPEC.loader.exec_module(CYCLE)
 
 
 class Proof(unittest.TestCase):
+    def test_owner_descriptor_must_be_exact_authored_common_template(self):
+        text = ('\ufeff{1,\r\n{4,\r\n{3,\r\n{1,0,' + CYCLE.IDENTITY + '},"' + CYCLE.NAME + '",{0},"",'
+                '0,0,00000000-0000-0000-0000-000000000000,0},0},0}').encode('utf-8')
+
+        def packed(plain):
+            encoder = zlib.compressobj(wbits=-15)
+            return encoder.compress(plain) + encoder.flush()
+
+        proof = CYCLE.verify_owner_descriptor(packed(text))
+        self.assertEqual(proof['identity'], CYCLE.IDENTITY)
+        self.assertEqual(proof['name'], CYCLE.NAME)
+        self.assertEqual(proof['template_type'], 'SpreadsheetDocument')
+        self.assertEqual(proof['plain_sha256'], CYCLE.digest(text))
+        for wrong in (text.replace(CYCLE.IDENTITY.encode(), b'01234567-1111-2222-3333-444444444444'),
+                      text.replace(CYCLE.NAME.encode(), b'Other'), text.replace(b'},0},0}', b'},4},0}'),
+                      text.replace(b'{4,', b'{2,', 1), text.replace(b'{3,', b'{4,', 1),
+                      text.replace(b'{0},""', b'{0},"Changed"'), text + b'{0}', b'not a descriptor'):
+            with self.subTest(wrong=wrong[:80]), self.assertRaises(RuntimeError):
+                CYCLE.verify_owner_descriptor(packed(wrong))
+        with self.assertRaises(RuntimeError):
+            CYCLE.verify_owner_descriptor(packed(text) + b'trailing')
+
+    def test_raw_artifacts_exact_actual_tree_and_no_links(self):
+        root = Path('F:/ibcmd-autonomy-817/witness/case/raw')
+        manifest, table = root / 'manifest.json', root / 'Config'
+        owner = table / f'{CYCLE.IDENTITY}__part0.bin'
+        body = table / f'{CYCLE.IDENTITY}.0__part0.bin'
+        root_id, manifest_id = (root, 1, 1), (manifest, 1, 2)
+        identities = {root: root_id, manifest: manifest_id, table: (table, 1, 3), owner: (owner, 1, 4), body: (body, 1, 5)}
+        directories = {root: [manifest, table], table: [owner, body]}
+
+        def bind(actual, linked=None):
+            def identity(path):
+                if path == linked:
+                    raise RuntimeError('unsafe scratch link')
+                return identities[path]
+            with patch.object(CYCLE.OWN, 'path_identity', side_effect=identity), \
+                    patch.object(type(root), 'iterdir', autospec=True, side_effect=lambda path: iter(actual[path])), \
+                    patch.object(type(root), 'is_dir', autospec=True, side_effect=lambda path: path in directories), \
+                    patch.object(type(root), 'is_file', autospec=True, side_effect=lambda path: path not in directories):
+                return CYCLE.bind_raw_artifacts(root, root_id, CYCLE.IDENTITY + '.0', manifest_id)
+
+        table_id, files = bind(directories)
+        self.assertEqual(table_id, identities[table])
+        self.assertEqual(files, {f'Config/{owner.name}': identities[owner], f'Config/{body.name}': identities[body]})
+        for changed in (directories | {root: [manifest, table, root/'extra']},
+                        directories | {table: [owner, body, table/'extra.bin']},
+                        directories | {table: [body]}):
+            with self.assertRaises(RuntimeError):
+                bind(changed)
+        for linked in (root, manifest, table, owner, body):
+            with self.subTest(linked=linked), self.assertRaises(RuntimeError):
+                bind(directories, linked)
+
     def test_raw_selected_body_requires_exact_documented_owner_pair(self):
         owner, body = CYCLE.IDENTITY, CYCLE.IDENTITY + '.0'
         payloads = {owner: b'descriptor', body: b'body', 'versions': b'versions'}
