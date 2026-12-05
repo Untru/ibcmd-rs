@@ -83,7 +83,13 @@ fn named_extensions_match_native_in_active_and_prepared_states() {
 fn export_all(root: &Path, output: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
         .env("PATH", "")
-        .args(["infobase", "config", "export", "all-extensions", "--platform=8.3.27.2214"])
+        .args([
+            "infobase",
+            "config",
+            "export",
+            "all-extensions",
+            "--platform=8.3.27.2214",
+        ])
         .arg(format!("--db-path={}", root.display()))
         .arg(output)
         .output()
@@ -92,17 +98,34 @@ fn export_all(root: &Path, output: &Path) -> Output {
 
 #[test]
 fn all_file_extensions_match_independent_native_active_trees() {
-    let expected: serde_json::Value = serde_json::from_slice(&fs::read(fixture().join("native-hashes.json")).unwrap()).unwrap();
+    let expected: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture().join("native-hashes.json")).unwrap()).unwrap();
     let root = setup("bundle-active", "applied");
     let before = fs::read(root.0.join("1Cv8.1CD")).unwrap();
     let output = root.0.join("bundle");
     let result = export_all(&root.0, &output);
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    let names = fs::read_dir(&output).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<std::collections::BTreeSet<_>>();
-    assert_eq!(names, ["ДругоеРасширение".to_owned(), "ТестРасширение".to_owned()].into_iter().collect());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let names = fs::read_dir(&output)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        names,
+        ["ДругоеРасширение".to_owned(), "ТестРасширение".to_owned()]
+            .into_iter()
+            .collect()
+    );
     for name in names {
         let actual = serde_json::to_value(hashes(&output.join(&name))).unwrap();
-        assert_eq!(actual, expected["cases"]["applied"][&name], "bundle/{name}");
+        assert_eq!(
+            actual,
+            expected["cases"]["applied"][name.as_str()],
+            "bundle/{name}"
+        );
     }
     assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
     let before_output = hashes(&output);
@@ -121,6 +144,33 @@ fn all_file_extensions_refuse_any_prepared_generation_without_publication() {
         assert!(!output.exists());
         assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
     }
+}
+
+#[test]
+fn all_file_extensions_publish_a_complete_empty_inventory() {
+    let lab = Scratch(std::env::temp_dir().join(format!(
+        "file-extension-bundle-empty-{}",
+        uuid::Uuid::new_v4()
+    )));
+    fs::create_dir(&lab.0).unwrap();
+    let path = lab.0.join("1Cv8.1CD");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(
+        fs::File::open(fixture().parent().unwrap().join("ru-empty.1CD.gz")).unwrap(),
+    )
+    .read_to_end(&mut bytes)
+    .unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let output = lab.0.join("bundle");
+    let result = export_all(&lab.0, &output);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(output.is_dir());
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 0);
+    assert_eq!(fs::read(path).unwrap(), bytes);
 }
 
 #[test]
