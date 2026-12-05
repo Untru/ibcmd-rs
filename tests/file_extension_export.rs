@@ -400,7 +400,58 @@ fn postgres_registry_queries_hold_one_snapshot_and_refuse_unclassified_states() 
     fs::create_dir(&lab.0).unwrap();
     let defaults = lab.0.join("empty.toml");
     fs::write(&defaults, b"").unwrap();
-    for scenario in ["valid", "topology", "drift", "ngs", "corrupt"] {
+    let block = |name: &str, purpose: &str, digest: &str| {
+        format!(
+            concat!(
+                "name                         : \"{}\"\n",
+                "version                      : \"1.0\"\n",
+                "active                       : yes\n",
+                "purpose                      : {}\n",
+                "safe-mode                    : yes\n",
+                "security-profile-name        : \n",
+                "unsafe-action-protection     : yes\n",
+                "used-in-distributed-infobase : no\n",
+                "scope                        : infobase\n",
+                "hash-sum                     : \"{}\"\n\n"
+            ),
+            name, purpose, digest
+        )
+    };
+    for (scenario, selected, expected_queries, last) in [
+        ("valid", None, 10, "COMMIT"),
+        ("mixed", None, 10, "COMMIT"),
+        ("mixed", Some("PreparedProbe"), 10, "COMMIT"),
+        ("mixed", Some("ActiveProbe"), 10, "COMMIT"),
+        ("topology", None, 6, "ROLLBACK"),
+        ("drift", None, 7, "ROLLBACK"),
+        ("ngs", None, 8, "ROLLBACK"),
+        ("corrupt", None, 10, "ROLLBACK"),
+        // A server returning ReadyForQuery alone does not prove BEGIN or
+        // COMMIT. Never render any of the already fetched registry rows
+        // after a wrong/ambiguous tag or unconfirmed transaction status.
+        ("begin-tag", None, 2, "ROLLBACK"),
+        ("begin-tags", None, 2, "ROLLBACK"),
+        (
+            "begin-idle",
+            None,
+            1,
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        ),
+        ("begin-failed", None, 2, "ROLLBACK"),
+        (
+            "lock-idle",
+            None,
+            4,
+            "LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE",
+        ),
+        ("payload-idle", None, 9, "SELECT encode(_idrref,'hex')"),
+        ("payload-failed", None, 10, "ROLLBACK"),
+        ("commit-tag", None, 10, "COMMIT"),
+        ("commit-tags", None, 10, "COMMIT"),
+        ("commit-status", None, 11, "ROLLBACK"),
+        ("rollback-tag", None, 10, "ROLLBACK"),
+        ("rollback-status", None, 10, "ROLLBACK"),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let server = listener.local_addr().unwrap().to_string();
@@ -477,35 +528,66 @@ fn postgres_registry_queries_hold_one_snapshot_and_refuse_unclassified_states() 
                     "SELECT count(*) FROM ONLY public._extensionsinfongs" => {
                         row(&mut stream, &[if scenario == "ngs" { "1" } else { "0" }])
                     }
-                    q if q.starts_with("SELECT count(*),coalesce(max(octet_length") => {
-                        row(&mut stream, &["1", "13", "100", "34"])
-                    }
+                    q if q.starts_with("SELECT count(*),coalesce(max(octet_length") => row(
+                        &mut stream,
+                        &[
+                            if scenario == "mixed" { "2" } else { "1" },
+                            "13",
+                            "100",
+                            "34",
+                        ],
+                    ),
                     q if q.starts_with("SELECT encode(_idrref,'hex')") => {
-                        let mut packed = L::MAGIC.to_vec();
-                        packed.extend([0; L::DIGEST_BYTES]);
-                        let mut body = vec![0; L::MIN_BODY_HEADER_BYTES];
-                        body[..L::UNSAFE_ENABLED_HEADER.len()]
-                            .copy_from_slice(&L::UNSAFE_ENABLED_HEADER);
-                        body[L::SAFE_MODE] = 0x82;
-                        body[L::SECURITY_PROFILE] = L::EMPTY_STRING_MARKER;
-                        body[L::SECURITY_PROFILE + 1] = L::UTF8_MARKER;
-                        body[L::SECURITY_PROFILE + 2] = 1;
-                        packed.extend(body);
-                        packed.push(b'x');
-                        packed.extend([L::UTF8_MARKER, 3, b'1', b'.', b'0', 0x82, 0x82, 0x20]);
-                        let hex = if scenario == "corrupt" {
-                            "ff".to_owned()
-                        } else {
+                        let envelope = |digest| {
+                            let mut packed = L::MAGIC.to_vec();
+                            packed.extend([digest; L::DIGEST_BYTES]);
+                            let mut body = vec![0; L::MIN_BODY_HEADER_BYTES];
+                            body[..L::UNSAFE_ENABLED_HEADER.len()]
+                                .copy_from_slice(&L::UNSAFE_ENABLED_HEADER);
+                            body[L::SAFE_MODE] = 0x82;
+                            body[L::SECURITY_PROFILE] = L::EMPTY_STRING_MARKER;
+                            body[L::SECURITY_PROFILE + 1] = L::UTF8_MARKER;
+                            body[L::SECURITY_PROFILE + 2] = 1;
+                            packed.extend(body);
+                            packed.push(b'x');
+                            packed.extend([L::UTF8_MARKER, 3, b'1', b'.', b'0', 0x82, 0x82, 0x20]);
                             packed
                                 .iter()
                                 .map(|byte| format!("{byte:02x}"))
                                 .collect::<String>()
                         };
+                        if scenario == "mixed" {
+                            // Send active before prepared: native order is
+                            // purpose then registry order, not wire order.
+                            row(
+                                &mut stream,
+                                &[
+                                    &"02".repeat(16),
+                                    "ActiveProbe",
+                                    "1",
+                                    "1",
+                                    "1",
+                                    "f",
+                                    &envelope(7),
+                                    L::EMPTY_FILE_MASTER_NODE,
+                                ],
+                            );
+                        }
+                        let hex =
+                            if matches!(scenario, "corrupt" | "rollback-tag" | "rollback-status") {
+                                "ff".to_owned()
+                            } else {
+                                envelope(0)
+                            };
                         row(
                             &mut stream,
                             &[
                                 &"01".repeat(16),
-                                "CoverageProbe",
+                                if scenario == "mixed" {
+                                    "PreparedProbe"
+                                } else {
+                                    "CoverageProbe"
+                                },
                                 "1",
                                 "0",
                                 "1",
@@ -523,21 +605,53 @@ fn postgres_registry_queries_hold_one_snapshot_and_refuse_unclassified_states() 
                     | "COMMIT" => {}
                     _ => panic!("unexpected registry query {query}"),
                 }
-                send(&mut stream, b'C', b"OK\0");
-                send(
-                    &mut stream,
-                    b'Z',
-                    if matches!(query.as_str(), "COMMIT" | "ROLLBACK") {
-                        b"I"
-                    } else {
-                        b"T"
+                let (tag, status): (&[u8], &[u8]) = match query.as_str() {
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" => match scenario {
+                        "begin-tag" => (b"ROLLBACK\0", b"T"),
+                        "begin-idle" => (b"BEGIN\0", b"I"),
+                        "begin-failed" => (b"BEGIN\0", b"E"),
+                        _ => (b"BEGIN\0", b"T"),
                     },
-                );
+                    "COMMIT" => match scenario {
+                        "commit-tag" => (b"ROLLBACK\0", b"I"),
+                        "commit-status" => (b"COMMIT\0", b"T"),
+                        _ => (b"COMMIT\0", b"I"),
+                    },
+                    "ROLLBACK" => match scenario {
+                        "rollback-tag" => (b"COMMIT\0", b"I"),
+                        "rollback-status" => (b"ROLLBACK\0", b"T"),
+                        _ => (b"ROLLBACK\0", b"I"),
+                    },
+                    "LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE"
+                        if scenario == "lock-idle" =>
+                    {
+                        (b"LOCK TABLE\0", b"I")
+                    }
+                    q if q.starts_with("SELECT encode(_idrref,'hex')")
+                        && scenario == "payload-idle" =>
+                    {
+                        (b"SELECT 1\0", b"I")
+                    }
+                    q if q.starts_with("SELECT encode(_idrref,'hex')")
+                        && scenario == "payload-failed" =>
+                    {
+                        (b"SELECT 1\0", b"E")
+                    }
+                    _ => (b"OK\0", b"T"),
+                };
+                send(&mut stream, b'C', tag);
+                if (scenario == "begin-tags" && query.starts_with("BEGIN"))
+                    || (scenario == "commit-tags" && query == "COMMIT")
+                {
+                    send(&mut stream, b'C', tag);
+                }
+                send(&mut stream, b'Z', status);
                 queries.push(query);
             }
             queries
         });
-        let output = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        command
             .current_dir(&lab.0)
             .env("PATH", "")
             .env("IBCMD_RS_CONFIG", &defaults)
@@ -546,68 +660,83 @@ fn postgres_registry_queries_hold_one_snapshot_and_refuse_unclassified_states() 
                 "infobase",
                 "config",
                 "extension",
-                "list",
+                if selected.is_some() { "info" } else { "list" },
                 "--dbms=PostgreSQL",
                 &format!("--db-server={server}"),
                 "--db-name=synthetic",
                 "--db-user=synthetic",
-            ])
-            .output()
-            .unwrap();
+            ]);
+        if let Some(name) = selected {
+            command.arg(format!("--name={name}"));
+        }
+        let output = command.output().unwrap();
         let queries = worker.join().unwrap();
-        assert_eq!(
-            &queries[..4],
-            [
-                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-                "SET LOCAL search_path=pg_catalog,public",
-                "SET LOCAL row_security=off",
-                "LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE"
-            ]
+        let setup = [
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            "SET LOCAL search_path=pg_catalog,public",
+            "SET LOCAL row_security=off",
+            "LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE",
+        ];
+        assert_eq!(queries.first().unwrap(), setup[0]);
+        assert!(
+            !queries
+                .iter()
+                .any(|query| query.to_ascii_lowercase().contains("configcas"))
         );
-        assert!(queries[4].starts_with("SELECT count(*)=2 AND NOT EXISTS"));
-        if scenario == "valid" {
+        if matches!(scenario, "valid" | "mixed") {
             assert!(
                 output.status.success(),
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
             let end = if cfg!(windows) { "\r\n" } else { "\n" };
-            assert_eq!(
-                output.stdout,
-                format!(
-                    "{}{}",
-                    concat!(
-                        "name                         : \"CoverageProbe\"\n",
-                        "version                      : \"1.0\"\n",
-                        "active                       : yes\n",
-                        "purpose                      : patch\n",
-                        "safe-mode                    : yes\n",
-                        "security-profile-name        : \n",
-                        "unsafe-action-protection     : yes\n",
-                        "used-in-distributed-infobase : no\n",
-                        "scope                        : infobase\n",
-                        "hash-sum                     : \"AAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n\n"
-                    ),
-                    end
-                )
-                .into_bytes()
+            let prepared = block(
+                if scenario == "mixed" {
+                    "PreparedProbe"
+                } else {
+                    "CoverageProbe"
+                },
+                "patch",
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             );
-            assert_eq!(queries.last().unwrap(), "COMMIT");
-            assert_eq!(queries.len(), 10);
+            let active = block(
+                "ActiveProbe",
+                "customization",
+                "BwcHBwcHBwcHBwcHBwcHBwcHBwc=",
+            );
+            let expected = match (scenario, selected) {
+                ("mixed", None) => format!("{prepared}{active}{end}"),
+                ("mixed", Some("ActiveProbe")) => format!("{active}{end}"),
+                _ => format!("{prepared}{end}"),
+            };
+            assert_eq!(output.stdout, expected.into_bytes());
+            assert!(output.stderr.is_empty());
         } else {
-            assert!(!output.status.success());
-            assert!(output.stdout.is_empty());
-            assert_eq!(queries.last().unwrap(), "ROLLBACK");
-            assert_eq!(
-                queries.len(),
-                match scenario {
-                    "topology" => 6,
-                    "drift" => 7,
-                    "ngs" => 8,
-                    "corrupt" => 10,
-                    _ => unreachable!(),
-                }
+            assert!(
+                !output.status.success(),
+                "{scenario}: unconfirmed snapshot published"
             );
+            assert!(
+                output.stdout.is_empty(),
+                "{scenario}: partial registry stdout"
+            );
+            if scenario.starts_with("rollback-") {
+                assert!(
+                    String::from_utf8_lossy(&output.stderr)
+                        .contains("rollback could not be confirmed")
+                );
+            }
+        }
+        assert_eq!(queries.len(), expected_queries, "{scenario}: {queries:?}");
+        assert!(
+            queries.last().unwrap().starts_with(last),
+            "{scenario}: {queries:?}"
+        );
+        if expected_queries >= 4 {
+            assert_eq!(&queries[..4], setup);
+        }
+        if expected_queries >= 6 {
+            assert!(queries[4].starts_with("SELECT count(*)=2 AND NOT EXISTS"));
         }
     }
 }
