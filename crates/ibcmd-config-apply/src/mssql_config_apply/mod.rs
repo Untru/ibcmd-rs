@@ -589,7 +589,7 @@ pub(crate) fn require_no_unfinished_operation(client: &dyn SqlClient, db: &str) 
     )?;
     if left_over != 0 {
         return Err(NeedsNativeApply::repair(format!(
-            "{left_over} row(s) of an unfinished operation (commit / dynamicCommit / dbStruFinal / convertPhase / erase_save / deleted / *.new) are recorded in Config or ConfigSave; run the native `ibcmd infobase config repair` first"
+            "{left_over} row(s) of an unfinished operation (commit / dynamicCommit / dbStruFinal / convertPhase / erase_save / deleted / *.new) are recorded in Config or ConfigSave"
         ))
         .into());
     }
@@ -632,7 +632,7 @@ pub(crate) fn require_schema_settled(client: &dyn SqlClient, db: &str) -> Result
     )?;
     if unsettled != 0 {
         return Err(NeedsNativeApply::repair(format!(
-            "SchemaStorage is not settled ({unsettled} row(s) with Status other than 100): an interrupted restructuring or apply; run the native `ibcmd infobase config repair` first"
+            "SchemaStorage is not settled ({unsettled} row(s) with Status other than 100): an interrupted restructuring or apply"
         ))
         .into());
     }

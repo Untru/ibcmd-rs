@@ -252,15 +252,16 @@ around it) and reads no message:
 |---|---|---|
 | `StructuralRefusal` | `требуется штатный config apply: <the gate's reasons>` | 1 |
 | `NeedsNativeApply` (`Apply`) | `требуется штатный config apply: <reason>` | 1 |
-| `NeedsNativeApply` (`Repair`, an interrupted operation) | `требуется штатный config repair: <reason>` | 1 |
+| `NeedsNativeApply` (`Repair`, an interrupted operation) | `требуется восстановление конфигурации: <reason>`, directing to `ibcmd-rs infobase config repair` | 1 |
 | `BackupRequired` | its words, naming `--recovery-backup` and `--i-have-a-backup` | 1 |
 | `ExclusiveAccessRefused` | the platform's lock words and its own list of sessions (the error carries them) | -1 (1 with `--session-terminate=prompt\|force`) |
 | `ExclusiveAccessUnprovable` | the reason and `укажите --exclusivity=assumed` | -1 |
 | any other | the error and its context | -1 |
 
 An error of no type is a failure, whatever its words say (a test holds the old marker phrases to it): a new
-refusal of the apply has to be a type to be told from a failure. `config repair` in the second row is new:
-the words used to say `config apply` for an operation that was never finished.
+refusal of the apply has to be a type to be told from a failure. The separate own
+`config repair` classifies the interrupted state independently and refuses
+unmeasured states without writing. Apply never invokes that command automatically.
 
 ### Where the drop-in stays stricter than the platform
 

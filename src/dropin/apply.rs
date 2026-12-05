@@ -399,7 +399,7 @@ pub(super) fn portable_dynamic_help_supported(
 /// | error | outcome | exit |
 /// |---|---|---|
 /// | `StructuralRefusal` | `требуется штатный config apply: <the gate's reasons>` | 1 |
-/// | `NeedsNativeApply` | `требуется штатный config apply` (or `config repair`): its reason | 1 |
+/// | `NeedsNativeApply` | unsupported apply or a separate own repair: its reason | 1 |
 /// | `BackupRequired` | its words: name `--recovery-backup` or `--i-have-a-backup` | 1 |
 /// | `ExclusiveAccessRefused` | the platform's lock words and the sessions | -1 (1 when `--session-terminate` asked to end them) |
 /// | `ExclusiveAccessUnprovable` | the reason and `--exclusivity=assumed` | -1 |
@@ -447,14 +447,17 @@ pub fn classify_with(
     Outcome::Failed(format!("{error:#}"))
 }
 
-/// `требуется штатный config apply: <reason>`; `config repair` for a base
-/// with an operation that was never finished.
+/// An unsupported apply remains a refusal. An unfinished operation has a
+/// separate own recovery command; that command independently checks whether
+/// the physical state is admitted, and must not be invoked automatically.
 pub fn native_text(native: &NeedsNativeApply) -> String {
-    let command = match native.command {
-        NativeCommand::Apply => "config apply",
-        NativeCommand::Repair => "config repair",
-    };
-    format!("требуется штатный {command}: {}", native.reason)
+    match native.command {
+        NativeCommand::Apply => format!("требуется штатный config apply: {}", native.reason),
+        NativeCommand::Repair => format!(
+            "требуется восстановление конфигурации: {}. Используйте ibcmd-rs infobase config repair; неподдерживаемое состояние будет отклонено без записи.",
+            native.reason
+        ),
+    }
 }
 
 /// `требуется штатный config apply: <row>: <reason>; ...`, the way the check
@@ -906,15 +909,24 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
-        // an interrupted operation is left to `config repair`, and says so
-        let repair = anyhow::Error::new(NeedsNativeApply::repair(
-            "SchemaStorage is not settled: run the native `ibcmd infobase config repair` first",
-        ));
+        // An interrupted operation is refused and points at the own repair
+        // guard, without claiming that an unknown physical state is repairable.
+        let repair = anyhow::Error::new(NeedsNativeApply::repair("SchemaStorage is not settled"));
         match classify(&repair, SessionTerminate::Disable) {
-            Outcome::Refused(text) => assert!(
-                text.starts_with("требуется штатный config repair: SchemaStorage is not settled"),
-                "{text}"
-            ),
+            Outcome::Refused(text) => {
+                assert!(
+                    text.starts_with(
+                        "требуется восстановление конфигурации: SchemaStorage is not settled"
+                    ),
+                    "{text}"
+                );
+                assert!(text.contains("ibcmd-rs infobase config repair"), "{text}");
+                assert!(
+                    text.contains("неподдерживаемое состояние будет отклонено без записи"),
+                    "{text}"
+                );
+                assert!(!text.contains("штатный"), "{text}");
+            }
             other => panic!("{other:?}"),
         }
         // through any context, still the type

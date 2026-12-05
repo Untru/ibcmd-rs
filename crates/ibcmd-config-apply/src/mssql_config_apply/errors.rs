@@ -8,9 +8,9 @@
 //!
 //! - [`StructuralRefusal`](super::StructuralRefusal): the stage needs a
 //!   restructuring (or something the gate does not admit);
-//! - [`NeedsNativeApply`]: the stage or the database is left to the platform's
-//!   own `config apply` or `config repair` for another reason (a removal, an
-//!   unfinished operation, an overlay this apply does not fold, an 8.5 base);
+//! - [`NeedsNativeApply`]: the apply is refused for another reason (a removal,
+//!   an overlay this apply does not fold, an unknown 8.5 state), or a separate
+//!   own repair must classify an unfinished operation;
 //! - [`ExclusiveAccessRefused`]: other sessions are connected;
 //! - [`ExclusiveAccessUnprovable`]: the login cannot see the sessions.
 //!
@@ -24,17 +24,18 @@ use anyhow::Error;
 use super::OtherSession;
 use super::sqlgen::code;
 
-/// The platform command a refused stage or database is left to.
+/// The command associated with a refused stage or database. The legacy
+/// `Repair` discriminator points to own recovery, not to an executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeCommand {
     /// `ibcmd infobase config apply`.
     Apply,
-    /// `ibcmd infobase config repair` (an interrupted operation).
+    /// `ibcmd-rs infobase config repair` (an interrupted operation).
     Repair,
 }
 
-/// The stage or the database needs the platform's own `config apply` (or
-/// `config repair`); nothing was written.
+/// Apply refused the stage or database; nothing was written. Recovery is a
+/// separate guarded own command for the `Repair` case.
 #[derive(Debug, Clone)]
 pub struct NeedsNativeApply {
     pub command: NativeCommand,
@@ -206,9 +207,7 @@ pub(super) fn from_transaction_code(
             reason: message.to_owned(),
         })),
         code::UNFINISHED_OPERATION | code::UNFINISHED_SCHEMA => {
-            Some(Error::new(NeedsNativeApply::repair(format!(
-                "{message}: run the native `ibcmd infobase config repair` first"
-            ))))
+            Some(Error::new(NeedsNativeApply::repair(message)))
         }
         _ => None,
     }
@@ -309,11 +308,7 @@ mod tests {
             let repair = from_transaction_code(number, "unfinished", "lab", Vec::new).unwrap();
             let typed = repair.downcast_ref::<NeedsNativeApply>().unwrap();
             assert_eq!(typed.command, NativeCommand::Repair);
-            assert!(
-                typed
-                    .reason
-                    .contains("run the native `ibcmd infobase config repair`")
-            );
+            assert_eq!(typed.reason, "unfinished");
         }
         // a drifted fingerprint is an ordinary failure
         for number in [
