@@ -11,7 +11,7 @@
 //! not hold (the owner's row lists them by uuid), so the name index names
 //! them through their owner (`model_export`'s owner pass).
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 
 use super::{
     FORM_TYPES, INTERFACE_COMPATIBILITY_MODES, STD_PICTURE_CODES, SUBSYSTEM_CHILDREN,
@@ -61,6 +61,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     };
     Ok(ObjectNames {
         type_definition: None,
+        root_reference_name: None,
         uuid: head.uuid.clone(),
         full_name: format!("{kind}.{}", head.name),
         children: Vec::new(),
@@ -94,6 +95,33 @@ fn header_properties(head: &Header) -> Result<Element> {
 
 // ---------------------------------------------------------------------------
 // Subsystem
+
+pub(super) fn subsystem_children(row: &Brace) -> Result<Vec<String>> {
+    let root = list(row)?;
+    ensure!(
+        root.len() == 4 && number(item(root, 0)?)? == 1,
+        "invalid subsystem descriptor envelope"
+    );
+    record(item(root, 1)?, "22", "Subsystem")?;
+    ensure!(
+        number(item(root, 2)?)? == 1,
+        "expected one subsystem child collection"
+    );
+    let nested = list(item(root, 3)?)?;
+    ensure!(
+        atom(item(nested, 0)?)? == SUBSYSTEM_CHILDREN,
+        "expected nested subsystems"
+    );
+    let count = usize::try_from(number(item(nested, 1)?)?)?;
+    ensure!(
+        nested.len().checked_sub(2) == Some(count),
+        "invalid subsystem child count"
+    );
+    nested[2..]
+        .iter()
+        .map(|value| Ok(atom(value)?.to_owned()))
+        .collect()
+}
 
 /// `{1,{22,<header>,help,{0,0},in interface,<picture>,<explanation>,
 /// {0,N,<content refs>},one command},1,{<children class>,K,<uuids>}}`
@@ -141,14 +169,15 @@ fn subsystem(root: &[Brace], names: &NameIndex) -> Result<Element> {
         let full = names
             .name(uuid)
             .ok_or_else(|| anyhow!("no name for subsystem {uuid}"))?;
-        let (owner, name) = full
-            .rsplit_once(".Subsystem.")
-            .ok_or_else(|| anyhow!("{full} is not a nested subsystem"))?;
-        if let Some(own) = names.name(&head.uuid)
-            && own != owner
-        {
-            bail!("subsystem {full} is not owned by {own}");
-        }
+        let separator = ibcmd_schema::metadata_kind::SUBSYSTEM_OWNER_SEPARATOR;
+        let name = if let Some(own) = names.name(&head.uuid) {
+            full.strip_prefix(&format!("{own}{separator}"))
+                .ok_or_else(|| anyhow!("subsystem {full} is not owned by {own}"))?
+        } else {
+            full.rsplit_once(separator)
+                .map(|(_, name)| name)
+                .ok_or_else(|| anyhow!("{full} is not a nested subsystem"))?
+        };
         children.children.push(leaf("Subsystem", name));
     }
     Ok(el("Subsystem")
@@ -291,11 +320,33 @@ fn common_form(payload: &Brace, context: &ExportContext) -> Result<Element> {
 }
 
 /// An object's template: `{2,type,<header>}`.
-fn template(payload: &Brace) -> Result<Element> {
+fn template_members(payload: &Brace) -> Result<(&Brace, &Brace)> {
     let fields = record(payload, "2", "Template")?;
-    let head = header(item(fields, 2)?)?;
-    let properties =
-        header_properties(&head)?.child(coded("TemplateType", item(fields, 1)?, TEMPLATE_TYPES)?);
+    Ok((item(fields, 1)?, item(fields, 2)?))
+}
+
+pub(super) fn owned_template_service_facts(
+    row: &Brace,
+) -> Result<super::CommonResourceServiceFacts> {
+    let outer = list(row)?;
+    let [version, payload, tail] = outer else {
+        bail!("invalid owned Template envelope")
+    };
+    ensure!(
+        number(version)? == 1 && number(tail)? == 0 && list(payload)?.len() == 3,
+        "invalid owned Template record"
+    );
+    let (kind, header) = template_members(payload)?;
+    Ok(super::CommonResourceServiceFacts {
+        header: super::Header::from_stored(header)?,
+        template_type: Some(code_text(kind, TEMPLATE_TYPES)?),
+    })
+}
+
+fn template(payload: &Brace) -> Result<Element> {
+    let (kind, header_node) = template_members(payload)?;
+    let head = header(header_node)?;
+    let properties = header_properties(&head)?.child(coded("TemplateType", kind, TEMPLATE_TYPES)?);
     Ok(el("Template").attr("uuid", head.uuid).child(properties))
 }
 

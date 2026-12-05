@@ -18,6 +18,13 @@ use flate2::write::DeflateEncoder;
 use crate::brace::{Brace, parse_row, serialize_row};
 use crate::brace_list;
 
+/// DBNames kind and logical-schema prefix for an allocated attribute field.
+pub const ATTRIBUTE_FIELD_KIND: &str = "Fld";
+/// DBNames allocation for a plan's ordinary node relation.
+pub const EXCHANGE_NODE_KIND: &str = "Node";
+/// DBNames allocation that accompanies a distributed configuration plan.
+pub const CONFIG_CHANGE_REGISTER_KIND: &str = "ConfigChngR";
+
 /// One `{<uuid>,"<kind>",<number>}` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameEntry {
@@ -108,6 +115,14 @@ impl DbNames {
         self.entries
             .iter()
             .find(|entry| entry.kind == kind && entry.uuid.eq_ignore_ascii_case(uuid))
+            .map(|entry| entry.number)
+    }
+
+    /// Every allocated number of a schema-owned kind, in allocation order.
+    pub fn numbers_of<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = u64> + 'a {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.kind == kind)
             .map(|entry| entry.number)
     }
 
@@ -213,6 +228,14 @@ mod tests {
         let row = names.to_row().unwrap();
         assert_eq!(inflate(&row).unwrap(), SAMPLE.as_bytes());
         assert_eq!(DbNames::parse_row(&row).unwrap(), names);
+    }
+
+    #[test]
+    fn allocated_numbers_keep_kind_and_allocation_order() {
+        let names = DbNames::parse(SAMPLE.as_bytes()).unwrap();
+        assert_eq!(names.numbers_of("Reference").collect::<Vec<_>>(), [20]);
+        assert_eq!(names.numbers_of("Fld").collect::<Vec<_>>(), [11034, 10824]);
+        assert_eq!(names.numbers_of("Node").next(), None);
     }
 
     #[test]

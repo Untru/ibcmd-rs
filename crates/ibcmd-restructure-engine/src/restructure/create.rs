@@ -20,7 +20,7 @@ use crate::restructure::caches::members::Members;
 use crate::restructure::caches::names_tables::NamesTables;
 use crate::restructure::caches::root::{Collection, collection_of, collections};
 use crate::restructure::common::{COMMON_ATTRIBUTE_CLASS, CommonAttributes};
-use crate::restructure::entry::{EntryInput, Kind, RefTables, main_entry};
+use crate::restructure::entry::{EntryInput, Kind, RefTables, main_entry_with_filter_indexes};
 use crate::restructure::names::inflate;
 use crate::restructure::object::ObjectKind;
 use crate::restructure::plan::{
@@ -77,17 +77,17 @@ pub struct Created {
 }
 
 fn kind_name(kind: ObjectKind) -> &'static str {
-    match kind {
-        ObjectKind::Catalog => "Catalog",
-        ObjectKind::Document => "Document",
-    }
+    kind.metadata_kind()
 }
 
-fn entry_kind(kind: ObjectKind) -> Kind {
-    match kind {
+fn entry_kind(kind: ObjectKind) -> Result<Kind> {
+    Ok(match kind {
         ObjectKind::Catalog => Kind::Catalog,
         ObjectKind::Document => Kind::Document,
-    }
+        _ => anyhow::bail!(
+            "new ExchangePlan requires its shared initial and retained registration transition"
+        ),
+    })
 }
 
 fn row_text(stored: &[u8]) -> Vec<u8> {
@@ -235,7 +235,11 @@ pub fn context(inputs: &Inputs) -> Result<Context> {
     let order = collection_of(&all, COMMON_ATTRIBUTE_CLASS)
         .map(|collection| collection.objects.clone())
         .unwrap_or_default();
-    let common = CommonAttributes::from_rows(&order, &|uuid: &str| in_context(uuid).ok())?;
+    let common = CommonAttributes::with_reference_tables(
+        &order,
+        &|uuid: &str| in_context(uuid).ok(),
+        &refs,
+    )?;
     Ok(Context {
         refs,
         common,
@@ -253,6 +257,9 @@ pub fn in_platform_order(created: Vec<Created>, context: &Context) -> Result<Vec
         let class = match item.kind {
             ObjectKind::Catalog => CONTEXT_CLASSES[0],
             ObjectKind::Document => CONTEXT_CLASSES[1],
+            _ => {
+                anyhow::bail!("new ExchangePlan is not a Catalog/Document creation")
+            }
         };
         let position = collection_of(&all, class)?
             .objects
@@ -276,7 +283,7 @@ pub fn in_platform_order(created: Vec<Created>, context: &Context) -> Result<Vec
 /// sections of each with their line number and attributes.
 pub fn allocate(running: &mut Running, created: &[Created]) -> Result<()> {
     for item in created {
-        running.allocate(&item.uuid, entry_kind(item.kind).table_kind())?;
+        running.allocate(&item.uuid, entry_kind(item.kind)?.table_kind())?;
     }
     for item in created {
         for attribute in &item.members.attributes {
@@ -325,6 +332,36 @@ pub fn plan_created(
     context: &Context,
     item: &Created,
 ) -> Result<(ObjectPlan, Brace)> {
+    plan_created_with_filter_indexes(
+        running,
+        schema,
+        Some(inputs),
+        context,
+        item,
+        &BTreeSet::new(),
+    )
+}
+
+/// Called only after bootstrap has proved the complete staged inventory and
+/// allocated each applying shared field/index in the initial traversal.
+pub(crate) fn plan_initial_created(
+    running: &Running,
+    schema: &DbSchema,
+    context: &Context,
+    item: &Created,
+    filter_indexes: &BTreeSet<String>,
+) -> Result<(ObjectPlan, Brace)> {
+    plan_created_with_filter_indexes(running, schema, None, context, item, filter_indexes)
+}
+
+fn plan_created_with_filter_indexes(
+    running: &Running,
+    schema: &DbSchema,
+    incremental: Option<&Inputs>,
+    context: &Context,
+    item: &Created,
+    filter_indexes: &BTreeSet<String>,
+) -> Result<(ObjectPlan, Brace)> {
     let label = item.kind.label();
     let name = &item.facts.name;
     if !item.members.others.is_empty() {
@@ -353,7 +390,10 @@ pub fn plan_created(
                         | SourceAssetRole::Help
                 )
             });
-        if !admitted {
+        let initial_additional_index = incremental.is_none()
+            && item.kind == ObjectKind::Catalog
+            && ibcmd_restructure::schema::metadata_child_storage_facts::additional_indexes_body_suffix(kind_name(item.kind)) == Some(suffix);
+        if !admitted && !initial_additional_index {
             bail!(
                 "the new {label} {name} has the file {file}, which is not a module or a help page: not built"
             );
@@ -364,39 +404,44 @@ pub fn plan_created(
     }
     // A common attribute that applies to every new object must be a data separator: another one adds
     // properties to the XDTO type that are not modelled (`new-object.md` 1.2).
-    for attribute in context.common.automatic() {
-        if !attribute.separates_data {
-            bail!(
-                "the common attribute {} applies to every new object and is no data separator: not built",
-                attribute.name
-            );
+    if let Some(inputs) = incremental {
+        for attribute in context.common.automatic() {
+            if !attribute.separates_data {
+                bail!(
+                    "the common attribute {} applies to every new object and is no data separator: not built",
+                    attribute.name
+                );
+            }
         }
-    }
-    for attribute in &context.common.attributes {
-        let changed = match (
-            inputs.staged.new_descriptors.get(&attribute.uuid),
-            inputs.objects.get(&attribute.uuid),
-        ) {
-            (Some(staged), Some(stored)) => row_text(staged) != row_text(stored),
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if changed {
-            bail!(
-                "the stage changes the common attribute {}: a new object is not planned with it",
-                attribute.name
-            );
+        for attribute in &context.common.attributes {
+            let changed = match (
+                inputs.staged.new_descriptors.get(&attribute.uuid),
+                inputs.objects.get(&attribute.uuid),
+            ) {
+                (Some(staged), Some(stored)) => row_text(staged) != row_text(stored),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if changed {
+                bail!(
+                    "the stage changes the common attribute {}: a new object is not planned with it",
+                    attribute.name
+                );
+            }
         }
     }
 
-    let entry = main_entry(&EntryInput {
-        kind: entry_kind(item.kind),
-        facts: &item.facts,
-        members: &item.members,
-        names: &running.names_after,
-        common: &context.common,
-        refs: &context.refs,
-    })?;
+    let entry = main_entry_with_filter_indexes(
+        &EntryInput {
+            kind: entry_kind(item.kind)?,
+            facts: &item.facts,
+            members: &item.members,
+            names: &running.names_after,
+            common: &context.common,
+            refs: &context.refs,
+        },
+        filter_indexes,
+    )?;
     let view = TableView::new(&entry)?;
     let object = view.name().to_owned();
     if schema.position(&object).is_some() {
@@ -418,6 +463,7 @@ pub fn plan_created(
             switches: Vec::new(),
             sections: Vec::new(),
             tables,
+            read_only_relations: Vec::new(),
             alter: Vec::new(),
             created: true,
         },
@@ -448,7 +494,7 @@ pub fn extend_caches(
                 uuid: item.uuid.clone(),
                 table_number: Some(
                     names_after
-                        .number_of(&item.uuid, entry_kind(item.kind).table_kind())
+                        .number_of(&item.uuid, entry_kind(item.kind)?.table_kind())
                         .with_context(|| format!("{} has no table number", item.facts.name))?,
                 ),
                 has_help: item

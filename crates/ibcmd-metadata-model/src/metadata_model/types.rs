@@ -22,15 +22,10 @@
 //!   `Catalog.X.TabularSection.T.Attribute.A`, `Enum.E.EnumValue.V`) -> uuid.
 //! - [`ref_type_id`]: `Catalog.X` -> the TypeId of `CatalogRef.X`.
 
-use std::collections::HashMap;
-use std::fs;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
-
 use anyhow::{Result, anyhow, bail};
 
 use super::brace::{Brace, NIL_UUID};
-use super::xml::{Element, parse_element_tree};
+use super::xml::Element;
 use super::{DescriptorContext, native_text};
 use ibcmd_restructure::brace_list;
 
@@ -136,6 +131,139 @@ pub fn type_pattern_items(
     keyed.sort_by(|left, right| left.0.cmp(&right.0));
     keyed.dedup();
     Ok(keyed.into_iter().map(|(_, item)| item).collect())
+}
+
+/// Combine complete stored patterns in the same type-id order used by the XML
+/// compiler. Merge the measured competing primitive qualifiers; do not emit
+/// two incompatible instances of one primitive in a physical field.
+pub fn union_exact_patterns(patterns: &[Brace]) -> Result<Brace> {
+    let mut keyed: Vec<(String, Brace)> = Vec::new();
+    let mut positions = std::collections::BTreeMap::<(String, String), usize>::new();
+    for pattern in patterns {
+        let items = pattern
+            .as_list()
+            .ok_or_else(|| anyhow!("type union is not a pattern"))?;
+        if items.len() < 2 || items[0].as_str() != Some("Pattern") {
+            bail!("type union has an incomplete pattern");
+        }
+        for item in &items[1..] {
+            let fields = item
+                .as_list()
+                .ok_or_else(|| anyhow!("type union item is not a list"))?;
+            let tag = fields.first().and_then(Brace::as_str);
+            let key = match tag {
+                Some("B") => BOOLEAN_KEY,
+                Some("S") => STRING_KEY,
+                Some("D") => DATE_KEY,
+                Some("N") => NUMBER_KEY,
+                Some("L") => NULL_KEY,
+                Some("R") => BINARY_KEY,
+                Some("#") => fields
+                    .get(1)
+                    .and_then(Brace::as_atom)
+                    .ok_or_else(|| anyhow!("type union reference has no identity"))?,
+                _ => bail!("type union item is unrepresented"),
+            };
+            let identity = (
+                tag.ok_or_else(|| anyhow!("type union has no item tag"))?
+                    .to_owned(),
+                key.to_owned(),
+            );
+            if let Some(&at) = positions.get(&identity) {
+                if keyed[at].1 != *item {
+                    keyed[at].1 = merge_union_qualifiers(&identity.0, &keyed[at].1, item)?;
+                }
+            } else {
+                positions.insert(identity, keyed.len());
+                keyed.push((key.to_owned(), item.clone()));
+            }
+        }
+    }
+    if keyed.is_empty() {
+        bail!("type union is empty");
+    }
+    keyed.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(Brace::List(
+        std::iter::once(Brace::str("Pattern"))
+            .chain(keyed.into_iter().map(|(_, item)| item))
+            .collect(),
+    ))
+}
+
+/// Native journal columns compose finite strings by maximum length and
+/// broadest allowed length, finite numbers by integer/fractional capacity
+/// and sign domain, and distinct date fractions as full datetime. Other
+/// competing forms require their own measured contract.
+fn merge_union_qualifiers(tag: &str, left: &Brace, right: &Brace) -> Result<Brace> {
+    use ibcmd_schema::document_journal::ColumnQualifier;
+    let incompatible = || anyhow!("type union has competing primitive qualifiers");
+    let flag = |node: &Brace| match node.as_atom()?.parse::<u8>().ok()? {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    };
+    match ColumnQualifier::from_tag(tag).ok_or_else(incompatible)? {
+        ColumnQualifier::String => {
+            let finite = |item: &Brace| {
+                let [_, length, mode] = item.as_list()? else {
+                    return None;
+                };
+                let length = length.as_atom()?.parse::<u32>().ok()?;
+                (length > 0 && length <= 0x7fff_ffff).then_some((length, flag(mode)?))
+            };
+            let (left_length, left_variable) = finite(left).ok_or_else(incompatible)?;
+            let (right_length, right_variable) = finite(right).ok_or_else(incompatible)?;
+            // A finite/unlimited pair is incompatible at native XML import;
+            // do not widen it to an unlimited column.
+            Ok(brace_list![
+                Brace::str("S"),
+                Brace::atom(left_length.max(right_length)),
+                Brace::flag(left_variable || right_variable)
+            ])
+        }
+        ColumnQualifier::Number => {
+            let finite = |item: &Brace| {
+                let [_, digits, fraction, sign] = item.as_list()? else {
+                    return None;
+                };
+                let digits = digits.as_atom()?.parse::<u32>().ok()?;
+                let fraction = fraction.as_atom()?.parse::<u32>().ok()?;
+                (digits > 0 && digits <= 38 && fraction <= digits).then_some((
+                    digits.checked_sub(fraction)?,
+                    fraction,
+                    flag(sign)?,
+                ))
+            };
+            let (left_integer, left_fraction, left_sign) = finite(left).ok_or_else(incompatible)?;
+            let (right_integer, right_fraction, right_sign) =
+                finite(right).ok_or_else(incompatible)?;
+            let fraction = left_fraction.max(right_fraction);
+            let digits = left_integer.max(right_integer) + fraction;
+            if digits > 38 {
+                bail!("type union numeric precision exceeds physical capacity");
+            }
+            Ok(brace_list![
+                Brace::str("N"),
+                Brace::atom(digits),
+                Brace::atom(fraction),
+                Brace::flag(left_sign && right_sign)
+            ])
+        }
+        ColumnQualifier::Date => {
+            let valid = |item: &Brace| match item.as_list() {
+                Some([_]) => true,
+                Some([_, fraction]) => fraction
+                    .as_str()
+                    .is_some_and(ColumnQualifier::valid_date_fraction),
+                _ => false,
+            };
+            if valid(left) && valid(right) {
+                Ok(brace_list![Brace::str("D")])
+            } else {
+                Err(incompatible())
+            }
+        }
+    }
 }
 
 /// The lexical prefix is not part of a QName's identity. The source parser
@@ -411,13 +539,6 @@ pub fn design_time_ref_ids(text: &str, context: &DescriptorContext) -> Result<(S
     Ok((type_id, value_id))
 }
 
-type PredefinedMap = Arc<HashMap<String, String>>;
-
-fn predefined_cache() -> &'static Mutex<HashMap<PathBuf, PredefinedMap>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, PredefinedMap>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 /// A predefined item of a catalog or chart by name, from the object's
 /// `Ext/Predefined.xml`.
 pub fn predefined_item_id(
@@ -431,54 +552,22 @@ pub fn predefined_item_id(
         .objects
         .get(&format!("{kind}.{name}"))
         .ok_or_else(|| anyhow!("unknown object {kind}.{name}"))?;
-    let path = entry
-        .path
-        .with_extension("")
-        .join("Ext")
-        .join("Predefined.xml");
-    let cached = predefined_cache()
-        .lock()
-        .map_err(|_| anyhow!("predefined cache poisoned"))?
-        .get(&path)
-        .cloned();
-    let items = match cached {
-        Some(items) => items,
-        None => {
-            let items = Arc::new(read_predefined(&path)?);
-            predefined_cache()
-                .lock()
-                .map_err(|_| anyhow!("predefined cache poisoned"))?
-                .insert(path, items.clone());
-            items
-        }
-    };
+    let path = super::bodies_predefined::predefined_path(&entry.path);
+    let items = context.source.descriptor_predefined_names(&path)?;
     items
-        .get(item)
-        .cloned()
+        .id(item)
+        .map(str::to_owned)
         .ok_or_else(|| anyhow!("unknown predefined item {kind}.{name}.{item}"))
-}
-
-fn read_predefined(path: &PathBuf) -> Result<HashMap<String, String>> {
-    fn visit(element: &Element, out: &mut HashMap<String, String>) {
-        for item in element.children_named("Item") {
-            if let (Some(id), Some(name)) = (item.attr("id"), item.child_text("Name")) {
-                out.insert(name.to_string(), id.to_ascii_lowercase());
-            }
-            if let Some(children) = item.child("ChildItems") {
-                visit(children, out);
-            }
-        }
-    }
-    let mut out = HashMap::new();
-    let Ok(bytes) = fs::read(path) else {
-        return Ok(out);
-    };
-    visit(&parse_element_tree(&bytes)?, &mut out);
-    Ok(out)
 }
 
 /// `{"#",157fa490-...,{1,<uuid>}}`: a metadata object reference by full name.
 pub fn metadata_ref(full_name: &str, context: &DescriptorContext) -> Result<Brace> {
+    let full_name = full_name.trim();
+    if !is_uuid(full_name)
+        && let Some(uuid) = context.index.metadata_reference_uuid_of(full_name)?
+    {
+        return Ok(metadata_ref_uuid(uuid));
+    }
     Ok(metadata_ref_uuid(&object_uuid(full_name, context)?))
 }
 
@@ -874,6 +963,152 @@ pub(crate) mod tests {
     use super::super::xml::parse_element_tree;
     use super::*;
     use ibcmd_metadata_blob::MetadataSourceContext;
+    use std::{fs, path::PathBuf, sync::Arc};
+
+    #[test]
+    fn predefined_references_resolve_only_the_operation_source() {
+        struct TestTree(PathBuf);
+        impl Drop for TestTree {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tree = TestTree(
+            std::env::temp_dir().join(format!("ibcmd-predefined-source-{}", uuid::Uuid::new_v4())),
+        );
+        let owner = tree.0.join("Catalogs/Fixture.xml");
+        let sidecar = owner.with_extension("").join("Ext/Predefined.xml");
+        let descriptor = Arc::new(br#"<MetaDataObject><Catalog uuid="b21704f3-6453-4e2f-a5ce-961efab26764"><Properties><Name>Fixture</Name></Properties></Catalog></MetaDataObject>"#.to_vec());
+        let first = "7702bc18-0fab-4bc6-a0ea-a88854186f39";
+        let second = "f948e148-e6e9-4f55-a83b-f3972f548925";
+        let predefined = |id: &str| {
+            format!(r#"<PredefinedData><Item id="4cbbf4a1-0c60-4f61-9029-75fb3b0fadf6"><Name>Folder</Name><ChildItems><Item id="{id}"><Name>Nested</Name></Item></ChildItems></Item></PredefinedData>"#)
+                .into_bytes()
+        };
+        fs::create_dir_all(sidecar.parent().unwrap()).unwrap();
+        fs::write(&sidecar, predefined(first)).unwrap();
+        let make_context = |id: &str| {
+            let files = [
+                (owner.clone(), descriptor.clone()),
+                (sidecar.clone(), Arc::new(predefined(id))),
+            ];
+            DescriptorContext::with_files(&tree.0, "2.20", &files).unwrap()
+        };
+        // Both captures use the same path. The live file happens to match the
+        // first, but a new operation is bound to its own bytes instead.
+        let first_context = make_context(first);
+        let second_context = make_context(second);
+        let item = |context: &DescriptorContext| {
+            predefined_item_id("Catalog", "Fixture", "Nested", context)
+        };
+        assert_eq!(item(&first_context).unwrap(), first);
+        assert_eq!(item(&second_context).unwrap(), second);
+        let names = super::super::export::NameIndex::from_descriptor_context(&second_context);
+        assert_eq!(
+            names.predefined_in("Catalog.Fixture", second),
+            Some("Nested")
+        );
+        assert_eq!(names.predefined_in("Catalog.Fixture", first), None);
+        fs::write(&sidecar, predefined(second)).unwrap();
+        assert_eq!(item(&first_context).unwrap(), first);
+        let closed = DescriptorContext::with_closed_files(
+            &tree.0,
+            "2.20",
+            &[(owner, descriptor)],
+            super::super::root::ConfigurationShape::V68,
+        )
+        .unwrap();
+        assert!(item(&closed).is_err(), "uncaptured sidecar was resolved");
+        let closed_names = super::super::export::NameIndex::from_descriptor_context(&closed);
+        assert_eq!(closed_names.predefined_in("Catalog.Fixture", second), None);
+    }
+
+    #[test]
+    fn journal_column_pattern_union_preserves_distinct_types_and_refuses_unmeasured_qualifiers() {
+        let pattern = |item: Brace| Brace::List(vec![Brace::str("Pattern"), item]);
+        let boolean = pattern(Brace::List(vec![Brace::str("B")]));
+        let string = |length| {
+            pattern(Brace::List(vec![
+                Brace::str("S"),
+                Brace::num(length),
+                Brace::num(1),
+            ]))
+        };
+        let result = union_exact_patterns(&[string(12), boolean.clone(), string(12)]).unwrap();
+        assert_eq!(
+            result,
+            super::super::brace::parse_row(br#"{"Pattern",{"B"},{"S",12,1}}"#).unwrap()
+        );
+        assert_eq!(
+            union_exact_patterns(&[string(12), string(20)]).unwrap(),
+            string(20)
+        );
+        let equal_sort_key = pattern(Brace::List(vec![Brace::str("#"), Brace::atom(BOOLEAN_KEY)]));
+        assert_eq!(
+            union_exact_patterns(&[boolean, equal_sort_key])
+                .unwrap()
+                .as_list()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn journal_column_pattern_union_merges_measured_qualifiers() {
+        let parse = |value: &[u8]| super::super::brace::parse_row(value).unwrap();
+        for (left, right, expected) in [
+            (
+                br#"{"Pattern",{"S",12,1}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,0}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,1}}"#.as_slice(),
+            ),
+            (
+                br#"{"Pattern",{"S",12,0}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,0}}"#.as_slice(),
+                br#"{"Pattern",{"S",20,0}}"#.as_slice(),
+            ),
+            (
+                br#"{"Pattern",{"N",8,2,0}}"#.as_slice(),
+                br#"{"Pattern",{"N",10,0,1}}"#.as_slice(),
+                br#"{"Pattern",{"N",12,2,0}}"#.as_slice(),
+            ),
+            (
+                br#"{"Pattern",{"D","D"}}"#.as_slice(),
+                br#"{"Pattern",{"D","T"}}"#.as_slice(),
+                br#"{"Pattern",{"D"}}"#.as_slice(),
+            ),
+        ] {
+            let expected = parse(expected);
+            assert_eq!(
+                union_exact_patterns(&[parse(left), parse(right)]).unwrap(),
+                expected
+            );
+            assert_eq!(
+                union_exact_patterns(&[parse(right), parse(left)]).unwrap(),
+                expected
+            );
+        }
+        // Native rejects a finite/unlimited pair at XML import on both profiles.
+        assert!(
+            union_exact_patterns(&[
+                parse(br#"{"Pattern",{"S"}}"#),
+                parse(br#"{"Pattern",{"S",20,0}}"#),
+            ])
+            .is_err()
+        );
+        // Binary qualifier composition is not inferred from the string rule.
+        assert!(
+            union_exact_patterns(&[
+                parse(br#"{"Pattern",{"R",10,1}}"#),
+                parse(br#"{"Pattern",{"R",20,1}}"#),
+            ])
+            .unwrap_err()
+            .to_string()
+            .contains("competing primitive qualifiers")
+        );
+    }
 
     pub(crate) const VALUTA_TYPE: &str = "41dbb66b-ff77-4b8f-aaf8-0ca2012d3a6f";
     pub(crate) const ENUM_TYPE: &str = "31af3c5b-3472-4ad9-86b2-453cc31d397e";

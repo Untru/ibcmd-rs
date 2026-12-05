@@ -864,8 +864,11 @@ mod tests {
     fn adopted_subscription_reports_notify_without_copying_the_source_list() {
         const ID: &str = "81390000-0000-4000-8000-000000000003";
         const SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
-        let fields = ["1", "1", SOURCE, "4", super::super::NIL_UUID, "0"];
-        let header = super::super::parse_adopted_tail(ID, &fields, false).unwrap();
+        let nil = ibcmd_restructure::brace::NIL_UUID;
+        let text = format!("{{3,{{1,0,{ID}}},\"OnWrite\",{{1,0}},\"\",1,1,{SOURCE},4,{nil},0}}");
+        let normalized = super::super::normalize_descriptor(&text).unwrap();
+        assert_eq!(normalized.adopted.len(), 1);
+        let header = normalized.adopted.into_iter().next().unwrap();
         let xml = |kind| {
             format!(
                 "<MetaDataObject>\r\n\t<{kind} uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>OnWrite</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Source/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"

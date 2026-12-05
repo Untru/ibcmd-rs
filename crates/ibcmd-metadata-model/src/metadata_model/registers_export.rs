@@ -38,6 +38,8 @@ use crate::metadata_model::export::{
 use crate::metadata_model::objects::parts::Compat;
 use crate::metadata_model::standard_pictures::standard_picture_name;
 use crate::metadata_model::xml::Element;
+use ibcmd_schema::information_register_policy as ir_policy;
+use ibcmd_schema::owned_form_references as form_refs;
 
 /// Rows up to compatibility 8.3.24 keep the older child wrappers (see
 /// `registers_parts::Generation`).
@@ -542,6 +544,69 @@ fn object(
         .child(el("ChildObjects").children(children))
 }
 
+fn effective_main_filter_on_period(owner: &[Brace]) -> Result<bool> {
+    let stored_filter =
+        bool_text(item(owner, ir_policy::MAIN_FILTER_ON_PERIOD_SLOT)?)?.parse::<bool>()?;
+    let periodicity = code_text(
+        item(owner, ir_policy::PERIODICITY_SLOT)?,
+        INFORMATION_REGISTER_PERIODICITY,
+    )?;
+    let write_mode = code_text(item(owner, ir_policy::WRITE_MODE_SLOT)?, WRITE_MODE)?;
+    ir_policy::main_filter_on_period(stored_filter, periodicity, write_mode)
+        .ok_or_else(|| anyhow!("unsupported information-register filter policy"))
+}
+
+/// Compare the complete rebuilt descriptor with a private native XML
+/// projection of its stored counterpart. Native CF loading on both 8.3.27
+/// and 8.5.1 can retain two dormant encodings which its XML export does not
+/// expose. All other fields, wrapper versions, counts, and tails still have
+/// to match exactly. The caller publishes the original stored bytes.
+pub fn matches_native_information_register_projection(
+    stored: &Brace,
+    rebuilt: &Brace,
+    context: &ExportContext,
+) -> Result<bool> {
+    if stored == rebuilt {
+        return Ok(true);
+    }
+    let mut projected = stored.clone();
+    let root = projected
+        .as_list_mut()
+        .ok_or_else(|| anyhow!("not a register descriptor"))?;
+    let [_, Brace::List(owner), _, collections @ ..] = root.as_mut_slice() else {
+        bail!("not a register descriptor");
+    };
+    let filter = effective_main_filter_on_period(owner)?;
+    owner[ir_policy::MAIN_FILTER_ON_PERIOD_SLOT] = Brace::flag(filter);
+    for collection in collections {
+        let fields = collection
+            .as_list_mut()
+            .ok_or_else(|| anyhow!("not a register collection"))?;
+        let [class, _, members @ ..] = fields.as_mut_slice() else {
+            bail!("not a register collection");
+        };
+        if ![IR_RESOURCES, IR_ATTRIBUTES, IR_DIMENSIONS].contains(&atom(class)?) {
+            continue;
+        }
+        for member in members {
+            let wrapper = member
+                .as_list_mut()
+                .ok_or_else(|| anyhow!("not a register member"))?;
+            let [Brace::List(record), _] = wrapper.as_mut_slice() else {
+                bail!("not a register member");
+            };
+            let [_, body, ..] = record.as_mut_slice() else {
+                bail!("not a register member record");
+            };
+            crate::metadata_model::attribute::export::project_native_fill_value(
+                body,
+                &context.names,
+            )?;
+        }
+    }
+    Ok(projected == *rebuilt)
+}
+
 fn information_register(row: &Brace, context: &ExportContext) -> Result<Element> {
     let row = Row::new(row)?;
     let kind = "InformationRegister";
@@ -572,26 +637,40 @@ fn information_register(row: &Brace, context: &ExportContext) -> Result<Element>
         .child(comment)
         .child(flag("UseStandardCommands", row.slot(21)?)?)
         .child(code("EditType", row.slot(20)?, EDIT_TYPE)?)
-        .child(reference("DefaultRecordForm", row.slot(16)?, context)?)
-        .child(reference("DefaultListForm", row.slot(17)?, context)?)
-        .child(reference("AuxiliaryRecordForm", row.slot(27)?, context)?)
-        .child(reference("AuxiliaryListForm", row.slot(28)?, context)?);
+        .child(reference(
+            form_refs::INFORMATION_DEFAULT_RECORD.property,
+            row.slot(form_refs::INFORMATION_DEFAULT_RECORD.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::INFORMATION_DEFAULT_LIST.property,
+            row.slot(form_refs::INFORMATION_DEFAULT_LIST.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::INFORMATION_AUXILIARY_RECORD.property,
+            row.slot(form_refs::INFORMATION_AUXILIARY_RECORD.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::INFORMATION_AUXILIARY_LIST.property,
+            row.slot(form_refs::INFORMATION_AUXILIARY_LIST.slot)?,
+            context,
+        )?);
     if let Some(block) = standard_attributes(row.slot(26)?, owner, context)? {
         properties.children.push(block);
     }
     let periodicity = code(
         "InformationRegisterPeriodicity",
-        row.slot(18)?,
+        row.slot(ir_policy::PERIODICITY_SLOT)?,
         INFORMATION_REGISTER_PERIODICITY,
     )?;
-    let write_mode = code("WriteMode", row.slot(19)?, WRITE_MODE)?;
-    let stored_filter = bool_text(row.slot(23)?)?.parse::<bool>()?;
-    let effective_filter = ibcmd_schema::information_register_policy::main_filter_on_period(
-        stored_filter,
-        &periodicity.text,
-        &write_mode.text,
-    )
-    .ok_or_else(|| anyhow!("unsupported information-register filter policy"))?;
+    let write_mode = code(
+        "WriteMode",
+        row.slot(ir_policy::WRITE_MODE_SLOT)?,
+        WRITE_MODE,
+    )?;
+    let effective_filter = effective_main_filter_on_period(row.owner)?;
     let properties = properties
         .child(periodicity)
         .child(write_mode)
@@ -709,8 +788,16 @@ fn accumulation_register(row: &Brace, context: &ExportContext) -> Result<Element
         .child(synonym)
         .child(comment)
         .child(flag("UseStandardCommands", row.slot(16)?)?)
-        .child(reference("DefaultListForm", row.slot(14)?, context)?)
-        .child(reference("AuxiliaryListForm", row.slot(22)?, context)?)
+        .child(reference(
+            form_refs::ACCUMULATION_DEFAULT_LIST.property,
+            row.slot(form_refs::ACCUMULATION_DEFAULT_LIST.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::ACCUMULATION_AUXILIARY_LIST.property,
+            row.slot(form_refs::ACCUMULATION_AUXILIARY_LIST.slot)?,
+            context,
+        )?)
         .child(code("RegisterType", row.slot(15)?, REGISTER_TYPE)?)
         .child(flag("IncludeHelpInContents", row.slot(17)?)?);
     if let Some(block) = standard_attributes(row.slot(21)?, owner, context)? {
@@ -815,8 +902,16 @@ fn accounting_register(row: &Brace, context: &ExportContext) -> Result<Element> 
         .child(reference("ChartOfAccounts", at(18)?, context)?)
         .child(flag("Correspondence", at(20)?)?)
         .child(leaf("PeriodAdjustmentLength", atom(at(29)?)?))
-        .child(reference("DefaultListForm", at(19)?, context)?)
-        .child(reference("AuxiliaryListForm", at(25)?, context)?);
+        .child(reference(
+            form_refs::ACCOUNTING_DEFAULT_LIST.property,
+            at(form_refs::ACCOUNTING_DEFAULT_LIST.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::ACCOUNTING_AUXILIARY_LIST.property,
+            at(form_refs::ACCOUNTING_AUXILIARY_LIST.slot)?,
+            context,
+        )?);
     if let Some(block) = standard_attributes(at(24)?, owner, context)? {
         properties.children.push(block);
     }
@@ -920,8 +1015,16 @@ fn calculation_register(row: &Brace, context: &ExportContext) -> Result<Element>
         .child(synonym)
         .child(comment)
         .child(flag("UseStandardCommands", row.slot(24)?)?)
-        .child(reference("DefaultListForm", row.slot(23)?, context)?)
-        .child(reference("AuxiliaryListForm", row.slot(29)?, context)?)
+        .child(reference(
+            form_refs::CALCULATION_DEFAULT_LIST.property,
+            row.slot(form_refs::CALCULATION_DEFAULT_LIST.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::CALCULATION_AUXILIARY_LIST.property,
+            row.slot(form_refs::CALCULATION_AUXILIARY_LIST.slot)?,
+            context,
+        )?)
         .child(code(
             "Periodicity",
             row.slot(16)?,
@@ -1082,8 +1185,16 @@ fn document_journal(row: &Brace, context: &ExportContext) -> Result<Element> {
         .child(name)
         .child(synonym)
         .child(comment)
-        .child(reference("DefaultForm", row.slot(4)?, context)?)
-        .child(reference("AuxiliaryForm", row.slot(13)?, context)?)
+        .child(reference(
+            form_refs::JOURNAL_DEFAULT.property,
+            row.slot(form_refs::JOURNAL_DEFAULT.slot)?,
+            context,
+        )?)
+        .child(reference(
+            form_refs::JOURNAL_AUXILIARY.property,
+            row.slot(form_refs::JOURNAL_AUXILIARY.slot)?,
+            context,
+        )?)
         .child(flag("UseStandardCommands", row.slot(5)?)?)
         .child(references("RegisteredDocuments", row.slot(6)?, context)?)
         .child(flag("IncludeHelpInContents", row.slot(7)?)?);
@@ -1205,6 +1316,7 @@ pub(crate) fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<Object
     let full_name = format!("{owner}.Recalculation.{}", head.name);
     let mut out = ObjectNames {
         type_definition: None,
+        root_reference_name: None,
         uuid: head.uuid.clone(),
         full_name: full_name.clone(),
         children: Vec::new(),
@@ -1239,6 +1351,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
         let head = header(item(list(item(list(row)?, 1)?)?, 1)?)?;
         return Ok(ObjectNames {
             type_definition: None,
+            root_reference_name: None,
             full_name: format!("{kind}.{}", head.name),
             uuid: head.uuid,
             children: Vec::new(),
@@ -1344,6 +1457,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     let full_name = format!("{kind}.{}", head.name);
     let mut out = ObjectNames {
         type_definition: None,
+        root_reference_name: None,
         uuid: head.uuid.clone(),
         full_name: full_name.clone(),
         children: Vec::new(),

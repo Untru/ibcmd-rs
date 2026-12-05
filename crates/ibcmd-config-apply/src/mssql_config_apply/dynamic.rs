@@ -289,6 +289,8 @@ pub struct DynamicPlan {
     reset_change_registrations: bool,
     params_rewrites: Vec<sqlgen::ParamsRewrite>,
     params_preimages: Vec<recovery::BoundParamsPreimage>,
+    help_service_rewrites: Vec<sqlgen::LogicalServiceRewrite>,
+    bound_special_rows: Option<Vec<recovery::BoundSpecialRow>>,
     appended_existing_rows: Vec<recovery::AppendedExistingRow>,
 }
 
@@ -337,10 +339,11 @@ pub fn refusal_reason(reasons: &[String]) -> String {
 /// reasons it does not qualify (empty when it does). `same_text(name)` says whether the staged row
 /// `name` has the text of the active one (asked for the descriptors and for `root` and `version`
 /// when their bytes differ).
-fn judge_rows(
+fn judge_rows_with_owner_help(
     staged: &[RowMeta],
     active: &HashMap<(String, i32), RowMeta>,
     owners: &Owners,
+    owner_help: bool,
     same_text: &mut dyn FnMut(&str) -> Result<bool>,
 ) -> Result<Vec<String>> {
     let mut reasons = Vec::new();
@@ -443,6 +446,9 @@ fn judge_rows(
                     Some(suffix)
                         if owners.role(&owner, suffix) == Some(BodyRole::UnchangedHelp)
                             && same_text(name)? => {}
+                    Some(suffix)
+                        if owner_help
+                            && owners.role(&owner, suffix) == Some(BodyRole::OwnerHelp) => {}
                     Some(suffix) => reasons.push(format!(
                         "{name}: unmeasured or structural body suffix .{suffix} for this owner"
                     )),
@@ -471,6 +477,93 @@ fn judge_rows(
         }
     }
     Ok(reasons)
+}
+
+#[cfg(test)]
+fn judge_rows(
+    staged: &[RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+    owners: &Owners,
+    same_text: &mut dyn FnMut(&str) -> Result<bool>,
+) -> Result<Vec<String>> {
+    judge_rows_with_owner_help(staged, active, owners, false, same_text)
+}
+
+/// The measured first owner-Help generation is one complete retained owner
+/// pair and the three ordinary service rows. It does not admit mixed module,
+/// extension, metadata, removal or previously pending-generation updates.
+fn first_owner_help_body<'a>(
+    staged: &'a [RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+    owners: &Owners,
+    pending: bool,
+) -> Option<&'a RowMeta> {
+    if pending {
+        return None;
+    }
+    let body = paired_owner_help_body(staged, active, owners)?;
+    active
+        .get(&body.key())
+        .filter(|old| old.sha256 != body.sha256)?;
+    Some(body)
+}
+
+/// The physical shape common to first and cumulative Help. The latter
+/// compares content to the effective generation rather than the ordinary
+/// base, so a legitimate reversion is not confused with a no-op.
+fn paired_owner_help_body<'a>(
+    staged: &'a [RowMeta],
+    active: &HashMap<(String, i32), RowMeta>,
+    owners: &Owners,
+) -> Option<&'a RowMeta> {
+    use ibcmd_restructure::service_cache::configuration_rows as names;
+    if staged.len() != 5 {
+        return None;
+    }
+    let bodies: Vec<_> = staged
+        .iter()
+        .filter_map(|row| match classify_name(&row.name) {
+            RowName::Body { owner, suffix }
+                if owners.role(&owner.to_ascii_lowercase(), suffix)
+                    == Some(BodyRole::OwnerHelp) =>
+            {
+                Some((owner, row))
+            }
+            _ => None,
+        })
+        .collect();
+    let [(owner, body)] = bodies.as_slice() else {
+        return None;
+    };
+    let actual: HashSet<_> = staged.iter().map(|r| r.name.to_ascii_lowercase()).collect();
+    let expected = HashSet::from([
+        owner.to_ascii_lowercase(),
+        body.name.to_ascii_lowercase(),
+        names::ROOT.to_owned(),
+        names::VERSION.to_owned(),
+        names::VERSIONS.to_owned(),
+    ]);
+    let stable_in_place = staged
+        .iter()
+        .filter(|r| {
+            r.name.eq_ignore_ascii_case(names::ROOT) || r.name.eq_ignore_ascii_case(names::VERSION)
+        })
+        .all(|r| {
+            active.get(&r.key()).is_some_and(|old| {
+                old.sha256 == r.sha256
+                    && old.data_size == r.data_size
+                    && old.attributes == r.attributes
+            })
+        });
+    if actual != expected
+        || !stable_in_place
+        || staged
+            .iter()
+            .any(|r| r.part != 0 || r.attributes != 0 || !active.contains_key(&r.key()))
+    {
+        return None;
+    }
+    Some(body)
 }
 
 /// Independently measured initial CommonModule/CommonForm five-row cohorts.
@@ -1139,17 +1232,31 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     if options.rehearse {
         bail!("a rehearsal is not built for the dynamic apply; use --dry-run");
     }
-    options
+    let limited_help = options
         .platform_profile
         .require_config_apply_dynamic_supported()
-        .map_err(|error| platform_unsupported(options, &error))?;
+        .is_err();
+    if limited_help {
+        options
+            .platform_profile
+            .require_dynamic_help_apply_supported()
+            .map_err(|error| platform_unsupported(options, &error))?;
+    }
 
     let started = Instant::now();
-    let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
-        options.platform_profile,
-        client,
-        database,
-    )?;
+    let storage = if limited_help {
+        crate::mssql_platform_profile::verify_dynamic_help_mssql_storage_profile(
+            options.platform_profile,
+            client,
+            database,
+        )?
+    } else {
+        crate::mssql_platform_profile::verify_mssql_storage_profile(
+            options.platform_profile,
+            client,
+            database,
+        )?
+    };
     timings.storage_check_ms = ms(started);
     let mut report = blank_report(options, &storage, ApplyMode::Dynamic);
 
@@ -1170,6 +1277,8 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             reset_change_registrations: false,
             params_rewrites: Vec::new(),
             params_preimages: Vec::new(),
+            help_service_rewrites: Vec::new(),
+            bound_special_rows: None,
             appended_existing_rows: Vec::new(),
         });
     }
@@ -1239,7 +1348,17 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         (Owners::default(), Vec::new())
     };
     let initial_85 = options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1150;
-    if !initial_85 {
+    let measured_help_profile = matches!(
+        options.platform_profile,
+        MssqlNativePlatformProfile::Platform8_3_27_2214
+            | MssqlNativePlatformProfile::Platform8_5_1_1529
+    );
+    // This is a candidate only. Retained metadata may bypass the legacy
+    // classifier solely when the complete typed history proof below succeeds.
+    let continued_help_body = (measured_help_profile && !history_names.is_empty())
+        .then(|| paired_owner_help_body(&staged, &active, &kinds))
+        .flatten();
+    if !initial_85 && continued_help_body.is_none() {
         validate_pending_metadata(
             client,
             &db,
@@ -1278,7 +1397,34 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         }
         same_semantic_text(name, &active_bytes, &staged_bytes, options.platform_profile)
     };
-    let mut reasons = judge_rows(&staged, &active, &kinds, &mut same_text)?;
+    let first_help_body = measured_help_profile
+        .then(|| {
+            first_owner_help_body(
+                &staged,
+                &active,
+                &kinds,
+                !history_names.is_empty()
+                    || !overlay.is_empty()
+                    || config_marker.is_some()
+                    || params_marker.is_some(),
+            )
+        })
+        .flatten();
+    let owner_help_body = first_help_body.or(continued_help_body);
+    let first_help = owner_help_body.is_some();
+    let mut reasons =
+        judge_rows_with_owner_help(&staged, &active, &kinds, first_help, &mut same_text)?;
+    if limited_help && !first_help {
+        reasons.push("exact 1529 dynamic publication is measured only for paired retained Catalog/Document Help bodies".to_owned());
+    }
+    if let Some(body) = owner_help_body
+        && same_text(&body.name)?
+    {
+        reasons.push(
+            "the measured owner Help generation requires a real effective Help content change"
+                .to_owned(),
+        );
+    }
     if initial_85 {
         reasons.extend(judge_initial_85_cohort(
             &staged,
@@ -1440,8 +1586,71 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             }
         }
     }
-    // A service overlay is accepted only together with the exact nonempty removal inventory.
-    let collection = if initial_85 {
+    // Independently measured first and continued Help generations; reuse the ordinary
+    // typed owner, effective HelpProps and master-index planning without
+    // mutating ordinary Params.
+    let owner_help_plan = if let Some(body) = owner_help_body
+        && reasons.is_empty()
+    {
+        let profile = if options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1529
+        {
+            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
+        } else {
+            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83
+        };
+        let result = if continued_help_body.is_some() {
+            super::existing_help::plan_continuation(
+                client,
+                database,
+                super::existing_help::HistoryAdmission {
+                    history: &history,
+                    config_inventory: &overlay,
+                    effective_versions: Some(&old_versions),
+                    staged_versions: &new_versions,
+                    profile,
+                    body_name: &body.name,
+                },
+            )
+        } else {
+            super::existing_help::plan_first_dynamic(
+                client,
+                database,
+                &old_versions,
+                &new_versions,
+                profile,
+                &body.name,
+            )
+        };
+        Some(result.map_err(|error| {
+            NeedsNativeApply::apply(format!("owner Help service state: {error:#}"))
+        })?)
+    } else {
+        None
+    };
+    // Historical service collections retain their own removal-inventory
+    // requirement. The typed owner Help cohort is a separate native proof.
+    let collection = if let Some(help) = &owner_help_plan {
+        let result = if continued_help_body.is_some() {
+            dynamic_overlay::collect_continued_help(
+                client,
+                &db,
+                &history_names,
+                help.help_payload
+                    .clone()
+                    .context("continued owner Help requires effective HelpProps")?,
+            )
+        } else {
+            dynamic_overlay::collect_first_help(
+                client,
+                &db,
+                &history_names,
+                help.help_payload.clone(),
+            )
+        };
+        Some(result.map_err(|error| {
+            NeedsNativeApply::apply(format!("Help service collection: {error:#}"))
+        })?)
+    } else if initial_85 {
         // The measured initial 8.5 generation creates no SI aliases and does not
         // update siVersions. Refuse existing aliases; never run the 8.3 collector.
         require_settled_storage(client, &db)?;
@@ -1471,6 +1680,10 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             active: &active,
             accepted_new_rows: &none_names,
             accepted_owner_descriptors: &none_names,
+            accepted_palette_version: false,
+            accepted_optional_leaf_bodies: &none_names,
+            accepted_default_role_root: None,
+            accepted_registry_reasons: None,
             new_object_kinds: &none_kinds,
             // a list of removals that passed is no row the check judges
             consumed_rows: &consumed_names,
@@ -1488,6 +1701,9 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             if reasons.is_empty() {
                 reasons.push("structure: the restructure check refuses the stage".to_owned());
             }
+        }
+        if verdict.requires_eds_service_projection {
+            reasons.push("dynamic EDS service publication is not measured".to_owned());
         }
         report.gate = Some(verdict);
     }
@@ -1545,13 +1761,27 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
 
     // The writes the platform's `force` makes besides the rows, planned by the exclusive apply's own
     // code: the mobile versions ring and the change registrations.
-    let (files_rewrites, mobile_before) = plan_mobile_versions(client, database, &mut report)?;
-    let has_change_registrations = scalar_i64(
-        client,
-        &format!(
-            "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR', N'U') IS NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps', N'U') IS NULL THEN 0 ELSE 1 END"
-        ),
-    )? == 1;
+    let (files_rewrites, mobile_before) = if let Some(help) = &owner_help_plan {
+        (Vec::new(), Some(help.mobile_before.clone()))
+    } else {
+        plan_mobile_versions(client, database, &mut report)?
+    };
+    let has_change_registrations = super::empty_registration::read_presence(client, database)?;
+    if first_help {
+        let empty_registration_and_extensions = scalar_i64(
+            client,
+            &format!(
+                "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NULL AND OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NULL AND NOT EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfo) AND NOT EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfoNGS) AND NOT EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestruct) AND NOT EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestructNGS) THEN 1 ELSE 0 END"
+            ),
+        )? == 1;
+        if !empty_registration_and_extensions {
+            return Err(NeedsNativeApply::apply(
+                "initial owner Help is not measured with change registrations or extension state"
+                    .to_owned(),
+            )
+            .into());
+        }
+    }
     let registration = if has_change_registrations {
         registrations::plan(client, database, &staged, &pending_deleted)?
     } else {
@@ -1633,10 +1863,16 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             "SELECT COUNT_BIG(*) FROM (SELECT DISTINCT _NodeTRef, _NodeRRef FROM {db}.dbo._ConfigChngR) d"
         ))?).map_err(|_| anyhow!("invalid registered-node count"))?
     };
+    let (help_services_guard_sql, help_service_rewrites, bound_special_rows) = owner_help_plan
+        .map(|help| (help.guard, help.service_rewrites, help.bound_markers))
+        .unwrap_or_default();
     let parity = ScriptInputs {
         database: database.to_owned(),
+        registration_pair_present: Some(has_change_registrations),
         reset_change_registrations: has_change_registrations,
         files_rewrites,
+        help_services_guard_sql,
+        help_service_rewrites,
         nodes: node_literals(&registration.nodes),
         nodes_seen,
         registration_additions: registration.additions.clone(),
@@ -1653,6 +1889,9 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     // Core activation binds stage names and bytes; dynamic publication also copies row
     // headers, so bind the entire judged stage before either publication or no-op cleanup.
     let mut precondition = dynamic_overlay::guard("ConfigSave", "1=1", &staged);
+    precondition.push_str(super::empty_registration::pair_guard(
+        has_change_registrations,
+    ));
     precondition.push_str(&dynamic_overlay::guard(
         "Config",
         dynamic_overlay::CONFIG_FILTER,
@@ -1684,15 +1923,24 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     }
     precondition.push_str("IF EXISTS (SELECT 1 FROM dbo.SchemaStorage WITH (UPDLOCK, HOLDLOCK) WHERE Status <> 100) THROW 57316, 'SchemaStorage no longer settled', 1;\n");
     precondition.push_str(&unfinished_guard());
+    precondition.push_str(&parity.help_services_guard_sql);
+    if first_help {
+        precondition.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfo WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfoNGS WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestruct WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestructNGS WITH (UPDLOCK,HOLDLOCK)) THROW 57316, 'Initial Help registration/extension preimage drifted', 1;\n");
+    }
     let mut parity_sql = sqlgen::render_parity_writes(&parity);
+    if !unchanged {
+        sqlgen::render_help_service_rewrites(&mut parity_sql, &parity)?;
+    }
     let mut params_rewrites = Vec::new();
     let mut params_preimages = Vec::new();
     if let Some(collection) = &collection {
         precondition.push_str(&collection.guard_sql);
         parity_sql.push_str(&collection.render(activation.new_generation()));
-        parity_sql.push_str(&dynamic_overlay::publish_deleted(
-            activation.new_generation(),
-        ));
+        if !pending_deleted.is_empty() {
+            parity_sql.push_str(&dynamic_overlay::publish_deleted(
+                activation.new_generation(),
+            ));
+        }
         if !unchanged {
             params_rewrites = collection.rewrites.clone();
             params_preimages = collection.preimages.clone();
@@ -1749,7 +1997,9 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             "the stage's `deleted` list is consumed without publishing a removal alias".to_owned()
         });
     }
-    if collection.is_some() && !unchanged {
+    if first_help && !unchanged {
+        report.warnings.push("native measured owner Help: sixteen service aliases and fresh siVersions epoch, typed effective HelpProps alias and master index recovery preimages".into());
+    } else if collection.is_some() && !unchanged {
         report.warnings.push(format!("native measured service collection: 16 unchanged raw SI aliases and siVersions tokens; {} exact additions to existing register file lists are saved for stopped-database recovery", appends.rows.len()));
     }
     report.active_generation = Some(old_generation.hyphenated().to_string());
@@ -1788,7 +2038,8 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             touched.push("_ConfigChngR_ExtProps");
         }
     }
-    if !parity.files_rewrites.is_empty() && !unchanged {
+    if (!parity.files_rewrites.is_empty() || !parity.help_service_rewrites.is_empty()) && !unchanged
+    {
         touched.push("Files");
     }
     report.tables_touched = touched.into_iter().map(str::to_owned).collect();
@@ -1808,9 +2059,11 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     report.not_written = vec![
         "Params ibparams.inf and locale.inf: preserved; native direct apply can refresh both".to_owned(),
         "Params .ui rows (the platform's configuration-licensing records, track ui #340): never written".to_owned(),
-        "the help/search index in Files (userDocs_ru*, userPostings_ru*, userVocabulary_ru*): not rebuilt; native-derived payloads can differ and help-search equivalence is not claimed".to_owned(),
         "the ordinary rows the aliases stand beside: they keep the previous text until an exclusive apply folds the generation".to_owned(),
     ];
+    if !first_help {
+        report.not_written.push("the help/search index in Files (userDocs_ru*, userPostings_ru*, userVocabulary_ru*): not rebuilt; native-derived payloads can differ and help-search equivalence is not claimed".to_owned());
+    }
     report.script_sha256 = Some(script_sha.clone());
     report.recovery_token = Some(script_sha[..16].to_owned());
     timings.total_ms = ms(total);
@@ -1825,6 +2078,12 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         reset_change_registrations: has_change_registrations && !unchanged,
         params_rewrites,
         params_preimages,
+        help_service_rewrites: if unchanged {
+            Vec::new()
+        } else {
+            parity.help_service_rewrites
+        },
+        bound_special_rows,
         appended_existing_rows: if unchanged { Vec::new() } else { appends.rows },
     })
 }
@@ -1888,7 +2147,9 @@ pub fn apply_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Conf
             removals: &super::removals::Removals::default(),
             registration: &plan.registration,
             params_rewrites: &plan.params_rewrites,
+            help_service_rewrites: &plan.help_service_rewrites,
             bound_params_preimages: Some(&plan.params_preimages),
+            bound_special_rows: plan.bound_special_rows.as_deref(),
             backup: None,
             dynamic_generation: generation.as_deref(),
             appended_existing_rows: &plan.appended_existing_rows,
@@ -3531,6 +3792,46 @@ mod tests {
             reasons[0].starts_with("something-else: not a service row"),
             "{reasons:?}"
         );
+    }
+
+    #[test]
+    fn first_owner_help_admission_requires_exact_retained_pair_and_no_history() {
+        let owner = kinds();
+        let stage = vec![
+            meta(CATALOG, "old"),
+            meta(&format!("{CATALOG}.1"), "new"),
+            meta("root", "old"),
+            meta("version", "old"),
+            meta("versions", "new"),
+        ];
+        let mut active: HashMap<_, _> = stage.iter().map(|r| (r.key(), r.clone())).collect();
+        active.get_mut(&stage[1].key()).unwrap().sha256 = "old".into();
+        assert_eq!(
+            first_owner_help_body(&stage, &active, &owner, false).map(|r| r.name.as_str()),
+            Some(stage[1].name.as_str())
+        );
+        assert!(
+            judge_rows_with_owner_help(&stage, &active, &owner, true, &mut |_| Ok(true))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !judge_rows(&stage, &active, &owner, &mut |_| Ok(true))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(first_owner_help_body(&stage, &active, &owner, true).is_none());
+        let mut mixed = stage.clone();
+        mixed.push(meta(&format!("{MODULE}.0"), "new"));
+        assert!(first_owner_help_body(&mixed, &active, &owner, false).is_none());
+        let mut unchanged = stage.clone();
+        unchanged[1].sha256 = "old".into();
+        assert!(first_owner_help_body(&unchanged, &active, &owner, false).is_none());
+        let mut changed_root = stage.clone();
+        changed_root[2].sha256 = "different".into();
+        assert!(first_owner_help_body(&changed_root, &active, &owner, false).is_none());
+        active.remove(&stage[1].key());
+        assert!(first_owner_help_body(&stage, &active, &owner, false).is_none());
     }
 
     fn overlay() -> HashSet<String> {

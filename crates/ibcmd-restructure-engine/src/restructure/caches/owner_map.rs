@@ -7,7 +7,7 @@
 //! first one's insertion order is not the root's (7 entries, not decoded), so the section is found by
 //! its keys and the others are kept as they are.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
 use crate::restructure::caches::order::iteration_order;
@@ -26,6 +26,94 @@ pub struct OwnerMap {
 }
 
 impl OwnerMap {
+    /// Initial catalog-owner map. The register/composite-type sections are empty;
+    /// native first-apply probes on both supported profiles establish this order.
+    pub fn initial_catalogs(entries: Vec<Entry>) -> Result<Self> {
+        Self::initial_relations(Vec::new(), entries, &[])
+    }
+
+    /// Register owners are visited in root document order. Each document's
+    /// UUID-sorted RegisterRecords list populates an independent hash map;
+    /// its iteration inserts the keys of the global map. Independent
+    /// registers do not contribute an entry.
+    pub fn initial_relations(
+        registers: Vec<Entry>,
+        catalogs: Vec<Entry>,
+        recorder_order: &[String],
+    ) -> Result<Self> {
+        fn ordered(entries: &[Entry]) -> Result<Vec<Brace>> {
+            let order = iteration_order(entries.iter().map(|entry| entry.object.as_str()))?;
+            let values = order
+                .into_iter()
+                .map(|key| {
+                    entries
+                        .iter()
+                        .find(|entry| entry.object == key)
+                        .expect("input key")
+                        .clone()
+                })
+                .collect::<Vec<_>>();
+            Ok(OwnerMap::render_flat(&values))
+        }
+        let keys = registers
+            .iter()
+            .map(|entry| entry.object.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let docs = recorder_order
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        ensure!(
+            keys.len() == registers.len() && docs.len() == recorder_order.len(),
+            "duplicate initial recorder identity"
+        );
+        for entry in &registers {
+            ensure!(
+                !entry.owners.is_empty()
+                    && recorder_order
+                        .iter()
+                        .filter(|doc| entry.owners.contains(doc))
+                        .eq(entry.owners.iter()),
+                "invalid initial recorder ownership or order"
+            );
+        }
+        let mut inserted = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for doc in recorder_order {
+            let mut per_doc = registers
+                .iter()
+                .filter(|entry| entry.owners.contains(doc))
+                .map(|entry| entry.object.as_str())
+                .collect::<Vec<_>>();
+            per_doc.sort_unstable();
+            for key in iteration_order(per_doc)? {
+                if seen.insert(key) {
+                    inserted.push(key);
+                }
+            }
+        }
+        ensure!(
+            inserted.len() == registers.len(),
+            "unrepresented initial recorder owner"
+        );
+        let registers = inserted
+            .iter()
+            .map(|key| {
+                registers
+                    .iter()
+                    .find(|entry| entry.object == *key)
+                    .expect("input key")
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        Ok(Self {
+            sections: vec![
+                ordered(&registers)?,
+                vec![Brace::num(0)],
+                ordered(&catalogs)?,
+            ],
+        })
+    }
+
     pub fn parse(text: &[u8]) -> Result<Self> {
         let tree = parse_row(text).context("42ed49cc is not brace text")?;
         let outer = tree.as_list().context("42ed49cc is not a list")?;
@@ -140,5 +228,56 @@ impl OwnerMap {
             .collect::<Result<_>>()?;
         self.sections[index] = Self::render_flat(&ordered);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn initial_register_owners_follow_uuid_order_not_collection_or_hash_order() {
+        let entry = |id| Entry {
+            object: uuid::Uuid::from_u128(id).to_string(),
+            owners: vec![uuid::Uuid::from_u128(999).to_string()],
+        };
+        let owners = vec![
+            entry(0xd2951a8a000000000000000000000000),
+            entry(0x8e0aa7f7000000000000000000000000),
+            entry(0x755959c1000000000000000000000000),
+        ];
+        let map =
+            OwnerMap::initial_relations(owners.clone(), Vec::new(), &owners[0].owners).unwrap();
+        assert_eq!(
+            OwnerMap::flat_entries(&map.sections[0]).unwrap(),
+            vec![owners[2].clone(), owners[1].clone(), owners[0].clone()]
+        );
+    }
+    #[test]
+    fn initial_register_owners_follow_nested_recorder_hash_walk() {
+        let uuid = |prefix| uuid::Uuid::from_u128((prefix as u128) << 96).to_string();
+        let a = uuid(90);
+        let b = uuid(80);
+        let values = [1, 2, 9, 10, 65, 3, 4, 11, 12, 67]
+            .into_iter()
+            .map(|key| Entry {
+                object: uuid(key),
+                owners: if key == 1 {
+                    vec![a.clone(), b.clone()]
+                } else if [2, 9, 10, 65].contains(&key) {
+                    vec![a.clone()]
+                } else {
+                    vec![b.clone()]
+                },
+            })
+            .collect::<Vec<_>>();
+        let map = OwnerMap::initial_relations(values, Vec::new(), &[a, b]).unwrap();
+        assert_eq!(
+            OwnerMap::flat_entries(&map.sections[0])
+                .unwrap()
+                .iter()
+                .map(|e| e.object.clone())
+                .collect::<Vec<_>>(),
+            [65, 1, 9, 2, 10, 67, 3, 11, 12, 4].map(uuid)
+        );
     }
 }

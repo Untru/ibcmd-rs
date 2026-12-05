@@ -70,6 +70,9 @@ type Parts = Vec<StoredPart>;
 #[derive(Debug)]
 pub(super) struct OfflineRows {
     rows: BTreeMap<String, Parts>,
+    // Only the main-configuration loader can establish that both physical
+    // tables, not just their published overlay, really contained no rows.
+    genuinely_empty_main: bool,
     /// The published view under the last overlay a query saw.
     overlay_view: Mutex<Option<Arc<OverlayView>>>,
 }
@@ -204,6 +207,7 @@ impl OfflineRows {
         }
         Ok(Self {
             rows,
+            genuinely_empty_main: false,
             overlay_view: Mutex::new(None),
         })
     }
@@ -215,8 +219,20 @@ impl OfflineRows {
                 .into_iter()
                 .map(|(file_name, bytes)| (file_name, vec![StoredPart::memory(bytes)]))
                 .collect(),
+            genuinely_empty_main: false,
             overlay_view: Mutex::new(None),
         }
+    }
+
+    /// The caller has read the physical ConfigSave header census, and it is
+    /// empty. The stored Config map must also be empty before any projection.
+    pub(super) fn with_empty_saved_census(mut self) -> Self {
+        self.genuinely_empty_main = self.rows.is_empty();
+        self
+    }
+
+    pub(super) fn genuinely_empty_main(&self) -> bool {
+        self.genuinely_empty_main
     }
 
     /// Every row, its parts assembled: name -> stored bytes.
@@ -285,6 +301,7 @@ impl OfflineRows {
         }
         Ok(Self {
             rows,
+            genuinely_empty_main: false,
             overlay_view: Mutex::new(None),
         })
     }

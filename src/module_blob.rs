@@ -223,14 +223,18 @@ pub(crate) fn form_body_base_free_compilation_blockers(
 /// source tree.
 ///
 /// Fail-closed twice over: the writer refuses what it cannot place, and a
-/// row it did write is read back through the exporter and must give the same
-/// document again -- the objects in any order, everything inside them as the
-/// XML has it. A row that would export differently is refused, never staged.
+/// row it did write is read back through the exporter and must give the
+/// same typed document under the measured native presentation rules. Only
+/// explicit equal-default top-level rights with bound identities may be
+/// hidden by that comparison; their authored values remain in the stored
+/// row. Other differences are refused, never staged.
 pub fn pack_role_rights_blob_base_free(
     xml: &[u8],
     source: &MetadataSourceContext,
 ) -> Result<PackedRawDeflatedBlob> {
-    use crate::compiler::bodies::role_rights_writer::{parse_rights_xml, write_role_rights};
+    use crate::compiler::bodies::role_rights_writer::{
+        native_readback_document, parse_rights_xml, write_role_rights,
+    };
 
     let written = write_role_rights(xml, source.role_rights_source())
         .map_err(|refusal| anyhow!("Role rights writer refused: {refusal}"))?;
@@ -241,7 +245,7 @@ pub fn pack_role_rights_blob_base_free(
         &written.field_refs,
     )
     .ok_or_else(|| anyhow!("Role rights writer: the written row does not read back"))?;
-    let mut original = parse_rights_xml(xml)
+    let mut original = native_readback_document(xml, source.role_rights_source())
         .map_err(|refusal| anyhow!("Role rights writer refused: {refusal}"))?;
     let mut reread = parse_rights_xml(exported.as_bytes()).map_err(|refusal| {
         anyhow!("Role rights writer: the read-back XML is unreadable: {refusal}")
@@ -1607,7 +1611,7 @@ mod tests {
         )?;
         let source = MetadataSourceContext::new(root.clone());
         let xml = br##"<?xml version="1.0" encoding="UTF-8"?>
-<Style xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" version="2.21">
+<Style xmlns="http://v8.1c.ru/8.3/xcf/extrnprops" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" version="2.20">
 	<Item name="FormBackColor">
 		<Color>web:Cream</Color>
 	</Item>

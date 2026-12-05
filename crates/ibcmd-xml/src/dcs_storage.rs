@@ -204,7 +204,9 @@ pub fn compile_dcs_schema_storage_documents(
     style_items: &BTreeMap<String, String>,
     types: &dyn DcsStorageTypeResolver,
 ) -> Result<DcsStorageDocuments, DcsSchemaTemplateError> {
-    let text = std::str::from_utf8(source)
+    let storage_source = crate::dcs_parameters::with_storage_parameter_names(source)
+        .map_err(|error| DcsSchemaTemplateError::Malformed(error.to_string()))?;
+    let text = std::str::from_utf8(&storage_source)
         .map_err(|_| DcsSchemaTemplateError::Malformed("DCS source is not UTF-8".to_string()))?;
     let body = strip_shell(text)?;
     let root = parse_document(body)?;

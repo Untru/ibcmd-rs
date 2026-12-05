@@ -28,14 +28,15 @@
 //! compares it with the tree, so whatever this module gets wrong still refuses
 //! the import.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::empty_stage::{
-    EmptyStageContext, EmptyStageObject, catch, descriptor_xmls_of, map_heaviest_first,
-    prepare_empty_object, read_descriptor_xmls,
+    EmptyStageContext, EmptyStageObject, catch, descriptor_xmls_of,
+    map_heaviest_first_with_resources, prepare_empty_object_with_resources,
+    read_descriptor_xmls_with_resources,
 };
 use super::patch_refusal::ObjectFailure;
 use super::stage_guard::{in_scope, normalize_prefix};
@@ -52,7 +53,8 @@ use crate::sql::SqlExec;
 
 // The `deleted` row lives below both the stage and the export, which compares
 // a file infobase's stored one with it.
-pub(crate) use ibcmd_module_blob::deleted_row;
+#[cfg(test)]
+use ibcmd_module_blob::deleted_row;
 
 /// The row that lists what an import removes (`docs/import/patch-mode.md`,
 /// section 7).
@@ -85,6 +87,14 @@ pub(super) struct Plan {
     pub removed: Vec<String>,
     /// Individual module rows of objects that stay in a full import.
     pub removed_modules: HashSet<String>,
+    /// Exact retained managed Form body -> retained parent descriptor UUID.
+    pub removed_form_bodies: BTreeMap<String, String>,
+    /// Exact retained Schedule body -> ScheduledJob descriptor UUID.
+    pub removed_schedule_bodies: BTreeMap<String, String>,
+    /// Exact retained Rights body -> Role descriptor UUID.
+    pub removed_role_bodies: BTreeMap<String, String>,
+    /// Exact optional resource body and its retained descriptor/owner proof.
+    pub removed_resource_bodies: BTreeMap<String, super::retained_form_omission::ResourceRemoval>,
 }
 
 impl Plan {
@@ -93,6 +103,10 @@ impl Plan {
             && self.changed.is_empty()
             && self.removed.is_empty()
             && self.removed_modules.is_empty()
+            && self.removed_form_bodies.is_empty()
+            && self.removed_schedule_bodies.is_empty()
+            && self.removed_role_bodies.is_empty()
+            && self.removed_resource_bodies.is_empty()
     }
 
     /// Whether the patch loop must leave this tree file to the build: the
@@ -185,7 +199,9 @@ pub(super) fn build(
     plan: &Plan,
     rebuild: &[PathBuf],
     patched: &dyn Fn(&str) -> Option<Vec<u8>>,
+    resources: super::stage_resources::StageResources<'_>,
 ) -> Result<Built> {
+    resources.check()?;
     let mut built = Built::default();
     // Objects the target holds whose patch failed in a way a build fixes.
     let rebuilt = rebuild
@@ -199,7 +215,7 @@ pub(super) fn build(
     let root = tree.root;
     let walked = source_listing::walk(root);
     let descriptor_paths = descriptor_xmls_of(root, &walked.files);
-    let files = read_descriptor_xmls(&descriptor_paths)?;
+    let files = read_descriptor_xmls_with_resources(&descriptor_paths, resources)?;
     let version = tree.version;
     let context = EmptyStageContext::for_objects(root, version, &files, walked.listing)?;
     drop(files);
@@ -212,11 +228,16 @@ pub(super) fn build(
         .iter()
         .map(|(_, relative)| at(root, relative))
         .collect::<Vec<_>>();
-    let compiled = map_heaviest_first(root, &paths, |path| compile_descriptor_row(&context, path))?;
+    let compiled = map_heaviest_first_with_resources(
+        root,
+        &paths,
+        |path| compile_descriptor_row(&context, path),
+        resources,
+    )?;
     for ((id, relative), compiled) in plan.changed.iter().zip(compiled) {
         // A descriptor the compiler cannot write stays as it is: the guard
         // compares the state with the tree either way.
-        let Ok((compiled_id, kind, mut plain)) = compiled else {
+        let Ok((compiled_id, kind, mut plain)) = resources.classify(compiled)? else {
             continue;
         };
         if compiled_id != *id {
@@ -240,7 +261,7 @@ pub(super) fn build(
             continue;
         }
         if staged.is_some() {
-            let blob = deflate_raw(&plain)?;
+            let blob = resources.deflate(&plain)?;
             built.descriptors.insert(
                 id.clone(),
                 DescriptorRow {
@@ -265,11 +286,14 @@ pub(super) fn build(
         .iter()
         .map(|(relative, _)| at(root, relative))
         .collect::<Vec<_>>();
-    let objects = map_heaviest_first(root, &paths, |path| {
-        prepare_empty_object(&context, path, true)
-    })?;
+    let objects = map_heaviest_first_with_resources(
+        root,
+        &paths,
+        |path| prepare_empty_object_with_resources(&context, path, true, resources),
+        resources,
+    )?;
     for ((relative, reason), object) in whole.iter().zip(objects) {
-        match into_prepared(root, object) {
+        match into_prepared(root, object?) {
             Ok(prepared) => {
                 if *reason == "new" {
                     built.new_ids.insert(prepared.object_id.clone());
@@ -538,7 +562,7 @@ pub(super) struct Removal {
     pub deleted: Vec<String>,
 }
 
-pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) -> Removal {
+pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) -> Result<Removal> {
     let mut object_rows = rows_of_objects(versions, &plan.removed);
     object_rows.extend(
         versions
@@ -546,16 +570,91 @@ pub(super) fn removal(versions: &[String], plan: &Plan, dynamic: Vec<String>) ->
             .filter(|name| plan.removed_modules.contains(&name.to_ascii_lowercase()))
             .cloned(),
     );
+    if !plan.removed_form_bodies.is_empty()
+        || !plan.removed_schedule_bodies.is_empty()
+        || !plan.removed_role_bodies.is_empty()
+        || !plan.removed_resource_bodies.is_empty()
+    {
+        let mut by_name = HashMap::<String, Vec<&String>>::new();
+        for name in versions {
+            by_name
+                .entry(name.to_ascii_lowercase())
+                .or_default()
+                .push(name);
+        }
+        let mut removed = object_rows
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect::<HashSet<_>>();
+        for (body, owner) in &plan.removed_form_bodies {
+            let (form, _) = body.split_once('.').context("missing Form body suffix")?;
+            anyhow::ensure!(
+                [body.as_str(), form, owner.as_str()]
+                    .into_iter()
+                    .all(|id| by_name.get(id).is_some_and(|names| names.len() == 1)
+                        && !removed.contains(id)),
+                "omitted Form body, descriptor and owner must have exact retained versions entries"
+            );
+            object_rows.push(by_name[body][0].clone());
+            removed.insert(body.clone());
+        }
+        use super::retained_form_omission::RootBody;
+        for (family, bodies, label) in [
+            (
+                RootBody::Schedule,
+                &plan.removed_schedule_bodies,
+                "ScheduledJob Schedule",
+            ),
+            (
+                RootBody::RoleRights,
+                &plan.removed_role_bodies,
+                "Role Rights",
+            ),
+        ] {
+            for (body, owner) in bodies {
+                anyhow::ensure!(
+                    uuid::Uuid::parse_str(owner).is_ok_and(|id| !id.is_nil())
+                        && *body == format!("{owner}{}", family.suffix()?)
+                        && [body.as_str(), owner.as_str()]
+                            .into_iter()
+                            .all(|id| by_name.get(id).is_some_and(|names| names.len() == 1)
+                                && !removed.contains(id)),
+                    "omitted {label} and descriptor must have exact retained versions entries"
+                );
+                object_rows.push(by_name[body][0].clone());
+                removed.insert(body.clone());
+            }
+        }
+        for (body, resource) in &plan.removed_resource_bodies {
+            anyhow::ensure!(
+                [resource.descriptor.as_str(), resource.owner.as_str()]
+                    .into_iter()
+                    .all(|id| uuid::Uuid::parse_str(id).is_ok_and(|id| !id.is_nil()))
+                    && *body == resource.body_name()?
+                    && [
+                        body.as_str(),
+                        resource.descriptor.as_str(),
+                        resource.owner.as_str()
+                    ]
+                    .into_iter()
+                    .all(|id| by_name.get(id).is_some_and(|names| names.len() == 1)
+                        && !removed.contains(id)),
+                "omitted resource body, descriptor and owner must have exact retained versions entries"
+            );
+            object_rows.push(by_name[body][0].clone());
+            removed.insert(body.clone());
+        }
+    }
     let mut deleted = object_rows.clone();
     for name in dynamic {
         if !deleted.contains(&name) {
             deleted.push(name);
         }
     }
-    Removal {
+    Ok(Removal {
         object_rows,
         deleted,
-    }
+    })
 }
 
 /// A short report of what the stage built and removed, for the import's JSON.
@@ -670,7 +769,8 @@ mod tests {
                 "DynamicallyUpdated".to_string(),
                 "keep_dynupdate_x".to_string(),
             ],
-        );
+        )
+        .unwrap();
         assert_eq!(removal.object_rows, ["obj", "obj.0", "keep.0"]);
         assert_eq!(
             removal.deleted,
@@ -682,6 +782,42 @@ mod tests {
                 "keep_dynupdate_x"
             ]
         );
+    }
+
+    #[test]
+    fn omitted_form_body_versions_keep_exact_owner_and_descriptor() {
+        let plan = Plan {
+            removed_form_bodies: BTreeMap::from([("form.0".into(), "owner".into())]),
+            ..Default::default()
+        };
+        let names = ["root", "owner", "form", "FORM.0", "other.0"].map(str::to_owned);
+        let result = removal(&names, &plan, Vec::new()).unwrap();
+        assert_eq!(result.object_rows, ["FORM.0"]);
+        assert_eq!(result.deleted, ["FORM.0"]);
+        let blob = versions_blob(&["root", "owner", "form", "FORM.0", "other.0"]);
+        let remaining = drop_versions_entries(&blob, &result.object_rows).unwrap();
+        assert_eq!(
+            versions_names(&remaining).unwrap(),
+            ["root", "owner", "form", "other.0"]
+        );
+        for name in ["owner", "form", "FORM.0"] {
+            let missing = names
+                .iter()
+                .filter(|value| value.as_str() != name)
+                .cloned()
+                .collect::<Vec<_>>();
+            assert!(removal(&missing, &plan, Vec::new()).is_err());
+            let mut duplicate = names.to_vec();
+            duplicate.push(name.to_ascii_lowercase());
+            assert!(removal(&duplicate, &plan, Vec::new()).is_err());
+        }
+        for removed in ["owner", "form"] {
+            let bad = Plan {
+                removed: vec![removed.to_owned()],
+                ..plan.clone()
+            };
+            assert!(removal(&names, &bad, Vec::new()).is_err());
+        }
     }
 
     #[test]
@@ -715,6 +851,7 @@ mod tests {
             plan,
             &[],
             patched,
+            super::super::stage_resources::StageResources::bounded(),
         )
         .unwrap()
     }

@@ -94,7 +94,7 @@ fn malformed_inventories_fail_closed_in_the_codec() {
         "<ConfigDumpInfo><ConfigVersions/><ConfigVersions/></ConfigDumpInfo>",
         "<ConfigDumpInfo><ConfigVersions>",
         "<ConfigDumpInfo><ConfigVersions></ConfigDumpInfo>",
-        "<ConfigDumpInfo><ConfigVersions><Metadata name='N' id='a'/></ConfigVersions></ConfigDumpInfo>",
+        "<ConfigDumpInfo><ConfigVersions><Metadata name='N'/></ConfigVersions></ConfigDumpInfo>",
         "<ConfigDumpInfo><ConfigVersions><Metadata name='N' id='a' id='b' configVersion='v'/></ConfigVersions></ConfigDumpInfo>",
         "<ConfigDumpInfo><ConfigVersions><Metadata name='N' id='a' configVersion='v'/><Metadata name='Other' id='a' configVersion='v'/></ConfigVersions></ConfigDumpInfo>",
         "<ConfigDumpInfo><ConfigVersions><Metadata name='N' id='a' configVersion='v'><Metadata name='part'/></Metadata></ConfigVersions></ConfigDumpInfo>",
@@ -111,6 +111,27 @@ fn malformed_inventories_fail_closed_in_the_codec() {
             "accepted {xml}"
         );
     }
+}
+
+#[test]
+fn native_unversioned_metadata_rows_keep_identity_and_omit_version_attribute() {
+    let xml = b"<ConfigDumpInfo format='Hierarchical' version='2.20'><ConfigVersions><Metadata name='CommonTemplate.Example' id='row'><Metadata name='CommonTemplate.Example.Part' id='part'/></Metadata><Metadata name='CommonTemplate.Example.Template' id='body'/><Metadata name='Document.Other' id='other' configVersion='v1'/></ConfigVersions></ConfigDumpInfo>";
+    let document = ConfigDumpInfo::parse(xml).unwrap();
+    assert_eq!(document.entries.len(), 3);
+    assert_eq!(document.entries[0].config_version, "");
+    assert_eq!(document.entries[1].config_version, "");
+    assert_eq!(document.entries[0].children[0].id, "part");
+    let bytes = document.to_native_bytes().unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("name=\"CommonTemplate.Example\" id=\"row\">"));
+    assert!(text.contains("name=\"CommonTemplate.Example.Template\" id=\"body\"/>"));
+    assert_eq!(text.matches("configVersion=").count(), 1);
+    assert_eq!(ConfigDumpInfo::parse(&bytes).unwrap(), document);
+    assert!(!ibcmd_xml::config_dump_info::has_stored_version(""));
+    assert!(!ibcmd_xml::config_dump_info::has_stored_version(
+        &"0".repeat(40)
+    ));
+    assert!(ibcmd_xml::config_dump_info::has_stored_version("v1"));
 }
 
 #[test]

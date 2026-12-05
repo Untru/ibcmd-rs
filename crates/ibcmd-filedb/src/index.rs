@@ -17,7 +17,7 @@
 //!
 //! Keys of the CONFIG-family tables (`FILENAME` NVC(128) case-insensitive,
 //! `PARTNO` N(10)) are 392 bytes: an ICU-style sort key of the file name under
-//! the infobase collation (`en_US_POSIX` or `ru_RU`, see [`Collation`]) at
+//! the infobase collation (`en_US_POSIX`, `en_US` or `ru_RU`, see [`Collation`]) at
 //! secondary strength, then the packed
 //! decimal of `PARTNO`, zero padded. See [`config_key`] for the measured
 //! encoding and its limits.
@@ -28,9 +28,12 @@ pub(crate) const CONFIG_KEY_LEN: usize = 392;
 const LEAF_HEADER: usize = 30;
 const BRANCH_HEADER: usize = 12;
 const NONE: u32 = 0xFFFF_FFFF;
-/// Longest file name whose secondary weight byte is evidenced (`0x04 + n`
-/// measured for n ≤ 43 on native 8.5.1.1150 indexes).
-pub const MAX_KEY_NAME: usize = 43;
+/// The actual filename field capacity, in UTF-16 units.
+pub const MAX_KEY_NAME: usize = crate::config::FILE_NAME_UNITS;
+// ICU 4.6 common secondary-weight compression, also checked against complete
+// native keys (including the continuation in 74/76-character CAS names).
+const SECONDARY_COMMON: u8 = 0x05;
+const SECONDARY_RUN: usize = 64;
 
 const FLAG_ROOT: u16 = 1;
 const FLAG_LEAF: u16 = 2;
@@ -48,6 +51,8 @@ const ENTRY_BYTES: u16 = 8;
 pub enum Collation {
     /// `en_US_POSIX`: printable ASCII in code-point order, upper case apart.
     Posix,
+    /// `en_US`: the measured native Latin/ASCII primary and secondary weights.
+    English,
     /// `ru_RU` (the default of a Russian platform): Latin letters without
     /// case, digits before letters.
     Russian,
@@ -58,6 +63,7 @@ impl Collation {
     pub fn for_locale(locale: &str) -> Option<Collation> {
         match locale {
             "en_US_POSIX" => Some(Collation::Posix),
+            "en_US" => Some(Collation::English),
             "ru_RU" => Some(Collation::Russian),
             _ => None,
         }
@@ -66,6 +72,7 @@ impl Collation {
     pub fn locale(self) -> &'static str {
         match self {
             Collation::Posix => "en_US_POSIX",
+            Collation::English => "en_US",
             Collation::Russian => "ru_RU",
         }
     }
@@ -77,8 +84,10 @@ impl Collation {
     /// one more byte (`c - 0x1C`), characters 0x5B–0x7E two (`0x3F`,
     /// `c - 0x57`).
     ///
-    /// `ru_RU`: a digit is `0x12 + 2d`, a Latin letter `0x27 + 2(l - 'a')`
-    /// whatever its case; `-` is `06 10`, `_` `06 0C`, `.` `09`, `/` `0B 67`.
+    /// `en_US` and `ru_RU` share the measured Latin weights: a digit is
+    /// `0x12 + 2d`, a Latin letter `0x27 + 2(l - 'a')`
+    /// whatever its case; `-` is `06 10`, `_` `06 0C`, `.` `09`, `/` `0B 67`,
+    /// `{` `0A B7`, `}` `0A B9`.
     fn push_primary(self, c: char, key: &mut Vec<u8>) -> bool {
         if !verified_char(c) {
             return false;
@@ -94,7 +103,7 @@ impl Collation {
                     key.push((code - 0x57) as u8);
                 }
             }
-            Collation::Russian => match c {
+            Collation::English | Collation::Russian => match c {
                 '0'..='9' => key.push(0x12 + 2 * (code - '0' as u32) as u8),
                 'a'..='z' | 'A'..='Z' => {
                     key.push(0x27 + 2 * (c.to_ascii_lowercase() as u32 - 'a' as u32) as u8)
@@ -103,6 +112,8 @@ impl Collation {
                 '_' => key.extend_from_slice(&[0x06, 0x0C]),
                 '.' => key.push(0x09),
                 '/' => key.extend_from_slice(&[0x0B, 0x67]),
+                '{' => key.extend_from_slice(&[0x0A, 0xB7]),
+                '}' => key.extend_from_slice(&[0x0A, 0xB9]),
                 _ => return false,
             },
         }
@@ -111,33 +122,54 @@ impl Collation {
 }
 
 /// Characters whose weights were checked byte for byte against native
-/// indexes: digits, Latin letters, `-`, `.`, `/` and `_`. Other characters
+/// indexes: digits, Latin letters, `-`, `.`, `/`, `_`, `{` and `}`. Other characters
 /// are refused instead of guessed.
 fn verified_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | '_')
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '/' | '_' | '{' | '}')
 }
 
-/// The 392-byte key of a CONFIG-family row: the name's primary weights, `01`,
-/// the secondary weights compressed to `0x04 + length`, `00`, `PARTNO`.
-pub fn config_key(collation: Collation, file_name: &str, part_no: u32) -> Result<Vec<u8>> {
-    let count = file_name.chars().count();
-    if count == 0 || count > MAX_KEY_NAME {
-        return Err(Error::Refused(format!(
-            "Имя строки «{file_name}»: длина {count} вне проверенного диапазона ключа индекса (1…{MAX_KEY_NAME})"
-        )));
-    }
-    let mut key = Vec::with_capacity(CONFIG_KEY_LEN);
-    for c in file_name.chars() {
-        if !collation.push_primary(c, &mut key) {
+/// Complete secondary-strength sort key of a measured case-insensitive text
+/// value. Ends with `00`; an empty value has just `01 00`. The caller owns
+/// the physical field/key capacity (ordinary fields are not FILENAME).
+pub(crate) fn append_text_key(collation: Collation, text: &str, key: &mut Vec<u8>) -> Result<()> {
+    for c in text.chars() {
+        if !collation.push_primary(c, key) {
             return Err(Error::Refused(format!(
-                "Имя строки «{file_name}»: символ {c:?} вне проверенной коллации ключа индекса"
+                "Строка «{text}»: символ {c:?} вне проверенной коллации ключа индекса"
             )));
         }
     }
     key.push(0x01);
-    key.push(0x04 + count as u8);
+    let mut remaining = text.encode_utf16().count();
+    while remaining > SECONDARY_RUN {
+        key.push(SECONDARY_COMMON + SECONDARY_RUN as u8);
+        remaining -= SECONDARY_RUN;
+    }
+    if remaining != 0 {
+        key.push(SECONDARY_COMMON + (remaining - 1) as u8);
+    }
     key.push(0x00);
+    Ok(())
+}
+
+/// The 392-byte key of a CONFIG-family row: the name's primary weights, `01`,
+/// the run-compressed common secondary weights, `00`, `PARTNO`.
+pub fn config_key(collation: Collation, file_name: &str, part_no: u32) -> Result<Vec<u8>> {
+    let count = file_name.encode_utf16().count();
+    if count == 0 || count > MAX_KEY_NAME {
+        return Err(Error::Refused(format!(
+            "Имя строки «{file_name}»: длина {count} вне размера поля FILENAME (1…{MAX_KEY_NAME})"
+        )));
+    }
+    let mut key = Vec::with_capacity(CONFIG_KEY_LEN);
+    append_text_key(collation, file_name, &mut key)?;
     key.extend_from_slice(&crate::record::pack_decimal(part_no as u64, 10));
+    if key.len() > CONFIG_KEY_LEN {
+        return Err(Error::Refused(format!(
+            "Имя строки «{file_name}»: ключ занимает {} байт при физическом размере {CONFIG_KEY_LEN}",
+            key.len()
+        )));
+    }
     key.resize(CONFIG_KEY_LEN, 0);
     Ok(key)
 }
@@ -152,7 +184,16 @@ pub(crate) fn read_entries_checked(
     page_size: usize,
     check: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<Vec<(u32, Vec<u8>)>> {
-    let (root, key_len) = descriptor(object, page_size)?;
+    read_index_checked(object, page_size, 0, check)
+}
+
+pub(crate) fn read_index_checked(
+    object: &[u8],
+    page_size: usize,
+    index: usize,
+    check: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<Vec<(u32, Vec<u8>)>> {
+    let (root, key_len) = descriptor_at(object, page_size, index)?;
     let pages = object.len() / page_size;
     let mut out = Vec::new();
     let mut stack = vec![(root, 0usize)];
@@ -185,20 +226,98 @@ pub(crate) fn read_entries_checked(
 }
 
 fn descriptor(object: &[u8], page_size: usize) -> Result<(u32, usize)> {
+    descriptor_at(object, page_size, 0)
+}
+
+fn descriptor_at(object: &[u8], page_size: usize, index: usize) -> Result<(u32, usize)> {
     if object.len() < 2 * page_size || !object.len().is_multiple_of(page_size) {
         return Err(corrupt("Индекс: объект короче заголовка"));
     }
-    let desc_page = u32::from_le_bytes(object[4..8].try_into().unwrap()) as usize;
+    let slot = index
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|slot| slot + 4 <= page_size)
+        .ok_or_else(|| corrupt("index descriptor slot exceeds header page"))?;
+    let desc_page = u32::from_le_bytes(object[slot..slot + 4].try_into().unwrap()) as usize;
     if desc_page == 0 || desc_page >= object.len() / page_size {
         return Err(corrupt("Индекс: нет страницы описания"));
     }
     let at = desc_page * page_size;
     let root = u32::from_le_bytes(object[at..at + 4].try_into().unwrap());
+    if root == 0 || root as usize == desc_page || root as usize >= object.len() / page_size {
+        return Err(corrupt("index root does not name a tree page"));
+    }
     let key_len = u16::from_le_bytes([object[at + 4], object[at + 5]]) as usize;
-    if key_len == 0 || key_len > page_size / 4 {
+    if key_len == 0 || key_len > (page_size - LEAF_HEADER) / 2 - ENTRY_BYTES as usize {
         return Err(corrupt(format!("Индекс: длина ключа {key_len}")));
     }
     Ok((root, key_len))
+}
+
+pub(crate) struct Tree {
+    pub key_len: usize,
+    pub unique: bool,
+    pub entries: Vec<(u32, Vec<u8>)>,
+}
+
+/// Builds every tree of an index object; each descriptor and tree has disjoint pages.
+pub(crate) fn build_trees(old_len: usize, page_size: usize, trees: Vec<Tree>) -> Result<Vec<u8>> {
+    if trees.is_empty() || trees.len() >= page_size / 4 {
+        return Err(Error::Refused(
+            "index descriptor list does not fit its header".into(),
+        ));
+    }
+    let mut out = vec![0; page_size];
+    for (slot, tree) in trees.into_iter().enumerate() {
+        let key_len = u16::try_from(tree.key_len)
+            .map_err(|_| Error::Refused("index key exceeds native width".into()))?;
+        let mut seed = vec![0; 3 * page_size];
+        seed[4..8].copy_from_slice(&1u32.to_le_bytes());
+        seed[page_size..page_size + 4].copy_from_slice(&2u32.to_le_bytes());
+        seed[page_size + 4..page_size + 6].copy_from_slice(&key_len.to_le_bytes());
+        seed[page_size + 6..page_size + 8].copy_from_slice(&0x80u16.to_le_bytes());
+        let mut built = rebuild_one(&seed, page_size, tree.entries, tree.unique)?;
+        let offset = u32::try_from(out.len() / page_size - 1)
+            .map_err(|_| Error::Refused("index object page count exceeds native width".into()))?;
+        let descriptor_page = 1 + offset;
+        out[(slot + 1) * 4..(slot + 2) * 4].copy_from_slice(&descriptor_page.to_le_bytes());
+        let root = u32::from_le_bytes(built[page_size..page_size + 4].try_into().unwrap());
+        built[page_size..page_size + 4].copy_from_slice(&(root + offset).to_le_bytes());
+        for page in built[2 * page_size..].chunks_exact_mut(page_size) {
+            for at in [4, 8] {
+                let sibling = u32::from_le_bytes(page[at..at + 4].try_into().unwrap());
+                if sibling != NONE {
+                    page[at..at + 4].copy_from_slice(&(sibling + offset).to_le_bytes());
+                }
+            }
+            let flags = u16::from_le_bytes(page[..2].try_into().unwrap());
+            if flags & FLAG_LEAF == 0 {
+                let count = u16::from_le_bytes(page[2..4].try_into().unwrap()) as usize;
+                for n in 0..count {
+                    let at =
+                        BRANCH_HEADER + n * (usize::from(key_len) + 8) + usize::from(key_len) + 4;
+                    let child = u32::from_be_bytes(page[at..at + 4].try_into().unwrap());
+                    page[at..at + 4].copy_from_slice(&(child + offset).to_be_bytes());
+                }
+            }
+        }
+        out.extend_from_slice(&built[page_size..]);
+    }
+    let used_pages = out.len() / page_size;
+    let total_pages = used_pages.max(old_len.div_ceil(page_size));
+    out.resize(total_pages * page_size, 0);
+    if used_pages < total_pages {
+        out[..4].copy_from_slice(&(used_pages as u32).to_le_bytes());
+        for page in used_pages..total_pages {
+            let next = if page + 1 < total_pages {
+                page as u32 + 1
+            } else {
+                0
+            };
+            out[page * page_size..page * page_size + 4].copy_from_slice(&next.to_le_bytes());
+        }
+    }
+    Ok(out)
 }
 
 fn read_leaf(
@@ -263,7 +382,7 @@ fn read_leaf(
 pub(crate) fn rebuild(
     old: &[u8],
     page_size: usize,
-    mut entries: Vec<(u32, Vec<u8>)>,
+    entries: Vec<(u32, Vec<u8>)>,
 ) -> Result<Vec<u8>> {
     let (_, key_len) = descriptor(old, page_size)?;
     if key_len != CONFIG_KEY_LEN {
@@ -276,9 +395,24 @@ pub(crate) fn rebuild(
             "Индексный объект с несколькими индексами: запись поддержана только для таблиц семейства CONFIG".into(),
         ));
     }
+    rebuild_one(old, page_size, entries, true)
+}
+
+fn rebuild_one(
+    old: &[u8],
+    page_size: usize,
+    mut entries: Vec<(u32, Vec<u8>)>,
+    unique: bool,
+) -> Result<Vec<u8>> {
+    let (_, key_len) = descriptor(old, page_size)?;
+    if entries.iter().any(|(_, key)| key.len() != key_len) {
+        return Err(Error::Refused(
+            "index key width differs from its descriptor".into(),
+        ));
+    }
     let desc_page = u32::from_le_bytes(old[4..8].try_into().unwrap()) as usize;
-    entries.sort_by(|a, b| a.1.cmp(&b.1));
-    if entries.windows(2).any(|w| w[0].1 == w[1].1) {
+    entries.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
+    if unique && entries.windows(2).any(|w| w[0].1 == w[1].1) {
         return Err(Error::Refused(
             "Индекс: повторяющийся ключ (имя и номер части)".into(),
         ));
@@ -463,6 +597,105 @@ mod tests {
     use super::*;
 
     #[test]
+    fn complete_keys_of_native_extension_images_match() {
+        use std::{fs, io::Read, path::Path};
+        let root = crate::test_scratch::TestScratch::adopt(std::env::temp_dir().join(format!(
+            "ibcmd-file-native-extension-keys-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        )));
+        fs::create_dir_all(&*root).unwrap();
+        for case in ["applied", "staged", "mixed"] {
+            let packed = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "../../tests/fixtures/file-infobase/extensions-8327/{case}.1CD.gz"
+            ));
+            let mut bytes = Vec::new();
+            flate2::read::GzDecoder::new(fs::File::open(packed).unwrap())
+                .read_to_end(&mut bytes)
+                .unwrap();
+            let file = root.join(format!("{case}.1CD"));
+            fs::write(&file, bytes).unwrap();
+            let mut db = crate::FileDb::open(&file).unwrap();
+            let collation = db.collation().unwrap();
+            let mut before_rows = std::collections::BTreeMap::new();
+            let mut before_keys = std::collections::BTreeMap::new();
+            for table in crate::CONFIG_TABLES {
+                let rows = db.config_rows(table).unwrap();
+                let mut expected = rows
+                    .iter()
+                    .map(|row| config_key(collation, &row.file_name, row.part_no).unwrap())
+                    .collect::<Vec<_>>();
+                expected.sort();
+                let actual = db
+                    .index_entries(table)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, key)| key)
+                    .collect::<Vec<_>>();
+                assert_eq!(expected, actual, "{case}/{table}");
+                before_rows.insert(table, rows);
+                before_keys.insert(table, actual);
+            }
+            drop(db);
+            let bytes_before = fs::read(&file).unwrap();
+            let session = crate::open_for_write(&file).unwrap();
+            let target = if case == "applied" {
+                "FILES"
+            } else {
+                "CONFIGCASSAVE"
+            };
+            session.replace(target, &before_rows[target]).unwrap();
+            assert_eq!(fs::read(crate::backup_file(&file)).unwrap(), bytes_before);
+            let mut after = crate::FileDb::open(&file).unwrap();
+            for table in crate::CONFIG_TABLES {
+                assert_eq!(
+                    after.config_rows(table).unwrap(),
+                    before_rows[table],
+                    "{case}/{table}"
+                );
+                let keys = after
+                    .index_entries(table)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, key)| key)
+                    .collect::<Vec<_>>();
+                assert_eq!(keys, before_keys[table], "rewritten {case}/{table}");
+            }
+        }
+    }
+
+    #[test]
+    fn secondary_runs_cover_filename_capacity_without_key_truncation() {
+        for collation in [Collation::Russian, Collation::Posix] {
+            for (length, secondary) in [
+                (1, &[0x05][..]),
+                (43, &[0x2f]),
+                (44, &[0x30]),
+                (63, &[0x43]),
+                (64, &[0x44]),
+                (65, &[0x45, 0x05]),
+                (76, &[0x45, 0x10]),
+                (128, &[0x45, 0x44]),
+            ] {
+                let key = config_key(collation, &"A".repeat(length), u32::MAX).unwrap();
+                let start = key.iter().position(|byte| *byte == 1).unwrap() + 1;
+                assert_eq!(
+                    &key[start..start + secondary.len()],
+                    secondary,
+                    "{collation:?}/{length}"
+                );
+                assert_eq!(key[start + secondary.len()], 0);
+                assert_eq!(key.len(), CONFIG_KEY_LEN);
+            }
+            assert!(config_key(collation, "", 0).is_err());
+            assert!(config_key(collation, &"a".repeat(129), 0).is_err());
+            assert!(config_key(collation, "unrepresented@", 0).is_err());
+        }
+        let error = config_key(Collation::Posix, &"_".repeat(128), 0).unwrap_err();
+        assert!(error.to_string().contains("физическом размере"));
+    }
+
+    #[test]
     fn keys_of_native_rows_match_the_measured_encoding() {
         // Key heads copied from native 8.5.1.1150 PARAMS/CONFIG indexes.
         let k = config_key(Collation::Posix, "DBNames", 0).unwrap();
@@ -485,6 +718,34 @@ mod tests {
             &[0x01, 0x2a, 0x00, 0x10, 0, 0, 0, 0, 0x10]
         );
         assert_eq!(k.len(), CONFIG_KEY_LEN);
+    }
+
+    #[test]
+    fn braced_service_name_uses_measured_posix_weights() {
+        // Full public Coverage 8.3.27.2214 and 8.5.1.1529 FILES keys
+        // independently establish these brace weights, including their order.
+        let key = config_key(Collation::Posix, "{ABC}", 0).unwrap();
+        assert_eq!(
+            &key[..16],
+            &[
+                0x28, 0x3f, 0x24, 0x28, 0x25, 0x28, 0x26, 0x28, 0x27, 0x28, 0x3f, 0x26, 0x01, 0x09,
+                0x00, 0x10
+            ]
+        );
+        assert!(key[16..].iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn braced_service_name_uses_measured_russian_weights() {
+        // Same Coverage CFs, independently created under ru_RU on both platforms.
+        let key = config_key(Collation::Russian, "{ABC}", 0).unwrap();
+        assert_eq!(
+            &key[..11],
+            &[
+                0x0a, 0xb7, 0x27, 0x29, 0x2b, 0x0a, 0xb9, 0x01, 0x09, 0x00, 0x10
+            ]
+        );
+        assert!(key[11..].iter().all(|byte| *byte == 0));
     }
 
     #[test]
@@ -546,7 +807,7 @@ mod tests {
     fn unverified_names_are_refused() {
         assert!(config_key(Collation::Posix, "с кириллицей", 0).is_err());
         assert!(config_key(Collation::Posix, "with space", 0).is_err());
-        assert!(config_key(Collation::Posix, &"x".repeat(44), 0).is_err());
+        assert!(config_key(Collation::Posix, &"x".repeat(129), 0).is_err());
         assert!(config_key(Collation::Posix, "", 0).is_err());
     }
 

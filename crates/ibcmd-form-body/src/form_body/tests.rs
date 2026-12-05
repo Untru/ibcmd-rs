@@ -16,6 +16,38 @@ use ibcmd_core::value::CanonicalText;
 use super::*;
 
 #[test]
+fn sparse_root_absent_command_bar_exports_native_empty_bar() {
+    let source = ibcmd_form_native::format_sparse_empty_form_body("{0}").unwrap();
+    let body = crate::blob::parse_form_body_plain(&source).unwrap();
+    let mut fields = split_1c_braced_fields(&body.layout, 0).unwrap();
+    let extract = |fields: &[&str]| {
+        extract_form_auto_command_bar(
+            fields,
+            &[],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &FormOwnerScopedBindingIndexes::default(),
+        )
+    };
+    let bar =
+        extract(&fields).expect("a native sparse root exports its implicit empty command bar");
+    assert_eq!(bar.id, "-1");
+    assert_eq!(bar.name, "");
+    assert!(bar.child_items.is_empty());
+    let prefix = crate::strict::root_prefix_schema(&fields).unwrap();
+    // A claim that the bar exists, with no corresponding record, is not the
+    // measured implicit-bar state.
+    fields[prefix.command_bars().start - 1] = "1";
+    assert!(extract(&fields).is_none());
+}
+
+#[test]
 fn review_profile_omission_preserves_table_command_ownership() {
     let bindings = BTreeMap::new();
     for (command, uuid) in [
@@ -9432,6 +9464,21 @@ fn extracts_primary_and_later_form_command_actions() {
     .expect("primary and later action bindings");
     assert_eq!(command.action, "RunHandler");
     assert_eq!(command.extra_actions, ["AfterHandler"]);
+}
+
+#[test]
+fn native_modern_form_command_validates_appended_roles_and_keeps_current_row_use() {
+    let raw = r#"{11,{1,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Probe",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"Probe",3,0,0,{0,0},1,0,1,0,0,2,1,2}"#;
+    let command = parse_form_command(raw, &BTreeMap::new())
+        .expect("native modern command has two appended roles");
+    assert_eq!(command.action, "Probe");
+    assert!(command.current_row_use.is_none());
+    for invalid in [
+        raw.replace(",2,1,2}", ",2,9,2}"),
+        raw.replace(",2,1,2}", ",2,1,2,0}"),
+    ] {
+        assert!(parse_form_command(&invalid, &BTreeMap::new()).is_none());
+    }
 }
 
 #[test]

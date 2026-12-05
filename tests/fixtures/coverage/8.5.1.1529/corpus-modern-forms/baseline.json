@@ -3,12 +3,14 @@
     "CovModernBrokenTilt",
     "CovModernCollapseUse",
     "CovModernFormTemplate",
+    "CovModernLabelDecorationFont",
+    "CovModernLabelFieldFont",
     "CovModernModeTaxi",
     "CovModernModeVersion85",
     "CovModernParentButton",
+    "CovModernPictureChar",
     "CovModernReducedText",
     "CovModernSheetFormattedString",
-    "configuration",
-    "CovModernPictureChar"
+    "configuration"
   ]
 }

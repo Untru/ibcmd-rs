@@ -1214,12 +1214,22 @@ pub fn pack_form_body_blob_from_form_xml_through(
         if properties.commands_present {
             let container = FormBodyContainer::parse(&plain)?;
             if let Some(commands_range) = container.trailing_ranges.get(2).cloned() {
+                let layout = &plain[container.layout_range.clone()];
+                let modern = scan_braced_fields(layout, 0)?.first().is_some_and(|range| {
+                    layout[range.clone()].trim()
+                        == ibcmd_form_body::layout_8_5_1::FORM_ROOT_REVISION_8_5_1
+                });
                 let mut commands = plain[commands_range.clone()].trim().to_string();
                 patch_form_body_commands(
                     &mut commands,
                     &properties.commands,
                     &form_command_uuids,
-                    source,
+                    FormCommandAppendContext {
+                        source,
+                        items_root: form_item_assets_root,
+                        items: &properties.child_items,
+                        modern,
+                    },
                 )
                 .context("failed to patch Form body commands")?;
                 plain.replace_range(commands_range, &commands);
@@ -3072,9 +3082,12 @@ fn format_native_table_record(
 /// alone disagrees with the main attribute in 26 of 207 forms, so it cannot
 /// be derived.
 ///
-/// Keys 25 and 26 are constants that only 829 of 2 207 object forms carry,
-/// and no property says which. They are omitted, which is what the majority
-/// of the corpus does and what the export reads back either way.
+/// The optional object-action entries have their own counted layout.
+/// On the two exact native XML-import profiles a declared CatalogObject
+/// main attribute alone does not instantiate the entries; an event link
+/// or a control's explicit command link does. The separate direct root
+/// AutoFillCheck flag is unchanged. Other object classes retain their
+/// existing serialization until their own compact controls prove a rule.
 fn native_root_property_bag(
     properties: &FormXmlBodyProperties,
     items: &BTreeMap<String, NativeItemTarget>,
@@ -3107,6 +3120,9 @@ fn native_root_property_bag(
         }
     };
     let mut bag: Vec<(&'static str, String)> = Vec::new();
+    // The declared class is distinct from an inherited/catalog class inferred
+    // from source properties; action defaults depend on that distinction.
+    let declared_main_attribute_class = main_attribute_class;
     match effective_form_attribute_class(properties, main_attribute_class) {
         "cfg:DynamicList" => {
             bag.push((
@@ -3158,9 +3174,17 @@ fn native_root_property_bag(
                     format!("{{\"#\",59ef2b80-c86b-11d5-a3c1-0050bae0a776,{code}}}"),
                 ));
             }
-            bag.push(("24", "{\"B\",0}".to_string()));
-            bag.push(("25", "{\"U\"}".to_string()));
-            bag.push(("26", "{\"B\",1}".to_string()));
+            let action_defaults =
+                ibcmd_form_schema::FormRootObjectActionDefaults::for_catalog_family(
+                    declared_main_attribute_class,
+                    form_has_explicit_action_link(properties),
+                );
+            bag.extend(
+                action_defaults
+                    .entries()
+                    .iter()
+                    .map(|&(key, value)| (key, value.to_owned())),
+            );
         }
         "cfg:TaskObject"
         | "cfg:ExchangePlanObject"
@@ -3308,6 +3332,26 @@ fn native_root_property_bag(
         }
     }
     Ok(bag)
+}
+
+/// Inspect typed links, not the presence of a module or a command
+/// declaration. A link on any nested control is still part of the form.
+fn form_has_explicit_action_link(properties: &FormXmlBodyProperties) -> bool {
+    fn item_has_action_link(item: &FormXmlChildItem) -> bool {
+        !item.events.is_empty()
+            || item.command_name.is_some()
+            || item.child_items.iter().any(item_has_action_link)
+            || item
+                .extended_tooltip_item
+                .as_deref()
+                .is_some_and(item_has_action_link)
+    }
+    !properties.events.is_empty()
+        || properties.child_items.iter().any(item_has_action_link)
+        || properties
+            .auto_command_bar
+            .as_ref()
+            .is_some_and(|bar| bar.child_items.iter().any(item_has_action_link))
 }
 
 /// One of the three `{5,…}` additions a table carries in its tail.
@@ -16562,8 +16606,11 @@ fn form_command_uuids_for_pack(
         collect_form_command_uuids(&plain[commands_range.clone()], &mut uuids)?;
     }
     for command in commands {
-        let deterministic = deterministic_form_local_uuid("command", &command.id, &command.name);
-        uuids.entry(command.name.clone()).or_insert(deterministic);
+        // New commands use the measured common namespace plus their local
+        // numeric id. Retained commands keep the actual stored identity.
+        uuids
+            .entry(command.name.clone())
+            .or_insert_with(|| ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID.to_owned());
     }
     Ok(uuids)
 }
@@ -16585,11 +16632,14 @@ fn deterministic_form_local_uuid(kind: &str, id: &str, name: &str) -> String {
 }
 
 fn collect_form_command_uuids(text: &str, uuids: &mut BTreeMap<String, String>) -> Result<()> {
+    use ibcmd_form_schema::FormCommandSchema;
     let fields = scan_braced_fields(text, 0)?;
-    if fields.first().map(|range| text[range.clone()].trim()) == Some("11")
-        && let Some(name) = fields
-            .get(2)
-            .and_then(|range| parse_1c_quoted_string(&text[range.clone()]).ok())
+    if matches!(
+        fields.first().map(|range| text[range.clone()].trim()),
+        Some(FormCommandSchema::LEGACY_REVISION | FormCommandSchema::MODERN_REVISION)
+    ) && let Some(name) = fields
+        .get(2)
+        .and_then(|range| parse_1c_quoted_string(&text[range.clone()]).ok())
         && let Some(uuid) = fields
             .get(1)
             .and_then(|range| scan_braced_fields(text, range.start).ok())
@@ -21407,17 +21457,25 @@ fn form_enter_key_behavior_code(value: FormXmlEnterKeyBehavior) -> &'static str 
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct FormCommandAppendContext<'a> {
+    source: Option<&'a dyn MetadataSource>,
+    items_root: Option<&'a Path>,
+    items: &'a [FormXmlChildItem],
+    modern: bool,
+}
+
 fn patch_form_body_commands(
     text: &mut String,
     commands: &[FormXmlCommand],
     command_uuids: &BTreeMap<String, String>,
-    source: Option<&dyn MetadataSource>,
+    context: FormCommandAppendContext<'_>,
 ) -> Result<()> {
     retain_form_body_commands(text, commands)?;
     for command in commands {
-        let patched = patch_form_body_command(text, command, source)?;
+        let patched = patch_form_body_command(text, command, context.source)?;
         if !patched {
-            let _ = append_form_body_command(text, command, command_uuids, source)?;
+            let _ = append_form_body_command(text, command, command_uuids, context)?;
         }
     }
     Ok(())
@@ -23003,10 +23061,11 @@ fn patch_form_body_command_entry(
     if command.primary_action_change_and_validate
         || (command.action.is_some() && stored_call_type == Some(CHANGE_AND_VALIDATE_ACTION_CODE))
     {
-        let supported = Some(fields.len()) == FormCommandSchema::member_count_8_3_27(1)
-            && fields
-                .get(FormCommandSchema::ACTION_BINDING_COUNT_SLOT)
-                .is_some_and(|count| text[count.clone()].trim() == "1")
+        let members = fields
+            .iter()
+            .map(|range| &text[range.clone()])
+            .collect::<Vec<_>>();
+        let supported = FormCommandSchema::exact_member_layout(&members, 1)
             && fields
                 .get(8)
                 .is_some_and(|range| parse_1c_quoted_string(&text[range.clone()]).is_ok())
@@ -23250,7 +23309,7 @@ fn append_form_body_command(
     text: &mut String,
     command: &FormXmlCommand,
     command_uuids: &BTreeMap<String, String>,
-    source: Option<&dyn MetadataSource>,
+    context: FormCommandAppendContext<'_>,
 ) -> Result<bool> {
     let fields = scan_braced_fields(text, 0)?;
     if fields.first().map(|range| text[range.clone()].trim()) != Some("0") {
@@ -23268,7 +23327,7 @@ fn append_form_body_command(
     let Some(uuid) = command_uuids.get(&command.name) else {
         return Ok(false);
     };
-    let entry = format_form_body_new_command(command, uuid, source)?;
+    let entry = format_form_body_new_command(command, uuid, context)?;
     text.replace_range(count_range, &(count + 1).to_string());
     let insert_at = text
         .rfind('}')
@@ -23280,56 +23339,97 @@ fn append_form_body_command(
 fn format_form_body_new_command(
     command: &FormXmlCommand,
     uuid: &str,
-    source: Option<&dyn MetadataSource>,
+    context: FormCommandAppendContext<'_>,
 ) -> Result<String> {
+    use ibcmd_form_native as native;
+    use ibcmd_form_schema::FormCommandSchema;
     if !command.extra_actions.is_empty() {
         anyhow::bail!(
             "the form template patcher cannot add multiple actions for command {}",
             command.name
         );
     }
-    let action = command.action.as_deref().unwrap_or("");
-    let primary_action_call_type = if command.primary_action_change_and_validate {
-        if action.is_empty() {
-            anyhow::bail!(
-                "ChangeAndValidate action of {} has no handler",
-                command.name
-            );
-        }
-        ibcmd_form_native::CHANGE_AND_VALIDATE_ACTION_CODE
-    } else {
-        "0"
-    };
-    let current_row_use = if command.current_row_use == Some(FormXmlCommandCurrentRowUse::DontUse) {
-        "1"
-    } else {
-        "2"
-    };
-    let modifies_saved_data = if command.modifies_saved_data == Some(true) {
-        "1"
-    } else {
-        "0"
-    };
+    anyhow::ensure!(
+        parse_non_zero_uuid(uuid).is_some(),
+        "invalid appended Form command identity"
+    );
     let functional_options = if command.functional_options.is_empty() {
         "{0,0}".to_string()
-    } else if let Some(source) = source {
+    } else if let Some(source) = context.source {
         format_form_reference_list(source, &command.functional_options)?
     } else {
-        "{0,0}".to_string()
+        anyhow::bail!("a command names functional options without a configuration resolver")
     };
-
-    Ok(format!(
-        "{{11,{{{},{}}},{},{},{},0,0,{{4,0,{{0}},\"\",-1,-1,1,0,\"\"}},{},3,{},0,{},1,0,1,{primary_action_call_type},0,{}}}",
-        command.id,
-        uuid,
-        format_1c_string(&command.name),
-        format_1c_synonyms(&command.title),
-        format_1c_synonyms(&command.tooltip),
-        format_1c_string(action),
-        modifies_saved_data,
-        functional_options,
-        current_row_use
-    ))
+    let title = format_form_title_value(&command.title);
+    let tooltip = format_form_title_value(&command.tooltip);
+    let rights = match command.use_rights.as_ref() {
+        Some(rights) => native_rights(rights, "Form command Use rights", context.source)?,
+        None => native::NativeFormCommand::default().use_always.to_owned(),
+    };
+    let shortcut = match command.shortcut.as_deref() {
+        Some(text) => {
+            native::format_native_shortcut(text).context("unmeasured Form command shortcut")?
+        }
+        None => native::NativeFormCommand::default()
+            .picture_index
+            .to_owned(),
+    };
+    let picture = native_picture_of(
+        "Command",
+        &command.name,
+        command.picture.as_ref(),
+        command.picture_present,
+        context.source,
+        context.items_root,
+    )?;
+    let associated = match command.associated_table_element_id.as_deref() {
+        Some(name) => form_xml_child_item_ids_by_name(context.items)
+            .get(name)
+            .cloned()
+            .or_else(|| {
+                name.split_once(':')
+                    .filter(|(id, class)| {
+                        *class == native::FORM_ITEM_NAMESPACE_UUID && id.parse::<u64>().is_ok()
+                    })
+                    .map(|(id, _)| id.to_owned())
+            })
+            .context("appended Form command has an unbound associated item")?,
+        None => "0".to_owned(),
+    };
+    let mut record = native::format_form_command(&native::NativeFormCommand {
+        id: &command.id,
+        name: &command.name,
+        title: &title,
+        tooltip: &tooltip,
+        action: command.action.as_deref().unwrap_or(""),
+        primary_action_change_and_validate: command.primary_action_change_and_validate,
+        extra_actions: &command.extra_actions,
+        representation: command.representation.as_deref(),
+        picture: &picture,
+        functional_options: &functional_options,
+        modifies_saved_data: command.modifies_saved_data.unwrap_or(false),
+        current_row_use: command.current_row_use.map(|value| match value {
+            FormXmlCommandCurrentRowUse::DontUse => "DontUse",
+            FormXmlCommandCurrentRowUse::Use => "Use",
+        }),
+        use_always: &rights,
+        picture_index: &shortcut,
+        fourteenth: &associated,
+    })
+    .context("cannot produce a measured appended Form command")?;
+    record = record.replacen(native::FORM_COMMAND_NAMESPACE_UUID, uuid, 1);
+    if context.modern {
+        // The dedicated 2.21 writer owns modern source properties. A
+        // compatibility template appends the default modern tail to the
+        // complete legacy record, never a truncated revision-11 record.
+        let prefix = format!("{{{},", FormCommandSchema::LEGACY_REVISION);
+        let content = record
+            .strip_prefix(&prefix)
+            .and_then(|body| body.strip_suffix('}'))
+            .context("not a measured legacy command record")?;
+        record = format!("{{{},{content},0,0}}", FormCommandSchema::MODERN_REVISION);
+    }
+    Ok(record)
 }
 
 /// The template compiler's own code for a command's `<CurrentRowUse>`, which
@@ -24216,6 +24316,44 @@ pub fn compile_native_form_body_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    // The native platform has a legitimate body with no root command bar at
+    // all; the complete measured empty XML spellings use this path. The
+    // native export's unnamed default bar is not a stored physical record.
+    // A source module or item assets are not part of that measured cohort.
+    if module_text.is_none()
+        && items_root.is_none_or(|root| !root.exists())
+        && let Some(sparse) = ibcmd_xml::source_defaults::sparse_empty_form(form_xml)
+    {
+        validate_form_xml_document(form_xml)?;
+        let layout = match sparse.edition {
+            ibcmd_xml::source_defaults::SparseFormEdition::V2_20 => {
+                ibcmd_form_body::FormLayout::V8_3
+            }
+            ibcmd_xml::source_defaults::SparseFormEdition::V2_21
+                if XML_2_21_TREE_IN_LAYOUT_8_3.load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                ibcmd_form_body::FormLayout::V8_3
+            }
+            ibcmd_xml::source_defaults::SparseFormEdition::V2_21 => {
+                ibcmd_form_body::FormLayout::V8_5_1
+            }
+        };
+        let payload = NATIVE_EMPTY_SETTINGS
+            .strip_prefix("{#base64:")
+            .and_then(|value| value.strip_suffix('}'))
+            .context("invalid built-in empty settings")?;
+        let mut settings = String::from("{#base64:");
+        for chunk in payload.as_bytes().chunks(64) {
+            settings.push_str(std::str::from_utf8(chunk).context("empty settings are not ASCII")?);
+            if chunk.len() == 64 {
+                settings.push_str("\r\r\n");
+            }
+        }
+        settings.push('}');
+        let body = ibcmd_form_native::format_sparse_empty_form_body(&settings)
+            .context("native sparse form defaults are not representable")?;
+        return crate::form::load_8_5_1::render_sparse_empty_form_body(&body, layout);
+    }
     // BaseForm is a separate inherited document, never ordinary root items.
     // Keep the usual no-BaseForm path unchanged and decide with the XML parser
     // after this cheap token prefilter (comments cannot activate the adapter).
@@ -24328,6 +24466,260 @@ pub fn form_body_base_free_blockers_with_resolver(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn catalog_root_bag_preserves_native_action_link_presence() -> anyhow::Result<()> {
+        // Generated compact controls imported by 8.3.27.2214 and 8.5.1.1529:
+        // a declared CatalogObject main attribute alone does not instantiate
+        // the three extra object-action property entries.
+        let cases = [
+            ("", false),
+            ("<Events/>", false),
+            ("<AutoFillCheck>false</AutoFillCheck>", false),
+            (
+                "<ChildItems><Button name=\"Probe\" id=\"1\"/></ChildItems>",
+                false,
+            ),
+            (
+                "<Commands><Command name=\"Probe\" id=\"1\"><Action>Handler</Action></Command></Commands>",
+                false,
+            ),
+            (
+                "<Events><Event name=\"OnOpen\">Handler</Event></Events>",
+                true,
+            ),
+            (
+                "<ChildItems><Button name=\"Probe\" id=\"1\"><CommandName>0</CommandName></Button></ChildItems>",
+                true,
+            ),
+            (
+                "<ChildItems><UsualGroup name=\"Group\" id=\"1\"><ChildItems><Button name=\"Probe\" id=\"2\"><CommandName>0</CommandName></Button></ChildItems></UsualGroup></ChildItems>",
+                true,
+            ),
+            (
+                "<ChildItems><UsualGroup name=\"Group\" id=\"1\"><ChildItems><Button name=\"Probe\" id=\"2\"/></ChildItems></UsualGroup></ChildItems>",
+                false,
+            ),
+            (
+                "<ChildItems><InputField name=\"Probe\" id=\"1\"><Events><Event name=\"OnChange\">Handler</Event></Events></InputField></ChildItems>",
+                true,
+            ),
+        ];
+        for edition in ["2.20", "2.21"] {
+            for (content, expected_actions) in cases {
+                let xml = format!(
+                    "<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:cfg=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" version=\"{edition}\"><UseForFoldersAndItems>Items</UseForFoldersAndItems>{content}<Attributes><Attribute name=\"Object\" id=\"99\"><Type><v8:Type>cfg:CatalogObject.Probe</v8:Type></Type><MainAttribute>true</MainAttribute></Attribute></Attributes></Form>"
+                );
+                let p = super::parse_form_xml_body_properties(xml.as_bytes())?;
+                let class = super::form_main_attribute_class(&p);
+                assert_eq!(class, "cfg:CatalogObject");
+                let bag = super::native_root_property_bag(&p, &Default::default(), &class)?;
+                let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+                assert_eq!(
+                    keys,
+                    if expected_actions {
+                        vec!["0", "24", "25", "26"]
+                    } else {
+                        vec!["0"]
+                    },
+                    "{edition}: {content}"
+                );
+                if expected_actions {
+                    assert_eq!(bag[1].1, "{\"B\",0}");
+                    assert_eq!(bag[2].1, "{\"U\"}");
+                    assert_eq!(bag[3].1, "{\"B\",1}");
+                }
+            }
+        }
+        // Preserve the separate adopted/undeclared main-attribute and chart
+        // paths until their own native controls establish the corresponding rule.
+        let p = super::FormXmlBodyProperties {
+            use_for_folders_and_items: Some(super::FormXmlUseForFoldersAndItems::Items),
+            ..Default::default()
+        };
+        for class in ["", "cfg:ChartOfCharacteristicTypesObject"] {
+            assert_eq!(
+                super::native_root_property_bag(&p, &Default::default(), class)?.len(),
+                4,
+                "unmeasured class {class}"
+            );
+        }
+        assert!(
+            super::native_root_property_bag(
+                &super::FormXmlBodyProperties::default(),
+                &Default::default(),
+                "cfg:CatalogObject"
+            )?
+            .is_empty(),
+            "absence of the folders/items property does not invent a key"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_native_empty_form_rebuild_matches_oracle() -> anyhow::Result<()> {
+        // Three independent owners had the same complete inflated native
+        // body on each exact build. Both the authored compact root and the
+        // native exporter spelling must reconstruct those bytes.
+        for (edition, digest) in [
+            (
+                "2.20",
+                "16c2cf8e36723eb661dbf402a170f4d7f1c569b1595a53667b542350e2e1e1fd",
+            ),
+            (
+                "2.21",
+                "e91a966a2ef7e0cf026a089373b1a23b51493bda98b1efb5231ef0da3e3b199f",
+            ),
+        ] {
+            for body in [
+                "/>",
+                "><Attributes/></Form>",
+                "><AutoCommandBar name=\"\" id=\"-1\"/><Attributes/></Form>",
+            ] {
+                let xml = format!(
+                    "<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"{edition}\"{body}"
+                );
+                let stored =
+                    super::compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+                let plain = format!("\u{feff}{stored}");
+                assert_eq!(
+                    super::hex_sha256(plain.as_bytes()).to_ascii_lowercase(),
+                    digest,
+                    "{edition} {body}"
+                );
+                let parsed = ibcmd_form_body::parse_form_body_plain(&stored)?;
+                let parsed = if ibcmd_form_body::layout_8_5_1::is_form_body_8_5_1(&parsed) {
+                    ibcmd_form_body::layout_8_5_1::down_convert_form_body_8_5_1(&parsed)?.0
+                } else {
+                    parsed
+                };
+                let exported = ibcmd_form_body::form_body::extract_form_body_xml_from_body_timed(
+                    &parsed,
+                    &ibcmd_form_body::form_body::FormParseContext::new(
+                        &std::collections::BTreeMap::new(),
+                        &std::collections::BTreeSet::new(),
+                        &ibcmd_form_body::DcsTypeIndex::new(),
+                        &std::collections::BTreeMap::new(),
+                        &std::sync::Arc::new(std::collections::BTreeMap::new()),
+                        &std::collections::BTreeMap::new(),
+                        &std::sync::Arc::new(std::collections::BTreeMap::new()),
+                        None,
+                        None,
+                    ),
+                    None,
+                )
+                .expect("sparse native body did not export");
+                assert!(
+                    exported.contains("\t<AutoCommandBar name=\"\" id=\"-1\"/>\r\n\t<Attributes/>"),
+                    "{edition} {body}: {exported}"
+                );
+                let packed =
+                    super::pack_native_form_body_blob_through(xml.as_bytes(), None, None, None)?;
+                assert_eq!(packed.plain_bytes, plain.len());
+            }
+        }
+        let empty = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"/>"#;
+        // A real module cannot be discarded by the sparse writer.
+        assert!(
+            super::compile_native_form_body_through(
+                empty,
+                Some(b"Procedure Test()\r\nEndProcedure"),
+                None,
+                None
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn appended_base_free_command_matches_the_declared_legacy_record() -> anyhow::Result<()> {
+        use ibcmd_form_schema::FormCommandSchema;
+        let xml = br#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20"><Commands><Command name="Do" id="1"/></Commands><ChildItems><Button name="Run" id="2"><CommandName>Form.Command.Do</CommandName></Button></ChildItems></Form>"#;
+        let packed = super::pack_form_body_blob_from_form_xml_base_free_through(xml, None, None)?;
+        let body = super::parse_form_body_blob(&packed.blob)?;
+        let section = &body.trailing[2];
+        let fields = super::scan_braced_fields(section, 0)?;
+        assert_eq!(fields.len(), 3);
+        let record = &section[fields[2].clone()];
+        let split = |record: &str| -> anyhow::Result<Vec<std::ops::Range<usize>>> {
+            super::scan_braced_fields(record, 0)
+        };
+        let ranges = split(record)?;
+        let members = ranges
+            .iter()
+            .map(|range| &record[range.clone()])
+            .collect::<Vec<_>>();
+        let picture = members[7];
+        let picture_ranges = split(picture)?;
+        let picture_members = picture_ranges
+            .iter()
+            .map(|range| &picture[range.clone()])
+            .collect::<Vec<_>>();
+        let reference = picture_members[2];
+        let reference_ranges = split(reference)?;
+        let reference_members = reference_ranges
+            .iter()
+            .map(|range| &reference[range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            members[0], "9",
+            "legacy root must not carry a modern command revision: {record}"
+        );
+        assert!(
+            FormCommandSchema::from_raw_layout(&members, &picture_members, &reference_members)
+                .is_some(),
+            "invalid declared command record: {record}"
+        );
+        let mut identities = std::collections::BTreeMap::new();
+        super::collect_form_command_uuids(section, &mut identities)?;
+        assert!(
+            identities.contains_key("Do"),
+            "the template patcher must bind the retained legacy identity"
+        );
+        assert_eq!(
+            identities["Do"],
+            ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID
+        );
+        let properties = super::parse_form_xml_body_properties(xml)?;
+        let modern = super::format_form_body_new_command(
+            &properties.commands[0],
+            ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID,
+            super::FormCommandAppendContext {
+                modern: true,
+                ..Default::default()
+            },
+        )?;
+        let modern_ranges = split(&modern)?;
+        let modern_members = modern_ranges
+            .iter()
+            .map(|range| &modern[range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(modern_members[0], FormCommandSchema::MODERN_REVISION);
+        assert_eq!(modern_members.len(), members.len() + 2);
+        assert_eq!(&modern_members[modern_members.len() - 2..], &["0", "0"]);
+        let modern_picture = modern_members[7];
+        let modern_picture_ranges = split(modern_picture)?;
+        let modern_picture_members = modern_picture_ranges
+            .iter()
+            .map(|range| &modern_picture[range.clone()])
+            .collect::<Vec<_>>();
+        let modern_reference = modern_picture_members[2];
+        let modern_reference_ranges = split(modern_reference)?;
+        let modern_reference_members = modern_reference_ranges
+            .iter()
+            .map(|range| &modern_reference[range.clone()])
+            .collect::<Vec<_>>();
+        assert!(
+            FormCommandSchema::from_raw_layout(
+                &modern_members,
+                &modern_picture_members,
+                &modern_reference_members
+            )
+            .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn patches_retained_primary_action_when_leaving_change_and_validate() -> anyhow::Result<()> {
         let command = |action: &str| -> anyhow::Result<super::FormXmlCommand> {
             let xml = format!(
@@ -24340,15 +24732,20 @@ mod tests {
         let initial = command(r#"<Action callType="ChangeAndValidate">Old</Action>"#)?;
         let updated = command(r#"<Action>New</Action>"#)?;
         let uuid = "41234209-f1b3-476c-a690-06a805ec3e25";
-        let mut entry = super::format_form_body_new_command(&initial, uuid, None)?;
-
-        assert!(super::patch_form_body_command_entry(
-            &mut entry, &updated, None
-        )?);
-        assert_eq!(
-            entry,
-            super::format_form_body_new_command(&updated, uuid, None)?
-        );
+        for modern in [false, true] {
+            let context = super::FormCommandAppendContext {
+                modern,
+                ..Default::default()
+            };
+            let mut entry = super::format_form_body_new_command(&initial, uuid, context)?;
+            assert!(super::patch_form_body_command_entry(
+                &mut entry, &updated, None
+            )?);
+            assert_eq!(
+                entry,
+                super::format_form_body_new_command(&updated, uuid, context)?
+            );
+        }
         Ok(())
     }
 
@@ -24384,7 +24781,7 @@ mod tests {
                 super::format_form_body_new_command(
                     command,
                     "409b9a53-7f7e-4178-86c1-33176c7c7a7a",
-                    None
+                    super::FormCommandAppendContext::default()
                 )
                 .is_err()
             );
@@ -24406,7 +24803,7 @@ mod tests {
             super::format_form_body_new_command(
                 command,
                 "409b9a53-7f7e-4178-86c1-33176c7c7a7a",
-                None
+                super::FormCommandAppendContext::default()
             )
             .is_err()
         );

@@ -32,7 +32,9 @@ use super::xml_2_21_writer::{
 };
 use ibcmd_form_body::FormLayout;
 use ibcmd_form_body::layout_8_5_1::{Node, is_height_only_auto_font_tuple};
-use ibcmd_form_schema::FormTableHierarchyPanelLocationSchema;
+use ibcmd_form_schema::{
+    FormTableHierarchyPanelLocationSchema, MODERN_FORM_SCALARS, ModernScalarMember,
+};
 use ibcmd_metadata_source::MetadataSource;
 
 const FORM_ITEM_CLASS_UUID: &str = "02023637-7868-4a5f-8576-835a76e0c9ba";
@@ -562,6 +564,22 @@ fn load_item(
     items_root: Option<&Path>,
     layout: FormLayout,
 ) -> Result<()> {
+    if layout == FormLayout::V8_5_1 {
+        for rule in MODERN_FORM_SCALARS
+            .iter()
+            .filter(|rule| rule.tags.contains(&tag))
+        {
+            let value = take(edits, element, rule.element)?;
+            let code = code_of(rule.values, value.as_deref(), rule.element)?;
+            let (members, slot) = match rule.source {
+                ModernScalarMember::ItemTail(_, slot) => (&mut item.tail, slot),
+                ModernScalarMember::BagTail(_, slot) => (&mut item.bag_tail, slot),
+                ModernScalarMember::Record(_, slot) => (&mut item.record, slot),
+                ModernScalarMember::Bag(_, slot) => (&mut item.bag, slot),
+            };
+            members.insert(slot, code);
+        }
+    }
     if FIELD_TAGS.contains(&tag) {
         load_field(edits, element, tag, name, item, source, items_root)?;
     }
@@ -1717,6 +1735,27 @@ pub fn up_convert_form_body_8_5_1(body: &str, facts: &FormLoadFactsV8_5_1) -> Re
     Ok(out)
 }
 
+/// Native sparse empty-form bodies use the identical tuple layout machinery
+/// and the measured default 8.5 root group facts. Only their 8.3 empty payload
+/// has already been formatted with the measured Base64 wrapping.
+pub(crate) fn render_sparse_empty_form_body(body: &str, layout: FormLayout) -> Result<String> {
+    match layout {
+        FormLayout::V8_3 => {
+            let parsed = parse_raw(body)?;
+            let mut out = String::with_capacity(body.len() + 128);
+            emit_1c(&parsed, &mut out);
+            Ok(out)
+        }
+        FormLayout::V8_5_1 => up_convert_form_body_8_5_1(
+            body,
+            &FormLoadFactsV8_5_1 {
+                root_group_horizontal: true,
+                ..Default::default()
+            },
+        ),
+    }
+}
+
 /// Spells the leaves of a form body the way 8.5 stores them (all 1 120 BSP
 /// 8.5.1.1150 bodies; the 8.3.27 writer spells them the 8.3.27 way):
 ///
@@ -2239,6 +2278,38 @@ pub fn compile_xml_2_21_form_body_in_layout_8_3(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modern_scalar_members_are_retained_and_unknown_values_refuse() {
+        for rule in MODERN_FORM_SCALARS {
+            for tag in rule.tags {
+                for (code, value) in rule.values {
+                    let body = value
+                        .map(|value| format!("\t\t\t<{0}>{value}</{0}>\r\n", rule.element))
+                        .unwrap_or_default();
+                    let xml = format!(
+                        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Form xmlns=\"http://v8.1c.ru/8.3/xcf/logform\" version=\"2.21\">\r\n\t<ChildItems>\r\n\t\t<{tag} name=\"Probe\" id=\"1\">\r\n{body}\t\t</{tag}>\r\n\t</ChildItems>\r\n</Form>"
+                    );
+                    let (projected, facts) = down_convert_xml_2_21_form(&xml, None, None).unwrap();
+                    let item = &facts.items["1"];
+                    let (members, slot) = match rule.source {
+                        ModernScalarMember::ItemTail(_, slot) => (&item.tail, slot),
+                        ModernScalarMember::BagTail(_, slot) => (&item.bag_tail, slot),
+                        ModernScalarMember::Record(_, slot) => (&item.record, slot),
+                        ModernScalarMember::Bag(_, slot) => (&item.bag, slot),
+                    };
+                    assert_eq!(
+                        members.get(&slot).map(String::as_str),
+                        Some(*code),
+                        "{tag} {} {value:?}",
+                        rule.element
+                    );
+                    assert!(!projected.contains(&format!("<{}>", rule.element)));
+                }
+            }
+            assert!(code_of(rule.values, Some("Unknown"), rule.element).is_err());
+        }
+    }
 
     #[test]
     fn page_preserves_horizontal_defaults_and_explicit_hidden_title() {

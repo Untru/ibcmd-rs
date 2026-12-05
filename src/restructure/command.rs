@@ -352,6 +352,7 @@ fn plan_options(args: &MssqlRestructureArgs) -> PlanOptions {
         } else {
             Method::Rebuild
         },
+        ..PlanOptions::default()
     }
 }
 

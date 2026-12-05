@@ -1,5 +1,7 @@
 //! Base-free, profile-gated codec for `Role/Ext/Rights.xml` native bodies.
 
+pub mod initial;
+
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};

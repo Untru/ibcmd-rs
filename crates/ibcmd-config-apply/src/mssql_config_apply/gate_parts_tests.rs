@@ -94,6 +94,16 @@ fn check(
     active: &[RowMeta],
     kinds: &[(&str, &'static str)],
 ) -> GateVerdict {
+    check_with_role_proof(client, staged, active, kinds, &HashSet::new())
+}
+
+fn check_with_role_proof(
+    client: &Canned,
+    staged: &[RowMeta],
+    active: &[RowMeta],
+    kinds: &[(&str, &'static str)],
+    rights: &HashSet<String>,
+) -> GateVerdict {
     let active: HashMap<(String, i32), RowMeta> =
         active.iter().map(|row| (row.key(), row.clone())).collect();
     let accepted_new_rows = HashSet::new();
@@ -111,11 +121,71 @@ fn check(
             active: &active,
             accepted_new_rows: &accepted_new_rows,
             accepted_owner_descriptors: &accepted_owner_descriptors,
+            accepted_palette_version: false,
+            accepted_optional_leaf_bodies: rights,
+            accepted_default_role_root: None,
+            accepted_registry_reasons: None,
             new_object_kinds: &new_object_kinds,
             consumed_rows: &consumed_rows,
             removed_rows: &consumed_rows,
         })
         .unwrap()
+}
+
+#[test]
+fn a_multipart_role_body_requires_its_exact_complete_projection() {
+    let name = format!("{CATALOG}.{}", Role::BODY_SUFFIX);
+    let active = [meta(&name, 0, "old"), meta(&name, 1, "old-tail")];
+    let staged = [meta(&name, 0, "old"), meta(&name, 1, "new-tail")];
+    let client = Canned::default();
+    let kinds = [(CATALOG, Role::KIND)];
+    assert!(check(&client, &staged, &active, &kinds).restructuring_required);
+    assert!(
+        check_with_role_proof(
+            &client,
+            &staged,
+            &active,
+            &kinds,
+            &HashSet::from([format!("{TEMPLATE}.{}", Role::BODY_SUFFIX)])
+        )
+        .restructuring_required
+    );
+    let proof = HashSet::from([name]);
+    let verdict = check_with_role_proof(&client, &staged, &active, &kinds, &proof);
+    assert!(!verdict.restructuring_required);
+    assert_eq!(verdict.stats.bodies_by_role.get("Rights"), Some(&1));
+    assert!(
+        check_with_role_proof(&client, &staged, &active, &[(CATALOG, "StyleItem")], &proof)
+            .restructuring_required
+    );
+}
+
+#[test]
+fn a_multipart_style_body_requires_its_exact_complete_projection() {
+    let name = format!("{CATALOG}.{}", Style::SUFFIX);
+    let active = [meta(&name, 0, "old"), meta(&name, 1, "old-tail")];
+    let staged = [meta(&name, 0, "old"), meta(&name, 1, "new-tail")];
+    let client = Canned::default();
+    let kinds = [(CATALOG, Style::KIND)];
+    assert!(check(&client, &staged, &active, &kinds).restructuring_required);
+    assert!(
+        check_with_role_proof(
+            &client,
+            &staged,
+            &active,
+            &kinds,
+            &HashSet::from([format!("{TEMPLATE}.{}", Style::SUFFIX)])
+        )
+        .restructuring_required
+    );
+    let proof = HashSet::from([name]);
+    let verdict = check_with_role_proof(&client, &staged, &active, &kinds, &proof);
+    assert!(!verdict.restructuring_required);
+    assert_eq!(verdict.stats.bodies_by_role.get("Style"), Some(&1));
+    assert!(
+        check_with_role_proof(&client, &staged, &active, &[(CATALOG, "StyleItem")], &proof)
+            .restructuring_required
+    );
 }
 
 fn blocker_reasons(verdict: &GateVerdict) -> Vec<String> {
@@ -314,6 +384,10 @@ fn a_consumed_row_is_not_judged_and_an_unconsumed_one_is_refused() {
                 active: &active,
                 accepted_new_rows: &accepted,
                 accepted_owner_descriptors: &accepted,
+                accepted_palette_version: false,
+                accepted_optional_leaf_bodies: &HashSet::new(),
+                accepted_default_role_root: None,
+                accepted_registry_reasons: None,
                 new_object_kinds: &kinds,
                 consumed_rows: consumed,
                 removed_rows: &accepted,
@@ -403,6 +477,10 @@ fn ask(gate: &dyn StructuralGate) -> GateVerdict {
         active: &HashMap::new(),
         accepted_new_rows: &none,
         accepted_owner_descriptors: &none,
+        accepted_palette_version: false,
+        accepted_optional_leaf_bodies: &HashSet::new(),
+        accepted_default_role_root: None,
+        accepted_registry_reasons: None,
         new_object_kinds: &HashMap::new(),
         consumed_rows: &none,
         removed_rows: &none,

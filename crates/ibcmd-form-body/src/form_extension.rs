@@ -43,58 +43,38 @@ fn parse_event_handler(field: &str) -> Option<String> {
 /// handler (when it has one), then its further handlers.
 pub fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding>> {
     let fields = split_1c_braced_fields(field.trim(), 0)?;
-    let count: usize = fields.first()?.trim().parse().ok()?;
-    if count == 0 || count > fields.len() || fields.len() < 3 + 5 * count {
+    let schema = ibcmd_form_schema::FormEventCollectionSchema::native(&fields, CALL_TYPES.len())?;
+    if schema.bindings().is_empty() {
         return None;
     }
-    let mut first = Vec::with_capacity(count);
-    for index in 0..count {
-        let event = fields.get(1 + 2 * index)?.trim();
-        let handler = parse_event_handler(fields.get(2 + 2 * index)?)?;
-        first.push((event, handler));
-    }
-    let mut at = 1 + 2 * count;
-    if fields.get(at)?.trim() != "1" || fields.get(at + 1)?.trim() != "0" {
-        return None;
-    }
-    at += 2;
     let mut out = Vec::new();
-    for (event, handler) in first {
-        if fields.get(at)?.trim() != event {
-            return None;
-        }
-        let code: u8 = fields.get(at + 1)?.trim().parse().ok()?;
-        let handlers: usize = fields.get(at + 2)?.trim().parse().ok()?;
-        if handlers == 0 || usize::from(code) >= CALL_TYPES.len() {
-            return None;
-        }
-        let change_and_validate = code == CHANGE_AND_VALIDATE;
-        if change_and_validate && (handler.is_empty() || handlers > 2) {
-            return None;
-        }
-        at += 3;
-        if !handler.is_empty() {
-            out.push(FormEventBinding {
-                event: event.to_owned(),
-                handler,
-                code,
-            });
-        }
-        for _ in 1..handlers {
-            let extra = parse_event_handler(fields.get(at)?)?;
-            let code: u8 = fields.get(at + 1)?.trim().parse().ok()?;
-            if code >= CHANGE_AND_VALIDATE || (change_and_validate && code != 1) {
+    let mut change_and_validate = false;
+    let mut has_after = false;
+    for binding in schema.bindings() {
+        let handler = parse_event_handler(fields.get(binding.handler)?)?;
+        let code: u8 = fields.get(binding.code)?.trim().parse().ok()?;
+        if binding.first {
+            change_and_validate = code == CHANGE_AND_VALIDATE;
+            has_after = false;
+            if handler.is_empty() {
+                if change_and_validate {
+                    return None;
+                }
+                continue;
+            }
+        } else {
+            if code >= CHANGE_AND_VALIDATE || (change_and_validate && (code != 1 || has_after)) {
                 return None;
             }
-            at += 2;
-            out.push(FormEventBinding {
-                event: event.to_owned(),
-                handler: extra,
-                code,
-            });
+            has_after = true;
         }
+        out.push(FormEventBinding {
+            event: fields.get(binding.event)?.trim().to_owned(),
+            handler,
+            code,
+        });
     }
-    (at == fields.len()).then_some(out)
+    Some(out)
 }
 
 /// The trailing section of an adopted form that holds its base form record.

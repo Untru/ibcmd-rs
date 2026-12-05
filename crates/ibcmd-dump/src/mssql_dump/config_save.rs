@@ -56,12 +56,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use ibcmd_cf::bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new};
+use ibcmd_cf::bootstrap::{
+    BootstrapCfProfile, BootstrapPublicationCustody,
+    publish_bootstrap_patch_new_guarded_with_policy, publish_bootstrap_patch_new_with_policy,
+};
 use ibcmd_core::artifact::StorageProfileId;
 use ibcmd_core::limits::ResourceLimits;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_core::storage::{
-    MultipartIdentity, StorageKey, StoragePatch, StoragePatchEntry, StoragePatchOutcome,
-    StoragePatchTarget, StorageProvenance,
+    MultipartIdentity, StorageBuildError, StorageKey, StoragePatch, StoragePatchEntry,
+    StoragePatchOutcome, StoragePatchTarget, StorageProvenance,
 };
 use ibcmd_v8::format::Revision;
 use serde::Serialize;
@@ -99,6 +103,8 @@ pub struct ConfigSaveRequest<'a> {
     /// A file infobase (the directory holding 1Cv8.1CD) read instead of a
     /// server (`--db-path`, #352).
     pub file_infobase: Option<&'a Path>,
+    /// PostgreSQL rows read through the existing repeatable-read snapshot.
+    pub postgres: Option<&'a crate::sql::postgres::PgTarget>,
     pub configuration: SavedConfiguration,
     pub output: &'a Path,
     /// Replace an existing file (the drop-in) instead of refusing it.
@@ -176,6 +182,7 @@ pub fn save_config_command(args: &MssqlSaveConfigArgs) -> Result<ConfigSaveRepor
         database: &args.database,
         rows_dir: args.rows_dir.as_deref(),
         file_infobase: None,
+        postgres: None,
         configuration,
         output: &args.output,
         overwrite: args.overwrite,
@@ -184,6 +191,23 @@ pub fn save_config_command(args: &MssqlSaveConfigArgs) -> Result<ConfigSaveRepor
 
 /// Reads the rows the request names and writes them as a `.cf`.
 pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> {
+    save_config_with_policy(request, SourceOperationPolicy::Bounded, &mut || Ok(()))
+}
+
+/// Reads the same protected effective configuration, with an explicit
+/// publication policy. Ordinary infobase saves select Source; research callers
+/// retain the bounded entry point. Neither policy changes the storage view,
+/// unfinished-operation refusal, or exact native Format15 representation.
+pub fn save_config_with_policy(
+    request: &ConfigSaveRequest<'_>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<ConfigSaveReport> {
+    check()?;
+    if request.postgres.is_some() && (request.rows_dir.is_some() || request.file_infobase.is_some())
+    {
+        bail!("PostgreSQL save cannot also select rows-dir or a file infobase");
+    }
     if request.rows_dir.is_none()
         && let Some(source) = request.file_infobase
     {
@@ -191,29 +215,23 @@ pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> 
     }
     // The view this save resolves ends with it (#409 F-2), as an export's.
     let _views = dynamic_generation::StorageViewScope::begin(request.database);
-    let (_offline, stored_names) = match (request.rows_dir, request.file_infobase) {
-        (Some(dir), _) => (Some(offline_rows::activate(dir)?), None),
-        // Keep stored CONFIG names distinct from the main configuration's
-        // completed CONFIGSAVE stage when checking unfinished operations.
-        (None, Some(path)) => {
-            let (rows, names) = match request.configuration {
-                SavedConfiguration::Main => {
-                    let (rows, names) = super::file_infobase::load_with_stored_names(path)?;
-                    (rows, Some(names))
-                }
-                SavedConfiguration::Database => (super::file_infobase::load_stored(path)?, None),
-            };
-            (Some(offline_rows::activate_rows(rows)?), names)
-        }
-        (None, None) => (None, None),
-    };
+    let (_offline, stored_names) = activate_config_source(
+        request.rows_dir,
+        request.file_infobase,
+        request.postgres,
+        request.configuration,
+    )?;
+    check()?;
     let published = published_rows(
         request.sql,
         request.database,
         request.configuration == SavedConfiguration::Main,
         stored_names.as_ref(),
+        check,
     )?;
-    let source = if request.rows_dir.is_some() {
+    let source = if request.postgres.is_some() {
+        "postgres-infobase"
+    } else if request.rows_dir.is_some() {
         "rows-dir"
     } else if request.file_infobase.is_some() {
         "file-infobase"
@@ -229,7 +247,8 @@ pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> 
         multi_part,
         left_out,
     } = published;
-    let written = write_rows_cf(rows, request.output, request.overwrite)?;
+    let written =
+        write_rows_cf_with_policy(rows, request.output, request.overwrite, policy, check)?;
     Ok(ConfigSaveReport {
         output: request.output.to_path_buf(),
         configuration: request.configuration,
@@ -244,6 +263,124 @@ pub fn save_config(request: &ConfigSaveRequest<'_>) -> Result<ConfigSaveReport> 
         storage_word: written.storage_word,
         bytes_written: written.bytes_written,
     })
+}
+
+fn activate_config_source(
+    rows_dir: Option<&Path>,
+    file_infobase: Option<&Path>,
+    postgres: Option<&crate::sql::postgres::PgTarget>,
+    configuration: SavedConfiguration,
+) -> Result<(
+    Option<offline_rows::OfflineRowsGuard>,
+    Option<BTreeSet<String>>,
+)> {
+    if let Some(target) = postgres {
+        let (rows, names) = super::postgres_infobase::load_with_stored_names(
+            target,
+            configuration == SavedConfiguration::Database,
+        )?;
+        return Ok((Some(offline_rows::activate_rows(rows)?), Some(names)));
+    }
+    Ok(match (rows_dir, file_infobase) {
+        (Some(dir), _) => (Some(offline_rows::activate(dir)?), None),
+        // Keep stored CONFIG names distinct from the main configuration's
+        // completed CONFIGSAVE stage when checking unfinished operations.
+        (None, Some(path)) => {
+            let (rows, names) = match configuration {
+                SavedConfiguration::Main => {
+                    let (rows, names) = super::file_infobase::load_with_stored_names(path)?;
+                    (rows, Some(names))
+                }
+                SavedConfiguration::Database => (super::file_infobase::load_stored(path)?, None),
+            };
+            (Some(offline_rows::activate_rows(rows)?), names)
+        }
+        (None, None) => (None, None),
+    })
+}
+
+/// Admit only the main table's ordinary completed preparation for reset.
+/// Unlike publication, reset does not interpret the effect of a deletion
+/// list: it discards that staged data. The versions inventory still proves
+/// that the selected stage belongs to the effective main configuration.
+#[doc(hidden)]
+pub fn validate_reset_inventory(
+    active: &BTreeSet<String>,
+    staged: &BTreeSet<String>,
+    versions: Option<&[u8]>,
+) -> Result<()> {
+    use ibcmd_config_apply::mssql_config_apply::sqlgen::UNFINISHED_NAMES;
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+    let unfinished = |name: &str, saved: bool| {
+        name.to_ascii_lowercase().ends_with(STAGE_NEW_SUFFIX)
+            || UNFINISHED_NAMES.iter().any(|marker| {
+                name.eq_ignore_ascii_case(marker)
+                    && !(saved && marker.eq_ignore_ascii_case(service::DELETED))
+            })
+    };
+    anyhow::ensure!(
+        !active.iter().any(|name| unfinished(name, false)),
+        "Config has an unfinished operation; reset requires repair first"
+    );
+    anyhow::ensure!(
+        !staged.iter().any(|name| unfinished(name, true)),
+        "ConfigSave has an unfinished operation; reset requires repair first"
+    );
+    if staged.is_empty() {
+        return Ok(());
+    }
+    let versions = versions.context("ConfigSave has an incomplete stage without versions")?;
+    parse_versions_plain(&inflate_complete_row(versions)?)?;
+    let combined = active.union(staged).cloned().collect::<BTreeSet<_>>();
+    let unlisted =
+        super::config_dump_info::unlisted_entries(versions, combined.iter().map(String::as_str))?;
+    anyhow::ensure!(
+        unlisted.is_disjoint(staged),
+        "ConfigSave has an incomplete stage with unlisted physical rows"
+    );
+    let effective = combined.difference(&unlisted).cloned().collect();
+    super::config_dump_info::validate_effective_inventory(versions, &effective)
+}
+
+/// Reads the native generation-id of the same effective configuration that
+/// save/export publish; no CF or XML output is created. SQL Server fetches
+/// only the versions payload after resolving the effective inventory.
+pub fn read_generation_id(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    file_infobase: Option<&Path>,
+    postgres: Option<&crate::sql::postgres::PgTarget>,
+) -> Result<String> {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    use ibcmd_restructure::service_cache::configuration_rows as service;
+    let _views = dynamic_generation::StorageViewScope::begin(database);
+    let (_offline, stored_names) =
+        activate_config_source(None, file_infobase, postgres, SavedConfiguration::Main)?;
+    let table = MssqlConfigurationTableRole::Current.sql_name();
+    let headers = effective_headers(sql, database, table, true, stored_names.as_ref())?;
+    if headers.is_empty() {
+        return Ok(super::config_dump_info::config_version(uuid::Uuid::nil()));
+    }
+    let names = headers
+        .iter()
+        .filter(|row| row.file_name.eq_ignore_ascii_case(service::VERSIONS))
+        .map(|row| row.file_name.clone())
+        .collect::<BTreeSet<_>>();
+    anyhow::ensure!(
+        names.len() == 1,
+        "effective configuration has no unique versions row"
+    );
+    let rows = read_rows(sql, database, table, &headers, &names, &mut || Ok(()))?;
+    let payload = rows
+        .values()
+        .next()
+        .context("effective versions payload is absent")?;
+    let inventory = headers.iter().map(|row| row.file_name.clone()).collect();
+    super::config_dump_info::validate_effective_inventory(payload, &inventory)?;
+    let version = parse_versions_plain(&inflate_complete_row(payload)?)?;
+    let generation = uuid::Uuid::parse_str(&version.generation)?;
+    Ok(super::config_dump_info::config_version(generation))
 }
 
 /// Never replace the source database with the saved CF, including through
@@ -280,21 +417,11 @@ fn published_rows(
     database: &str,
     main_configuration: bool,
     stored_names: Option<&BTreeSet<String>>,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<PublishedRows> {
+    check()?;
     let table = MssqlConfigurationTableRole::Current.sql_name();
-    let stored = fetch_row_headers(sql, database, table, &BTreeSet::new())?;
-    match stored_names {
-        Some(names) => refuse_unfinished_operation(names.iter().map(String::as_str))?,
-        None => refuse_unfinished_operation(stored.iter().map(|row| row.file_name.as_str()))?,
-    }
-    let headers = install_storage_overlay(
-        sql,
-        database,
-        table,
-        &BTreeSet::new(),
-        stored,
-        main_configuration,
-    )?;
+    let headers = effective_headers(sql, database, table, main_configuration, stored_names)?;
     let overlay = dynamic_generation::storage_generation_overlay_for(database, table);
     let staged = overlay
         .as_ref()
@@ -308,6 +435,7 @@ fn published_rows(
     let mut multi_part = BTreeSet::new();
     let mut left_out = BTreeSet::new();
     for header in &headers {
+        check()?;
         if header.file_name == DYNAMIC_UPDATE_MARKER_ROW {
             left_out.insert(header.file_name.clone());
             continue;
@@ -317,7 +445,7 @@ fn published_rows(
         }
         names.insert(header.file_name.clone());
     }
-    let rows = read_rows(sql, database, table, &headers, &names)?;
+    let rows = read_rows(sql, database, table, &headers, &names, check)?;
     Ok(PublishedRows {
         rows,
         staged,
@@ -325,6 +453,28 @@ fn published_rows(
         multi_part: multi_part.len(),
         left_out: left_out.into_iter().collect(),
     })
+}
+
+fn effective_headers(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    main_configuration: bool,
+    stored_names: Option<&BTreeSet<String>>,
+) -> Result<Vec<super::ConfigRowHeader>> {
+    let stored = fetch_row_headers(sql, database, table, &BTreeSet::new())?;
+    match stored_names {
+        Some(names) => refuse_unfinished_operation(names.iter().map(String::as_str))?,
+        None => refuse_unfinished_operation(stored.iter().map(|row| row.file_name.as_str()))?,
+    }
+    install_storage_overlay(
+        sql,
+        database,
+        table,
+        &BTreeSet::new(),
+        stored,
+        main_configuration,
+    )
 }
 
 /// A table that holds the rows of an operation the platform did not finish
@@ -359,31 +509,43 @@ fn read_rows(
     table: &str,
     headers: &[super::ConfigRowHeader],
     names: &BTreeSet<String>,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
+    check()?;
     let mut rows = BTreeMap::new();
     for batch in build_dump_file_name_batches(headers, names) {
+        check()?;
         let batch = batch.into_iter().collect::<BTreeSet<_>>();
         for row in fetch_binary_rows(sql, database, table, &batch, true)? {
+            check()?;
             if batch.contains(&row.file_name) {
                 rows.insert(row.file_name, row.binary);
             }
         }
     }
-    let missing = names
-        .iter()
-        .filter(|name| !rows.contains_key(*name))
-        .cloned()
-        .collect::<BTreeSet<_>>();
+    let mut missing = BTreeSet::new();
+    for name in names {
+        check()?;
+        if !rows.contains_key(name) {
+            missing.insert(name.clone());
+        }
+    }
     if !missing.is_empty() {
+        check()?;
         for row in fetch_binary_rows(sql, database, table, &missing, false)? {
+            check()?;
             if missing.contains(&row.file_name) {
                 rows.insert(row.file_name, row.binary);
             }
         }
     }
-    if let Some(name) = names.iter().find(|name| !rows.contains_key(*name)) {
-        bail!("the row {name} of {database}.{table} is listed but could not be read");
+    for name in names {
+        check()?;
+        if !rows.contains_key(name) {
+            bail!("the row {name} of {database}.{table} is listed but could not be read");
+        }
     }
+    check()?;
     Ok(rows)
 }
 
@@ -412,33 +574,130 @@ pub fn write_rows_cf(
     output: &Path,
     overwrite: bool,
 ) -> Result<RowsCf> {
+    write_rows_cf_with_policy(
+        rows,
+        output,
+        overwrite,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Normal database-row save can explicitly select Source accounting. The
+/// caller owns the already resolved configuration rows; neither their size
+/// nor compression ratio changes their meaning. The bounded compatibility
+/// entry point stays bounded, and both routes keep exact format validation.
+#[doc(hidden)]
+pub fn write_rows_cf_with_policy(
+    rows: BTreeMap<String, Vec<u8>>,
+    output: &Path,
+    overwrite: bool,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<RowsCf> {
+    write_rows_container(rows, output, overwrite, false, policy, check, None)
+}
+
+/// Publish a new CFE from an independently verified, complete packed CAS
+/// graph (including its original configinfo). Never replace an existing file.
+#[doc(hidden)]
+pub fn write_rows_cfe_with_policy(
+    rows: BTreeMap<String, Vec<u8>>,
+    output: &Path,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    custody: &mut dyn BootstrapPublicationCustody,
+) -> Result<RowsCf> {
+    write_rows_container(
+        rows,
+        output,
+        false,
+        true,
+        SourceOperationPolicy::Source,
+        check,
+        Some(custody),
+    )
+}
+
+fn write_rows_container(
+    rows: BTreeMap<String, Vec<u8>>,
+    output: &Path,
+    overwrite: bool,
+    extension: bool,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    custody: Option<&mut dyn BootstrapPublicationCustody>,
+) -> Result<RowsCf> {
+    check()?;
     let elements = rows.len();
-    let packed_bytes = rows.values().map(|bytes| bytes.len() as u64).sum::<u64>();
     let storage_word =
         u32::try_from(elements).map_err(|_| anyhow!("{elements} rows do not fit one container"))?;
-    let mut entries = Vec::with_capacity(elements);
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(elements)
+        .map_err(|error| StorageBuildError::AllocationFailed {
+            resource: "CF save patch entries",
+            reason: error.to_string(),
+        })?;
+    let mut packed_bytes = 0_u64;
     for (name, bytes) in rows {
+        check()?;
+        packed_bytes = packed_bytes
+            .checked_add(u64::try_from(bytes.len()).context("CF row length does not fit u64")?)
+            .context("CF packed row lengths do not fit u64")?;
+        let key = StorageKey::new_with_policy(&name, policy, check)
+            .with_context(|| format!("row name {name}"))?;
+        let mut provenance = String::new();
+        let prefix = "config-save:";
+        let provenance_len = prefix
+            .len()
+            .checked_add(name.len())
+            .context("CF row provenance length overflow")?;
+        provenance
+            .try_reserve_exact(provenance_len)
+            .map_err(|error| StorageBuildError::AllocationFailed {
+                resource: "CF save row provenance",
+                reason: error.to_string(),
+            })?;
+        provenance.push_str(prefix);
+        provenance.push_str(&name);
         entries.push(StoragePatchEntry::new(
             StoragePatchTarget::new(
-                StorageKey::new(&name).with_context(|| format!("row name {name}"))?,
+                key,
                 MultipartIdentity::single(),
-                StorageProvenance::new(&format!("config-save:{name}"))?,
+                StorageProvenance::from_owned_with_policy(provenance, policy, check)?,
             ),
-            StoragePatchOutcome::compiled(bytes).with_context(|| format!("row {name}"))?,
+            StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)
+                .with_context(|| format!("row {name}"))?,
         ));
     }
-    // The patch keeps every row's bytes once, plus keys and digests.
-    let budget = usize::try_from(packed_bytes)
-        .unwrap_or(usize::MAX)
-        .saturating_mul(2);
-    let patch = StoragePatch::with_retained_byte_limit(entries, budget)?;
-    let profile = BootstrapCfProfile::new(
+    check()?;
+    let patch = if policy == SourceOperationPolicy::Bounded {
+        // Preserve the compatibility route's input-proportional heap limit.
+        let budget = usize::try_from(packed_bytes)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2);
+        StoragePatch::with_retained_byte_limit(entries, budget)?
+    } else {
+        // The patch retains the owned payloads without another copy or a
+        // synthetic quota, but still validates and accounts for every entry.
+        StoragePatch::from_owned_entries(entries, policy, check)?
+    };
+    let mut profile = BootstrapCfProfile::new(
         Revision::Format15,
         storage_word,
         StorageProfileId::parse(STORAGE_PROFILE)?,
     );
+    if extension {
+        profile = profile.with_extension();
+    }
     let limits = ResourceLimits::for_input_bytes(packed_bytes);
-    let report = publish(patch, profile, output, limits, overwrite)?;
+    let report = if let Some(custody) = custody {
+        publish_bootstrap_patch_new_guarded_with_policy(
+            patch, profile, output, limits, policy, check, custody,
+        )?
+    } else {
+        publish(patch, profile, output, limits, overwrite, policy, check)?
+    };
     Ok(RowsCf {
         elements,
         packed_bytes,
@@ -453,18 +712,32 @@ fn publish(
     output: &Path,
     limits: ResourceLimits,
     overwrite: bool,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<ibcmd_cf::bootstrap::AtomicBootstrapReport> {
     let failed = |error: ibcmd_cf::bootstrap::BootstrapError| {
-        anyhow!(
-            "не удалось записать файл конфигурации {}: {error}",
-            output.display()
-        )
+        if policy == SourceOperationPolicy::Bounded {
+            // Keep the compatibility entry point's established diagnostic.
+            anyhow!(
+                "не удалось записать файл конфигурации {}: {error}",
+                output.display()
+            )
+        } else {
+            anyhow::Error::new(error).context(format!(
+                "не удалось записать файл конфигурации {}",
+                output.display()
+            ))
+        }
     };
+    check()?;
     if output.is_dir() {
         bail!("{} является каталогом, а не файлом", output.display());
     }
     if !overwrite || !output.exists() {
-        return publish_bootstrap_patch_new(patch, profile, output, limits).map_err(failed);
+        return publish_bootstrap_patch_new_with_policy(
+            patch, profile, output, limits, policy, check,
+        )
+        .map_err(failed);
     }
     // The new file is published under a name of its own beside the old one
     // and then renamed over it: the old file stays whole until the new one
@@ -474,20 +747,269 @@ fn publish(
         .ok_or_else(|| anyhow!("{} names no file", output.display()))?;
     let mut aside = std::ffi::OsString::from(".");
     aside.push(file_name);
-    aside.push(format!(".ibcmd-rs-save-{}", std::process::id()));
+    // Concurrent saves never delete or overwrite each other's staging names.
+    aside.push(format!(".ibcmd-rs-save-{}", uuid::Uuid::new_v4()));
     let aside = output.with_file_name(aside);
-    let _ = std::fs::remove_file(&aside);
-    let report = publish_bootstrap_patch_new(patch, profile, &aside, limits).map_err(failed)?;
-    if let Err(error) = std::fs::rename(&aside, output) {
-        let _ = std::fs::remove_file(&aside);
+    let report =
+        publish_bootstrap_patch_new_with_policy(patch, profile, &aside, limits, policy, check)
+            .map_err(failed)?;
+    let mut cleanup = PublishedAside(Some(aside));
+    // The bootstrap sibling is complete, reopened and checked, but replacing
+    // the requested destination is this operation's only commit point.
+    check()?;
+    if let Err(error) = std::fs::rename(cleanup.0.as_ref().expect("owned sibling"), output) {
         return Err(error).with_context(|| format!("не удалось заменить {}", output.display()));
     }
+    cleanup.0 = None;
     Ok(report)
+}
+
+struct PublishedAside(Option<PathBuf>);
+
+impl Drop for PublishedAside {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            // This guard only exists after successful exclusive publication
+            // of our own sibling by the bootstrap writer.
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ibcmd_cf::archive::{decode_packed_archive, decode_packed_archive_with_policy};
+    use std::{fs, io::Write};
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("ibcmd-config-save-source-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn native_rows() -> BTreeMap<String, Vec<u8>> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/external/config_compat/c10_e27/input.cf");
+        let archive = decode_packed_archive(
+            fs::File::open(fixture).unwrap(),
+            ResourceLimits::default(),
+            StorageProfileId::parse(STORAGE_PROFILE).unwrap(),
+        )
+        .unwrap();
+        let (_, _, entries) = archive.into_parts();
+        entries
+            .into_iter()
+            .map(|entry| entry.into_parts())
+            .collect()
+    }
+
+    fn long_text_rows() -> BTreeMap<String, Vec<u8>> {
+        let mut rows = native_rows();
+        // Native required records remain unchanged. A deliberately repetitive
+        // authored comment is ordinary text, not a malformed DEFLATE stream.
+        let line = b"// Documentation of this generated module is deliberately long.\r\n";
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        for _ in 0..39_800 {
+            encoder.write_all(line).unwrap();
+        }
+        let packed = encoder.finish().unwrap();
+        assert!(line.len() * 39_800 > 200 * packed.len());
+        assert!(
+            rows.insert("11111111-1111-4111-8111-111111111111.0".into(), packed)
+                .is_none()
+        );
+        rows
+    }
+
+    #[test]
+    fn source_rows_preserve_packed_bytes_and_native_storage_word_above_bounded_ratio() {
+        let scratch = Scratch::new();
+        let rows = long_text_rows();
+        let bounded = scratch.0.join("bounded.cf");
+        let error = write_rows_cf(rows.clone(), &bounded, false).unwrap_err();
+        assert!(format!("{error:#}").contains("ratio"), "{error:#}");
+        assert!(!bounded.exists());
+
+        let output = scratch.0.join("source.cf");
+        let written = write_rows_cf_with_policy(
+            rows.clone(),
+            &output,
+            false,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(written.elements, rows.len());
+        assert_eq!(written.storage_word as usize, rows.len());
+        assert_eq!(written.bytes_written, fs::metadata(&output).unwrap().len());
+        assert_eq!(
+            written.packed_bytes,
+            rows.values().map(|bytes| bytes.len() as u64).sum::<u64>()
+        );
+        let reopened = decode_packed_archive_with_policy(
+            fs::File::open(&output).unwrap(),
+            ResourceLimits::default(),
+            StorageProfileId::parse(STORAGE_PROFILE).unwrap(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(reopened.metadata().revision(), Revision::Format15);
+        assert_eq!(reopened.metadata().storage_version() as usize, rows.len());
+        assert_eq!(
+            reopened
+                .entries()
+                .iter()
+                .map(|entry| (entry.name(), entry.payload()))
+                .collect::<Vec<_>>(),
+            rows.iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn source_rows_refuse_invalid_parts_no_clobber_and_cancel_before_replace() {
+        let scratch = Scratch::new();
+        let output = scratch.0.join("configuration.cf");
+        let rows = long_text_rows();
+        let save = |rows, overwrite| {
+            write_rows_cf_with_policy(
+                rows,
+                &output,
+                overwrite,
+                SourceOperationPolicy::Source,
+                &mut || Ok(()),
+            )
+        };
+
+        fs::write(&output, b"previous complete output").unwrap();
+        assert!(save(rows.clone(), false).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"previous complete output");
+        let mut missing = rows.clone();
+        missing.remove("versions");
+        assert!(save(missing, true).is_err());
+        let mut invalid = rows.clone();
+        invalid
+            .get_mut("version")
+            .unwrap()
+            .extend(b"trailing bytes");
+        assert!(save(invalid, true).is_err());
+        assert_eq!(fs::read(&output).unwrap(), b"previous complete output");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+
+        let error = write_rows_cf_with_policy(
+            rows.clone(),
+            &output,
+            true,
+            SourceOperationPolicy::Source,
+            &mut || {
+                // The new sibling has been successfully published and validated;
+                // the requested output must still be the old file at this point.
+                if fs::read_dir(&scratch.0).unwrap().any(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".configuration.cf.ibcmd-rs-save-")
+                }) {
+                    Err(StorageBuildError::Interrupted(
+                        "cancel before replace".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cancel before replace"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"previous complete output");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+
+        save(rows, true).unwrap();
+        assert_ne!(fs::read(&output).unwrap(), b"previous complete output");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn source_rows_match_bounded_wire_and_cancel_before_new_publication() {
+        let scratch = Scratch::new();
+        let bounded = scratch.0.join("bounded.cf");
+        let source = scratch.0.join("source.cf");
+        let rows = native_rows();
+        write_rows_cf(rows.clone(), &bounded, false).unwrap();
+        write_rows_cf_with_policy(
+            rows,
+            &source,
+            false,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(fs::read(&bounded).unwrap(), fs::read(&source).unwrap());
+        fs::remove_file(bounded).unwrap();
+        fs::remove_file(source).unwrap();
+
+        let output = scratch.0.join("cancelled.cf");
+        let error = write_rows_cf_with_policy(
+            long_text_rows(),
+            &output,
+            false,
+            SourceOperationPolicy::Source,
+            &mut || {
+                if fs::read_dir(&scratch.0)
+                    .unwrap()
+                    .any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
+                {
+                    Err(StorageBuildError::Interrupted(
+                        "cancel during temporary write".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(error.chain().any(|cause| matches!(cause.downcast_ref::<StorageBuildError>(), Some(StorageBuildError::Interrupted(reason)) if reason == "cancel during temporary write")), "{error:#}");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+
+        let racing = scratch.0.join("racing.cf");
+        let result = write_rows_cf_with_policy(
+            long_text_rows(),
+            &racing,
+            false,
+            SourceOperationPolicy::Source,
+            &mut || {
+                if !racing.exists()
+                    && fs::read_dir(&scratch.0)
+                        .unwrap()
+                        .any(|entry| entry.unwrap().metadata().unwrap().len() > 0)
+                {
+                    fs::write(&racing, b"independently published output").unwrap();
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(racing).unwrap(), b"independently published output");
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
 
     #[test]
     fn an_unfinished_operation_is_refused_by_name() {

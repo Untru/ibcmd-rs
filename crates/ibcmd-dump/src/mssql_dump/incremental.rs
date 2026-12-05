@@ -345,7 +345,10 @@ impl IncrementalExport {
         for (id, version) in current {
             let unchanged = listed
                 .get(id.as_str())
-                .filter(|entry| &entry.config_version == version)
+                .filter(|entry| {
+                    ibcmd_xml::config_dump_info::has_stored_version(version)
+                        && &entry.config_version == version
+                })
                 .and_then(|entry| same_name(id, &entry.name, &names.rows));
             match unchanged {
                 Some(role) => {
@@ -852,9 +855,9 @@ mod tests {
 <Metadata name=\"Language.Р\" id=\"c\" configVersion=\"v\"/>\
 </ConfigVersions></ConfigDumpInfo>";
         assert!(DumpInfo::parse(twice.as_bytes()).is_err());
-        let unversioned = "<ConfigDumpInfo version=\"2.20\"><ConfigVersions>\
-<Metadata name=\"Language.Р\" id=\"c\"/></ConfigVersions></ConfigDumpInfo>";
-        assert!(DumpInfo::parse(unversioned.as_bytes()).is_err());
+        let no_identity = "<ConfigDumpInfo version=\"2.20\"><ConfigVersions>\
+<Metadata name=\"Language.Р\"/></ConfigVersions></ConfigDumpInfo>";
+        assert!(DumpInfo::parse(no_identity.as_bytes()).is_err());
     }
 
     fn names(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -920,6 +923,31 @@ mod tests {
         assert_eq!(
             selection.role_hints,
             BTreeMap::from([("f.0".to_owned(), "Form".to_owned())])
+        );
+    }
+
+    #[test]
+    fn unversioned_rows_never_reuse_an_older_payload() {
+        let nil = "0".repeat(40);
+        let base = dump_info(
+            "2.20",
+            vec![
+                entry("Catalog.X", "a", ""),
+                entry("Catalog.X.ObjectModule", "a.0", &nil),
+            ],
+        );
+        let current = versions(&[("a", &nil), ("a.0", &nil)]);
+        let refs = named(&[("a", "Catalog.X")]);
+        let selection = with_base(base, false).select(
+            &current,
+            Some(&refs),
+            InfobaseConfigSourceVersion::V2_20,
+        );
+        assert_eq!(selection.full_reason, None);
+        assert!(selection.unchanged.is_empty());
+        assert_eq!(
+            selection.changed,
+            BTreeSet::from(["a", "a.0"].map(str::to_owned))
         );
     }
 

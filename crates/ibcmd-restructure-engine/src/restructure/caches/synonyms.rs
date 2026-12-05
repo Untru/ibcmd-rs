@@ -20,11 +20,15 @@ use crate::restructure::caches::order::iteration_order;
 use crate::restructure::caches::root::Collection;
 
 /// The property a section holds, for the reference objects.
+pub const EXTENDED_PRESENTATION_PROPERTY: &str = "ExtendedPresentation";
 pub const PROPERTY_SECTIONS: &[(&str, usize)] = &[
+    (EXTENDED_PRESENTATION_PROPERTY, 0),
     ("ListPresentation", 1),
     ("ExtendedListPresentation", 2),
     ("ObjectPresentation", 3),
     ("ExtendedObjectPresentation", 4),
+    ("RecordPresentation", 5),
+    ("ExtendedRecordPresentation", 6),
     ("Explanation", 7),
 ];
 
@@ -54,6 +58,32 @@ pub const CLASS_ORDER: &[&str] = &[
     "ExternalDataSource",
 ];
 
+// Only these first-apply owner families contribute presentation entries.
+// Native controls establish the filter class's order specifically in this
+// complete initial inventory; existing cache sections may have other kinds.
+const INITIAL_CLASS_ORDER: &[&str] = &[
+    ibcmd_restructure::service_cache::SUBSYSTEM_KIND,
+    ibcmd_restructure::service_cache::filter_service_cache::KIND,
+    "ExchangePlan",
+    ibcmd_restructure::service_cache::CONSTANT_KIND,
+    ibcmd_restructure::service_cache::COMMON_FORM_KIND,
+    "Catalog",
+    "Document",
+    ibcmd_restructure::schema::document_journal_layout::KIND,
+    "Enum",
+    "Report",
+    "DataProcessor",
+    ibcmd_restructure::schema::information_register_layout::KIND,
+    ibcmd_restructure::schema::accumulation_register_layout::KIND,
+    ibcmd_restructure::schema::characteristic_chart_layout::KIND,
+    ibcmd_restructure::schema::account_chart_layout::KIND,
+    ibcmd_restructure::schema::accounting_register_layout::KIND,
+    ibcmd_restructure::schema::calculation_layout::CHART_KIND,
+    ibcmd_restructure::schema::calculation_layout::REGISTER_KIND,
+    ibcmd_restructure::schema::business_task_layout::BUSINESS_PROCESS,
+    ibcmd_restructure::schema::business_task_layout::TASK,
+];
+
 /// One section: key and the value's node, in row order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
@@ -65,6 +95,12 @@ pub struct Synonyms {
     pub sections: Vec<Section>,
 }
 
+pub(crate) struct OwnedPresentation<'a> {
+    pub owner: &'a str,
+    pub identity: &'a str,
+    pub pairs: &'a [(String, String)],
+}
+
 /// The keys of a section in the order the platform fills it in: kind by kind ([`CLASS_ORDER`]), each in
 /// the order of its root collection. Fails when a key is not an object of a known kind of the root.
 pub fn insertion_order<'a>(
@@ -72,9 +108,28 @@ pub fn insertion_order<'a>(
     collections: &'a [Collection],
     kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
 ) -> Result<Vec<&'a str>> {
+    insertion_order_for(keys, collections, kind_of_class, CLASS_ORDER)
+}
+
+/// First-publication presentation insertion for the completely known initial
+/// family inventory. It does not widen the historical incremental contract.
+pub fn initial_insertion_order<'a>(
+    keys: &'a std::collections::BTreeSet<String>,
+    collections: &'a [Collection],
+    kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+) -> Result<Vec<&'a str>> {
+    insertion_order_for(keys, collections, kind_of_class, INITIAL_CLASS_ORDER)
+}
+
+fn insertion_order_for<'a>(
+    keys: &'a std::collections::BTreeSet<String>,
+    collections: &'a [Collection],
+    kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+    class_order: &[&str],
+) -> Result<Vec<&'a str>> {
     let mut insertion: Vec<&str> = Vec::new();
     let mut placed = std::collections::BTreeSet::new();
-    for kind in CLASS_ORDER {
+    for kind in class_order {
         for collection in collections {
             if kind_of_class(&collection.class) != Some(kind) {
                 continue;
@@ -179,15 +234,121 @@ impl Synonyms {
             .iter()
             .find(|(name, _)| *name == property)
             .with_context(|| format!("facbfffe has no section for {property}"))?;
-        let section = self
-            .sections
-            .get(index)
-            .with_context(|| format!("facbfffe has no section {index}"))?;
         if index == 7 {
             bail!(
                 "facbfffe section 7 (Explanation) mixes kinds and keys that the root does not list; its order is not decoded"
             );
         }
+        self.insert_object(
+            property,
+            object,
+            pairs,
+            collections,
+            kind_of_class,
+            CLASS_ORDER,
+        )
+    }
+
+    /// First publication contains only completely known root-owned entries.
+    /// Unlike an incremental old section, there are no opaque pre-existing keys.
+    pub(crate) fn add_initial_object(
+        &mut self,
+        property: &str,
+        object: &str,
+        pairs: &[(String, String)],
+        collections: &[Collection],
+        kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Result<()> {
+        self.insert_object(
+            property,
+            object,
+            pairs,
+            collections,
+            kind_of_class,
+            INITIAL_CLASS_ORDER,
+        )
+    }
+
+    /// Presentation-bearing owned forms are visited immediately after each
+    /// respective root owner, not in a separate trailing form phase. The
+    /// colliding mixed native 8.3.27 control distinguishes the order.
+    pub(crate) fn add_initial_owned(
+        &mut self,
+        property: &str,
+        owned: &[OwnedPresentation<'_>],
+        collections: &[Collection],
+        kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Result<()> {
+        if owned.is_empty() {
+            return Ok(());
+        }
+        let &(_, index) = PROPERTY_SECTIONS
+            .iter()
+            .find(|(name, _)| *name == property)
+            .context("unknown initial owned presentation property")?;
+        let section = self
+            .sections
+            .get_mut(index)
+            .context("missing initial presentation section")?;
+        let mut values = section
+            .entries
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let root_keys = values
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut owner_keys = root_keys.clone();
+        let mut children = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for form in owned {
+            if form.pairs.is_empty()
+                || values
+                    .insert(form.identity.to_owned(), Self::value(form.pairs))
+                    .is_some()
+            {
+                bail!("initial owned presentation inventory differs");
+            }
+            owner_keys.insert(form.owner.to_owned());
+            children.entry(form.owner).or_default().push(form.identity);
+        }
+        let mut insertion = Vec::new();
+        for owner in initial_insertion_order(&owner_keys, collections, kind_of_class)? {
+            if root_keys.contains(owner) {
+                insertion.push(owner);
+            }
+            if let Some(forms) = children.remove(owner) {
+                insertion.extend(forms);
+            }
+        }
+        anyhow::ensure!(
+            children.is_empty() && insertion.len() == values.len(),
+            "initial owned presentation traversal differs"
+        );
+        section.entries = iteration_order(insertion)?
+            .into_iter()
+            .map(|key| (key.to_owned(), values[key].clone()))
+            .collect();
+        Ok(())
+    }
+
+    fn insert_object(
+        &mut self,
+        property: &str,
+        object: &str,
+        pairs: &[(String, String)],
+        collections: &[Collection],
+        kind_of_class: &dyn Fn(&str) -> Option<&'static str>,
+        class_order: &[&str],
+    ) -> Result<()> {
+        let &(_, index) = PROPERTY_SECTIONS
+            .iter()
+            .find(|(name, _)| *name == property)
+            .with_context(|| format!("facbfffe has no section for {property}"))?;
+        let section = self
+            .sections
+            .get(index)
+            .with_context(|| format!("facbfffe has no section {index}"))?;
         let mut keys: std::collections::BTreeSet<String> =
             section.entries.iter().map(|(key, _)| key.clone()).collect();
         if !keys.insert(object.to_owned()) {
@@ -197,7 +358,7 @@ impl Synonyms {
             section.entries.iter().cloned().collect();
         values.insert(object.to_owned(), Self::value(pairs));
 
-        let insertion = insertion_order(&keys, collections, kind_of_class)
+        let insertion = insertion_order_for(&keys, collections, kind_of_class, class_order)
             .with_context(|| format!("facbfffe section {index}"))?;
         let order = iteration_order(insertion.iter().copied())?;
         self.sections[index].entries = order
@@ -205,5 +366,62 @@ impl Synonyms {
             .map(|key| (key.to_owned(), values[key].clone()))
             .collect();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod initial_tests {
+    use super::*;
+
+    #[test]
+    fn initial_explanation_requires_root_owned_keys_and_keeps_incremental_refusal() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        let collections = vec![Collection {
+            class: crate::restructure::caches::root::CATALOG_CLASS.into(),
+            objects: vec![id.into()],
+        }];
+        let pairs = vec![("en".into(), "Explanation".into())];
+        let empty = Synonyms {
+            sections: vec![Section { entries: vec![] }; 8],
+        };
+        let mut initial = empty.clone();
+        assert!(
+            initial
+                .add_object(
+                    "Explanation",
+                    id,
+                    &pairs,
+                    &collections,
+                    &crate::restructure::caches::root::kind_of_class
+                )
+                .is_err()
+        );
+        assert_eq!(initial, empty);
+        initial
+            .add_initial_object(
+                "Explanation",
+                id,
+                &pairs,
+                &collections,
+                &crate::restructure::caches::root::kind_of_class,
+            )
+            .unwrap();
+        assert_eq!(
+            initial.sections[7].entries,
+            vec![(id.into(), Synonyms::value(&pairs))]
+        );
+        let before = initial.clone();
+        assert!(
+            initial
+                .add_initial_object(
+                    "Explanation",
+                    "22222222-2222-4222-8222-222222222222",
+                    &pairs,
+                    &collections,
+                    &crate::restructure::caches::root::kind_of_class
+                )
+                .is_err()
+        );
+        assert_eq!(initial, before);
     }
 }

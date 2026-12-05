@@ -25,6 +25,7 @@
 
 pub mod mssql;
 pub mod postgres;
+mod transaction;
 mod value;
 
 use std::path::{Path, PathBuf};
@@ -32,6 +33,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, bail};
 
+pub use transaction::{CommitOutcomeUnknown, SqlCommitReceipt, SqlSession};
 pub use value::{SqlParam, SqlRow, SqlValue};
 
 /// The environment variable that sets how many connections a command may
@@ -80,6 +82,21 @@ pub trait SqlClient: Send + Sync {
     /// Runs a script written for the DBMS's command-line tool (`sqlcmd -i`)
     /// on a session of its own, batch after batch; stops at the first error.
     fn run_script(&self, script: &str, variables: ScriptVariables) -> Result<()>;
+
+    /// Run trusted work that opens exactly one transaction and leaves it
+    /// active. Observe/seal its postimage under the same locks, then commit.
+    /// Clients without a dedicated transaction implementation must not run
+    /// any of the work or invoke the callback.
+    fn run_script_with_precommit(
+        &self,
+        _work: &str,
+        _variables: ScriptVariables,
+        _before_commit: &mut dyn FnMut(&mut dyn SqlSession) -> Result<()>,
+    ) -> Result<SqlCommitReceipt> {
+        bail!(
+            "this SQL client does not support a dedicated transaction-held precommit proof; no script was executed"
+        )
+    }
 
     /// Runs statements whose results nobody reads; returns the rows they
     /// affected.

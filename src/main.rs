@@ -38,6 +38,12 @@ fn run() -> Result<()> {
     let subcommand: &ArgMatches = &subcommand;
 
     match cli.command {
+        Commands::BuildInfo => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&ibcmd_rs::commands::build_info::report()?)?
+            );
+        }
         Commands::Convert(args) => {
             let result = ibcmd_rs::conversion::convert(&args);
             let report = match &result {
@@ -715,6 +721,12 @@ fn run() -> Result<()> {
         }
         Commands::MssqlConfigApply(args) => {
             ibcmd_rs::mssql_config_apply::run_command(&args)?;
+        }
+        Commands::PostgresConfigRecover(args) => {
+            ibcmd_rs::postgres_config_recover::run(&args)?;
+        }
+        Commands::PostgresConfigFinalize(args) => {
+            ibcmd_rs::postgres_config_finalize::run(&args)?;
         }
         Commands::MssqlApplySourceChange(mut args) => {
             ibcmd_rs::settings::commands::prepare_apply_source_change(&mut args, subcommand)?;

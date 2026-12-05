@@ -74,6 +74,69 @@ mod tests {
     }
 
     #[test]
+    fn base_free_role_readback_accepts_only_measured_equal_default_projection() {
+        use crate::module_blob::{
+            MetadataSourceContext, inflate_raw, pack_role_rights_blob_base_free,
+        };
+        let temp = std::env::temp_dir().join(format!(
+            "ibcmd-role-default-readback-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&temp);
+        std::fs::create_dir_all(temp.join("Catalogs")).unwrap();
+        std::fs::write(temp.join("Configuration.xml"), br#"<MetaDataObject><Configuration uuid="cccccccc-0000-4000-8000-000000000003"><Properties><Name>C</Name></Properties></Configuration></MetaDataObject>"#).unwrap();
+        std::fs::write(temp.join("Catalogs/A.xml"), br#"<MetaDataObject><Catalog uuid="aaaaaaaa-0000-4000-8000-000000000001"><Properties><Name>A</Name></Properties></Catalog></MetaDataObject>"#).unwrap();
+        let context = MetadataSourceContext::new(temp);
+        for version in ["2.20", "2.21"] {
+            for default in [false, true] {
+                let document = |right: bool| {
+                    format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?><Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="{version}"><setForNewObjects>{default}</setForNewObjects><setForAttributesByDefault>true</setForAttributesByDefault><independentRightsOfChildObjects>false</independentRightsOfChildObjects><object><name>Catalog.A</name><right><name>Read</name><value>{right}</value></right><right><name>View</name><value>{right}</value></right></object></Rights>"#
+                    )
+                };
+                for value in [default, !default] {
+                    let xml = document(value);
+                    let written =
+                        write_role_rights(xml.as_bytes(), context.role_rights_source()).unwrap();
+                    let packed = pack_role_rights_blob_base_free(xml.as_bytes(), &context).unwrap();
+                    assert_eq!(
+                        inflate_raw(&packed.blob).unwrap(),
+                        written.plain,
+                        "the authored explicit rights must remain stored"
+                    );
+                    let exported = crate::mssql_dump::role_rights_xml_from_blob(
+                        &packed.blob,
+                        &written.object_refs,
+                        &written.field_refs,
+                    )
+                    .unwrap();
+                    let parsed = parse_rights_xml(exported.as_bytes()).unwrap();
+                    let authored = parse_rights_xml(xml.as_bytes()).unwrap();
+                    if value == default {
+                        assert!(
+                            parsed.objects.is_empty(),
+                            "the measured exporter hides equal-default top-level rights"
+                        );
+                    } else {
+                        assert_eq!(
+                            parsed, authored,
+                            "non-default grants and denials must remain explicit"
+                        );
+                    }
+                }
+                let invalid = document(default).replace("Catalog.A", "Catalog.Unknown");
+                assert!(pack_role_rights_blob_base_free(invalid.as_bytes(), &context).is_err());
+                let invalid =
+                    document(default).replace("<name>Read</name>", "<name>Unknown</name>");
+                assert!(pack_role_rights_blob_base_free(invalid.as_bytes(), &context).is_err());
+                let invalid =
+                    document(default).replace("<Rights xmlns=", "<Rights unknown=\"1\" xmlns=");
+                assert!(pack_role_rights_blob_base_free(invalid.as_bytes(), &context).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn writes_termination_right_and_preserves_configuration_defaults() {
         use ibcmd_schema::configuration_rights::{
             EXCLUSIVE_MODE_TERMINATION_AT_SESSION_START,

@@ -186,6 +186,11 @@ fn report_file(
 /// Force is always dynamic. Other modes first try the exclusive apply. Only prompt, a terminal,
 /// and a known pre-write session refusal can offer an explicit dynamic choice.
 pub fn execute(request: &ApplyRequest) -> Outcome {
+    if request.rehearse {
+        return Outcome::Refused(
+            "--rehearse поддерживается только для основной конфигурации PostgreSQL".to_owned(),
+        );
+    }
     let (sql, options) = match connect(request) {
         Ok(connected) => connected,
         Err(error) => return Outcome::Failed(format!("{error:#}")),
@@ -352,6 +357,45 @@ pub fn profile_of(spec: PlatformSpec) -> Result<MssqlNativePlatformProfile> {
     }
 }
 
+/// The XML-family selector cannot identify 1529's distinct DBNames policy.
+/// Retain the explicit build from the command line or its legacy settings.
+pub(super) fn portable_name_allocation(
+    platform: Option<PlatformSpec>,
+    settings_build: Option<&ibcmd_core::version::PlatformBuild>,
+) -> ibcmd_config_apply::restructure::plan::NameAllocation {
+    use ibcmd_config_apply::restructure::plan::NameAllocation;
+    let exact = match platform {
+        Some(spec) => spec.native_profile() == Some(MssqlNativePlatformProfile::Platform8_5_1_1529),
+        None => settings_build.is_some_and(|build| build.to_string() == "8.5.1.1529"),
+    };
+    if exact {
+        NameAllocation::Platform85_1529
+    } else {
+        NameAllocation::AppendOnly
+    }
+}
+
+/// Only the independently measured exact builds admit the portable
+/// retained-owner Help dynamic path. A family-only override is not an
+/// exact platform claim.
+pub(super) fn portable_dynamic_help_supported(
+    platform: Option<PlatformSpec>,
+    settings_build: Option<&ibcmd_core::version::PlatformBuild>,
+) -> bool {
+    match platform {
+        Some(spec) => matches!(
+            spec.native_profile(),
+            Some(
+                MssqlNativePlatformProfile::Platform8_3_27_2214
+                    | MssqlNativePlatformProfile::Platform8_5_1_1529
+            )
+        ),
+        None => settings_build.is_some_and(|build| {
+            matches!(build.to_string().as_str(), "8.3.27.2214" | "8.5.1.1529")
+        }),
+    }
+}
+
 /// Sorts an error of the own apply into what the platform would have said,
 /// by the type the apply gives it (`mssql_config_apply::errors`; every one is
 /// reached through any context the error was wrapped in). Nothing is read
@@ -360,7 +404,7 @@ pub fn profile_of(spec: PlatformSpec) -> Result<MssqlNativePlatformProfile> {
 /// | error | outcome | exit |
 /// |---|---|---|
 /// | `StructuralRefusal` | `требуется штатный config apply: <the gate's reasons>` | 1 |
-/// | `NeedsNativeApply` | `требуется штатный config apply` (or `config repair`): its reason | 1 |
+/// | `NeedsNativeApply` | unsupported apply or a separate own repair: its reason | 1 |
 /// | `BackupRequired` | its words: name `--recovery-backup` or `--i-have-a-backup` | 1 |
 /// | `ExclusiveAccessRefused` | the platform's lock words and the sessions | -1 (1 when `--session-terminate` asked to end them) |
 /// | `ExclusiveAccessUnprovable` | the reason and `--exclusivity=assumed` | -1 |
@@ -408,14 +452,17 @@ pub fn classify_with(
     Outcome::Failed(format!("{error:#}"))
 }
 
-/// `требуется штатный config apply: <reason>`; `config repair` for a base
-/// with an operation that was never finished.
+/// An unsupported apply remains a refusal. An unfinished operation has a
+/// separate own recovery command; that command independently checks whether
+/// the physical state is admitted, and must not be invoked automatically.
 pub fn native_text(native: &NeedsNativeApply) -> String {
-    let command = match native.command {
-        NativeCommand::Apply => "config apply",
-        NativeCommand::Repair => "config repair",
-    };
-    format!("требуется штатный {command}: {}", native.reason)
+    match native.command {
+        NativeCommand::Apply => format!("требуется штатный config apply: {}", native.reason),
+        NativeCommand::Repair => format!(
+            "требуется восстановление конфигурации: {}. Используйте ibcmd-rs infobase config repair; неподдерживаемое состояние будет отклонено без записи.",
+            native.reason
+        ),
+    }
 }
 
 /// `требуется штатный config apply: <row>: <reason>; ...`, the way the check
@@ -867,15 +914,24 @@ mod tests {
             ),
             other => panic!("{other:?}"),
         }
-        // an interrupted operation is left to `config repair`, and says so
-        let repair = anyhow::Error::new(NeedsNativeApply::repair(
-            "SchemaStorage is not settled: run the native `ibcmd infobase config repair` first",
-        ));
+        // An interrupted operation is refused and points at the own repair
+        // guard, without claiming that an unknown physical state is repairable.
+        let repair = anyhow::Error::new(NeedsNativeApply::repair("SchemaStorage is not settled"));
         match classify(&repair, SessionTerminate::Disable) {
-            Outcome::Refused(text) => assert!(
-                text.starts_with("требуется штатный config repair: SchemaStorage is not settled"),
-                "{text}"
-            ),
+            Outcome::Refused(text) => {
+                assert!(
+                    text.starts_with(
+                        "требуется восстановление конфигурации: SchemaStorage is not settled"
+                    ),
+                    "{text}"
+                );
+                assert!(text.contains("ibcmd-rs infobase config repair"), "{text}");
+                assert!(
+                    text.contains("неподдерживаемое состояние будет отклонено без записи"),
+                    "{text}"
+                );
+                assert!(!text.contains("штатный"), "{text}");
+            }
             other => panic!("{other:?}"),
         }
         // through any context, still the type
@@ -1054,18 +1110,64 @@ mod tests {
             profile("8.5.1.1150"),
             MssqlNativePlatformProfile::Platform8_5_1_1150
         );
-        // Known XML builds are not evidence for another build's native write
-        // protocol. Only a declared release alias may choose its measured build.
-        let unmeasured = crate::platform::parse("8.5.1.1529").unwrap();
+        assert_eq!(
+            profile("8.5.1.1529"),
+            MssqlNativePlatformProfile::Platform8_5_1_1529
+        );
+        // Its independently measured first-publication capability does not
+        // admit general exclusive apply or imply another build's capabilities.
+        assert!(
+            profile("8.5.1.1529")
+                .require_config_apply_supported()
+                .is_err()
+        );
+        let unmeasured = crate::platform::parse("8.3.27.2342").unwrap();
         assert!(unmeasured.is_exact_build());
         assert!(unmeasured.native_profile().is_none());
-        assert!(
-            profile_of(unmeasured)
-                .unwrap_err()
-                .to_string()
-                .contains("8.5.1.1529")
-        );
+        assert!(profile_of(unmeasured).is_err());
         assert!(crate::platform::parse("8.5.1.1151").is_err());
+    }
+
+    #[test]
+    fn portable_existing_name_policy_uses_exact_build_and_explicit_override() {
+        use ibcmd_config_apply::restructure::plan::NameAllocation;
+        use ibcmd_core::version::PlatformBuild;
+        let exact = PlatformBuild::parse("8.5.1.1529").unwrap();
+        let spec = |name| Some(crate::platform::parse(name).unwrap());
+        assert_eq!(
+            portable_name_allocation(None, Some(&exact)),
+            NameAllocation::Platform85_1529
+        );
+        assert_eq!(
+            portable_name_allocation(spec("8.5.1.1529"), None),
+            NameAllocation::Platform85_1529
+        );
+        for platform in [None, spec("8.3.27.2214"), spec("8.5.1.1150"), spec("8.5.1")] {
+            assert_eq!(
+                portable_name_allocation(platform, None),
+                NameAllocation::AppendOnly
+            );
+        }
+        assert_eq!(
+            portable_name_allocation(spec("8.5.1"), Some(&exact)),
+            NameAllocation::AppendOnly
+        );
+    }
+
+    #[test]
+    fn portable_dynamic_help_requires_measured_exact_build_not_family_override() {
+        let spec = |name| Some(crate::platform::parse(name).unwrap());
+        let known = ibcmd_core::version::PlatformBuild::parse("8.5.1.1529").unwrap();
+        assert!(portable_dynamic_help_supported(spec("8.3.27.2214"), None));
+        assert!(portable_dynamic_help_supported(spec("8.5.1.1529"), None));
+        assert!(portable_dynamic_help_supported(None, Some(&known)));
+        assert!(!portable_dynamic_help_supported(
+            spec("8.5.1"),
+            Some(&known)
+        ));
+        assert!(!portable_dynamic_help_supported(spec("8.5.1.1150"), None));
+        assert!(!portable_dynamic_help_supported(spec("8.3.27.2342"), None));
+        assert!(!portable_dynamic_help_supported(None, None));
     }
 
     #[test]

@@ -5,10 +5,13 @@ use std::fmt::{self, Display, Formatter, Write as _};
 
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::profile::EffectiveProfile;
-use ibcmd_core::storage::StoragePatchEntry;
+use ibcmd_core::source_policy::SourceOperationPolicy;
+use ibcmd_core::storage::{StorageBuildError, StoragePatchEntry};
 
 use super::graph::{BootstrapGraph, SpecialEntryKind};
-use super::root::{SpecialEntryBuildError, compiled_special_entry, ensure_graph_profile};
+use super::root::{
+    SpecialEntryBuildError, compiled_special_entry_with_policy, ensure_graph_profile,
+};
 
 const ROOT_LAYOUT_KEY: &str = "bootstrap.root.layout";
 const CONFIGURATION_LAYOUT_KEY: &str = "bootstrap.configuration.layout";
@@ -168,6 +171,19 @@ pub fn compile_version(
     graph: &BootstrapGraph,
     profile: &SpecialEntryProfile,
 ) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    compile_version_with_policy(graph, profile, SourceOperationPolicy::Bounded, &mut || {
+        Ok(())
+    })
+}
+
+/// Compiles the same service row under the caller's explicit operation policy.
+pub fn compile_version_with_policy(
+    graph: &BootstrapGraph,
+    profile: &SpecialEntryProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    check()?;
     ensure_graph_profile(graph, profile)?;
     graph.validate_special_references()?;
     let mut plaintext = String::with_capacity(40);
@@ -178,7 +194,13 @@ pub fn compile_version(
         profile.compatibility()
     )
     .expect("writing to String cannot fail");
-    compiled_special_entry(SpecialEntryKind::Version, plaintext.as_bytes(), profile)
+    compiled_special_entry_with_policy(
+        SpecialEntryKind::Version,
+        plaintext.as_bytes(),
+        profile,
+        policy,
+        check,
+    )
 }
 
 #[cfg(test)]

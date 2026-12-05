@@ -42,10 +42,10 @@ fn the_headers_of_an_object_and_of_its_children_give_their_synonyms_by_uuid() {
     assert_eq!(
         headers[ATTRIBUTE],
         vec![
-            ("en".to_owned(), "Attribute".to_owned()),
-            ("ru".to_owned(), "Реквизит".to_owned())
+            ("ru".to_owned(), "Реквизит".to_owned()),
+            ("en".to_owned(), "Attribute".to_owned())
         ],
-        "sorted by language"
+        "native descriptor order"
     );
 }
 
@@ -183,7 +183,7 @@ fn quotes_languages_and_an_empty_synonym_are_written_as_the_platform_writes_them
     assert_eq!(count, 2);
     let text = String::from_utf8(text).unwrap();
     assert!(text.contains(&format!(
-        "{OWNER},{CFG},1,\"Обработка\",\r\n{{1,2,\r\n{{\"en\",\"Proc\"}},\r\n{{\"ru\",\"«Обр» \"\"а\"\"\"}}\r\n}},0,0"
+        "{OWNER},{CFG},1,\"Обработка\",\r\n{{1,2,\r\n{{\"ru\",\"«Обр» \"\"а\"\"\"}},\r\n{{\"en\",\"Proc\"}}\r\n}},0,0"
     )), "{text}");
     assert!(
         text.contains(&format!(

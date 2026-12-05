@@ -17,6 +17,9 @@ use crate::compiler::families::native::{
 
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 
+mod read;
+pub use read::{parse_client_application_interface_plaintext, parse_home_page_work_area_plaintext};
+
 /// `{1,<template>,<left count>,<items>,<right count>,<items>,<displays>}`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HomePageWorkAreaModel {

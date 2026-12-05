@@ -6,7 +6,7 @@
 //! its existing path.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use ibcmd_metadata_model::metadata_model::brace::parse_row;
 use ibcmd_metadata_model::metadata_model::export::{ExportContext, NameIndex, write_document};
@@ -187,6 +187,60 @@ fn dir_from_full(full: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Reconstruct the owner-qualified member identity from a path established
+/// by the EDS owner graph. Only declared EDS hierarchies are accepted.
+pub(super) fn owned_member_reference(path: &Path, member_kind: &str) -> Option<(String, String)> {
+    use ibcmd_metadata_model::metadata_model::index::kind_of_collection;
+    use ibcmd_schema::external_data_source_children as eds;
+
+    if !matches!(member_kind, eds::FORM_KIND | eds::TEMPLATE_KIND)
+        || !super::source_assets::is_xml_path(path)
+    {
+        return None;
+    }
+    let member_name = path.file_stem()?.to_str()?;
+    let member_dir = path.parent()?;
+    if kind_of_collection(member_dir.file_name()?.to_str()?) != Some(member_kind) {
+        return None;
+    }
+    let parts = member_dir
+        .parent()?
+        .components()
+        .map(|part| match part {
+            Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let [root_folder, root_name, child_folder, child_name, tail @ ..] = parts.as_slice() else {
+        return None;
+    };
+    let root_kind = kind_of_collection(root_folder)?;
+    let child_kind = kind_of_collection(child_folder)?;
+    let valid_name = |name: &str| !name.is_empty() && !name.contains('.');
+    if root_kind != ibcmd_schema::external_data_source::KIND
+        || !matches!(child_kind, eds::TABLE_KIND | eds::CUBE_KIND)
+        || ![root_name, child_name, &member_name]
+            .into_iter()
+            .all(|name| valid_name(name))
+    {
+        return None;
+    }
+    let mut owner = format!("{root_kind}.{root_name}.{child_kind}.{child_name}");
+    if let [dimension_folder, dimension_name] = tail {
+        if child_kind != eds::CUBE_KIND
+            || kind_of_collection(dimension_folder) != Some(eds::DIMENSION_TABLE_KIND)
+            || !valid_name(dimension_name)
+        {
+            return None;
+        }
+        owner.push_str(&format!(".{}.{dimension_name}", eds::DIMENSION_TABLE_KIND));
+    } else if !tail.is_empty() {
+        return None;
+    }
+    let reference = format!("{owner}.{member_kind}.{member_name}");
+    Some((owner, reference))
+}
+
 /// Owner directories of every EDS child, keyed by the child's row file name.
 ///
 /// The native tree nests cubes and tables under their external data source and
@@ -283,6 +337,51 @@ mod tests {
     fn row(file_name: &str, text: &str) -> MetadataTextRow {
         super::super::metadata::metadata_text_row_from_text(file_name, text.to_string())
             .unwrap_or_else(|| panic!("row {file_name} was not classified"))
+    }
+
+    #[test]
+    fn owned_member_reference_retains_exact_eds_hierarchy() {
+        use ibcmd_schema::external_data_source_children as eds;
+        for (path, kind, owner, reference) in [
+            (
+                "ExternalDataSources/Root/Tables/Rows/Forms/Edit.xml",
+                eds::FORM_KIND,
+                "ExternalDataSource.Root.Table.Rows",
+                "ExternalDataSource.Root.Table.Rows.Form.Edit",
+            ),
+            (
+                "ExternalDataSources/Root/Cubes/Stats/Forms/View.xml",
+                eds::FORM_KIND,
+                "ExternalDataSource.Root.Cube.Stats",
+                "ExternalDataSource.Root.Cube.Stats.Form.View",
+            ),
+            (
+                "ExternalDataSources/Root/Cubes/Stats/DimensionTables/Countries/Templates/Print.xml",
+                eds::TEMPLATE_KIND,
+                "ExternalDataSource.Root.Cube.Stats.DimensionTable.Countries",
+                "ExternalDataSource.Root.Cube.Stats.DimensionTable.Countries.Template.Print",
+            ),
+        ] {
+            assert_eq!(
+                owned_member_reference(Path::new(path), kind),
+                Some((owner.to_owned(), reference.to_owned()))
+            );
+        }
+        for path in [
+            "ExternalDataSources/Root/Forms/Edit.xml",
+            "ExternalDataSources/Root/Tables/Rows/DimensionTables/Invalid/Forms/Edit.xml",
+            "ExternalDataSources/Root/Cubes/Stats/Tables/Invalid/Forms/Edit.xml",
+            "ExternalDataSources/Root/Cubes/Stats/Templates/Edit.xml",
+            "Catalogs/Root/Tables/Rows/Forms/Edit.xml",
+            "ExternalDataSources/Root/Tables/Rows/Forms/Not.xml.bin",
+            "ExternalDataSources/Root/Tables/Rows/Forms/Bad.Name.xml",
+        ] {
+            assert_eq!(
+                owned_member_reference(Path::new(path), eds::FORM_KIND),
+                None,
+                "{path}"
+            );
+        }
     }
 
     fn assert_case(directory: &str, rows: Vec<MetadataTextRow>, fixtures: &[(&str, &str, &str)]) {

@@ -15,6 +15,12 @@ pub fn read_adoptions(sql: &SqlExec, database: &str) -> Result<Vec<Adoption>> {
     let listed = list_extensions_on(sql, database).context("the registry of the extensions")?;
     let mut adoptions = Vec::new();
     for extension in &listed.extensions {
+        anyhow::ensure!(
+            ibcmd_mssql_extensions::registry::has_empty_security_profile_marker(
+                &extension.zipped_info
+            ),
+            "named security profile adoption state is not measured"
+        );
         let mut read_active = false;
         for choice in [MssqlExtensionImage::Active, MssqlExtensionImage::Auto] {
             let (image, source) = fetch_extension_image(sql, database, extension, choice)

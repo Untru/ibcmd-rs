@@ -30,11 +30,16 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_cf::export::{
     StorageExportDisposition, StorageExportEntryReport, StorageExportPlan, StorageExportReport,
 };
-use ibcmd_core::storage::StorageImage;
+use ibcmd_core::{
+    limits::ResourceLimits,
+    source_policy::SourceOperationPolicy,
+    storage::{StorageBuildError, StorageImage},
+};
+use ibcmd_schema::extension_registry::{CONFIGINFO_STORAGE_NAME, ExtensionCreationProfile};
 use sha1::{Digest, Sha1};
 
 use super::{
@@ -44,9 +49,12 @@ use super::{
 use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::sql::SqlExec;
 
+mod base_snapshot;
 mod defined_types;
 mod form;
 mod project;
+pub(super) use base_snapshot::BaseSnapshot;
+pub use base_snapshot::mssql_extension_base_provider;
 #[doc(hidden)]
 pub use defined_types::{BaseDefinedType, read_base_defined_type};
 #[doc(hidden)]
@@ -55,16 +63,10 @@ pub(super) mod root;
 
 pub(crate) use project::project_object_xml;
 
-pub(crate) const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
-
-/// The white space a stored row puts between the elements of a list.
-const WHITESPACE: [char; 4] = ['\r', '\n', '\t', ' '];
-
-/// `<xr:State>` values of the stored state codes.
-const STATE_RECORDED: u8 = 2;
-const STATE_EXTENDED: u8 = 3;
-const STATE_NOTIFY: u8 = 4;
-const EVENT_SUBSCRIPTION_SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
+use ibcmd_schema::extension_adoption::ExtensionHeaderLayout;
+const STATE_RECORDED: u8 = ExtensionHeaderLayout::STATE_RECORDED;
+const STATE_EXTENDED: u8 = ExtensionHeaderLayout::STATE_EXTENDED;
+const STATE_NOTIFY: u8 = ExtensionHeaderLayout::STATE_NOTIFY;
 
 /// Property id every adopted object lists when the platform prints
 /// `ExtendedConfigurationObject` for it.
@@ -74,328 +76,9 @@ const EVENT_SUBSCRIPTION_SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
 )]
 pub(crate) const EXTENDED_OBJECT_PROPERTY: &str = "9595ddd6-e72c-47ad-a156-672db811628c";
 
-/// The adoption state of one md header.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AdoptedHeader {
-    /// The object's own uuid (the header's `{1,0,<uuid>}`).
-    pub uuid: String,
-    /// `(property guid, state)` in stored order.
-    pub properties: Vec<(String, u8)>,
-    /// The base object the adopted one is mapped to, when it is not the same
-    /// uuid.
-    pub extended_object: Option<String>,
-    /// `(property guid, state, value as stored)` of the added values.
-    pub added_values: Vec<(String, u8, String)>,
-}
-
-/// A descriptor row with its adoption headers normalized.
-#[derive(Debug)]
-pub(crate) struct NormalizedDescriptor {
-    pub text: String,
-    pub adopted: Vec<AdoptedHeader>,
-}
-
-/// The two spellings of an md header the platform has used: the `{3,...}` block
-/// of every kind since 8.3.24 and the older `{1,...}` block (a language of a
-/// 8.3.21 extension). Only the identity tuple and the length of an ordinary
-/// tail differ.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HeaderSpelling {
-    /// `{3,{1,0,<uuid>},name,synonym,comment,<tail of 4>}`.
-    Current,
-    /// `{1,{0,0,<uuid>},name,synonym,comment,<tail of 2>}`.
-    Older,
-}
-
-impl HeaderSpelling {
-    fn ordinary_tail(self) -> String {
-        match self {
-            Self::Current => format!("0,0,{NIL_UUID},0"),
-            Self::Older => "0,0".to_owned(),
-        }
-    }
-
-    fn opening(self) -> &'static str {
-        match self {
-            Self::Current => "{3,",
-            Self::Older => "{1,",
-        }
-    }
-}
-
-/// The next `{1,0,<uuid>}` (preceded by `{3,`) or `{0,0,<uuid>}` (preceded by
-/// `{1,`) at or after `from`: the index of its `{`, the spelling.
-fn next_identity(text: &str, from: usize) -> Option<(usize, HeaderSpelling)> {
-    let mut from = from;
-    loop {
-        let current = text[from..].find("{1,0,").map(|found| from + found);
-        let older = text[from..].find("{0,0,").map(|found| from + found);
-        let (start, spelling) = match (current, older) {
-            (None, None) => return None,
-            (Some(current), None) => (current, HeaderSpelling::Current),
-            (None, Some(older)) => (older, HeaderSpelling::Older),
-            (Some(current), Some(older)) if current <= older => (current, HeaderSpelling::Current),
-            (Some(_), Some(older)) => (older, HeaderSpelling::Older),
-        };
-        let uuid_start = start + 5;
-        let bytes = text.as_bytes();
-        let shaped = bytes.get(uuid_start + 36) == Some(&b'}')
-            && is_uuid(&text[uuid_start..uuid_start + 36])
-            && text[..start]
-                .trim_end_matches(WHITESPACE)
-                .ends_with(spelling.opening());
-        if shaped {
-            return Some((start, spelling));
-        }
-        from = start + 5;
-    }
-}
-
-/// Every adopted header of `text` rewritten to the ordinary tail of its
-/// spelling. Text without an adopted header comes back unchanged.
-pub(crate) fn normalize_descriptor(text: &str) -> Result<NormalizedDescriptor> {
-    let mut adopted = Vec::new();
-    let mut output = String::with_capacity(text.len());
-    let mut copied = 0usize;
-    let mut search = 0usize;
-    while let Some((identity_start, spelling)) = next_identity(text, search) {
-        search = identity_start + 5;
-        let uuid = &text[identity_start + 5..identity_start + 41];
-        let before = text[..identity_start].trim_end_matches(WHITESPACE);
-        let open = before.len() - 3;
-        let Some(header_end) = scan_braced_end(text, open) else {
-            continue;
-        };
-        let Some(tail_start) = header_tail_start(text, open, header_end) else {
-            continue;
-        };
-        if tail_start < copied {
-            continue;
-        }
-        let tail = &text[tail_start..header_end - 1];
-        let fields = split_top_level_fields(tail)?;
-        if fields.first().map(|field| field.trim()) == Some("0") {
-            // An ordinary header; nothing to remember.
-            search = header_end.max(search);
-            continue;
-        }
-        let header = parse_adopted_tail(uuid, &fields, spelling == HeaderSpelling::Older)?;
-        output.push_str(&text[copied..tail_start]);
-        output.push_str(&spelling.ordinary_tail());
-        copied = header_end - 1;
-        adopted.push(header);
-        search = search.max(header_end);
-    }
-    if adopted.is_empty() {
-        return Ok(NormalizedDescriptor {
-            text: text.to_owned(),
-            adopted,
-        });
-    }
-    output.push_str(&text[copied..]);
-    Ok(NormalizedDescriptor {
-        text: output,
-        adopted,
-    })
-}
-
-/// `short_tail`: the older spelling ends after the property entries.
-fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<AdoptedHeader> {
-    let field = |index: usize| -> Result<&str> {
-        fields
-            .get(index)
-            .map(|field| field.trim())
-            .ok_or_else(|| anyhow!("adopted header {uuid} ends before field {index}"))
-    };
-    if field(0)? != "1" {
-        bail!(
-            "header {uuid} has object belonging {:?}; only 0 and 1 are known",
-            field(0)?
-        );
-    }
-    let count: usize = field(1)?.parse().map_err(|_| {
-        anyhow!(
-            "adopted header {uuid} has a bad property count {:?}",
-            field(1)
-        )
-    })?;
-    let mut properties = Vec::with_capacity(count);
-    let mut index = 2usize;
-    for _ in 0..count {
-        let guid = field(index)?;
-        let state: u8 = field(index + 1)?.parse().map_err(|_| {
-            anyhow!(
-                "adopted header {uuid} has a bad state {:?} for {guid}",
-                field(index + 1)
-            )
-        })?;
-        let supported_state = matches!(state, STATE_RECORDED | STATE_EXTENDED)
-            || (state == STATE_NOTIFY
-                && (guid.eq_ignore_ascii_case(EVENT_SUBSCRIPTION_SOURCE)
-                    || guid
-                        .eq_ignore_ascii_case(ibcmd_schema::EXTENSION_EXTENDED_OBJECT_PROPERTY)));
-        if !is_uuid(guid) || !supported_state {
-            bail!("adopted header {uuid} has an unknown property entry {guid},{state}");
-        }
-        properties.push((guid.to_ascii_lowercase(), state));
-        index += 2;
-    }
-    if short_tail && index == fields.len() {
-        return Ok(AdoptedHeader {
-            uuid: uuid.to_ascii_lowercase(),
-            properties,
-            extended_object: None,
-            added_values: Vec::new(),
-        });
-    }
-    let extended = field(index)?;
-    if !is_uuid(extended) {
-        bail!("adopted header {uuid} has a bad extended object {extended:?}");
-    }
-    index += 1;
-    let extended_object = (extended != NIL_UUID).then(|| extended.to_ascii_lowercase());
-    let added: usize = field(index)?
-        .parse()
-        .map_err(|_| anyhow!("adopted header {uuid} has a bad added-value count"))?;
-    index += 1;
-    let mut added_values = Vec::with_capacity(added);
-    for _ in 0..added {
-        let guid = field(index)?;
-        let state: u8 = field(index + 1)?
-            .parse()
-            .map_err(|_| anyhow!("adopted header {uuid} has a bad added-value state"))?;
-        let value = fields
-            .get(index + 2)
-            .ok_or_else(|| anyhow!("adopted header {uuid} ends inside an added value"))?
-            .trim();
-        added_values.push((guid.to_ascii_lowercase(), state, value.to_owned()));
-        index += 3;
-    }
-    if index != fields.len() {
-        bail!(
-            "adopted header {uuid} has {} trailing fields",
-            fields.len() - index
-        );
-    }
-    Ok(AdoptedHeader {
-        uuid: uuid.to_ascii_lowercase(),
-        properties,
-        extended_object,
-        added_values,
-    })
-}
-
-fn is_uuid(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => *byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
-        })
-}
-
-/// The index just past the `}` that closes the braced value opened at `open`.
-fn scan_braced_end(text: &str, open: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.get(open) != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut index = open;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => index = skip_string(bytes, index + 1)?,
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth = depth.checked_sub(1)?;
-                index += 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-/// The index just past the quote that closes a string whose body starts at
-/// `from` (`""` is an escaped quote).
-fn skip_string(bytes: &[u8], mut from: usize) -> Option<usize> {
-    loop {
-        let quote = from + bytes.get(from..)?.iter().position(|byte| *byte == b'"')?;
-        if bytes.get(quote + 1) == Some(&b'"') {
-            from = quote + 2;
-        } else {
-            return Some(quote + 1);
-        }
-    }
-}
-
-/// Where the tail of the md header at `open..end` starts: after the comment
-/// and its comma, i.e. after the fifth top-level field.
-fn header_tail_start(text: &str, open: usize, end: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut index = open + 1;
-    for _ in 0..5 {
-        while index < end && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        match *bytes.get(index)? {
-            b'{' => index = scan_braced_end(text, index)?,
-            b'"' => index = skip_string(bytes, index + 1)?,
-            _ => {
-                while index < end && !matches!(bytes[index], b',' | b'}') {
-                    index += 1;
-                }
-            }
-        }
-        while index < end && bytes[index].is_ascii_whitespace() {
-            index += 1;
-        }
-        if bytes.get(index) != Some(&b',') {
-            return None;
-        }
-        index += 1;
-    }
-    (index < end).then_some(index)
-}
-
-/// The top-level, comma separated fields of `tail` (no surrounding braces),
-/// untrimmed.
-fn split_top_level_fields(tail: &str) -> Result<Vec<&str>> {
-    let bytes = tail.as_bytes();
-    let mut fields = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' => {
-                index = skip_string(bytes, index + 1)
-                    .ok_or_else(|| anyhow!("unterminated string in an md header tail"))?;
-                continue;
-            }
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| anyhow!("unbalanced braces in an md header tail"))?
-            }
-            b',' if depth == 0 => {
-                fields.push(&tail[start..index]);
-                start = index + 1;
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    fields.push(&tail[start..]);
-    Ok(fields)
-}
+#[cfg(test)]
+use ibcmd_restructure::descriptor::adoption::header_name;
+pub(crate) use ibcmd_restructure::descriptor::adoption::{AdoptedHeader, normalize_descriptor};
 
 /// Reads the references of the configuration an extension extends, on the
 /// first request (see [`ExtensionContext::base_indexes`]).
@@ -1051,6 +734,25 @@ pub fn export_extension_image_to_source(
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<BaseIndexProvider>,
 ) -> Result<StorageImageSourceExportReport> {
+    export_extension_image_to_source_with_policy(
+        image,
+        output_dir,
+        source_version,
+        base_provider,
+        ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
+    )
+}
+
+/// The caller has admitted a full database CAS graph and owns the source
+/// operation; explicit diagnostic/CFE consumers retain their bounded policy.
+#[doc(hidden)]
+pub fn export_extension_image_to_source_with_policy(
+    image: &StorageImage,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    base_provider: Option<BaseIndexProvider>,
+    source_policy: ibcmd_core::source_policy::SourceOperationPolicy,
+) -> Result<StorageImageSourceExportReport> {
     let plan = StorageExportPlan::from_image(image);
     let records = plan
         .records()
@@ -1077,6 +779,7 @@ pub fn export_extension_image_to_source(
         source_version,
         base_provider,
         true,
+        source_policy,
     )
 }
 
@@ -1112,27 +815,110 @@ pub fn export_extension_entries_with_base_to_source(
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<BaseIndexProvider>,
 ) -> Result<StorageImageSourceExportReport> {
+    export_extension_entries_with_base_to_source_policy(
+        source_profile,
+        entries,
+        output_dir,
+        overwrite,
+        source_version,
+        base_provider,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+fn source_check() -> Result<(), StorageBuildError> {
+    ibcmd_cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+}
+
+fn checked_unpack(packed: &[u8], policy: SourceOperationPolicy) -> Result<Vec<u8>> {
+    if policy == SourceOperationPolicy::Bounded {
+        return inflate_raw_deflate(packed);
+    }
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    Ok(
+        PayloadDecoder::with_policy(ResourceLimits::for_input_bytes(packed.len() as u64), policy)
+            .decode_with_check(PayloadEncoding::RawDeflate, packed, &mut source_check)?
+            .into_bytes(),
+    )
+}
+
+fn packed_sha1(packed: &[u8], policy: SourceOperationPolicy) -> Result<[u8; 20]> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(Sha1::digest(packed).into());
+    }
+    let mut hash = Sha1::new();
+    for chunk in packed.chunks(8192) {
+        source_check()?;
+        hash.update(chunk);
+    }
+    source_check()?;
+    Ok(hash.finalize().into())
+}
+
+/// The exact modern contextual CFE compiler uses this Source entry point.
+/// Admission is still a complete standalone manifest and packed-content
+/// validation, not authority to stage or activate a database extension.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn export_extension_entries_with_base_to_source_policy(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    base_provider: Option<BaseIndexProvider>,
+    policy: SourceOperationPolicy,
+) -> Result<StorageImageSourceExportReport> {
     use std::collections::BTreeSet;
     let physical_entries = entries.len();
     let mut names = BTreeMap::new();
+    let mut folded = BTreeSet::new();
     for (name, payload) in &entries {
+        if policy == SourceOperationPolicy::Source {
+            source_check()?;
+            use ibcmd_restructure::service_cache::configuration_rows::{ROOT, VERSION, VERSIONS};
+            let normalized = name.trim_end_matches(' ').to_lowercase();
+            ensure!(
+                folded.insert(normalized.clone())
+                    && (normalized != CONFIGINFO_STORAGE_NAME || name == CONFIGINFO_STORAGE_NAME)
+                    && ![ROOT, VERSION, VERSIONS].contains(&normalized.as_str()),
+                "aliased or mixed Source CFE service/content name {name}"
+            );
+        }
         if names.insert(name.as_str(), payload.as_slice()).is_some() {
             bail!("duplicate CFE storage entry {name}");
         }
     }
     let configinfo = names
-        .get("configinfo")
+        .get(CONFIGINFO_STORAGE_NAME)
         .context("CFE configinfo is missing")?;
     let configinfo_bytes = configinfo.len();
-    let manifest = crate::mssql_extension_stage::validate_container_configinfo_manifest(
-        &ibcmd_module_blob::inflate_raw(configinfo)?,
-    )
-    .context("CFE configinfo manifest")?;
+    let manifest = if policy == SourceOperationPolicy::Source {
+        let plain = checked_unpack(configinfo, policy)?;
+        let manifest = crate::mssql_extension_stage::validate_configinfo_manifest_for_admission(
+            &plain,
+            &mut || source_check().map_err(|error| error.to_string()),
+        )
+        .context("CFE configinfo manifest")?;
+        let profile = ExtensionCreationProfile::from_storage_format(manifest.storage_format)
+            .context("unclassified Source CFE storage profile")?;
+        ensure!(
+            !manifest.identity.configuration_id.is_nil()
+                && profile.xml_dialect() == source_version.as_str(),
+            "Source CFE profile or configuration identity mismatch"
+        );
+        manifest
+    } else {
+        crate::mssql_extension_stage::validate_container_configinfo_manifest(
+            &ibcmd_module_blob::inflate_raw(configinfo)?,
+        )
+        .context("CFE configinfo manifest")?
+    };
     let root_name = manifest.identity.configuration_id.hyphenated().to_string();
     let root_payload = names.get(root_name.as_str()).with_context(|| {
         format!("CFE manifest maps missing row {root_name} (configuration root)")
     })?;
-    let root = normalize_row(root_payload)
+    let root = normalize_row(root_payload, policy)
         .context("CFE configuration root descriptor")?
         .context("CFE configuration root has no adopted header")?;
     if !root.is_root {
@@ -1140,23 +926,38 @@ pub fn export_extension_entries_with_base_to_source(
     }
     let mut mapped = BTreeSet::new();
     for entry in &manifest.entries {
+        if policy == SourceOperationPolicy::Source {
+            source_check()?;
+        }
         let payload = names
             .get(entry.logical_name.as_str())
             .with_context(|| format!("CFE manifest maps missing row {}", entry.logical_name))?;
-        if <[u8; 20]>::from(Sha1::digest(payload)) != entry.packed_sha1 {
+        if packed_sha1(payload, policy)? != entry.packed_sha1 {
             bail!("CFE manifest SHA-1 differs for {}", entry.logical_name);
+        }
+        if policy == SourceOperationPolicy::Source {
+            use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+            PayloadDecoder::with_policy(
+                ResourceLimits::for_input_bytes(payload.len() as u64),
+                policy,
+            )
+            .verify_with_check(
+                PayloadEncoding::RawDeflate,
+                payload,
+                &mut source_check,
+            )?;
         }
         mapped.insert(entry.logical_name.as_str());
     }
     for name in names.keys() {
-        if *name != "configinfo" && !mapped.contains(name) {
+        if *name != CONFIGINFO_STORAGE_NAME && !mapped.contains(name) {
             bail!("CFE storage row {name} is absent from configinfo");
         }
     }
     drop(names);
     let records = entries
         .into_iter()
-        .filter(|(name, _)| name != "configinfo")
+        .filter(|(name, _)| name != CONFIGINFO_STORAGE_NAME)
         .map(|(name, payload)| {
             (
                 DirectStorageExportRecord {
@@ -1178,6 +979,7 @@ pub fn export_extension_entries_with_base_to_source(
         source_version,
         base_provider,
         false,
+        policy,
     )?;
     report
         .storage
@@ -1212,6 +1014,7 @@ fn export_extension_records_to_source(
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<BaseIndexProvider>,
     write_dump_info: bool,
+    source_policy: ibcmd_core::source_policy::SourceOperationPolicy,
 ) -> Result<StorageImageSourceExportReport> {
     let mut rows = Vec::with_capacity(source_records.len());
     let mut records = Vec::with_capacity(source_records.len());
@@ -1233,12 +1036,12 @@ fn export_extension_records_to_source(
     for (record, payload) in source_records {
         packed_sha1.insert(
             record.logical_name.to_owned(),
-            <[u8; 20]>::from(Sha1::digest(&payload)),
+            self::packed_sha1(&payload, source_policy)?,
         );
         let packed_bytes = payload.len();
         let mut bytes = payload;
         if !record.logical_name.contains('.') {
-            match normalize_row(&bytes) {
+            match normalize_row(&bytes, source_policy) {
                 Ok(Some(normalized)) => {
                     adopted_rows.insert(record.logical_name.to_owned(), normalized.adopted.len());
                     if normalized.is_root {
@@ -1249,6 +1052,14 @@ fn export_extension_records_to_source(
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    if source_policy == SourceOperationPolicy::Source {
+                        source_check()?;
+                        // Source admission and strict stream failures are
+                        // terminal; do not continue after an interrupted read.
+                        if error.downcast_ref::<StorageBuildError>().is_some() {
+                            return Err(error);
+                        }
+                    }
                     refused.push(StorageExportEntryReport::failed_packed(
                         record.logical_name,
                         record.logical_key,
@@ -1283,7 +1094,9 @@ fn export_extension_records_to_source(
     for entry in &refused {
         packed_sha1.remove(&entry.logical_name);
     }
-    write_lab_normalized_rows(&rows)?;
+    if source_policy == SourceOperationPolicy::Bounded {
+        write_lab_normalized_rows(&rows)?;
+    }
 
     let guard = activate(
         ExtensionContext::new(adopted)
@@ -1311,6 +1124,7 @@ fn export_extension_records_to_source(
         // foreign references.
         None,
         write_dump_info,
+        source_policy,
     );
     let context = active();
     drop(guard);
@@ -1340,10 +1154,22 @@ fn export_extension_records_to_source(
             ));
         }
         if entry.disposition == StorageExportDisposition::Supported
-            && let Err(error) = adjust_form_files(output_dir, entry, &context, &original_payloads)
-                .and_then(|()| {
-                    adjust_predefined_files(output_dir, entry, &context, &original_payloads)
-                })
+            && let Err(error) = adjust_form_files(
+                output_dir,
+                entry,
+                &context,
+                &original_payloads,
+                source_policy,
+            )
+            .and_then(|()| {
+                adjust_predefined_files(
+                    output_dir,
+                    entry,
+                    &context,
+                    &original_payloads,
+                    source_policy,
+                )
+            })
         {
             fail_outputs(output_dir, entry, error);
             continue;
@@ -1353,7 +1179,7 @@ fn export_extension_records_to_source(
         {
             continue;
         }
-        if let Err(error) = project_outputs(output_dir, entry, &context) {
+        if let Err(error) = project_outputs(output_dir, entry, &context, source_policy) {
             fail_outputs(output_dir, entry, error);
         }
     }
@@ -1410,10 +1236,29 @@ pub(crate) fn base_indexes_from_rows(
     source_version: InfobaseConfigSourceVersion,
 ) -> ResolvedIndexes {
     let texts = super::build_metadata_text_rows(rows);
-    let types = super::build_metadata_type_indexes_from_texts(&texts);
-    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
+    base_indexes_from_texts(&texts, source_version)
+}
+
+pub(super) fn base_indexes_from_rows_checked(
+    rows: &[super::ConfigRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<ResolvedIndexes> {
+    let audit = super::build_metadata_text_rows_audited(rows);
+    ensure!(
+        audit.rows.len() == rows.len() && audit.misses.is_empty(),
+        "incomplete extension base metadata index"
+    );
+    Ok(base_indexes_from_texts(&audit.rows, source_version))
+}
+
+fn base_indexes_from_texts(
+    texts: &[super::MetadataTextRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> ResolvedIndexes {
+    let types = super::build_metadata_type_indexes_from_texts(texts);
+    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(texts);
     let declarations = super::refs::build_metadata_field_declaration_index_from_texts(
-        &texts,
+        texts,
         &objects.references,
         &types.references,
     );
@@ -1456,7 +1301,7 @@ pub(crate) fn base_indexes_from_rows(
         catalog_fields,
         constant_type_patterns,
         compatibility_mode: super::refs::configuration_compatibility_mode_from_texts(
-            &texts,
+            texts,
             source_version,
         ),
     }
@@ -1516,9 +1361,11 @@ struct NormalizedRow {
     is_root: bool,
 }
 
-fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
-    let Ok(plain) = inflate_raw_deflate(packed) else {
-        return Ok(None);
+fn normalize_row(packed: &[u8], policy: SourceOperationPolicy) -> Result<Option<NormalizedRow>> {
+    let plain = match checked_unpack(packed, policy) {
+        Ok(plain) => plain,
+        Err(error) if policy == SourceOperationPolicy::Source => return Err(error),
+        Err(_) => return Ok(None),
     };
     let Ok(text) = String::from_utf8(plain) else {
         return Ok(None);
@@ -1527,12 +1374,27 @@ fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
         Some(rest) => ("\u{feff}", rest),
         None => ("", text.as_str()),
     };
-    let normalized = normalize_descriptor(body)?;
+    let mut normalized = normalize_descriptor(body)?;
     if normalized.adopted.is_empty() {
         return Ok(None);
     }
     let is_root = normalized.text.trim_start().starts_with("{2,");
-    let packed = ibcmd_module_blob::deflate_raw(format!("{bom}{}", normalized.text).as_bytes())?;
+    let packed = if policy == SourceOperationPolicy::Source {
+        if !bom.is_empty() {
+            normalized.text.try_reserve(bom.len()).map_err(|error| {
+                StorageBuildError::AllocationFailed {
+                    resource: "extension normalized descriptor",
+                    reason: error.to_string(),
+                }
+            })?;
+            normalized.text.insert_str(0, bom);
+        }
+        ibcmd_module_blob::deflate_raw_checked(normalized.text.as_bytes(), &mut || {
+            source_check().map_err(Into::into)
+        })?
+    } else {
+        ibcmd_module_blob::deflate_raw(format!("{bom}{}", normalized.text).as_bytes())?
+    };
     Ok(Some(NormalizedRow {
         packed,
         adopted: normalized.adopted,
@@ -1547,69 +1409,15 @@ pub use ibcmd_restructure::descriptor::AdoptedObject;
 /// Children (attributes, sections) sit in the same rows and are not listed.
 pub fn adopted_objects(image: &StorageImage) -> Result<Vec<AdoptedObject>> {
     let plan = StorageExportPlan::from_image(image);
-    let mut objects = Vec::new();
-    for record in plan.records() {
-        if record.logical_name().contains('.') {
-            continue;
-        }
-        let payload = record.packed_payload().with_context(|| {
-            format!(
-                "failed to materialize storage record `{}`",
-                record.logical_key()
-            )
-        })?;
-        let Ok(plain) = inflate_raw_deflate(&payload) else {
-            continue;
-        };
-        let Ok(text) = String::from_utf8(plain) else {
-            continue;
-        };
-        let body = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let normalized = normalize_descriptor(body)
-            .with_context(|| format!("descriptor row {}", record.logical_name()))?;
-        let Some(first) = normalized.adopted.first() else {
-            continue;
-        };
-        if !first.uuid.eq_ignore_ascii_case(record.logical_name()) {
-            continue;
-        }
-        // A header no reader of ours can name is listed without a name: it is
-        // still found by its uuids.
-        let name = header_name(body, &first.uuid).unwrap_or_default();
-        objects.push(AdoptedObject {
-            row: record.logical_name().to_owned(),
-            uuid: first.uuid.clone(),
-            name,
-            extends: first.extended_object.clone(),
-        });
-    }
-    Ok(objects)
-}
-
-/// The quoted name that follows the identity `{1,0,<uuid>}` of a header.
-fn header_name(text: &str, uuid: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    let uuid = uuid.to_ascii_lowercase();
-    let at = ["{1,0,", "{0,0,"].iter().find_map(|opening| {
-        let identity = format!("{opening}{uuid}}}");
-        lower.find(&identity).map(|at| at + identity.len())
-    })?;
-    let rest = text[at..].trim_start_matches(|c| c == ',' || WHITESPACE.contains(&c));
-    let rest = rest.strip_prefix('"')?;
-    let mut name = String::new();
-    let mut chars = rest.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            if chars.peek() == Some(&'"') {
-                chars.next();
-                name.push('"');
-                continue;
-            }
-            return Some(name);
-        }
-        name.push(c);
-    }
-    None
+    let rows = plan
+        .records()
+        .iter()
+        .map(|record| Ok((record.logical_name().to_owned(), record.packed_payload()?)))
+        .collect::<Result<Vec<_>>>()?;
+    ibcmd_restructure::descriptor::adoption::adopted_objects(
+        rows.iter()
+            .map(|(name, packed)| (name.as_str(), packed.as_ref())),
+    )
 }
 
 /// The first packed platform version whose forms declare the
@@ -1629,6 +1437,7 @@ fn adjust_predefined_files(
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
     packed_rows: &BTreeMap<String, Vec<u8>>,
+    policy: SourceOperationPolicy,
 ) -> Result<()> {
     let Some(uuid) = entry.logical_name.strip_suffix(".1c") else {
         return Ok(());
@@ -1639,7 +1448,7 @@ fn adjust_predefined_files(
     let packed = packed_rows
         .get(&entry.logical_name)
         .context("the adopted predefined items row is missing")?;
-    let plain = inflate_raw_deflate(packed)?;
+    let plain = checked_unpack(packed, policy)?;
     let text = String::from_utf8(plain).context("predefined items row is not UTF-8")?;
     let states = ibcmd_dump_readers::extension::predefined::states(&text)?;
     for output in &entry.outputs {
@@ -1648,7 +1457,7 @@ fn adjust_predefined_files(
         }
         let path = output_dir.join(output);
         let xml =
-            std::fs::read_to_string(&path).with_context(|| format!("failed to read {output}"))?;
+            read_output_text(&path, policy).with_context(|| format!("failed to read {output}"))?;
         let projected = ibcmd_dump_readers::extension::predefined::rewrite(&xml, &states)?;
         std::fs::write(&path, projected.as_bytes())
             .with_context(|| format!("failed to write {output}"))?;
@@ -1668,6 +1477,7 @@ fn adjust_form_files(
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
     packed_rows: &BTreeMap<String, Vec<u8>>,
+    policy: SourceOperationPolicy,
 ) -> Result<()> {
     let adopted = entry
         .logical_name
@@ -1682,8 +1492,8 @@ fn adjust_form_files(
             continue;
         }
         let path = output_dir.join(output);
-        let bytes = std::fs::read(&path).with_context(|| format!("failed to read {output}"))?;
-        let text = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
+        let text =
+            read_output_text(&path, policy).with_context(|| format!("failed to read {output}"))?;
         let mut adjusted = text.clone();
         if let Some(upgraded) = form::upgrade_items(&adjusted) {
             adjusted = upgraded;
@@ -1692,8 +1502,13 @@ fn adjust_form_files(
             let packed = packed_rows
                 .get(&entry.logical_name)
                 .context("the adopted form's storage body is missing")?;
-            let body = ibcmd_metadata_blob::parse_form_body_blob(packed)
-                .context("the adopted form's storage body is not readable")?;
+            let body = if policy == SourceOperationPolicy::Source {
+                let plain = String::from_utf8(checked_unpack(packed, policy)?)?;
+                ibcmd_form_body::parse_form_body_plain(&plain)
+            } else {
+                ibcmd_metadata_blob::parse_form_body_blob(packed)
+            }
+            .context("the adopted form's storage body is not readable")?;
             form::check_call_types(&adjusted, &body.layout)?;
         }
         if old_root && !adjusted.contains("dcssch:") {
@@ -1730,14 +1545,15 @@ fn project_outputs(
     output_dir: &Path,
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
+    policy: SourceOperationPolicy,
 ) -> Result<()> {
     for output in &entry.outputs {
         if !output.ends_with(".xml") {
             continue;
         }
         let path = output_dir.join(output);
-        let bytes = std::fs::read(&path).with_context(|| format!("failed to read {output}"))?;
-        let text = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
+        let text =
+            read_output_text(&path, policy).with_context(|| format!("failed to read {output}"))?;
         if !text.contains("<MetaDataObject") {
             continue;
         }
@@ -1749,6 +1565,16 @@ fn project_outputs(
         }
     }
     Ok(())
+}
+
+fn read_output_text(path: &Path, policy: SourceOperationPolicy) -> Result<String> {
+    if policy == SourceOperationPolicy::Source {
+        Ok(String::from_utf8(
+            ibcmd_xml::source_tree::read_regular_source_bytes_checked(path, &mut source_check)?,
+        )?)
+    } else {
+        Ok(std::fs::read_to_string(path)?)
+    }
 }
 
 #[cfg(test)]

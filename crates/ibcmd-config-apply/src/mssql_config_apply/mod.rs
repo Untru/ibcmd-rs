@@ -26,7 +26,16 @@ pub mod dynamic;
 mod dynamic_metadata;
 mod dynamic_overlay;
 pub mod dynamic_platform85;
+mod empty_registration;
+mod enum_membership_recovery;
+mod enum_order;
+mod enum_reduction;
 pub mod errors;
+mod existing_catalog;
+mod existing_eds;
+mod existing_help;
+mod existing_registry_leaf;
+mod first;
 pub mod gate;
 pub mod model;
 pub mod objects;
@@ -34,6 +43,10 @@ mod params_marker;
 pub mod recovery;
 pub mod registrations;
 pub mod removals;
+pub mod repair;
+mod role_security;
+mod same_generation;
+mod scheduled_jobs;
 pub mod si;
 pub mod sqlgen;
 pub mod synonyms;
@@ -57,12 +70,21 @@ pub use errors::{
     NativeCommand, NeedsNativeApply,
 };
 use gate::{ConservativeGate, GateInput, GateVerdict, StructuralGate, StructurePhase};
-use model::{RowMeta, hex_lower, quote_ident, quote_string};
+use model::{RowMeta, RowName, classify_name, hex_lower, quote_ident, quote_string};
 use sqlgen::{
     AppendedFile, FilesRewrite, Fingerprint, NewRegistration, NodeLiteral, ParamsRewrite,
     ScriptInputs, fingerprint_select, render_apply_script, replaced_source, special_config_source,
     special_params_source, staged_source,
 };
+
+enum LimitedExistingScope {
+    Catalog(existing_catalog::ExistingCatalog),
+    Eds(Box<crate::apply_check::Verdict>),
+    Help(Box<crate::apply_check::Verdict>),
+    RegistryLeaf,
+    HelpFold,
+    Identical,
+}
 
 /// How the apply learns that nobody else is connected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -194,7 +216,8 @@ fn xml_version_of(profile: MssqlNativePlatformProfile) -> Option<&'static str> {
     match profile {
         MssqlNativePlatformProfile::Platform8_3_27_1989
         | MssqlNativePlatformProfile::Platform8_3_27_2214 => Some("2.20"),
-        MssqlNativePlatformProfile::Platform8_5_1_1150 => Some("2.21"),
+        MssqlNativePlatformProfile::Platform8_5_1_1150
+        | MssqlNativePlatformProfile::Platform8_5_1_1529 => Some("2.21"),
     }
 }
 
@@ -231,6 +254,10 @@ fn restructure_gate<'a>(
     sql: &'a SqlExec,
     options: &ConfigApplyOptions,
 ) -> Result<Box<dyn StructuralGate + 'a>> {
+    let mut plan_options = crate::restructure::plan::PlanOptions::default();
+    if options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1529 {
+        plan_options.name_allocation = crate::restructure::plan::NameAllocation::Platform85_1529;
+    }
     match kind {
         AllowRestructure::S1 => Ok(Box::new(gate::FirstThen::new(
             Box::new(ApplyCheckGate::new(
@@ -241,7 +268,7 @@ fn restructure_gate<'a>(
                 crate::restructure::s1::S1Gate::new(
                     sql,
                     options.conservative_gate(),
-                    crate::restructure::plan::PlanOptions::default(),
+                    plan_options,
                     options.read_adoptions,
                 )
                 .xml_version(xml_version_of(options.platform_profile))
@@ -562,7 +589,7 @@ pub(crate) fn require_no_unfinished_operation(client: &dyn SqlClient, db: &str) 
     )?;
     if left_over != 0 {
         return Err(NeedsNativeApply::repair(format!(
-            "{left_over} row(s) of an unfinished operation (commit / dynamicCommit / dbStruFinal / convertPhase / erase_save / deleted / *.new) are recorded in Config or ConfigSave; run the native `ibcmd infobase config repair` first"
+            "{left_over} row(s) of an unfinished operation (commit / dynamicCommit / dbStruFinal / convertPhase / erase_save / deleted / *.new) are recorded in Config or ConfigSave"
         ))
         .into());
     }
@@ -574,13 +601,7 @@ pub(crate) fn require_settled_storage(client: &dyn SqlClient, db: &str) -> Resul
     // An overlay of a dynamic update in Params (a `.si` row under an alias name)
     // is folded by the native apply's `.si` promotion; this apply only folds
     // `Config`, so it leaves such a database to the native one.
-    let params_overlays = scalar_i64(
-        client,
-        &format!(
-            "SELECT COUNT_BIG(*) FROM {db}.dbo.Params WHERE FileName LIKE {}",
-            sqlgen::ALIAS_PATTERN
-        ),
-    )?;
+    let params_overlays = params_overlay_count(client, db)?;
     if params_overlays != 0 {
         return Err(NeedsNativeApply::apply(format!(
             "Params holds {params_overlays} dynamic-update overlay row(s) (names with _dynupdate_): run the native `ibcmd infobase config apply`"
@@ -588,6 +609,16 @@ pub(crate) fn require_settled_storage(client: &dyn SqlClient, db: &str) -> Resul
         .into());
     }
     require_schema_settled(client, db)
+}
+
+fn params_overlay_count(client: &dyn SqlClient, db: &str) -> Result<i64> {
+    scalar_i64(
+        client,
+        &format!(
+            "SELECT COUNT_BIG(*) FROM {db}.dbo.Params WHERE FileName LIKE {}",
+            sqlgen::ALIAS_PATTERN
+        ),
+    )
 }
 
 /// The schema must be settled even when the bounded dynamic path accepts measured Params aliases.
@@ -601,7 +632,7 @@ pub(crate) fn require_schema_settled(client: &dyn SqlClient, db: &str) -> Result
     )?;
     if unsettled != 0 {
         return Err(NeedsNativeApply::repair(format!(
-            "SchemaStorage is not settled ({unsettled} row(s) with Status other than 100): an interrupted restructuring or apply; run the native `ibcmd infobase config repair` first"
+            "SchemaStorage is not settled ({unsettled} row(s) with Status other than 100): an interrupted restructuring or apply"
         ))
         .into());
     }
@@ -961,6 +992,8 @@ pub struct ConfigApplyPlan {
     new: objects::NewObjects,
     registration: registrations::RegistrationPlan,
     removals: removals::Removals,
+    first: Option<first::FirstPublication>,
+    bound_special_rows: Option<Vec<recovery::BoundSpecialRow>>,
 }
 
 pub fn plan(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<ConfigApplyPlan> {
@@ -984,7 +1017,7 @@ pub fn plan_with_gate(
     let mut timings = ApplyTimings::default();
 
     let started = Instant::now();
-    let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
+    let storage = crate::mssql_platform_profile::verify_initial_mssql_storage_profile(
         options.platform_profile,
         client,
         database,
@@ -1012,7 +1045,60 @@ pub fn plan_with_gate(
             new: objects::NewObjects::default(),
             registration: registrations::RegistrationPlan::default(),
             removals: removals::Removals::default(),
+            first: None,
+            bound_special_rows: None,
         });
+    }
+    // A repaired first publication retains exact ConfigSave copies under
+    // the native prepublication suffix. Route only a possible all-clone
+    // inventory; first::plan proves complete parts, headers, schema and
+    // temporary service ownership before admitting any write.
+    let suffix = ibcmd_restructure::service_cache::configuration_rows::PREPUBLICATION_SUFFIX;
+    if scalar_i64(
+        client,
+        &format!(
+            "SELECT COUNT_BIG(*) FROM {db}.dbo.Config WHERE RIGHT(FileName,{})<>N'{}'",
+            suffix.len(),
+            quote_string(suffix)
+        ),
+    )? == 0
+    {
+        let mut plan = first::plan(client, options, report, staged, &storage)?;
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        plan.report.timings = timings;
+        return Ok(plan);
+    }
+    // A separate measured scope does not imply the full existing-publication
+    // capability. An initial-only profile without it still refuses here.
+    let limited_existing = options
+        .platform_profile
+        .require_config_apply_supported()
+        .is_err();
+    if limited_existing {
+        options
+            .platform_profile
+            .require_existing_catalog_apply_supported()
+            .or_else(|_| {
+                options
+                    .platform_profile
+                    .require_existing_help_apply_supported()
+            })
+            .or_else(|_| {
+                options
+                    .platform_profile
+                    .require_existing_eds_apply_supported()
+            })
+            .or_else(|_| {
+                options
+                    .platform_profile
+                    .require_existing_registry_leaf_apply_supported()
+            })
+            .or_else(|_| {
+                options
+                    .platform_profile
+                    .require_identical_stage_apply_supported()
+            })?;
     }
     let replaced = read_row_metas(
         client,
@@ -1028,12 +1114,68 @@ pub fn plan_with_gate(
     )?;
     require_no_unfinished_operation(client, &db)?;
     // The change registrations exist with their file lists or not at all.
-    let has_change_registrations = scalar_i64(
+    let has_change_registrations = empty_registration::read_presence(client, database)?;
+
+    let active: HashMap<(String, i32), RowMeta> = replaced
+        .iter()
+        .cloned()
+        .map(|row| (row.key(), row))
+        .collect();
+    let config_marker = read_blob(client, database, "Config", "DynamicallyUpdated")?;
+    let params_marker = read_blob(client, database, "Params", "DynamicallyUpdated")?;
+    let bootstrap_profile = match options.platform_profile {
+        MssqlNativePlatformProfile::Platform8_5_1_1150
+        | MssqlNativePlatformProfile::Platform8_5_1_1529 => {
+            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
+        }
+        _ => ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83,
+    };
+    // Prove ordinary root membership before the legacy form/template removal
+    // and insertion analyzers. Only the complete shared projection can
+    // account for a root leaf; the hint alone never grants admission.
+    let registry_ordinary = matches!(
+        options.platform_profile,
+        MssqlNativePlatformProfile::Platform8_3_27_2214
+            | MssqlNativePlatformProfile::Platform8_5_1_1529
+    ) && special.is_empty()
+        && config_marker.is_none()
+        && params_marker.is_none();
+    let registry_candidate = existing_registry_leaf::candidate_scope(
         client,
-        &format!(
-            "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR', N'U') IS NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps', N'U') IS NULL THEN 0 ELSE 1 END"
-        ),
-    )? == 1;
+        database,
+        &staged,
+        &active,
+        registry_ordinary,
+    )?;
+    anyhow::ensure!(
+        !registry_candidate.requires_scheduled_job() || registry_ordinary,
+        "ScheduledJob Schedule or definition removal requires the exact ordinary publication scope"
+    );
+    let distributed_display_hint = has_change_registrations
+        && staged
+            .iter()
+            .any(|row| matches!(classify_name(&row.name), RowName::Descriptor(_)));
+    let registry_leaf = if registry_ordinary
+        && (registry_candidate.selected() || distributed_display_hint)
+    {
+        let proof =
+            existing_registry_leaf::plan(client, database, bootstrap_profile, &staged, &active)?;
+        if proof.is_some() && limited_existing {
+            options
+                .platform_profile
+                .require_existing_registry_leaf_apply_supported()?;
+        }
+        proof
+    } else {
+        None
+    };
+    anyhow::ensure!(
+        !registry_candidate.requires_scheduled_job()
+            || registry_leaf
+                .as_ref()
+                .is_some_and(|proof| proof.scheduled_jobs.is_some()),
+        "ScheduledJob Schedule or definition removal lacks its complete held runtime proof"
+    );
 
     // The stage's list of removals (`deleted`). The native apply never deletes a row that a staged
     // row does not replace; a removal travels in this list. The list is answered name by name:
@@ -1053,7 +1195,21 @@ pub fn plan_with_gate(
     // the list names removals and the gate said it judges them
     let mut judged_deleted = false;
     let mut removals = removals::Removals::default();
-    if staged
+    if let Some(proof) = &registry_leaf
+        && !proof.removed_rows.is_empty()
+    {
+        removals.rows = proof.removed_rows.clone();
+        removals.accounted = removals
+            .rows
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        consumed.insert("deleted".to_owned());
+        consumed_note = Some(format!(
+            "{} exact registry-only root descriptors removed",
+            removals.rows.len()
+        ));
+    } else if staged
         .iter()
         .any(|row| row.name.eq_ignore_ascii_case("deleted"))
     {
@@ -1159,14 +1315,9 @@ pub fn plan_with_gate(
             }
         }
     }
-    require_settled_storage(client, &db)?;
+    require_schema_settled(client, &db)?;
     timings.inventory_ms = ms(started);
 
-    let active: HashMap<(String, i32), RowMeta> = replaced
-        .iter()
-        .cloned()
-        .map(|row| (row.key(), row))
-        .collect();
     let staged_bytes: i64 = staged.iter().map(|row| row.byte_len).sum();
     let mut stage = StageSummary {
         rows: staged.len(),
@@ -1203,11 +1354,21 @@ pub fn plan_with_gate(
         .filter(|row| !staged_keys.contains(&row.key()))
         .count();
 
-    // versions: the staged row replaces the ordinary one and names a new
-    // generation.
-    let staged_versions = read_blob(client, database, "ConfigSave", "versions")?
-        .ok_or_else(|| anyhow!("ConfigSave holds no versions row: not a complete stage"))?;
-    let staged_versions = versions::parse_versions(&staged_versions)?;
+    // versions: bind the complete staged/active rows to their physical
+    // censuses. Ordinary publication usually names a new generation; the
+    // exact identical-stage case is separately proved below.
+    use crate::snapshot::mssql::SelectedTable;
+    use ibcmd_restructure::service_cache::configuration_rows;
+    let staged_versions = same_generation::read_bound_service(
+        client,
+        database,
+        SelectedTable::ConfigSave,
+        configuration_rows::VERSIONS,
+        &staged,
+    )?;
+    let staged_versions = versions::parse_versions_plain(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&staged_versions)?,
+    )?;
     // A delta stage (the rows of a few objects and `versions`) is a stage too:
     // the native apply takes it and keeps the active `root` and `version`.
     for service in ["root", "version"] {
@@ -1217,21 +1378,103 @@ pub fn plan_with_gate(
             ));
         }
     }
-    let active_versions = read_blob(client, database, "Config", "versions")?
-        .ok_or_else(|| anyhow!("Config holds no versions row"))?;
-    let active_versions = versions::parse_versions(&active_versions)?;
-    let config_marker = read_blob(client, database, "Config", "DynamicallyUpdated")?;
-    let params_marker = read_blob(client, database, "Params", "DynamicallyUpdated")?;
+    let active_versions = same_generation::read_bound_service(
+        client,
+        database,
+        SelectedTable::Config,
+        configuration_rows::VERSIONS,
+        &replaced,
+    )?;
+    let active_versions = versions::parse_versions_plain(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&active_versions)?,
+    )?;
     let history =
         versions::parse_dynamic_history(config_marker.as_deref(), params_marker.as_deref())?;
-    let mut known = vec![active_versions.generation];
-    known.extend(history.generations.iter().copied());
-    if known.contains(&staged_versions.generation) {
+    let fold_profile = matches!(
+        options.platform_profile,
+        MssqlNativePlatformProfile::Platform8_3_27_2214
+            | MssqlNativePlatformProfile::Platform8_5_1_1529
+    );
+    let help_fold_body = if fold_profile
+        && !history.generations.is_empty()
+        && params_overlay_count(client, &db)? > 0
+    {
+        existing_help::paired_fold_body(&staged, &active)
+    } else {
+        None
+    };
+    if help_fold_body.is_none() {
+        require_settled_storage(client, &db)?;
+    } else {
+        anyhow::ensure!(
+            options.recovery_blobs == RecoveryBlobs::Changed,
+            "typed Help fold requires changed Config recovery blobs to preserve overwritten ordinary rows"
+        );
+        anyhow::ensure!(
+            !has_change_registrations
+                && removals.is_empty()
+                && consumed.is_empty()
+                && dropped_rows.is_empty()
+                && !judged_deleted
+                && scalar_i64(
+                    client,
+                    &format!(
+                        "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfo) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfoNGS) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestruct) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestructNGS) THEN 0 ELSE 1 END"
+                    )
+                )? == 1,
+            "typed Help folding requires no extension, registration or removal state"
+        );
+    }
+    let identical_generation = if active_versions.generation == staged_versions.generation {
+        let all_active = read_row_metas(
+            client,
+            &format!("SELECT {ROW_COLUMNS} FROM {db}.dbo.Config ORDER BY FileName, PartNo"),
+        )?;
+        anyhow::ensure!(
+            all_active == replaced,
+            "same-generation stage does not replace the complete active inventory"
+        );
+        anyhow::ensure!(
+            !has_change_registrations
+                && special.is_empty()
+                && removals.is_empty()
+                && !judged_deleted
+                && dropped_rows.is_empty()
+                && consumed.len() == 1
+                && consumed.contains(configuration_rows::DELETED)
+                && scalar_i64(
+                    client,
+                    &format!(
+                        "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfo) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfoNGS) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestruct) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestructNGS) THEN 0 ELSE 1 END"
+                    )
+                )? == 1,
+            "same-generation stage has unmeasured registration, extension, removal or alias state"
+        );
+        let deleted = same_generation::read_bound_service(
+            client,
+            database,
+            SelectedTable::ConfigSave,
+            configuration_rows::DELETED,
+            &staged,
+        )?;
+        Some(same_generation::prove(same_generation::StageFacts {
+            active: &all_active,
+            staged: &staged,
+            active_versions: &active_versions,
+            staged_versions: &staged_versions,
+            deleted_packed: &deleted,
+            no_history: config_marker.is_none()
+                && params_marker.is_none()
+                && history.generations.is_empty(),
+        })?)
+    } else if history.generations.contains(&staged_versions.generation) {
         bail!(
             "the staged versions row reuses generation {}: the stage was made against another state",
             staged_versions.generation
         );
-    }
+    } else {
+        None
+    };
     let listed: std::collections::HashSet<String> = staged_versions
         .entries
         .iter()
@@ -1308,13 +1551,17 @@ pub fn plan_with_gate(
 
     // New rows: a form or template an existing object gains, or a body row.
     let started = Instant::now();
-    let analysis = objects::analyze(&objects::AnalysisInput {
-        client,
-        database,
-        staged: &staged,
-        active: &active,
-        has_change_registrations,
-    })?;
+    let analysis = if registry_leaf.is_some() {
+        objects::Analysis::default()
+    } else {
+        objects::analyze(&objects::AnalysisInput {
+            client,
+            database,
+            staged: &staged,
+            active: &active,
+            has_change_registrations,
+        })?
+    };
     let new = analysis.new;
     let mut analysis_blockers = analysis.blockers;
     // New objects are measured on 8.3.27 only: their registrations, node rule and
@@ -1356,14 +1603,147 @@ pub fn plan_with_gate(
         }
     }
 
+    let registry_possible = matches!(
+        options.platform_profile,
+        MssqlNativePlatformProfile::Platform8_3_27_2214
+            | MssqlNativePlatformProfile::Platform8_5_1_1529
+    ) && identical_generation.is_none()
+        && (!has_change_registrations
+            || registry_leaf
+                .as_ref()
+                .is_some_and(|proof| proof.distributed_registration_bound))
+        && config_marker.is_none()
+        && params_marker.is_none()
+        && history.generations.is_empty()
+        && special.is_empty()
+        && (removals.is_empty() || registry_leaf.is_some())
+        && new.is_empty()
+        && !judged_deleted
+        && dropped_rows.is_empty()
+        && consumed
+            .iter()
+            .all(|name| name == configuration_rows::DELETED);
+    anyhow::ensure!(
+        registry_leaf.is_none() || registry_possible,
+        "registry-only root leaf requires an ordinary exclusive stage"
+    );
+    let limited_scope = if limited_existing && identical_generation.is_some() {
+        options
+            .platform_profile
+            .require_identical_stage_apply_supported()?;
+        Some(LimitedExistingScope::Identical)
+    } else if limited_existing && help_fold_body.is_some() {
+        options
+            .platform_profile
+            .require_existing_help_apply_supported()?;
+        let check = crate::apply_check::check_staged(
+            sql,
+            database,
+            xml_version_of(options.platform_profile),
+        )?;
+        anyhow::ensure!(
+            check.is_conclusive()
+                && !check.needs_restructuring
+                && new.is_empty()
+                && check.stats.unreadable == 0
+                && check.stats.body_files_not_compared == 0
+                && check.stats.added_files == 0
+                && check.stats.removed_files == 0
+                && check.stats.format_upgrades == 0,
+            "typed Help fold requires a conclusive in-place comparison"
+        );
+        Some(LimitedExistingScope::HelpFold)
+    } else if limited_existing && registry_leaf.is_some() {
+        Some(LimitedExistingScope::RegistryLeaf)
+    } else if limited_existing {
+        anyhow::ensure!(
+            !has_change_registrations
+                && history.generations.is_empty()
+                && special.is_empty()
+                && removals.is_empty()
+                && new.is_empty()
+                && dropped_rows.is_empty()
+                && scalar_i64(
+                    client,
+                    &format!(
+                        "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ExtensionsInfo', N'U') IS NULL THEN 0 ELSE (SELECT COUNT_BIG(*) FROM {db}.dbo._ExtensionsInfo) END"
+                    )
+                )? == 0,
+            "exact 1529 existing apply has unmeasured registrations, removals, new objects, dynamic state or extensions"
+        );
+        let check = crate::apply_check::check_staged(
+            sql,
+            database,
+            xml_version_of(options.platform_profile),
+        )?;
+        if crate::portable::retained_leaf_candidate(&check)
+            || crate::portable::registry_membership_candidate(&check)
+        {
+            options
+                .platform_profile
+                .require_existing_registry_leaf_apply_supported()?;
+            anyhow::ensure!(
+                registry_possible,
+                "retained root leaf requires an ordinary exclusive stage"
+            );
+            anyhow::bail!("exact-build root leaf scope was not proved");
+        } else {
+            let catalog = options
+                .platform_profile
+                .require_existing_catalog_apply_supported()
+                .and_then(|()| existing_catalog::admit(&check, &staged, &active, &consumed));
+            match catalog {
+                Ok(scope)
+                    if !judged_deleted
+                        || matches!(
+                            scope,
+                            existing_catalog::ExistingCatalog::OwnAttributes { removes: true }
+                        ) =>
+                {
+                    Some(LimitedExistingScope::Catalog(scope))
+                }
+                Ok(_) => {
+                    anyhow::bail!("exact 1529 inline deletions require proved own field removals")
+                }
+                Err(error) if judged_deleted => {
+                    return Err(error.context(
+                        "exact 1529 inline deletions are not bound to the own field transition",
+                    ));
+                }
+                Err(_) if existing_eds::candidate(&check) => {
+                    options
+                        .platform_profile
+                        .require_existing_eds_apply_supported()?;
+                    Some(LimitedExistingScope::Eds(Box::new(check)))
+                }
+                Err(catalog_error) => {
+                    options
+                        .platform_profile
+                        .require_existing_help_apply_supported()
+                        .with_context(|| {
+                            format!("existing Catalog admission refused: {catalog_error:#}")
+                        })?;
+                    Some(LimitedExistingScope::Help(Box::new(check)))
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     // The structural gate.
-    // The owners' descriptors that differ from the active ones by references only: to the new objects
-    // and from the removed ones. The names the apply deletes itself (the removed objects' rows and the
+    // Owners proved to differ by references to new/removed objects, or by
+    // the exact complete retained leaf projection above. The names the apply deletes itself (the removed objects' rows and the
     // rows of a dynamic update) are not for a gate that judges the list to look at.
     let accepted_owners: std::collections::HashSet<String> = new
         .owners
         .iter()
         .chain(removals.owners.iter())
+        .chain(
+            registry_leaf
+                .iter()
+                .flat_map(|proof| proof.descriptors.iter()),
+        )
         .cloned()
         .collect();
     let removed_names: std::collections::HashSet<String> = removals
@@ -1372,14 +1752,47 @@ pub fn plan_with_gate(
         .cloned()
         .chain(dropped_rows.iter().map(|name| name.to_ascii_lowercase()))
         .collect();
+    let accepted_new_rows = new
+        .rows
+        .iter()
+        .chain(
+            registry_leaf
+                .iter()
+                .flat_map(|proof| proof.added_rows.iter()),
+        )
+        .cloned()
+        .collect();
+    let accepted_optional_leaf_bodies = registry_leaf
+        .iter()
+        .flat_map(|proof| proof.optional_leaf_bodies.iter().cloned())
+        .collect();
+    let mut new_object_kinds = new.kinds.clone();
+    if let Some(proof) = &registry_leaf {
+        new_object_kinds.extend(
+            proof
+                .new_leaf_kinds
+                .iter()
+                .map(|(id, kind)| (id.clone(), *kind)),
+        );
+    }
     let mut verdict = structural_gate.check(&GateInput {
         client,
         database,
         staged: &staged,
         active: &active,
-        accepted_new_rows: &new.rows,
+        accepted_new_rows: &accepted_new_rows,
         accepted_owner_descriptors: &accepted_owners,
-        new_object_kinds: &new.kinds,
+        accepted_palette_version: registry_leaf
+            .as_ref()
+            .is_some_and(|proof| proof.palette_version_changed),
+        accepted_optional_leaf_bodies: &accepted_optional_leaf_bodies,
+        accepted_default_role_root: registry_leaf
+            .as_ref()
+            .and_then(|proof| proof.role_default_root.as_deref()),
+        accepted_registry_reasons: registry_leaf
+            .as_ref()
+            .and_then(existing_registry_leaf::BoundRegistryEdit::gate_reasons),
+        new_object_kinds: &new_object_kinds,
         consumed_rows: &consumed,
         removed_rows: &removed_names,
     })?;
@@ -1387,6 +1800,61 @@ pub fn plan_with_gate(
     // A gate that lets a restructuring through hands over the structure work: T-SQL for this
     // transaction and the cache rows it makes stale (docs/apply/own-apply.md, "Restructuring").
     let structure = structural_gate.take_structure();
+    let node_prefix = format!("_{}", ibcmd_restructure::names::EXCHANGE_NODE_KIND);
+    let changes_node = structure.as_ref().is_some_and(|phase| {
+        phase.tables.iter().any(|table| {
+            table.strip_prefix(&node_prefix).is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+    });
+    anyhow::ensure!(
+        !changes_node || !has_change_registrations,
+        "retained ExchangePlan own fields require actual configuration-registration table absence"
+    );
+    anyhow::ensure!(
+        registry_leaf.is_none() || structure.is_none(),
+        "retained root leaf scope cannot mix structural work"
+    );
+    let eds_service_required = verdict.requires_eds_service_projection;
+    if eds_service_required {
+        anyhow::ensure!(
+            structure.is_none()
+                && new.is_empty()
+                && removals.is_empty()
+                && history.generations.is_empty()
+                && special.is_empty()
+                && !has_change_registrations
+                && !judged_deleted
+                && dropped_rows.is_empty()
+                && scalar_i64(
+                    client,
+                    &format!(
+                        "SELECT CASE WHEN OBJECT_ID(N'{db}.dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'{db}.dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfo) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsInfoNGS) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestruct) OR EXISTS (SELECT 1 FROM {db}.dbo._ExtensionsRestructNGS) THEN 0 ELSE 1 END"
+                    )
+                )? == 1,
+            "existing EDS service projection cannot mix structural, dynamic, registration, extension or lifecycle work"
+        );
+    }
+    if let Some(scope) = &limited_scope {
+        anyhow::ensure!(
+            match scope {
+                LimitedExistingScope::Catalog(existing_catalog::ExistingCatalog::Comment)
+                | LimitedExistingScope::Eds(_)
+                | LimitedExistingScope::Identical
+                | LimitedExistingScope::Help(_)
+                | LimitedExistingScope::RegistryLeaf
+                | LimitedExistingScope::HelpFold => !judged_deleted && structure.is_none(),
+                LimitedExistingScope::Catalog(
+                    existing_catalog::ExistingCatalog::OwnAttributes { removes },
+                ) => structure.as_ref().is_some_and(|phase| phase.name_allocation
+                    == crate::restructure::plan::NameAllocation::Platform85_1529
+                    && *removes == judged_deleted
+                    && (!*removes || phase.consumed_staged_rows != 0)),
+            },
+            "exact 1529 existing admission does not match the planned structural publication"
+        );
+    }
     // The catalogs and documents the structure phase creates (S1-F): the phase answers for the objects and
     // their rows (the analysis above knows a new form or template only), this apply moves the rows like any
     // staged row and registers the objects like a new form.
@@ -1446,7 +1914,12 @@ pub fn plan_with_gate(
     }
 
     // Files.MobileVersions.dat: a fresh GUID at the head.
-    let (files_rewrites, mobile_before) = plan_mobile_versions(client, database, &mut report)?;
+    let (files_rewrites, mut mobile_before) =
+        if help_fold_body.is_some() || identical_generation.is_some() {
+            (Vec::new(), None)
+        } else {
+            plan_mobile_versions(client, database, &mut report)?
+        };
 
     // The `Params` rows to rewrite: the search information of new objects.
     // The `.ui` rows (the platform's configuration-licensing records) are never
@@ -1485,9 +1958,11 @@ pub fn plan_with_gate(
         })
         .map(|row| row.name.clone())
         .collect();
-    let mut synonym_records = 0usize;
+    let mut synonym_records = registry_leaf
+        .as_ref()
+        .map_or(0, |proof| proof.header_changes);
     let synonyms_started = Instant::now();
-    if !staged_descriptors.is_empty() {
+    if registry_leaf.is_none() && identical_generation.is_none() && !staged_descriptors.is_empty() {
         let synonym_error = |error: anyhow::Error| {
             anyhow::Error::from(NeedsNativeApply::apply(format!(
                 "the object registry cannot be edited for the changed synonyms: {error:#}; run the native `ibcmd infobase config apply`"
@@ -1505,6 +1980,125 @@ pub fn plan_with_gate(
         timings.synonyms_ms = ms(synonyms_started);
     }
 
+    // Only the ordinary exclusive existing configuration is measured here.
+    // Dynamic folding and structural/owned-object lifecycle have their own
+    // effective-row semantics and must not reuse this physical overlay proof.
+    let ordinary_existing = history.generations.is_empty()
+        && special.is_empty()
+        && structure.is_none()
+        && (removals.rows.is_empty() || registry_leaf.is_some())
+        && new.is_empty()
+        && created.is_empty();
+    let mut help = if let Some(body_name) = help_fold_body {
+        anyhow::ensure!(
+            structure.is_none() && removals.rows.is_empty() && new.is_empty() && created.is_empty(),
+            "typed Help fold cannot mix restructuring or object lifecycle"
+        );
+        let profile = if options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1529
+        {
+            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform85
+        } else {
+            ibcmd_restructure_engine::restructure::bootstrap::BootstrapProfile::Platform83
+        };
+        let mut fold = existing_help::plan_fold(
+            client,
+            database,
+            existing_help::HistoryAdmission {
+                history: &history,
+                config_inventory: &special,
+                effective_versions: None,
+                staged_versions: &staged_versions,
+                profile,
+                body_name,
+            },
+            &mut params_rewrites,
+        )
+        .map_err(|e| NeedsNativeApply::apply(format!("typed Help fold: {e:#}")))?;
+        fold.guard
+            .push_str(&dynamic_overlay::guard("ConfigSave", "1=1", &staged));
+        fold.guard.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfo WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfoNGS WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestruct WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestructNGS WITH (UPDLOCK,HOLDLOCK)) THROW 57316, 'Help fold registration/extension preimage drifted', 1;\n");
+        mobile_before = fold.mobile_before.take();
+        fold
+    } else if ordinary_existing {
+        existing_help::plan(
+            client,
+            database,
+            &active_versions,
+            &staged_versions,
+            bootstrap_profile,
+            &mut params_rewrites,
+            if let Some(proof) = &registry_leaf {
+                Some(existing_help::OrdinaryScope::RegistryLeaf(proof))
+            } else {
+                match &limited_scope {
+                    Some(LimitedExistingScope::Help(check)) => Some(
+                        existing_help::OrdinaryScope::Help(existing_help::ScopedAdmission {
+                            check,
+                            staged: &staged,
+                            active: &active,
+                        }),
+                    ),
+                    Some(LimitedExistingScope::Eds(check)) => Some(
+                        existing_help::OrdinaryScope::Eds(existing_eds::ScopedAdmission {
+                            check,
+                            staged: &staged,
+                            active: &active,
+                            consumed: &consumed,
+                        }),
+                    ),
+                    _ => None,
+                }
+            },
+            &staged,
+        )
+        .context("plan existing Help service publication")?
+    } else if history.generations.is_empty() && special.is_empty() && structure.is_some() {
+        existing_help::plan_structural_epoch(client, database, &mut params_rewrites)
+            .context("plan structural SI service publication")?
+    } else {
+        let help_scope = matches!(
+            limited_scope,
+            Some(
+                LimitedExistingScope::Help(_)
+                    | LimitedExistingScope::Eds(_)
+                    | LimitedExistingScope::RegistryLeaf
+            )
+        );
+        anyhow::ensure!(
+            !help_scope && registry_leaf.is_none(),
+            "exact 1529 Help admission requires ordinary exclusive publication"
+        );
+        existing_help::HelpPublication::default()
+    };
+
+    if !ordinary_existing {
+        help.guard
+            .push_str(&existing_help::plan_nonordinary_template_guard(
+                client,
+                database,
+                &active_versions,
+                &staged_versions,
+                bootstrap_profile,
+                &staged,
+                !history.generations.is_empty() || !special.is_empty(),
+            )?);
+    }
+
+    anyhow::ensure!(
+        help.eds_service_reconciled == eds_service_required,
+        "existing EDS raw service plan differs from the structural gate"
+    );
+    if identical_generation.is_some() {
+        let (guard, rewrite) = same_generation::plan_mobile_epoch(client, database)?;
+        help.guard.push_str(&guard);
+        help.rewrites.push(rewrite);
+    }
+    if eds_service_required {
+        // Revalidate the no-extension/no-registration preimage after acquiring
+        // the actual publication locks, just as for measured Help folding.
+        help.guard.push_str("IF OBJECT_ID(N'dbo._ConfigChngR',N'U') IS NOT NULL OR OBJECT_ID(N'dbo._ConfigChngR_ExtProps',N'U') IS NOT NULL OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfo WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsInfoNGS WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestruct WITH (UPDLOCK,HOLDLOCK)) OR EXISTS (SELECT 1 FROM dbo._ExtensionsRestructNGS WITH (UPDLOCK,HOLDLOCK)) THROW 57316, 'EDS registration/extension preimage drifted', 1;\n");
+    }
+
     // The change registrations of the nodes of distributed infobases: the rows a node with no rows gets
     // for the objects this stage changes (docs/apply/own-apply.md, "Exchange plans").
     // A removed object is registered like an object that owns a staged row: its message numbers are reset and a
@@ -1515,7 +2109,18 @@ pub fn plan_with_gate(
         .chain(removals.rows.iter())
         .cloned()
         .collect();
-    let registration = if has_change_registrations {
+    let registration_transition = has_change_registrations
+        && registry_leaf
+            .as_ref()
+            .is_none_or(|proof| !proof.distributed_registration_bound);
+    let retained_registration = registry_leaf
+        .as_ref()
+        .and_then(|proof| proof.retained_registration.as_ref());
+    anyhow::ensure!(
+        retained_registration.is_none() || (created.is_empty() && new.is_empty()),
+        "retained registry registration transition cannot mix legacy structural creation"
+    );
+    let registration = if registration_transition {
         registrations::plan(client, database, &staged, &registered_names)?
     } else {
         registrations::RegistrationPlan::default()
@@ -1536,10 +2141,19 @@ pub fn plan_with_gate(
     };
 
     let mut touched = vec!["Config", "ConfigSave"];
-    if config_marker.is_some() || params_marker.is_some() || !params_rewrites.is_empty() {
+    if config_marker.is_some()
+        || params_marker.is_some()
+        || !params_rewrites.is_empty()
+        || help
+            .rewrites
+            .iter()
+            .any(|r| r.table == sqlgen::LogicalServiceTable::Params)
+    {
         touched.push("Params");
     }
-    if has_change_registrations {
+    if retained_registration.is_some_and(empty_registration::BoundTransition::changed) {
+        touched.extend(["_ConfigChngR", "_ConfigChngR_ExtProps"]);
+    } else if registration_transition {
         touched.push("_ConfigChngR");
         if !new.is_empty()
             || !registration.dropped_files.is_empty()
@@ -1549,7 +2163,12 @@ pub fn plan_with_gate(
             touched.push("_ConfigChngR_ExtProps");
         }
     }
-    if !files_rewrites.is_empty() {
+    if !files_rewrites.is_empty()
+        || help
+            .rewrites
+            .iter()
+            .any(|r| r.table == sqlgen::LogicalServiceTable::Files)
+    {
         touched.push("Files");
     }
     report.tables_touched = touched.into_iter().map(str::to_owned).collect();
@@ -1574,10 +2193,22 @@ pub fn plan_with_gate(
         )? as usize
     };
     report.registrations = has_change_registrations.then_some(RegistrationSummary {
-        nodes: registration.nodes.len(),
-        changed_objects: registration.changed_objects,
-        rows_added: registration.added_rows,
-        file_rows_added: registration.added_file_rows,
+        nodes: retained_registration.map_or(
+            registration.nodes.len(),
+            empty_registration::BoundTransition::nodes,
+        ),
+        changed_objects: retained_registration.map_or(
+            registration.changed_objects,
+            empty_registration::BoundTransition::changed_objects,
+        ),
+        rows_added: retained_registration.map_or(
+            registration.added_rows,
+            empty_registration::BoundTransition::added_rows,
+        ),
+        file_rows_added: retained_registration.map_or(
+            registration.added_file_rows,
+            empty_registration::BoundTransition::added_files,
+        ),
         objects_of_dropped_rows: registration.extra_objects.len(),
     });
     report.new_objects = (!new.is_empty()).then(|| NewObjectsSummary {
@@ -1651,23 +2282,50 @@ pub fn plan_with_gate(
             "the pre-image of the rebuilt tables: the old tables are dropped inside the transaction, so a committed restructuring is taken back from a SQL Server backup (the recovery artifact keeps the Config rows and the cache rows only)".to_owned(),
         );
     }
+    if registry_leaf
+        .as_ref()
+        .and_then(|proof| proof.scheduled_jobs.as_ref())
+        .is_some_and(scheduled_jobs::BoundRuntime::changed)
+    {
+        if options.backup == BackupPolicy::None {
+            report.warnings.push("the stage changes a retained ScheduledJob runtime instance: a real run needs --recovery-backup (recommended) or --i-have-a-backup".to_owned());
+        }
+        report.not_written.push("a committed ScheduledJob runtime membership change is taken back from the coordinated SQL Server backup; the immutable recovery journal records complete before/after job rows".to_owned());
+    }
+    if retained_registration.is_some_and(empty_registration::BoundTransition::changed) {
+        if options.backup == BackupPolicy::None {
+            report.warnings.push("retained distributed registration publication requires --recovery-backup or --i-have-a-backup for a committed run".into());
+        }
+        report.not_written.push("both registration relations are restored from the coordinated SQL Server backup; the recovery journal records exact typed before/after rows".into());
+    }
+    if help.guard.is_empty() {
+        report.not_written.push(
+            "the complete Params .si service epoch for this nonordinary transition".to_owned(),
+        );
+    }
+    if !help.master_reconciled {
+        report
+            .not_written
+            .push("the help/search index in Files for this nonordinary transition".to_owned());
+    }
     report.not_written.extend([
-        "Params .si service-information rows and siVersions, except the main row, the properties row and their versions when a new or removed form or template changes the records, a restructuring changes a cache, or a synonym changes (the native apply re-encodes every .si row with a new version; the content is unchanged otherwise)".to_owned(),
-        "the help/search index in Files (userDocs_ru*, userPostings_ru*, userVocabulary_ru*)".to_owned(),
         "the extension CAS garbage collection (ConfigCAS, Files CAS_GC_Info, extd_props_cached/gc.mrk)".to_owned(),
         "scratch rows of the extension restructure (_ExtensionsRestructNGS)".to_owned(),
     ]);
 
+    let removed_parts = registry_leaf
+        .as_ref()
+        .map_or(removals.rows.len(), |proof| proof.removed_parts);
     let removed_fp = if removals.rows.is_empty() {
         Fingerprint::default()
     } else {
         let fingerprint =
             read_fingerprint(client, &sqlgen::removed_source(database, &removals.rows)?)?;
-        if fingerprint.rows != removals.rows.len() as i64 {
+        if fingerprint.rows != removed_parts as i64 {
             bail!(
                 "Config changed while the plan was being made: {} of the {} rows of the removed objects are there",
                 fingerprint.rows,
-                removals.rows.len()
+                removed_parts
             );
         }
         fingerprint
@@ -1675,7 +2333,7 @@ pub fn plan_with_gate(
     report.synonym_records = synonym_records;
     report.removals = (!removals.is_empty()).then(|| RemovalsSummary {
         objects: removals.objects.clone(),
-        rows_deleted: removals.rows.len(),
+        rows_deleted: removed_parts,
         search_info_records: search_info_removal.records_removed,
         property_entries: search_info_removal.property_entries_removed,
     });
@@ -1685,23 +2343,36 @@ pub fn plan_with_gate(
         .count() as i64;
     let mut consumed_names = consumed.iter().cloned().collect::<Vec<_>>();
     consumed_names.sort();
-    let marker_decision = params_marker::plan(params_marker::PlanInput {
-        client,
-        db: &db,
-        profile: options.platform_profile,
-        staged: &staged,
-        replaced: &replaced,
-        special: &special,
-        active_versions: &active_versions,
-        history: &history,
-        config_marker: config_marker.as_deref(),
-        params_marker: params_marker.as_deref(),
-    })
-    .map_err(|error| {
-        NeedsNativeApply::apply(format!("Params marker descriptor decision: {error:#}"))
-    })?;
+    let marker_decision = if identical_generation.is_some() {
+        params_marker::Decision {
+            clear: false,
+            guard_sql: String::new(),
+        }
+    } else if help_fold_body.is_some() {
+        params_marker::Decision {
+            clear: true,
+            guard_sql: String::new(),
+        }
+    } else {
+        params_marker::plan(params_marker::PlanInput {
+            client,
+            db: &db,
+            profile: options.platform_profile,
+            staged: &staged,
+            replaced: &replaced,
+            special: &special,
+            active_versions: &active_versions,
+            history: &history,
+            config_marker: config_marker.as_deref(),
+            params_marker: params_marker.as_deref(),
+        })
+        .map_err(|error| {
+            NeedsNativeApply::apply(format!("Params marker descriptor decision: {error:#}"))
+        })?
+    };
     let inputs = ScriptInputs {
         source_preimages: options.source_preimages.clone(),
+        identical_generation,
         database: options.database.clone(),
         client_pid: std::process::id(),
         rehearse: options.rehearse,
@@ -1713,8 +2384,23 @@ pub fn plan_with_gate(
         special_params: special_params_fp,
         clear_params_marker: marker_decision.clear,
         params_marker_guard_sql: marker_decision.guard_sql,
+        help_services_guard_sql: help.guard,
+        role_security_post_guard: registry_leaf
+            .as_ref()
+            .map(|proof| proof.role_security_post_guard.clone())
+            .unwrap_or_default(),
+        scheduled_jobs: registry_leaf
+            .as_ref()
+            .and_then(|proof| proof.scheduled_jobs.clone()),
+        enum_order: registry_leaf
+            .as_ref()
+            .and_then(|proof| proof.enum_order.clone()),
+        retained_registration: retained_registration.cloned(),
+        help_service_rewrites: help.rewrites,
+        help_fold_aliases: help.fold_aliases,
         generations: history.generations.clone(),
-        reset_change_registrations: has_change_registrations,
+        registration_pair_present: Some(has_change_registrations),
+        reset_change_registrations: registration_transition,
         files_rewrites,
         params_rewrites,
         new_registrations,
@@ -1751,6 +2437,8 @@ pub fn plan_with_gate(
         new,
         registration,
         removals,
+        first: None,
+        bound_special_rows: help.bound_special_rows.take(),
     })
 }
 
@@ -1805,7 +2493,17 @@ pub fn apply_with_gate(
     // nothing that stays).
     require_backup(
         &options.backup,
-        plan.report.structure.is_some(),
+        plan.report.structure.is_some()
+            || plan
+                .inputs
+                .as_ref()
+                .and_then(|input| input.scheduled_jobs.as_ref())
+                .is_some_and(scheduled_jobs::BoundRuntime::changed)
+            || plan
+                .inputs
+                .as_ref()
+                .and_then(|input| input.retained_registration.as_ref())
+                .is_some_and(empty_registration::BoundTransition::changed),
         !options.rehearse,
     )?;
     let mut backup = None;
@@ -1865,39 +2563,91 @@ pub fn apply_with_gate(
     });
     plan.report.backup = backup;
     plan.report.timings.backup_ms = backup_ms;
-    recovery::write_recovery(
-        client,
-        &recovery::RecoveryRequest {
-            database: &options.database,
-            dir: &dir,
-            token: &token,
-            blobs: options.recovery_blobs,
-            staged: &plan.staged,
-            replaced: &plan.replaced,
-            mobile_versions_before: plan.mobile_versions_before.as_deref(),
-            reset_change_registrations: plan
-                .inputs
-                .as_ref()
-                .is_some_and(|inputs| inputs.reset_change_registrations),
-            new_objects: &plan.new,
-            removals: &plan.removals,
-            registration: &plan.registration,
-            params_rewrites: plan
-                .inputs
-                .as_ref()
-                .map_or(&[][..], |inputs| inputs.params_rewrites.as_slice()),
-            bound_params_preimages: None,
-            backup: plan.report.backup.as_ref(),
-            dynamic_generation: None,
-            appended_existing_rows: &[],
-        },
-    )?;
-    plan.report.recovery_dir = Some(dir);
+    if let Some(first) = &plan.first {
+        first.write_recovery(options, &dir, &token)?;
+    } else {
+        recovery::write_recovery(
+            client,
+            &recovery::RecoveryRequest {
+                database: &options.database,
+                dir: &dir,
+                token: &token,
+                blobs: options.recovery_blobs,
+                staged: &plan.staged,
+                replaced: &plan.replaced,
+                mobile_versions_before: plan.mobile_versions_before.as_deref(),
+                reset_change_registrations: plan
+                    .inputs
+                    .as_ref()
+                    .is_some_and(|inputs| inputs.reset_change_registrations),
+                new_objects: &plan.new,
+                removals: &plan.removals,
+                registration: &plan.registration,
+                params_rewrites: plan
+                    .inputs
+                    .as_ref()
+                    .map_or(&[][..], |inputs| inputs.params_rewrites.as_slice()),
+                help_service_rewrites: plan
+                    .inputs
+                    .as_ref()
+                    .map_or(&[][..], |inputs| inputs.help_service_rewrites.as_slice()),
+                bound_params_preimages: None,
+                bound_special_rows: plan.bound_special_rows.as_deref(),
+                backup: plan.report.backup.as_ref(),
+                dynamic_generation: None,
+                appended_existing_rows: &[],
+            },
+        )?;
+        if let Some(runtime) = plan
+            .inputs
+            .as_ref()
+            .and_then(|input| input.scheduled_jobs.as_ref())
+        {
+            runtime.write_journal(&dir)?;
+        }
+        if let Some(registration) = plan
+            .inputs
+            .as_ref()
+            .and_then(|input| input.retained_registration.as_ref())
+            .filter(|registration| registration.changed())
+        {
+            registration.write_journal(&dir)?;
+        }
+    }
+    plan.report.recovery_dir = Some(dir.clone());
     plan.report.timings.recovery_ms = ms(started);
 
     let started = Instant::now();
     crate::cancel::check()?;
-    if let Err(error) = client.run_script(&script, ScriptVariables::Refuse) {
+    let dedicated_first = plan.first.is_some() && !options.rehearse;
+    let dedicated_enum = !options.rehearse
+        && plan
+            .inputs
+            .as_ref()
+            .is_some_and(|input| input.enum_order.is_some());
+    let executed = if let Some(first) = plan.first.as_ref().filter(|_| !options.rehearse) {
+        first.execute(client, options, &dir, &token).map(|warning| {
+            if let Some(warning) = warning {
+                plan.report.warnings.push(warning);
+            }
+        })
+    } else if dedicated_enum {
+        let input = plan.inputs.as_ref().expect("dedicated Enum input");
+        let runtime = input.enum_order.as_ref().expect("dedicated Enum runtime");
+        runtime
+            .execute(client, input, options, &dir, &token)
+            .map(|warning| {
+                if let Some(warning) = warning {
+                    plan.report.warnings.push(warning);
+                }
+            })
+    } else {
+        client.run_script(&script, ScriptVariables::Refuse)
+    };
+    if let Err(error) = executed {
+        if dedicated_first || dedicated_enum {
+            return Err(error.context("dedicated publication failed; inspect the transaction receipt and recovery artifact (an unknown COMMIT outcome is not a rollback confirmation)"));
+        }
         // the refusals of the transaction's own checks are typed; a drifted
         // fingerprint or a failed postcondition stays an ordinary failure
         if let Some((number, message)) = errors::server_error_of(&error)
@@ -1915,7 +2665,7 @@ pub fn apply_with_gate(
     plan.report.executed = !options.rehearse;
 
     // A last look, outside the transaction.
-    if !options.rehearse {
+    if !options.rehearse && !dedicated_first && !dedicated_enum {
         let db = quote_ident(&options.database)?;
         let left = scalar_i64(
             client,
@@ -1978,7 +2728,7 @@ pub fn refusal_report(error: &anyhow::Error, database: &str) -> Option<serde_jso
         }));
     }
     if let Some(refusal) = error.downcast_ref::<NeedsNativeApply>() {
-        return Some(serde_json::json!({
+        let mut report = serde_json::json!({
             "refused": "needs_native_apply",
             "database": database,
             "native_command": match refusal.command {
@@ -1986,7 +2736,16 @@ pub fn refusal_report(error: &anyhow::Error, database: &str) -> Option<serde_jso
                 NativeCommand::Repair => "repair",
             },
             "reason": refusal.reason,
-        }));
+        });
+        // Keep the legacy discriminator for existing clients. Repair is now
+        // a separate own guarded command, not an external-process request.
+        if refusal.command == NativeCommand::Repair {
+            report["recovery_command"] = serde_json::json!("ibcmd-rs infobase config repair");
+            report["recovery_admission"] = serde_json::json!(
+                "measured states only; unsupported states refuse without writing"
+            );
+        }
+        return Some(report);
     }
     if let Some(refusal) = error.downcast_ref::<ExclusiveAccessRefused>() {
         return Some(serde_json::json!({
@@ -2387,6 +3146,19 @@ mod tests {
         let report = refusal_report(&native, "db").unwrap();
         assert_eq!(report["native_command"], "repair");
         assert_eq!(report["reason"], "unfinished");
+        assert_eq!(report["refused"], "needs_native_apply");
+        assert_eq!(
+            report["recovery_command"],
+            "ibcmd-rs infobase config repair"
+        );
+        assert_eq!(
+            report["recovery_admission"],
+            "measured states only; unsupported states refuse without writing"
+        );
+        let apply = anyhow::Error::new(NeedsNativeApply::apply("unsupported change"));
+        let apply_report = refusal_report(&apply, "db").unwrap();
+        assert_eq!(apply_report["native_command"], "apply");
+        assert!(apply_report.get("recovery_command").is_none());
         let sessions = anyhow::Error::new(ExclusiveAccessRefused {
             database: "db".to_owned(),
             sessions: Vec::new(),

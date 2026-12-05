@@ -40,10 +40,97 @@ impl ExtensionCatalogRegistrationLayout {
 /// The scheduled-job service record and the table definition it names.
 pub struct ExtensionScheduledJobsLayout;
 
+/// Stored ScheduledJob descriptor's closed version-2 payload. The complete
+/// descriptor roundtrip binds the header UUID and typed method reference;
+/// the retained runtime plan treats instance values separately.
+pub struct RetainedScheduledJobDescriptorLayout;
+
+impl RetainedScheduledJobDescriptorLayout {
+    pub const PAYLOAD: usize = 1;
+    pub const HEADER: usize = 1;
+    pub const KEY: usize = 2;
+    pub const DESCRIPTION: usize = 3;
+    pub const USE: usize = 4;
+    pub const PREDEFINED: usize = 5;
+    pub const METHOD_MODULE: usize = 6;
+    pub const METHOD_HANDLER: usize = 7;
+    pub const RESTART_COUNT: usize = 8;
+    pub const RESTART_PERIOD: usize = 9;
+    pub const RETAINED_FIELDS: &[usize] = &[
+        Self::HEADER,
+        Self::KEY,
+        Self::DESCRIPTION,
+        Self::USE,
+        Self::PREDEFINED,
+        Self::METHOD_MODULE,
+        Self::METHOD_HANDLER,
+        Self::RESTART_COUNT,
+        Self::RESTART_PERIOD,
+    ];
+    pub const MUTABLE_PROPERTY_NAMES: &[&str] = &[
+        "Name",
+        "MethodName",
+        "Key",
+        "Description",
+        "RestartCountOnFailure",
+        "RestartIntervalOnFailure",
+    ];
+    pub const PROPERTY_ROOT: &str = "Properties";
+    pub const MEMBERSHIP_ROOT: &str = "ChildObjects";
+    pub const USE_PROPERTY: &str = "Use";
+    pub const PREDEFINED_PROPERTY: &str = "Predefined";
+    pub const XML_TRUE: &str = "true";
+    pub const XML_FALSE: &str = "false";
+}
+
 impl ExtensionScheduledJobsLayout {
     pub const SERVICE_ID: &str = "b5156fba-6391-4a93-8888-7c063a551319";
     pub const PAYLOAD_TYPE: &str = "dc25cb71-037a-4e2a-a4fd-12362b81a772";
     pub const TABLE_KIND: &str = "ScheduledJobs";
+    /// Measured initial predefined instance defaults shared by both base
+    /// configuration profiles. The payload is logical V8 data, not a copy
+    /// of container allocation pages or their unused padding.
+    pub const DEFAULT_ACTIVATION_TYPE: &str = "28193e3e-c6a3-4d30-b4e7-9f8ff23b3931";
+    pub const ACTIVATION_STREAM_NAME: &str = "$Stream$";
+    pub const ACTIVATION_DATE_FIELDS: usize = 5;
+    pub const ACTIVATION_FIELD_COUNT: usize = 15;
+    /// Compact JobSchedule record: the fixed fields around the two counted
+    /// selections, followed by the counted daily details.
+    pub const SCHEDULE_INTERVAL_FIELDS: usize = 3;
+    pub const SCHEDULE_MONTH_DAY_FIELDS: usize = 2;
+    pub const SCHEDULE_REPEAT_FIELDS: usize = 2;
+    pub const SCHEDULE_WEEKDAY_MAX: u8 = 7;
+    pub const SCHEDULE_MONTH_MAX: u8 = 12;
+    pub const SCHEDULE_STORAGE_SUFFIX: &str = ".0";
+    pub const SCHEDULE_BODY_SUFFIX: &str = "0";
+    pub const SCHEDULE_PATH: &str = "Ext/Schedule.xml";
+    pub const SCHEDULE_ROOT: &str = "JobSchedule";
+    pub const SCHEDULE_ROLE: &str = "Schedule";
+    pub const SCHEDULE_DETAILS: &str = "DetailedDailySchedules";
+    pub const SCHEDULE_WEEKDAYS: &str = "WeekDays";
+    pub const SCHEDULE_MONTHS: &str = "Months";
+    pub const SCHEDULE_XML_VERSION: &str = "version";
+    pub const SCHEDULE_XML_NAMESPACE_ATTRIBUTE: &str = "xmlns";
+    pub const SCHEDULE_XML_NAMESPACE_PREFIX: &str = "xmlns:";
+    pub const SCHEDULE_XML_PROPERTIES: &[&str] = &[
+        "BeginDate",
+        "EndDate",
+        "BeginTime",
+        "EndTime",
+        "CompletionTime",
+        "CompletionInterval",
+        "RepeatPeriodInDay",
+        "RepeatPause",
+        "WeekDayInMonth",
+        "DayInMonth",
+        "WeeksPeriod",
+        "DaysRepeatPeriod",
+    ];
+    pub const EMPTY_PARAMETERS: &[u8] = &[0x41, 0x20];
+    pub const ID: &str = "ID";
+    pub const METADATA_ID: &str = "MetadataID";
+    pub const PREDEFINED: &str = "Predefined";
+    pub const ACTIVATION_CONDITION: &str = "ActivationCondition";
     pub const FIELDS: &[(&str, &str, u64, u64)] = &[
         ("ID", "B", 16, 0),
         ("Description", "S", 0x8000_0080, 0),

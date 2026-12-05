@@ -55,12 +55,6 @@ pub fn append_cct_template_children(
     if templates.is_empty() {
         return Ok(existing);
     }
-    for (index, name) in templates.iter().enumerate() {
-        if name.chars().any(|character| !is_xml_1_0_char(character)) {
-            return Err(CctTemplateChildrenError::InvalidTemplateName { index });
-        }
-    }
-
     let mut output = if empty_collection {
         OPEN_CHILD_OBJECTS.to_string()
     } else {
@@ -69,13 +63,29 @@ pub fn append_cct_template_children(
             .ok_or(CctTemplateChildrenError::InvalidExistingFragment)?
             .to_string()
     };
+    append_owned_template_elements(&mut output, templates)?;
+    output.push_str(CLOSE_CHILD_OBJECTS);
+    Ok(output)
+}
+
+/// Append the verified owned Template entries within a reference owner's
+/// ChildObjects in native order. The caller supplies the collection boundary
+/// (templates precede commands); all names are validated before any append.
+pub fn append_owned_template_elements(
+    output: &mut String,
+    templates: &[String],
+) -> Result<(), CctTemplateChildrenError> {
+    for (index, name) in templates.iter().enumerate() {
+        if name.chars().any(|character| !is_xml_1_0_char(character)) {
+            return Err(CctTemplateChildrenError::InvalidTemplateName { index });
+        }
+    }
     for name in templates {
         output.push_str("\t\t\t<Template>");
         output.push_str(&escape_element_text(name));
         output.push_str("</Template>\r\n");
     }
-    output.push_str(CLOSE_CHILD_OBJECTS);
-    Ok(output)
+    Ok(())
 }
 
 fn escape_element_text(value: &str) -> String {
@@ -102,6 +112,26 @@ fn is_xml_1_0_char(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_template_fragment_is_atomic_and_precedes_following_children() {
+        let mut fragment = "\t\t\t<Form>Existing</Form>\r\n".to_owned();
+        let before = fragment.clone();
+        assert!(
+            append_owned_template_elements(
+                &mut fragment,
+                &["Valid".to_owned(), "Bad\0Name".to_owned()]
+            )
+            .is_err()
+        );
+        assert_eq!(fragment, before);
+        append_owned_template_elements(&mut fragment, &["A<&>".to_owned()]).unwrap();
+        fragment.push_str("\t\t\t<Command>Next</Command>\r\n");
+        assert_eq!(
+            fragment,
+            "\t\t\t<Form>Existing</Form>\r\n\t\t\t<Template>A&lt;&amp;&gt;</Template>\r\n\t\t\t<Command>Next</Command>\r\n"
+        );
+    }
 
     #[test]
     fn preserves_empty_shape_without_templates() {

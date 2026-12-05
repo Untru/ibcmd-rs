@@ -247,7 +247,7 @@ fn sql_types_follow_the_entry_tags() {
     assert_eq!(t("B", 16, 0), SqlType::Binary(16));
     assert_eq!(t("B", 0x8000_0000, 0), SqlType::VarBinaryMax);
     assert_eq!(t("B", 0x8000_0010, 0), SqlType::VarBinary(16));
-    assert_eq!(t("L", 0, 0), SqlType::Binary(1));
+    assert_eq!(t("L", 0, 0), SqlType::Boolean);
     assert_eq!(t("N", 15, 2), SqlType::Numeric(15, 2));
     assert_eq!(t("T", 0, 0), SqlType::DateTime2);
     assert_eq!(t("S", 0x8000_0032, 0), SqlType::NVarChar(50));

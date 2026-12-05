@@ -43,6 +43,12 @@ use super::xml::{Element, parse_element_tree_raw_line_breaks};
 use ibcmd_form_native::{format_native_color, format_native_font};
 use ibcmd_restructure::brace_list;
 
+#[path = "bodies_flowchart_route.rs"]
+mod route;
+pub use route::{
+    ProcessFlowchart, RoutePoint, process_flowchart_route, validate_graphical_template,
+};
+
 /// The border and line record's constant member.
 const LINE_RECORD_UUID: &str = "e45c0cd8-a878-4bcb-8e1a-af934481e1cc";
 

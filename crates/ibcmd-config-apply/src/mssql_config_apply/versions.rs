@@ -57,7 +57,7 @@ pub fn parse_versions(blob: &[u8]) -> Result<VersionsRow> {
 
 /// Parse an already fully validated/inflated ordinary version map. Storage
 /// callers can derive allocation from the actual stream without decoding twice.
-pub(super) fn parse_versions_plain(plain: &[u8]) -> Result<VersionsRow> {
+pub(crate) fn parse_versions_plain(plain: &[u8]) -> Result<VersionsRow> {
     let text = std::str::from_utf8(strip_bom(plain))
         .map_err(|_| anyhow!("versions: the row is not UTF-8"))?;
     let inner = text
@@ -82,7 +82,9 @@ pub(super) fn parse_versions_plain(plain: &[u8]) -> Result<VersionsRow> {
         .and_then(|value| Uuid::parse_str(value.trim()).ok())
         .ok_or_else(|| anyhow!("versions: invalid generation"))?;
     let rest = fields.next().unwrap_or("");
-    let mut entries = Vec::with_capacity(count);
+    // The declared count is untrusted until the complete payload is parsed.
+    // Grow from actual entries rather than allocating from its header.
+    let mut entries = Vec::new();
     let mut remaining = rest.trim();
     while !remaining.is_empty() {
         let after_quote = remaining
@@ -131,7 +133,7 @@ pub struct DynamicHistory {
     pub generations: Vec<Uuid>,
 }
 
-fn marker_fields(blob: &[u8]) -> Result<Vec<String>> {
+pub(super) fn marker_fields(blob: &[u8]) -> Result<Vec<String>> {
     let text = std::str::from_utf8(strip_bom(blob))
         .map_err(|_| anyhow!("a dynamic marker is not UTF-8"))?;
     let inner = text
@@ -290,6 +292,32 @@ mod tests {
         let bad = format!("{{1,5,\"\",{G0},\"root\",{V}}}");
         assert!(parse_versions(&deflate(&bad)).is_err());
         assert!(parse_versions(b"not deflate").is_err());
+    }
+
+    #[test]
+    fn native_readback_counter_truncation_is_refused_without_losing_entries() {
+        let expected = (0..16)
+            .map(|index| (format!("item-{index:02}"), Uuid::parse_str(V).unwrap()))
+            .collect::<Vec<_>>();
+        let pairs = expected
+            .iter()
+            .map(|(name, version)| format!(",\"{name}\",{version}"))
+            .collect::<String>();
+        let valid = format!("{{1,17,\"\",{G0}{pairs}}}");
+        let parsed = parse_versions(&deflate(&valid)).unwrap();
+        assert_eq!(parsed.count, 17);
+        assert_eq!(parsed.entries, expected);
+        // Native count16 silently drops the last CDI record, while99 fails:
+        // neither permits a different wire convention in the apply reader.
+        for count in [16, 99] {
+            let invalid = format!("{{1,{count},\"\",{G0}{pairs}}}");
+            assert!(
+                parse_versions(&deflate(&invalid))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("and the generation")
+            );
+        }
     }
 
     #[test]

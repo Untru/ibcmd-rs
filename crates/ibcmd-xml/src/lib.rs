@@ -11,10 +11,14 @@ pub mod dcs_storage;
 pub mod dcs_template;
 mod dialect;
 pub mod extension_root;
+pub mod external_data_source_import;
 mod form_choice_parameters;
+mod help_html_entities;
+pub mod help_search_text;
 pub mod import_forms;
 pub mod import_synonyms;
 pub mod metadata;
+pub mod names;
 mod node;
 pub mod palette;
 mod reader;
@@ -90,17 +94,17 @@ pub use form_choice_parameters::{
 pub use metadata::{
     CctTemplateChildrenError, CharacteristicsXmlError, MetadataDecodeError, MetadataEncodeError,
     MetadataEnvelope, MetadataFamilyCodec, MetadataOrderError, MetadataRegistry,
-    MetadataRegistryError, append_cct_template_children, bundled_metadata_registry,
-    decode_empty_external_data_source, decode_metadata_envelope,
-    decode_metadata_envelope_with_dialect, decode_source_metadata_envelope,
-    decode_source_metadata_envelope_with_policy, order_metadata_features,
-    order_produced_type_values, register_business_process_codec, register_catalog_codec,
-    register_constant_codec, register_data_processor_codec, register_defined_type_codec,
-    register_document_codec, register_enum_codec, register_event_subscription_codec,
-    register_exchange_plan_codec, register_functional_option_codec,
-    register_functional_options_parameter_codec, register_http_service_codec,
-    register_integration_service_codec, register_language_codec, register_report_codec,
-    register_scheduled_job_codec, register_session_parameter_codec,
+    MetadataRegistryError, append_cct_template_children, append_owned_template_elements,
+    bundled_metadata_registry, decode_empty_external_data_source, decode_external_data_source_root,
+    decode_metadata_envelope, decode_metadata_envelope_with_dialect,
+    decode_source_metadata_envelope, decode_source_metadata_envelope_with_policy,
+    order_metadata_features, order_produced_type_values, register_business_process_codec,
+    register_catalog_codec, register_constant_codec, register_data_processor_codec,
+    register_defined_type_codec, register_document_codec, register_enum_codec,
+    register_event_subscription_codec, register_exchange_plan_codec,
+    register_functional_option_codec, register_functional_options_parameter_codec,
+    register_http_service_codec, register_integration_service_codec, register_language_codec,
+    register_report_codec, register_scheduled_job_codec, register_session_parameter_codec,
     register_settings_storage_codec, register_subsystem_codec, register_task_codec,
     register_web_service_codec, register_ws_reference_codec, register_xdto_package_codec,
     render_cct_characteristics_xml, render_characteristics_xml,

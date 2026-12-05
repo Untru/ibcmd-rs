@@ -124,7 +124,12 @@ fn check_snapshot(snap: &Snap) -> Report {
             if let Some(lines) = attributes {
                 expected.extend(lines);
                 for section in &members.sections {
-                    expected.push(section_property_line(family, &facts.name, &section.name));
+                    expected.push(section_property_line(
+                        family,
+                        &facts.name,
+                        &section.name,
+                        section.line_number_length,
+                    ));
                 }
                 let native: Vec<String> = model
                     .property_lines(&format!("{object_type}.{}", facts.name))

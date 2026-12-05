@@ -3,6 +3,9 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
+use ibcmd_restructure::service_cache::{
+    DATA_PROCESSOR_KIND, EXCHANGE_PLAN_CLASS, EXCHANGE_PLAN_KIND, REPORT_KIND,
+};
 
 use crate::metadata_model::brace::Brace;
 
@@ -106,12 +109,21 @@ pub fn class_of_kind(kind: &str) -> Option<&'static str> {
     match kind {
         "Catalog" => Some(CATALOG_CLASS),
         "Document" => Some(DOCUMENT_CLASS),
+        EXCHANGE_PLAN_KIND => Some(EXCHANGE_PLAN_CLASS),
+        REPORT_KIND | DATA_PROCESSOR_KIND => {
+            ibcmd_metadata_model::metadata_model::export::names::root_class_kinds()
+                .iter()
+                .find_map(|(class, candidate)| (*candidate == kind).then_some(*class))
+        }
         _ => None,
     }
 }
 
 /// The kind of the objects a root collection lists (the same table the export uses).
 pub fn kind_of_class(class: &str) -> Option<&'static str> {
+    if class == ibcmd_restructure::service_cache::WebSocketClientLayout::FAMILY_UUID {
+        return Some(ibcmd_restructure::service_cache::WebSocketClientLayout::KIND);
+    }
     Some(match class {
         "2deed9b8-0056-4ffe-a473-c20a6c32a0bc" => "AccountingRegister",
         "b64d9a40-1642-11d6-a3c7-0050bae0a776" => "AccumulationRegister",

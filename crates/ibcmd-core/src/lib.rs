@@ -22,6 +22,7 @@ pub mod limits;
 pub mod migration;
 pub mod model;
 pub mod opaque;
+pub mod path_policy;
 pub mod profile;
 pub mod provenance;
 pub mod semantic;

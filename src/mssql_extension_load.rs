@@ -29,9 +29,6 @@ use crate::mssql_extensions::{MssqlExtensionInfo, list_extensions};
 use crate::profile_registry::load_bundled_profile_registry;
 use crate::sql::{ScriptVariables, SqlBackend, SqlExec, SqlOptions};
 
-const MAX_ACTIVATION_STAGE_ROWS: usize = 100_000;
-const MAX_ACTIVATION_STAGE_BYTES: u64 = 512 * 1024 * 1024;
-
 #[derive(Debug, Serialize)]
 pub struct MssqlExtensionLoadReport {
     pub schema_version: u32,
@@ -198,6 +195,14 @@ pub fn load_extensions(args: &MssqlLoadExtensionArgs) -> Result<MssqlExtensionLo
     let mut prepared = Vec::with_capacity(selected.len());
     let mut unchanged = Vec::<String>::new();
     for extension in selected {
+        if !ibcmd_mssql_extensions::registry::has_empty_security_profile_marker(
+            &extension.zipped_info,
+        ) {
+            bail!(
+                "named security profile staging is not measured: {:?}",
+                extension.name
+            );
+        }
         let input_dir = if args.all_extensions {
             args.input_dir.join(&extension.name)
         } else {
@@ -491,15 +496,20 @@ pub(crate) fn activate_staged_extension_verified(
             bail!("worker activation is not supported for extensions; use online or exclusive")
         }
     };
+    if !ibcmd_mssql_extensions::registry::has_empty_security_profile_marker(&extension.zipped_info)
+    {
+        bail!(
+            "named security profile activation is not measured: {:?}",
+            extension.name
+        );
+    }
     let namespace = extension_namespace_prefix(extension.physical_registry_id);
     let prefix = format!("{namespace}__");
-    let selected_stage = crate::mssql_dump::fetch_extension_activation_rows(
+    let selected_stage = crate::mssql_dump::fetch_extension_activation_rows_unbounded(
         &sql,
         &args.database,
         "ConfigCASSave",
         &prefix,
-        MAX_ACTIVATION_STAGE_ROWS,
-        MAX_ACTIVATION_STAGE_BYTES,
     )?;
     if selected_stage.is_empty() {
         return Ok(MssqlExtensionActivationReport {

@@ -3,6 +3,9 @@
 //! Native 8.3.27.2214 / 8.5.1.1529 counterexamples differ only in
 //! ScriptVariant; the public English composition, structured and nested
 //! context sets exercise these keys. User data-parameter names are separate.
+//! Fresh XML import on both platforms stores the Russian spelling regardless
+//! of ScriptVariant and process/database locale. Export localizes the same
+//! keys to the configuration's script variant.
 
 /// The English spelling of an authenticated standard Russian parameter key.
 /// Unknown names are not inferred from words or object names.
@@ -10,6 +13,19 @@ pub fn english_name(name: &str) -> Option<&'static str> {
     NAMES
         .iter()
         .find_map(|(russian, english)| (*russian == name).then_some(*english))
+}
+
+/// The native fresh-import storage spelling of a standard English key.
+/// Already-Russian keys and unknown names are kept by the caller.
+pub fn storage_name(name: &str) -> Option<&'static str> {
+    NAMES
+        .iter()
+        .find_map(|(russian, english)| (*english == name).then_some(*russian))
+}
+
+/// The standard appearance Picture key in either measured script spelling.
+pub fn is_picture_key(name: &str) -> bool {
+    name == "Picture" || english_name(name) == Some("Picture")
 }
 
 const NAMES: &[(&str, &str)] = &[

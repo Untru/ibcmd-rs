@@ -72,6 +72,7 @@ function Get-ConfigSaveRows([string]$Db) {
 
 # native `config import` of a tree; returns @{Exit; Seconds; Rows; Tail}
 function Invoke-NativeImport([string]$Db, [string]$Tree, [string]$Tag = 'x', [int]$TimeoutSec = 1800) {
+    throw 'Native source import is disabled; use the verified ibcmd-rs executable.'
     Assert-LabDb $Db
     $data = "$($script:Lab)\ibdata\$Db"
     New-Item -ItemType Directory -Force $data, "$($script:Lab)\logs" | Out-Null
@@ -95,6 +96,7 @@ function Invoke-NativeImport([string]$Db, [string]$Tree, [string]$Tag = 'x', [in
 
 # native `config import files --partial`: the listed files (relative to BaseDir) only; returns @{Exit; Seconds; Rows; Tail}
 function Invoke-NativeImportFiles([string]$Db, [string]$BaseDir, [string[]]$Files, [string]$Tag = 'x', [int]$TimeoutSec = 1800) {
+    throw 'Native partial source import is disabled; use the verified ibcmd-rs executable.'
     Assert-LabDb $Db
     $data = "$($script:Lab)\ibdata\$Db"
     New-Item -ItemType Directory -Force $data, "$($script:Lab)\logs" | Out-Null
@@ -140,6 +142,7 @@ function Invoke-NativeApply([string]$Db, [string]$Dynamic = 'disable', [string]$
 
 # native `config export` (a read: no lock)
 function Invoke-NativeExport([string]$Db, [string]$OutDir, [string]$Tag = 'x', [int]$TimeoutSec = 1800) {
+    throw 'Native source export is disabled; use the verified ibcmd-rs executable.'
     Assert-LabDb $Db
     $data = "$($script:Lab)\ibdata\$Db"
     New-Item -ItemType Directory -Force $data, "$($script:Lab)\logs" | Out-Null

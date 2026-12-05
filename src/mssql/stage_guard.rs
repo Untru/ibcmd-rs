@@ -34,6 +34,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use super::retained_form_omission::DescriptorIdentity;
 use crate::cli::{InfobaseConfigSourceVersion, MssqlStageSourceObjectsArgs};
 use crate::mssql_dump::{FileSink, StagedRow, StateBase, export_staged_state};
 use crate::plan::{
@@ -43,6 +44,8 @@ use crate::plan::{
 use crate::source::{SourceManifest, is_metadata_collection};
 use crate::source_listing;
 use crate::sql::SqlExec;
+
+mod role_rights;
 
 /// Environment switch for scripts: `0`/`off` skips the guard, `1`/`on` runs
 /// it whatever the command line and the stage mode say.
@@ -277,7 +280,7 @@ pub(crate) fn verify_staged_state(
     staged: &[StagedRow<'_>],
 ) -> Result<StageVerification> {
     let started = Instant::now();
-    let (outcome, export) = compare_state(request, base, staged).map_err(|error| {
+    let (outcome, export) = compare_state(request, base, staged, &HashSet::new()).map_err(|error| {
         let advice = if request.kind == StageKind::SparsePatch {
             SPARSE_PATCH_ADVICE
         } else {
@@ -316,6 +319,9 @@ pub(super) struct TargetComparison {
     /// files the export has and the tree lacks, and files the tree has and the
     /// export lacks.
     pub differences: Vec<FileDifference>,
+    /// Actual target descriptor identities requested by a retained body
+    /// omission census; the same export and state as the differences.
+    pub target_descriptors: BTreeMap<String, DescriptorIdentity>,
     pub compared: usize,
     pub identical: usize,
     pub seconds: f64,
@@ -327,6 +333,7 @@ pub(super) fn compare_tree_with_target(
     args: &MssqlStageSourceObjectsArgs,
     sql: &SqlExec,
     manifest: &SourceManifest,
+    capture_descriptors: &HashSet<String>,
 ) -> Result<TargetComparison> {
     let started = Instant::now();
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
@@ -347,9 +354,11 @@ pub(super) fn compare_tree_with_target(
             super::prefetched_base_rows(&args.database),
         ),
         &[],
+        capture_descriptors,
     )?;
     Ok(TargetComparison {
         differences: outcome.differences,
+        target_descriptors: outcome.target_descriptors,
         compared: outcome.compared,
         identical: outcome.identical,
         seconds: started.elapsed().as_secs_f64(),
@@ -362,9 +371,10 @@ fn compare_state(
     request: &GuardRequest<'_>,
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
+    capture_descriptors: &HashSet<String>,
 ) -> Result<(Compared, crate::mssql_dump::StateExportReport)> {
     let output_root = std::env::temp_dir().join("ibcmd-rs-verified-state");
-    let comparer = Arc::new(match &request.tree {
+    let mut comparer = match &request.tree {
         TreeFiles::Scanned(manifest) => TreeComparer::new(
             &output_root,
             request.source_root,
@@ -387,7 +397,9 @@ fn compare_state(
             source_listing::walk(request.source_root).files,
             request.path_prefix,
         ),
-    });
+    };
+    comparer.capture_descriptors = capture_descriptors.clone();
+    let comparer = Arc::new(comparer);
     let version = request.source_version.unwrap_or_else(|| {
         crate::metadata_model::export::tree_version(request.source_root)
             .and_then(|text| {
@@ -465,6 +477,7 @@ struct Outcome {
     compared: usize,
     identical: usize,
     differences: Vec<FileDifference>,
+    target_descriptors: BTreeMap<String, DescriptorIdentity>,
 }
 
 /// The sink of the verification export: each file the export would write is
@@ -473,11 +486,15 @@ struct TreeComparer {
     output_root: PathBuf,
     tree_root: PathBuf,
     scope: Vec<String>,
+    capture_descriptors: HashSet<String>,
     /// The tree's files: known at once, or read by a thread that was started
     /// with the export (`pending`) and is waited for by the first file that
     /// needs it.
     tree: OnceLock<std::result::Result<HashMap<String, TreeFile>, String>>,
     pending: Mutex<Option<JoinHandle<std::result::Result<HashMap<String, TreeFile>, String>>>>,
+    dcs_import_context: OnceLock<Option<ibcmd_xml::dcs_parameters::ImportSourceContext>>,
+    configuration_reference_context:
+        OnceLock<Option<ibcmd_xml::metadata::ConfigurationReferenceContext>>,
     outcome: Mutex<Outcome>,
 }
 
@@ -486,6 +503,7 @@ struct Compared {
     compared: usize,
     identical: usize,
     differences: Vec<FileDifference>,
+    target_descriptors: BTreeMap<String, DescriptorIdentity>,
 }
 
 impl TreeComparer {
@@ -509,8 +527,11 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            capture_descriptors: HashSet::new(),
             tree: OnceLock::from(Ok(tree)),
             pending: Mutex::new(None),
+            dcs_import_context: OnceLock::new(),
+            configuration_reference_context: OnceLock::new(),
             outcome: Mutex::new(Outcome::default()),
         }
     }
@@ -537,8 +558,11 @@ impl TreeComparer {
             output_root: output_root.to_path_buf(),
             tree_root: tree_root.to_path_buf(),
             scope,
+            capture_descriptors: HashSet::new(),
             tree: OnceLock::new(),
             pending: Mutex::new(Some(handle)),
+            dcs_import_context: OnceLock::new(),
+            configuration_reference_context: OnceLock::new(),
             outcome: Mutex::new(Outcome::default()),
         }
     }
@@ -561,6 +585,73 @@ impl TreeComparer {
             })
             .as_ref()
             .map_err(|error| anyhow!("не удалось прочитать дерево файлов для проверки: {error}"))
+    }
+
+    /// The configuration ScriptVariant must come from the same hashed source
+    /// census that the guard compares. A partial tree without Configuration.xml
+    /// or a changed root cannot authorize a localized-key equivalence.
+    fn dcs_import_context(&self) -> Option<ibcmd_xml::dcs_parameters::ImportSourceContext> {
+        *self.dcs_import_context.get_or_init(|| {
+            let hash = self
+                .tree()
+                .ok()?
+                .get("Configuration.xml")?
+                .sha256
+                .as_ref()?;
+            let bytes = fs::read(self.tree_root.join("Configuration.xml")).ok()?;
+            if sha256_hex(&bytes) != *hash {
+                return None;
+            }
+            ibcmd_xml::dcs_parameters::configuration_import_context(&bytes)
+        })
+    }
+
+    fn native_dcs_expected(&self, relative: &str, source: &[u8]) -> Option<Vec<u8>> {
+        if !relative.to_ascii_lowercase().ends_with("/ext/template.xml") {
+            return None;
+        }
+        let context = self.dcs_import_context()?;
+        ibcmd_xml::dcs_parameters::normalize_native_schema_import(
+            source,
+            context,
+            ibcmd_platform_spec::platform::export_writes_readable_empty_dcs_picture(),
+        )
+        .ok()
+    }
+
+    fn native_expected(&self, relative: &str, source: &[u8]) -> Option<Vec<u8>> {
+        self.native_dcs_expected(relative, source)
+            .or_else(|| {
+                ibcmd_xml::external_data_source_import::normalize_eds_child_import(relative, source)
+            })
+            .or_else(|| self.native_functional_option_expected(relative, source))
+    }
+
+    fn native_functional_option_expected(&self, relative: &str, source: &[u8]) -> Option<Vec<u8>> {
+        if !relative
+            .split('/')
+            .next()?
+            .eq_ignore_ascii_case("FunctionalOptions")
+        {
+            return None;
+        }
+        let context = self
+            .configuration_reference_context
+            .get_or_init(|| {
+                let hash = self
+                    .tree()
+                    .ok()?
+                    .get("Configuration.xml")?
+                    .sha256
+                    .as_ref()?;
+                let bytes = fs::read(self.tree_root.join("Configuration.xml")).ok()?;
+                if sha256_hex(&bytes) != *hash {
+                    return None;
+                }
+                ibcmd_xml::metadata::configuration_reference_context(&bytes)
+            })
+            .as_ref()?;
+        ibcmd_xml::metadata::normalize_functional_option_root_reference(relative, source, context)
     }
 
     /// The path of a produced file relative to the output root, `/`-separated.
@@ -602,6 +693,7 @@ impl TreeComparer {
             compared: outcome.compared,
             identical: outcome.identical,
             differences,
+            target_descriptors: std::mem::take(&mut outcome.target_descriptors),
         })
     }
 }
@@ -618,21 +710,75 @@ impl FileSink for TreeComparer {
             None => Some(Difference::OnlyInState),
             Some(TreeFile {
                 sha256: Some(known),
-            }) if *known == sha256_hex(bytes) => None,
-            Some(_) => {
+            }) if *known == sha256_hex(bytes) => {
+                // Even byte-identical results must not carry a known
+                // noncanonical native spelling into the staged export. The
+                // digest already binds `bytes` to the source, so no reopen.
+                if let Some(result) = role_rights::compare(self, &relative, bytes, bytes, true) {
+                    result.err().map(role_rights_difference)
+                } else {
+                    self.native_expected(&relative, bytes)
+                        .and_then(|expected| compare_content(&relative, bytes, &expected))
+                        .map(|leaves| Difference::Changed { leaves })
+                }
+            }
+            Some(file) => {
                 let tree_path = relative
                     .split('/')
                     .fold(self.tree_root.clone(), |path, part| path.join(part));
                 let tree_bytes = fs::read(&tree_path)
                     .with_context(|| format!("failed to read {}", tree_path.display()))?;
-                compare_content(&relative, bytes, &tree_bytes)
+                if let Some(known) = &file.sha256 {
+                    anyhow::ensure!(
+                        *known == sha256_hex(&tree_bytes),
+                        "source changed during staged verification: {relative}"
+                    );
+                }
+                // Only inputs bound to the source census may be rewritten by
+                // a measured native rule. Never rewrite the actual export.
+                if let Some(result) =
+                    role_rights::compare(self, &relative, bytes, &tree_bytes, file.sha256.is_some())
+                {
+                    result.err().map(role_rights_difference)
+                } else {
+                    let canonical = file
+                        .sha256
+                        .as_ref()
+                        .and_then(|_| self.native_expected(&relative, &tree_bytes));
+                    compare_content(
+                        &relative,
+                        bytes,
+                        canonical.as_deref().unwrap_or(&tree_bytes),
+                    )
                     .map(|leaves| Difference::Changed { leaves })
+                }
+            }
+        };
+        let descriptor = if self.capture_descriptors.is_empty() {
+            None
+        } else {
+            let spelling = relative.to_lowercase();
+            if self.capture_descriptors.contains(&spelling) {
+                DescriptorIdentity::read(bytes)
+                    .ok()
+                    .map(|identity| (spelling, identity))
+            } else {
+                None
             }
         };
         let mut outcome = self
             .outcome
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((spelling, identity)) = descriptor {
+            anyhow::ensure!(
+                outcome
+                    .target_descriptors
+                    .insert(spelling, identity)
+                    .is_none(),
+                "duplicate target descriptor in retained Form omission proof"
+            );
+        }
         outcome.seen.insert(relative.clone());
         outcome.compared += 1;
         match difference {
@@ -643,6 +789,14 @@ impl FileSink for TreeComparer {
             None => outcome.identical += 1,
         }
         Ok(())
+    }
+}
+
+fn role_rights_difference(error: anyhow::Error) -> Difference {
+    Difference::Changed {
+        leaves: vec![format!(
+            "права роли отличаются от подтверждённой штатной проекции исходника: {error:#}"
+        )],
     }
 }
 
@@ -727,6 +881,17 @@ fn compare_content(relative: &str, state: &[u8], tree: &[u8]) -> Option<Vec<Stri
     }
     match content_kind(relative) {
         ContentKind::Xml => {
+            // Native import/export turns the exact sparse empty Form root
+            // into its canonical empty Attributes container. No other Form
+            // property or value is exempted from strict comparison.
+            if relative
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+                .ends_with("/ext/form.xml")
+                && ibcmd_xml::source_defaults::sparse_empty_form_input_equal(tree, state)
+            {
+                return None;
+            }
             let normalized = normalize_native_import_tree_xml(relative, tree);
             if state == normalized.as_ref() {
                 return None;
@@ -765,6 +930,17 @@ fn normalize_native_import_tree_xml<'a>(
         .map(std::borrow::Cow::Owned)
         .unwrap_or(std::borrow::Cow::Borrowed(tree));
     let lower = relative.replace('\\', "/").to_ascii_lowercase();
+    // Complete the same measured compact root properties as the descriptor
+    // compiler. Actual state is still compared in full; unknown omissions
+    // and explicit malformed values never become inferred defaults.
+    if let [dir, file] = lower.split('/').collect::<Vec<_>>().as_slice()
+        && matches!(*dir, "commonmodules" | "documents")
+        && file.ends_with(".xml")
+        && let Some(completed) =
+            ibcmd_xml::source_defaults::normalize_compact_metadata(out.as_ref())
+    {
+        out = std::borrow::Cow::Owned(completed);
+    }
     let kind = if lower.ends_with("commandinterface.xml") {
         Some(ImportDocument::CommandInterface)
     } else if lower.ends_with("/ext/form.xml") {
@@ -1435,6 +1611,750 @@ mod tests {
             .split('/')
             .fold(comparer.output_root.clone(), |path, part| path.join(part));
         comparer.accept(&path, bytes).unwrap();
+    }
+
+    #[test]
+    fn retained_form_omission_captures_actual_prior_descriptors_only() {
+        const PARENT: &str = "Catalogs/Retained.xml";
+        const FORM: &str = "Catalogs/Retained/Forms/Owned.xml";
+        const BODY: &str = "Catalogs/Retained/Forms/Owned/Ext/Form.xml";
+        let owner = br#"<MetaDataObject version="2.20"><Catalog uuid="817af800-0000-4000-8000-000000000002"><Properties><Name>Retained</Name></Properties><ChildObjects><Form>Owned</Form></ChildObjects></Catalog></MetaDataObject>"#;
+        let actual = br#"<MetaDataObject version="2.20"><Form uuid="817af800-0000-4000-8000-000000000001"><Properties><Name>Owned</Name><FormType>Managed</FormType></Properties></Form></MetaDataObject>"#;
+        let desired = br#"<MetaDataObject version="2.20"><Form uuid="817af800-0000-4000-8000-000000000003"><Properties><Name>Owned</Name><FormType>Managed</FormType></Properties></Form></MetaDataObject>"#;
+        let (mut comparer, root) = comparer(&[(PARENT, owner), (FORM, desired)], &[]);
+        let manifest = crate::source::scan_sources(&root).unwrap();
+        let parent_path = root.join(PARENT);
+        let form_path = root.join(FORM);
+        let census = super::super::retained_form_omission::Census::new(
+            &root,
+            &[&parent_path, &form_path],
+            &manifest,
+        )
+        .unwrap();
+        comparer.capture_descriptors = census.target_paths();
+        produce(&comparer, FORM, actual);
+        produce(&comparer, BODY, b"<Form/>");
+        produce(&comparer, PARENT, owner);
+        let compared = comparer.finish().unwrap();
+        assert_eq!(
+            compared.target_descriptors[&FORM.to_lowercase()],
+            DescriptorIdentity::read(actual).unwrap()
+        );
+        assert_eq!(
+            compared
+                .differences
+                .iter()
+                .filter(|entry| entry.difference == Difference::OnlyInState)
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            [BODY]
+        );
+        assert!(
+            census
+                .removed_rows(
+                    &root,
+                    &compared.differences,
+                    &compared.target_descriptors,
+                    |path| Ok(fs::read(path)?)
+                )
+                .unwrap()
+                .is_empty(),
+            "do not delete old body by the new descriptor's different UUID"
+        );
+    }
+
+    #[test]
+    fn retained_eds_form_omission_binds_the_root_and_declared_child() {
+        const SOURCE: &str = "ExternalDataSources/External.xml";
+        let root_id = "817af800-0000-4000-8000-000000000081";
+        let owner_id = "817af800-0000-4000-8000-000000000082";
+        let form_id = "817af800-0000-4000-8000-000000000083";
+        for (folder, kind) in [("Tables", "Table"), ("Cubes", "Cube")] {
+            let owner_path = format!("ExternalDataSources/External/{folder}/Retained.xml");
+            let form_path =
+                format!("ExternalDataSources/External/{folder}/Retained/Forms/Managed.xml");
+            let body_path = format!(
+                "ExternalDataSources/External/{folder}/Retained/Forms/Managed/Ext/Form.xml"
+            );
+            let source = format!(
+                r#"<MetaDataObject version="2.20"><ExternalDataSource uuid="{root_id}"><Properties><Name>External</Name></Properties><ChildObjects><{kind}>Retained</{kind}></ChildObjects></ExternalDataSource></MetaDataObject>"#
+            );
+            let owner = format!(
+                r#"<MetaDataObject version="2.20"><{kind} uuid="{owner_id}"><Properties><Name>Retained</Name></Properties><ChildObjects><Form>Managed</Form></ChildObjects></{kind}></MetaDataObject>"#
+            );
+            let form = format!(
+                r#"<MetaDataObject version="2.20"><Form uuid="{form_id}"><Properties><Name>Managed</Name><FormType>Managed</FormType></Properties></Form></MetaDataObject>"#
+            );
+            for (actual, allowed) in [
+                (source.clone(), true),
+                (source.replace("Retained<", "Foreign<"), false),
+                (
+                    source.replace(root_id, "817af800-0000-4000-8000-000000000084"),
+                    false,
+                ),
+            ] {
+                let (mut comparer, root) = comparer(
+                    &[
+                        (SOURCE, source.as_bytes()),
+                        (&owner_path, owner.as_bytes()),
+                        (&form_path, form.as_bytes()),
+                    ],
+                    &[],
+                );
+                let manifest = crate::source::scan_sources(&root).unwrap();
+                let paths = [
+                    root.join(SOURCE),
+                    root.join(&owner_path),
+                    root.join(&form_path),
+                ];
+                let census = super::super::retained_form_omission::Census::new(
+                    &root,
+                    &paths.iter().map(|path| path.as_path()).collect::<Vec<_>>(),
+                    &manifest,
+                )
+                .unwrap();
+                comparer.capture_descriptors = census.target_paths();
+                produce(&comparer, SOURCE, actual.as_bytes());
+                produce(&comparer, &owner_path, owner.as_bytes());
+                produce(&comparer, &form_path, form.as_bytes());
+                produce(&comparer, &body_path, b"<Form/>");
+                let compared = comparer.finish().unwrap();
+                let removed = census
+                    .removed_rows(
+                        &root,
+                        &compared.differences,
+                        &compared.target_descriptors,
+                        |path| Ok(fs::read(path)?),
+                    )
+                    .unwrap();
+                let expected = if allowed {
+                    BTreeMap::from([(format!("{form_id}.0"), owner_id.to_owned())])
+                } else {
+                    BTreeMap::new()
+                };
+                assert_eq!(removed, expected, "{kind}/{allowed}");
+            }
+        }
+    }
+
+    #[test]
+    fn retained_resource_omission_requires_actual_body_and_exact_descriptor() {
+        use super::super::retained_form_omission::{Census, ResourceFamily};
+        let id = "817af800-0000-4000-8000-000000000091";
+        for (folder, kind, family, property, body, companion) in [
+            (
+                "Styles",
+                "Style",
+                ResourceFamily::Style,
+                "",
+                "Style.xml",
+                "Style.bin",
+            ),
+            (
+                "CommonPictures",
+                "CommonPicture",
+                ResourceFamily::Picture,
+                "",
+                "Picture.xml",
+                "Picture/Picture.png",
+            ),
+            (
+                "CommonModules",
+                "CommonModule",
+                ResourceFamily::Module,
+                "",
+                "Module.bsl",
+                "Module.bin",
+            ),
+            (
+                "CommonModules",
+                "CommonModule",
+                ResourceFamily::Module,
+                "",
+                "Module.bin",
+                "Module.bsl",
+            ),
+            (
+                "CommonTemplates",
+                "CommonTemplate",
+                ResourceFamily::CommonTemplate,
+                "<TemplateType>GraphicalSchema</TemplateType>",
+                "Template.xml",
+                "Template/Items/asset.bin",
+            ),
+            (
+                "CommonTemplates",
+                "CommonTemplate",
+                ResourceFamily::CommonTemplate,
+                "<TemplateType>TextDocument</TemplateType>",
+                "Template.txt",
+                "Template.bin",
+            ),
+        ] {
+            let path = format!("{folder}/Retained.xml");
+            let asset = format!("{folder}/Retained/Ext/{body}");
+            let alternative = format!("{folder}/Retained/Ext/{companion}");
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind} uuid="{id}"><Properties><Name>Retained</Name>{property}</Properties></{kind}></MetaDataObject>"#
+            );
+            for (actual, allowed) in [
+                (xml.clone(), true),
+                (
+                    xml.replace(id, "817af800-0000-4000-8000-000000000092"),
+                    false,
+                ),
+            ] {
+                let (mut comparer, root) = comparer(&[(&path, xml.as_bytes())], &[]);
+                let manifest = crate::source::scan_sources(&root).unwrap();
+                let census = Census::new(&root, &[&root.join(&path)], &manifest).unwrap();
+                comparer.capture_descriptors = census.target_paths();
+                produce(&comparer, &path, actual.as_bytes());
+                produce(&comparer, &asset, b"retained body");
+                let compared = comparer.finish().unwrap();
+                let removed = census
+                    .removed_resource_rows(
+                        &root,
+                        &compared.differences,
+                        &compared.target_descriptors,
+                        |path| Ok(fs::read(path)?),
+                    )
+                    .unwrap();
+                if allowed {
+                    let body = format!("{id}.{}", family.body_suffix().unwrap());
+                    assert_eq!(removed.len(), 1);
+                    let row = &removed[&body];
+                    assert_eq!(row.family, family);
+                    assert_eq!(row.descriptor, id);
+                    assert_eq!(row.owner, id);
+                    let plan = super::super::override_stage::Plan {
+                        removed_resource_bodies: removed,
+                        ..Default::default()
+                    };
+                    let versions = vec![id.to_owned(), body.clone(), "unrelated.0".into()];
+                    let removal =
+                        super::super::override_stage::removal(&versions, &plan, Vec::new())
+                            .unwrap();
+                    assert_eq!(removal.object_rows, [body.clone()]);
+                    assert_eq!(removal.deleted, [body]);
+                    assert!(
+                        super::super::override_stage::removal(&versions[1..], &plan, Vec::new())
+                            .is_err()
+                    );
+                } else {
+                    assert!(removed.is_empty());
+                }
+            }
+            let (mut comparer, root) = comparer(
+                &[(&path, xml.as_bytes()), (&alternative, b"remaining asset")],
+                &[],
+            );
+            let manifest = crate::source::scan_sources(&root).unwrap();
+            let census = Census::new(&root, &[&root.join(&path)], &manifest).unwrap();
+            comparer.capture_descriptors = census.target_paths();
+            assert!(
+                comparer.capture_descriptors.is_empty(),
+                "incomplete or replacement asset cannot authorize omission"
+            );
+        }
+    }
+
+    #[test]
+    fn retained_owned_template_omission_binds_declared_owner_and_template_kind() {
+        use super::super::retained_form_omission::{Census, ResourceFamily};
+        let owner_id = "817af800-0000-4000-8000-000000000093";
+        let id = "817af800-0000-4000-8000-000000000094";
+        let owner_path = "Catalogs/Retained.xml";
+        let path = "Catalogs/Retained/Templates/Owned.xml";
+        let body = "Catalogs/Retained/Templates/Owned/Ext/Template.txt";
+        let owner = format!(
+            r#"<MetaDataObject version="2.20"><Catalog uuid="{owner_id}"><Properties><Name>Retained</Name></Properties><ChildObjects><Template>Owned</Template></ChildObjects></Catalog></MetaDataObject>"#
+        );
+        let template = format!(
+            r#"<MetaDataObject version="2.20"><Template uuid="{id}"><Properties><Name>Owned</Name><TemplateType>TextDocument</TemplateType></Properties></Template></MetaDataObject>"#
+        );
+        for (old_owner, old_template, allowed) in [
+            (owner.clone(), template.clone(), true),
+            (
+                owner.replace("<Template>Owned</Template>", "<Template>Other</Template>"),
+                template.clone(),
+                false,
+            ),
+            (
+                owner.replace(owner_id, "817af800-0000-4000-8000-000000000095"),
+                template.clone(),
+                false,
+            ),
+            (
+                owner.clone(),
+                template.replace("TextDocument", "BinaryData"),
+                false,
+            ),
+            (
+                owner.clone(),
+                template.replace(id, "817af800-0000-4000-8000-000000000096"),
+                false,
+            ),
+        ] {
+            let (mut comparer, root) = comparer(
+                &[(owner_path, owner.as_bytes()), (path, template.as_bytes())],
+                &[],
+            );
+            let manifest = crate::source::scan_sources(&root).unwrap();
+            let census = Census::new(
+                &root,
+                &[&root.join(owner_path), &root.join(path)],
+                &manifest,
+            )
+            .unwrap();
+            comparer.capture_descriptors = census.target_paths();
+            produce(&comparer, owner_path, old_owner.as_bytes());
+            produce(&comparer, path, old_template.as_bytes());
+            produce(&comparer, body, b"template text");
+            let compared = comparer.finish().unwrap();
+            let removed = census
+                .removed_resource_rows(
+                    &root,
+                    &compared.differences,
+                    &compared.target_descriptors,
+                    |path| Ok(fs::read(path)?),
+                )
+                .unwrap();
+            if allowed {
+                assert_eq!(removed.len(), 1);
+                let row = &removed[&format!("{id}.0")];
+                assert_eq!(row.family, ResourceFamily::OwnedTemplate);
+                assert_eq!(row.descriptor, id);
+                assert_eq!(row.owner, owner_id);
+                let plan = super::super::override_stage::Plan {
+                    removed_resource_bodies: removed,
+                    ..Default::default()
+                };
+                let versions = vec![owner_id.to_owned(), id.to_owned(), format!("{id}.0")];
+                assert_eq!(
+                    super::super::override_stage::removal(&versions, &plan, Vec::new())
+                        .unwrap()
+                        .object_rows,
+                    [format!("{id}.0")]
+                );
+                assert!(
+                    super::super::override_stage::removal(&versions[1..], &plan, Vec::new())
+                        .is_err()
+                );
+            } else {
+                assert!(removed.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn retained_rights_omission_captures_actual_prior_role_descriptor() {
+        const ROLE: &str = "Roles/Retained.xml";
+        const BODY: &str = "Roles/Retained/Ext/Rights.xml";
+        let owner = "817af800-0000-4000-8000-000000000081";
+        let source = format!(
+            r#"<MetaDataObject version="2.21"><Role uuid="{owner}"><Properties><Name>Retained</Name></Properties></Role></MetaDataObject>"#
+        );
+        for actual in [
+            source.clone(),
+            source.replace(owner, "817af800-0000-4000-8000-000000000082"),
+        ] {
+            let (mut comparer, root) = comparer(&[(ROLE, source.as_bytes())], &[]);
+            let manifest = crate::source::scan_sources(&root).unwrap();
+            let descriptor = root.join(ROLE);
+            let census =
+                super::super::retained_form_omission::Census::new(&root, &[&descriptor], &manifest)
+                    .unwrap();
+            comparer.capture_descriptors = census.target_paths();
+            produce(&comparer, ROLE, actual.as_bytes());
+            produce(&comparer, BODY, b"<Rights/>");
+            let compared = comparer.finish().unwrap();
+            assert_eq!(
+                compared.target_descriptors[&ROLE.to_lowercase()],
+                DescriptorIdentity::read(actual.as_bytes()).unwrap()
+            );
+            assert_eq!(
+                compared
+                    .differences
+                    .iter()
+                    .filter(|entry| entry.difference == Difference::OnlyInState)
+                    .map(|entry| entry.path.as_str())
+                    .collect::<Vec<_>>(),
+                [BODY]
+            );
+            let removed = census
+                .removed_role_rows(
+                    &root,
+                    &compared.differences,
+                    &compared.target_descriptors,
+                    |path| Ok(fs::read(path)?),
+                )
+                .unwrap();
+            let expected = if actual == source {
+                BTreeMap::from([(format!("{owner}.0"), owner.into())])
+            } else {
+                BTreeMap::new()
+            };
+            assert_eq!(removed, expected);
+        }
+    }
+
+    #[test]
+    fn retained_schedule_omission_captures_actual_prior_job_descriptor() {
+        const JOB: &str = "ScheduledJobs/Retained.xml";
+        const BODY: &str = "ScheduledJobs/Retained/Ext/Schedule.xml";
+        let owner = "817af800-0000-4000-8000-000000000071";
+        let source = format!(
+            r#"<MetaDataObject version="2.21"><ScheduledJob uuid="{owner}"><Properties><Name>Retained</Name></Properties></ScheduledJob></MetaDataObject>"#
+        );
+        for actual in [
+            source.clone(),
+            source.replace(owner, "817af800-0000-4000-8000-000000000072"),
+        ] {
+            let (mut comparer, root) = comparer(&[(JOB, source.as_bytes())], &[]);
+            let manifest = crate::source::scan_sources(&root).unwrap();
+            let descriptor = root.join(JOB);
+            let census =
+                super::super::retained_form_omission::Census::new(&root, &[&descriptor], &manifest)
+                    .unwrap();
+            comparer.capture_descriptors = census.target_paths();
+            produce(&comparer, JOB, actual.as_bytes());
+            produce(&comparer, BODY, b"<JobSchedule/>");
+            let compared = comparer.finish().unwrap();
+            assert_eq!(
+                compared.target_descriptors[&JOB.to_lowercase()],
+                DescriptorIdentity::read(actual.as_bytes()).unwrap()
+            );
+            assert_eq!(
+                compared
+                    .differences
+                    .iter()
+                    .filter(|entry| entry.difference == Difference::OnlyInState)
+                    .map(|entry| entry.path.as_str())
+                    .collect::<Vec<_>>(),
+                [BODY]
+            );
+            let removed = census
+                .removed_schedule_rows(
+                    &root,
+                    &compared.differences,
+                    &compared.target_descriptors,
+                    |path| Ok(fs::read(path)?),
+                )
+                .unwrap();
+            let expected = if actual == source {
+                BTreeMap::from([(format!("{owner}.0"), owner.into())])
+            } else {
+                BTreeMap::new()
+            };
+            assert_eq!(removed, expected);
+        }
+    }
+
+    #[test]
+    fn functional_option_legacy_root_reference_requires_exact_hashed_configuration_name() {
+        const PATH: &str = "FunctionalOptions/CovRootReference.xml";
+        for (dialect, name) in [("2.20", "Конфигурация"), ("2.21", "Configuration")] {
+            let configuration = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="{dialect}"><Configuration uuid="11111111-1111-4111-8111-111111111111"><Properties><Name>{name}</Name></Properties></Configuration></MetaDataObject>"#
+            );
+            let source = format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="{dialect}"><FunctionalOption uuid="22222222-2222-4222-8222-222222222222"><Properties><Name>CovRootReference</Name><Synonym/><Comment/><Location>Constant.CovFlag</Location><PrivilegedGetMode>true</PrivilegedGetMode><Content><xr:Object>Configuration</xr:Object><xr:Object>Constant.CovFlag</xr:Object></Content></Properties></FunctionalOption></MetaDataObject>"#
+            );
+            let canonical = source.replace(
+                "<xr:Object>Configuration</xr:Object>",
+                &format!("<xr:Object>Configuration.{name}</xr:Object>"),
+            );
+            assert!(compare_content(PATH, canonical.as_bytes(), source.as_bytes()).is_some());
+            let all = [
+                ("Configuration.xml", configuration.as_bytes()),
+                (PATH, source.as_bytes()),
+            ];
+            let (verified, _root) = comparer(&all, &[]);
+            produce(&verified, "Configuration.xml", configuration.as_bytes());
+            produce(&verified, PATH, canonical.as_bytes());
+            assert!(verified.finish().unwrap().differences.is_empty());
+            for bad in [
+                source.clone(),
+                canonical.replace(&format!("Configuration.{name}"), "Configuration.WrongRoot"),
+            ] {
+                let (refused, _root) = comparer(&all, &[]);
+                produce(&refused, "Configuration.xml", configuration.as_bytes());
+                produce(&refused, PATH, bad.as_bytes());
+                assert_eq!(refused.finish().unwrap().differences.len(), 1);
+            }
+            let (unbound, _root) = comparer(&[(PATH, source.as_bytes())], &[]);
+            produce(&unbound, PATH, canonical.as_bytes());
+            assert_eq!(unbound.finish().unwrap().differences.len(), 1);
+            let (drifted, scratch) = comparer(&all, &[]);
+            produce(&drifted, "Configuration.xml", configuration.as_bytes());
+            fs::write(
+                scratch.join("Configuration.xml"),
+                configuration.replace(&format!("<Name>{name}</Name>"), "<Name>WrongRoot</Name>"),
+            )
+            .unwrap();
+            produce(&drifted, PATH, canonical.as_bytes());
+            assert_eq!(drifted.finish().unwrap().differences.len(), 1);
+        }
+    }
+
+    #[test]
+    fn native_role_dependency_uses_only_bound_source_metadata() {
+        const PATH: &str = "Roles/CovObjectRights/Ext/Rights.xml";
+        for (profile, dialect, empty) in [
+            ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+            ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+        ] {
+            let fixture =
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+            let configuration = fs::read_to_string(
+                fixture
+                    .join("file-infobase")
+                    .join(empty)
+                    .join("Configuration.xml"),
+            )
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<Catalog>CovOwnedUnits</Catalog><Catalog>CovOwnedProducts</Catalog><Role>CovObjectRights</Role></ChildObjects>",
+            );
+            let source_root =
+                fixture.join(format!("1c-fixtures/coverage/{profile}/combined/native"));
+            let catalog = fs::read(source_root.join("Catalogs/CovOwnedProducts.xml")).unwrap();
+            let units = fs::read(source_root.join("Catalogs/CovOwnedUnits.xml")).unwrap();
+            let role = fs::read(source_root.join("Roles/CovObjectRights.xml")).unwrap();
+            let envelope = |objects: &str| {
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?><Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="{dialect}"><setForNewObjects>false</setForNewObjects><setForAttributesByDefault>true</setForAttributesByDefault><independentRightsOfChildObjects>false</independentRightsOfChildObjects>{objects}</Rights>"#
+                )
+            };
+            let original = envelope(
+                "<object><name>Catalog.CovOwnedProducts.StandardAttribute.Ref</name><right><name>View</name><value>false</value></right></object><object><name>Catalog.CovOwnedProducts.Attribute.UnitOfMeasure</name><right><name>View</name><value>false</value></right></object>",
+            );
+            let canonical = envelope(
+                "\n<object><name>Catalog.CovOwnedProducts.Attribute.UnitOfMeasure</name><right><name>View</name><value>false</value></right><right><name>Edit</name><value>false</value></right></object>\n<object><name>Catalog.CovOwnedProducts.StandardAttribute.Ref</name><right><name>View</name><value>false</value></right><right><name>Edit</name><value>false</value></right></object>",
+            );
+            let all = [
+                ("Configuration.xml", configuration.as_bytes()),
+                ("Catalogs/CovOwnedProducts.xml", catalog.as_slice()),
+                ("Catalogs/CovOwnedUnits.xml", units.as_slice()),
+                ("Roles/CovObjectRights.xml", role.as_slice()),
+                (PATH, original.as_bytes()),
+            ];
+            assert!(
+                compare_content(PATH, canonical.as_bytes(), original.as_bytes()).is_some(),
+                "the generic pre-fix comparator must reject the native Role projection"
+            );
+            let (verified, _root) = comparer(&all, &[]);
+            for (path, bytes) in all.iter().take(all.len() - 1) {
+                produce(&verified, path, bytes);
+            }
+            produce(&verified, PATH, canonical.as_bytes());
+            let differences = verified.finish().unwrap().differences;
+            assert!(
+                differences.is_empty(),
+                "{profile}: native dependent denial/order differs from original source: {differences:#?}"
+            );
+            for bad in [
+                original.clone(),
+                canonical.replace(
+                    "<name>Edit</name><value>false",
+                    "<name>Edit</name><value>true",
+                ),
+                canonical.replace("<name>Edit", "<name extra=\"1\">Edit"),
+            ] {
+                let (refused, _root) = comparer(&all, &[]);
+                for (path, bytes) in all.iter().take(all.len() - 1) {
+                    produce(&refused, path, bytes);
+                }
+                produce(&refused, PATH, bad.as_bytes());
+                assert_eq!(
+                    refused.finish().unwrap().differences.len(),
+                    1,
+                    "{profile}: missing/changed native denial admitted"
+                );
+            }
+            let (unbound, _root) = comparer(&[(PATH, original.as_bytes())], &[]);
+            produce(&unbound, PATH, canonical.as_bytes());
+            assert_eq!(
+                unbound.finish().unwrap().differences.len(),
+                1,
+                "unbound root admitted"
+            );
+
+            for drift_path in [
+                "Configuration.xml",
+                "Catalogs/CovOwnedProducts.xml",
+                "Roles/CovObjectRights.xml",
+            ] {
+                let (drifted, scratch) = comparer(&all, &[]);
+                for (path, bytes) in all.iter().take(all.len() - 1) {
+                    produce(&drifted, path, bytes);
+                }
+                let mut changed = fs::read(scratch.join(drift_path)).unwrap();
+                changed.extend_from_slice(b"\r\n");
+                fs::write(scratch.join(drift_path), changed).unwrap();
+                produce(&drifted, PATH, canonical.as_bytes());
+                assert_eq!(
+                    drifted.finish().unwrap().differences.len(),
+                    1,
+                    "context drift at {drift_path} admitted"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn native_role_default_projection_requires_bound_top_level_target() {
+        const PATH: &str = "Roles/CovObjectRights/Ext/Rights.xml";
+        const CATALOG: &str = "Catalogs/CovRightsCatalog.xml";
+        for profile in ["8.3.27.2214", "8.5.1.1150"] {
+            let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "tests/fixtures/1c-fixtures/coverage/{profile}/corpus-role-object-rights/native"
+            ));
+            let configuration = fs::read(fixture.join("Configuration.xml")).unwrap();
+            let catalog = fs::read(fixture.join(CATALOG)).unwrap();
+            let role = fs::read(fixture.join("Roles/CovObjectRights.xml")).unwrap();
+            let rights = fs::read_to_string(fixture.join(PATH)).unwrap();
+            let original = rights.replace(
+                "<setForNewObjects>false</setForNewObjects>",
+                "<setForNewObjects>true</setForNewObjects>",
+            );
+            assert_ne!(original, rights);
+            let (prefix, _) = original.split_once("\t<object>").unwrap();
+            let canonical = format!("{prefix}</Rights>");
+            let all = [
+                ("Configuration.xml", configuration.as_slice()),
+                ("Roles/CovObjectRights.xml", role.as_slice()),
+                (CATALOG, catalog.as_slice()),
+                (PATH, original.as_bytes()),
+            ];
+            let (verified, _root) = comparer(&all, &[]);
+            for (path, bytes) in &all[..3] {
+                produce(&verified, path, bytes);
+            }
+            produce(&verified, PATH, canonical.as_bytes());
+            assert!(
+                verified.finish().unwrap().differences.is_empty(),
+                "{profile}: bound default-equal grant projection refused"
+            );
+
+            let missing = [all[0], all[1], all[3]];
+            let (unbound, _root) = comparer(&missing, &[]);
+            for (path, bytes) in &missing[..2] {
+                produce(&unbound, path, bytes);
+            }
+            produce(&unbound, PATH, canonical.as_bytes());
+            assert_eq!(unbound.finish().unwrap().differences.len(), 1);
+
+            for drift_path in ["Configuration.xml", CATALOG] {
+                let (drifted, scratch) = comparer(&all, &[]);
+                for (path, bytes) in &all[..3] {
+                    produce(&drifted, path, bytes);
+                }
+                let mut changed = fs::read(scratch.join(drift_path)).unwrap();
+                changed.extend_from_slice(b"\r\n");
+                fs::write(scratch.join(drift_path), changed).unwrap();
+                produce(&drifted, PATH, canonical.as_bytes());
+                assert_eq!(
+                    drifted.finish().unwrap().differences.len(),
+                    1,
+                    "{profile}: source drift at {drift_path} admitted"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn external_table_canonicalization_is_bound_to_its_key_cardinality() {
+        let path = "ExternalDataSources/Fixture/Tables/Entry.xml";
+        let source = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20"><Table><Properties><Name>Entry</Name><TableDataType>ObjectData</TableDataType><KeyFields><xr:Field>ExternalDataSource.Fixture.Table.Entry.Field.A</xr:Field><xr:Field>ExternalDataSource.Fixture.Table.Entry.Field.B</xr:Field></KeyFields></Properties></Table></MetaDataObject>"#;
+        let canonical = source.replace(
+            "<TableDataType>ObjectData</TableDataType>",
+            "<TableDataType>NonobjectData</TableDataType>",
+        );
+        let (verified, _root) = comparer(&[(path, source.as_bytes())], &[]);
+        produce(&verified, path, canonical.as_bytes());
+        assert!(verified.finish().unwrap().differences.is_empty());
+        for actual in [source.to_owned(), canonical.replace(".Field.B", ".Field.C")] {
+            let (refused, _root) = comparer(&[(path, source.as_bytes())], &[]);
+            produce(&refused, path, actual.as_bytes());
+            assert_eq!(refused.finish().unwrap().differences.len(), 1);
+        }
+        let single = source.replace(
+            "<xr:Field>ExternalDataSource.Fixture.Table.Entry.Field.B</xr:Field>",
+            "",
+        );
+        let (refused, _root) = comparer(&[(path, single.as_bytes())], &[]);
+        produce(
+            &refused,
+            path,
+            single.replace("ObjectData", "NonobjectData").as_bytes(),
+        );
+        assert_eq!(refused.finish().unwrap().differences.len(), 1);
+        let wrong_path = "Catalogs/Entry.xml";
+        let (refused, _root) = comparer(&[(wrong_path, source.as_bytes())], &[]);
+        produce(&refused, wrong_path, canonical.as_bytes());
+        assert_eq!(refused.finish().unwrap().differences.len(), 1);
+    }
+
+    #[test]
+    fn dcs_canonicalization_uses_hashed_source_script_variant_only() {
+        let configuration = br#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Configuration><Properties><ScriptVariant>Russian</ScriptVariant></Properties></Configuration></MetaDataObject>"#;
+        let source = r#"<DataCompositionSchema xmlns="http://v8.1c.ru/8.1/data-composition-system/schema" xmlns:dcscor="http://v8.1c.ru/8.1/data-composition-system/core" xmlns:dcsset="http://v8.1c.ru/8.1/data-composition-system/settings"><dcsset:outputParameters><dcscor:item><dcscor:parameter>Title</dcscor:parameter><dcscor:value>Title</dcscor:value></dcscor:item></dcsset:outputParameters><dcsset:dataParameters><dcscor:item><dcscor:parameter>Title</dcscor:parameter></dcscor:item></dcsset:dataParameters></DataCompositionSchema>"#;
+        let canonical = source.replacen(
+            "<dcscor:parameter>Title</dcscor:parameter>",
+            "<dcscor:parameter>Заголовок</dcscor:parameter>",
+            1,
+        );
+        let path = "CommonTemplates/Fixture/Ext/Template.xml";
+        let (verified, _root) = comparer(
+            &[
+                ("Configuration.xml", configuration),
+                (path, source.as_bytes()),
+            ],
+            &[],
+        );
+        produce(&verified, "Configuration.xml", configuration);
+        produce(&verified, path, canonical.as_bytes());
+        assert!(verified.finish().unwrap().differences.is_empty());
+
+        // Changing the standard's value or a user data parameter is not a
+        // spelling change. An incorrect actual export must not pass.
+        for actual in [
+            source.to_owned(),
+            canonical.replace(
+                "<dcscor:value>Title</dcscor:value>",
+                "<dcscor:value>Wrong</dcscor:value>",
+            ),
+            canonical.replace(
+                "<dcscor:parameter>Title</dcscor:parameter>",
+                "<dcscor:parameter>Заголовок</dcscor:parameter>",
+            ),
+        ] {
+            let (refused, _root) = comparer(
+                &[
+                    ("Configuration.xml", configuration),
+                    (path, source.as_bytes()),
+                ],
+                &[],
+            );
+            produce(&refused, "Configuration.xml", configuration);
+            produce(&refused, path, actual.as_bytes());
+            assert_eq!(refused.finish().unwrap().differences.len(), 1);
+        }
+        let (unbound, _root) = comparer(
+            &[
+                ("Configuration.xml", configuration),
+                (path, source.as_bytes()),
+            ],
+            &["CommonTemplates/Fixture"],
+        );
+        produce(&unbound, path, canonical.as_bytes());
+        assert_eq!(
+            unbound.finish().unwrap().differences.len(),
+            1,
+            "uncaptured script variant cannot authorize a rewrite"
+        );
     }
 
     #[test]
@@ -2135,5 +3055,17 @@ mod tests {
         assert!(!normalized_form.contains("~List.DeletionMark~List.Mark"));
         assert!(normalized_form.contains("<Field>List.DeletionMark</Field>"));
         assert!(normalized_form.contains("<Field>~List.Owner~List.OwnerRu</Field>"));
+    }
+
+    #[test]
+    fn compact_module_verification_requires_measured_default_values() {
+        let compact = b"<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' version='2.20'><CommonModule uuid='33333333-3333-3333-3333-333333333333'><Properties><Name>M</Name><Synonym/><Comment/><Server>true</Server></Properties></CommonModule></MetaDataObject>";
+        let canonical = ibcmd_xml::source_defaults::normalize_compact_metadata(compact).unwrap();
+        assert!(compare_content("CommonModules/M.xml", &canonical, compact).is_none());
+        let wrong = String::from_utf8(canonical).unwrap().replace(
+            "<ReturnValuesReuse>DontUse</ReturnValuesReuse>",
+            "<ReturnValuesReuse>DuringRequest</ReturnValuesReuse>",
+        );
+        assert!(compare_content("CommonModules/M.xml", wrong.as_bytes(), compact).is_some());
     }
 }

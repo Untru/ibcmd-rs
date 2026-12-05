@@ -15,7 +15,9 @@ use std::{
 
 use ibcmd_cf::{
     archive::{decode_archive_uniform, decode_packed_archive},
-    bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new},
+    bootstrap::{
+        BootstrapCfProfile, publish_bootstrap_patch_new, publish_bootstrap_patch_new_with_policy,
+    },
     overlay::{OverlayCodec, OverlayReport, PublishOverlayError, publish_overlay_new},
     payload::{PayloadDecoder, PayloadEncoding, decode_payload},
 };
@@ -23,9 +25,10 @@ use ibcmd_core::{
     artifact::{ProfileId, StorageProfileId},
     family::FamilyId,
     limits::ResourceLimits,
+    source_policy::SourceOperationPolicy,
     storage::{
-        MultipartIdentity, Sha256Digest, StorageEntry, StorageKey, StoragePatchTarget,
-        StorageProvenance,
+        MultipartIdentity, Sha256Digest, StorageBuildError, StorageEntry, StorageKey,
+        StoragePatchTarget, StorageProvenance,
     },
     version::XmlDialect,
 };
@@ -43,7 +46,7 @@ use crate::{
     commands::platform::PlatformFlag,
     compiler::{
         CompileAxes, CompileRequest, PrepackedSource, SourcePayload,
-        bootstrap::{BootstrapCompileError, compile_bootstrap_source_tree},
+        bootstrap::{BootstrapCompileError, compile_bootstrap_source_tree_with_policy},
         overlay::compile_overlay_with_retained_budget,
     },
     module_blob::{
@@ -436,13 +439,30 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             report: Box::new(CfCommandReport::Load(report)),
         });
     }
-    match crate::load::load_onto_base_with_main_source(
-        &args.source_dir,
-        &args.base,
-        &args.output,
-        args.source_version,
-        args.base_source.as_deref(),
-    ) {
+    let loaded = match (&args.base_index_context, &args.base_index_sha256) {
+        (Some(context), Some(hash)) if args.base_source.is_none() => {
+            crate::load::reference_index_wire::load(
+                &args.source_dir,
+                &args.base,
+                &args.output,
+                args.source_version,
+                context,
+                hash,
+            )
+        }
+        (None, None) => crate::load::load_public_onto_base(
+            &args.source_dir,
+            &args.base,
+            &args.output,
+            args.source_version,
+            args.base_source.as_deref(),
+        ),
+        _ => Err(anyhow::anyhow!(
+            "reference-index context and SHA-256 must be supplied together, without --base-source"
+        )
+        .into()),
+    };
+    match loaded {
         Ok(loaded) => {
             report.ok = true;
             report.base_export = loaded.base_export;
@@ -455,14 +475,23 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             Ok(CfCommandReport::Load(report))
         }
         Err(error) => {
-            report
-                .errors
-                .push(diagnostic(error.code(), error.to_string()));
+            report.errors = load_failure_diagnostics(&error);
             Err(CfCommandError {
                 report: Box::new(CfCommandReport::Load(report)),
             })
         }
     }
+}
+
+fn load_failure_diagnostics(error: &crate::load::LoadError) -> Vec<CfDiagnostic> {
+    let mut diagnostics = vec![diagnostic(error.code(), error.to_string())];
+    if let crate::load::LoadError::Failed(cause) = error
+        && let Some((kind, precise)) =
+            crate::resource_diagnostics::source_resource_failure(cause.as_ref())
+    {
+        diagnostics.push(diagnostic(kind.diagnostic_code(), precise.to_string()));
+    }
+    diagnostics
 }
 
 fn extract(args: CfExtractArgs) -> Result<CfCommandReport, CfCommandError> {
@@ -813,26 +842,40 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         };
         return bootstrap_base_free(args, storage_profile);
     }
-    let tree = ibcmd_xml::source_tree::read_source_tree(&args.source_dir).map_err(|source| {
-        bootstrap_failure(
-            &args,
-            "source_tree_invalid",
-            format!(
-                "failed to read source tree `{}`: {source}",
-                args.source_dir.display()
-            ),
-        )
-    })?;
-    let source_bytes = tree
-        .entries()
-        .iter()
-        .map(|entry| entry.bytes().len())
-        .sum::<usize>();
-    let limits = limits_for_len(source_bytes)
+    // Ordinary authored configuration bootstrap selects the normal Source
+    // policy explicitly. The extension/external routes retain their
+    // own admission and compatibility policy.
+    let policy = SourceOperationPolicy::Source;
+    let mut check = || {
+        crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+    };
+    let tree =
+        ibcmd_xml::source_tree::read_source_tree_with_policy(&args.source_dir, policy, &mut check)
+            .map_err(|source| {
+                bootstrap_failure_with_resource(
+                    &args,
+                    "source_tree_invalid",
+                    format!(
+                        "failed to read source tree `{}`: {source}",
+                        args.source_dir.display()
+                    ),
+                    &source,
+                )
+            })?;
+    // Retain validation of an explicit malformed operator override, but do
+    // not turn it or the source length into a fixed Source resource ceiling.
+    memory_budget_override()
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
+    let limits = ResourceLimits::default();
     let axes = args.source_version.version_axes();
-    let compilation = compile_bootstrap_source_tree(&tree, axes.xml_dialect().clone(), target)
-        .map_err(|source| bootstrap_compile_failure(&args, &source))?;
+    let compilation = compile_bootstrap_source_tree_with_policy(
+        &tree,
+        axes.xml_dialect().clone(),
+        target,
+        policy,
+        &mut check,
+    )
+    .map_err(|source| bootstrap_compile_failure(&args, &source))?;
     let source_files = compilation.source_files();
     let metadata_files = compilation.metadata_files();
     let asset_files = compilation.asset_files();
@@ -851,15 +894,22 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
     if let Some(page_size) = args.page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
-    let publication =
-        publish_bootstrap_patch_new(compilation.into_patch(), cf_profile, &args.output, limits)
-            .map_err(|source| {
-                bootstrap_failure(
-                    &args,
-                    "bootstrap_publish_failed",
-                    format!("failed to publish bootstrap CF: {source}"),
-                )
-            })?;
+    let publication = publish_bootstrap_patch_new_with_policy(
+        compilation.into_patch(),
+        cf_profile,
+        &args.output,
+        limits,
+        policy,
+        &mut check,
+    )
+    .map_err(|source| {
+        bootstrap_failure_with_resource(
+            &args,
+            "bootstrap_publish_failed",
+            format!("failed to publish bootstrap CF: {source}"),
+            &source,
+        )
+    })?;
 
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -987,14 +1037,40 @@ fn bootstrap_base_free(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
+    #[cfg(not(feature = "platform-oracle"))]
+    let check = || {
+        crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+    };
+    #[cfg(not(feature = "platform-oracle"))]
+    let patch = crate::mssql::base_free_cf::base_free_source_patch(
+        &args.source_dir,
+        args.source_version,
+        &check,
+    )
+    .map_err(|source| {
+        bootstrap_failure_with_resource(
+            &args,
+            "base_free_compile_failed",
+            format!("{source:#}"),
+            source.as_ref(),
+        )
+    })?;
+    #[cfg(feature = "platform-oracle")]
     let (patch, retained) =
         crate::mssql::base_free_cf::base_free_patch(&args.source_dir, args.source_version)
             .map_err(|source| {
                 bootstrap_failure(&args, "base_free_compile_failed", format!("{source:#}"))
             })?;
     let storage_entries = patch.len();
+    #[cfg(feature = "platform-oracle")]
     let limits = limits_for_len(retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
+    #[cfg(not(feature = "platform-oracle"))]
+    let limits = {
+        memory_budget_override()
+            .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
+        ResourceLimits::default()
+    };
     // Always the unpaged format15: 8.3.27.2214 refuses the bootstrap
     // writer's paged format16 (`/LoadCfg`: stream format error) and loads the
     // format15 one, dumping back the tree it was built from.
@@ -1004,6 +1080,7 @@ fn bootstrap_base_free(
     if let Some(page_size) = args.page_size {
         cf_profile = cf_profile.with_page_size(page_size);
     }
+    #[cfg(feature = "platform-oracle")]
     let publication = publish_bootstrap_patch_new(patch, cf_profile, &args.output, limits)
         .map_err(|source| {
             bootstrap_failure(
@@ -1012,6 +1089,23 @@ fn bootstrap_base_free(
                 format!("failed to publish bootstrap CF: {source}"),
             )
         })?;
+    #[cfg(not(feature = "platform-oracle"))]
+    let publication = publish_bootstrap_patch_new_with_policy(
+        patch,
+        cf_profile,
+        &args.output,
+        limits,
+        SourceOperationPolicy::Source,
+        &mut || check(),
+    )
+    .map_err(|source| {
+        bootstrap_failure_with_resource(
+            &args,
+            "bootstrap_publish_failed",
+            format!("failed to publish bootstrap CF: {source}"),
+            &source,
+        )
+    })?;
     Ok(CfCommandReport::Bootstrap(CfBootstrapReport {
         schema_version: REPORT_SCHEMA_VERSION,
         command: "bootstrap",
@@ -1142,6 +1236,19 @@ fn bootstrap_failure(
     bootstrap_failure_many(args, vec![diagnostic(code, message)])
 }
 
+fn bootstrap_failure_with_resource(
+    args: &CfBootstrapArgs,
+    code: &'static str,
+    message: String,
+    error: &(dyn Error + 'static),
+) -> CfCommandError {
+    let mut diagnostics = vec![diagnostic(code, message)];
+    if let Some((kind, cause)) = crate::resource_diagnostics::source_resource_failure(error) {
+        diagnostics.push(diagnostic(kind.diagnostic_code(), cause.to_string()));
+    }
+    bootstrap_failure_many(args, diagnostics)
+}
+
 /// Renders a [`BootstrapCompileError`] as two report entries: the stable
 /// `bootstrap_compile_failed` umbrella every consumer already keys on, followed
 /// by the typed record naming the structural rule that rejected the tree, the
@@ -1152,6 +1259,16 @@ fn bootstrap_compile_failure(
     args: &CfBootstrapArgs,
     error: &BootstrapCompileError,
 ) -> CfCommandError {
+    if matches!(error, BootstrapCompileError::Operation(_)) {
+        // A real resource/interruption refusal is not a reason to switch
+        // compiler routes. Preserve its exact typed diagnostic.
+        return bootstrap_failure_with_resource(
+            args,
+            "bootstrap_compile_failed",
+            format!("source tree cannot be bootstrapped: {error}"),
+            error,
+        );
+    }
     bootstrap_failure_many(
         args,
         vec![
@@ -2420,6 +2537,75 @@ mod tests {
     use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
 
     use super::*;
+
+    #[test]
+    fn load_retains_stable_error_and_precise_source_resource_diagnostic() {
+        for case in crate::resource_diagnostics::test_cases::cases() {
+            let error = crate::load::LoadError::Failed(case.error);
+            let diagnostics = load_failure_diagnostics(&error);
+            assert_eq!(diagnostics[0].code, "load_failed");
+            assert_eq!(diagnostics[0].message, error.to_string());
+            assert_eq!(
+                diagnostics.get(1).map(|value| value.code),
+                case.expected,
+                "{}",
+                case.label
+            );
+            assert_eq!(diagnostics.len(), 1 + usize::from(case.expected.is_some()));
+        }
+        for error in [
+            crate::load::LoadError::NoChanges,
+            crate::load::LoadError::Unsupported(vec!["test.xml".into()]),
+        ] {
+            let diagnostics = load_failure_diagnostics(&error);
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].code, error.code());
+        }
+    }
+
+    #[test]
+    fn source_resource_cases_reach_public_diagnostics_without_changing_legacy_refusals() {
+        let args = CfBootstrapArgs {
+            source_dir: PathBuf::from("synthetic-source"),
+            output: PathBuf::from("synthetic.cf"),
+            base_source: None,
+            platform: None,
+            source_version: crate::legacy_version::InfobaseConfigSourceVersion::V2_20,
+            target_profile: "platform-8.3.27.2214".to_owned(),
+            profile_dir: None,
+            revision: CfRevision::Format15,
+            storage_version: 5,
+            page_size: None,
+            reserved: 0,
+            base_free: true,
+        };
+        let mut mismatches = Vec::new();
+        for case in crate::resource_diagnostics::test_cases::cases() {
+            let umbrella = format!("synthetic refusal: {:#}", case.error);
+            let report = bootstrap_failure_with_resource(
+                &args,
+                "base_free_compile_failed",
+                umbrella.clone(),
+                case.error.as_ref(),
+            );
+            let diagnostics = report.report().errors();
+            assert_eq!(diagnostics[0].code, "base_free_compile_failed");
+            assert_eq!(diagnostics[0].message, umbrella);
+            let secondary = diagnostics.get(1).map(|entry| entry.code);
+            if secondary != case.expected
+                || diagnostics.len() != 1 + usize::from(case.expected.is_some())
+            {
+                mismatches.push((case.label, secondary, case.expected));
+            }
+            let bounded = bootstrap_failure(&args, "base_free_compile_failed", umbrella.clone());
+            assert_eq!(bounded.report().errors().len(), 1);
+            assert_eq!(bounded.report().errors()[0].message, umbrella);
+        }
+        assert!(
+            mismatches.is_empty(),
+            "incorrect public Source resource diagnostics: {mismatches:?}"
+        );
+    }
 
     // The wall clock alone can collide when parallel tests hit the same
     // timer tick; a per-process sequence keeps the names unique.

@@ -7,10 +7,15 @@
 
 use std::fmt::Write as _;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::model::{hex_upper, quote_ident, quote_string};
+use crate::{
+    portable::CONFIG_ROW_PART_BYTES,
+    snapshot::{StoredRow, StoredTimestamp, logical_stored_row},
+};
 
 /// Error numbers of the script's `THROW`s (57300..57399).
 pub mod code {
@@ -174,6 +179,60 @@ pub struct ParamsRewrite {
     pub set_creation: bool,
 }
 
+/// A complete logical service-row replacement, including all old parts
+/// bound by the selected-input guard. Unlike the legacy MobileVersions
+/// single-row path, a Help index may span arbitrarily many transport parts.
+#[derive(Debug, Clone)]
+pub(crate) struct LogicalServiceRewrite {
+    pub table: LogicalServiceTable,
+    pub before: Vec<StoredRow>,
+    pub new_bytes: Vec<u8>,
+    pub set_creation: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LogicalServiceTable {
+    Files,
+    Params,
+}
+
+impl LogicalServiceTable {
+    pub(crate) fn sql_name(self) -> &'static str {
+        match self {
+            Self::Files => "Files",
+            Self::Params => "Params",
+        }
+    }
+}
+
+impl LogicalServiceRewrite {
+    pub(crate) fn new(
+        table: LogicalServiceTable,
+        mut before: Vec<StoredRow>,
+        new_bytes: Vec<u8>,
+        set_creation: bool,
+    ) -> Result<Self> {
+        before.sort_by_key(|r| r.part);
+        let first = before
+            .first()
+            .context("logical service replacement has no preimage")?;
+        let same_sql_row = before.iter().all(|r| {
+            r.name == first.name
+                && matches!(r.creation, StoredTimestamp::SqlServer(_))
+                && matches!(r.modified, StoredTimestamp::SqlServer(_))
+        });
+        ensure!(same_sql_row, "inconsistent logical service preimage");
+        logical_stored_row(table.sql_name(), &before, &first.name)?
+            .context("missing logical service preimage")?;
+        Ok(Self {
+            table,
+            before,
+            new_bytes,
+            set_creation,
+        })
+    }
+}
+
 /// A new object to register for every node, with the files it owns in the
 /// order they are listed.
 #[derive(Debug, Clone)]
@@ -214,6 +273,7 @@ pub struct NodeLiteral {
 #[derive(Debug, Clone, Default)]
 pub struct ScriptInputs {
     pub(crate) source_preimages: Option<super::dynamic::SourceOwnerPreimages>,
+    pub(crate) identical_generation: Option<super::same_generation::Proof>,
     pub database: String,
     /// The client process: its own sessions do not count as "other".
     pub client_pid: u32,
@@ -235,8 +295,18 @@ pub struct ScriptInputs {
     /// Exact preimages used by the semantic marker decision. Rendered only by
     /// the bound descriptor planner, under the transaction's table locks.
     pub params_marker_guard_sql: String,
+    pub(crate) help_services_guard_sql: String,
+    pub(crate) role_security_post_guard: String,
+    pub(crate) scheduled_jobs: Option<super::scheduled_jobs::BoundRuntime>,
+    pub(crate) enum_order: Option<super::enum_order::BoundRuntime>,
+    pub(crate) retained_registration: Option<super::empty_registration::BoundTransition>,
+    pub(crate) help_service_rewrites: Vec<LogicalServiceRewrite>,
+    /// Complete, typed Params SI aliases bound by the Help fold proof.
+    pub(crate) help_fold_aliases: Vec<String>,
     /// Dynamic generations to fold into the ordinary rows, oldest first.
     pub generations: Vec<Uuid>,
+    /// Exact pair-presence census established by the backend before planning.
+    pub(crate) registration_pair_present: Option<bool>,
     /// `_ConfigChngR` exists: reset the change registrations of the staged
     /// descriptors.
     pub reset_change_registrations: bool,
@@ -375,6 +445,73 @@ fn assert_fingerprint(
 /// The whole apply as one T-SQL batch: one transaction that either leaves the
 /// database exactly as it was or moves every staged row into `Config`.
 pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
+    render_apply_script_mode(input, input.enum_order.is_some() && !input.rehearse)
+}
+
+pub(super) fn render_enum_order_work(input: &ScriptInputs) -> Result<String> {
+    ensure!(
+        input.enum_order.is_some() && !input.rehearse,
+        "Enum precommit work requires a committed typed transition"
+    );
+    render_apply_script_mode(input, true)
+}
+
+fn render_apply_script_mode(input: &ScriptInputs, leave_open: bool) -> Result<String> {
+    if let Some(runtime) = &input.enum_order {
+        runtime.require_script(input)?;
+    }
+    if let Some(registration) = &input.retained_registration {
+        registration.require_script(input)?;
+    }
+    ensure!(
+        input.scheduled_jobs.is_none()
+            || (input.identical_generation.is_none()
+                && input.generations.is_empty()
+                && !input.reset_change_registrations
+                && input.structure_sql.is_none()
+                && input.dropped_rows.is_empty()
+                && !input.help_services_guard_sql.is_empty()),
+        "retained ScheduledJob runtime SQL requires the complete ordinary exclusive publication scope"
+    );
+    if let Some(jobs) = &input.scheduled_jobs {
+        jobs.require_removed_rows(&input.removed_rows)?;
+    }
+    if let Some(proof) = &input.identical_generation {
+        proof.require_script(input)?;
+    }
+    if !input.help_fold_aliases.is_empty() {
+        use crate::apply_check::roles::DYNAMIC_UPDATE_INFIX;
+        use ibcmd_restructure::service_cache::{CACHE_ORDER, SI_SUFFIX};
+        use std::collections::BTreeSet;
+        let mut expected = BTreeSet::new();
+        for generation in &input.generations {
+            for service in CACHE_ORDER {
+                let stem = service
+                    .strip_suffix(SI_SUFFIX)
+                    .context("typed service cache lacks suffix")?;
+                expected.insert(format!(
+                    "{stem}{DYNAMIC_UPDATE_INFIX}{generation}{SI_SUFFIX}"
+                ));
+            }
+        }
+        let observed = input
+            .help_fold_aliases
+            .iter()
+            .map(|n| n.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        ensure!(
+            !expected.is_empty()
+                && observed == expected
+                && observed.len() == input.help_fold_aliases.len()
+                && input.clear_params_marker
+                && input.special_params.rows == 1
+                && !input.help_services_guard_sql.is_empty()
+                && input.structure_sql.is_none()
+                && input.dropped_rows.is_empty()
+                && input.removed_rows.is_empty(),
+            "typed Help fold SQL lacks complete service/marker preimages"
+        );
+    }
     let db = quote_ident(&input.database)?;
     let mut sql = String::new();
     writeln!(sql, "SET NOCOUNT ON;").unwrap();
@@ -408,10 +545,18 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
     if let Some(original) = &input.source_preimages {
         sql.push_str(&original.precondition_sql(&input.database)?);
     }
+    if let Some(present) = input.registration_pair_present {
+        sql.push_str(super::empty_registration::pair_guard(present));
+    }
     if input.reset_change_registrations {
         writeln!(
             sql,
             "SELECT TOP (1) @touch = NULL FROM dbo._ConfigChngR WITH (TABLOCKX, HOLDLOCK);"
+        )
+        .unwrap();
+        writeln!(
+            sql,
+            "SELECT TOP (1) @touch = NULL FROM dbo._ConfigChngR_ExtProps WITH (TABLOCKX, HOLDLOCK);"
         )
         .unwrap();
     }
@@ -454,14 +599,14 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
             "EXISTS (SELECT 1 FROM dbo.Config WHERE FileName IN ({unfinished}) OR FileName LIKE N'%.new') OR EXISTS (SELECT 1 FROM dbo.ConfigSave WHERE FileName IN ({unfinished_in_save}) OR FileName LIKE N'%.new')"
         ),
         code::UNFINISHED_OPERATION,
-        "an unfinished operation is recorded in Config or ConfigSave; run the native config repair first",
+        "an unfinished operation is recorded in Config or ConfigSave",
     );
     // A restructuring in flight leaves the schema storage in another state than 100.
     throw(
         &mut sql,
         "EXISTS (SELECT 1 FROM dbo.SchemaStorage WHERE Status <> 100)",
         code::UNFINISHED_SCHEMA,
-        "SchemaStorage is not in the settled state (Status 100): an interrupted restructuring; run the native config repair first",
+        "SchemaStorage is not in the settled state (Status 100): an interrupted restructuring",
     );
 
     // What the plan saw must still be there.
@@ -511,6 +656,16 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
     // Deciding marker/descriptor/history headers are frozen before any fold,
     // publication, marker cleanup, or ConfigSave consumption (including no-op).
     sql.push_str(&input.params_marker_guard_sql);
+    sql.push_str(&input.help_services_guard_sql);
+    if let Some(runtime) = &input.scheduled_jobs {
+        sql.push_str(&runtime.guard);
+    }
+    if let Some(runtime) = &input.enum_order {
+        sql.push_str(&runtime.guard);
+    }
+    if let Some(proof) = &input.identical_generation {
+        sql.push_str(&proof.guard_sql()?);
+    }
     render_timestamps(&mut sql);
 
     // A restructuring the gate let through: the tables are rebuilt and the schema published inside
@@ -571,6 +726,22 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
             ),
             code::ALIAS_LEFT,
             "a dynamic alias row is left after the fold",
+        );
+    }
+    if !input.help_fold_aliases.is_empty() {
+        let names = name_list(&input.help_fold_aliases);
+        writeln!(sql, "DELETE FROM dbo.Params WHERE FileName IN ({names});").unwrap();
+        throw(
+            &mut sql,
+            &format!("@@ROWCOUNT <> {}", input.help_fold_aliases.len()),
+            code::ALIAS_LEFT,
+            "typed Help fold service alias count differs",
+        );
+        throw(
+            &mut sql,
+            &format!("EXISTS (SELECT 1 FROM dbo.Params WHERE FileName LIKE {ALIAS_PATTERN})"),
+            code::ALIAS_LEFT,
+            "a Params service alias is left after the typed Help fold",
         );
     }
     let clear_params = input.clear_params_marker && input.special_params.rows > 0;
@@ -646,6 +817,7 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
     // every node again, and new objects are registered.
     render_change_registrations(&mut sql, input);
     render_files_rewrites(&mut sql, input);
+    render_help_service_rewrites(&mut sql, input)?;
     for rewrite in &input.params_rewrites {
         let name = quote_string(&rewrite.file_name);
         throw(
@@ -715,6 +887,14 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
         );
     }
 
+    // Runtime data changes join the same transaction, after ordinary
+    // configuration writes and before the stage is consumed.
+    if let Some(runtime) = &input.scheduled_jobs {
+        sql.push_str(&runtime.publish);
+    }
+    if let Some(runtime) = &input.enum_order {
+        sql.push_str(&runtime.publish);
+    }
     // ConfigSave is consumed.
     writeln!(sql, "DELETE FROM dbo.ConfigSave;").unwrap();
     throw(
@@ -729,11 +909,21 @@ pub fn render_apply_script(input: &ScriptInputs) -> Result<String> {
         code::CLEANUP,
         "ConfigSave is not empty after the cleanup",
     );
+    if let Some(proof) = &input.identical_generation {
+        sql.push_str(&proof.postcondition_sql());
+    }
+    sql.push_str(&input.role_security_post_guard);
 
     if input.rehearse {
         writeln!(sql, "ROLLBACK TRANSACTION;").unwrap();
-    } else {
+    } else if !leave_open {
         writeln!(sql, "COMMIT TRANSACTION;").unwrap();
+    } else {
+        writeln!(
+            sql,
+            "-- Retained Enum: leave the transaction held for own recovery sealing before commit."
+        )
+        .unwrap();
     }
     writeln!(sql, "END TRY").unwrap();
     writeln!(sql, "BEGIN CATCH").unwrap();
@@ -770,6 +960,10 @@ fn render_timestamps(sql: &mut String) {
 /// (`_MessageNo` NULL), a node with no row of a changed object gets one (#412), new objects are
 /// registered. Run while `ConfigSave` still holds the staged rows.
 fn render_change_registrations(sql: &mut String, input: &ScriptInputs) {
+    if let Some(transition) = &input.retained_registration {
+        sql.push_str(&transition.sql);
+        return;
+    }
     if !input.reset_change_registrations {
         return;
     }
@@ -829,6 +1023,102 @@ fn render_files_rewrites(sql: &mut String, input: &ScriptInputs) {
             &format!("Files.{} was not rewritten", rewrite.file_name),
         );
     }
+}
+
+pub(super) fn render_help_service_rewrites(sql: &mut String, input: &ScriptInputs) -> Result<()> {
+    for rewrite in &input.help_service_rewrites {
+        let first = rewrite
+            .before
+            .first()
+            .context("missing Help service preimage")?;
+        let table = rewrite.table.sql_name();
+        let name = quote_string(&first.name);
+        // Unchanged payloads need only the fresh header. Keep their exact
+        // physical parts and avoid transmitting the same cache bytes again.
+        let unchanged = rewrite
+            .before
+            .iter()
+            .flat_map(|row| &row.bytes)
+            .eq(rewrite.new_bytes.iter());
+        let modified = "CONVERT(datetime2(0),@now)";
+        if unchanged {
+            let creation = if rewrite.set_creation {
+                "Creation=CONVERT(datetime2(0),@now),"
+            } else {
+                ""
+            };
+            writeln!(
+                sql,
+                "UPDATE dbo.{table} SET {creation}Modified={modified} WHERE FileName=N'{name}';"
+            )
+            .unwrap();
+        } else {
+            writeln!(sql, "DELETE FROM dbo.{table} WHERE FileName=N'{name}';").unwrap();
+        }
+        throw(
+            sql,
+            &format!("@@ROWCOUNT <> {}", rewrite.before.len()),
+            code::FILES_DRIFTED,
+            "the Help service part count changed",
+        );
+        let parts: Vec<&[u8]> = if unchanged {
+            rewrite
+                .before
+                .iter()
+                .map(|row| row.bytes.as_slice())
+                .collect()
+        } else if rewrite.new_bytes.is_empty() {
+            vec![&[]]
+        } else {
+            rewrite.new_bytes.chunks(CONFIG_ROW_PART_BYTES).collect()
+        };
+        let total = i64::try_from(rewrite.new_bytes.len())?;
+        for (part, bytes) in parts.iter().enumerate() {
+            let prior = rewrite.before.get(part).unwrap_or(first);
+            // The verified native Params/Files storage has datetime2(0)
+            // columns; the shared publication clock has microseconds. Bind
+            // the persisted rounded value, not the wider SQL variable.
+            let creation = if rewrite.set_creation {
+                modified.to_owned()
+            } else {
+                let StoredTimestamp::SqlServer(value) = &prior.creation else {
+                    bail!("non-SQL Help creation stamp")
+                };
+                format!("CONVERT(datetime2(0),N'{}',126)", quote_string(value))
+            };
+            let attributes = i16::from_le_bytes(u16::try_from(prior.attributes)?.to_le_bytes());
+            let part = i32::try_from(part)?;
+            if !unchanged {
+                writeln!(sql, "INSERT dbo.{table}(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'{name}',{creation},{modified},{attributes},{total},0x{},{part});", hex_upper(bytes)).unwrap();
+                throw(
+                    sql,
+                    "@@ROWCOUNT <> 1",
+                    code::FILES_WRITE,
+                    "a Help service part was not written",
+                );
+            }
+            throw(
+                sql,
+                &format!(
+                    "NOT EXISTS (SELECT 1 FROM dbo.{table} WHERE FileName=N'{name}' AND PartNo={part} AND Creation={creation} AND Modified={modified} AND Attributes={attributes} AND CONVERT(bigint,DataSize)={total} AND DATALENGTH(BinaryData)={} AND HASHBYTES('SHA2_256',BinaryData)=0x{})",
+                    bytes.len(),
+                    hex_upper(&Sha256::digest(bytes))
+                ),
+                code::FILES_WRITE,
+                "a Help service postimage differs",
+            );
+        }
+        throw(
+            sql,
+            &format!(
+                "(SELECT COUNT_BIG(*) FROM dbo.{table} WHERE FileName=N'{name}') <> {}",
+                parts.len()
+            ),
+            code::FILES_WRITE,
+            "the Help service postimage has unexpected parts",
+        );
+    }
+    Ok(())
 }
 
 /// The per-apply writes every apply of a stage makes besides moving its rows -- the change
@@ -1167,6 +1457,7 @@ mod tests {
     fn inputs() -> ScriptInputs {
         ScriptInputs {
             source_preimages: None,
+            identical_generation: None,
             database: "db]x".to_owned(),
             client_pid: 4242,
             rehearse: false,
@@ -1190,7 +1481,15 @@ mod tests {
             special_params: Fingerprint::default(),
             clear_params_marker: true,
             params_marker_guard_sql: String::new(),
+            help_services_guard_sql: String::new(),
+            role_security_post_guard: String::new(),
+            scheduled_jobs: None,
+            enum_order: None,
+            retained_registration: None,
+            help_service_rewrites: Vec::new(),
+            help_fold_aliases: Vec::new(),
             generations: Vec::new(),
+            registration_pair_present: None,
             reset_change_registrations: true,
             files_rewrites: Vec::new(),
             params_rewrites: Vec::new(),
@@ -1214,6 +1513,51 @@ mod tests {
     }
 
     #[test]
+    fn role_preservation_checks_surround_publication_in_one_transaction() {
+        let mut input = inputs();
+        input.help_services_guard_sql = "-- held Role security preimage\n".into();
+        input.role_security_post_guard = "-- held Role security postimage\n".into();
+        let sql = render_apply_script(&input).unwrap();
+        let begin = sql.find("BEGIN TRANSACTION;").unwrap();
+        let before = sql.find("-- held Role security preimage").unwrap();
+        let publication = sql.find("INSERT dbo.Config").unwrap();
+        let cleanup = sql.find("DELETE FROM dbo.ConfigSave;").unwrap();
+        let after = sql.find("-- held Role security postimage").unwrap();
+        let commit = sql.find("COMMIT TRANSACTION;").unwrap();
+        assert!(
+            begin < before
+                && before < publication
+                && publication < cleanup
+                && cleanup < after
+                && after < commit
+        );
+    }
+
+    #[test]
+    fn registration_pair_preimage_is_rechecked_before_publication() {
+        for present in [false, true] {
+            let mut input = inputs();
+            input.registration_pair_present = Some(present);
+            input.reset_change_registrations = present;
+            let sql = render_apply_script(&input).unwrap();
+            let locks = sql
+                .find("FROM dbo.Files WITH (TABLOCKX, HOLDLOCK)")
+                .unwrap();
+            let guard = sql
+                .find(super::super::empty_registration::pair_guard(present))
+                .unwrap();
+            let publication = sql.find("INSERT dbo.Config").unwrap();
+            assert!(locks < guard && guard < publication);
+            if present {
+                let files = sql
+                    .find("FROM dbo._ConfigChngR_ExtProps WITH (TABLOCKX, HOLDLOCK)")
+                    .unwrap();
+                assert!(guard < files && files < publication);
+            }
+        }
+    }
+
+    #[test]
     fn exclusive_source_initial_preimages_are_checked_under_locks_before_publication() {
         let mut input = inputs();
         input.source_preimages = Some(super::super::dynamic::SourceOwnerPreimages::test_fixture(
@@ -1227,6 +1571,98 @@ mod tests {
         let publication = sql.find("INSERT dbo.Config").unwrap();
         assert!(locks < initial && initial < publication);
         assert!(sql[initial..publication].contains("HASHBYTES('SHA2_256', BinaryData)"));
+    }
+
+    #[test]
+    fn logical_help_rewrite_binds_complete_preimage_and_writes_complete_multipart_postimage() {
+        let first = StoredRow {
+            name: "userDocs_ru.bin".into(),
+            part: 0,
+            creation: StoredTimestamp::SqlServer("4026-12-03T01:02:03".into()),
+            modified: StoredTimestamp::SqlServer("4026-12-03T01:02:04".into()),
+            attributes: 0,
+            data_size: 4,
+            bytes: vec![1, 2],
+        };
+        let mut second = first.clone();
+        second.part = 1;
+        second.bytes = vec![3, 4];
+        assert!(
+            LogicalServiceRewrite::new(
+                LogicalServiceTable::Files,
+                vec![first.clone()],
+                vec![5],
+                false
+            )
+            .is_err()
+        );
+        let mut input = inputs();
+        input.help_services_guard_sql = crate::snapshot::mssql::guard_named_rows(
+            crate::snapshot::mssql::SelectedGuardScope::HelpInputs,
+            crate::snapshot::mssql::SelectedTable::Files,
+            &std::collections::BTreeSet::from([first.name.clone()]),
+            &[first.clone(), second.clone()],
+        )
+        .unwrap();
+        input.help_service_rewrites.push(
+            LogicalServiceRewrite::new(
+                LogicalServiceTable::Files,
+                vec![first, second],
+                vec![5; CONFIG_ROW_PART_BYTES + 1],
+                false,
+            )
+            .unwrap(),
+        );
+        let sql = render_apply_script(&input).unwrap();
+        let guard = sql.find("#ibcmd817_help_names_Files").unwrap();
+        let delete = sql
+            .find("DELETE FROM dbo.Files WHERE FileName=N'userDocs_ru.bin'")
+            .unwrap();
+        assert!(guard < delete && sql[delete..].contains("@@ROWCOUNT <> 2"));
+        assert_eq!(sql.matches("INSERT dbo.Files(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'userDocs_ru.bin'").count(),2);
+        assert_eq!(sql.matches("CONVERT(bigint,DataSize)=10000001").count(), 2);
+        assert!(sql.contains(
+            "CONVERT(datetime2(0),N'4026-12-03T01:02:03',126),CONVERT(datetime2(0),@now)"
+        ));
+        assert!(sql.contains("Modified=CONVERT(datetime2(0),@now)"));
+        assert!(sql.contains("the Help service postimage has unexpected parts"));
+    }
+
+    #[test]
+    fn unchanged_logical_service_renews_only_headers_with_complete_postimage_check() {
+        let first = StoredRow {
+            name: ibcmd_restructure::service_cache::rows::REGISTRY.into(),
+            part: 0,
+            creation: StoredTimestamp::SqlServer("4026-12-03T01:02:03".into()),
+            modified: StoredTimestamp::SqlServer("4026-12-03T01:02:04".into()),
+            attributes: 0,
+            data_size: 4,
+            bytes: vec![1, 2],
+        };
+        let mut second = first.clone();
+        second.part = 1;
+        second.bytes = vec![3, 4];
+        let name = first.name.clone();
+        let mut input = inputs();
+        input.help_service_rewrites.push(
+            LogicalServiceRewrite::new(
+                LogicalServiceTable::Params,
+                vec![first, second],
+                vec![1, 2, 3, 4],
+                true,
+            )
+            .unwrap(),
+        );
+        let sql = render_apply_script(&input).unwrap();
+        assert!(sql.contains(&format!("UPDATE dbo.Params SET Creation=CONVERT(datetime2(0),@now),Modified=CONVERT(datetime2(0),@now) WHERE FileName=N'{name}'")));
+        assert!(!sql.contains(&format!("DELETE FROM dbo.Params WHERE FileName=N'{name}'")));
+        assert!(!sql.contains(&format!("INSERT dbo.Params(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'{name}'")));
+        assert_eq!(
+            sql.matches("CONVERT(bigint,DataSize)=4 AND DATALENGTH(BinaryData)=2")
+                .count(),
+            2
+        );
+        assert!(sql.contains("the Help service postimage has unexpected parts"));
     }
 
     #[test]
@@ -1425,6 +1861,41 @@ SELECT 1;"
         assert!(first < second && second < mv);
         assert!(sql.contains("DELETE FROM dbo.Config WHERE FileName = N'versions_dynupdate_719baa18-69ed-439a-8962-1de53d98e05e';"));
         assert!(sql.contains("DELETE FROM dbo.Params WHERE FileName = N'DynamicallyUpdated';"));
+    }
+
+    #[test]
+    fn typed_help_fold_removes_only_complete_bound_alias_collections_before_publication() {
+        let mut input = inputs();
+        let generation = Uuid::from_u128(77);
+        input.generations = vec![generation];
+        input.special_params.rows = 1;
+        input.special_config.rows = 4;
+        input.help_services_guard_sql = "-- bound complete Help history\n".into();
+        input.help_fold_aliases = ibcmd_restructure::service_cache::CACHE_ORDER
+            .iter()
+            .map(|name| {
+                format!(
+                    "{}_dynupdate_{generation}.si",
+                    name.strip_suffix(".si").unwrap()
+                )
+            })
+            .collect();
+        let sql = render_apply_script(&input).unwrap();
+        let guard = sql.find("-- bound complete Help history").unwrap();
+        let delete = sql
+            .find("DELETE FROM dbo.Params WHERE FileName IN")
+            .unwrap();
+        let publish = sql.find("INSERT dbo.Config").unwrap();
+        assert!(guard < delete && delete < publish);
+        assert!(sql.contains("typed Help fold service alias count differs"));
+        let mut partial = input.clone();
+        partial.help_fold_aliases.pop();
+        assert!(render_apply_script(&partial).is_err());
+        partial = input.clone();
+        partial.clear_params_marker = false;
+        assert!(render_apply_script(&partial).is_err());
+        input.help_services_guard_sql.clear();
+        assert!(render_apply_script(&input).is_err());
     }
 
     #[test]
@@ -1802,6 +2273,18 @@ SELECT 1;"
         assert!(plain.contains(
             "FROM dbo.ConfigSave WHERE FileName IN (N'commit', N'dynamicCommit', N'dbStruFinal', N'convertPhase', N'erase_save', N'deleted') OR"
         ));
+    }
+
+    #[test]
+    fn unfinished_transaction_guards_keep_typed_reasons_without_native_repair_advice() {
+        let sql = render_apply_script(&inputs()).unwrap();
+        assert!(sql.contains("an unfinished operation is recorded in Config or ConfigSave"));
+        assert!(sql.contains(
+            "SchemaStorage is not in the settled state (Status 100): an interrupted restructuring"
+        ));
+        assert!(sql.contains(&format!("THROW {},", code::UNFINISHED_OPERATION)));
+        assert!(sql.contains(&format!("THROW {},", code::UNFINISHED_SCHEMA)));
+        assert!(!sql.contains("native config repair"));
     }
 
     #[test]

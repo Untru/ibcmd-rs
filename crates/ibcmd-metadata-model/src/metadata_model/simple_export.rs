@@ -6,7 +6,11 @@
 //! uses (the same in 2.20 and 2.21).
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_schema::common_attribute::DataSeparation;
 use ibcmd_schema::defined_type::DefinedTypeLayout;
+use ibcmd_schema::extension_adoption::ExtensionHeaderLayout as HeaderLayout;
+use ibcmd_schema::metadata_attribute_body as attribute_layout;
+use ibcmd_schema::owned_form_references as form_refs;
 
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::values::{
@@ -315,7 +319,7 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
         ),
         leaf(
             "DataSeparation",
-            code_text(&fields[5], &[("Separate", 0), ("DontUse", 1)])?,
+            common_attribute_separation(fields)?.xml_name(),
         ),
         leaf(
             "SeparatedDataUse",
@@ -364,6 +368,60 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
         &head.uuid,
         [attribute_properties(body, true, tail, owner, context)?],
     ))
+}
+
+/// The declared metadata identity and separation flag, independent of any
+/// data value or session. Use the same closed enum reader as XML export.
+pub fn common_attribute_separator_identity(row: &Brace) -> Result<(String, String, bool)> {
+    let root = list(row)?;
+    if root.len() != 3 || item(root, 0)? != &Brace::num(1) || item(root, 2)? != &Brace::num(0) {
+        bail!("invalid ordinary CommonAttribute descriptor envelope");
+    }
+    let fields = record(item(root, 1)?, "5", "CommonAttribute")?;
+    if fields.len() != 15 {
+        bail!("invalid CommonAttribute descriptor width");
+    }
+    let body = item(fields, 1)?;
+    let slots = list(body)?;
+    // The same measured attribute body and typed header layouts used by
+    // the complete XML exporter, with the ordinary identity variant.
+    if slots.len() != attribute_layout::FIELD_COUNT
+        || item(slots, 0)? != &Brace::num(attribute_layout::VERSION)
+    {
+        bail!("invalid ordinary CommonAttribute body");
+    }
+    let typed = list(item(slots, attribute_layout::TYPED_HEADER_SLOT)?)?;
+    if typed.len() != attribute_layout::TYPED_HEADER_FIELD_COUNT
+        || item(typed, 0)? != &Brace::num(attribute_layout::TYPED_HEADER_VERSION)
+    {
+        bail!("invalid ordinary CommonAttribute typed header");
+    }
+    list(item(typed, attribute_layout::TYPED_HEADER_PATTERN_SLOT)?)?;
+    let identity = list(item(
+        list(item(typed, attribute_layout::TYPED_HEADER_IDENTITY_SLOT)?)?,
+        HeaderLayout::IDENTITY,
+    )?)?;
+    if identity.len() != HeaderLayout::IDENTITY_FIELDS
+        || item(identity, HeaderLayout::IDENTITY_VERSION)? != &Brace::num(1)
+        || item(identity, HeaderLayout::IDENTITY_RESERVED)? != &Brace::num(0)
+    {
+        bail!("invalid ordinary CommonAttribute header identity");
+    }
+    let head = crate::metadata_model::export::values::attribute_header(body)?;
+    Ok((
+        head.uuid,
+        head.name,
+        common_attribute_separation(fields)? == DataSeparation::Separate,
+    ))
+}
+
+fn common_attribute_separation(fields: &[Brace]) -> Result<DataSeparation> {
+    use crate::metadata_model::export::values::UnsupportedDescriptorValue;
+    let node = item(fields, DataSeparation::SLOT)?;
+    let code =
+        number(node).map_err(|_| UnsupportedDescriptorValue::NonNumericEnumeration(short(node)))?;
+    DataSeparation::from_code(code)
+        .ok_or_else(|| UnsupportedDescriptorValue::Enumeration(code).into())
 }
 
 /// `{2,<md base>,<Location>,{0,<n>,{"#",3ea29ea5-...,{0,<metadata ref>}}...},
@@ -446,10 +504,31 @@ fn event_subscription(payload: &Brace, context: &ExportContext) -> Result<Elemen
 
 /// `{2,<md base>,"<Key>","<Description>",<Use>,<Predefined>,<module>,
 /// "<method>",<RestartCountOnFailure>,<RestartIntervalOnFailure>}`
+fn scheduled_job_text(fields: &[Brace]) -> Result<(String, String)> {
+    Ok((
+        xml_text(string(item(fields, 3)?)?),
+        xml_text(string(item(fields, 2)?)?),
+    ))
+}
+
+/// Exact runtime Description and Key from a stored scheduled-job descriptor.
+/// Initial instantiation removes one CR before each LF from the stored
+/// string (as does XML export), while retaining explicit preceding CRs.
+/// Project the stored values directly, without XML serialization/reparse.
+pub fn scheduled_job_runtime_text(row: &Brace) -> Result<(String, String)> {
+    let root = list(row)?;
+    if number(item(root, 0)?)? != 1 {
+        bail!("not a scheduled job descriptor row");
+    }
+    let fields = record(item(root, 1)?, "2", "ScheduledJob")?;
+    scheduled_job_text(fields)
+}
+
 fn scheduled_job(payload: &Brace, context: &ExportContext) -> Result<Element> {
     let fields = record(payload, "2", "ScheduledJob")?;
     let head = header(item(fields, 1)?)?;
     let [name, synonym, comment] = header_elements(&head)?;
+    let (description, key) = scheduled_job_text(fields)?;
     Ok(object(
         "ScheduledJob",
         &head.uuid,
@@ -461,8 +540,8 @@ fn scheduled_job(payload: &Brace, context: &ExportContext) -> Result<Element> {
                 "MethodName",
                 handler_text(item(fields, 6)?, item(fields, 7)?, &context.names)?,
             ))
-            .child(leaf("Description", xml_text(string(item(fields, 3)?)?)))
-            .child(leaf("Key", xml_text(string(item(fields, 2)?)?)))
+            .child(leaf("Description", description))
+            .child(leaf("Key", key))
             .child(leaf("Use", bool_text(item(fields, 4)?)?))
             .child(leaf("Predefined", bool_text(item(fields, 5)?)?))
             .child(leaf("RestartCountOnFailure", atom(item(fields, 8)?)?))
@@ -474,6 +553,14 @@ const SETTINGS_STORAGE_TEMPLATES: &str = "3daea016-69b7-4ed4-9453-127911372fe6";
 const SETTINGS_STORAGE_FORMS: &str = "b8533c0c-2342-4db3-91a2-c2b08cbf6b23";
 const FILTER_CRITERION_FORMS: &str = "00867c40-06b1-11d6-a3c7-0050bae0a776";
 const FILTER_CRITERION_COMMANDS: &str = "23fa3b84-220a-40e9-8331-e588bed87f7d";
+
+pub(super) const fn filter_criterion_form_class() -> &'static str {
+    FILTER_CRITERION_FORMS
+}
+
+pub(super) const fn filter_criterion_command_class() -> &'static str {
+    FILTER_CRITERION_COMMANDS
+}
 
 /// The items of the row's collection `class` (after `{1,<payload>,<n>,...}`).
 fn collection<'a>(root: &'a [Brace], class: &str) -> Result<&'a [Brace]> {
@@ -516,10 +603,34 @@ fn settings_storage(root: &[Brace], context: &ExportContext) -> Result<Element> 
         .child(name)
         .child(synonym)
         .child(comment)
-        .child(leaf("DefaultSaveForm", named(item(fields, 5)?, context)?))
-        .child(leaf("DefaultLoadForm", named(item(fields, 4)?, context)?))
-        .child(leaf("AuxiliarySaveForm", named(item(fields, 7)?, context)?))
-        .child(leaf("AuxiliaryLoadForm", named(item(fields, 6)?, context)?));
+        .child(leaf(
+            form_refs::SETTINGS_DEFAULT_SAVE.property,
+            named(
+                item(fields, form_refs::SETTINGS_DEFAULT_SAVE.slot)?,
+                context,
+            )?,
+        ))
+        .child(leaf(
+            form_refs::SETTINGS_DEFAULT_LOAD.property,
+            named(
+                item(fields, form_refs::SETTINGS_DEFAULT_LOAD.slot)?,
+                context,
+            )?,
+        ))
+        .child(leaf(
+            form_refs::SETTINGS_AUXILIARY_SAVE.property,
+            named(
+                item(fields, form_refs::SETTINGS_AUXILIARY_SAVE.slot)?,
+                context,
+            )?,
+        ))
+        .child(leaf(
+            form_refs::SETTINGS_AUXILIARY_LOAD.property,
+            named(
+                item(fields, form_refs::SETTINGS_AUXILIARY_LOAD.slot)?,
+                context,
+            )?,
+        ));
     let children = el("ChildObjects")
         .children(owned(
             "Form",
@@ -577,8 +688,14 @@ fn filter_criterion(root: &[Brace], context: &ExportContext) -> Result<Element> 
         .child(type_)
         .child(leaf("UseStandardCommands", bool_text(item(fields, 7)?)?))
         .child(content)
-        .child(leaf("DefaultForm", named(item(fields, 8)?, context)?))
-        .child(leaf("AuxiliaryForm", named(item(fields, 9)?, context)?))
+        .child(leaf(
+            form_refs::FILTER_DEFAULT.property,
+            named(item(fields, form_refs::FILTER_DEFAULT.slot)?, context)?,
+        ))
+        .child(leaf(
+            form_refs::FILTER_AUXILIARY.property,
+            named(item(fields, form_refs::FILTER_AUXILIARY.slot)?, context)?,
+        ))
         .child(localized_element("ListPresentation", item(fields, 10)?)?)
         .child(localized_element(
             "ExtendedListPresentation",
@@ -730,7 +847,8 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
         other => bail!("{other} is not a simple kind"),
     };
     Ok(ObjectNames {
-        type_definition: (kind == "DefinedType")
+        root_reference_name: None,
+        type_definition: (kind == DefinedTypeLayout::KIND)
             .then(|| item(fields, DefinedTypeLayout::PATTERN).cloned())
             .transpose()?,
         uuid: head.uuid.clone(),
@@ -825,5 +943,133 @@ mod tests {
             "EventSubscription",
             r##"<EventSubscription uuid="c7ffd8ab-15e9-4cf1-a7fd-d05534dff000"><Properties><Name>Подписка</Name><Synonym/><Comment/><Source><v8:Type>cfg:CatalogRef.Валюты</v8:Type><v8:TypeSet>cfg:BusinessProcessObject</v8:TypeSet><v8:TypeSet>cfg:CatalogObject</v8:TypeSet><v8:TypeSet>cfg:DocumentObject</v8:TypeSet></Source><Event>BeforeWrite</Event><Handler>CommonModule.Курсы.ПередЗаписью</Handler></Properties></EventSubscription>"##,
         );
+    }
+
+    fn functional_option_root_context(
+        version: &str,
+        declared_name: &str,
+    ) -> crate::metadata_model::DescriptorContext {
+        let mut context = context();
+        context.version = version.into();
+        for (kind, name, key, uuid) in [
+            (
+                "Configuration",
+                declared_name,
+                "Configuration",
+                "11111111-1111-4111-8111-111111111111",
+            ),
+            (
+                "Constant",
+                "CovFlag",
+                "Constant.CovFlag",
+                "22222222-2222-4222-8222-222222222222",
+            ),
+        ] {
+            context.index.objects.insert(
+                key.into(),
+                ObjectEntry {
+                    kind: kind.into(),
+                    name: name.into(),
+                    uuid: uuid.into(),
+                    full_name: key.into(),
+                    path: PathBuf::new(),
+                },
+            );
+            if kind == ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout::KIND {
+                context.index.configuration_uuid = Some(uuid.into());
+            }
+        }
+        context
+    }
+
+    fn functional_option_root_element(reference: &str) -> Element {
+        element(&format!(
+            r#"<FunctionalOption uuid="33333333-3333-4333-8333-333333333333"><Properties><Name>CovRootReference</Name><Synonym/><Comment/><Location>Constant.CovFlag</Location><PrivilegedGetMode>true</PrivilegedGetMode><Content><xr:Object>{reference}</xr:Object><xr:Object>Constant.CovFlag</xr:Object></Content></Properties></FunctionalOption>"#
+        ))
+    }
+
+    fn compile_root_option(
+        element: &Element,
+        context: &crate::metadata_model::DescriptorContext,
+    ) -> Result<Brace> {
+        compile(
+            &ObjectXml {
+                element,
+                kind: "FunctionalOption",
+                uuid: Element::attr(element, "uuid").unwrap().into(),
+                name: "CovRootReference".into(),
+                path: Path::new("FunctionalOptions/CovRootReference.xml"),
+            },
+            context,
+        )
+    }
+
+    #[test]
+    fn functional_option_root_reference_export_uses_declared_name_in_both_dialects() {
+        for (version, compat, declared_name) in [
+            ("2.20", Compat(8, 3, 27), "Конфигурация"),
+            ("2.21", Compat(8, 5, 1), "Configuration"),
+        ] {
+            let context = functional_option_root_context(version, declared_name);
+            let legacy = functional_option_root_element("Configuration");
+            let row = compile_root_option(&legacy, &context).unwrap();
+            let export = ExportContext {
+                names: NameIndex::from_config_index(&context.index),
+                version: version.into(),
+                compat,
+            };
+            let reference = format!("Configuration.{declared_name}");
+            let canonical = functional_option_root_element(&reference);
+            let decoded = decode("FunctionalOption", &row, &export).unwrap();
+            assert_eq!(
+                write_document(&decoded, version),
+                write_document(&canonical, version)
+            );
+            assert_eq!(
+                export
+                    .names
+                    .name(context.index.configuration_uuid.as_deref().unwrap()),
+                Some("Configuration")
+            );
+        }
+    }
+
+    #[test]
+    fn functional_option_compiles_only_the_declared_root_reference_alias() {
+        for (version, declared_name) in [("2.20", "Конфигурация"), ("2.21", "Configuration")]
+        {
+            let mut context = functional_option_root_context(version, declared_name);
+            let reference = format!("Configuration.{declared_name}");
+            let legacy =
+                compile_root_option(&functional_option_root_element("Configuration"), &context)
+                    .unwrap();
+            let canonical =
+                compile_root_option(&functional_option_root_element(&reference), &context).unwrap();
+            assert_eq!(canonical, legacy);
+            assert!(
+                compile_root_option(
+                    &functional_option_root_element("Configuration.OtherRoot"),
+                    &context
+                )
+                .is_err()
+            );
+            assert_eq!(
+                context.index.uuid_of("Configuration"),
+                context.index.configuration_uuid.as_deref()
+            );
+            assert_eq!(
+                context.index.uuid_of(&reference),
+                None,
+                "typed reference alias must not become a general index key"
+            );
+            context.index.children.insert(
+                reference.clone(),
+                "44444444-4444-4444-8444-444444444444".into(),
+            );
+            assert!(
+                compile_root_option(&functional_option_root_element(&reference), &context).is_err(),
+                "ambiguous alias must be refused"
+            );
+        }
     }
 }

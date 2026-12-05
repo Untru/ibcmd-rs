@@ -51,7 +51,7 @@ pub use fields::{
     uuid_like_values_in_text_order,
 };
 pub use namespaces::{PALETTE_COLORS_NS, declare_palette_namespace_beside_style};
-pub use paths::sanitize_source_path_segment;
+pub use paths::{is_source_path_segment, sanitize_source_path_segment};
 pub use strings::{
     crlf_line_breaks, format_1c_string, parse_1c_quoted_string, parse_1c_quoted_string_with_len,
     parse_1c_string, parse_1c_synonyms,

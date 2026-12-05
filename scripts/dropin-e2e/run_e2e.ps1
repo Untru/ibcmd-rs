@@ -2,20 +2,19 @@
 #
 # OURS: a fresh clone of the corpus; our exe (copied as ibcmd.exe, run with no sqlcmd/bcp folder on PATH, as in the 0.3
 # verification scripts/empty-load/run_dropin_import.ps1 -NoSqlTools) does `ibcmd infobase config import <edited tree>`
-# and `ibcmd infobase config apply`; the platform's `config export` writes the result out; `source-diff` compares it with the
-# edited tree; ConfigDumpInfo.xml is compared with `configVersion` blanked (the platform stamps new generation ids).
-# NATIVE: a second clone of the same corpus; the platform's own `config import` of the same tree and `config apply`
-# (each native write under the lab's `native` lock, one command per hold), optionally its export and the same diff.
+# and `ibcmd infobase config apply`; the same verified executable exports the result; `source-diff` compares it with the
+# edited tree; ConfigDumpInfo.xml is compared with `configVersion` blanked (fresh generation ids).
+# Native source I/O is not supported. Previously captured native references remain read-only.
 #
 # Every step is timed (the wait for the lock is not counted); streams are kept capped at 1 MB; runs.tsv has one line per step.
 #
-# usage: pwsh -NoProfile -File run_e2e.ps1 -Exe <ibcmd-rs.exe> -Tree <edited tree> -Tag e1 [-Side ours|native|both] [-NativeExport]
+# usage: pwsh -NoProfile -File run_e2e.ps1 -Exe <ibcmd-rs.exe> -Tree <edited tree> -Tag e1 [-Side ours]
 #        [-Lab <folder>] [-KeepExports]
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [Parameter(Mandatory = $true)][string]$Tree,
     [string]$Tag = 'e1',
-    [ValidateSet('ours', 'native', 'both')][string]$Side = 'both',
+    [ValidateSet('ours', 'native', 'both')][string]$Side = 'ours',
     [string]$Lab = 'F:\ibcmd\lab\04\dropin-apply\e2e',
     [switch]$NativeExport,
     [switch]$KeepExports,
@@ -29,9 +28,14 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
+if ($Side -ne 'ours' -or $NativeExport) { throw 'Native source I/O is disabled. Use the ibcmd-rs-only side and compare with frozen native references.' }
+$Exe = (Resolve-Path -LiteralPath $Exe).Path
+$buildInfo = & $Exe build-info | ConvertFrom-Json -ErrorAction Stop
+if ($LASTEXITCODE -ne 0 -or $buildInfo.package -ne 'ibcmd-rs') { throw 'Source I/O requires the actual ibcmd-rs executable.' }
+$candidateHash = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash
 
 $run = Join-Path $Lab $Tag
-New-Item -ItemType Directory -Force -Path $run, (Join-Path $Lab 'bin') | Out-Null
+New-Item -ItemType Directory -Force -Path $run, (Join-Path $run 'bin') | Out-Null
 $runsTsv = Join-Path $run 'runs.tsv'
 $user = 'Администратор'
 $results = [ordered]@{}
@@ -56,8 +60,9 @@ public static class CapCopy {
 }
 
 # our exe copied as ibcmd.exe (the drop-in is the same program under the platform's name)
-$ours = Join-Path $Lab 'bin\ibcmd.exe'
+$ours = Join-Path $run 'bin\ibcmd.exe'
 Copy-Item -LiteralPath $Exe -Destination $ours -Force
+if ((Get-FileHash -LiteralPath $ours -Algorithm SHA256).Hash -ne $candidateHash) { throw 'Drop-in candidate copy differs from verified ibcmd-rs.' }
 
 function Get-PathWithoutSqlTools {
     ($env:PATH -split ';' | Where-Object {
@@ -137,7 +142,7 @@ function Compare-DumpInfo([string]$Left, [string]$Right) {
 function Test-Export([string]$Name, [string]$Database, [string]$Out) {
     $data = Join-Path $run "ibdata_$Name"
     $na = @('infobase', 'config', 'export', '--dbms=MSSQLServer', '--db-server=localhost', "--db-name=$Database", "--data=$data", "--user=$user", '--threads=8', $Out)
-    [void](Invoke-Step -Name "${Name}_native_export" -Program $Ibcmd -Arguments $na -DataDir $data)
+    [void](Invoke-Step -Name "${Name}_own_export" -Program $ours -Arguments $na -DataDir $data)
     $diff = Join-Path $run "${Name}_source_diff.json"
     [void](Invoke-Step -Name "${Name}_source_diff" -Program $ours -Arguments @('source-diff', '-o', $diff, $Tree, $Out) -AllowFailure)
     $info = Compare-DumpInfo $Tree $Out
@@ -155,29 +160,23 @@ function Test-Export([string]$Name, [string]$Database, [string]$Out) {
         Write-Host ("{0} source-diff: {1} unchanged, {2} different, {3} left only, {4} right only; other than ConfigDumpInfo.xml: {5}" -f $Name,
             $report.summary.unchanged, $report.summary.different, $report.summary.left_only, $report.summary.right_only, $others.Count)
     }
-    if (-not $KeepExports) { Remove-Item -LiteralPath $Out -Recurse -Force -ErrorAction SilentlyContinue }
+    if (-not $KeepExports) {
+        $resolvedOut = (Resolve-Path -LiteralPath $Out).Path
+        $resolvedRun = (Resolve-Path -LiteralPath $run).Path.TrimEnd('\') + '\'
+        if (-not $resolvedOut.StartsWith($resolvedRun, [StringComparison]::OrdinalIgnoreCase)) { throw 'Export cleanup escaped the owned run.' }
+        Remove-Item -LiteralPath $resolvedOut -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd'
 if ($Side -in 'ours', 'both') {
     $db = "${DbPrefix}_${Tag}_ours"
-    New-Clone $db "0.4 end-to-end, ours: import + apply + native export ($Tag)"
+    New-Clone $db "0.4 end-to-end, ours: import + apply + own export ($Tag)"
     $data = Join-Path $run 'ibdata_ours'
     $na = @('--dbms=MSSQLServer', '--db-server=localhost', "--db-name=$db", "--data=$data", "--user=$user")
     [void](Invoke-Step -Name 'ours_import' -Program $ours -NoSqlTools -DataDir $data -Arguments (@('infobase', 'config', 'import') + $na + @("--report=$(Join-Path $run 'ours_import.json')", $Tree)))
     [void](Invoke-Step -Name 'ours_apply' -Program $ours -NoSqlTools -DataDir $data -AllowFailure -Arguments (@('infobase', 'config', 'apply') + $na + @('--force', '--dynamic=disable', "--report=$(Join-Path $run 'ours_apply.json')")))
     if ($results['ours_apply'].exit -eq '0') { Test-Export 'ours' $db (Join-Path $run 'export_ours') }
-}
-if ($Side -in 'native', 'both') {
-    $db = "${DbPrefix}_${Tag}_nat"
-    New-Clone $db "0.4 end-to-end, native: import + apply ($Tag)"
-    $data = Join-Path $run 'ibdata_native'
-    $na = @('--dbms=MSSQLServer', '--db-server=localhost', "--db-name=$db", "--data=$data", "--user=$user")
-    [void](Invoke-Step -Name 'native_import' -Program $Ibcmd -Lock -DataDir $data -AllowFailure -Arguments (@('infobase', 'config', 'import') + $na + @($Tree)))
-    if ($results['native_import'].exit -eq '0') {
-        [void](Invoke-Step -Name 'native_apply' -Program $Ibcmd -Lock -DataDir $data -AllowFailure -Arguments (@('infobase', 'config', 'apply') + $na + @('--force', '--dynamic=disable')))
-        if ($NativeExport -and $results['native_apply'].exit -eq '0') { Test-Export 'native' $db (Join-Path $run 'export_native') }
-    }
 }
 $results | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $run 'summary.json') -Encoding utf8
 Write-Host "done: $run"

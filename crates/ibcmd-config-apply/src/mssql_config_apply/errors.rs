@@ -8,9 +8,9 @@
 //!
 //! - [`StructuralRefusal`](super::StructuralRefusal): the stage needs a
 //!   restructuring (or something the gate does not admit);
-//! - [`NeedsNativeApply`]: the stage or the database is left to the platform's
-//!   own `config apply` or `config repair` for another reason (a removal, an
-//!   unfinished operation, an overlay this apply does not fold, an 8.5 base);
+//! - [`NeedsNativeApply`]: the apply is refused for another reason (a removal,
+//!   an overlay this apply does not fold, an unknown 8.5 state), or a separate
+//!   own repair must classify an unfinished operation;
 //! - [`ExclusiveAccessRefused`]: other sessions are connected;
 //! - [`ExclusiveAccessUnprovable`]: the login cannot see the sessions.
 //!
@@ -24,17 +24,18 @@ use anyhow::Error;
 use super::OtherSession;
 use super::sqlgen::code;
 
-/// The platform command a refused stage or database is left to.
+/// The command associated with a refused stage or database. The legacy
+/// `Repair` discriminator points to own recovery, not to an executable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeCommand {
     /// `ibcmd infobase config apply`.
     Apply,
-    /// `ibcmd infobase config repair` (an interrupted operation).
+    /// `ibcmd-rs infobase config repair` (an interrupted operation).
     Repair,
 }
 
-/// The stage or the database needs the platform's own `config apply` (or
-/// `config repair`); nothing was written.
+/// Apply refused the stage or database; nothing was written. Recovery is a
+/// separate guarded own command for the `Repair` case.
 #[derive(Debug, Clone)]
 pub struct NeedsNativeApply {
     pub command: NativeCommand,
@@ -60,7 +61,14 @@ impl NeedsNativeApply {
 
 impl fmt::Display for NeedsNativeApply {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.reason)
+        match self.command {
+            NativeCommand::Apply => formatter.write_str(&self.reason),
+            NativeCommand::Repair => write!(
+                formatter,
+                "{}: use `ibcmd-rs infobase config repair` for measured recovery states; unsupported states are refused before writing",
+                self.reason
+            ),
+        }
     }
 }
 
@@ -163,7 +171,7 @@ pub struct BackupRequired;
 impl fmt::Display for BackupRequired {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(
-            "Применение меняет структуру таблиц базы данных: старые таблицы удаляются внутри транзакции, а артефакт восстановления возвращает только строки Config и кэши. \
+            "Применение меняет структуру таблиц базы данных или состав экземпляров регламентных заданий: транзакция изменяет прикладные данные, а штатный артефакт восстановления предназначен для строк Config и кэшей. \
 Нужна резервная копия SQL Server. Укажите `--recovery-backup <путь>` (рекомендуется: перед транзакцией применение само снимет копию \
 `BACKUP DATABASE ... WITH COPY_ONLY, COMPRESSION` в этот файл и назовёт её в отчёте и в артефакте восстановления) или `--i-have-a-backup` \
 (вы подтверждаете, что копия у вас есть; это будет записано в отчёте).",
@@ -206,9 +214,7 @@ pub(super) fn from_transaction_code(
             reason: message.to_owned(),
         })),
         code::UNFINISHED_OPERATION | code::UNFINISHED_SCHEMA => {
-            Some(Error::new(NeedsNativeApply::repair(format!(
-                "{message}: run the native `ibcmd infobase config repair` first"
-            ))))
+            Some(Error::new(NeedsNativeApply::repair(message)))
         }
         _ => None,
     }
@@ -244,6 +250,17 @@ mod tests {
         assert!(wrapped.downcast_ref::<NeedsNativeApply>().is_some());
         let repair = NeedsNativeApply::repair("an unfinished operation");
         assert_eq!(repair.command, NativeCommand::Repair);
+        assert!(
+            repair
+                .to_string()
+                .contains("ibcmd-rs infobase config repair")
+        );
+        assert!(
+            repair
+                .to_string()
+                .contains("unsupported states are refused before writing")
+        );
+        assert!(!repair.to_string().contains("native"));
     }
 
     #[test]
@@ -309,11 +326,13 @@ mod tests {
             let repair = from_transaction_code(number, "unfinished", "lab", Vec::new).unwrap();
             let typed = repair.downcast_ref::<NeedsNativeApply>().unwrap();
             assert_eq!(typed.command, NativeCommand::Repair);
+            assert_eq!(typed.reason, "unfinished");
             assert!(
-                typed
-                    .reason
-                    .contains("run the native `ibcmd infobase config repair`")
+                repair
+                    .to_string()
+                    .contains("ibcmd-rs infobase config repair")
             );
+            assert!(!repair.to_string().contains("native"));
         }
         // a drifted fingerprint is an ordinary failure
         for number in [

@@ -6,7 +6,7 @@
 //! being guessed into a multipart sequence.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     error::Error,
     fmt,
     io::{Read, Seek, SeekFrom},
@@ -15,6 +15,7 @@ use std::{
 use ibcmd_core::{
     artifact::StorageProfileId,
     limits::ResourceLimits,
+    source_policy::SourceOperationPolicy,
     storage::{
         CompressionKind, MultipartIdentity, OpaqueStorageMetadata, StorageBuildError, StorageEntry,
         StorageImage, StorageKey, StorageName, StorageOrigin, StoragePayloads, StorageProvenance,
@@ -398,6 +399,52 @@ where
     Ok(CfArchive { metadata, image })
 }
 
+fn bind_read_header(
+    index: usize,
+    name: &str,
+    header: &[u8],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), ArchiveDecodeError> {
+    let raw = header.get(20..).ok_or(ArchiveDecodeError::Reader(
+        ReaderError::ElementHeaderTooShort {
+            index,
+            actual: header.len(),
+        },
+    ))?;
+    if !raw.len().is_multiple_of(2) {
+        return Err(ArchiveDecodeError::Reader(
+            ReaderError::OddElementNameLength {
+                index,
+                actual: raw.len(),
+            },
+        ));
+    }
+    let units = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .take_while(|unit| *unit != 0);
+    let mut expected = name.encode_utf16();
+    for (offset, unit) in units.enumerate() {
+        if offset.is_multiple_of(4096) {
+            check().map_err(ArchiveDecodeError::Resource)?;
+        }
+        if expected.next() != Some(unit) {
+            return Err(ArchiveDecodeError::Reader(
+                ReaderError::InvalidElementName { index },
+            ));
+        }
+    }
+    if expected.next().is_some() {
+        return Err(ArchiveDecodeError::Reader(
+            ReaderError::InvalidElementName { index },
+        ));
+    }
+    check().map_err(ArchiveDecodeError::Resource)?;
+    Ok(())
+}
+
 /// Convenience decoder for profiles where all present top-level entries use
 /// one explicitly selected representation.
 pub fn decode_archive_uniform<R: Read + Seek>(
@@ -408,6 +455,163 @@ pub fn decode_archive_uniform<R: Read + Seek>(
     encoding: PayloadEncoding,
 ) -> Result<CfArchive, ArchiveDecodeError> {
     decode_archive(source, limits, source_profile, provenance, |_| encoding)
+}
+
+pub fn decode_archive_with_policy<R, C>(
+    source: R,
+    limits: ResourceLimits,
+    source_profile: StorageProfileId,
+    provenance: StorageProvenance,
+    classify: C,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfArchive, ArchiveDecodeError>
+where
+    R: Read + Seek,
+    C: FnMut(&EntryIndex) -> PayloadEncoding,
+{
+    check().map_err(ArchiveDecodeError::Resource)?;
+    if policy == SourceOperationPolicy::Bounded {
+        let archive = decode_archive(source, limits, source_profile, provenance, classify)?;
+        check().map_err(ArchiveDecodeError::Resource)?;
+        return Ok(archive);
+    }
+    let checkpoints = crate::checked_io::IoCheck::new(check);
+    let result = decode_owned_archive(
+        checkpoints.wrap(source),
+        limits,
+        source_profile,
+        provenance,
+        classify,
+        &mut || checkpoints.check(),
+    );
+    if let Some(error) = checkpoints.take_failure() {
+        return Err(ArchiveDecodeError::Resource(error));
+    }
+    result
+}
+
+/// The complete owned image is not a packed-only projection. Preserve native
+/// attributes, exact header bytes, absent-vs-present state and both payloads.
+/// No declared count or compressed expansion ratio becomes an allocation quota.
+fn decode_owned_archive<R: Read + Seek, C: FnMut(&EntryIndex) -> PayloadEncoding>(
+    source: R,
+    limits: ResourceLimits,
+    source_profile: StorageProfileId,
+    provenance: StorageProvenance,
+    mut classify: C,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfArchive, ArchiveDecodeError> {
+    let policy = SourceOperationPolicy::Source;
+    let mut reader = StreamingReader::open_with_policy(source, limits, policy, check)
+        .map_err(ArchiveDecodeError::Reader)?;
+    reject_duplicate_names_source(reader.index(), check)?;
+    let metadata = read_metadata(&mut reader)?;
+    let mut decoder = PayloadDecoder::with_policy(limits, policy);
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(reader.index().entries.len())
+        .map_err(|error| archive_allocation("CF owned records", error))?;
+    for index in 0..reader.index().entries.len() {
+        check().map_err(ArchiveDecodeError::Resource)?;
+        // Do not clone the indexed chain/page graph. Only the actual name
+        // and bounded physical address record are needed after source IO.
+        let native = &reader.index().entries[index];
+        let name = archive_text(&native.name)?;
+        let raw_address = native.raw_address.clone();
+        let encoding = native.data.as_ref().map(|_| classify(native));
+        let raw_header = reader
+            .read_entry_header(index)
+            .map_err(ArchiveDecodeError::Reader)?;
+        // The retained physical header is read again after indexing. A
+        // changed/malformed name must not silently acquire the earlier key.
+        bind_read_header(index, &name, &raw_header, check)?;
+        let packed = reader
+            .read_entry_data_checked(index, check)
+            .map_err(ArchiveDecodeError::Reader)?;
+        let state = if packed.is_some() {
+            CfDataState::Present
+        } else {
+            CfDataState::Absent
+        };
+        let attributes = CfEntryAttributes::new(state, raw_address)
+            .map_err(|source| ArchiveDecodeError::Attributes {
+                index,
+                name: name.clone(),
+                source,
+            })?
+            .encode();
+        let (packed, unpacked, compression) = match (packed, encoding) {
+            (None, None) => (Vec::new(), Vec::new(), CompressionKind::stored()),
+            (Some(packed), Some(encoding)) => {
+                let decoded = decoder
+                    .decode_with_check(encoding, &packed, check)
+                    .map_err(|source| ArchiveDecodeError::Payload {
+                        index,
+                        name: name.clone(),
+                        source,
+                    })?;
+                let compression = match encoding {
+                    PayloadEncoding::Stored => CompressionKind::stored(),
+                    PayloadEncoding::RawDeflate => CompressionKind::raw_deflate(),
+                };
+                (packed, decoded.into_bytes(), compression)
+            }
+            _ => unreachable!("the indexed data presence controls read_entry_data_checked"),
+        };
+        let contextual = |source| ArchiveDecodeError::StorageEntry {
+            index,
+            name: name.clone(),
+            source,
+        };
+        let logical_name =
+            StorageName::new_with_policy(&name, policy, check).map_err(contextual)?;
+        let logical_key = StorageKey::new_with_policy(&name, policy, check).map_err(contextual)?;
+        let opaque =
+            OpaqueStorageMetadata::from_owned_with_policy(attributes, raw_header, policy, check)
+                .map_err(contextual)?;
+        let payloads =
+            StoragePayloads::from_owned_bytes(packed, unpacked, check).map_err(contextual)?;
+        let origin = StorageOrigin::new(
+            source_profile.clone(),
+            provenance.try_clone_owned(check).map_err(contextual)?,
+        );
+        let entry = StorageEntry::new(
+            logical_name,
+            logical_key,
+            MultipartIdentity::single(),
+            opaque,
+            payloads,
+            compression,
+            origin,
+        )
+        .map_err(contextual)?;
+        entries.push(entry);
+    }
+    let image = StorageImage::from_owned_entries(entries, check)
+        .map_err(ArchiveDecodeError::StorageImage)?;
+    check().map_err(ArchiveDecodeError::Resource)?;
+    Ok(CfArchive { metadata, image })
+}
+
+pub fn decode_archive_uniform_with_policy<R: Read + Seek>(
+    source: R,
+    limits: ResourceLimits,
+    source_profile: StorageProfileId,
+    provenance: StorageProvenance,
+    encoding: PayloadEncoding,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<CfArchive, ArchiveDecodeError> {
+    decode_archive_with_policy(
+        source,
+        limits,
+        source_profile,
+        provenance,
+        |_| encoding,
+        policy,
+        check,
+    )
 }
 
 /// Reads the exact packed top-level records without eagerly decoding payloads.
@@ -437,12 +641,104 @@ pub fn decode_packed_archive<R: Read + Seek>(
     })
 }
 
+/// Reads packed records with explicitly selected Source accounting and checks.
+/// Payload interpretation remains with the caller; this never infers encoding.
+pub fn decode_packed_archive_with_policy<R: Read + Seek>(
+    source: R,
+    limits: ResourceLimits,
+    source_profile: StorageProfileId,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<PackedCfArchive, ArchiveDecodeError> {
+    check().map_err(ArchiveDecodeError::Resource)?;
+    if policy == SourceOperationPolicy::Bounded {
+        let archive = decode_packed_archive(source, limits, source_profile)?;
+        check().map_err(ArchiveDecodeError::Resource)?;
+        return Ok(archive);
+    }
+    let mut reader = StreamingReader::open_with_policy(source, limits, policy, check)
+        .map_err(ArchiveDecodeError::Reader)?;
+    let mut first = HashMap::new();
+    first
+        .try_reserve(reader.index().entries.len())
+        .map_err(|error| archive_allocation("CF name inventory", error))?;
+    for (index, entry) in reader.index().entries.iter().enumerate() {
+        check().map_err(ArchiveDecodeError::Resource)?;
+        if let Some(previous) = first.insert(entry.name.as_str(), index) {
+            return Err(ArchiveDecodeError::DuplicateName {
+                name: archive_text(&entry.name)?,
+                first_index: previous,
+                duplicate_index: index,
+            });
+        }
+    }
+    drop(first);
+    let metadata = read_metadata(&mut reader)?;
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(reader.index().entries.len())
+        .map_err(|error| archive_allocation("CF packed records", error))?;
+    for index in 0..reader.index().entries.len() {
+        check().map_err(ArchiveDecodeError::Resource)?;
+        let name = archive_text(&reader.index().entries[index].name)?;
+        let payload = reader
+            .read_entry_data_checked(index, check)
+            .map_err(ArchiveDecodeError::Reader)?
+            .unwrap_or_default();
+        entries.push(PackedCfEntry { name, payload });
+    }
+    check().map_err(ArchiveDecodeError::Resource)?;
+    Ok(PackedCfArchive {
+        metadata,
+        source_profile,
+        entries,
+    })
+}
+
+fn archive_allocation(
+    resource: &'static str,
+    error: std::collections::TryReserveError,
+) -> ArchiveDecodeError {
+    ArchiveDecodeError::Resource(StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    })
+}
+fn archive_text(value: &str) -> Result<String, ArchiveDecodeError> {
+    let mut text = String::new();
+    text.try_reserve_exact(value.len())
+        .map_err(|error| archive_allocation("CF physical name", error))?;
+    text.push_str(value);
+    Ok(text)
+}
+
 fn reject_duplicate_names(index: &ContainerIndex) -> Result<(), ArchiveDecodeError> {
     let mut first = BTreeMap::<&str, usize>::new();
     for (entry_index, entry) in index.entries.iter().enumerate() {
         if let Some(first_index) = first.insert(&entry.name, entry_index) {
             return Err(ArchiveDecodeError::DuplicateName {
                 name: entry.name.clone(),
+                first_index,
+                duplicate_index: entry_index,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn reject_duplicate_names_source(
+    index: &ContainerIndex,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), ArchiveDecodeError> {
+    let mut first = HashMap::new();
+    first
+        .try_reserve(index.entries.len())
+        .map_err(|error| archive_allocation("CF name inventory", error))?;
+    for (entry_index, entry) in index.entries.iter().enumerate() {
+        check().map_err(ArchiveDecodeError::Resource)?;
+        if let Some(first_index) = first.insert(entry.name.as_str(), entry_index) {
+            return Err(ArchiveDecodeError::DuplicateName {
+                name: archive_text(&entry.name)?,
                 first_index,
                 duplicate_index: entry_index,
             });
@@ -509,6 +805,7 @@ fn read_metadata<R: Read + Seek>(
 
 #[derive(Debug)]
 pub enum ArchiveDecodeError {
+    Resource(StorageBuildError),
     Reader(ReaderError),
     DuplicateName {
         name: String,
@@ -544,6 +841,7 @@ pub enum ArchiveDecodeError {
 impl fmt::Display for ArchiveDecodeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Resource(source) => source.fmt(formatter),
             Self::Reader(source) => source.fmt(formatter),
             Self::DuplicateName {
                 name,
@@ -602,6 +900,7 @@ impl fmt::Display for ArchiveDecodeError {
 impl Error for ArchiveDecodeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Resource(source) => Some(source),
             Self::Reader(source) => Some(source),
             Self::Payload { source, .. } => Some(source),
             Self::StorageEntry { source, .. } | Self::StorageImage(source) => Some(source),
@@ -637,6 +936,130 @@ mod tests {
             StorageProfileId::parse(&format!("storage:cf-{revision}-clean-room")).unwrap(),
             StorageProvenance::new("checked-in clean-room CF fixture").unwrap(),
         )
+    }
+
+    #[test]
+    fn source_packed_archive_keeps_both_native_revisions_and_cancellation() {
+        use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
+        for fixture in [
+            include_str!("../../../tests/fixtures/cf/format15-clean-room.cf.b64"),
+            include_str!("../../../tests/fixtures/cf/format16-clean-room.cf.b64"),
+        ] {
+            let bytes = decode_base64(fixture);
+            let profile = StorageProfileId::parse("storage:test").unwrap();
+            let bounded = decode_packed_archive(
+                Cursor::new(&bytes),
+                ResourceLimits::default(),
+                profile.clone(),
+            )
+            .unwrap();
+            let mut calls = 0;
+            let source = super::decode_packed_archive_with_policy(
+                Cursor::new(&bytes),
+                ResourceLimits::new(1, 1, 1, 1, 1).unwrap(),
+                profile.clone(),
+                SourceOperationPolicy::Source,
+                &mut || {
+                    calls += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(source.metadata(), bounded.metadata());
+            assert_eq!(source.entries(), bounded.entries());
+            for fail_at in [1, calls / 2, calls] {
+                let mut current = 0;
+                let error = super::decode_packed_archive_with_policy(
+                    Cursor::new(&bytes),
+                    ResourceLimits::default(),
+                    profile.clone(),
+                    SourceOperationPolicy::Source,
+                    &mut || {
+                        current += 1;
+                        if current == fail_at {
+                            Err(StorageBuildError::Interrupted(
+                                "controlled cancellation".into(),
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .unwrap_err();
+                let mut cause: &(dyn std::error::Error + 'static) = &error;
+                while let Some(next) = cause.source() {
+                    cause = next;
+                }
+                assert!(
+                    matches!(
+                        cause.downcast_ref::<StorageBuildError>(),
+                        Some(StorageBuildError::Interrupted(_))
+                    ),
+                    "{error}"
+                );
+                assert_eq!(current, fail_at);
+            }
+        }
+    }
+
+    #[test]
+    fn source_packed_archive_preserves_records_and_duplicate_refusal() {
+        use ibcmd_core::source_policy::SourceOperationPolicy;
+        let limits = ResourceLimits::new(1, 1, 1, 1, 1).unwrap();
+        let bytes = write_format15_to_vec(&Format15Document::new(
+            4,
+            vec![
+                Format15Element::named("first", Some(b"first".to_vec())),
+                Format15Element::named("second", Some(b"second".to_vec())),
+            ],
+        ))
+        .unwrap();
+        let profile = StorageProfileId::parse("storage:test").unwrap();
+        assert!(decode_packed_archive(Cursor::new(&bytes), limits, profile.clone()).is_err());
+        let source = super::decode_packed_archive_with_policy(
+            Cursor::new(&bytes),
+            limits,
+            profile.clone(),
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            source
+                .entries()
+                .iter()
+                .map(|entry| (entry.name(), entry.payload()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("first", b"first".as_slice()),
+                ("second", b"second".as_slice())
+            ]
+        );
+        let duplicate = write_format15_to_vec(&Format15Document::new(
+            4,
+            vec![
+                Format15Element::named("same", Some(b"first".to_vec())),
+                Format15Element::named("same", Some(b"second".to_vec())),
+            ],
+        ))
+        .unwrap();
+        let old = decode_packed_archive(
+            Cursor::new(&duplicate),
+            ResourceLimits::default(),
+            profile.clone(),
+        )
+        .err()
+        .unwrap();
+        let new = super::decode_packed_archive_with_policy(
+            Cursor::new(&duplicate),
+            ResourceLimits::default(),
+            profile,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(new.to_string(), old.to_string());
     }
 
     #[test]

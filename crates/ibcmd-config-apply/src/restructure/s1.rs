@@ -96,6 +96,7 @@ fn phase_of(plan: &Plan, inputs: &Inputs) -> Result<StructurePhase> {
     let sql = plan.phase_sql("@now")?;
     Ok(StructurePhase {
         sql,
+        name_allocation: plan.name_allocation,
         consumed_staged_rows: usize::from(inputs.staged.deleted.is_some()),
         params_rewrites,
         tables: plan
@@ -128,11 +129,7 @@ fn phase_of(plan: &Plan, inputs: &Inputs) -> Result<StructurePhase> {
                 let prefix = format!("{}.", object.object_uuid.to_ascii_lowercase());
                 CreatedObject {
                     uuid: object.object_uuid.clone(),
-                    kind: match object.kind {
-                        crate::restructure::object::ObjectKind::Catalog => "Catalog",
-                        crate::restructure::object::ObjectKind::Document => "Document",
-                    }
-                    .to_owned(),
+                    kind: object.kind.metadata_kind().to_owned(),
                     files: inputs
                         .staged
                         .new_files
@@ -157,11 +154,34 @@ fn phase_of(plan: &Plan, inputs: &Inputs) -> Result<StructurePhase> {
 /// The decision, from what the database said: the conservative verdict, the check's verdict, the plan's
 /// input. Pure, so that the refusals are testable without a database.
 pub fn decide(
-    mut verdict: GateVerdict,
+    verdict: GateVerdict,
     check: &Verdict,
     inputs: &Inputs,
     options: &PlanOptions,
 ) -> (GateVerdict, Option<StructurePhase>) {
+    let (mut verdict, plan) = decide_plan(verdict, check, inputs, options);
+    let Some(plan) = plan else {
+        return (verdict, None);
+    };
+    match phase_of(&plan, inputs) {
+        Ok(phase) => (verdict, Some(phase)),
+        Err(error) => {
+            verdict.block("", format!("S1: {error:#}"));
+            (verdict, None)
+        }
+    }
+}
+
+/// The same complete admission decision, before backend rendering. Callers
+/// supply genuine locked backend facts in Inputs; a typed result does not
+/// authorize publishing a subset of its data, schema or cache mutations.
+pub fn decide_plan(
+    mut verdict: GateVerdict,
+    check: &Verdict,
+    inputs: &Inputs,
+    options: &PlanOptions,
+) -> (GateVerdict, Option<Plan>) {
+    verdict.requires_eds_service_projection = check.stats.eds_service_changes != 0;
     verdict.gate = format!("{GATE_NAME} (the conservative rule and the S1 restructurings)");
     if !verdict.restructuring_required {
         // Nothing the conservative gate refuses: a plain apply.
@@ -232,6 +252,21 @@ pub fn decide(
         Ok(plan) => plan,
         Err(error) => return refuse(verdict, "", format!("{error:#}")),
     };
+    for operation in &classification.operations {
+        let checked = operation.object();
+        if !plan.objects.iter().any(|object| {
+            object.object_uuid.eq_ignore_ascii_case(&checked.row)
+                && object.kind.metadata_kind() == checked.kind
+                && object.object_name == checked.name
+        }) {
+            return refuse(
+                verdict,
+                &checked.row,
+                "the two decoders disagree: the planned structural owner identity/family/name differs from the semantic check"
+                    .to_owned(),
+            );
+        }
+    }
 
     // The two decoders agree: the same objects, the same new, removed, widened and re-indexed attributes, the
     // same new tabular sections and new attributes of the sections there were (`Section.Attribute`).
@@ -388,10 +423,7 @@ pub fn decide(
     if verdict.restructuring_required {
         return (verdict, None);
     }
-    match phase_of(&plan, inputs) {
-        Ok(phase) => (verdict, Some(phase)),
-        Err(error) => refuse(verdict, "", format!("{error:#}")),
-    }
+    (verdict, Some(plan))
 }
 
 /// A refusal of this gate before it decides anything: its own reason, without the conservative rule's lines

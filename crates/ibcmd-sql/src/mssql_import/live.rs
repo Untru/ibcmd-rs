@@ -17,12 +17,24 @@ struct Scratch {
 
 impl Scratch {
     fn new() -> Result<Self> {
+        Self::new_with_collation(None)
+    }
+
+    fn new_with_collation(collation: Option<NativeTestCollation>) -> Result<Self> {
         let server = std::env::var("IBCMD_RS_TEST_SQL_SERVER")
             .context("explicit test SQL endpoint required")?;
-        let user = std::env::var("IBCMD_RS_TEST_SQL_USER")
-            .context("explicit existing test login required")?;
-        let password = std::env::var("IBCMD_RS_TEST_SQL_PASSWORD")
-            .context("test password environment binding required")?;
+        let login = if std::env::var("IBCMD_RS_TEST_SQL_INTEGRATED").as_deref() == Ok("1") {
+            SqlLogin::Integrated
+        } else {
+            let user = std::env::var("IBCMD_RS_TEST_SQL_USER")
+                .context("explicit existing test login required")?;
+            let password = std::env::var("IBCMD_RS_TEST_SQL_PASSWORD")
+                .context("test password environment binding required")?;
+            SqlLogin::Sql {
+                user,
+                password: Some(password),
+            }
+        };
         let root = PathBuf::from(
             std::env::var("IBCMD_RS_IMPORT_TEST_ROOT")
                 .context("explicit F-drive test root required")?,
@@ -47,10 +59,7 @@ impl Scratch {
         let sql = SqlExec::sql_server(SqlTarget {
             server,
             database: None,
-            login: SqlLogin::Sql {
-                user,
-                password: Some(password),
-            },
+            login,
             trust_server_certificate: true,
         })?;
         let mut scratch = Self {
@@ -65,8 +74,9 @@ impl Scratch {
         scratch.execute(&format!(
             "USE master; IF DB_ID(N'{name}') IS NOT NULL THROW 55199, 'test database already exists', 1; \
              CREATE DATABASE {database} ON PRIMARY (NAME=N'{name}_data', FILENAME=N'{data}', SIZE=16MB) \
-             LOG ON (NAME=N'{name}_log', FILENAME=N'{log}', SIZE=16MB);",
-            name=literal(&scratch.database), database=ident(&scratch.database)
+             LOG ON (NAME=N'{name}_log', FILENAME=N'{log}', SIZE=16MB){collation};",
+            name=literal(&scratch.database), database=ident(&scratch.database),
+            collation=collation.map(|c|format!(" COLLATE {}",c.name())).unwrap_or_default()
         ), &[])?;
         scratch.created = true;
         for table in ["Config", "ConfigSave", "Params"] {
@@ -167,6 +177,102 @@ impl Scratch {
             std::fs::remove_dir(&self.directory)?;
         }
         Ok(())
+    }
+}
+
+/// The two native locale mappings observed in the native creation trace.
+#[derive(Clone, Copy)]
+enum NativeTestCollation {
+    English,
+    Russian,
+}
+impl NativeTestCollation {
+    fn name(self) -> &'static str {
+        match self {
+            Self::English => "Latin1_General_CI_AS",
+            Self::Russian => "Cyrillic_General_CI_AS",
+        }
+    }
+    fn other(self) -> Self {
+        match self {
+            Self::English => Self::Russian,
+            Self::Russian => Self::English,
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires explicit authorized SQL endpoint/login and F-drive task root"]
+fn sql_bulk_stage_aligns_native_filename_collation_and_rejects_non_native_columns() {
+    for collation in [NativeTestCollation::English, NativeTestCollation::Russian] {
+        let mut scratch = Scratch::new_with_collation(Some(collation)).unwrap();
+        let client = scratch.sql.client().unwrap();
+        let db = ident(&scratch.database);
+        let rows = client.query_rows(&format!("USE {db}; SELECT CONVERT(nvarchar(128),DATABASEPROPERTYEX(DB_NAME(),'Collation')), CONVERT(nvarchar(128),DATABASEPROPERTYEX('tempdb','Collation')), (SELECT collation_name FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.Config') AND name=N'FileName'), (SELECT collation_name FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.ConfigSave') AND name=N'FileName');"), &[]).unwrap();
+        assert_eq!(rows.len(), 1);
+        for at in [0, 2, 3] {
+            assert_eq!(rows[0].values[at].to_text(), collation.name());
+        }
+        eprintln!(
+            "native target collation={} tempdb={}",
+            collation.name(),
+            rows[0].values[1].to_text()
+        );
+        let bytes = [0x61, 0x62, 0x63];
+        let parts = [PreparedPart {
+            file_name: "EXISTING",
+            requires_config_row: true,
+            data_size: bytes.len(),
+            part_no: 0,
+            bytes: &bytes,
+        }];
+        let prepare_stable = |scratch: &Scratch| {
+            scratch.reset(&parts).unwrap();
+            scratch.execute(&format!("USE {db}; UPDATE dbo.Config SET Attributes=17 WHERE FileName=N'existing'; INSERT dbo.Config VALUES(N'root','4026-01-01','4026-01-01',0,1,0x01,0),(N'version','4026-01-01','4026-01-01',0,1,0x01,0);"), &[]).unwrap();
+        };
+        prepare_stable(&scratch);
+        scratch
+            .run(&build_bulk_stage_apply_body(
+                &scratch.database,
+                &scratch.stage,
+                1,
+                3,
+                false,
+            ))
+            .unwrap();
+        let saved=client.query_rows(&format!("USE {db}; SELECT FileName,Attributes,DataSize,PartNo,HASHBYTES('SHA2_256',BinaryData) FROM dbo.ConfigSave WHERE FileName=N'existing';"),&[]).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].values[0].to_text(), "EXISTING");
+        assert_eq!(saved[0].values[1].to_text(), "17");
+        assert_eq!(saved[0].values[2].to_text(), "3");
+        assert_eq!(saved[0].values[3].to_text(), "0");
+        assert_eq!(
+            saved[0].values[4],
+            crate::sql::SqlValue::Binary(Sha256::digest(bytes).to_vec())
+        );
+        // Recreate the same disposable tempdb table because the successful
+        // stage consumes it. Deliberately break the target schema's measured
+        // native column collation; the guard must refuse before replacing
+        // the pre-existing ConfigSave bytes.
+        scratch.execute(&format!("CREATE TABLE tempdb.dbo.{} (FileName nvarchar(128) NOT NULL, Kind tinyint NOT NULL, DataSize bigint NOT NULL, PartNo int NOT NULL, BinaryData varbinary(max) NOT NULL);", ident(&scratch.stage)),&[]).unwrap();
+        prepare_stable(&scratch);
+        scratch.execute(&format!("USE {db}; ALTER TABLE dbo.ConfigSave ALTER COLUMN FileName nvarchar(128) COLLATE {} NOT NULL;",collation.other().name()),&[]).unwrap();
+        let before = scratch.record().unwrap();
+        let error = scratch
+            .run(&build_bulk_stage_apply_body(
+                &scratch.database,
+                &scratch.stage,
+                1,
+                3,
+                false,
+            ))
+            .unwrap_err();
+        assert!(
+            format!("{error:#}")
+                .contains("Config and ConfigSave FileName must have the native infobase collation")
+        );
+        assert_eq!(scratch.record().unwrap(), before);
+        scratch.cleanup().unwrap();
     }
 }
 

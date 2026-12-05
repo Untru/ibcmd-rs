@@ -72,6 +72,12 @@ pub trait RowProvider {
     fn old_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>>;
     /// Inflated rows of the ConfigSave, by name.
     fn staged_rows(&self, names: &[String]) -> Result<BTreeMap<String, Vec<u8>>>;
+
+    /// Storage providers can validate copy-ready payload framing after the
+    /// shared metadata model has resolved the owner and native body suffix.
+    fn validate_copy_body(&self, _name: &str, _owner_kind: &str, _suffix: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Turns a stored descriptor into the element tree the diff compares.
@@ -334,6 +340,7 @@ pub(crate) fn check_planned(
                 property: String::new(),
                 change: "the root row differs in the final block of its payload only: the 8.5 platform re-stamps it on every write"
                     .to_string(),
+                evidence: super::model::NoteEvidence::RootRestamped,
             }),
             root_row::RootRelation::Different => verdict.push_reason(reason(
                 ReasonClass::Structure,
@@ -475,9 +482,25 @@ pub(crate) fn check_planned(
                     ));
                     continue;
                 }
-                let role = owner_kind_of(owner).and_then(|kind| body_role(kind, suffix));
+                let owner_kind = owner_kind_of(owner);
+                let role = owner_kind.and_then(|kind| body_role(kind, suffix));
                 match role {
                     Some(role) if role.effect == Effect::Safe => {
+                        if let Err(error) = owner_kind
+                            .map(|kind| rows.validate_copy_body(name, kind, suffix))
+                            .transpose()
+                        {
+                            verdict.stats.unreadable += 1;
+                            verdict.push_reason(reason(
+                                ReasonClass::Unknown,
+                                RuleId::BodyRowUnreadable,
+                                &labels.of(owner),
+                                name,
+                                role.name,
+                                &format!("staged body has invalid copy framing: {error:#}"),
+                            ));
+                            continue;
+                        }
                         *verdict
                             .stats
                             .body_rows_by_role
@@ -569,6 +592,7 @@ pub(crate) fn check_planned(
                         change: content_relation(&role_name, old, staged)
                             .unwrap_or_default()
                             .to_string(),
+                        evidence: super::model::NoteEvidence::Other,
                     });
                 }
                 Some(old) => verdict.push_reason(reason(
@@ -656,6 +680,7 @@ pub(crate) fn check_planned(
                             file_name: name.clone(),
                             property: role.name.to_string(),
                             change: "removed".to_string(),
+                            evidence: super::model::NoteEvidence::Other,
                         }),
                         Some(class) => verdict.push_reason(reason(
                             class,
@@ -801,6 +826,72 @@ pub(super) fn compare_descriptor(
         unlisted_as(&label, name, ObjectOp::Changed, verdict);
         return;
     };
+    use crate::metadata_model::external_data_source_children as eds;
+    if [eds::DIMENSION_TABLE_KIND, eds::TABLE_KIND].contains(&kind) {
+        use super::model::NoteEvidence;
+        use crate::metadata_model::brace::parse_row_strict;
+        let transition = parse_row_strict(old).and_then(|before| {
+            let after = parse_row_strict(staged)?;
+            if kind == eds::DIMENSION_TABLE_KIND {
+                Ok(eds::dimension_builtin_regeneration(&before, &after, name)?
+                    .then_some(NoteEvidence::NativeDimensionFieldRegeneration))
+            } else if let Some(fields) = eds::appended_table_fields(&before, &after, name)? {
+                Ok(Some(NoteEvidence::NativeEdsTableFieldAppend { fields }))
+            } else {
+                Ok(eds::removed_table_fields(&before, &after, name)?
+                    .map(|fields| NoteEvidence::NativeEdsTableFieldRemoval { fields }))
+            }
+        });
+        match transition {
+            Ok(Some(evidence)) => {
+                let change = match &evidence {
+                    NoteEvidence::NativeDimensionFieldRegeneration => {
+                        "only the native-generated DimensionTable hidden field identities changed"
+                    }
+                    NoteEvidence::NativeEdsTableFieldAppend { .. } => {
+                        "EDS virtual Table appended Field records; derived Registry/XDTO/EDB service update required"
+                    }
+                    NoteEvidence::NativeEdsTableFieldRemoval { .. } => {
+                        "EDS virtual Table removed trailing Field records; derived Registry/XDTO/EDB service update required"
+                    }
+                    _ => unreachable!("only typed EDS transitions are returned"),
+                };
+                verdict.push_note(Note {
+                    object: label,
+                    file_name: name.to_owned(),
+                    property: String::new(),
+                    change: change.into(),
+                    evidence,
+                });
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                verdict.stats.unreadable += 1;
+                verdict.push_reason(reason(
+                    ReasonClass::Unknown,
+                    RuleId::RowUndecodable,
+                    &label,
+                    name,
+                    "",
+                    &format!(
+                        "invalid EDS descriptor identity or trailing field membership binding: {error:#}"
+                    ),
+                ));
+                descriptor::unresolved(
+                    &ObjectRef {
+                        kind,
+                        name: &label,
+                        file_name: name,
+                        id: name,
+                    },
+                    ObjectOp::Changed,
+                    verdict,
+                );
+                return;
+            }
+        }
+    }
     let old_element = describe.describe_stored(kind, old);
     let new_element = describe.describe_staged(kind, staged);
     match (old_element, new_element) {
@@ -896,6 +987,7 @@ fn same_tree(
                 property: String::new(),
                 change: "the row is in another record format; the descriptor is the same"
                     .to_string(),
+                evidence: super::model::NoteEvidence::Other,
             });
         }
         RowProof::Unavailable => {

@@ -426,12 +426,9 @@ fn required_text_child(
 
 /// Every type the `Type` element declares, in source order.
 ///
-/// A single-type element keeps its qualifier contract exactly: the qualifier
-/// block must match the scalar's kind, and a stray one is refused. A element
-/// declaring several types is only accepted when every member is a reference,
-/// because nothing observed says where a qualifier block would sit relative
-/// to the scalars it belongs to -- both multi-type constants on the stand
-/// name catalog references only.
+/// Each qualifier is owned by its corresponding scalar, including a union.
+/// Stray/duplicated qualifiers and unsupported mixed external TypeIds remain
+/// refusals. Type order is retained exactly as authored.
 fn parse_constant_types(
     element: &XmlElement,
     uris: &ResolvedNamespaces,
@@ -474,80 +471,69 @@ fn parse_constant_types(
             _ => {}
         }
     }
-    if scalars.len() > 1 {
-        if string_qualifiers.is_some() || number_qualifiers.is_some() || date_qualifiers.is_some() {
-            return Err(MetadataDecodeError::InvalidEnvelope(
-                "qualifier in a multi-type Constant Type",
-            ));
-        }
-        return scalars
-            .into_iter()
-            .map(|(tag, value)| match (tag, value.trim()) {
-                ("Type", reference) if !reference.is_empty() && !reference.starts_with("xs:") => {
-                    Ok(ConstantType::Reference {
-                        reference: reference.to_owned(),
-                    })
-                }
-                ("TypeSet", reference) if !reference.is_empty() => {
-                    Ok(ConstantType::ReferenceTypeSet {
-                        reference: reference.to_owned(),
-                    })
-                }
-                _ => Err(MetadataDecodeError::InvalidEnvelope("Constant Type scalar")),
-            })
-            .collect();
+    if scalars.is_empty() {
+        return Err(MetadataDecodeError::Missing("Type scalar"));
     }
-    let (tag, value) = scalars
-        .pop()
-        .ok_or(MetadataDecodeError::Missing("Type scalar"))?;
-    let value = value.trim();
-    let result = match (tag, value) {
-        ("Type", "xs:boolean") => ConstantType::Boolean,
-        ("Type", "xs:string") => {
-            let (length, allowed_length) = string_qualifiers
-                .take()
-                .ok_or(MetadataDecodeError::Missing("StringQualifiers"))?;
-            ConstantType::String {
-                length,
-                allowed_length,
+    let multi = scalars.len() > 1;
+    let mut values = Vec::with_capacity(scalars.len());
+    for (tag, value) in scalars {
+        let value = value.trim();
+        let result = match (tag, value) {
+            ("Type", "xs:boolean") => ConstantType::Boolean,
+            ("Type", "xs:string") => {
+                let (length, allowed_length) = string_qualifiers
+                    .take()
+                    .ok_or(MetadataDecodeError::Missing("StringQualifiers"))?;
+                ConstantType::String {
+                    length,
+                    allowed_length,
+                }
             }
-        }
-        ("Type", "xs:decimal") => {
-            let (digits, fraction_digits, allowed_sign) = number_qualifiers
-                .take()
-                .ok_or(MetadataDecodeError::Missing("NumberQualifiers"))?;
-            ConstantType::Number {
-                digits,
-                fraction_digits,
-                allowed_sign,
+            ("Type", "xs:decimal") => {
+                let (digits, fraction_digits, allowed_sign) = number_qualifiers
+                    .take()
+                    .ok_or(MetadataDecodeError::Missing("NumberQualifiers"))?;
+                ConstantType::Number {
+                    digits,
+                    fraction_digits,
+                    allowed_sign,
+                }
             }
+            ("Type", "xs:dateTime") => ConstantType::DateTime {
+                date_fractions: date_qualifiers
+                    .take()
+                    .ok_or(MetadataDecodeError::Missing("DateQualifiers"))?,
+            },
+            ("Type", reference)
+                if !reference.is_empty() && (!multi || !reference.starts_with("xs:")) =>
+            {
+                ConstantType::Reference {
+                    reference: reference.to_owned(),
+                }
+            }
+            ("TypeSet", reference) if !reference.is_empty() => ConstantType::ReferenceTypeSet {
+                reference: reference.to_owned(),
+            },
+            // Native extension constants may refer to catalog/enum types of the
+            // extended configuration by identity rather than a QName. Preserve
+            // that precise identity; do not infer a reference family or name.
+            ("TypeId", type_id) if !multi => ConstantType::TypeId {
+                type_id: non_nil_type_id(type_id)
+                    .ok_or_else(|| MetadataDecodeError::InvalidUuid(type_id.to_owned()))?,
+            },
+            _ => return Err(MetadataDecodeError::InvalidEnvelope("Constant Type scalar")),
+        };
+        if values.contains(&result) {
+            return Err(MetadataDecodeError::Duplicate("Constant Type scalar"));
         }
-        ("Type", "xs:dateTime") => ConstantType::DateTime {
-            date_fractions: date_qualifiers
-                .take()
-                .ok_or(MetadataDecodeError::Missing("DateQualifiers"))?,
-        },
-        ("Type", reference) if !reference.is_empty() => ConstantType::Reference {
-            reference: reference.to_owned(),
-        },
-        ("TypeSet", reference) if !reference.is_empty() => ConstantType::ReferenceTypeSet {
-            reference: reference.to_owned(),
-        },
-        // Native extension constants may refer to catalog/enum types of the
-        // extended configuration by identity rather than a QName. Preserve
-        // that precise identity; do not infer a reference family or name.
-        ("TypeId", type_id) => ConstantType::TypeId {
-            type_id: non_nil_type_id(type_id)
-                .ok_or_else(|| MetadataDecodeError::InvalidUuid(type_id.to_owned()))?,
-        },
-        _ => return Err(MetadataDecodeError::InvalidEnvelope("Constant Type scalar")),
-    };
+        values.push(result);
+    }
     if string_qualifiers.is_some() || number_qualifiers.is_some() || date_qualifiers.is_some() {
         return Err(MetadataDecodeError::InvalidEnvelope(
             "qualifier does not match Constant Type",
         ));
     }
-    Ok(vec![result])
+    Ok(values)
 }
 
 fn non_nil_type_id(value: &str) -> Option<ObjectUuid> {
@@ -1285,10 +1271,8 @@ fn generated_text_element(
 
 /// Renders the whole `Type` element from the model.
 ///
-/// A multi-type element is written as one scalar per member and nothing else,
-/// which is exactly what the decode side accepts back: a qualifier-bearing
-/// member has no observed placement among several scalars, so it is refused
-/// here rather than placed on a guess.
+/// A union writes all scalar types first, then each declared qualifier in the
+/// same order as the complete typed metadata writer.
 fn render_types(
     source: &XmlElement,
     values: &[ConstantType],
@@ -1300,20 +1284,46 @@ fn render_types(
         [] => Err(invalid_model(path, "Type")),
         [value] => render_type(source, value, prefix, uris),
         _ => {
-            let scalar_attributes = scalar_attributes_of(source, uris);
             let mut children = Vec::with_capacity(values.len());
+            let mut qualifiers = Vec::<(u8, XmlNode)>::new();
+            let mut seen = Vec::new();
             for value in values {
-                let (scalar_tag, scalar_value) = match value {
-                    ConstantType::Reference { reference } => ("Type", reference.as_str()),
-                    ConstantType::ReferenceTypeSet { reference } => ("TypeSet", reference.as_str()),
-                    _ => return Err(invalid_model(path, "Type")),
+                if matches!(value, ConstantType::TypeId { .. }) || seen.contains(&value) {
+                    return Err(invalid_model(path, "Type"));
+                }
+                seen.push(value);
+                let rendered = render_type(source, value, prefix, uris)?;
+                let mut parts = rendered.children().iter();
+                children.push(
+                    parts
+                        .next()
+                        .ok_or_else(|| invalid_model(path, "Type"))?
+                        .clone(),
+                );
+                let rank = match value {
+                    ConstantType::Number { .. } => Some(0),
+                    ConstantType::String { .. } => Some(1),
+                    ConstantType::DateTime { .. } => Some(2),
+                    _ => None,
                 };
-                children.push(XmlNode::Element(XmlElement::with_parts(
-                    core_qname(prefix, scalar_tag)?,
-                    scalar_attributes.clone(),
-                    vec![XmlNode::text(scalar_value)],
-                )));
+                if let Some(rank) = rank {
+                    if qualifiers.iter().any(|(existing, _)| *existing == rank) {
+                        return Err(invalid_model(path, "Type qualifier"));
+                    }
+                    qualifiers.push((
+                        rank,
+                        parts
+                            .next()
+                            .ok_or_else(|| invalid_model(path, "Type qualifier"))?
+                            .clone(),
+                    ));
+                }
+                if parts.next().is_some() {
+                    return Err(invalid_model(path, "Type qualifier"));
+                }
             }
+            qualifiers.sort_by_key(|(rank, _)| *rank);
+            children.extend(qualifiers.into_iter().map(|(_, node)| node));
             Ok(source.with_children(children))
         }
     }
@@ -1838,6 +1848,60 @@ mod tests {
                     .encode(&envelope, &profile("2.20"))
                     .unwrap(),
                 input
+            );
+        }
+    }
+
+    #[test]
+    fn primitive_and_reference_union_roundtrips_with_native_qualifier_order() {
+        let values = vec![
+            ConstantType::Reference {
+                reference: "cfg:EnumRef.Status".into(),
+            },
+            ConstantType::Boolean,
+            ConstantType::String {
+                length: 12,
+                allowed_length: "Variable".into(),
+            },
+            ConstantType::Number {
+                digits: 8,
+                fraction_digits: 2,
+                allowed_sign: "Any".into(),
+            },
+            ConstantType::DateTime {
+                date_fractions: "DateTime".into(),
+            },
+        ];
+        for version in ["2.20", "2.21"] {
+            let original = decode(&boolean_fixture(version, false), version);
+            let model = replace_fields(
+                original,
+                &[("Type", constant_types_value(&values).unwrap())],
+                None,
+            );
+            let output = bundled_metadata_registry()
+                .encode(&model, &profile(version))
+                .unwrap();
+            let decoded = decode(&output, version);
+            assert_eq!(
+                constant_types_from_value(field(decoded.root(), "Type"), &ObjectPath::root())
+                    .unwrap(),
+                values
+            );
+            let text = std::str::from_utf8(&output).unwrap();
+            let number = text.find("<v8:NumberQualifiers>").unwrap();
+            let string = text.find("<v8:StringQualifiers>").unwrap();
+            let date = text.find("<v8:DateQualifiers>").unwrap();
+            assert!(
+                text.find("<v8:Type>xs:dateTime</v8:Type>").unwrap() < number
+                    && number < string
+                    && string < date
+            );
+            assert_eq!(
+                bundled_metadata_registry()
+                    .encode(&decoded, &profile(version))
+                    .unwrap(),
+                output
             );
         }
     }

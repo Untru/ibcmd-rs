@@ -40,8 +40,15 @@ pub struct Part {
 pub struct Entry {
     pub name: String,
     pub id: String,
+    /// Empty when native XML omits configVersion for an unversioned row.
     pub config_version: String,
     pub children: Vec<Part>,
+}
+
+/// A missing native version (or an older export's spelling of the nil UUID)
+/// cannot prove that an object or body was unchanged.
+pub fn has_stored_version(value: &str) -> bool {
+    !(value.is_empty() || value.len() == 40 && value.bytes().all(|byte| byte == b'0'))
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -204,7 +211,7 @@ impl ConfigDumpInfo {
                     let entry = Entry {
                         name: required(&mut attrs, "name")?,
                         id: required(&mut attrs, "id")?,
-                        config_version: required(&mut attrs, "configVersion")?,
+                        config_version: attrs.remove("configVersion").unwrap_or_default(),
                         children: Vec::new(),
                     };
                     if !ids.insert(entry.id.clone()) {
@@ -269,13 +276,17 @@ impl ConfigDumpInfo {
             escape(&entry.name, &mut xml)?;
             xml.push_str("\" id=\"");
             escape(&entry.id, &mut xml)?;
-            xml.push_str("\" configVersion=\"");
-            escape(&entry.config_version, &mut xml)?;
+            xml.push('"');
+            if !entry.config_version.is_empty() {
+                xml.push_str(" configVersion=\"");
+                escape(&entry.config_version, &mut xml)?;
+                xml.push('"');
+            }
             if entry.children.is_empty() {
-                xml.push_str("\"/>\r\n");
+                xml.push_str("/>\r\n");
                 continue;
             }
-            xml.push_str("\">\r\n");
+            xml.push_str(">\r\n");
             for part in &entry.children {
                 xml.push_str("\t\t\t<Metadata name=\"");
                 escape(&part.name, &mut xml)?;

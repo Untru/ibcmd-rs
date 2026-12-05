@@ -45,6 +45,9 @@ fn assert_that(sql: &mut String, failing: &str, code: u32, message: &str) {
 /// length only for the types that have one, precision and scale only for the types that have them).
 fn column_signature(column: &Column) -> String {
     let (type_name, max_length, precision, scale) = match &column.sql_type {
+        SqlType::Boolean => ("binary", 1, 0, 0),
+        SqlType::Reference => ("binary", 16, 0, 0),
+        SqlType::TableKey => ("binary", 4, 0, 0),
         SqlType::Binary(n) => ("binary", i64::from(*n), 0, 0),
         SqlType::VarBinary(n) => ("varbinary", i64::from(*n), 0, 0),
         SqlType::VarBinaryMax => ("varbinary", -1, 0, 0),
@@ -61,6 +64,36 @@ fn column_signature(column: &Column) -> String {
         "{}|{type_name}|{max_length}|{precision}|{scale}|{}",
         column.name,
         u8::from(column.nullable)
+    )
+}
+
+/// A retained source may have a different physical creation order but must
+/// have exactly the model's columns, including the fields that will be lost
+/// during this rebuild. Checking only the new generation cannot prove that.
+pub(super) fn source_columns_drift_condition(table: &str, columns: &[Column]) -> String {
+    let mut columns = columns.iter().collect::<Vec<_>>();
+    columns.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let expected = columns
+        .into_iter()
+        .map(|column| {
+            format!(
+                "{}|{}|0",
+                column_signature(column),
+                u8::from(column.identity)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    format!(
+        "ISNULL((SELECT STRING_AGG(CONVERT(nvarchar(max), CONCAT(c.name, N'|', t.name, N'|', \
+         CASE WHEN t.name IN (N'binary', N'varbinary', N'nvarchar', N'nchar') THEN c.max_length ELSE 0 END, N'|', \
+         CASE WHEN t.name = N'numeric' THEN c.precision ELSE 0 END, N'|', \
+         CASE WHEN t.name IN (N'numeric', N'datetime2') THEN c.scale ELSE 0 END, N'|', c.is_nullable, N'|', c.is_identity, N'|', c.is_computed)), N';') \
+         WITHIN GROUP (ORDER BY c.name COLLATE Latin1_General_100_BIN2) \
+         FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id \
+         WHERE c.object_id = OBJECT_ID(N'dbo.{}')), N'') COLLATE Latin1_General_100_BIN2 <> N'{}'",
+        quote(table),
+        quote(&expected)
     )
 }
 
@@ -142,6 +175,51 @@ fn assert_structure(sql: &mut String, table: &PhysicalTable, suffix: &str) {
     );
 }
 
+/// Lock and attest one typed companion without issuing DDL or modifying
+/// its records. Use the same structure verifier as rebuilt relations.
+pub(crate) fn read_only_relation_guard(table: &PhysicalTable) -> String {
+    let mut sql = String::new();
+    let name = &table.name;
+    assert_that(
+        &mut sql,
+        &format!(
+            "OBJECT_ID(N'dbo.{name}', N'U') IS NULL OR OBJECT_ID(N'dbo.{name}NG', N'U') IS NOT NULL"
+        ),
+        code::TABLE_STATE,
+        "retained companion is missing or has an unfinished generation",
+    );
+    // A separate batch scope avoids emitting result sets or declaring the
+    // same variable twice when several companions are witnessed.
+    writeln!(
+        sql,
+        "EXEC sp_executesql N'DECLARE @touch int; SELECT TOP (1) @touch = 1 FROM dbo.[{}] WITH(TABLOCKX,HOLDLOCK);';",
+        quote(&name.replace(']', "]]"))
+    ).unwrap();
+    assert_structure(&mut sql, table, "");
+    // The companion remains in service, so prove more than the new-table
+    // postimage shape: a filtered, disabled, included or descending index
+    // and an unexpected computed/identity column are not the native model.
+    assert_that(
+        &mut sql,
+        &source_columns_drift_condition(name, &table.columns),
+        code::SCHEMA_DRIFTED,
+        "retained companion has unexpected source column attributes",
+    );
+    assert_that(
+        &mut sql,
+        &format!(
+            "EXISTS (SELECT 1 FROM sys.indexes i WHERE i.object_id=OBJECT_ID(N'dbo.{}') \
+             AND i.index_id>0 AND (i.type NOT IN (1,2) OR i.is_disabled=1 OR i.has_filter=1 OR i.is_hypothetical=1 \
+             OR EXISTS (SELECT 1 FROM sys.index_columns ic WHERE ic.object_id=i.object_id AND ic.index_id=i.index_id \
+             AND (ic.is_descending_key=1 OR ic.is_included_column=1))))",
+            quote(name)
+        ),
+        code::STRUCTURE,
+        "retained companion has unsupported physical index attributes",
+    );
+    sql
+}
+
 /// T-SQL that assigns to `@ext_<which>` the fingerprint of everything the extensions keep (S1-I,
 /// `restructure::extensions::fingerprint` in T-SQL): the `SchemaStorage` rows but the main one, the
 /// `Params` rows `DBNames*-Ext-*`, count and checksum of `_ExtensionsInfo`, `_ExtensionsRestruct` and
@@ -201,6 +279,14 @@ impl Plan {
         .unwrap();
         sql.push_str(&extension_state_sql("before"));
         writeln!(sql, "-- restructure: guards").unwrap();
+        if let Some(condition) = self.occupied_field_condition() {
+            assert_that(
+                &mut sql,
+                &condition,
+                code::SCHEMA_DRIFTED,
+                "a proposed vacant field number exists or a retiring field number has an unrelated physical owner",
+            );
+        }
         assert_that(
             &mut sql,
             &format!(
@@ -251,6 +337,23 @@ impl Plan {
                 code::TABLE_STATE,
                 &format!("the table {name} is missing or {name}NG is left over"),
             );
+        }
+        for table in self.retirement_source_tables() {
+            assert_that(
+                &mut sql,
+                &source_columns_drift_condition(&table.table.name, &table.old_columns),
+                code::SCHEMA_DRIFTED,
+                &format!(
+                    "source columns of retiring owner {} differ from the model",
+                    table.table.name
+                ),
+            );
+        }
+        for relation in self.read_only_relations() {
+            sql.push_str(&read_only_relation_guard(relation));
+        }
+        for relation in self.register_source_relations() {
+            sql.push_str(&read_only_relation_guard(&relation));
         }
 
         writeln!(sql, "-- restructure: the new generation").unwrap();
@@ -396,5 +499,41 @@ impl Plan {
             "the restructure changed what the extensions keep",
         );
         Ok(sql)
+    }
+}
+
+#[cfg(test)]
+mod companion_guard_tests {
+    use super::*;
+
+    #[test]
+    fn companion_guard_attests_identity_and_active_complete_ascending_indexes() {
+        let table = PhysicalTable {
+            name: "_Synthetic1".into(),
+            columns: vec![Column {
+                name: "_IDRRef".into(),
+                sql_type: SqlType::Reference,
+                nullable: false,
+                identity: false,
+            }],
+            inline_pk: Some("_IDRRef".into()),
+            indexes: Vec::new(),
+            implicit_prefix: 0,
+        };
+        let sql = read_only_relation_guard(&table);
+        for required in [
+            "TABLOCKX,HOLDLOCK",
+            "c.is_identity",
+            "c.is_computed",
+            "i.is_disabled",
+            "i.has_filter",
+            "i.is_hypothetical",
+            "ic.is_descending_key",
+            "ic.is_included_column",
+            "_IDRRef|binary|16|0|0|0|0|0",
+        ] {
+            assert!(sql.contains(required), "missing guard for {required}");
+        }
+        assert!(!sql.contains("CREATE TABLE") && !sql.contains("DROP TABLE"));
     }
 }

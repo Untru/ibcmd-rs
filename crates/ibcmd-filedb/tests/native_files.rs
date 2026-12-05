@@ -60,6 +60,7 @@ fn native_files_read_and_every_index_matches_its_records() {
         ("empty", "en_US_POSIX"),
         ("tiny", "en_US_POSIX"),
         ("ru-empty", "ru_RU"),
+        ("en-empty", "en_US"),
     ] {
         let dir = unpack(name);
         let mut db = FileDb::open(&dir.0).unwrap();
@@ -81,6 +82,40 @@ fn native_files_read_and_every_index_matches_its_records() {
         assert!(names.contains(&service), "{service} in {names:?}");
     }
     assert!(rows.iter().all(|r| r.data_size == r.binary.len() as u64));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn english_file_keeps_its_physical_locale_and_exact_ascii_keys_after_write() {
+    let dir = unpack("en-empty");
+    let original = fs::read(dir.0.join("1Cv8.1CD")).unwrap();
+    let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._/{}";
+    let rows = chars
+        .chars()
+        .enumerate()
+        .map(|(number, ch)| row(&format!("{number:03}{ch}"), 0, vec![number as u8]))
+        .collect::<Vec<_>>();
+    replace_config_table(&dir.0, "CONFIGSAVE", &rows).unwrap();
+    let mut db = FileDb::open(&dir.0).unwrap();
+    assert_eq!(db.locale(), "en_US");
+    assert_eq!(db.config_rows("CONFIGSAVE").unwrap(), rows);
+    assert_eq!(db.verify_index("CONFIGSAVE").unwrap(), rows.len());
+    assert_eq!(fs::read(backup_file(&dir.0)).unwrap(), original);
+    let mut expected = rows
+        .iter()
+        .map(|row| {
+            ibcmd_filedb::index::config_key(Collation::English, &row.file_name, row.part_no)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    expected.sort();
+    let actual = db
+        .index_entries("CONFIGSAVE")
+        .unwrap()
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
 }
 
 #[cfg(any(unix, windows))]
@@ -113,6 +148,196 @@ fn a_table_written_back_reads_the_same_and_keeps_a_backup() {
     // Written again over the first write: the space is reused, not grown.
     let again = replace_config_table(&dir.0, "CONFIGSAVE", &config).unwrap();
     assert_eq!(again.pages_after, report.pages_after);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn batch_publication_changes_selected_tables_and_keeps_one_original_generation() {
+    let dir = unpack("tiny");
+    let data = dir.0.join("1Cv8.1CD");
+    let mut db = FileDb::open(&dir.0).unwrap();
+    let mut config = db.config_rows("CONFIG").unwrap();
+    let mut params = db.config_rows("PARAMS").unwrap();
+    let untouched: Vec<_> = ["FILES", "CONFIGCAS", "CONFIGCASSAVE"]
+        .into_iter()
+        .map(|table| (table, db.config_rows(table).unwrap()))
+        .collect();
+    drop(db);
+    replace_config_table(&dir.0, "CONFIGSAVE", &config).unwrap();
+    let before = fs::read(&data).unwrap();
+    config[0].binary.push(17);
+    config[0].data_size = config[0].binary.len() as u64;
+    params.push(row("batch-publication", 0, vec![11; 9000]));
+    let reports = open_for_write(&dir.0)
+        .unwrap()
+        .replace_tables(&[
+            ("CONFIG", config.as_slice()),
+            ("CONFIGSAVE", &[]),
+            ("PARAMS", params.as_slice()),
+        ])
+        .unwrap();
+    assert_eq!(
+        reports.iter().map(|r| r.table.as_str()).collect::<Vec<_>>(),
+        ["CONFIG", "CONFIGSAVE", "PARAMS"]
+    );
+    assert!(reports.iter().all(|r| r.backup == backup_file(&dir.0)));
+    assert!(
+        reports
+            .iter()
+            .all(|r| r.pages_before == reports[0].pages_before
+                && r.pages_after == reports[0].pages_after)
+    );
+    assert_eq!(fs::read(backup_file(&dir.0)).unwrap(), before);
+    let mut db = FileDb::open(&dir.0).unwrap();
+    assert_eq!(db.config_rows("CONFIG").unwrap(), config);
+    assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert_eq!(db.config_rows("PARAMS").unwrap(), params);
+    for (table, rows) in untouched {
+        assert_eq!(db.config_rows(table).unwrap(), rows, "{table}");
+    }
+    for table in CONFIG_TABLES {
+        db.verify_index(table).unwrap();
+    }
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn batch_later_target_failure_preserves_the_database_and_previous_backup() {
+    for bad_rows in [
+        vec![row("duplicate", 0, vec![1]), row("DUPLICATE", 0, vec![2])],
+        vec![row("имя по-русски", 0, vec![3])],
+    ] {
+        let dir = unpack("tiny");
+        let data = dir.0.join("1Cv8.1CD");
+        replace_config_table(&dir.0, "CONFIGSAVE", &[row("old-stage", 0, vec![1])]).unwrap();
+        let before = fs::read(&data).unwrap();
+        let backup_before = fs::read(backup_file(&dir.0)).unwrap();
+        let changed = [row("first-target", 0, vec![23; 20_000])];
+        let error = open_for_write(&dir.0)
+            .unwrap()
+            .replace_tables(&[("CONFIG", &changed), ("CONFIGSAVE", &bad_rows)])
+            .unwrap_err();
+        assert!(matches!(error, Error::Refused(_)), "{error}");
+        assert_eq!(fs::read(&data).unwrap(), before);
+        assert_eq!(fs::read(backup_file(&dir.0)).unwrap(), backup_before);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn batch_final_guard_refusal_keeps_both_published_generations() {
+    let dir = unpack("tiny");
+    let data = dir.0.join("1Cv8.1CD");
+    replace_config_table(&dir.0, "CONFIGSAVE", &[row("old-stage", 0, vec![1])]).unwrap();
+    let before = fs::read(&data).unwrap();
+    let backup_before = fs::read(backup_file(&dir.0)).unwrap();
+    let changed = [row("first-target", 0, vec![29; 20_000])];
+    let mut calls = 0;
+    let error = open_for_write(&dir.0)
+        .unwrap()
+        .replace_tables_guarded(&[("CONFIG", &changed), ("CONFIGSAVE", &[])], |metadata| {
+            assert_eq!(metadata.len(), before.len() as u64);
+            calls += 1;
+            if calls == 2 {
+                return Err(Error::Refused("test final batch check".into()));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(&error, Error::Refused(message) if message == "test final batch check"));
+    assert_eq!(calls, 2);
+    assert_eq!(fs::read(&data).unwrap(), before);
+    assert_eq!(fs::read(backup_file(&dir.0)).unwrap(), backup_before);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn batch_invalid_target_sets_create_no_work_or_backup() {
+    let rows = [row("valid-key", 0, vec![31])];
+    for targets in [
+        vec![],
+        vec![
+            ("CONFIGSAVE", rows.as_slice()),
+            ("CONFIGSAVE", rows.as_slice()),
+        ],
+        vec![
+            ("CONFIG", rows.as_slice()),
+            ("SCHEMASTORAGE", rows.as_slice()),
+        ],
+        vec![("CONFIG", rows.as_slice()), ("configsave", rows.as_slice())],
+    ] {
+        let dir = unpack("tiny");
+        let before = fs::read(dir.0.join("1Cv8.1CD")).unwrap();
+        let error = open_for_write(&dir.0)
+            .unwrap()
+            .replace_tables(&targets)
+            .unwrap_err();
+        assert!(matches!(error, Error::Refused(_)), "{error}");
+        assert_eq!(fs::read(dir.0.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn batch_growing_all_tables_and_shrinking_two_preserves_every_index() {
+    let dir = unpack("tiny");
+    let data = dir.0.join("1Cv8.1CD");
+    let before = fs::read(&data).unwrap();
+    let tables: Vec<_> = CONFIG_TABLES
+        .iter()
+        .enumerate()
+        .map(|(table_index, table)| {
+            let rows: Vec<_> = (0..1200)
+                .map(|n| {
+                    row(
+                        &format!("batch-{table_index}-{n:04}"),
+                        0,
+                        vec![(n % 251) as u8; 300 + n % 11],
+                    )
+                })
+                .collect();
+            (*table, rows)
+        })
+        .collect();
+    let targets: Vec<_> = tables
+        .iter()
+        .map(|(table, rows)| (*table, rows.as_slice()))
+        .collect();
+    let reports = open_for_write(&dir.0)
+        .unwrap()
+        .replace_tables(&targets)
+        .unwrap();
+    assert_eq!(reports.len(), CONFIG_TABLES.len());
+    assert!(reports[0].pages_after > reports[0].pages_before);
+    assert_eq!(fs::read(backup_file(&dir.0)).unwrap(), before);
+    let mut db = FileDb::open(&dir.0).unwrap();
+    for (table, rows) in &tables {
+        assert_eq!(db.config_rows(table).unwrap(), *rows, "{table}");
+        assert_eq!(db.verify_index(table).unwrap(), rows.len(), "{table}");
+    }
+    drop(db);
+    let before_shrink = fs::read(&data).unwrap();
+    let small = &tables[0].1[..3];
+    let shrunk = open_for_write(&dir.0)
+        .unwrap()
+        .replace_tables(&[("CONFIG", small), ("CONFIGSAVE", &[])])
+        .unwrap();
+    assert_eq!(shrunk[0].pages_after, reports[0].pages_after);
+    assert_eq!(fs::read(backup_file(&dir.0)).unwrap(), before_shrink);
+    let mut db = FileDb::open(&dir.0).unwrap();
+    for (table, rows) in &tables {
+        let expected = match *table {
+            "CONFIG" => small,
+            "CONFIGSAVE" => &[],
+            _ => rows.as_slice(),
+        };
+        assert_eq!(db.config_rows(table).unwrap(), expected, "{table}");
+        assert_eq!(db.verify_index(table).unwrap(), expected.len(), "{table}");
+    }
 }
 
 #[cfg(any(unix, windows))]

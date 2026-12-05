@@ -27,8 +27,7 @@ use super::{
     parse_exchange_plan_content_extension, parse_form_body_blob, parse_home_page_work_area_blob,
     parse_metadata_type_pattern, parse_non_zero_uuid, parse_role_rights_blob, parse_uuid_field,
     sanitize_source_path_segment, scan_1c_braced_value, skip_ascii_ws_at, split_1c_braced_fields,
-    standard_picture_name, try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy,
-    unpack_module_blob_text, xml_bool,
+    standard_picture_name, unpack_module_blob_text, xml_bool,
 };
 #[cfg(test)]
 use super::{MxlDiagnostic, MxlDiagnosticStage};
@@ -816,6 +815,8 @@ pub(super) enum WrittenSourceAsset {
     NativeOmission,
     Emitted {
         primary_path: PathBuf,
+        /// Other physical source files emitted from this same storage row.
+        additional_paths: Vec<PathBuf>,
         diagnostics: Vec<FormSourceAssetDiagnostic>,
     },
     OpaqueNotEmitted {
@@ -2398,6 +2399,7 @@ fn write_source_asset_inner(
 ) -> Result<WrittenSourceAsset> {
     let output_dir = context.output_dir;
     let mut diagnostics = Vec::new();
+    let mut additional_paths = Vec::new();
     let mut opaque_not_emitted = false;
     match &asset.kind {
         SourceAssetKind::ExtPicture => {
@@ -2775,7 +2777,8 @@ fn write_source_asset_inner(
                     .with_context(|| format!("failed to create {}", parent.display()))?;
             }
 
-            let help_dir = output_dir.join(asset.primary_path.with_extension(""));
+            let help_relative = asset.primary_path.with_extension("");
+            let help_dir = output_dir.join(&help_relative);
             context
                 .output
                 .create_dir_all(&help_dir)
@@ -2798,6 +2801,7 @@ fn write_source_asset_inner(
                         ),
                     )
                     .with_context(|| format!("failed to write {}", page_path.display()))?;
+                additional_paths.push(help_relative.join(&page.file_name));
             }
             if !help.files.is_empty() {
                 let files_dir = help_dir.join("_files");
@@ -2811,6 +2815,7 @@ fn write_source_asset_inner(
                         .output
                         .write(&file_path, &file.content)
                         .with_context(|| format!("failed to write {}", file_path.display()))?;
+                    additional_paths.push(help_relative.join("_files").join(&file.file_name));
                 }
             }
             context.output.write_xml(
@@ -3452,6 +3457,7 @@ fn write_source_asset_inner(
                 context.object_refs,
                 context.moxel_generated_types,
                 context.chart_series_names,
+                context.moxel_source_policy,
                 &asset.primary_path,
             )?;
             let xml = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
@@ -3482,6 +3488,7 @@ fn write_source_asset_inner(
     } else {
         Ok(WrittenSourceAsset::Emitted {
             primary_path: asset.primary_path.clone(),
+            additional_paths,
             diagnostics,
         })
     }
@@ -3527,13 +3534,15 @@ fn extract_moxel_source_asset_xml(
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     chart_series_names: MoxelChartSeriesAutomaticName,
+    source_policy: ibcmd_core::source_policy::SourceOperationPolicy,
     source_path: &Path,
 ) -> Result<String> {
-    try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
+    super::moxel_entry::try_extract_moxel_spreadsheet_xml_with_source_policy(
         bytes,
         object_refs,
         generated_types,
         chart_series_names,
+        source_policy,
     )
     .with_context(|| {
         format!(
@@ -3554,6 +3563,7 @@ mod mxl_source_asset_tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             MoxelChartSeriesAutomaticName::Stored,
+            ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
             Path::new("Templates/Example/Ext/Template.xml"),
         )
         .unwrap_err();

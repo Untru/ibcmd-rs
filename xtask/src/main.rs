@@ -318,6 +318,12 @@ fn ci_steps(root: &Path) -> Vec<Step> {
         let path = format!("tests/scripts/{script}.py");
         steps.push(Step::new(format!("python {script}"), python, &[path.as_str()]).needs_program());
     }
+    for script in [
+        "tools/test-native-retained-registry-sql.py",
+        "tools/test-own-retained-registry-sql.py",
+    ] {
+        steps.push(Step::new(format!("python {script}"), python, &["-B", script]).needs_program());
+    }
     #[cfg(windows)]
     steps.push(
         Step::new(
@@ -1346,6 +1352,14 @@ targeted = { path = "crates/targeted" }
                 );
             }
         }
+        for script in [
+            "tools/test-native-retained-registry-sql.py",
+            "tools/test-own-retained-registry-sql.py",
+        ] {
+            let name = format!("python {script}");
+            let step = steps.iter().find(|step| step.name == name).unwrap();
+            assert_eq!(step.args, ["-B", script]);
+        }
         #[cfg(windows)]
         {
             let trace = steps
@@ -1440,6 +1454,9 @@ targeted = { path = "crates/targeted" }
                 .iter()
                 .any(|step| step.name == "OpenSpec build-offline-converter")
         );
+        assert!(steps.iter().any(|step| {
+            step.name == "OpenSpec replace-native-configuration-operations"
+        }));
         assert!(
             steps
                 .iter()

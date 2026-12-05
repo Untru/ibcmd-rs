@@ -77,6 +77,28 @@ pub fn compile_chart_metadata(
     compile_business_object(validated, graph, object_uuid, axes, &profile.inner)
 }
 
+/// Compiles with an explicit source resource policy; native admission is unchanged.
+pub fn compile_chart_metadata_with_policy(
+    validated: &ValidatedConfiguration<'_>,
+    graph: &BootstrapGraph,
+    object_uuid: ObjectUuid,
+    axes: &CompileAxes,
+    profile: &ChartMetadataProfile,
+    policy: ibcmd_core::source_policy::SourceOperationPolicy,
+    check: &mut dyn FnMut() -> std::result::Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> Result<StoragePatchEntry, ChartBuildError> {
+    check()?;
+    super::business_object::compile_business_object_with_policy(
+        validated,
+        graph,
+        object_uuid,
+        axes,
+        &profile.inner,
+        policy,
+        check,
+    )
+}
+
 /// Strictly decodes an evidenced chart primary row into inventory IR.
 pub fn decode_chart_blob(
     blob: &[u8],

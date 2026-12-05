@@ -30,6 +30,4 @@ pub mod root {
         ConfigurationLocalizedString, ConfigurationRunMode, ConfigurationScriptVariant,
         SpecialEntryBuildError, compile_configuration_body, compile_root,
     };
-    // The class-id to family-kind table the export and load adapters read.
-    pub(crate) use ibcmd_compiler::compiler::root::configuration_family_kind;
 }

@@ -226,6 +226,12 @@ fn native_profiles_and_live_activation_come_from_the_same_declarations() {
     assert!(parse("8.3.27.2214").unwrap().live_activation());
     assert!(!parse("8.3.27.1989").unwrap().live_activation());
     assert!(!parse("8.5.1.1150").unwrap().live_activation());
+    let initial_85 = parse("8.5.1.1529").unwrap();
+    assert_eq!(
+        initial_85.native_profile().unwrap().id(),
+        "platform-8.5.1.1529"
+    );
+    assert!(!initial_85.live_activation());
     // A release stands for several builds: never enough to activate.
     assert!(!parse("8.3.27").unwrap().live_activation());
     assert_eq!(parse("8.3.27").unwrap().native_profile(), None);

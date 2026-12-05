@@ -8,8 +8,11 @@ use anyhow::{Result, anyhow, ensure};
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::names::own_header;
 use ibcmd_compiler::compiler::bodies::template::{TemplateKind, decode_compatible_template};
-use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+use ibcmd_compiler_families::compiler::families::assets::{
+    SourceAssetRegistry, SourceAssetRole, validate_help_plaintext,
+};
 use ibcmd_compiler_families::compiler::families::native::{NativeValue, parse_optional_bom};
+use ibcmd_restructure::service_cache::{CATALOG_KIND, DOCUMENT_KIND};
 
 /// Independent decoding bounds: a small compressed row must not inflate without limit.
 pub(super) const MAX_PLAIN_ROW: usize = 8 * 1024 * 1024;
@@ -68,6 +71,7 @@ pub(super) enum BodyRole {
     Form,
     Template(TemplateKind),
     UnchangedHelp,
+    OwnerHelp,
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +270,9 @@ impl Owners {
             SourceAssetRole::Module if kind == "CommonModule" => Some(BodyRole::CommonModule),
             SourceAssetRole::ObjectModule | SourceAssetRole::ManagerModule => {
                 Some(BodyRole::Module)
+            }
+            SourceAssetRole::Help if matches!(kind, CATALOG_KIND | DOCUMENT_KIND) => {
+                Some(BodyRole::OwnerHelp)
             }
             _ => None,
         }
@@ -535,6 +542,7 @@ pub(super) fn validate_body(role: BodyRole, blob: &[u8]) -> Result<()> {
             decode_compatible_template(kind, blob)?;
         }
         BodyRole::UnchangedHelp => {}
+        BodyRole::OwnerHelp => validate_help_plaintext(&plain)?,
     }
     Ok(())
 }
@@ -559,6 +567,10 @@ pub(super) fn validate_retained_alias(
             let role = owners
                 .role(owner, suffix)
                 .ok_or_else(|| anyhow!("unmeasured retained body role"))?;
+            ensure!(
+                role != BodyRole::OwnerHelp,
+                "retained owner Help generation needs an independently measured continuation"
+            );
             if role == BodyRole::UnchangedHelp {
                 ensure!(
                     inflate(baseline)? == inflate(alias)?,

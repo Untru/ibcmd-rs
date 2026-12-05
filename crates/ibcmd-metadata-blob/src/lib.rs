@@ -27,7 +27,10 @@
 //! and their literals stay in the guard's baseline. A file added here is in
 //! the slice at once and fails the guard until its record is reviewed.
 
+mod configuration_default_roles;
 mod interface_assets;
+mod predefined_names;
+pub use predefined_names::DescriptorPredefinedNames;
 pub mod role_rights_writer;
 pub mod xml;
 
@@ -347,6 +350,12 @@ pub trait OriginalSourceTree: std::fmt::Debug + Send + Sync {
     /// Fails when a file read so far, or the tree's census, changed since
     /// the tree was opened.
     fn require_unchanged(&self) -> Result<()>;
+    /// Stored form/primitive layout, when this immutable source was decoded
+    /// from a known native configuration record. Ordinary XML censuses do
+    /// not have such a stored fact.
+    fn bound_form_layout(&self) -> Option<ibcmd_form_body::FormLayout> {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -374,6 +383,9 @@ pub struct MetadataSourceContext {
     /// name, memoised hit and miss alike: a report names the same catalog
     /// from many fields and a tree has many reports.
     generated_type_ids: Arc<Mutex<BTreeMap<String, Option<String>>>>,
+    /// Descriptor predefined names keyed by sidecar path, scoped to this
+    /// operation's captured source rather than the lifetime of a process.
+    descriptor_predefined_names: Arc<Mutex<predefined_names::DescriptorPredefinedNameMemo>>,
     /// `StyleItems/*.xml`: uuid -> name, read once.
     style_items: Arc<std::sync::OnceLock<BTreeMap<String, String>>>,
     /// The uuid each readable name of a help page resolves to, or why it does
@@ -415,6 +427,7 @@ impl MetadataSourceContext {
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
             generated_type_ids: Arc::new(Mutex::new(BTreeMap::new())),
+            descriptor_predefined_names: Arc::new(Mutex::new(HashMap::new())),
             style_items: Arc::new(std::sync::OnceLock::new()),
             help_references: Arc::new(Mutex::new(BTreeMap::new())),
             configuration_uuid: Arc::new(std::sync::OnceLock::new()),
@@ -464,6 +477,32 @@ impl MetadataSourceContext {
             source.require_unchanged()?;
         }
         Ok(())
+    }
+
+    /// A layout bound to the captured source, never to its host path.
+    pub fn bound_form_layout(&self) -> Option<ibcmd_form_body::FormLayout> {
+        self.original_source
+            .as_ref()
+            .and_then(|source| source.bound_form_layout())
+    }
+
+    /// The named items of an owner's predefined sidecar, when that sidecar
+    /// is available in this operation's source. Clones share the memo, never
+    /// another operation even if its source paths are identical.
+    pub fn descriptor_predefined_names(
+        &self,
+        path: &Path,
+    ) -> Result<Arc<DescriptorPredefinedNames>> {
+        let mut memo = self
+            .descriptor_predefined_names
+            .lock()
+            .map_err(|_| anyhow!("descriptor predefined name memo poisoned"))?;
+        memo.entry(path.to_owned())
+            .or_insert_with(|| {
+                predefined_names::read_names(path, self).map_err(|error| format!("{error:#}"))
+            })
+            .clone()
+            .map_err(|message| anyhow!("{message}"))
     }
 
     /// The bytes of a source file: shared from memory when preloaded, else
@@ -1384,7 +1423,9 @@ pub fn pack_simple_metadata_blob_from_xml_with_source(
             let command_group = parse_command_group_xml_properties(xml, source)?;
             patch_command_group_metadata_text(text, &command_group)?
         }
-        "Configuration" => patch_configuration_source_metadata(text, &properties, xml)?,
+        ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout::KIND => {
+            patch_configuration_source_metadata(text, &properties, xml, source)?
+        }
         _ => patch_simple_metadata_header_text(text, &properties)?,
     };
     let plain = patched.into_bytes();
@@ -1449,12 +1490,41 @@ pub fn pack_style_body_blob_from_xml(
     pack_style_body_blob_from_xml_with_base(&[], xml, source)
 }
 
+#[cfg(test)]
+mod style_body_profile_tests {
+    use super::*;
+
+    #[test]
+    fn source_dialect_selects_style_layout_even_without_brand_colour() -> Result<()> {
+        let xml = |dialect| {
+            format!(
+                r##"<Style version="{dialect}"><Item name="FormBackColor"><Color>#112233</Color></Item></Style>"##
+            )
+        };
+        for (dialect, expected, layout85) in [
+            ("2.20", "{1,1,{{-1},0,{3,0,{3351057}}}}", false),
+            ("2.21", "{2,1,{{-1},0,{4,0,{3351057},0}},{0}}", true),
+        ] {
+            let packed = pack_style_body_blob_from_xml(xml(dialect).as_bytes(), None)?;
+            let plain = inflate_raw(&packed.blob)?;
+            let text = String::from_utf8(plain.clone())?.replace(['\r', '\n'], "");
+            assert_eq!(text.trim_start_matches('\u{feff}'), expected);
+            ibcmd_compiler_families::compiler::bodies::style::validate_plaintext(
+                &plain,
+                layout85,
+                &|_| None,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 pub fn pack_style_body_blob_from_xml_with_base(
     base_blob: &[u8],
     xml: &[u8],
     source: Option<&MetadataSourceContext>,
 ) -> Result<PackedStyleBodyBlob> {
-    let items = parse_style_body_xml_items(xml)?;
+    let (dialect, items) = parse_style_body_xml_items(xml)?;
     let brands = items
         .iter()
         .filter(|item| item.name == "FirstBrand")
@@ -1463,6 +1533,21 @@ pub fn pack_style_body_blob_from_xml_with_base(
         anyhow::bail!("Style body has more than one FirstBrand colour");
     }
     let brand = brands.first().copied();
+    // The row revision follows the exported source dialect, not whether
+    // the optional FirstBrand value happens to be present. Native 8.5
+    // writes revision 2 and an explicit empty brand trailer even when the
+    // configuration's compatibility mode is 8.3.
+    let layout_8_5 = match dialect.as_deref() {
+        Some(ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_83) => {
+            if brand.is_some() {
+                anyhow::bail!("FirstBrand is not a 2.20 Style body value");
+            }
+            false
+        }
+        Some(ibcmd_schema::metadata_storage_facts::StyleBodyLayout::XML_DIALECT_85) => true,
+        None => brand.is_some(),
+        Some(other) => anyhow::bail!("unsupported Style body XML dialect {other}"),
+    };
     if !base_blob.is_empty() {
         let formatted_by_key = items
             .iter()
@@ -1528,16 +1613,16 @@ pub fn pack_style_body_blob_from_xml_with_base(
     // shapes). Laid out as the platform stores it: the BOM, every nested
     // record on its own line, a list that ends with one closed on its own line.
     let mut entries = vec![
-        StyleNode::token(if brand.is_some() { "2" } else { "1" }),
+        StyleNode::token(if layout_8_5 { "2" } else { "1" }),
         StyleNode::token((items.len() - usize::from(brand.is_some())).to_string()),
     ];
     for item in &items {
         if item.name == "FirstBrand" {
             continue;
         }
-        entries.push(style_body_item_node(item, source, brand.is_some())?);
+        entries.push(style_body_item_node(item, source, layout_8_5)?);
     }
-    if brand.is_some() {
+    if layout_8_5 {
         entries.push(style_body_brand_node(brand, source)?);
     }
     let mut text = String::from("\u{feff}");
@@ -2061,18 +2146,24 @@ enum StyleBodyXmlValue {
     Border(BTreeMap<String, String>),
 }
 
-fn parse_style_body_xml_items(xml: &[u8]) -> Result<Vec<StyleBodyXmlItem>> {
+fn parse_style_body_xml_items(xml: &[u8]) -> Result<(Option<String>, Vec<StyleBodyXmlItem>)> {
     let mut reader = Reader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut path = Vec::<String>::new();
     let mut items = Vec::<StyleBodyXmlItem>::new();
     let mut item_name = None::<String>;
     let mut color_text = None::<String>;
+    let mut dialect = None;
 
     loop {
         match reader.read_event_into(&mut buffer) {
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if path.is_empty()
+                    && local == ibcmd_schema::metadata_storage_facts::StyleBodyLayout::KIND
+                {
+                    dialect = xml_attr_value(&event, "version");
+                }
                 if path_ends_with(&path, &["Style"]) && local == "Item" {
                     item_name = xml_attr_value(&event, "name");
                     color_text = None;
@@ -2083,6 +2174,11 @@ fn parse_style_body_xml_items(xml: &[u8]) -> Result<Vec<StyleBodyXmlItem>> {
             }
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
+                if path.is_empty()
+                    && local == ibcmd_schema::metadata_storage_facts::StyleBodyLayout::KIND
+                {
+                    dialect = xml_attr_value(&event, "version");
+                }
                 if path_ends_with(&path, &["Style", "Item"]) {
                     if local == "Font" {
                         let name = item_name
@@ -2158,7 +2254,7 @@ fn parse_style_body_xml_items(xml: &[u8]) -> Result<Vec<StyleBodyXmlItem>> {
         buffer.clear();
     }
 
-    Ok(items)
+    Ok((dialect, items))
 }
 
 fn format_style_body_item(
@@ -2227,6 +2323,9 @@ pub fn pack_schedule_blob_from_xml(xml: &[u8]) -> Result<PackedScheduleBlob> {
 
     let mut plain = b"\xEF\xBB\xBF".to_vec();
     plain.extend_from_slice(text.as_bytes());
+    ibcmd_restructure::scheduled_jobs::validate_schedule_record(
+        &ibcmd_restructure::brace::parse_row_strict(&plain)?,
+    )?;
     let blob = deflate_raw(&plain)?;
     let output_sha256 = hex_sha256(&blob);
 
@@ -5394,6 +5493,38 @@ struct ScheduleXmlProperties {
 /// The `<Schedule>` of a `JobSchedule` and its `<DetailedDailySchedules>`,
 /// in document order.
 fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<ScheduleXmlProperties>)> {
+    use ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout as L;
+    fn attributes(
+        event: &BytesStart<'_>,
+        allowed: &[&str],
+        required: bool,
+    ) -> Result<BTreeMap<String, String>> {
+        let mut attrs = BTreeMap::new();
+        for attribute in event.attributes() {
+            let attribute = attribute?;
+            let name = std::str::from_utf8(attribute.key.as_ref())?;
+            if name == L::SCHEDULE_XML_NAMESPACE_ATTRIBUTE
+                || name.starts_with(L::SCHEDULE_XML_NAMESPACE_PREFIX)
+            {
+                continue;
+            }
+            anyhow::ensure!(
+                allowed.contains(&name),
+                "unrepresented JobSchedule attribute {name}"
+            );
+            anyhow::ensure!(
+                attrs
+                    .insert(name.to_owned(), attribute.unescape_value()?.into_owned())
+                    .is_none(),
+                "duplicate JobSchedule attribute {name}"
+            );
+        }
+        anyhow::ensure!(
+            !required || attrs.len() == allowed.len(),
+            "JobSchedule attribute census incomplete"
+        );
+        Ok(attrs)
+    }
     #[derive(Default)]
     struct Pending {
         attrs: BTreeMap<String, String>,
@@ -5408,41 +5539,73 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
     let mut details = Vec::<Pending>::new();
     let mut text_target = None::<String>;
     let mut text_value = String::new();
+    let mut root_seen = false;
+    let mut declaration_seen = false;
 
     loop {
         match reader.read_event_into(&mut buffer) {
-            Ok(Event::Start(event)) => {
+            Ok(event @ (Event::Start(_) | Event::Empty(_))) => {
+                let empty = matches!(&event, Event::Empty(_));
+                let (Event::Start(event) | Event::Empty(event)) = event else {
+                    unreachable!()
+                };
                 let local = xml_local_name(event.local_name().as_ref());
-                if path_ends_with(&path, &["JobSchedule"]) && local == "Schedule" {
+                let root = path.as_slice() == [L::SCHEDULE_ROOT];
+                let schedule = path.as_slice() == [L::SCHEDULE_ROOT, L::SCHEDULE_ROLE];
+                let daily =
+                    path.as_slice() == [L::SCHEDULE_ROOT, L::SCHEDULE_ROLE, L::SCHEDULE_DETAILS];
+                if path.is_empty() {
+                    anyhow::ensure!(
+                        !root_seen && !empty && local == L::SCHEDULE_ROOT,
+                        "unrepresented or duplicate JobSchedule root"
+                    );
+                    attributes(&event, &[L::SCHEDULE_XML_VERSION], false)?;
+                    root_seen = true;
+                } else if root && local == L::SCHEDULE_ROLE {
+                    anyhow::ensure!(main.is_none(), "duplicate JobSchedule main schedule");
                     main = Some(Pending {
-                        attrs: xml_attrs_map(&event),
+                        attrs: attributes(&event, L::SCHEDULE_XML_PROPERTIES, true)?,
                         ..Pending::default()
                     });
-                } else if path_ends_with(&path, &["JobSchedule", "Schedule"])
-                    && local == "DetailedDailySchedules"
-                {
-                    detail = Some(Pending {
-                        attrs: xml_attrs_map(&event),
+                } else if schedule && local == L::SCHEDULE_DETAILS {
+                    anyhow::ensure!(detail.is_none(), "nested JobSchedule detail");
+                    let pending = Pending {
+                        attrs: attributes(&event, L::SCHEDULE_XML_PROPERTIES, true)?,
                         ..Pending::default()
-                    });
-                } else if (path_ends_with(&path, &["JobSchedule", "Schedule"])
-                    || path_ends_with(&path, &["Schedule", "DetailedDailySchedules"]))
-                    && (local == "WeekDays" || local == "Months")
+                    };
+                    if empty {
+                        details.push(pending)
+                    } else {
+                        detail = Some(pending)
+                    }
+                } else if (schedule || daily)
+                    && (local == L::SCHEDULE_WEEKDAYS || local == L::SCHEDULE_MONTHS)
                 {
-                    text_target = Some(local.clone());
-                    text_value.clear();
+                    attributes(&event, &[], true)?;
+                    let owner = detail
+                        .as_mut()
+                        .or(main.as_mut())
+                        .context("Schedule selection has no owner")?;
+                    let list = if local == L::SCHEDULE_WEEKDAYS {
+                        &mut owner.week_days
+                    } else {
+                        &mut owner.months
+                    };
+                    anyhow::ensure!(
+                        list.is_none() && text_target.is_none(),
+                        "duplicate JobSchedule selection list"
+                    );
+                    if empty {
+                        *list = Some(Vec::new())
+                    } else {
+                        text_target = Some(local.clone());
+                        text_value.clear();
+                    }
+                } else {
+                    return Err(anyhow!("unrepresented JobSchedule element {local}"));
                 }
-                path.push(local);
-            }
-            Ok(Event::Empty(event)) => {
-                let local = xml_local_name(event.local_name().as_ref());
-                if path_ends_with(&path, &["JobSchedule", "Schedule"])
-                    && local == "DetailedDailySchedules"
-                {
-                    details.push(Pending {
-                        attrs: xml_attrs_map(&event),
-                        ..Pending::default()
-                    });
+                if !empty {
+                    path.push(local);
                 }
             }
             Ok(Event::Text(text)) => {
@@ -5450,11 +5613,21 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
                     let text = text.xml_content()?;
                     let text = unescape(text.as_ref())?;
                     text_value.push_str(text.as_ref());
+                } else {
+                    anyhow::ensure!(
+                        text.xml_content()?.trim().is_empty(),
+                        "unrepresented JobSchedule text"
+                    );
                 }
             }
             Ok(Event::CData(text)) => {
                 if text_target.is_some() {
                     text_value.push_str(text.xml_content()?.as_ref());
+                } else {
+                    anyhow::ensure!(
+                        text.xml_content()?.trim().is_empty(),
+                        "unrepresented JobSchedule CDATA"
+                    );
                 }
             }
             Ok(Event::GeneralRef(reference)) => {
@@ -5468,6 +5641,8 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
                             .to_string()
                     };
                     text_value.push_str(&text);
+                } else {
+                    return Err(anyhow!("unrepresented JobSchedule entity"));
                 }
             }
             Ok(Event::End(event)) => {
@@ -5480,7 +5655,7 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
                         main.as_mut()
                     };
                     if let Some(owner) = owner {
-                        if local == "WeekDays" {
+                        if local == L::SCHEDULE_WEEKDAYS {
                             owner.week_days = Some(values);
                         } else {
                             owner.months = Some(values);
@@ -5488,12 +5663,25 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
                     }
                     text_target = None;
                     text_value.clear();
-                } else if local == "DetailedDailySchedules"
+                } else if local == L::SCHEDULE_DETAILS
                     && let Some(done) = detail.take()
                 {
                     details.push(done);
                 }
-                let _ = path.pop();
+                anyhow::ensure!(
+                    path.pop().as_deref() == Some(local.as_str()),
+                    "unbalanced JobSchedule element"
+                );
+            }
+            Ok(Event::Decl(_)) => {
+                anyhow::ensure!(
+                    !root_seen && !declaration_seen,
+                    "unexpected JobSchedule XML declaration"
+                );
+                declaration_seen = true;
+            }
+            Ok(Event::DocType(_)) => {
+                return Err(anyhow!("unrepresented JobSchedule document type"));
             }
             Ok(Event::Eof) => break,
             Ok(_) => {}
@@ -5501,6 +5689,10 @@ fn parse_schedule_xml(xml: &[u8]) -> Result<(ScheduleXmlProperties, Vec<Schedule
         }
         buffer.clear();
     }
+    anyhow::ensure!(
+        root_seen && path.is_empty() && detail.is_none() && text_target.is_none(),
+        "incomplete JobSchedule XML document"
+    );
 
     let build = |pending: Pending| -> Result<ScheduleXmlProperties> {
         let attrs = &pending.attrs;
@@ -6627,17 +6819,51 @@ fn patch_configuration_source_metadata(
     text: String,
     properties: &SimpleMetadataXmlProperties,
     xml: &[u8],
+    source_context: Option<&MetadataSourceContext>,
 ) -> Result<String> {
     use crate::xml::MetadataXml;
     use ibcmd_restructure::brace::{self, Brace};
+    use ibcmd_schema::{
+        configuration_root::{
+            ConfigurationDefaultRolesLayout as Roles, ConfigurationTextPropertiesLayout as Layout,
+        },
+        role_rights::RoleRightsXml,
+    };
     let patched = patch_configuration_metadata_text(text, properties)?;
     let document = MetadataXml::parse(xml)?;
-    let Some(version) = document.object()?.path(&["Properties", "Version"]) else {
+    let object = document.object()?;
+    let Some(source) = object.child(Layout::SOURCE_PROPERTIES) else {
         return Ok(patched);
     };
+    let version = source.child(Layout::SOURCE_VERSION);
+    // Explicit compatibility callers without a source context and extension
+    // descriptors retain the previous patch contract; main source intake
+    // resolves Role references through the same edited source snapshot.
+    let default_roles = source_context
+        .filter(|_| {
+            !source
+                .children
+                .iter()
+                .any(|child| RoleRightsXml::EXTENSION_MARKERS.contains(&child.name.as_str()))
+        })
+        .zip(source.child(Roles::SOURCE_PROPERTY));
+    if !Layout::SCALARS
+        .iter()
+        .any(|(name, _)| source.child(name).is_some())
+        && default_roles.is_none()
+        && !Layout::LOCALIZED
+            .iter()
+            .any(|(name, _)| source.child(name).is_some())
+    {
+        return Ok(patched);
+    }
     let mut row = brace::parse_row(patched.as_bytes())?;
+    let class_matches = row
+        .at(&Layout::PROPERTIES_CLASS_PATH)
+        .and_then(Brace::as_atom)
+        .is_some_and(|class| class.eq_ignore_ascii_case(Layout::PROPERTIES_CLASS_ID));
     let mut tuple = &mut row;
-    for index in [3, 1, 1] {
+    for index in Layout::PROPERTIES_PATH {
         tuple = tuple
             .as_list_mut()
             .and_then(|fields| fields.get_mut(index))
@@ -6647,20 +6873,110 @@ fn patch_configuration_source_metadata(
         .as_list_mut()
         .context("configuration properties is not a tuple")?;
     let marker = fields.first().and_then(Brace::as_atom);
-    if !matches!(marker, Some("63" | "67" | "68" | "76")) {
-        anyhow::bail!(
-            "configuration properties tuple {:?} has no evidenced Version slot",
-            marker
-        );
+    let text_layout = class_matches && marker.is_some_and(|tag| Layout::accepts(tag, fields.len()));
+    if let Some(version) = version.filter(|_| !text_layout) {
+        if !marker.is_some_and(Layout::accepts_version_tag) {
+            anyhow::bail!(
+                "configuration properties tuple {:?} has no evidenced Version slot",
+                marker
+            );
+        }
+        let stored = fields
+            .get_mut(Layout::VERSION)
+            .context("configuration Version slot is missing")?;
+        if stored.as_str().is_none() {
+            anyhow::bail!("configuration Version slot is not a string");
+        }
+        *stored = Brace::str(&version.text);
     }
-    let stored = fields
-        .get_mut(15)
-        .context("configuration Version slot is missing")?;
-    if stored.as_str().is_none() {
-        anyhow::bail!("configuration Version slot is not a string");
+    // Older/unmeasured tuple shapes keep their previous header/Version-only
+    // behavior; strict public readback refuses any unsupported property edit.
+    if text_layout {
+        for (name, slot) in Layout::SCALARS {
+            let mut values = source.children_named(name);
+            if let Some(value) = values.next() {
+                anyhow::ensure!(
+                    values.next().is_none() && value.children.is_empty(),
+                    "configuration {name} is not one scalar string"
+                );
+                let stored = fields
+                    .get_mut(slot)
+                    .with_context(|| format!("configuration {name} slot is missing"))?;
+                anyhow::ensure!(
+                    stored.as_str().is_some(),
+                    "configuration {name} slot is not a string"
+                );
+                if stored.as_str() != Some(value.text.as_str()) {
+                    *stored = Brace::str(&value.text);
+                }
+            }
+        }
+        for (name, slot) in Layout::LOCALIZED {
+            if let Some(source) = source.child(name) {
+                let stored = fields
+                    .get_mut(slot)
+                    .with_context(|| format!("configuration {name} slot is missing"))?;
+                brace::validate_counted_localized_strings(stored)
+                    .with_context(|| format!("configuration {name} stored localized list"))?;
+                let replacement = configuration_localized_source(source, name)?;
+                if *stored != replacement {
+                    *stored = replacement;
+                }
+            }
+        }
+        if let Some((context, roles)) = default_roles {
+            anyhow::ensure!(
+                source.children_named(Roles::SOURCE_PROPERTY).count() == 1,
+                "Configuration declares duplicate DefaultRoles properties"
+            );
+            configuration_default_roles::patch(fields, object, roles, context)?;
+        }
     }
-    *stored = Brace::str(&version.text);
     String::from_utf8(brace::serialize_row(&row)).context("configuration row is not UTF-8")
+}
+
+fn configuration_localized_source(
+    element: &crate::xml::Element,
+    name: &str,
+) -> Result<ibcmd_restructure::brace::Brace> {
+    use ibcmd_restructure::brace::Brace;
+    use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as Layout;
+    let count = i64::try_from(element.children.len())
+        .context("configuration localized source count cannot be represented")?;
+    anyhow::ensure!(
+        element.text.trim().is_empty(),
+        "configuration {name} has unexpected direct text"
+    );
+    let mut fields = vec![Brace::num(count)];
+    let mut languages = std::collections::BTreeSet::new();
+    for item in &element.children {
+        anyhow::ensure!(
+            item.name == Layout::LOCALIZED_ITEM
+                && item.children.len() == 2
+                && item.text.trim().is_empty(),
+            "configuration {name} has a malformed localized item"
+        );
+        let language = item
+            .child(Layout::LOCALIZED_LANGUAGE)
+            .with_context(|| format!("configuration {name} localized item has no lang"))?;
+        let content = item
+            .child(Layout::LOCALIZED_CONTENT)
+            .with_context(|| format!("configuration {name} localized item has no content"))?;
+        anyhow::ensure!(
+            language.children.is_empty()
+                && content.children.is_empty()
+                && !language.text.is_empty(),
+            "configuration {name} localized item has invalid lang/content"
+        );
+        anyhow::ensure!(
+            languages.insert(language.text.as_str()),
+            "configuration {name} duplicates localized language {}",
+            language.text
+        );
+        fields.push(Brace::str(&language.text));
+        fields.push(Brace::str(ibcmd_1c_text::crlf_line_breaks(&content.text)));
+    }
+    Ok(Brace::List(fields))
 }
 
 fn patch_configuration_metadata_text(
@@ -9784,6 +10100,25 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
         );
         assert_eq!(packed.plain_bytes, text.len());
 
+        let source = std::str::from_utf8(xml)?;
+        for invalid in [
+            source.replace(
+                "RepeatPause=\"0\"",
+                "RepeatPause=\"0\" UnknownProperty=\"1\"",
+            ),
+            source.replace("</Schedule>", "<UnknownChild/></Schedule>"),
+            source.replace(
+                "<ent:WeekDays>6 7</ent:WeekDays>",
+                "<ent:WeekDays>6 7</ent:WeekDays><ent:WeekDays>1</ent:WeekDays>",
+            ),
+            source.replace("BeginTime=\"08:00:00\"", "BeginTime=\"31:00:00\""),
+        ] {
+            assert!(
+                super::pack_schedule_blob_from_xml(invalid.as_bytes()).is_err(),
+                "unrepresented or invalid schedule was packed"
+            );
+        }
+
         Ok(())
     }
 
@@ -12455,7 +12790,20 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
             &parsed.trailing[2][command_identity_fields[1].clone()],
             command_uuid
         );
-        assert!(parsed.trailing[2].contains(r#""Do",{1,"en","Run"}"#));
+        // This retained marker-59 layout requires the complete revision-11
+        // command (including its two modern defaults). Its title uses a typed
+        // localized value, not the former flat metadata synonym list.
+        let command_member =
+            |index: usize| &parsed.trailing[2][command_entry_fields[index].clone()];
+        assert_eq!(command_entry_fields.len(), 21);
+        assert_eq!(command_member(0), "11");
+        assert_eq!(command_member(2), r#""Do""#);
+        assert_eq!(command_member(3), r#"{1,1,{"en","Run"}}"#);
+        assert_eq!(command_member(8), r#""Do""#);
+        assert_eq!(command_member(15), "1"); // primary action binding count
+        assert_eq!(command_member(18), "1"); // CurrentRowUse=DontUse
+        assert_eq!(command_member(19), "0"); // default ActionPurpose
+        assert_eq!(command_member(20), "0"); // default SelectedRowsUse
         assert!(parsed.trailing[2].contains(r#""Do",3,0,0,{0,0}"#));
         assert_eq!(parsed.module_text, "Old module");
 

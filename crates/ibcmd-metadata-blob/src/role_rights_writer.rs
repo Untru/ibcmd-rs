@@ -45,7 +45,8 @@
 //! * **Flags**: `setForNewObjects` and `setForAttributesByDefault` are `1` or
 //!   `4294967295`, `independentRightsOfChildObjects` is `1` or `0`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -61,6 +62,7 @@ use ibcmd_1c_vocab::{
     role_standard_tabular_section_slot,
 };
 use ibcmd_schema::configuration_rights::CONFIGURATION_MODE_RIGHT_NAMES;
+use ibcmd_schema::role_rights::{RoleRightsLayout, RoleRightsXml};
 
 /// Why a role was not written. `class` is a stable key an audit can count
 /// by; `detail` names the object or the construct.
@@ -105,6 +107,11 @@ pub trait RoleRightsSource {
     /// role defaults; an own object keeps the ordinary reference marker.
     fn is_adopted_object(&self, _reference: &str) -> Result<bool, String> {
         Ok(false)
+    }
+
+    /// Only a proved main configuration may use main-only intake defaults.
+    fn is_main_configuration(&self) -> bool {
+        false
     }
 }
 
@@ -170,6 +177,8 @@ pub fn write_role_rights_document(
     document: &RightsDocument,
     source: &dyn RoleRightsSource,
 ) -> Result<WrittenRoleRights, RoleRightsRefusal> {
+    let normalized = native_source_document(document, source)?;
+    let document = normalized.as_ref();
     let mut names = HashSet::new();
     let mut object_refs = BTreeMap::<String, String>::new();
     let mut field_refs = BTreeMap::<String, String>::new();
@@ -263,6 +272,276 @@ pub fn write_role_rights_document(
         object_refs,
         field_refs,
     })
+}
+
+/// The only implicit right currently proved by native source intake. Preserve
+/// source ordering and the actual value/restriction of every explicit right.
+/// This same projection is used by the writer and both read-back checks.
+pub fn native_source_document<'a>(
+    document: &'a RightsDocument,
+    source: &dyn RoleRightsSource,
+) -> Result<Cow<'a, RightsDocument>, RoleRightsRefusal> {
+    let mut normalized = Cow::Borrowed(document);
+    if !source.is_main_configuration() {
+        return Ok(normalized);
+    }
+    for (index, object) in document.objects.iter().enumerate() {
+        if !implicit_edit_denial_candidate(document, object) {
+            continue;
+        }
+        if source
+            .is_adopted_object(&object.name)
+            .map_err(|detail| RoleRightsRefusal::new("unresolved adoption", detail))?
+        {
+            continue;
+        }
+        normalized.to_mut().objects[index].rights.push(RightsRight {
+            name: RoleRightsLayout::EDIT.to_owned(),
+            value: false,
+            restrictions: Vec::new(),
+        });
+    }
+    Ok(normalized)
+}
+
+fn implicit_edit_denial_candidate(document: &RightsDocument, object: &RightsObject) -> bool {
+    ibcmd_schema::role_rights::catalog_field_view_denial(
+        &object.name,
+        document.set_for_new_objects,
+        document.set_for_attributes_by_default,
+        document.independent_rights_of_child_objects,
+    ) && matches!(object.rights.as_slice(), [right] if right.name == RoleRightsLayout::VIEW && !right.value && right.restrictions.is_empty())
+}
+
+fn unrestricted_top_level_default_candidate(default: bool, object: &RightsObject) -> bool {
+    object.name.matches('.').count() == 1
+        && !object.rights.is_empty()
+        && object
+            .rights
+            .iter()
+            .all(|right| right.restrictions.is_empty())
+        && object.rights.iter().any(|right| {
+            !ibcmd_schema::role_rights::top_level_default_right_visible(right.value, default)
+        })
+}
+
+/// Only the declared native owners needed to prove the measured source
+/// projections. The verifier captures these from its existing hash census
+/// rather than reopening arbitrary metadata or the entire tree.
+/// `None` is outside the measured native XML envelope.
+pub fn role_verification_targets(xml: &[u8]) -> Option<BTreeSet<(String, String)>> {
+    native_rights_envelope(xml)?;
+    let document = parse_rights_xml(xml).ok()?;
+    let mut targets = BTreeSet::new();
+    for object in &document.objects {
+        let (kind, name) = if implicit_edit_denial_candidate(&document, object) {
+            ("Catalog", object.name.split('.').nth(1)?)
+        } else if unrestricted_top_level_default_candidate(document.set_for_new_objects, object) {
+            object.name.split_once('.')?
+        } else {
+            continue;
+        };
+        if !matches!(Path::new(name).components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(part)] if *part == std::ffi::OsStr::new(name))
+            || name.contains(['/', '\\', ':'])
+        {
+            return None;
+        }
+        targets.insert((kind.to_owned(), name.to_owned()));
+    }
+    Some(targets)
+}
+
+/// A Role source is compared as its complete typed native-intake document,
+/// only within the exact measured native XML envelope. No unknown attribute,
+/// foreign element namespace or unparsed document-level content is discarded.
+pub fn role_source_matches_export(
+    source_xml: &[u8],
+    exported_xml: &[u8],
+    source: &dyn RoleRightsSource,
+) -> bool {
+    let Some(left) = native_rights_envelope(source_xml) else {
+        return false;
+    };
+    let Some(right) = native_rights_envelope(exported_xml) else {
+        return false;
+    };
+    if left != right {
+        return false;
+    }
+    let (Ok(original), Ok(mut exported)) =
+        (parse_rights_xml(source_xml), parse_rights_xml(exported_xml))
+    else {
+        return false;
+    };
+    let Ok(mut expected) = expected_readback_document(&original, source, true) else {
+        return false;
+    };
+    expected.objects.sort_by(|a, b| a.name.cmp(&b.name));
+    exported.objects.sort_by(|a, b| a.name.cmp(&b.name));
+    expected == exported
+}
+
+/// Expected typed document when the base-free writer reads back its own
+/// stored row through the exporter. The exporter supplies its internal XML
+/// dialect, so this checks the model rather than the serialized envelope.
+/// Only a source in the complete measured native envelope may use the
+/// equal-default top-level projection; other accepted typed inputs retain
+/// their previous exact readback contract.
+pub fn native_readback_document(
+    xml: &[u8],
+    source: &dyn RoleRightsSource,
+) -> Result<RightsDocument, RoleRightsRefusal> {
+    let document = parse_rights_xml(xml)?;
+    let needs_projection = document.objects.iter().any(|object| {
+        unrestricted_top_level_default_candidate(document.set_for_new_objects, object)
+    });
+    expected_readback_document(
+        &document,
+        source,
+        needs_projection && native_rights_envelope(xml).is_some(),
+    )
+}
+
+fn expected_readback_document(
+    document: &RightsDocument,
+    source: &dyn RoleRightsSource,
+    project_defaults: bool,
+) -> Result<RightsDocument, RoleRightsRefusal> {
+    let mut expected = native_source_document(document, source)?.into_owned();
+    if project_defaults && !project_unrestricted_top_level_defaults(&mut expected, source) {
+        return Err(RoleRightsRefusal::new(
+            "unproved default right projection",
+            "unresolved or duplicate metadata/right identity".to_owned(),
+        ));
+    }
+    Ok(expected)
+}
+
+/// The measured ordinary XML exporter hides equal-default top-level rights
+/// and then empty objects. Apply that read-back projection only to bound
+/// owners with no restrictions (hence no conditionless marker). The writer
+/// still receives the complete authored document: explicit values are not
+/// removed from the stored body. Unknown or duplicated identities/rights
+/// must never become acceptable by disappearing from the comparison.
+fn project_unrestricted_top_level_defaults(
+    document: &mut RightsDocument,
+    source: &dyn RoleRightsSource,
+) -> bool {
+    if !source.is_main_configuration() {
+        return true;
+    }
+    let default = document.set_for_new_objects;
+    let mut seen_objects = HashSet::new();
+    if !document
+        .objects
+        .iter()
+        .all(|object| seen_objects.insert(object.name.as_str()))
+    {
+        return false;
+    }
+    let mut valid = true;
+    document.objects.retain_mut(|object| {
+        if !unrestricted_top_level_default_candidate(default, object) {
+            return true;
+        }
+        let bound = source
+            .metadata_object_uuid(&object.name)
+            .ok()
+            .and_then(|uuid| uuid::Uuid::parse_str(&uuid).ok())
+            .is_some_and(|uuid| !uuid.is_nil());
+        let mut seen_rights = HashSet::new();
+        if !bound
+            || !object.rights.iter().all(|right| {
+                role_right_uuid(&right.name).is_some_and(|uuid| seen_rights.insert(uuid))
+            })
+        {
+            valid = false;
+            return true;
+        }
+        object.rights.retain(|right| {
+            ibcmd_schema::role_rights::top_level_default_right_visible(right.value, default)
+        });
+        !object.rights.is_empty()
+    });
+    valid
+}
+
+fn native_rights_envelope(xml: &[u8]) -> Option<(String, Vec<u8>)> {
+    let mut reader = Reader::from_reader(xml);
+    let mut depth = 0usize;
+    let mut root = None;
+    let mut declaration = None;
+    let mut flags = HashSet::new();
+    loop {
+        let event = reader.read_event().ok()?;
+        let empty = matches!(event, Event::Empty(_));
+        match event {
+            Event::Decl(decl) if root.is_none() && declaration.is_none() => {
+                if decl.version().ok()?.as_ref() != RoleRightsXml::XML_VERSION {
+                    return None;
+                }
+                declaration = Some(decl.as_ref().to_vec());
+            }
+            Event::Start(start) | Event::Empty(start) => {
+                let name = start.name();
+                if name.as_ref().contains(&b':') {
+                    return None;
+                }
+                if depth == 0 {
+                    if root.is_some() || name.as_ref() != RoleRightsXml::ROOT || empty {
+                        return None;
+                    }
+                    let attrs = start
+                        .attributes()
+                        .map(|attr| {
+                            let attr = attr.ok()?;
+                            Some((
+                                std::str::from_utf8(attr.key.as_ref()).ok()?.to_owned(),
+                                attr.unescape_value().ok()?.into_owned(),
+                            ))
+                        })
+                        .collect::<Option<BTreeMap<_, _>>>()?;
+                    if attrs.len() != RoleRightsXml::ENVELOPE.len() + 1
+                        || !RoleRightsXml::ENVELOPE.iter().all(|(key, value)| {
+                            attrs.get(*key).is_some_and(|actual| actual == value)
+                        })
+                    {
+                        return None;
+                    }
+                    let version = attrs.get(RoleRightsXml::VERSION)?;
+                    if !RoleRightsXml::VERSIONS.contains(&version.as_str()) {
+                        return None;
+                    }
+                    root = Some(version.clone());
+                } else {
+                    if start.attributes().next().is_some() {
+                        return None;
+                    }
+                    if depth == 1
+                        && RoleRightsXml::FLAGS.contains(&name.as_ref())
+                        && !flags.insert(name.as_ref().to_vec())
+                    {
+                        return None;
+                    }
+                }
+                if !empty {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => depth = depth.checked_sub(1)?,
+            Event::Text(text) if depth == 0 && !text.decode().ok()?.trim().is_empty() => {
+                return None;
+            }
+            Event::GeneralRef(_) | Event::CData(_) if depth == 0 => return None,
+            Event::Comment(_) | Event::PI(_) | Event::DocType(_) | Event::Decl(_) => return None,
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if depth != 0 || flags.len() != RoleRightsXml::FLAGS.len() {
+        return None;
+    }
+    Some((root?, declaration?))
 }
 
 /// One object's rights table: `{0,<uuid>,<value>,…}`, or with restrictions
@@ -1022,6 +1301,7 @@ pub struct SourceTreeRoleRightsSource {
     files: Mutex<HashMap<PathBuf, Option<Arc<UuidNode>>>>,
     /// Files already in memory (`MetadataSourceContext::with_preloaded`).
     preloaded: crate::PreloadedSourceFiles,
+    closed: bool,
 }
 
 #[derive(Debug)]
@@ -1031,6 +1311,7 @@ struct UuidNode {
     name: String,
     children: Vec<UuidNode>,
     adopted: bool,
+    extension_marker: bool,
 }
 
 impl SourceTreeRoleRightsSource {
@@ -1047,6 +1328,16 @@ impl SourceTreeRoleRightsSource {
             root: root.into(),
             files: Mutex::new(HashMap::new()),
             preloaded,
+            closed: false,
+        }
+    }
+
+    /// A verification-time source census. An unbound descriptor is absent,
+    /// even if a same-named file later appears on disk.
+    pub fn from_closed_files(root: PathBuf, files: Arc<HashMap<PathBuf, Arc<Vec<u8>>>>) -> Self {
+        Self {
+            closed: true,
+            ..Self::with_preloaded(root, crate::PreloadedSourceFiles(files))
         }
     }
 
@@ -1062,6 +1353,7 @@ impl SourceTreeRoleRightsSource {
         }
         let parsed = match self.preloaded.0.get(&path) {
             Some(xml) => parse_uuid_tree(xml),
+            None if self.closed => None,
             None => std::fs::read(&path)
                 .ok()
                 .and_then(|xml| parse_uuid_tree(&xml)),
@@ -1136,6 +1428,12 @@ impl SourceTreeRoleRightsSource {
 }
 
 impl RoleRightsSource for SourceTreeRoleRightsSource {
+    fn is_main_configuration(&self) -> bool {
+        self.file(self.root.join("Configuration.xml"))
+            .is_some_and(|node| {
+                node.tag == RoleRightsLayout::CONFIGURATION && !node.extension_marker
+            })
+    }
     fn metadata_object_uuid(&self, reference: &str) -> Result<String, String> {
         let parts = reference.split('.').collect::<Vec<_>>();
         if parts.len() < 2 || parts.len() % 2 != 0 {
@@ -1223,6 +1521,17 @@ fn unique_child(node: &UuidNode, matches: impl Fn(&UuidNode) -> bool) -> Option<
 
 /// The uuid-bearing elements of one metadata file, nested as the file nests
 /// them, each with the `<Properties><Name>` directly under it.
+fn mark_extension_property(local: &str, path: &[String], open: &mut [(usize, UuidNode)]) {
+    if RoleRightsXml::EXTENSION_MARKERS.contains(&local)
+        && path.last().map(String::as_str) == Some(RoleRightsXml::PROPERTIES)
+        && let Some((depth, node)) = open.last_mut()
+        && *depth + 2 == path.len()
+        && node.tag == RoleRightsLayout::CONFIGURATION
+    {
+        node.extension_marker = true;
+    }
+}
+
 fn parse_uuid_tree(xml: &[u8]) -> Option<UuidNode> {
     let xml = xml.strip_prefix(b"\xef\xbb\xbf").unwrap_or(xml);
     let mut reader = Reader::from_reader(xml);
@@ -1237,6 +1546,7 @@ fn parse_uuid_tree(xml: &[u8]) -> Option<UuidNode> {
         match reader.read_event_into(&mut buffer).ok()? {
             Event::Start(start) => {
                 let local = local_name(start.local_name().as_ref());
+                mark_extension_property(&local, &path, &mut open);
                 let uuid = start
                     .attributes()
                     .filter_map(Result::ok)
@@ -1253,6 +1563,7 @@ fn parse_uuid_tree(xml: &[u8]) -> Option<UuidNode> {
                             name: String::new(),
                             children: Vec::new(),
                             adopted: false,
+                            extension_marker: false,
                         },
                     ));
                 } else if matches!(local.as_str(), "Name" | "ObjectBelonging")
@@ -1268,6 +1579,10 @@ fn parse_uuid_tree(xml: &[u8]) -> Option<UuidNode> {
                     }
                 }
                 path.push(local);
+            }
+            Event::Empty(start) => {
+                let local = local_name(start.local_name().as_ref());
+                mark_extension_property(&local, &path, &mut open);
             }
             Event::Text(chunk) => {
                 if let Some(value) = adoption_text.as_mut() {
@@ -1376,6 +1691,9 @@ mod tests {
     struct Fixed;
 
     impl RoleRightsSource for Fixed {
+        fn is_main_configuration(&self) -> bool {
+            true
+        }
         fn metadata_object_uuid(&self, reference: &str) -> Result<String, String> {
             match reference {
                 "Catalog.A" => Ok("aaaaaaaa-0000-4000-8000-000000000001".to_string()),
@@ -1411,6 +1729,176 @@ mod tests {
             [
                 0xecc0ac05, 0xab1efcef, 0x83e30f0b, 0x440ecfe8, 0x7406da96, 0x041c364f
             ]
+        );
+    }
+
+    #[test]
+    fn native_catalog_denied_view_materializes_the_missing_edit_denial() {
+        let document = RightsDocument {
+            set_for_attributes_by_default: true,
+            objects: ["Catalog.A.Attribute.B", "Catalog.A.StandardAttribute.Ref"]
+                .into_iter()
+                .map(|name| RightsObject {
+                    name: name.to_owned(),
+                    rights: vec![RightsRight {
+                        name: "View".to_owned(),
+                        value: false,
+                        restrictions: vec![],
+                    }],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let written = write_role_rights_document(&document, &Fixed).unwrap();
+        let plain = String::from_utf8(written.plain).unwrap();
+        let pair = format!(
+            "{{0,{},-1,{},-1}}",
+            role_right_uuid("View").unwrap(),
+            role_right_uuid("Edit").unwrap()
+        );
+        assert_eq!(
+            plain.matches(&pair).count(),
+            2,
+            "both direct and standard Catalog field rights must contain the native dependent Edit denial: {plain}"
+        );
+    }
+
+    #[test]
+    fn role_readback_normalizes_only_the_measured_document_data() {
+        let body = |version: &str, fields: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="{version}"><setForNewObjects>false</setForNewObjects><setForAttributesByDefault>true</setForAttributesByDefault><independentRightsOfChildObjects>false</independentRightsOfChildObjects>{fields}</Rights>"#
+            )
+        };
+        let ordinary = "<object><name>Catalog.A</name><right><name>Read</name><value>true</value><restrictionByCondition><condition>keep\n text</condition></restrictionByCondition></right></object>";
+        let attribute = "<object><name>Catalog.A.Attribute.B</name><right><name>View</name><value>false</value></right></object>";
+        let normalized = attribute.replace(
+            "</object>",
+            "<right><name>Edit</name><value>false</value></right></object>",
+        );
+        let original = body("2.20", &format!("{ordinary}{attribute}"));
+        let canonical = body("2.20", &format!("\r\n\t{normalized}\r\n\t{ordinary}"));
+        assert!(role_source_matches_export(
+            original.as_bytes(),
+            canonical.as_bytes(),
+            &Fixed
+        ));
+        for altered in [
+            canonical.replace(
+                "<name>Edit</name><value>false",
+                "<name>Edit</name><value>true",
+            ),
+            canonical.replace("keep\n text", "keep\ntext"),
+            canonical.replace("<condition>", "<condition unknown=\"1\">"),
+            canonical.replace("<condition>", "<condition xmlns=\"urn:other\">"),
+            canonical.replace("version=\"2.20\"", "version=\"2.21\""),
+            canonical.replace("</Rights>", "<!--ignored?--></Rights>"),
+        ] {
+            assert!(!role_source_matches_export(
+                original.as_bytes(),
+                altered.as_bytes(),
+                &Fixed
+            ));
+        }
+        let explicit = original.replace(
+            "</object></Rights>",
+            "<right><name>Edit</name><value>true</value></right></object></Rights>",
+        );
+        assert!(!role_source_matches_export(
+            explicit.as_bytes(),
+            canonical.as_bytes(),
+            &Fixed
+        ));
+        let unknown_source =
+            SourceTreeRoleRightsSource::new(PathBuf::from("nonexistent-role-context"));
+        assert!(!role_source_matches_export(
+            original.as_bytes(),
+            canonical.as_bytes(),
+            &unknown_source
+        ));
+    }
+
+    #[test]
+    fn role_readback_projects_only_bound_equal_default_top_level_values() {
+        let body = |fields: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><Rights xmlns="http://v8.1c.ru/8.2/roles" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="Rights" version="2.20"><setForNewObjects>true</setForNewObjects><setForAttributesByDefault>true</setForAttributesByDefault><independentRightsOfChildObjects>false</independentRightsOfChildObjects>{fields}</Rights>"#
+            )
+        };
+        let explicit = "<object><name>Catalog.A</name><right><name>Read</name><value>true</value></right></object>";
+        let source = body(explicit);
+        let canonical = body("");
+        assert!(role_source_matches_export(
+            source.as_bytes(),
+            canonical.as_bytes(),
+            &Fixed
+        ));
+        let document = parse_rights_xml(source.as_bytes()).unwrap();
+        let plain = String::from_utf8(write_role_rights_document(&document, &Fixed).unwrap().plain)
+            .unwrap();
+        assert!(plain.contains(&format!("{{0,{},1}}", role_right_uuid("Read").unwrap())));
+        for unproved in [
+            source.replace("Catalog.A", "Catalog.Unknown"),
+            source.replace("<name>Read</name>", "<name>Unknown</name>"),
+            source.replace("<value>true</value>", "<value>false</value>"),
+            source.replace("</right>", "<restrictionByCondition><condition>keep</condition></restrictionByCondition></right>"),
+            source.replace("</object></Rights>", &format!("</object>{explicit}</Rights>")),
+            source.replace("Catalog.A", "Catalog.A.Attribute.B"),
+        ] {
+            assert!(!role_source_matches_export(unproved.as_bytes(), canonical.as_bytes(), &Fixed));
+        }
+    }
+
+    #[test]
+    fn native_dependency_projection_requires_main_configuration_markers() {
+        let root = |property: &str| {
+            format!(
+                r#"<MetaDataObject><Configuration uuid="aaaaaaaa-1111-4111-8111-111111111111"><Properties><Name>Test</Name>{property}</Properties></Configuration></MetaDataObject>"#
+            )
+        };
+        for property in [
+            "<ObjectBelonging>Own</ObjectBelonging>",
+            "<ObjectBelonging>Adopted</ObjectBelonging>",
+            "<ConfigurationExtensionPurpose>Patch</ConfigurationExtensionPurpose>",
+            "<KeepMappingToExtendedConfigurationObjectsByIDs>false</KeepMappingToExtendedConfigurationObjectsByIDs>",
+            "<ExtendedConfigurationObject/>",
+        ] {
+            assert!(
+                parse_uuid_tree(root(property).as_bytes())
+                    .unwrap()
+                    .extension_marker
+            );
+        }
+        assert!(!parse_uuid_tree(root("<ConfigurationExtensionCompatibilityMode>Version8_3_27</ConfigurationExtensionCompatibilityMode>").as_bytes()).unwrap().extension_marker);
+        assert!(!parse_uuid_tree(root("<Comment><ConfigurationExtensionPurpose>not a package property</ConfigurationExtensionPurpose></Comment>").as_bytes()).unwrap().extension_marker);
+    }
+
+    #[test]
+    fn closed_role_verification_does_not_reopen_an_uncensused_descriptor() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/combined/native");
+        let config = root.join("Configuration.xml");
+        let catalog = root.join("Catalogs/CovTemplate.xml");
+        assert!(catalog.is_file());
+        let root_bytes = Arc::new(std::fs::read(&config).unwrap());
+        let source = SourceTreeRoleRightsSource::from_closed_files(
+            root.clone(),
+            Arc::new(HashMap::from([(config.clone(), root_bytes.clone())])),
+        );
+        assert!(source.is_main_configuration());
+        assert!(source.metadata_object_uuid("Catalog.CovTemplate").is_err());
+        let captured = SourceTreeRoleRightsSource::from_closed_files(
+            root,
+            Arc::new(HashMap::from([
+                (config, root_bytes),
+                (catalog.clone(), Arc::new(std::fs::read(catalog).unwrap())),
+            ])),
+        );
+        assert!(captured.metadata_object_uuid("Catalog.CovTemplate").is_ok());
+        assert!(
+            !captured
+                .is_adopted_object("Catalog.CovTemplate.StandardAttribute.Ref")
+                .unwrap()
         );
     }
 

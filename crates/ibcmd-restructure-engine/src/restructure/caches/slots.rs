@@ -69,6 +69,7 @@ impl OwnerSlotRole {
             | Self::MetadataReferenceList(name)
             | Self::FieldReferenceList(name)
             | Self::TypePattern(name) => Some(name),
+            Self::ThisNode => Some("ThisNode"),
             _ => None,
         }
     }

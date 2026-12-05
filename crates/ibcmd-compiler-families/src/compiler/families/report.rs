@@ -35,6 +35,28 @@ pub fn compile_report_metadata(
     compile_utility_metadata(validated, graph, object_uuid, axes, &profile.0)
 }
 
+/// Compiles with an explicit source resource policy; native admission is unchanged.
+pub fn compile_report_metadata_with_policy(
+    validated: &ValidatedConfiguration<'_>,
+    graph: &BootstrapGraph,
+    object_uuid: ObjectUuid,
+    axes: &CompileAxes,
+    profile: &ReportMetadataProfile,
+    policy: ibcmd_core::source_policy::SourceOperationPolicy,
+    check: &mut dyn FnMut() -> std::result::Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> Result<StoragePatchEntry, UtilityBuildError> {
+    check()?;
+    super::utility::compile_utility_metadata_with_policy(
+        validated,
+        graph,
+        object_uuid,
+        axes,
+        &profile.0,
+        policy,
+        check,
+    )
+}
+
 pub fn decode_report_blob(
     blob: &[u8],
     profile: &ReportMetadataProfile,

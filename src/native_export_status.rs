@@ -181,7 +181,11 @@ impl ConfigDumpInfoSnapshot {
                 let kind = match old {
                     None => ChangeKind::Added,
                     Some(old)
-                        if old.name != entry.name || old.config_version != entry.config_version =>
+                        if old.name != entry.name
+                            || old.config_version != entry.config_version
+                            || !ibcmd_xml::config_dump_info::has_stored_version(
+                                &entry.config_version,
+                            ) =>
                     {
                         ChangeKind::Modified
                     }

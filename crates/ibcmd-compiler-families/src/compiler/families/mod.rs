@@ -24,3 +24,4 @@ pub mod settings;
 pub mod simple;
 pub mod subsystem;
 pub mod task;
+pub mod template_payload;

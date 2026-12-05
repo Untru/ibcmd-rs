@@ -13,6 +13,251 @@ pub const TABLE_COLLECTION: &str = "Tables";
 pub const DIMENSION_TABLE_KIND: &str = "DimensionTable";
 pub const DIMENSION_TABLE_COLLECTION: &str = "DimensionTables";
 
+/// Schema-owned standalone child roles in the Designer external-source
+/// graph. Field/Dimension/Resource/Function are inline, not file-owned.
+pub fn standalone_child_kinds(parent: &str) -> &'static [&'static str] {
+    match parent {
+        crate::external_data_source::KIND => &[TABLE_KIND, CUBE_KIND],
+        CUBE_KIND => &[DIMENSION_TABLE_KIND],
+        _ => &[],
+    }
+}
+
+/// Exact collection name for a declared file-owned child of this kind.
+pub fn standalone_child_collection(parent: &str, kind: &str) -> Option<&'static str> {
+    standalone_child_kinds(parent)
+        .contains(&kind)
+        .then_some(collection(kind))
+}
+
+/// Separate descriptor XMLs owned by the external-source graph. A generic
+/// `Tables` folder elsewhere is not an external source's Table, and an XML
+/// asset under Ext is never the owner's descriptor.
+pub fn source_descriptor_kind(relative: &str) -> Option<&'static str> {
+    let mut components = relative.split(['/', '\\']);
+    // Most manifest files are unrelated metadata or assets. Reject their
+    // first component without allocating a normalized path or a vector.
+    if !components
+        .next()?
+        .eq_ignore_ascii_case(crate::external_data_source::COLLECTION)
+    {
+        return None;
+    }
+    let parts = components.collect::<Vec<_>>();
+    let file = parts.last()?;
+    let (name, extension) = file.rsplit_once('.')?;
+    if name.is_empty()
+        || !extension.eq_ignore_ascii_case("xml")
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || matches!(*part, "." | ".."))
+    {
+        return None;
+    }
+    match parts.as_slice() {
+        [_] => Some(crate::external_data_source::KIND),
+        [_, collection, _] if collection.eq_ignore_ascii_case(TABLE_COLLECTION) => Some(TABLE_KIND),
+        [_, collection, _] if collection.eq_ignore_ascii_case(CUBE_COLLECTION) => Some(CUBE_KIND),
+        [_, cubes, _, dimensions, _]
+            if cubes.eq_ignore_ascii_case(CUBE_COLLECTION)
+                && dimensions.eq_ignore_ascii_case(DIMENSION_TABLE_COLLECTION) =>
+        {
+            Some(DIMENSION_TABLE_KIND)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod source_path_tests {
+    use super::*;
+
+    #[test]
+    fn external_descriptor_paths_follow_the_declared_owner_chain() {
+        assert_eq!(
+            standalone_child_kinds(crate::external_data_source::KIND),
+            &[TABLE_KIND, CUBE_KIND]
+        );
+        assert_eq!(standalone_child_kinds(CUBE_KIND), &[DIMENSION_TABLE_KIND]);
+        assert_eq!(
+            standalone_child_collection(CUBE_KIND, DIMENSION_TABLE_KIND),
+            Some(DIMENSION_TABLE_COLLECTION)
+        );
+        assert_eq!(
+            standalone_child_collection(TABLE_KIND, DIMENSION_TABLE_KIND),
+            None
+        );
+        assert!(standalone_child_kinds(DIMENSION_TABLE_KIND).is_empty());
+        for (path, kind) in [
+            (
+                "ExternalDataSources/S.xml",
+                crate::external_data_source::KIND,
+            ),
+            ("ExternalDataSources/S/Tables/T.xml", TABLE_KIND),
+            ("ExternalDataSources/S/Cubes/C.xml", CUBE_KIND),
+            (
+                "ExternalDataSources/S/Cubes/C/DimensionTables/D.xml",
+                DIMENSION_TABLE_KIND,
+            ),
+            (r"externaldatasources\S\tables\T.XML", TABLE_KIND),
+        ] {
+            assert_eq!(source_descriptor_kind(path), Some(kind));
+        }
+        for path in [
+            "Catalogs/S/Tables/T.xml",
+            "ExternalDataSources/S/DimensionTables/D.xml",
+            "ExternalDataSources/S/Tables/T/DimensionTables/D.xml",
+            "ExternalDataSources/S/Tables/T/Ext/Help.xml",
+            "ExternalDataSources/S/Cubes/C/DimensionTables/.xml",
+            "ExternalDataSources//Tables/T.xml",
+            "ExternalDataSources/../Tables/T.xml",
+            "ExternalDataSources/S/Tables/T.bin",
+        ] {
+            assert_eq!(source_descriptor_kind(path), None, "{path}");
+        }
+    }
+}
+
+/// Designer tags and qualified names used by the reversible child codec.
+pub const FIELD_KIND: &str = "Field";
+pub const DIMENSION_KIND: &str = "Dimension";
+pub const RESOURCE_KIND: &str = "Resource";
+pub const FORM_KIND: &str = "Form";
+pub const TEMPLATE_KIND: &str = "Template";
+pub const XML_PROPERTIES: &str = "Properties";
+pub const XML_INTERNAL_INFO: &str = "InternalInfo";
+pub const XML_TYPE_NAME: &str = "Type";
+pub const XML_TYPE_ATTRIBUTE: &str = "type";
+pub const XML_SCHEMA_INSTANCE_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+pub const XML_SCHEMA_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema";
+pub const XML_CORE_NAMESPACE: &str = "http://v8.1c.ru/8.1/data/core";
+pub const XML_METADATA_NAMESPACE: &str = "http://v8.1c.ru/8.3/MDClasses";
+pub const XML_READABLE_NAMESPACE: &str = "http://v8.1c.ru/8.3/xcf/readable";
+
+pub const TABLE_DATA_TYPE_PROPERTY: &str = "TableDataType";
+pub const TABLE_KEY_FIELDS_PROPERTY: &str = "KeyFields";
+pub const TABLE_DATA_TYPE_OBJECT: &str = "ObjectData";
+pub const TABLE_DATA_TYPE_RECORD: &str = "NonobjectData";
+pub const TABLE_DATA_TYPE_CODES: &[(&str, i64)] =
+    &[(TABLE_DATA_TYPE_RECORD, 1), (TABLE_DATA_TYPE_OBJECT, 0)];
+
+/// Native XML import uses object-data storage only with exactly one key
+/// field. Both zero and multiple keys normalize to record data on 27/85.
+pub fn normalize_table_data_type(source: &str, key_count: usize) -> &str {
+    if source == TABLE_DATA_TYPE_OBJECT && key_count != 1 {
+        TABLE_DATA_TYPE_RECORD
+    } else {
+        source
+    }
+}
+
+/// Direct built-in external field types on which native import normalizes an
+/// explicitly empty string FillValue to undefined. Unknown named/composite
+/// type sets are not inferred from a spelling or from absence of a string.
+pub fn direct_nonstring_fill_type(namespace: &str, local: &str) -> bool {
+    matches!(
+        (namespace, local),
+        (
+            XML_SCHEMA_NAMESPACE,
+            "decimal" | "boolean" | "dateTime" | "base64Binary"
+        ) | (XML_CORE_NAMESPACE, "UUID")
+    )
+}
+
+/// Service-cache projection measured on the 2214 and 1529 compact EDS
+/// controls. These are class/type vocabulary and wire-format rules, not
+/// exceptions for individual source metadata names.
+pub mod initial_service {
+    pub const UUID_TYPE: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
+    pub const AUTO_ISOLATION: &str = "Auto";
+    pub const REFERENCE_PATTERN: &str = "#";
+    pub const BINARY_PATTERN: &str = "R";
+    pub const STRING: &str = "S";
+    pub const NUMBER: &str = "N";
+    pub const BOOLEAN: &str = "L";
+    pub const DATE: &str = "T";
+    pub const BINARY: &str = "B";
+    pub const STRING_TYPE: &str = "StringType";
+    pub const NUMERIC_TYPE: &str = "NumericType";
+    pub const BOOLEAN_TYPE: &str = "BooleanType";
+    pub const DATETIME_TYPE: &str = "DateTimeType";
+    pub const BINARY_TYPE: &str = "BinaryType";
+
+    pub fn russian_kind(kind: &str) -> &str {
+        match kind {
+            super::super::external_data_source::KIND => "ВнешнийИсточникДанных",
+            super::TABLE_KIND => "Таблица",
+            super::CUBE_KIND => "Куб",
+            super::DIMENSION_TABLE_KIND => "ТаблицаИзмерения",
+            other => other,
+        }
+    }
+
+    pub fn type_index(kind: &str, object: bool) -> Option<&'static [(&'static str, u32)]> {
+        Some(match kind {
+            super::TABLE_KIND if object => &[("Manager", 5), ("Object", 0), ("Ref", 1)],
+            super::TABLE_KIND => &[
+                ("Manager", 5),
+                ("Record", 4),
+                ("RecordSet", 2),
+                ("RecordKey", 3),
+                ("RecordManager", 7),
+            ],
+            super::CUBE_KIND => &[
+                ("Manager", 3),
+                ("Record", 2),
+                ("RecordSet", 0),
+                ("RecordKey", 1),
+                ("RecordManager", 4),
+                ("DimensionTables", 6),
+            ],
+            super::DIMENSION_TABLE_KIND => &[("Manager", 2), ("Ref", 1), ("Object", 0)],
+            _ => return None,
+        })
+    }
+
+    /// The builder's names are validated NCNames before entering these
+    /// exact native XDTO service serializers.
+    pub mod xdto {
+        pub const FIRST_OBJECT_TYPE: &str = "\t\t<objectType";
+        pub const END_PACKAGE: &str = "\t</package>";
+
+        pub fn uuid_property(name: &str) -> String {
+            format!(
+                "\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/core\" name=\"{name}\" type=\"d4p1:UUID\"/>\r\n"
+            )
+        }
+
+        pub fn block(name: &str, lines: Vec<String>) -> String {
+            if lines.is_empty() {
+                format!("\t\t<objectType name=\"{name}\"/>\r\n")
+            } else {
+                format!(
+                    "\t\t<objectType name=\"{name}\">\r\n{}\t\t</objectType>\r\n",
+                    lines.concat()
+                )
+            }
+        }
+
+        pub fn record_set(name: &str, record: &str) -> String {
+            block(name, vec!["\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"Filter\" type=\"d4p1:Filter\"/>\r\n".into(),format!("\t\t\t<property xmlns:d4p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\" name=\"Record\" type=\"d4p1:{record}\" lowerBound=\"0\" upperBound=\"999999999\"/>\r\n")])
+        }
+    }
+}
+
+/// Inline EDS member wrappers around the shared attribute body.
+pub const INLINE_FIELD_RECORD_CODE: i64 = 1;
+pub const INLINE_DIMENSION_RECORD_CODE: i64 = 27;
+pub const INLINE_RESOURCE_RECORD_CODE: i64 = 0;
+
+/// Dimension-table hidden fields created by each XML import, not included in
+/// Designer XML. The member name is a variable string of length 1000; the
+/// parent name has the generated dimension-table ref type.
+pub const DIMENSION_MEMBER_BUILTIN_NAME: &str = "MEMBER_UNIQUE_NAME";
+pub const DIMENSION_PARENT_BUILTIN_NAME: &str = "PARENT_UNIQUE_NAME";
+pub const DIMENSION_MEMBER_BUILTIN_LENGTH: u32 = 1000;
+pub const DIMENSION_REFERENCE_TYPE_SLOT: usize = 6;
+
 pub const CUBE_BODY_ARITY: usize = 27;
 pub const TABLE_BODY_ARITY: usize = 52;
 pub const DIMENSION_TABLE_BODY_ARITY: usize = 33;
@@ -21,6 +266,11 @@ pub const DIMENSION_TABLE_BODY_ARITY: usize = 33;
 pub const CUBE_RECORD_CODE: &str = "0";
 pub const TABLE_RECORD_CODE: &str = "11";
 pub const DIMENSION_TABLE_RECORD_CODE: &str = "0";
+
+/// The descriptor's discriminator and wrapped metadata identity, followed by
+/// the generated categories and the kind-specific property slots.
+pub const BODY_RECORD_CODE_SLOT: usize = 0;
+pub const BODY_HEADER_SLOT: usize = 1;
 
 /// One generated-type category of a child descriptor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -341,6 +591,8 @@ pub const DIMENSION_EXPLANATION_SLOT: usize = 23;
 pub const DIMENSION_INCLUDE_HELP_IN_CONTENTS_SLOT: usize = 24;
 pub const DIMENSION_HIERARCHY_NAME_IN_DATA_SOURCE_SLOT: usize = 26;
 pub const DIMENSION_LEVEL_NUMBER_SLOT: usize = 27;
+/// Bare identity of the hidden parent field.
+pub const DIMENSION_PARENT_FIELD_REF_SLOT: usize = 28;
 pub const DIMENSION_HIERARCHICAL_SLOT: usize = 30;
 pub const DIMENSION_UNFILLED_PARENT_VALUE_SLOT: usize = 29;
 
@@ -372,6 +624,7 @@ pub fn unmodeled_defaults(kind: &str) -> &'static [UnmodeledDefault] {
 
 pub const ROW_COLLECTION_COUNT_SLOT: usize = 2;
 pub const ROW_COLLECTIONS_START: usize = 3;
+pub const COLLECTION_CLASS_SLOT: usize = 0;
 pub const COLLECTION_COUNT_SLOT: usize = 1;
 pub const COLLECTION_ITEMS_START: usize = 2;
 /// The internal typed reference to the `MEMBER_UNIQUE_NAME` field. The

@@ -23,7 +23,7 @@
 //! Tables are read through views over the [`Brace`] tree, so a text the model does not fully understand
 //! still round-trips byte for byte; the few edits (a field inserted, a table moved) are tree surgery.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 
 use crate::brace::{Brace, parse_row, serialize_row};
 use crate::brace_list;
@@ -98,6 +98,15 @@ impl DbSchema {
             .position(|table| table_name(table) == Some(name))
     }
 
+    /// Top-level logical relation name without interpreting its unrelated
+    /// field and index layout.
+    pub fn name_at(&self, position: usize) -> Result<&str> {
+        self.tables
+            .get(position)
+            .and_then(table_name)
+            .context("missing logical table name")
+    }
+
     pub fn view(&self, position: usize) -> Result<TableView<'_>> {
         TableView::new(
             self.tables
@@ -128,6 +137,18 @@ impl DbSchema {
             Some(position) => self.tables.insert(position, entry),
             None => self.tables.push(entry),
         }
+    }
+
+    /// First-publication order for a newly allocated relation. Unlike a
+    /// rebuild, a newly created ConfigChngR stays at its allocation position
+    /// before subsequent constant and job relations.
+    pub fn append_initial(&mut self, entry: Brace) -> Result<()> {
+        let name = table_name(&entry).context("initial table name is absent")?;
+        if self.position(name).is_some() {
+            bail!("initial schema already has table {name}");
+        }
+        self.tables.push(entry);
+        Ok(())
     }
 
     /// Puts a table the platform makes or rebuilds where the platform puts it: at the **end** of the list, in the order it
@@ -339,7 +360,8 @@ impl IndexEntry {
 // ---------------------------------------------------------------------------
 // A view of one table entry.
 
-/// A read-only view of a table or sub-table entry (14 elements).
+/// A read-only view of a table or sub-table entry and its optional native
+/// new-generation index declarations.
 #[derive(Clone, Copy, Debug)]
 pub struct TableView<'a> {
     items: &'a [Brace],
@@ -348,13 +370,18 @@ pub struct TableView<'a> {
 impl<'a> TableView<'a> {
     pub fn new(node: &'a Brace) -> Result<Self> {
         let items = node.as_list().context("a table entry is not a list")?;
-        if items.len() != 14 {
-            bail!("a table entry has {} elements, expected 14", items.len());
+        if items.len() < 14 {
+            bail!(
+                "a table entry has {} elements, expected a complete core",
+                items.len()
+            );
         }
         if items[0].as_str().is_none() || items[4].as_list().is_none() {
             bail!("a table entry has no name or no fields");
         }
-        Ok(Self { items })
+        let view = Self { items };
+        view.additional_index_names()?;
+        Ok(view)
     }
 
     /// `Reference20`, or `VT155` for a sub-table.
@@ -367,6 +394,18 @@ impl<'a> TableView<'a> {
         self.items[1].as_str().unwrap_or_default()
     }
 
+    /// Native table number. In an empty infobase's top-level system schema
+    /// this is the corresponding global DBNames allocation.
+    pub fn number(&self) -> Result<u64> {
+        unsigned(&self.items[2], "a table number")
+    }
+
+    /// Compare the complete stored table definition excluding only its
+    /// assigned top-level number. No unparsed fields are discarded.
+    pub fn same_definition_except_number(&self, other: &Self) -> bool {
+        self.items[..2] == other.items[..2] && self.items[3..] == other.items[3..]
+    }
+
     /// The owner's name for a sub-table.
     pub fn owner_name(&self) -> &'a str {
         self.items[3].as_str().unwrap_or_default()
@@ -374,6 +413,12 @@ impl<'a> TableView<'a> {
 
     pub fn is_subtable(&self) -> bool {
         self.kind() == "I"
+    }
+
+    /// The main object relation, as opposed to an owned sub-table or a
+    /// different native logical table class.
+    pub fn is_object_table(&self) -> bool {
+        self.kind() == "N"
     }
 
     pub fn fields(&self) -> Result<Vec<FieldEntry>> {
@@ -421,6 +466,117 @@ impl<'a> TableView<'a> {
             .with_context(|| format!("table {}", self.name()))
     }
 
+    /// Native new-generation indexes are logical schema declarations rather
+    /// than the ordinary immediate ordinal SQL/File index list.
+    pub fn additional_index_names(&self) -> Result<Vec<&'a str>> {
+        use ibcmd_schema::metadata_child_storage_facts::{
+            ADDITIONAL_INDEX_SCHEMA_KEY, additional_index_schema_name,
+        };
+        let tail = &self.items[13..];
+        let names = match tail {
+            [zero] if zero.as_atom() == Some("0") => Vec::new(),
+            [one, key, value]
+                if one.as_atom() == Some("1")
+                    && key.as_str() == Some(ADDITIONAL_INDEX_SCHEMA_KEY) =>
+            {
+                let names: Vec<_> = value
+                    .as_str()
+                    .context("additional index property is not a string")?
+                    .split(',')
+                    .collect();
+                for (at, name) in names.iter().enumerate() {
+                    ensure!(
+                        *name == additional_index_schema_name(at + 1),
+                        "invalid additional-index ordinal in table property"
+                    );
+                }
+                names
+            }
+            _ => bail!("unclassified table property tail"),
+        };
+        let indexes = self.items[6]
+            .as_list()
+            .context("table index list missing")?;
+        let (count, indexes) = indexes.split_first().context("table index count missing")?;
+        ensure!(
+            unsigned(count, "table index count")? == indexes.len() as u64,
+            "table index count disagrees with declarations"
+        );
+        let available = if names.is_empty() {
+            Vec::new()
+        } else {
+            self.fields()?
+        };
+        let mut ordinal = 0;
+        let mut seen_names = std::collections::BTreeSet::new();
+        for index in indexes {
+            let [
+                name,
+                unique,
+                keys,
+                clustered,
+                option_a,
+                option_b,
+                included,
+                generation,
+                deferred,
+            ] = index.as_list().context("index declaration is not a list")?
+            else {
+                bail!("unclassified index declaration")
+            };
+            let name = name.as_str().context("index name missing")?;
+            ensure!(seen_names.insert(name), "duplicate table index name");
+            match (generation.as_atom(), deferred.as_atom()) {
+                (Some("0"), Some("0")) => ensure!(
+                    !names.contains(&name),
+                    "ordinary index is listed as deferred"
+                ),
+                (Some("1"), Some("1")) => {
+                    ensure!(
+                        names.get(ordinal).copied() == Some(name),
+                        "deferred declaration lacks its ordered new-generation property"
+                    );
+                    ordinal += 1;
+                    ensure!(
+                        [unique, clustered, option_a, option_b]
+                            .into_iter()
+                            .all(|flag| flag.as_atom() == Some("0")),
+                        "unclassified deferred index options"
+                    );
+                    let mut seen = std::collections::BTreeSet::new();
+                    for (required, values) in [(true, keys), (false, included)] {
+                        let (count, fields) = values
+                            .as_list()
+                            .context("deferred index field list missing")?
+                            .split_first()
+                            .context("deferred index field count missing")?;
+                        ensure!(
+                            unsigned(count, "deferred index field count")? == fields.len() as u64
+                                && (!required || !fields.is_empty()),
+                            "invalid deferred index field count"
+                        );
+                        for field in fields {
+                            let field = field
+                                .as_str()
+                                .context("deferred index field name missing")?;
+                            ensure!(
+                                seen.insert(field)
+                                    && available.iter().any(|slot| slot.name == field),
+                                "deferred index field absent or duplicated: {field}"
+                            );
+                        }
+                    }
+                }
+                _ => bail!("unclassified new-generation index flags"),
+            }
+        }
+        ensure!(
+            ordinal == names.len(),
+            "new-generation property lacks all its declarations"
+        );
+        Ok(names)
+    }
+
     /// The fields named by the table's data-separator list (element 9).
     pub fn separators_a(&self) -> Result<Vec<String>> {
         separator_fields(&self.items[9])
@@ -430,6 +586,82 @@ impl<'a> TableView<'a> {
     pub fn separators_b(&self) -> Result<Vec<String>> {
         separator_fields(&self.items[10])
     }
+}
+
+/// Add the measured new-generation logical declaration to a first-publication
+/// table, leaving immediate table/index creation unchanged. The caller has
+/// resolved source field identities to this table's physical logical fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitialAdditionalIndex {
+    pub keys: Vec<String>,
+    pub included: Vec<String>,
+}
+
+pub fn append_initial_additional_indexes(
+    table: &mut Brace,
+    fields: &[InitialAdditionalIndex],
+) -> Result<()> {
+    use ibcmd_schema::metadata_child_storage_facts::{
+        ADDITIONAL_INDEX_SCHEMA_KEY, additional_index_schema_name,
+    };
+    let view = TableView::new(table)?;
+    ensure!(
+        view.additional_index_names()?.is_empty(),
+        "table already has additional indexes"
+    );
+    let available = view.fields()?;
+    let existing = view.indexes()?;
+    let mut declarations = Vec::new();
+    let mut names = Vec::new();
+    for (ordinal, InitialAdditionalIndex { keys, included }) in fields.iter().enumerate() {
+        ensure!(!keys.is_empty(), "additional index has no key fields");
+        let mut seen = std::collections::BTreeSet::new();
+        for key in keys.iter().chain(included) {
+            ensure!(
+                seen.insert(key) && available.iter().any(|slot| &slot.name == key),
+                "additional index names an absent or duplicate field: {key}"
+            );
+        }
+        let name = additional_index_schema_name(ordinal + 1);
+        ensure!(
+            !existing.iter().any(|index| index.name == name),
+            "additional index identity collides with a declared index"
+        );
+        let mut declaration = IndexEntry {
+            name: name.clone(),
+            unique: false,
+            fields: keys.clone(),
+            clustered: false,
+        }
+        .to_brace();
+        let [.., included_fields, generation, deferred] = declaration
+            .as_list_mut()
+            .context("additional index declaration is not a list")?
+            .as_mut_slice()
+        else {
+            unreachable!("index builder provides flags")
+        };
+        *generation = Brace::num(1);
+        *deferred = Brace::num(1);
+        let mut included_list = vec![Brace::atom(included.len())];
+        included_list.extend(included.iter().map(Brace::str));
+        *included_fields = Brace::List(included_list);
+        declarations.push(declaration);
+        names.push(name);
+    }
+    let items = table.as_list_mut().context("table is not a list")?;
+    let indexes = items[6].as_list_mut().context("table index list missing")?;
+    indexes.extend(declarations);
+    indexes[0] = Brace::atom(indexes.len() - 1);
+    items[13] = Brace::flag(!names.is_empty());
+    if !names.is_empty() {
+        items.extend([
+            Brace::str(ADDITIONAL_INDEX_SCHEMA_KEY),
+            Brace::str(names.join(",")),
+        ]);
+    }
+    TableView::new(table)?;
+    Ok(())
 }
 
 /// `{0}` -> nothing; `{1,{{<n>,"<field>"...}}}` -> the names.
@@ -564,18 +796,940 @@ pub fn remove_field_indexes(table: &mut Brace, field: &str) -> Result<Vec<String
 
 /// A declared index `{"<name>",<unique>,{<n>,"<field>"...},0,0,0,{0},0,0}`.
 fn index_brace(name: &str, unique: bool, fields: &[&str]) -> Brace {
+    declared_index_brace(name, unique, false, fields)
+}
+
+fn declared_index_brace(name: &str, unique: bool, clustered: bool, fields: &[&str]) -> Brace {
+    declared_index_with_record_number(name, unique, clustered, false, fields)
+}
+
+fn declared_index_with_record_number(
+    name: &str,
+    unique: bool,
+    clustered: bool,
+    record_number: bool,
+    fields: &[&str],
+) -> Brace {
     let mut names = vec![Brace::atom(fields.len())];
     names.extend(fields.iter().map(|field| Brace::str(*field)));
     Brace::List(vec![
         Brace::str(name),
         Brace::num(i64::from(unique)),
         Brace::List(names),
-        Brace::num(0),
-        Brace::num(0),
+        Brace::num(i64::from(clustered)),
+        Brace::flag(record_number),
         Brace::num(0),
         Brace::List(vec![Brace::num(0)]),
         Brace::num(0),
         Brace::num(0),
+    ])
+}
+
+pub use ibcmd_schema::account_chart as account_chart_layout;
+pub use ibcmd_schema::accounting_register as accounting_register_layout;
+pub use ibcmd_schema::accumulation_register as accumulation_register_layout;
+pub use ibcmd_schema::business_task as business_task_layout;
+mod business_task;
+pub use business_task::*;
+pub use ibcmd_schema::bot_queue;
+pub use ibcmd_schema::calculation_families as calculation_layout;
+pub use ibcmd_schema::characteristic_chart as characteristic_chart_layout;
+pub use ibcmd_schema::document_journal as document_journal_layout;
+pub use ibcmd_schema::external_data_source as external_data_source_layout;
+pub use ibcmd_schema::external_data_source_children as external_data_source_child_layout;
+pub use ibcmd_schema::information_register as information_register_layout;
+pub use ibcmd_schema::initial_cache_phases;
+pub use ibcmd_schema::integration_service as integration_service_layout;
+pub use ibcmd_schema::metadata_child_storage_facts;
+pub use ibcmd_schema::mssql_publication;
+pub use ibcmd_schema::owned_form_references;
+pub use ibcmd_schema::sequence as sequence_layout;
+mod accumulation;
+pub use accumulation::*;
+mod account_chart;
+pub use account_chart::*;
+mod accounting_register;
+pub use accounting_register::*;
+mod calculation;
+pub use calculation::*;
+
+/// The measured reference table of a characteristic chart. Its actual
+/// characteristic value domain is the generated TypeSets pattern, not a
+/// column type: the TypeDescription is stored as a nullable binary body.
+pub fn characteristic_chart_entry(
+    number: u64,
+    hierarchical: bool,
+    code_length: u32,
+    fixed_code: bool,
+    description_length: u32,
+    shared: Vec<FieldEntry>,
+) -> Result<Brace> {
+    use characteristic_chart_layout as l;
+    anyhow::ensure!(
+        number != 0
+            && number <= i64::MAX as u64
+            && code_length > 0
+            && code_length < (1u32 << 31)
+            && description_length > 0
+            && description_length < (1u32 << 31),
+        "invalid characteristic chart table number or string length"
+    );
+    let name = format!("{}{number}", l::TABLE_KIND);
+    let field = |name, tag, a, nullable| {
+        FieldEntry::new(name, nullable, vec![TypeEntry::new(tag, a, 0, "", 0)])
+    };
+    let reference = |field_name, kind| {
+        FieldEntry::new(
+            field_name,
+            false,
+            vec![TypeEntry::new("R", 0, 0, &name, kind)],
+        )
+    };
+    let mut fields = vec![
+        reference("ID", 2),
+        field("Version", "V", 0, false),
+        field("Marked", "L", 0, false),
+        field("PredefinedID", "B", 16, false),
+    ];
+    if hierarchical {
+        fields.extend([reference("ParentID", 3), field("Folder", "L", 0, false)]);
+    }
+    let variable = 1u64 << 31;
+    fields.extend([
+        field(
+            "Code",
+            "S",
+            u64::from(code_length) | if fixed_code { 0 } else { variable },
+            false,
+        ),
+        field(
+            "Description",
+            "S",
+            u64::from(description_length) | variable,
+            false,
+        ),
+        field("Type", "B", variable, true),
+    ]);
+    fields.extend(shared);
+    let mut indexes = vec![
+        index_brace(l::BY_PREDEFINED, false, &["PredefinedID"]),
+        index_brace(l::BY_CODE, true, &["Code", "ID"]),
+        index_brace(l::BY_DESCRIPTION, true, &["Description", "ID"]),
+    ];
+    if hierarchical {
+        indexes.extend([
+            index_brace(
+                l::BY_PARENT_CODE,
+                true,
+                &["ParentID", "Folder", "Code", "ID"],
+            ),
+            index_brace(
+                l::BY_PARENT_DESCRIPTION,
+                true,
+                &["ParentID", "Folder", "Description", "ID"],
+            ),
+        ]);
+    }
+    Ok(brace_list![
+        Brace::str(name),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        Brace::List(
+            std::iter::once(Brace::atom(fields.len()))
+                .chain(fields.iter().map(FieldEntry::to_brace))
+                .collect()
+        ),
+        brace_list![Brace::num(0)],
+        Brace::List(
+            std::iter::once(Brace::atom(indexes.len()))
+                .chain(indexes)
+                .collect()
+        ),
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// New empty incoming-message queue for a base-configuration Bot, with
+/// the native unique recipient/message and recipient/position indexes.
+pub fn bot_queue_entry(number: u64) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("Bot queue DBNames number is outside the native range");
+    }
+    let fields = bot_queue::FIELDS.iter().map(|(name, tag, a, b, nullable)| {
+        FieldEntry::new(name, *nullable, vec![TypeEntry::new(tag, *a, *b, "", 0)]).to_brace()
+    });
+    let indexes = bot_queue::INDEXES
+        .iter()
+        .map(|(name, clustered, fields)| declared_index_brace(name, true, *clustered, fields));
+    Ok(brace_list![
+        Brace::str(format!("{}{number}", bot_queue::TABLE_KIND)),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        Brace::List(
+            std::iter::once(Brace::atom(bot_queue::FIELDS.len()))
+                .chain(fields)
+                .collect()
+        ),
+        brace_list![Brace::num(0)],
+        Brace::List(
+            std::iter::once(Brace::atom(bot_queue::INDEXES.len()))
+                .chain(indexes)
+                .collect()
+        ),
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// The three initially empty owner-specific native integration-service
+/// relations. Their schema-owned relation order is also the DBNames order.
+pub fn integration_service_entries(numbers: [u64; 3]) -> Result<Vec<Brace>> {
+    ensure!(
+        numbers[0] != 0
+            && numbers[2] <= i64::MAX as u64
+            && numbers
+                .windows(2)
+                .all(|pair| pair[0].checked_add(1) == Some(pair[1])),
+        "IntegrationService DBNames numbers are not consecutive in the native range"
+    );
+    integration_service_layout::RELATIONS
+        .iter()
+        .zip(numbers)
+        .map(|(layout, number)| {
+            let fields = layout
+                .fields
+                .iter()
+                .map(|(name, tag, length, precision, nullable)| {
+                    FieldEntry::new(
+                        name,
+                        *nullable,
+                        vec![TypeEntry::new(tag, *length, *precision, "", 0)],
+                    )
+                    .to_brace()
+                });
+            let indexes = layout
+                .indexes
+                .iter()
+                .map(|(name, unique, clustered, fields)| {
+                    declared_index_brace(name, *unique, *clustered, fields)
+                });
+            Ok(brace_list![
+                Brace::str(format!("{}{number}", layout.kind)),
+                Brace::str("N"),
+                Brace::atom(number),
+                Brace::str(""),
+                Brace::List(
+                    std::iter::once(Brace::atom(layout.fields.len()))
+                        .chain(fields)
+                        .collect()
+                ),
+                brace_list![Brace::num(0)],
+                Brace::List(
+                    std::iter::once(Brace::atom(layout.indexes.len()))
+                        .chain(indexes)
+                        .collect()
+                ),
+                Brace::num(1),
+                Brace::str("S"),
+                brace_list![Brace::num(0)],
+                brace_list![Brace::num(0)],
+                Brace::str(""),
+                Brace::num(0),
+                Brace::num(0)
+            ])
+        })
+        .collect()
+}
+
+/// The native empty global connection-parameter relation. It stores no
+/// connection details on first publication of metadata-only source roots.
+pub fn external_data_source_parameters_entry(number: u64) -> Result<Brace> {
+    use external_data_source_layout as l;
+    anyhow::ensure!(
+        number > 0 && number <= i64::MAX as u64,
+        "external parameter DBNames number is outside the native range"
+    );
+    let fields = l::PARAMETERS_FIELDS
+        .iter()
+        .map(|(name, tag, a, b, nullable)| {
+            FieldEntry::new(name, *nullable, vec![TypeEntry::new(tag, *a, *b, "", 0)]).to_brace()
+        });
+    let index = declared_index_brace(
+        l::PARAMETERS_INDEX_NAME,
+        true,
+        true,
+        l::PARAMETERS_INDEX_FIELDS,
+    );
+    Ok(brace_list![
+        Brace::str(l::PARAMETERS_TABLE_KIND),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        Brace::List(
+            std::iter::once(Brace::atom(l::PARAMETERS_FIELDS.len()))
+                .chain(fields)
+                .collect()
+        ),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(1), index],
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// Main and boundary relations of a newly created sequence. The caller
+/// supplies physical recorder numbers, typed dimensions and allocated shared
+/// properties; no database-specific DDL logic is duplicated here.
+pub fn sequence_entries(
+    main: u64,
+    boundary: u64,
+    recorders: &[u64],
+    dimensions: &[FieldEntry],
+    shared: &[(FieldEntry, Option<u64>)],
+) -> Result<[Brace; 2]> {
+    use sequence_layout as l;
+    anyhow::ensure!(
+        main > 0
+            && boundary > 0
+            && main != boundary
+            && !recorders.is_empty()
+            && recorders.iter().all(|n| *n > 0),
+        "invalid Sequence relation identities"
+    );
+    let period = FieldEntry::new("Period", false, vec![TypeEntry::new("T", 0, 0, "", 0)]);
+    let recorder = match recorders {
+        [number] => TypeEntry::new("R", 0, 0, &format!("Document{number}"), 3),
+        _ => TypeEntry::new("R", 0, 0, "", 4),
+    };
+    let mut main_fields = vec![
+        period.clone(),
+        FieldEntry::new("Recorder", false, vec![recorder]),
+    ];
+    main_fields.extend_from_slice(dimensions);
+    main_fields.extend(shared.iter().map(|(field, _)| field.clone()));
+    let dims = dimensions
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect::<Vec<_>>();
+    let dims_period_recorder = dims
+        .iter()
+        .copied()
+        .chain(["Period", "Recorder"])
+        .collect::<Vec<_>>();
+    let mut main_indexes = vec![
+        declared_index_brace("ByRecorder", dims.is_empty(), true, &["Recorder"]),
+        declared_index_brace("ByDims", true, false, &dims_period_recorder),
+    ];
+    for (field, index) in shared {
+        if let Some(number) = index {
+            main_indexes.push(declared_index_brace(
+                &format!("{}{number}", l::SHARED_INDEX_KIND),
+                false,
+                false,
+                &[&field.name],
+            ));
+        }
+    }
+    let mut boundary_fields = dimensions.to_vec();
+    boundary_fields.push(period);
+    boundary_fields.push(FieldEntry::new(
+        "Recorder",
+        false,
+        vec![
+            TypeEntry::new("E", 0, 0, "", 0),
+            TypeEntry::new("R", 0, 0, "", 4),
+        ],
+    ));
+    let boundary_indexes = if dims.is_empty() {
+        Vec::new()
+    } else {
+        vec![declared_index_brace("ByDims", true, true, &dims)]
+    };
+    let relation =
+        |kind: &str, number: u64, fields: Vec<FieldEntry>, indexes: Vec<Brace>| -> Brace {
+            let fields = Brace::List(
+                std::iter::once(Brace::atom(fields.len()))
+                    .chain(fields.iter().map(FieldEntry::to_brace))
+                    .collect(),
+            );
+            let indexes = Brace::List(
+                std::iter::once(Brace::atom(indexes.len()))
+                    .chain(indexes)
+                    .collect(),
+            );
+            brace_list![
+                Brace::str(format!("{kind}{number}")),
+                Brace::str("N"),
+                Brace::atom(number),
+                Brace::str(""),
+                fields,
+                brace_list![Brace::num(0)],
+                indexes,
+                Brace::num(1),
+                Brace::str("S"),
+                brace_list![Brace::num(0)],
+                brace_list![Brace::num(0)],
+                Brace::str(""),
+                Brace::num(0),
+                Brace::num(0)
+            ]
+        };
+    Ok([
+        relation(l::TABLE_KIND, main, main_fields, main_indexes),
+        relation(
+            l::BOUNDARY_KIND,
+            boundary,
+            boundary_fields,
+            boundary_indexes,
+        ),
+    ])
+}
+
+/// Typed relation inventory for an empty initial information register.
+pub struct InformationRegisterRelations {
+    pub main: u64,
+    pub options: Option<u64>,
+    pub last: Option<u64>,
+    pub first: Option<u64>,
+}
+
+/// The supported native relations, including virtual-query backing tables.
+/// All SQL/File providers interpret these same schema entries.
+pub fn information_register_entries(
+    numbers: &InformationRegisterRelations,
+    periodical: bool,
+    recorder: Option<u64>,
+    dimensions: &[FieldEntry],
+    values: &[FieldEntry],
+) -> Result<Vec<Brace>> {
+    use information_register_layout as l;
+    anyhow::ensure!(
+        numbers.main > 0 && !dimensions.is_empty(),
+        "invalid information register relation inventory"
+    );
+    anyhow::ensure!(
+        recorder.is_none() || !periodical,
+        "unmeasured periodical recorder register"
+    );
+    anyhow::ensure!(
+        numbers.options.is_some() == (numbers.first.is_some() || numbers.last.is_some())
+            && (numbers.options.is_none() || periodical),
+        "invalid information register totals relation inventory"
+    );
+    let mut fields = Vec::new();
+    if periodical {
+        fields.push(FieldEntry::new(
+            "Period",
+            false,
+            vec![TypeEntry::new("T", 0, 0, "", 0)],
+        ));
+    }
+    if let Some(number) = recorder {
+        anyhow::ensure!(number > 0, "invalid information register recorder number");
+        fields.extend([
+            FieldEntry::new(
+                "Recorder",
+                false,
+                vec![TypeEntry::new("R", 0, 0, &format!("Document{number}"), 3)],
+            ),
+            FieldEntry::new("LineNo", false, vec![TypeEntry::new("N", 9, 0, "", 0)]),
+            FieldEntry::new("Active", false, vec![TypeEntry::new("L", 0, 0, "", 0)]),
+        ]);
+    }
+    fields.extend_from_slice(dimensions);
+    fields.extend_from_slice(values);
+    let mut dims = dimensions
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect::<Vec<_>>();
+    let mut indexes = Vec::new();
+    if periodical {
+        let by_period = std::iter::once("Period")
+            .chain(dims.iter().copied())
+            .collect::<Vec<_>>();
+        indexes.push(declared_index_brace("ByPeriod", true, false, &by_period));
+        dims.push("Period");
+    }
+    if recorder.is_some() {
+        // Recorder indexes carry the native record-number flag in addition
+        // to uniqueness and clustering.
+        indexes.push(declared_index_with_record_number(
+            "ByRecorder",
+            true,
+            true,
+            true,
+            &["Recorder", "LineNo"],
+        ));
+    }
+    let by_dims = declared_index_brace("ByDims", recorder.is_none(), recorder.is_none(), &dims);
+    indexes.push(by_dims.clone());
+    let relation = |kind: &str, number: u64, fields: &[FieldEntry], indexes: Vec<Brace>| -> Brace {
+        brace_list![
+            Brace::str(format!("{kind}{number}")),
+            Brace::str("N"),
+            Brace::atom(number),
+            Brace::str(""),
+            Brace::List(
+                std::iter::once(Brace::atom(fields.len()))
+                    .chain(fields.iter().map(FieldEntry::to_brace))
+                    .collect()
+            ),
+            brace_list![Brace::num(0)],
+            Brace::List(
+                std::iter::once(Brace::atom(indexes.len()))
+                    .chain(indexes)
+                    .collect()
+            ),
+            Brace::num(1),
+            Brace::str("S"),
+            brace_list![Brace::num(0)],
+            brace_list![Brace::num(0)],
+            Brace::str(""),
+            Brace::num(0),
+            Brace::num(0)
+        ]
+    };
+    let mut result = vec![relation(l::TABLE_KIND, numbers.main, &fields, indexes)];
+    if let Some(number) = numbers.options {
+        result.push(relation(
+            l::OPTION_KIND,
+            number,
+            &[FieldEntry::new(
+                "SliceUsing",
+                false,
+                vec![TypeEntry::new("L", 0, 0, "", 0)],
+            )],
+            Vec::new(),
+        ));
+    }
+    for (kind, number) in [
+        (l::SLICE_LAST_KIND, numbers.last),
+        (l::SLICE_FIRST_KIND, numbers.first),
+    ] {
+        if let Some(number) = number {
+            result.push(relation(kind, number, &fields, vec![by_dims.clone()]));
+        }
+    }
+    Ok(result)
+}
+
+/// Initial empty journal relation. Column fields and the number are already
+/// resolved from the declared documents; no runtime events are fabricated.
+pub fn document_journal_entry(
+    number: u64,
+    documents: &[u64],
+    number_types: Vec<TypeEntry>,
+    columns: &[(
+        FieldEntry,
+        document_journal_layout::ColumnIndex,
+        Option<u64>,
+    )],
+    shared_columns: &[(
+        FieldEntry,
+        document_journal_layout::ColumnIndex,
+        Option<u64>,
+    )],
+) -> Result<Brace> {
+    use document_journal_layout::{self as l, ColumnIndex};
+    anyhow::ensure!(
+        number > 0
+            && !documents.is_empty()
+            && documents.iter().all(|n| *n > 0)
+            && !number_types.is_empty(),
+        "invalid DocumentJournal relation identities or number"
+    );
+    let document = if let [one] = documents {
+        TypeEntry::new("R", 0, 0, &format!("Document{one}"), 3)
+    } else {
+        TypeEntry::new("R", 0, 0, "", 4)
+    };
+    let mut fields = vec![
+        FieldEntry::new("Document", false, vec![document]),
+        FieldEntry::new("Date_Time", false, vec![TypeEntry::new("T", 0, 0, "", 0)]),
+        FieldEntry::new("Marked", false, vec![TypeEntry::new("L", 0, 0, "", 0)]),
+        FieldEntry::new("Posted", false, vec![TypeEntry::new("L", 0, 0, "", 0)]),
+        FieldEntry::new("Number", false, number_types),
+    ];
+    let date_keys = ["Date_Time", "Document", "Marked"];
+    // Only own columns extend the date order. Shared indexed fields use
+    // the same own-column extras but never contribute their own keys to it.
+    let own_extras = columns
+        .iter()
+        .filter(|(_, mode, _)| *mode == ColumnIndex::AdditionalOrder)
+        .map(|(field, _, _)| field.name.as_str())
+        .collect::<Vec<_>>();
+    let date_order = date_keys
+        .into_iter()
+        .chain(own_extras.iter().copied())
+        .collect::<Vec<_>>();
+    let mut indexes = vec![
+        declared_index_brace(l::BY_DOCUMENT, true, true, &["Document"]),
+        declared_index_brace(l::BY_DOCUMENT_DATE, true, false, &date_order),
+    ];
+    for (field, mode, index) in columns.iter().chain(shared_columns) {
+        fields.push(field.clone());
+        match (mode, index) {
+            (ColumnIndex::None, None) => {}
+            (ColumnIndex::Index, Some(id)) => indexes.push(declared_index_brace(
+                &format!("{}{id}", l::BY_FIELD),
+                true,
+                false,
+                &[&field.name, "Document"],
+            )),
+            (ColumnIndex::AdditionalOrder, Some(id)) => {
+                let keys = std::iter::once(field.name.as_str())
+                    .chain(date_keys)
+                    .chain(
+                        own_extras
+                            .iter()
+                            .copied()
+                            .filter(|name| *name != field.name.as_str()),
+                    )
+                    .collect::<Vec<_>>();
+                indexes.push(declared_index_brace(
+                    &format!("{}{id}", l::BY_FIELD),
+                    true,
+                    false,
+                    &keys,
+                ));
+            }
+            _ => bail!("DocumentJournal column indexing and number diverge"),
+        }
+    }
+    let fields = Brace::List(
+        std::iter::once(Brace::atom(fields.len()))
+            .chain(fields.iter().map(FieldEntry::to_brace))
+            .collect(),
+    );
+    let indexes = Brace::List(
+        std::iter::once(Brace::atom(indexes.len()))
+            .chain(indexes)
+            .collect(),
+    );
+    Ok(brace_list![
+        Brace::str(format!("{}{number}", l::TABLE_KIND)),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        fields,
+        brace_list![Brace::num(0)],
+        indexes,
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// The native main table of an enumeration without data separators. The
+/// enum values are records, not additional fields or DBNames allocations.
+/// The common physical table lowering owns the implicit reference primary
+/// key as well as the declared `ByOrder` index.
+pub fn enum_main_entry(number: u64) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("enumeration DBNames number is outside the native range");
+    }
+    let table = format!("Enum{number}");
+    let id = FieldEntry::new("ID", false, vec![TypeEntry::new("R", 0, 0, &table, 2)]);
+    let order = FieldEntry::new("EnumOrder", false, vec![TypeEntry::new("N", 10, 0, "", 0)]);
+    Ok(brace_list![
+        Brace::str(table),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![Brace::num(2), id.to_brace(), order.to_brace()],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(1),
+            index_brace("ByOrder", true, &["EnumOrder", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// A native base-configuration constant's singleton relation. Its value
+/// uses the ordinary measured field lowering; RecordKey is a clustered key.
+pub fn constant_main_entry(number: u64, field_number: u64, types: Vec<TypeEntry>) -> Result<Brace> {
+    use crate::service_cache::{
+        CONSTANT_RECORD_KEY_FIELD, CONSTANT_TABLE_KIND, CONSTANT_VALUE_KIND,
+    };
+    if number == 0
+        || field_number
+            != number
+                .checked_add(1)
+                .context("constant allocation overflow")?
+        || field_number > i64::MAX as u64
+        || types.is_empty()
+    {
+        bail!("invalid constant DBNames allocation or value pattern");
+    }
+    let value = FieldEntry::new(
+        &format!("{CONSTANT_VALUE_KIND}{field_number}"),
+        false,
+        types,
+    );
+    let record_key = FieldEntry::new(
+        CONSTANT_RECORD_KEY_FIELD,
+        false,
+        vec![TypeEntry::new("B", 1, 0, "", 0)],
+    );
+    Ok(brace_list![
+        Brace::str(format!("{CONSTANT_TABLE_KIND}{number}")),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![Brace::num(2), value.to_brace(), record_key.to_brace()],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(1),
+            declared_index_brace("ByKey", true, true, &[CONSTANT_RECORD_KEY_FIELD])
+        ],
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// The measured native Node main relation, before change-registration,
+/// distributed-infobase and user-member lowering.
+pub fn node_main_entry(number: u64, code_length: u32, description_length: u32) -> Result<Brace> {
+    node_main_entry_with_shape(number, code_length, description_length, true)
+}
+
+/// CodeAllowedLength changes the physical string type; Description remains
+/// variable. Native import normalizes a zero user-facing length to its
+/// declared default before this stored descriptor reaches publication.
+pub fn node_main_entry_with_shape(
+    number: u64,
+    code_length: u32,
+    description_length: u32,
+    code_variable: bool,
+) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("exchange plan DBNames number is outside the native range");
+    }
+    if !(1..=36).contains(&code_length) || !(1..=250).contains(&description_length) {
+        bail!("unmeasured exchange plan code or description length");
+    }
+    let table = format!("Node{number}");
+    let field = |name, tag, width| {
+        FieldEntry::new(name, false, vec![TypeEntry::new(tag, width, 0, "", 0)]).to_brace()
+    };
+    let id = FieldEntry::new("ID", false, vec![TypeEntry::new("R", 0, 0, &table, 2)]);
+    let variable_width = |width: u32| u64::from(width | 0x8000_0000);
+    Ok(brace_list![
+        Brace::str(table),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![
+            Brace::num(9),
+            id.to_brace(),
+            field("Version", "V", 0),
+            field("Marked", "L", 0),
+            field(
+                "Code",
+                "S",
+                if code_variable {
+                    variable_width(code_length)
+                } else {
+                    u64::from(code_length)
+                }
+            ),
+            field("Description", "S", variable_width(description_length)),
+            field("SentNo", "N", 10),
+            field("ReceivedNo", "N", 10),
+            field("PredefinedID", "B", 16),
+            field("LastUpdate", "T", 0)
+        ],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(3),
+            index_brace("PredefinedID", false, &["PredefinedID"]),
+            index_brace("Code", true, &["Code", "ID"]),
+            index_brace("Descr", true, &["Description", "ID"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// Append a validated run of declared indexes after a complete initial
+/// standard index list. Existing entries and their option bytes are retained.
+pub fn append_declared_indexes(table: &mut Brace, declarations: Vec<Brace>) -> Result<()> {
+    let view = TableView::new(table)?;
+    let fields = view
+        .fields()?
+        .into_iter()
+        .map(|field| field.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut names = view
+        .indexes()?
+        .into_iter()
+        .map(|index| index.name)
+        .collect::<std::collections::BTreeSet<_>>();
+    for declaration in &declarations {
+        let index = IndexEntry::parse(declaration)?;
+        if index.fields.is_empty()
+            || !index.fields.iter().all(|field| fields.contains(field))
+            || !names.insert(index.name)
+        {
+            bail!("invalid or duplicate generated declared index");
+        }
+    }
+    let indexes = table
+        .as_list_mut()
+        .and_then(|items| items.get_mut(6))
+        .and_then(Brace::as_list_mut)
+        .context("table entry has no index list")?;
+    indexes.extend(declarations);
+    indexes[0] = Brace::atom(indexes.len() - 1);
+    Ok(())
+}
+
+/// The singleton configuration change register created by a distributed
+/// infobase ExchangePlan. Its physical extension-properties relation is
+/// lowered by the same implicit section-key machinery as other relations.
+pub fn configuration_change_entry(number: u64) -> Result<Brace> {
+    if number == 0 || number > i64::MAX as u64 {
+        bail!("configuration change register number is outside the native range");
+    }
+    let field = |name, nullable, tag, width, reference, mode| {
+        FieldEntry::new(
+            name,
+            nullable,
+            vec![TypeEntry::new(tag, width, 0, reference, mode)],
+        )
+        .to_brace()
+    };
+    let extension = brace_list![
+        Brace::str("ExtProps"),
+        Brace::str("I"),
+        Brace::num(0),
+        Brace::str("ConfigChngR"),
+        brace_list![
+            Brace::num(1),
+            field("FileName", false, "S", 0x8000_0080, "", 0)
+        ],
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::num(1),
+        Brace::str("S"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ];
+    Ok(brace_list![
+        Brace::str("ConfigChngR"),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![
+            Brace::num(4),
+            field("Node", false, "R", 0, "", 4),
+            field("MessageNo", true, "N", 10, "", 0),
+            field("MDObjID", false, "B", 16, "", 0),
+            field("ID", false, "R", 0, "ConfigChngR", 2)
+        ],
+        brace_list![Brace::num(1), extension],
+        brace_list![
+            Brace::num(2),
+            index_brace("ByNodeMsg", true, &["Node", "MessageNo", "MDObjID"]),
+            index_brace("ByDataKey", true, &["MDObjID", "Node"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
+    ])
+}
+
+/// Change-registration relation for a measured reference owner. A content
+/// membership requires the relation even when automatic recording is denied.
+pub fn reference_change_entry(number: u64, owner_table: &str, main_kind: &str) -> Result<Brace> {
+    if number == 0
+        || number > i64::MAX as u64
+        || !matches!(main_kind, "Reference" | "Document")
+        || !owner_table
+            .strip_prefix(main_kind)
+            .is_some_and(|suffix| suffix.parse::<u64>().is_ok_and(|number| number > 0))
+    {
+        bail!("invalid measured change-registration owner or DBNames number");
+    }
+    let table = format!("{main_kind}ChngR{number}");
+    let field = |name, nullable, tag, width, reference, mode| {
+        FieldEntry::new(
+            name,
+            nullable,
+            vec![TypeEntry::new(tag, width, 0, reference, mode)],
+        )
+        .to_brace()
+    };
+    Ok(brace_list![
+        Brace::str(table),
+        Brace::str("N"),
+        Brace::atom(number),
+        Brace::str(""),
+        brace_list![
+            Brace::num(3),
+            field("Node", false, "R", 0, "", 4),
+            field("MessageNo", true, "N", 10, "", 0),
+            field("ID", false, "R", 0, owner_table, 3)
+        ],
+        brace_list![Brace::num(0)],
+        brace_list![
+            Brace::num(2),
+            index_brace("ByNodeMsg", true, &["Node", "MessageNo", "ID"]),
+            declared_index_brace("ByDataKey", true, true, &["ID", "Node"])
+        ],
+        Brace::num(1),
+        Brace::str("R"),
+        brace_list![Brace::num(0)],
+        brace_list![Brace::num(0)],
+        Brace::str(""),
+        Brace::num(0),
+        Brace::num(0)
     ])
 }
 
@@ -835,9 +1989,15 @@ pub fn push_subtable(table: &mut Brace, subtable: Brace) -> Result<()> {
 // ---------------------------------------------------------------------------
 // The SQL a table stands for.
 
-/// A SQL Server column type of the model.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A storage type before backend-specific SQL rendering.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub enum SqlType {
+    /// Logical `L`, lowered to binary(1) on SQL Server and boolean on PostgreSQL.
+    Boolean,
+    /// A typed reference or a tabular section's owner reference.
+    Reference,
+    /// The tabular section's implicit `_KeyField`.
+    TableKey,
     Binary(u32),
     VarBinary(u32),
     VarBinaryMax,
@@ -851,10 +2011,42 @@ pub enum SqlType {
     Timestamp,
 }
 
+#[cfg(test)]
+mod backend_type_tests {
+    use super::*;
+
+    #[test]
+    fn a_boolean_keeps_its_identity_before_backend_lowering() {
+        let logical = sql_type(&TypeEntry::new("L", 0, 0, "", 0)).unwrap();
+        let binary = sql_type(&TypeEntry::new("B", 1, 0, "", 0)).unwrap();
+        assert_ne!(
+            logical, binary,
+            "PostgreSQL stores L as boolean and B as bytea"
+        );
+        assert_eq!(logical.ddl(), "binary(1)");
+        assert_eq!(binary.ddl(), "binary(1)");
+    }
+}
+
 impl SqlType {
+    /// Lower logical storage roles to the SQL Server physical type. Keeping
+    /// this conversion explicit lets physical-schema checks reuse one rule
+    /// for binary columns without losing the source role in the plan.
+    pub fn mssql_storage_type(&self) -> Self {
+        match self {
+            Self::Boolean => Self::Binary(1),
+            Self::Reference => Self::Binary(16),
+            Self::TableKey => Self::Binary(4),
+            other => other.clone(),
+        }
+    }
+
     /// As the platform's DDL spells it (`numeric(7, 0)`).
     pub fn ddl(&self) -> String {
         match self {
+            Self::Boolean => "binary(1)".to_owned(),
+            Self::Reference => "binary(16)".to_owned(),
+            Self::TableKey => "binary(4)".to_owned(),
             Self::Binary(n) => format!("binary({n})"),
             Self::VarBinary(n) => format!("varbinary({n})"),
             Self::VarBinaryMax => "varbinary(max)".to_owned(),
@@ -871,7 +2063,8 @@ impl SqlType {
 }
 
 /// A column of a physical table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Column {
     pub name: String,
     pub sql_type: SqlType,
@@ -903,7 +2096,8 @@ impl Column {
 }
 
 /// An index of a physical table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct IndexDef {
     /// The SQL name; empty for the inline primary key, which SQL Server names.
     pub name: String,
@@ -913,7 +2107,8 @@ pub struct IndexDef {
 }
 
 /// One physical table with its indexes in the platform's creation order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct PhysicalTable {
     /// `_Reference20`, `_Reference20_VT155`.
     pub name: String,
@@ -939,7 +2134,7 @@ pub fn sql_type(entry: &TypeEntry) -> Result<SqlType> {
                 SqlType::Binary(a as u32)
             }
         }
-        "L" => SqlType::Binary(1),
+        "L" => SqlType::Boolean,
         "N" => match entry.six {
             Some(1 | 2) if entry.b == 0 => {
                 if a <= 10 {
@@ -1013,7 +2208,11 @@ pub fn field_columns(field: &FieldEntry) -> Result<Vec<Column>> {
                 }
                 columns.push(column(
                     format!("{base}{}", if multi { "_RRRef" } else { "RRef" }),
-                    SqlType::Binary(16),
+                    if entry.reference.is_empty() {
+                        SqlType::Binary(16)
+                    } else {
+                        SqlType::Reference
+                    },
                     false,
                 ));
             }
@@ -1021,6 +2220,109 @@ pub fn field_columns(field: &FieldEntry) -> Result<Vec<Column>> {
         }
     }
     Ok(columns)
+}
+
+/// The native composite discriminator values for Undefined and a reference.
+/// See 1C's storage rules for composite types (ITS i8101828).
+pub const UNDEFINED_DISCRIMINATOR: [u8; 1] = [1];
+pub const REFERENCE_DISCRIMINATOR: [u8; 1] = [7];
+
+/// Bind a logical reference field to its actual physical columns without
+/// guessing by a suffix on arbitrary database columns. A missing target means
+/// the native table-number column specifies the reference type per record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReferenceColumnLayout {
+    pub target: Option<String>,
+    pub id: Column,
+    pub table_type: Option<Column>,
+    pub discriminator: Option<Column>,
+    pub inactive: Vec<Column>,
+}
+
+pub fn reference_column_layout(field: &FieldEntry) -> Result<Option<ReferenceColumnLayout>> {
+    let references = field
+        .types
+        .iter()
+        .filter(|entry| entry.tag == "R")
+        .collect::<Vec<_>>();
+    if references.is_empty() {
+        return Ok(None);
+    }
+    let [reference] = references.as_slice() else {
+        bail!(
+            "field {} has ambiguous physical reference types",
+            field.name
+        );
+    };
+    // Native R/k=2 is the record's own identity, not a dependent field.
+    // Generated identity rows are managed by their relation's own plan.
+    if reference.k == 2 {
+        ensure!(
+            field.types.len() == 1,
+            "record identity has a composite reference layout"
+        );
+        return Ok(None);
+    }
+    let mut columns = field_columns(field)?;
+    let multi = field.types.len() > 1;
+    let base = format!("_{}", field.name);
+    let take = |columns: &mut Vec<Column>, name: &str| -> Result<Column> {
+        let hits = columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| column.name == name)
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>();
+        let [at] = hits.as_slice() else {
+            bail!(
+                "field {} has ambiguous physical reference component {name}",
+                field.name
+            )
+        };
+        Ok(columns.remove(*at))
+    };
+    let id = take(
+        &mut columns,
+        &format!("{base}{}", if multi { "_RRRef" } else { "RRef" }),
+    )?;
+    let target = (!reference.reference.is_empty()).then(|| reference.reference.clone());
+    let table_type = if target.is_none() {
+        Some(take(
+            &mut columns,
+            &format!("{base}{}", if multi { "_RTRef" } else { "TRef" }),
+        )?)
+    } else {
+        None
+    };
+    let discriminator = if field.types.iter().any(|entry| entry.tag == "E") {
+        Some(take(&mut columns, &format!("{base}_TYPE"))?)
+    } else {
+        None
+    };
+    ensure!(
+        id.sql_type
+            == if target.is_some() {
+                SqlType::Reference
+            } else {
+                SqlType::Binary(16)
+            }
+            && table_type
+                .as_ref()
+                .is_none_or(|column| column.sql_type == SqlType::Binary(4))
+            && discriminator
+                .as_ref()
+                .is_none_or(|column| column.sql_type == SqlType::Binary(1))
+            && (!multi || discriminator.is_some()),
+        "field {} has an inconsistent physical reference layout",
+        field.name
+    );
+    Ok(Some(ReferenceColumnLayout {
+        target,
+        id,
+        table_type,
+        discriminator,
+        inactive: columns,
+    }))
 }
 
 /// The columns a field list stands for, plus the sub-table extras when the
@@ -1031,13 +2333,13 @@ pub fn table_columns(table: &TableView<'_>, owner: Option<&TableView<'_>>) -> Re
     if let Some(owner) = owner {
         columns.push(Column::plain(
             format!("_{}_IDRRef", owner.name()),
-            SqlType::Binary(16),
+            SqlType::Reference,
             false,
         ));
         columns.extend(separator_columns(owner, &owner.separators_b()?)?);
         columns.push(Column::plain(
             "_KeyField".to_owned(),
-            SqlType::Binary(4),
+            SqlType::TableKey,
             false,
         ));
     }
@@ -1095,7 +2397,20 @@ pub fn declared_indexes(
     table: &TableView<'_>,
     owner: Option<&TableView<'_>>,
 ) -> Result<Vec<IndexDef>> {
+    Ok(declared_indexes_lossless(table, owner)?
+        .into_iter()
+        .map(|index| cut_index(index.name, index.unique, index.clustered, index.columns))
+        .collect())
+}
+
+/// Declared key columns before any server-specific count or uniqueness lowering.
+/// Backends must apply only their own evidenced physical limits.
+pub fn declared_indexes_lossless(
+    table: &TableView<'_>,
+    owner: Option<&TableView<'_>>,
+) -> Result<Vec<IndexDef>> {
     let fields = table.fields()?;
+    let additional = table.additional_index_names()?;
     let mut out = Vec::new();
     match owner {
         None => {
@@ -1105,16 +2420,19 @@ pub fn declared_indexes(
                 prefix.extend(field_column_names(&fields, &name)?);
             }
             for (position, index) in table.indexes()?.iter().enumerate() {
+                if additional.contains(&index.name.as_str()) {
+                    continue;
+                }
                 let mut columns = prefix.clone();
                 for name in &index.fields {
                     columns.extend(field_column_names(&fields, name)?);
                 }
-                out.push(cut_index(
-                    format!("{sql_name}_{}", position + 1),
-                    index.unique,
-                    index.clustered,
+                out.push(IndexDef {
+                    name: format!("{sql_name}_{}", position + 1),
+                    unique: index.unique,
+                    clustered: index.clustered,
                     columns,
-                ));
+                });
             }
         }
         Some(owner) => {
@@ -1126,6 +2444,9 @@ pub fn declared_indexes(
             }
             let owner_key = format!("_{}_IDRRef", owner.name());
             for (position, index) in table.indexes()?.iter().enumerate() {
+                if additional.contains(&index.name.as_str()) {
+                    continue;
+                }
                 let mut columns = prefix.clone();
                 for name in &index.fields {
                     if name == "ID" {
@@ -1134,12 +2455,12 @@ pub fn declared_indexes(
                         columns.extend(field_column_names(&fields, name)?);
                     }
                 }
-                out.push(cut_index(
-                    format!("{sql_name}_{}", position + 1),
-                    index.unique,
-                    index.clustered,
+                out.push(IndexDef {
+                    name: format!("{sql_name}_{}", position + 1),
+                    unique: index.unique,
+                    clustered: index.clustered,
                     columns,
-                ));
+                });
             }
         }
     }
@@ -1254,12 +2575,28 @@ pub fn physical_tables(object: &TableView<'_>) -> Result<Vec<PhysicalTable>> {
 
 /// `create table dbo._X<suffix> (...)` as the platform writes it.
 pub fn create_table_sql(table: &PhysicalTable, suffix: &str) -> String {
+    render_create_table(table, suffix, false)
+}
+
+/// First-publication final catalog rule. The native CREATE TABLE trace has
+/// a plain inline primary key, but its published clustered primary index
+/// always disables page locks. Specify those measured options atomically
+/// when creating the new relation. The raw trace renderer remains exact.
+pub fn create_first_publication_table_sql(table: &PhysicalTable, suffix: &str) -> String {
+    render_create_table(table, suffix, true)
+}
+
+fn render_create_table(table: &PhysicalTable, suffix: &str, first_publication: bool) -> String {
     let body = table
         .columns
         .iter()
         .map(|column| {
             let inline = if table.inline_pk.as_deref() == Some(column.name.as_str()) {
-                " primary key"
+                if first_publication {
+                    " primary key WITH (ALLOW_PAGE_LOCKS = OFF, ALLOW_ROW_LOCKS = ON)"
+                } else {
+                    " primary key"
+                }
             } else {
                 ""
             };

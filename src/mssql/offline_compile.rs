@@ -10,6 +10,7 @@
 //! it has not got is compiled against no base row and fails, naming it.
 
 use super::*;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 
 /// The name the prefetched rows are filed under; no database is reached.
 const OFFLINE_DATABASE: &str = "offline-container";
@@ -39,27 +40,95 @@ pub fn compile_source_rows_offline(
     prefixes: &[String],
     fresh: &[String],
 ) -> Result<CompiledContainerRows> {
-    compile_source_rows_offline_with_base(source_root, base, prefixes, fresh, None)
+    compile_source_rows_offline_inner(
+        source_root,
+        base,
+        prefixes,
+        fresh,
+        None,
+        StageResources::bounded(),
+        None,
+    )
 }
 
-pub(crate) fn compile_source_rows_offline_with_base(
+/// For an overlay, the exact edited files additionally delimit the separate
+/// EDS graph descriptors. A selected table need not recompile its unchanged
+/// sibling cubes or dimension tables, which may hold independent layouts.
+pub(crate) fn compile_source_rows_offline_for_edits_with_policy(
     source_root: &Path,
     base: std::collections::HashMap<String, Vec<u8>>,
     prefixes: &[String],
     fresh: &[String],
+    edits: &std::collections::BTreeSet<String>,
+    policy: SourceOperationPolicy,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<CompiledContainerRows> {
+    compile_source_rows_offline_inner(
+        source_root,
+        base,
+        prefixes,
+        fresh,
+        Some(edits),
+        StageResources::for_operation(policy),
+        main,
+    )
+}
+
+fn selected_eds_descriptor(
+    relative: &str,
+    fresh: &[String],
+    edits: &std::collections::BTreeSet<String>,
+) -> bool {
+    if ibcmd_schema::external_data_source_children::source_descriptor_kind(relative).is_none() {
+        return true;
+    }
+    // Child lists whose own XML did not change still need the parent when a
+    // descriptor is added/removed. Ext assets belong to the exact descriptor,
+    // not every ancestor of a nested object.
+    let Some((stem, _)) = relative.rsplit_once('.') else {
+        return false;
+    };
+    let body_prefix = format!("{stem}/Ext/");
+    fresh.iter().any(|path| path == relative)
+        || edits.contains(relative)
+        || edits
+            .range(body_prefix.clone()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&body_prefix))
+}
+
+fn compile_source_rows_offline_inner(
+    source_root: &Path,
+    base: std::collections::HashMap<String, Vec<u8>>,
+    prefixes: &[String],
+    fresh: &[String],
+    edits: Option<&std::collections::BTreeSet<String>>,
+    resources: StageResources<'_>,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+) -> Result<CompiledContainerRows> {
+    resources.check()?;
     let has_versions = base.contains_key("versions");
     // The object rows' texts, to see whether a changed object's children
     // are still the base's.
-    let base_rows_for_structure = base
-        .iter()
-        .filter(|(key, _)| !key.contains('.'))
-        .filter_map(|(key, packed)| {
-            let plain = crate::module_blob::inflate_raw(packed).ok()?;
-            Some((key.clone(), String::from_utf8(plain).ok()?))
-        })
-        .collect::<std::collections::HashMap<_, _>>();
+    let mut base_rows_for_structure = std::collections::HashMap::new();
+    if resources.is_source() {
+        base_rows_for_structure
+            .try_reserve(base.len())
+            .map_err(|error| {
+                super::stage_resources::allocation("offline descriptor index", error)
+            })?;
+    }
+    for (key, packed) in base.iter().filter(|(key, _)| !key.contains('.')) {
+        resources.check()?;
+        let plain = inflate_offline_descriptor(resources, packed);
+        // Binary non-descriptors do not participate in the structure index.
+        // In Source operation a resource refusal cannot be hidden as absence.
+        if let Ok(plain) = resources.classify(plain)?
+            && let Ok(text) = String::from_utf8(plain)
+        {
+            base_rows_for_structure.insert(key.clone(), text);
+        }
+    }
     let base = base
         .into_iter()
         .map(|(name, packed)| (name, std::sync::Arc::new(packed)))
@@ -74,11 +143,16 @@ pub(crate) fn compile_source_rows_offline_with_base(
     CF_LOAD_COMPILE.store(true, std::sync::atomic::Ordering::Relaxed);
 
     let manifest = scan_sources_with_prefixes(source_root, prefixes)?;
-    let metadata_xmls = filter_source_paths_by_prefix(
+    let mut metadata_xmls = filter_source_paths_by_prefix(
         source_metadata_xmls(&manifest, source_root),
         source_root,
         prefixes,
     );
+    if let Some(edits) = edits {
+        metadata_xmls.retain(|xml| {
+            selected_eds_descriptor(&source_relative_path(source_root, xml), fresh, edits)
+        });
+    }
     let common_module_xmls = filter_source_paths_by_prefix(
         source_common_module_xmls(&manifest, source_root),
         source_root,
@@ -96,12 +170,17 @@ pub(crate) fn compile_source_rows_offline_with_base(
         .iter()
         .map(|path| path.replace('\\', "/"))
         .collect::<std::collections::HashSet<_>>();
-    let in_base = |xml: &PathBuf| -> Result<bool> {
+    let child_context = std::sync::OnceLock::<
+        std::result::Result<crate::metadata_model::export::ExportContext, String>,
+    >::new();
+    let mut complete_leaf_context = None;
+    let mut in_base = |xml: &PathBuf| -> Result<bool> {
         if fresh.contains(&relative(xml)) {
             return Ok(false);
         }
-        let bytes =
-            fs::read(xml).with_context(|| format!("failed to read XML {}", xml.display()))?;
+        let bytes = resources
+            .read(xml)
+            .with_context(|| format!("failed to read XML {}", xml.display()))?;
         let properties = parse_simple_metadata_xml_properties(&bytes)?;
         let metadata = crate::metadata_model::xml::MetadataXml::parse(&bytes)?;
         let adopted = metadata
@@ -121,12 +200,202 @@ pub(crate) fn compile_source_rows_offline_with_base(
         if properties.kind == SUBSYSTEM_KIND && !adopted {
             return Ok(false);
         }
+        if let Some(kind) =
+            ibcmd_schema::external_data_source_children::source_descriptor_kind(&relative(xml))
+        {
+            anyhow::ensure!(
+                properties.kind == kind,
+                "ExternalDataSource descriptor kind differs from its path"
+            );
+            // The typed compiler owns the complete EDS child graph and inline
+            // properties. The legacy header patch cannot express even a Field
+            // type change with identical UUID membership.
+            if !adopted {
+                return Ok(false);
+            }
+        }
         let Some(row) = base_rows_for_structure.get(&properties.uuid) else {
             return Ok(false);
         };
         // The root's child lists are the caller's (`cf load` rewrites its
         // families); its row is always patched.
-        if properties.kind == "Configuration" || same_children(&bytes, row) {
+        if properties.kind == "Configuration" {
+            return Ok(true);
+        }
+        // Adding an optional root Template body has no native body to patch.
+        // The complete typed compiler already writes GraphicalSchema, MXL
+        // and the other resource codecs. Keep the legacy retained-body
+        // adapter for actual pre-existing bodies.
+        let new_root_template_body = !adopted
+            && properties.kind == ibcmd_restructure::service_cache::COMMON_TEMPLATE_KIND
+            && edits.is_some_and(|edits| {
+                let relative = relative(xml);
+                relative.strip_suffix(".xml").is_some_and(|stem| {
+                    let prefix = format!("{stem}/Ext/");
+                    edits
+                        .range(prefix.clone()..)
+                        .next()
+                        .is_some_and(|path| path.starts_with(&prefix))
+                })
+            })
+            && {
+                let suffix = crate::metadata_model::bodies_rows::body_row_suffix(&properties.kind)
+                    .context("CommonTemplate body route missing")?;
+                let body = format!("{}.{suffix}", properties.uuid);
+                !prefetched_base_rows(OFFLINE_DATABASE)
+                    .context("offline base row census missing")?
+                    .contains_key(&body)
+            };
+        let retained_form_parent = !adopted
+            && edits.is_some_and(|edits| edits.contains(&relative(xml)))
+            && ibcmd_restructure_engine::restructure::bootstrap::owned_form_owner_supported(
+                &properties.kind,
+            )
+            && same_children(&bytes, row)
+            && ibcmd_restructure::brace::parse_row_strict(row.as_bytes())
+                .ok()
+                .and_then(|tree| {
+                    ibcmd_restructure_engine::restructure::bootstrap::owned_form_members(
+                        &properties.kind,
+                        &tree,
+                    )
+                    .ok()
+                })
+                .is_some_and(|forms| !forms.identities.is_empty());
+        // ScheduledJob defaults have a complete typed descriptor writer,
+        // but are not registry-only properties: their retained runtime
+        // instance semantics are decided independently at apply. A selected
+        // descriptor edit must not silently become a legacy header patch.
+        let complete_scheduled_job = !adopted
+            && properties.kind == ibcmd_restructure::service_cache::SCHEDULED_JOB_KIND
+            && edits.is_none_or(|edits| edits.contains(&relative(xml)));
+        // FunctionalOption Content owns an independent inverse service
+        // cache at apply, so it is deliberately not a registry-only leaf.
+        // Nevertheless its complete descriptor codec is the correct source
+        // writer. A header patch silently retains the prior Content list.
+        let complete_functional_option = !adopted
+            && properties.kind == ibcmd_restructure::service_cache::FUNCTIONAL_OPTION_KIND
+            && edits.is_none_or(|edits| edits.contains(&relative(xml)));
+        // EnumValues order belongs to the complete descriptor writer. The
+        // legacy UUID-preserving header patch leaves the active collection
+        // order intact even when the authored source explicitly permutes it.
+        let complete_enum = !adopted
+            && properties.kind == ibcmd_restructure::service_cache::ENUM_KIND
+            && edits.is_none_or(|edits| edits.contains(&relative(xml)));
+        // Constant unions are written by the complete typed descriptor
+        // compiler, including when they are selected as context for another
+        // edit. The legacy constant property parser only accepts a single
+        // declared type. Reuse the same exact active AST roundtrip proof.
+        let complete_constant =
+            !adopted && properties.kind == ibcmd_restructure::service_cache::CONSTANT_KIND;
+        if !adopted
+            && (new_root_template_body
+                || retained_form_parent
+                || complete_scheduled_job
+                || complete_functional_option
+                || complete_enum
+                || complete_constant
+                || (matches!(properties.kind.as_str(), ibcmd_restructure::service_cache::COMMON_FORM_KIND | ibcmd_restructure::service_cache::FORM_KIND)
+                    && edits.is_some_and(|edits| edits.contains(&relative(xml))))
+                || ibcmd_restructure_engine::restructure::bootstrap::is_registry_only_root_leaf_kind(
+                    &properties.kind,
+                ))
+        {
+            // The legacy header patch cannot express the complete properties
+            // of descriptor-only leaves or managed Form flags/presentations.
+            // Recompile only where the entire old AST can be reconstructed;
+            // an unrepresented native field still belongs to the base.
+            use crate::metadata_model::{compile_descriptor, export};
+            use ibcmd_restructure::brace::parse_row_strict;
+            if complete_leaf_context.is_none() {
+                let root = resources.read(&source_root.join("Configuration.xml"))?;
+                let version = source_xml_version_from_bytes(&root)?
+                    .context("Configuration.xml declares no source version")?;
+                let walked = super::source_listing::walk(source_root);
+                let files = super::empty_stage::read_descriptor_xmls_with_resources(
+                    &super::empty_stage::descriptor_xmls_of(source_root, &walked.files),
+                    resources,
+                )?;
+                let compiler = crate::metadata_model::DescriptorContext::with_files(
+                    source_root,
+                    &version,
+                    &files,
+                )?;
+                let decoder = export::ExportContext::from_descriptors(&compiler);
+                complete_leaf_context = Some((compiler, decoder));
+            }
+            let (compiler, decoder) = complete_leaf_context.as_ref().expect("initialized context");
+            let attempt = || -> Result<bool> {
+                let stored = parse_row_strict(row.as_bytes())?;
+                let old = export::decode_object(&properties.kind, &stored, decoder)?;
+                let old_xml = export::write_document(&old, &compiler.version);
+                let roundtrip =
+                    compile_descriptor(&properties.kind, xml, old_xml.as_bytes(), compiler)?;
+                let rebuilt = parse_row_strict(&roundtrip)?;
+                let exact = if properties.kind == ibcmd_restructure::schema::business_task_layout::TASK {
+                    // The two dormant Task UUIDs are not represented in XML.
+                    // Prove every other stored field before selecting a full
+                    // reconstruction; the compiled branch below restores
+                    // this exact pair before the source readback check.
+                    crate::metadata_model::objects::matches_native_task_projection(&stored, &rebuilt)?
+                } else {
+                    rebuilt == stored
+                };
+                if !exact { return Ok(false); }
+                if retained_form_parent {
+                    let next=compile_descriptor(&properties.kind,xml,&bytes,compiler)?;
+                    return ibcmd_restructure_engine::restructure::bootstrap::owned_form_reference_changed(&properties.kind,&stored,&parse_row_strict(&next)?);
+                }
+                Ok(true)
+            };
+            if resources.classify(attempt())?.unwrap_or(false) {
+                return Ok(false);
+            }
+            anyhow::ensure!(
+                !new_root_template_body,
+                "new CommonTemplate body cannot be compiled without reconstructing its active owner"
+            );
+            anyhow::ensure!(
+                !complete_scheduled_job,
+                "retained ScheduledJob descriptor cannot be compiled without reconstructing its active stored row"
+            );
+            anyhow::ensure!(
+                !complete_functional_option,
+                "retained FunctionalOption descriptor cannot be compiled without reconstructing its active stored row"
+            );
+        }
+        if same_children(&bytes, row) {
+            // The stored-row patch changes headers, not attribute types,
+            // indexing or section properties. Compare the modeled children
+            // before choosing that path; UUID equality alone is insufficient.
+            if !adopted && matches!(properties.kind.as_str(), "Catalog" | "Document") {
+                let context = child_context
+                    .get_or_init(|| {
+                        let build = || -> Result<crate::metadata_model::export::ExportContext> {
+                            let root = resources.read(&source_root.join("Configuration.xml"))?;
+                            let version = source_xml_version_from_bytes(&root)?
+                                .context("Configuration.xml declares no source version")?;
+                            crate::metadata_model::export::ExportContext::from_source(
+                                source_root,
+                                &version,
+                            )
+                        };
+                        build().map_err(|error| format!("{error:#}"))
+                    })
+                    .as_ref()
+                    .map_err(|message| anyhow!("{message}"))?;
+                let stored = crate::metadata_model::export::decode_object(
+                    &properties.kind,
+                    &crate::metadata_model::brace::parse_row(row.as_bytes())?,
+                    context,
+                )?;
+                if !crate::metadata_model::export::same_child_properties(
+                    metadata.object()?,
+                    &stored,
+                ) {
+                    return Ok(false);
+                }
+            }
             return Ok(true);
         }
         // A patch of the base row keeps its children (attributes, tabular
@@ -172,14 +441,30 @@ pub(crate) fn compile_source_rows_offline_with_base(
         metadata_xmls
             .par_iter()
             .map(|xml| {
-                prepare_metadata_object_stage(sql, OFFLINE_DATABASE, xml.clone(), Some(&source))
+                prepare_metadata_object_stage_with_resources(
+                    sql,
+                    OFFLINE_DATABASE,
+                    xml.clone(),
+                    Some(&source),
+                    None,
+                    resources,
+                )
             })
             .collect::<Result<Vec<_>>>()
     })??;
     let common_modules = parallel::install(|| {
         common_module_xmls
             .par_iter()
-            .map(|xml| prepare_common_module_object_stage(sql, OFFLINE_DATABASE, xml.clone(), None))
+            .map(|xml| {
+                prepare_common_module_object_stage_with_resources(
+                    sql,
+                    OFFLINE_DATABASE,
+                    xml.clone(),
+                    None,
+                    None,
+                    resources,
+                )
+            })
             .collect::<Result<Vec<_>>>()
     })??;
     ensure_unique_source_stage_ids(&metadata_objects, &common_modules)?;
@@ -187,7 +472,7 @@ pub(crate) fn compile_source_rows_offline_with_base(
     let child_xmls = metadata_xmls
         .iter()
         .map(|path| {
-            let xml = crate::metadata_model::xml::MetadataXml::parse(&fs::read(path)?)?;
+            let xml = crate::metadata_model::xml::MetadataXml::parse(&resources.read(path)?)?;
             let id = xml
                 .object()?
                 .attr("uuid")
@@ -197,26 +482,36 @@ pub(crate) fn compile_source_rows_offline_with_base(
         })
         .collect::<Result<std::collections::HashMap<_, _>>>()?;
     let mut rows = Vec::new();
-    for object in &metadata_objects {
+    for object in metadata_objects {
         let descriptor =
             patch_child_headers(child_xmls.get(&object.object_id), &object.metadata_blob)?;
-        rows.push((object.object_id.clone(), descriptor));
-        for body in &object.body_rows {
-            rows.push((body.body_id.clone(), body.blob.clone()));
+        resources.reserve(&mut rows, 1, "offline compiled rows")?;
+        rows.push((object.object_id, descriptor));
+        resources.reserve(&mut rows, object.body_rows.len(), "offline compiled rows")?;
+        for body in object.body_rows {
+            rows.push((body.body_id, body.blob));
         }
     }
-    for module in &common_modules {
-        rows.push((module.module_id.clone(), module.metadata_blob.clone()));
+    for module in common_modules {
+        resources.reserve(
+            &mut rows,
+            1 + usize::from(module.has_module_body),
+            "offline compiled rows",
+        )?;
+        rows.push((module.module_id, module.metadata_blob));
         if module.has_module_body {
-            rows.push((module.module_body_id.clone(), module.module_blob.clone()));
+            rows.push((module.module_body_id, module.module_blob));
         }
     }
     if !new_xmls.is_empty() {
         new_xmls.sort();
         new_xmls.dedup();
-        for object in
-            super::empty_stage::prepare_empty_objects_with_base(source_root, &new_xmls, main)?
-        {
+        for mut object in super::empty_stage::prepare_empty_objects_with_resources(
+            source_root,
+            &new_xmls,
+            resources,
+            main,
+        )? {
             if let Some(failure) = object.failures.first() {
                 bail!(
                     "the new object {} cannot be compiled ({} {}): {}",
@@ -226,6 +521,40 @@ pub(crate) fn compile_source_rows_offline_with_base(
                     failure.error
                 );
             }
+            if object.kind == ibcmd_restructure::schema::business_task_layout::TASK
+                && let Some(stored) = base_rows_for_structure.get(&object.uuid)
+            {
+                use ibcmd_restructure::brace::{parse_row_strict, serialize_row};
+                let prior = parse_row_strict(stored.as_bytes())?;
+                let mut descriptors = object
+                    .rows
+                    .iter_mut()
+                    .filter(|row| row.file_name == object.uuid && row.family == "descriptor");
+                let row = descriptors
+                    .next()
+                    .context("retained Task descriptor reconstruction missing")?;
+                anyhow::ensure!(
+                    descriptors.next().is_none(),
+                    "ambiguous retained Task descriptor reconstruction"
+                );
+                let decoded = match row.plain.as_deref() {
+                    Some(plain) => std::borrow::Cow::Borrowed(plain),
+                    None => {
+                        std::borrow::Cow::Owned(inflate_offline_descriptor(resources, &row.blob)?)
+                    }
+                };
+                let mut next = parse_row_strict(&decoded)?;
+                if crate::metadata_model::objects::retain_native_task_reserved_uuids(
+                    &prior, &mut next,
+                )? {
+                    let plain = serialize_row(&next);
+                    row.blob = resources.deflate(&plain)?;
+                    if row.plain.is_some() {
+                        row.plain = Some(plain);
+                    }
+                }
+            }
+            resources.reserve(&mut rows, object.rows.len(), "offline compiled rows")?;
             rows.extend(object.rows.into_iter().map(|row| (row.file_name, row.blob)));
         }
     }
@@ -244,6 +573,23 @@ pub(crate) fn compile_source_rows_offline_with_base(
         None
     };
     Ok(CompiledContainerRows { rows, versions })
+}
+
+fn inflate_offline_descriptor(resources: StageResources, packed: &[u8]) -> Result<Vec<u8>> {
+    if !resources.is_source() {
+        return crate::module_blob::inflate_raw(packed);
+    }
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    let mut decoder = PayloadDecoder::with_policy(
+        ibcmd_core::limits::ResourceLimits::for_input_bytes(packed.len() as u64),
+        resources.policy,
+    );
+    decoder
+        .decode_with_check(PayloadEncoding::RawDeflate, packed, &mut || {
+            resources.check()
+        })
+        .map(|decoded| decoded.into_bytes())
+        .map_err(anyhow::Error::new)
 }
 
 /// The object XML's own and child uuids (`uuid="..."`) are the headers
@@ -488,6 +834,30 @@ use ibcmd_form_writer::adopted_form;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn selected_external_descriptor_edits_do_not_recompile_unrelated_graph_members() {
+        let root = "ExternalDataSources/Source.xml";
+        let table = "ExternalDataSources/Source/Tables/Rows.xml";
+        let cube = "ExternalDataSources/Source/Cubes/Facts.xml";
+        let dimension = "ExternalDataSources/Source/Cubes/Facts/DimensionTables/Axis.xml";
+        let edits = [table.to_owned()].into_iter().collect();
+        assert!(super::selected_eds_descriptor(table, &[], &edits));
+        for unaffected in [root, cube, dimension] {
+            assert!(!super::selected_eds_descriptor(unaffected, &[], &edits));
+        }
+        assert!(super::selected_eds_descriptor(root, &[root.into()], &edits));
+        let assets = ["ExternalDataSources/Source/Tables/Rows/Ext/Help.xml".to_owned()]
+            .into_iter()
+            .collect();
+        assert!(super::selected_eds_descriptor(table, &[], &assets));
+        assert!(!super::selected_eds_descriptor(root, &[], &assets));
+        assert!(super::selected_eds_descriptor(
+            "Catalogs/Ordinary.xml",
+            &[],
+            &edits
+        ));
+    }
+
     #[test]
     fn noncanonical_events_containers_cannot_silently_compile_before() {
         let metadata =

@@ -9615,9 +9615,14 @@ fn omits_form_command_current_row_use_for_command_tail_kind_2() {
     // requires a braced structure; the fixture's bare `0` placeholder is no
     // longer accepted (the "no picture" marker now has to be the fully
     // braced `{4,0,{0},"",-1,-1,1,0,""}`, as used throughout this suite),
-    // so the whole command previously failed to parse.
+    // so the whole command previously failed to parse. The revision-11
+    // command needs both native 8.5 suffix members as well. In the frozen
+    // 8.5.1.1529 combined Coverage, all eleven such command records have
+    // 21 members, legacy CurrentRowUse code 2 and suffix (0,0); their XML
+    // omits CurrentRowUse. CovFormCommandSpace is a public witness. This
+    // compatibility fragment tests that valid command, not a truncated 11.
     let form_body = deflate_for_test(
-            r#"{4,{59,0,0,0,0,1},"",{0},{0,0},{0,1,{11,{1,aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa},"Выполнить",{1,0},{1,0},0,0,{4,0,{0},"",-1,-1,1,0,""},"Выполнить",3,0,0,{0,0},1,0,1,0,0,2}},{0}}"#
+            r#"{4,{59,0,0,0,0,1},"",{0},{0,0},{0,1,{11,{1,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Выполнить",{1,0},{1,0},0,0,{4,0,{0},"",-1,-1,1,0,""},"Выполнить",3,0,0,{0,0},1,0,1,0,0,2,0,0}},{0}}"#
                 .as_bytes(),
         );
 
@@ -12775,6 +12780,52 @@ fn writes_help_xml_and_html_to_source_layout() {
     assert_eq!(
         help_row.source_asset_path.as_deref(),
         Some("Catalogs/Products/Ext/Help.xml")
+    );
+}
+
+#[test]
+fn storage_export_owns_every_emitted_help_page_and_attachment() {
+    let root = std::env::temp_dir().join(format!(
+        "ibcmd-rs-help-ownership-{}",
+        uuid::Uuid::new_v4().hyphenated()
+    ));
+    let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+    let uuid = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let metadata = deflate_for_test(
+        catalog_metadata_text_for_test("57", uuid, "Products", &[], &[]).as_bytes(),
+    );
+    let help = deflate_for_test(
+        b"{5,1,\"ru\",{#base64:PGh0bWw+PC9odG1sPg==},1,\"shot.png\",1,{#base64:iVBORw0KGgo=}}",
+    );
+    let key = format!("{uuid}.5");
+    let report = export_packed_entries_to_source(
+        "xml-2.21",
+        vec![(uuid.to_owned(), metadata), (key.clone(), help)],
+        &root,
+        false,
+        InfobaseConfigSourceVersion::V2_21,
+        None,
+    )
+    .unwrap();
+    let entry = report
+        .storage
+        .entries
+        .iter()
+        .find(|entry| entry.logical_key == key)
+        .unwrap();
+    let outputs = entry
+        .outputs
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        outputs,
+        BTreeSet::from([
+            "Catalogs/Products/Ext/Help.xml",
+            "Catalogs/Products/Ext/Help/ru.html",
+            "Catalogs/Products/Ext/Help/_files/shot.png",
+        ]),
+        "every physical file emitted from one Help row has the same ownership"
     );
 }
 
@@ -33591,6 +33642,110 @@ fn functional_option_refs_prefer_nested_subsystem_reference() {
 }
 
 #[test]
+fn functional_option_refs_use_canonical_configuration_and_owned_resource_names() {
+    for (fixture, dialect, name) in [
+        ("empty-xml-8.3.27", "2.20", "Конфигурация"),
+        ("empty-xml-8.5.1", "2.21", "Configuration"),
+    ] {
+        assert_functional_option_reference_names(fixture, dialect, name);
+    }
+}
+
+fn assert_functional_option_reference_names(fixture: &str, dialect: &str, name: &str) {
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+    use std::sync::Arc;
+    let scaffold = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/file-infobase")
+        .join(fixture);
+    let path = scaffold.join("Configuration.xml");
+    let xml = fs::read_to_string(&path)
+        .unwrap()
+        .replace("<Name>Конфигурация</Name>", &format!("<Name>{name}</Name>"))
+        .into_bytes();
+    let facts = root::configuration_facts(&xml).unwrap();
+    let compiler = DescriptorContext::with_files(
+        &scaffold,
+        dialect,
+        &[
+            (path.clone(), Arc::new(xml.clone())),
+            (
+                scaffold.join("Languages/Русский.xml"),
+                Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+            ),
+        ],
+    )
+    .unwrap();
+    let root_row =
+        String::from_utf8(compile_descriptor("Configuration", &path, &xml, &compiler).unwrap())
+            .unwrap();
+    let root_id = facts.uuid;
+    let form_catalog = "817a0000-0000-4000-8000-000000000001";
+    let form_document = "817a0000-0000-4000-8000-000000000002";
+    let template = "817a0000-0000-4000-8000-000000000003";
+    // MetadataTextRow receives the decoded row without the storage BOM.
+    let rows = vec![
+        metadata_text_row_from_text(&root_id, root_row.trim_start_matches('\u{feff}').to_owned())
+            .unwrap(),
+    ];
+    let declared_name =
+        parse_configuration_reference_text_for_row(&rows[0].text, &root_id).unwrap();
+    assert_eq!(declared_name, name);
+    let expected_root = format!("Configuration.{declared_name}");
+    let forms = BTreeMap::from([
+        (
+            form_catalog.to_owned(),
+            FormSourceReference {
+                relative_path: PathBuf::from("Catalogs/Probe/Forms/OwnedManaged.xml"),
+                kind: "Form",
+            },
+        ),
+        (
+            form_document.to_owned(),
+            FormSourceReference {
+                relative_path: PathBuf::from("Documents/Probe/Forms/OwnedManaged.xml"),
+                kind: "Form",
+            },
+        ),
+    ]);
+    let templates = BTreeMap::from([(
+        template.to_owned(),
+        TemplateSourceReference {
+            relative_path: PathBuf::from("Catalogs/Probe/Templates/OwnedTemplate.xml"),
+            kind: "Template",
+            template_type: "TextDocument",
+            orphaned: false,
+        },
+    )]);
+    let old = BTreeMap::from([
+        (root_id.clone(), "Configuration.OldName".to_owned()),
+        (form_catalog.to_owned(), "Form.OwnedManaged".to_owned()),
+        (form_document.to_owned(), "Form.OwnedManaged".to_owned()),
+        (template.to_owned(), "Template.OwnedTemplate".to_owned()),
+    ]);
+    let index = build_functional_option_reference_index_from_texts(
+        &rows,
+        &old,
+        &forms,
+        &templates,
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        [
+            index[&root_id].as_str(),
+            index[form_catalog].as_str(),
+            index[form_document].as_str(),
+            index[template].as_str()
+        ],
+        [
+            expected_root.as_str(),
+            "Catalog.Probe.Form.OwnedManaged",
+            "Document.Probe.Form.OwnedManaged",
+            "Catalog.Probe.Template.OwnedTemplate"
+        ]
+    );
+}
+
+#[test]
 fn resolves_register_resource_reference_from_resource_list_marker() {
     let resource_uuid = "11111111-2222-4222-8222-111111111111";
     let text = format!(
@@ -40537,7 +40692,7 @@ fn extracts_task_generated_types_to_platform_proven_metadata_xml() {
         &type_index,
         &BTreeMap::new(),
         &BTreeMap::new(),
-        &BTreeMap::new(),
+        (&BTreeMap::new(), &BTreeMap::new()),
         &mut diagnostic,
     );
     assert!(
@@ -52982,6 +53137,89 @@ fn business_process_owned_templates_resolve_like_every_other_owner_family() {
 }
 
 #[test]
+fn schema_bound_task_and_calculation_chart_templates_refuse_foreign_or_aliased_children() {
+    use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+    use std::sync::Arc;
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let id = "81790000-0000-4000-8000-000000000001";
+    for (profile, dialect, empty) in [
+        ("8.3.27.2214", "2.20", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "2.21", "empty-xml-8.5.1"),
+    ] {
+        let public = fixtures.join(format!("1c-fixtures/coverage/{profile}/combined/native"));
+        let scaffold = fixtures.join("file-infobase").join(empty);
+        for (kind, folder, owner) in [
+            ("Task", "Tasks", "CovTask"),
+            (
+                "ChartOfCalculationTypes",
+                "ChartsOfCalculationTypes",
+                "CovCalculationTypes",
+            ),
+        ] {
+            let root = PathBuf::from("schema-bound-reference-templates");
+            let config = fs::read_to_string(scaffold.join("Configuration.xml"))
+                .unwrap()
+                .replace(
+                    "</ChildObjects>",
+                    &format!("<{kind}>{owner}</{kind}></ChildObjects>"),
+                );
+            let owner_relative = format!("{folder}/{owner}.xml");
+            let owner_xml = fs::read_to_string(public.join(&owner_relative))
+                .unwrap()
+                .replace(
+                    "<ChildObjects/>",
+                    "<ChildObjects><Template>OwnedProbe</Template></ChildObjects>",
+                );
+            let owner_path = root.join(&owner_relative);
+            let relative = format!("{folder}/{owner}/Templates/OwnedProbe.xml");
+            let leaf = format!(
+                "<MetaDataObject xmlns=\"http://v8.1c.ru/8.3/MDClasses\" version=\"{dialect}\"><Template uuid=\"{id}\"><Properties><Name>OwnedProbe</Name><Synonym/><Comment/><TemplateType>TextDocument</TemplateType></Properties></Template></MetaDataObject>"
+            );
+            let files = vec![
+                (
+                    root.join("Configuration.xml"),
+                    Arc::new(config.into_bytes()),
+                ),
+                (
+                    root.join("Languages/Русский.xml"),
+                    Arc::new(fs::read(scaffold.join("Languages/Русский.xml")).unwrap()),
+                ),
+                (owner_path.clone(), Arc::new(owner_xml.as_bytes().to_vec())),
+                (root.join(&relative), Arc::new(leaf.into_bytes())),
+            ];
+            let compiler = DescriptorContext::with_files(&root, dialect, &files).unwrap();
+            let raw =
+                compile_descriptor(kind, &owner_path, owner_xml.as_bytes(), &compiler).unwrap();
+            let text = std::str::from_utf8(&raw).unwrap();
+            let reference = |path: String| TemplateSourceReference {
+                relative_path: PathBuf::from(path),
+                kind: "Template",
+                template_type: "TextDocument",
+                orphaned: false,
+            };
+            let refs = BTreeMap::from([(id.to_owned(), reference(relative))]);
+            assert_eq!(
+                strict_reference_owner_templates(kind, text, owner, &refs),
+                Some(vec!["OwnedProbe".to_owned()])
+            );
+            assert!(
+                strict_reference_owner_templates(kind, text, owner, &BTreeMap::new()).is_none()
+            );
+            let wrong = BTreeMap::from([(
+                id.to_owned(),
+                reference(format!("{folder}/OtherOwner/Templates/OwnedProbe.xml")),
+            )]);
+            assert!(strict_reference_owner_templates(kind, text, owner, &wrong).is_none());
+            let class = ibcmd_restructure::descriptor::TEMPLATES;
+            let duplicated =
+                text.replace(&format!("{class},1,{id}"), &format!("{class},2,{id},{id}"));
+            assert_ne!(duplicated, text);
+            assert!(strict_reference_owner_templates(kind, &duplicated, owner, &refs).is_none());
+        }
+    }
+}
+
+#[test]
 fn business_process_attribute_choice_parameter_links_resolve_inside_the_owning_process() {
     // `BusinessProcess.Исполнение.TabularSection.ДополнительныеРеквизиты
     // .Attribute.Значение` slot 14, verbatim. The record is the same shape the
@@ -55182,7 +55420,7 @@ fn task_standard_attribute_presence_does_not_admit_malformed_or_empty_present_ro
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
-                &BTreeMap::new(),
+                (&BTreeMap::new(), &BTreeMap::new()),
                 &mut diagnostic,
             )
             .is_none(),
@@ -55662,6 +55900,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         false,
         false,
         None,
+        SourceOperationPolicy::Bounded,
     )
     .unwrap();
     assert!(

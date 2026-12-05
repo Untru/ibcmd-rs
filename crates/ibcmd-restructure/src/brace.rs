@@ -86,6 +86,28 @@ impl Brace {
     }
 }
 
+/// Check a native counted localized-string list without copying its text.
+/// Counts must describe all pairs, and each language and content is quoted.
+pub fn validate_counted_localized_strings(node: &Brace) -> Result<()> {
+    let fields = node
+        .as_list()
+        .ok_or_else(|| anyhow!("localized string is not a list"))?;
+    let Some((count, pairs)) = fields.split_first() else {
+        bail!("localized string has no count");
+    };
+    let count = count
+        .as_atom()
+        .and_then(|n| n.parse::<usize>().ok())
+        .ok_or_else(|| anyhow!("localized string count is invalid"))?;
+    if count.checked_mul(2) != Some(pairs.len()) {
+        bail!("localized string count does not match its members");
+    }
+    if pairs.iter().any(|value| value.as_str().is_none()) {
+        bail!("localized string member is not quoted text");
+    }
+    Ok(())
+}
+
 /// The stored row: BOM + text.
 pub fn serialize_row(root: &Brace) -> Vec<u8> {
     let mut out = String::with_capacity(4096);
@@ -135,11 +157,22 @@ fn write_node(out: &mut String, node: &Brace, nested: bool) {
 
 /// Parses a stored row (BOM optional).
 pub fn parse_row(bytes: &[u8]) -> Result<Brace> {
+    parse_row_with_policy(bytes, false)
+}
+
+/// Parses a complete stored row with mandatory delimiters and no empty fields.
+/// Quoted empty strings and empty lists remain values. The legacy reader keeps
+/// its permissive framing for callers that do not use descriptor admission.
+pub fn parse_row_strict(bytes: &[u8]) -> Result<Brace> {
+    parse_row_with_policy(bytes, true)
+}
+
+fn parse_row_with_policy(bytes: &[u8], strict: bool) -> Result<Brace> {
     let text = std::str::from_utf8(bytes).map_err(|error| anyhow!("row is not UTF-8: {error}"))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bytes = text.as_bytes();
     let mut position = skip_space(bytes, 0);
-    let (root, end) = parse_list(text, position)?;
+    let (root, end) = parse_list(text, position, strict)?;
     position = skip_space(bytes, end);
     if position != bytes.len() {
         bail!("trailing text after the row at byte {position}");
@@ -154,7 +187,37 @@ fn skip_space(bytes: &[u8], mut position: usize) -> usize {
     position
 }
 
-fn parse_list(text: &str, start: usize) -> Result<(Brace, usize)> {
+/// A native `#base64:` atom is the sole bare token that carries internal
+/// physical line breaks. The platform wraps payloads at 64 base64 characters
+/// with CR CR LF. Keep those bytes as part of one atom; never allow general
+/// whitespace to substitute for a field delimiter in strict mode.
+fn wrapped_base64_end(text: &str, start: usize) -> Result<usize> {
+    let bytes = text.as_bytes();
+    let mut position = start + "#base64:".len();
+    let mut column = 0usize;
+    while let Some(&byte) = bytes.get(position) {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'=' => {
+                column = column
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("base64 column overflow"))?;
+                position += 1;
+            }
+            b'\r' if bytes[position..].starts_with(b"\r\r\n") => {
+                if column != 64 {
+                    bail!("invalid wrapped base64 line at byte {position}");
+                }
+                position += 3;
+                column = 0;
+            }
+            b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n' => return Ok(position),
+            _ => bail!("invalid base64 token at byte {position}"),
+        }
+    }
+    Ok(position)
+}
+
+fn parse_list(text: &str, start: usize, strict: bool) -> Result<(Brace, usize)> {
     let bytes = text.as_bytes();
     if bytes.get(start) != Some(&b'{') {
         bail!("expected '{{' at byte {start}");
@@ -162,17 +225,42 @@ fn parse_list(text: &str, start: usize) -> Result<(Brace, usize)> {
     let mut items = Vec::new();
     let mut position = start + 1;
     let mut token_start: Option<usize> = None;
+    let mut needs_separator = false;
+    let mut after_separator = false;
     loop {
         let Some(&byte) = bytes.get(position) else {
             bail!("unclosed list opened at byte {start}");
         };
+        if strict
+            && byte == b'#'
+            && token_start.is_none()
+            && bytes[position..].starts_with(b"#base64:")
+        {
+            if needs_separator {
+                bail!("missing field delimiter at byte {position}");
+            }
+            let end = wrapped_base64_end(text, position)?;
+            items.push(Brace::Atom(text[position..end].to_owned()));
+            position = end;
+            needs_separator = true;
+            after_separator = false;
+            continue;
+        }
         match byte {
             b'{' => {
-                let (child, end) = parse_list(text, position)?;
+                if strict && (needs_separator || token_start.is_some()) {
+                    bail!("missing field delimiter at byte {position}");
+                }
+                let (child, end) = parse_list(text, position, strict)?;
                 items.push(child);
                 position = end;
+                needs_separator = true;
+                after_separator = false;
             }
             b'"' => {
+                if strict && (needs_separator || token_start.is_some()) {
+                    bail!("missing field delimiter at byte {position}");
+                }
                 let mut value = String::new();
                 let mut cursor = position + 1;
                 let mut segment = cursor;
@@ -193,18 +281,40 @@ fn parse_list(text: &str, start: usize) -> Result<(Brace, usize)> {
                 }
                 items.push(Brace::Str(value));
                 position = cursor + 1;
+                needs_separator = true;
+                after_separator = false;
             }
             b',' | b'}' => {
                 if let Some(begin) = token_start.take() {
                     items.push(Brace::Atom(text[begin..position].trim().to_string()));
+                    needs_separator = true;
+                    after_separator = false;
+                }
+                if strict
+                    && ((byte == b',' && !needs_separator) || (byte == b'}' && after_separator))
+                {
+                    bail!("empty field at byte {position}");
                 }
                 position += 1;
                 if byte == b'}' {
                     return Ok((Brace::List(items), position));
                 }
+                needs_separator = false;
+                after_separator = true;
+            }
+            b'\r' | b'\n' | b' ' | b'\t' if strict => {
+                if let Some(begin) = token_start.take() {
+                    items.push(Brace::Atom(text[begin..position].to_string()));
+                    needs_separator = true;
+                    after_separator = false;
+                }
+                position += 1;
             }
             b'\r' | b'\n' => position += 1,
             _ => {
+                if strict && needs_separator {
+                    bail!("missing field delimiter at byte {position}");
+                }
                 if token_start.is_none() {
                     token_start = Some(position);
                 }
@@ -225,5 +335,67 @@ mod tests {
         assert_eq!(String::from_utf8(serialize_row(&tree)).unwrap(), text);
         assert_eq!(tree.at(&[2]), Some(&Brace::Atom("0".into())));
         assert_eq!(tree.at(&[3]), Some(&Brace::Str("a\"b".into())));
+    }
+
+    #[test]
+    fn strict_framing_accepts_quoted_values_bom_and_native_whitespace() {
+        let text =
+            "\u{feff}\r\n {\t1,\r\n{\"Русский, \"\"имя\"\"\",\"English\",\"\"}, {}, 0\t}\r\n";
+        let tree = parse_row_strict(text.as_bytes()).unwrap();
+        assert_eq!(tree.at(&[1, 0]), Some(&Brace::str("Русский, \"имя\"")));
+        assert_eq!(tree.at(&[1, 2]), Some(&Brace::str("")));
+        assert_eq!(tree.at(&[2]), Some(&Brace::list(vec![])));
+        assert_eq!(parse_row_strict(&serialize_row(&tree)).unwrap(), tree);
+    }
+
+    #[test]
+    fn strict_framing_refuses_empty_fields_adjacent_values_and_trailing_tokens() {
+        for text in [
+            "{,}",
+            "{,0}",
+            "{0,}",
+            "{0,,1}",
+            "{0, ,1}",
+            "{{0}{1}}",
+            "{0{1}}",
+            "{{0}1}",
+            "{\"A\"{0}}",
+            "{{0}\"A\"}",
+            "{0\"A\"}",
+            "{\"A\"0}",
+            "{0 1}",
+            "{0}\"trailing\"",
+            "{0}{}",
+        ] {
+            assert!(parse_row_strict(text.as_bytes()).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn strict_native_wrapped_base64_atom_retains_the_complete_payload() {
+        let token = format!("#base64:{}\r\r\nYWJjZA==", "A".repeat(64));
+        let text = format!("{{1,{{{token}}},2}}");
+        let tree = parse_row_strict(text.as_bytes()).unwrap();
+        assert_eq!(tree.at(&[1, 0]), Some(&Brace::atom(&token)));
+        assert_eq!(parse_row_strict(&serialize_row(&tree)).unwrap(), tree);
+        for bad in [
+            format!("{{#base64:{}\r\nYWJjZA==}}", "A".repeat(64)),
+            format!("{{#base64:{}\r\r\nYWJjZA==}}", "A".repeat(63)),
+            "{#base64:YWJjZA== 2}".to_owned(),
+            "{#base64:YWJjZA==_}".to_owned(),
+        ] {
+            assert!(
+                parse_row_strict(bad.as_bytes()).is_err(),
+                "invalid base64 framing: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_framing_remains_permissive() {
+        for text in ["{{0}{1}}", "{\"A\"{0}}", "{0,,1}"] {
+            assert!(parse_row(text.as_bytes()).is_ok(), "{text}");
+            assert!(parse_row_strict(text.as_bytes()).is_err(), "{text}");
+        }
     }
 }

@@ -45,7 +45,7 @@ use crate::sql::{SqlClient, SqlValue};
 use super::RecoveryBlobs;
 use super::model::{RowMeta, quote_ident, quote_string};
 use super::objects::NewObjects;
-use super::sqlgen::{ParamsRewrite, staged_objects_predicate_with};
+use super::sqlgen::{LogicalServiceRewrite, ParamsRewrite, staged_objects_predicate_with};
 
 pub struct RecoveryRequest<'a> {
     pub database: &'a str,
@@ -66,9 +66,14 @@ pub struct RecoveryRequest<'a> {
     pub registration: &'a super::registrations::RegistrationPlan,
     /// Every `Params` row the script rewrites.
     pub params_rewrites: &'a [ParamsRewrite],
+    /// Complete, planner-bound preimages of logical Help service rows.
+    pub(crate) help_service_rewrites: &'a [LogicalServiceRewrite],
     /// Dynamic-only immutable Params preimages captured against the publication plan.
     /// None retains the legacy capture route; Some requires exact rewrite coverage.
     pub bound_params_preimages: Option<&'a [BoundParamsPreimage]>,
+    /// Exact planner-bound marker/alias physical preimages for a typed
+    /// history publication. Legacy routes retain their existing capture.
+    pub(crate) bound_special_rows: Option<&'a [BoundSpecialRow]>,
     /// The backup taken (or acknowledged) before a restructuring; the artifact
     /// names it.
     pub backup: Option<&'a super::BackupRecord>,
@@ -93,6 +98,34 @@ pub struct AppendedExistingRow {
 pub struct BoundParamsPreimage {
     meta: RowMeta,
     bytes: Vec<u8>,
+}
+
+#[derive(Clone)]
+pub(crate) struct BoundSpecialRow {
+    table: crate::snapshot::mssql::SelectedTable,
+    row: crate::snapshot::StoredRow,
+}
+
+impl BoundSpecialRow {
+    pub(super) fn new(
+        table: crate::snapshot::mssql::SelectedTable,
+        row: crate::snapshot::StoredRow,
+    ) -> Result<Self> {
+        use crate::snapshot::StoredTimestamp;
+        use crate::snapshot::mssql::SelectedTable;
+        let supported_table = matches!(table, SelectedTable::Config | SelectedTable::Params);
+        ensure!(supported_table, "unmeasured history recovery table");
+        let sql_timestamps = matches!(&row.creation, StoredTimestamp::SqlServer(_))
+            && matches!(&row.modified, StoredTimestamp::SqlServer(_));
+        ensure!(
+            row.part == 0
+                && row.attributes == 0
+                && row.data_size == row.bytes.len() as u64
+                && sql_timestamps,
+            "unmeasured typed history recovery row"
+        );
+        Ok(Self { table, row })
+    }
 }
 
 impl BoundParamsPreimage {
@@ -157,6 +190,7 @@ struct Manifest<'a> {
     special_rows: usize,
     change_registrations_reset: usize,
     params_rows_saved: usize,
+    help_service_parts_saved: usize,
     new_objects: usize,
     /// `_ConfigChngR` rows inserted for nodes that had none (`added_registrations.tsv`).
     registrations_added: usize,
@@ -310,10 +344,74 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
     let mut saved: std::collections::HashMap<(String, i32), String> =
         std::collections::HashMap::new();
     let mut saved_bytes = 0u64;
+    let mut bound_replaced_keys = std::collections::BTreeSet::new();
 
     // Bytes of the rows the apply changes (the server compares, so unchanged
     // rows never travel).
-    if request.blobs == RecoveryBlobs::Changed {
+    if let Some(bound) = request
+        .bound_special_rows
+        .filter(|_| request.dynamic_generation.is_none())
+    {
+        use crate::snapshot::StoredTimestamp;
+        use crate::snapshot::mssql::SelectedTable;
+        ensure!(
+            request.blobs == RecoveryBlobs::Changed,
+            "typed fold requires complete Config recovery blobs"
+        );
+        for meta in request.replaced {
+            let mut rows = bound.iter().filter(|image| {
+                image.table == SelectedTable::Config
+                    && image.row.name.eq_ignore_ascii_case(&meta.name)
+                    && image.row.part as i32 == meta.part
+            });
+            let row = &rows
+                .next()
+                .context("typed fold lacks a bound replaced Config row")?
+                .row;
+            let (StoredTimestamp::SqlServer(creation), StoredTimestamp::SqlServer(modified)) =
+                (&row.creation, &row.modified)
+            else {
+                anyhow::bail!("invalid bound fold recovery row dates");
+            };
+            let same_timestamp = |native: &str, stored: &str| -> bool {
+                // datetime2 may omit its all-zero fractional suffix in ISO
+                // versus ODBC formatting; compare the same datetime value.
+                let normalize = |value: &str| {
+                    let date = value.replace('T', " ");
+                    if let Some((base, fraction)) = date.split_once('.') {
+                        let fraction = fraction.trim_end_matches('0');
+                        if fraction.is_empty() {
+                            base.to_owned()
+                        } else {
+                            format!("{base}.{fraction}")
+                        }
+                    } else {
+                        date
+                    }
+                };
+                normalize(native) == normalize(stored)
+            };
+            ensure!(
+                rows.next().is_none()
+                    && row.data_size as i64 == meta.data_size
+                    && row.bytes.len() as i64 == meta.byte_len
+                    && u32::try_from(meta.attributes).ok() == Some(row.attributes)
+                    && same_timestamp(&meta.creation, creation)
+                    && same_timestamp(&meta.modified, modified)
+                    && super::model::hex_lower(&Sha256::digest(&row.bytes))
+                        .eq_ignore_ascii_case(&meta.sha256),
+                "typed fold replaced Config preimage differs from planned metadata"
+            );
+            let key = meta.key();
+            ensure!(
+                bound_replaced_keys.insert(key.clone()),
+                "duplicate typed fold Config preimage"
+            );
+            let at = pack.add(&row.bytes)?;
+            saved_bytes += row.bytes.len() as u64;
+            saved.insert(key, at);
+        }
+    } else if request.blobs == RecoveryBlobs::Changed {
         let query = format!(
             "SELECT c.FileName, c.PartNo, c.BinaryData FROM {db}.dbo.Config c WHERE EXISTS (SELECT 1 FROM {db}.dbo.ConfigSave s WHERE s.FileName = c.FileName) \
              AND NOT EXISTS (SELECT 1 FROM {db}.dbo.ConfigSave s WHERE s.FileName = c.FileName AND s.PartNo = c.PartNo AND s.DataSize = c.DataSize AND s.BinaryData = c.BinaryData) ORDER BY c.FileName, c.PartNo"
@@ -369,30 +467,64 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
     } else {
         "FileName = N'DynamicallyUpdated' OR FileName LIKE N'%\\_dynupdate\\_%' ESCAPE N'\\'"
     };
-    for (table, filter) in [
-        ("Config", config_special.to_owned()),
-        ("Params", "FileName = N'DynamicallyUpdated'".to_owned()),
-    ] {
-        let query = format!(
-            "SELECT FileName, PartNo, CONVERT(int, Attributes), CONVERT(varchar(27), Creation, 121), CONVERT(varchar(27), Modified, 121), BinaryData FROM {db}.dbo.{table} WHERE {filter} ORDER BY FileName, PartNo"
-        );
-        client.read_rows(&query, &[], &mut |mut row| {
-            let name = row.take_text(0)?;
-            let part = row.i64(1)?;
-            let attributes = row.i64(2)?;
-            let creation = row.text(3)?.to_owned();
-            let modified = row.text(4)?.to_owned();
-            let bytes = row.take_binary(5)?;
-            let file = pack.add(&bytes)?;
-            saved_bytes += bytes.len() as u64;
+    if let Some(bound) = request.bound_special_rows {
+        let mut seen = std::collections::BTreeSet::new();
+        for BoundSpecialRow { table, row } in bound {
+            use crate::snapshot::StoredTimestamp;
+            let (StoredTimestamp::SqlServer(creation), StoredTimestamp::SqlServer(modified)) =
+                (&row.creation, &row.modified)
+            else {
+                anyhow::bail!("invalid bound history SQL timestamps");
+            };
+            if bound_replaced_keys.contains(&(row.name.to_ascii_lowercase(), row.part as i32))
+                && *table == crate::snapshot::mssql::SelectedTable::Config
+            {
+                continue;
+            }
+            let table = table.sql_name();
+            ensure!(
+                seen.insert((table, row.name.to_ascii_lowercase(), row.part)),
+                "duplicate bound history recovery row"
+            );
+            let file = pack.add(&row.bytes)?;
+            saved_bytes += row.bytes.len() as u64;
             special_count += 1;
             writeln!(
                 special_file,
-                "{table}\t{}\t{part}\t{attributes}\t{creation}\t{modified}\t{file}",
-                tsv(&name)
+                "{table}\t{}\t{}\t{}\t{}\t{}\t{file}",
+                tsv(&row.name),
+                row.part,
+                row.attributes,
+                creation.replace('T', " "),
+                modified.replace('T', " ")
             )?;
-            Ok(())
-        })?;
+        }
+    } else {
+        for (table, filter) in [
+            ("Config", config_special.to_owned()),
+            ("Params", "FileName = N'DynamicallyUpdated'".to_owned()),
+        ] {
+            let query = format!(
+                "SELECT FileName, PartNo, CONVERT(int, Attributes), CONVERT(varchar(27), Creation, 121), CONVERT(varchar(27), Modified, 121), BinaryData FROM {db}.dbo.{table} WHERE {filter} ORDER BY FileName, PartNo"
+            );
+            client.read_rows(&query, &[], &mut |mut row| {
+                let name = row.take_text(0)?;
+                let part = row.i64(1)?;
+                let attributes = row.i64(2)?;
+                let creation = row.text(3)?.to_owned();
+                let modified = row.text(4)?.to_owned();
+                let bytes = row.take_binary(5)?;
+                let file = pack.add(&bytes)?;
+                saved_bytes += bytes.len() as u64;
+                special_count += 1;
+                writeln!(
+                    special_file,
+                    "{table}\t{}\t{part}\t{attributes}\t{creation}\t{modified}\t{file}",
+                    tsv(&name)
+                )?;
+                Ok(())
+            })?;
+        }
     }
     special_file.flush()?;
 
@@ -439,6 +571,51 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
     if let Some(bytes) = request.mobile_versions_before {
         fs::write(request.dir.join("MobileVersions.dat.before"), bytes)?;
         saved_bytes += bytes.len() as u64;
+    }
+
+    // Always save service preimages, as the legacy Params restoration does.
+    // They are the exact bytes of the judged plan, not a later unlocked SQL
+    // read that could race A→B→A before the transactional CAS.
+    let mut help_service_parts_saved = 0usize;
+    if !request.help_service_rewrites.is_empty() {
+        let mut file = BufWriter::new(fs::File::create(
+            request.dir.join("help_services_before.tsv"),
+        )?);
+        writeln!(
+            file,
+            "table\tname\tpart\tattributes\tcreation\tmodified\tdata_size\tsha256\tfile"
+        )?;
+        for rewrite in request.help_service_rewrites {
+            for row in &rewrite.before {
+                let (
+                    crate::snapshot::StoredTimestamp::SqlServer(creation),
+                    crate::snapshot::StoredTimestamp::SqlServer(modified),
+                ) = (&row.creation, &row.modified)
+                else {
+                    anyhow::bail!("non-SQL Help service recovery timestamp")
+                };
+                let stored = pack.add(&row.bytes)?;
+                let hash = super::model::hex_lower(&Sha256::digest(&row.bytes));
+                let attrs = i16::from_le_bytes(u16::try_from(row.attributes)?.to_le_bytes());
+                saved_bytes += row.bytes.len() as u64;
+                help_service_parts_saved += 1;
+                writeln!(
+                    file,
+                    "{}\t{}\t{}\t{attrs}\t{}\t{}\t{}\t{hash}\t{stored}",
+                    rewrite.table.sql_name(),
+                    tsv(&row.name),
+                    row.part,
+                    tsv(creation),
+                    tsv(modified),
+                    row.data_size
+                )?;
+            }
+        }
+        file.flush()?;
+        fs::write(
+            request.dir.join("help_services_restore.txt"),
+            "Help service recovery: while stopped and after verifying this apply committed, for each table and name in help_services_before.tsv delete every current part and insert all saved parts with exact timestamps, attributes, DataSize and bytes in rows.pack. Verify every SHA-256 before restoring. Restore siVersions from this same manifest when listed; do not substitute a later read.\n",
+        )?;
     }
 
     // The `_MessageNo` values the reset overwrites.
@@ -632,6 +809,7 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
         special_rows: special_count,
         change_registrations_reset: reset_count,
         params_rows_saved: params_saved,
+        help_service_parts_saved,
         new_objects: new_object_count,
         registrations_added: added_registration_count,
         appended_files: appended_count,
@@ -659,6 +837,22 @@ pub fn write_recovery(client: &dyn SqlClient, request: &RecoveryRequest<'_>) -> 
              then MobileVersions.dat, the message numbers and the added registrations as below.\n"
         )
     });
+    let dynamic_note = if request.dynamic_generation.is_some()
+        && !request.help_service_rewrites.is_empty()
+    {
+        dynamic_note
+            + "\nA measured owner Help generation writes the sixteen Params service aliases without a deleted alias.\nRetain all prior aliases untouched. If a previously absent marker is not in special_rows.tsv, remove only that marker created by this generation.\nWhen help_services_before.tsv is present, restore the complete bound service parts\n(Help master streams and any listed MobileVersions.dat header/payload)\nusing help_services_restore.txt and this same rows.pack; do not substitute later reads.\n"
+    } else {
+        dynamic_note
+    };
+    let dynamic_note = if request.dynamic_generation.is_none()
+        && request.bound_special_rows.is_some()
+    {
+        dynamic_note
+            + "\nThe typed Help fold removed the complete prior Config/Params history. For stopped recovery after confirmed commit, do not run another apply. Restore all exact ordinary stages from config_replaced.tsv and the additional ordinary preimages in special_rows.tsv, then restore the prior marker and alias rows from special_rows.tsv. Restore all Params/Files physical parts in help_services_before.tsv with help_services_restore.txt and the same recovery pack. Verify the live postimage before changing it; do not regenerate historical UUIDs or infer bytes from a later read.\n"
+    } else {
+        dynamic_note
+    };
     fs::write(
         request.dir.join("README.txt"),
         format!(
@@ -870,7 +1064,9 @@ mod tests {
                 removals: &removals,
                 registration: &registration,
                 params_rewrites: &rewrites,
+                help_service_rewrites: &[],
                 bound_params_preimages: Some(&preimages),
+                bound_special_rows: None,
                 backup: None,
                 dynamic_generation: Some("11111111-1111-4111-8111-111111111111"),
                 appended_existing_rows: &[],
@@ -948,7 +1144,9 @@ mod tests {
                 removals: &removals,
                 registration: &registration,
                 params_rewrites: &rewrites,
+                help_service_rewrites: &[],
                 bound_params_preimages: Some(&images),
+                bound_special_rows: None,
                 backup: None,
                 dynamic_generation: None,
                 appended_existing_rows: &[],
@@ -978,7 +1176,9 @@ mod tests {
                 removals: &removals,
                 registration: &registration,
                 params_rewrites: &rewrites,
+                help_service_rewrites: &[],
                 bound_params_preimages: Some(&images),
+                bound_special_rows: None,
                 backup: None,
                 dynamic_generation: None,
                 appended_existing_rows: &[],
@@ -1054,7 +1254,9 @@ mod tests {
             removals: &removals,
             registration: &registration,
             params_rewrites: &[],
+            help_service_rewrites: &[],
             bound_params_preimages: None,
+            bound_special_rows: None,
             backup: None,
             dynamic_generation: Some("11111111-1111-4111-8111-111111111111"),
             appended_existing_rows: &rows,

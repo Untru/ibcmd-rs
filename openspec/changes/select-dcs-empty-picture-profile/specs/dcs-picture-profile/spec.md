@@ -16,7 +16,13 @@ same policy for compilation readback and staged export verification.
 - **GIVEN** native clean-room1529 source containing empty and named DCS pictures
 - **WHEN** verified import or export explicitly selects8.5.1.1529
 - **THEN** empty values use the current readable spelling and complete native output is preserved
-- **THEN** incompatible source spelling remains an atomic verification failure
+
+#### Scenario: Historical stored-empty source is imported into 1529
+- **GIVEN** an XML2.21 source or typed EDT project containing the measured 1150 empty standard appearance Picture value with only the qualified type attribute
+- **WHEN** verified import explicitly selects8.5.1.1529
+- **THEN** the staged export must match the native readable empty value and preserve the entire remaining document
+- **AND** the source project is unchanged
+- **AND** a source with unknown attributes, payload or other unmeasured picture shape still fails atomically
 
 ### Requirement: Policy selection preserves fail-closed validation
 

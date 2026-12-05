@@ -57,43 +57,103 @@ fn patch_versions_blob_bytes_inner(
     allow_missing_changes: bool,
 ) -> Result<PatchedVersionsBlob> {
     let plain = inflate_raw(input).context("failed to inflate versions blob")?;
-    let mut text = String::from_utf8(plain).context("versions blob is not valid UTF-8")?;
-
-    let mut replacements = Vec::new();
-    replacements.push(replace_header_uuid(&mut text)?);
-
-    if include_standard_entries {
-        for name in ["root", "version", "versions"] {
-            if let Some(replacement) = replace_named_uuid_optional(&mut text, name)? {
-                replacements.push(replacement);
-            }
-        }
-    }
-    let mut names = Vec::new();
-    names.extend(changes.iter().cloned());
-    names.sort();
-    names.dedup();
-
-    for name in names {
-        match replace_named_uuid_optional(&mut text, &name)? {
-            Some(replacement) => replacements.push(replacement),
-            None if allow_missing_changes => {
-                replacements.push(append_named_uuid(&mut text, &name)?)
-            }
-            None => return Err(anyhow!("versions entry not found: {name}")),
-        }
-    }
-
-    let plain = text.into_bytes();
+    let text = String::from_utf8(plain).context("versions blob is not valid UTF-8")?;
+    let (plain, replacements) = patch_versions_text(
+        text,
+        changes,
+        include_standard_entries,
+        allow_missing_changes,
+        &mut || Ok(()),
+    )?;
     let blob = deflate_raw(&plain)?;
     let output_sha256 = hex_sha256(&blob);
-
     Ok(PatchedVersionsBlob {
         blob,
         plain_bytes: plain.len(),
         output_sha256,
         replacements,
     })
+}
+
+/// Patches a completely decoded, caller-validated versions row without
+/// re-inflating the raw DEFLATE stream. Keep the native spelling/order and
+/// generation allocation of the compatibility patcher, but check the
+/// copy, per-entry rewrite and complete re-encoding.
+pub fn patch_versions_plain_allowing_additions_checked(
+    input: &[u8],
+    changes: &[String],
+    include_standard_entries: bool,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<PatchedVersionsBlob> {
+    check()?;
+    let mut owned = Vec::new();
+    owned.try_reserve_exact(input.len()).map_err(allocation)?;
+    for chunk in input.chunks(8192) {
+        check()?;
+        owned.extend_from_slice(chunk);
+    }
+    let text = String::from_utf8(owned).context("versions blob is not valid UTF-8")?;
+    let (plain, replacements) =
+        patch_versions_text(text, changes, include_standard_entries, true, check)?;
+    let blob = crate::raw::deflate_raw_checked(&plain, check)?;
+    let output_sha256 = crate::raw::hex_sha256_checked(&blob, check)?;
+    Ok(PatchedVersionsBlob {
+        blob,
+        plain_bytes: plain.len(),
+        output_sha256,
+        replacements,
+    })
+}
+
+fn allocation(error: std::collections::TryReserveError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)
+}
+
+fn patch_versions_text(
+    mut text: String,
+    changes: &[String],
+    include_standard_entries: bool,
+    allow_missing_changes: bool,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<(Vec<u8>, Vec<VersionReplacement>)> {
+    check()?;
+
+    let mut replacements = Vec::new();
+    replacements
+        .try_reserve(
+            changes
+                .len()
+                .checked_add(if include_standard_entries { 4 } else { 1 })
+                .context("versions replacement count overflow")?,
+        )
+        .map_err(allocation)?;
+    replacements.push(replace_header_uuid(&mut text)?);
+
+    if include_standard_entries {
+        for name in ["root", "version", "versions"] {
+            check()?;
+            if let Some(replacement) = replace_named_uuid_optional(&mut text, name)? {
+                replacements.push(replacement);
+            }
+        }
+    }
+    let mut names = Vec::new();
+    names.try_reserve_exact(changes.len()).map_err(allocation)?;
+    names.extend(changes.iter().map(String::as_str));
+    names.sort_unstable();
+    names.dedup();
+
+    for name in names {
+        check()?;
+        match replace_named_uuid_optional(&mut text, name)? {
+            Some(replacement) => replacements.push(replacement),
+            None if allow_missing_changes => replacements.push(append_named_uuid(&mut text, name)?),
+            None => return Err(anyhow!("versions entry not found: {name}")),
+        }
+    }
+
+    check()?;
+    Ok((text.into_bytes(), replacements))
 }
 
 fn replace_header_uuid(text: &mut String) -> Result<VersionReplacement> {
@@ -136,7 +196,9 @@ fn append_named_uuid(text: &mut String, name: &str) -> Result<VersionReplacement
         .rfind('}')
         .ok_or_else(|| anyhow!("versions list closing brace not found"))?;
     let new_uuid = Uuid::new_v4().hyphenated().to_string();
-    text.insert_str(insert_at, &format!(",\"{name}\",{new_uuid}"));
+    let suffix = format!(",\"{name}\",{new_uuid}");
+    text.try_reserve(suffix.len()).map_err(allocation)?;
+    text.insert_str(insert_at, &suffix);
     Ok(VersionReplacement {
         name: name.to_string(),
         old_uuid: String::new(),
@@ -161,7 +223,13 @@ fn increment_versions_entry_count(text: &mut String) -> Result<()> {
                 &text[count_start..count_end]
             )
         })?;
-    text.replace_range(count_start..count_end, &(count + 1).to_string());
+    let next = count
+        .checked_add(1)
+        .context("versions entry count overflow")?
+        .to_string();
+    text.try_reserve(next.len().saturating_sub(count_end - count_start))
+        .map_err(allocation)?;
+    text.replace_range(count_start..count_end, &next);
     Ok(())
 }
 
@@ -185,6 +253,52 @@ fn replace_uuid_at(text: &mut String, uuid_start: usize, name: &str) -> Result<V
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checked_plain_patch_keeps_the_legacy_rewrite_order_and_cancellation() {
+        let plain = b"\xef\xbb\xbf{1,4,\"\",aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,\"root\",bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,\"file.0\",cccccccc-cccc-4ccc-cccc-cccccccccccc,\"keep\",dddddddd-dddd-4ddd-dddd-dddddddddddd}";
+        let changes = vec![
+            "added.0".to_owned(),
+            "file.0".to_owned(),
+            "file.0".to_owned(),
+        ];
+        let old_blob = super::deflate_raw(plain).unwrap();
+        let old =
+            super::patch_versions_blob_bytes_allowing_additions(&old_blob, &changes, true).unwrap();
+        let new = super::patch_versions_plain_allowing_additions_checked(
+            plain,
+            &changes,
+            true,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let normalize = |result: &super::PatchedVersionsBlob| {
+            let mut text = String::from_utf8(super::inflate_raw(&result.blob).unwrap()).unwrap();
+            for (i, replacement) in result.replacements.iter().enumerate() {
+                text = text.replace(&replacement.new_uuid, &format!("<new-{i}>"));
+            }
+            text
+        };
+        assert_eq!(normalize(&old), normalize(&new));
+        assert_eq!(
+            old.replacements
+                .iter()
+                .map(|r| (&r.name, &r.old_uuid))
+                .collect::<Vec<_>>(),
+            new.replacements
+                .iter()
+                .map(|r| (&r.name, &r.old_uuid))
+                .collect::<Vec<_>>()
+        );
+        let error = super::patch_versions_plain_allowing_additions_checked(
+            plain,
+            &changes,
+            true,
+            &mut || Err(anyhow::anyhow!("cancelled")),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "cancelled");
+    }
+
     #[test]
     fn patches_versions_uuids_without_changing_text_length() {
         let mut text = "\u{feff}{1,2,\"\",aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,\"root\",bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,\"file.0\",cccccccc-cccc-4ccc-cccc-cccccccccccc}".to_string();
