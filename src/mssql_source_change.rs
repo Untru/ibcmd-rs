@@ -1145,6 +1145,12 @@ pub(crate) fn measured_main_source_path(path: &str) -> bool {
     let Some((owner, file)) = generic_module_owner(&parts) else {
         return false;
     };
+    if owner.is_empty() {
+        return matches!(
+            file,
+            "ManagedApplicationModule.bsl" | "ExternalConnectionModule.bsl"
+        );
+    }
     if matches!(owner, ["CalculationRegisters", _, "Recalculations", _]) {
         return file == "RecordSetModule.bsl";
     }

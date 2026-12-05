@@ -864,6 +864,11 @@ fn require_supported_main_source_path(
             "main source path `{selected}` has no measured module/form/template owner-body cohort"
         );
     }
+    if selected.starts_with("Ext/")
+        && profile != crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342
+    {
+        bail!("configuration-level source modules require platform-8.3.27.2342");
+    }
     if matches!(
         profile,
         crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_5_1_1150
@@ -1104,6 +1109,9 @@ fn normalize_relative_path(path: &Path) -> Result<String> {
 }
 
 fn owner_prefix(selected: &str) -> Result<String> {
+    if selected.starts_with("Ext/") {
+        return Ok("Configuration".to_owned());
+    }
     if let Some((owner, _)) = selected.split_once("/Forms/") {
         if owner.is_empty() {
             bail!("managed form has no owner");
@@ -1300,15 +1308,13 @@ fn selected_storage_file_names_with_originals(
             .iter()
             .position(|part| part.eq_ignore_ascii_case("Ext"))
             .ok_or_else(|| anyhow!("selected source body has no Ext boundary: {source_path}"))?;
+        let mut owner_relative = components[..ext_index].iter().collect::<PathBuf>();
         if ext_index == 0 {
-            bail!("selected source body has no metadata owner: {source_path}");
+            owner_relative.push("Configuration.xml");
+        } else {
+            let owner_name = &components[ext_index - 1];
+            owner_relative.set_file_name(format!("{owner_name}.xml"));
         }
-        let owner_name = &components[ext_index - 1];
-        let mut owner_parts = components[..ext_index].to_vec();
-        *owner_parts
-            .last_mut()
-            .expect("Ext owner has a preceding component") = format!("{owner_name}.xml");
-        let owner_relative = owner_parts.iter().collect::<PathBuf>();
         let owner_path = source_root.join(&owner_relative);
         let owner_xml = match original {
             Some(original) => original.read_original_path(&owner_path)?.as_ref().clone(),
@@ -1322,9 +1328,16 @@ fn selected_storage_file_names_with_originals(
             let properties = crate::module_blob::parse_simple_metadata_xml_properties(&owner_xml)?;
             (properties.kind, properties.uuid)
         };
-        if family == "Configuration" {
-            bail!("bounded apply of configuration-level modules is not yet supported");
-        }
+        let body_owner = if ext_index == 0 {
+            anyhow::ensure!(
+                family == "Configuration",
+                "invalid configuration module owner"
+            );
+            crate::mssql::configuration_asset_owner_uuid_in_xml(std::str::from_utf8(&owner_xml)?)
+                .context("configuration module group is missing or ambiguous")?
+        } else {
+            owner_uuid.clone()
+        };
         let owner_relative_asset = components[ext_index..].join("/");
         let suffix = if matches!(family.as_str(), "Template" | "CommonTemplate")
             && crate::mssql_source_change::is_template_source_path(source_path)
@@ -1346,8 +1359,8 @@ fn selected_storage_file_names_with_originals(
                 })?
                 .suffix()
         };
-        selected.insert(owner_uuid.clone());
-        selected.insert(format!("{owner_uuid}{suffix}"));
+        selected.insert(owner_uuid);
+        selected.insert(format!("{body_owner}{suffix}"));
         // A nested asset (`Kind/Name/Forms/Form/Ext/...`) is placed by its
         // top-level object, and the classifier requires that descriptor in the
         // active tree, so its own storage row belongs to the closure too.
@@ -2351,6 +2364,65 @@ mod tests {
         .unwrap();
         assert_eq!(selected, [OWNER.to_owned(), format!("{OWNER}.0")]);
     }
+    #[test]
+    fn configuration_source_module_routes_to_its_contained_group() {
+        use crate::mssql_platform_profile::MssqlNativePlatformProfile as Profile;
+        let root = std::env::temp_dir().join(format!("ibcmd-rs-config-module-{}", Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        fs::create_dir_all(root.join("Ext")).unwrap();
+        let group = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+        let descriptor = root.join("Configuration.xml");
+        let write_descriptor = |info| {
+            fs::write(
+                &descriptor,
+                format!(r#"<MetaDataObject xmlns:xr="urn:ibcmd:test"><Configuration uuid="{OWNER}"><InternalInfo>{info}</InternalInfo><Properties><Name>Test</Name></Properties></Configuration></MetaDataObject>"#),
+            )
+            .unwrap();
+        };
+        write_descriptor(format!(
+            "<xr:ContainedObject><xr:ClassId>{}</xr:ClassId><xr:ObjectId>{group}</xr:ObjectId></xr:ContainedObject>",
+            ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID
+        ));
+        for (path, suffix) in [
+            ("Ext/ManagedApplicationModule.bsl", ".6"),
+            ("Ext/ExternalConnectionModule.bsl", ".5"),
+        ] {
+            fs::write(
+                root.join(path_from_slashes(path)),
+                "Procedure Test()\nEndProcedure\n",
+            )
+            .unwrap();
+            assert_eq!(owner_prefix(path).unwrap(), "Configuration");
+            require_supported_main_source_path(path, Profile::Platform8_3_27_2342).unwrap();
+            assert!(
+                require_supported_main_source_path(path, Profile::Platform8_3_27_2214).is_err()
+            );
+            let held = HeldSourceRoot::open_source_operation(&root, path).unwrap();
+            let mut expected = [OWNER.to_owned(), format!("{group}{suffix}")];
+            expected.sort();
+            assert_eq!(
+                selected_storage_file_names_with_originals(&root, &[path.to_owned()], Some(&held))
+                    .unwrap(),
+                expected
+            );
+        }
+        write_descriptor(String::new());
+        assert!(
+            selected_storage_file_names_for_source_paths(
+                &root,
+                &["Ext/ManagedApplicationModule.bsl".into()]
+            )
+            .is_err()
+        );
+        assert!(
+            require_supported_main_source_path(
+                "Ext/SessionModule.bsl",
+                Profile::Platform8_3_27_2342
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn module_only_form_compile_removes_layout_from_the_temporary_tree() {
         let root = std::env::temp_dir().join(format!("ibcmd-rs-form-compile-{}", Uuid::new_v4()));

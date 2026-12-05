@@ -6264,12 +6264,32 @@ fn prepare_common_picture_body_row(
 /// `f389d417-…` while `Configuration.xml` is `66193438-…`.
 pub(crate) fn configuration_asset_owner_uuid(xml_path: &Path) -> Option<String> {
     let xml = fs::read_to_string(xml_path).ok()?;
-    let class = xml.find("<xr:ClassId>9cd510cd-abfc-11d4-9434-004095e12fc7</xr:ClassId>")?;
-    let rest = &xml[class..];
-    let open = rest.find("<xr:ObjectId>")? + "<xr:ObjectId>".len();
-    let close = rest[open..].find("</xr:ObjectId>")? + open;
-    let uuid = rest[open..close].trim();
-    (uuid.len() == 36).then(|| uuid.to_string())
+    configuration_asset_owner_uuid_in_xml(&xml)
+}
+
+pub(crate) fn configuration_asset_owner_uuid_in_xml(xml: &str) -> Option<String> {
+    use ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout;
+
+    let class = format!(
+        "<xr:ClassId>{}</xr:ClassId>",
+        ConfigurationRecordLayout::PROPERTIES_CLASS_ID
+    );
+    let (_, after_class) = xml.split_once(&class)?;
+    let (contained, remainder) = after_class.split_once("</xr:ContainedObject>")?;
+    if remainder.contains(&class) {
+        return None;
+    }
+    let (_, id) = contained.split_once("<xr:ObjectId>")?;
+    let (id, rest) = id.split_once("</xr:ObjectId>")?;
+    if rest.contains("<xr:ObjectId>") {
+        return None;
+    }
+    Some(
+        uuid::Uuid::parse_str(id.trim())
+            .ok()?
+            .hyphenated()
+            .to_string(),
+    )
 }
 
 fn prepare_configuration_asset_body_rows(
@@ -7448,10 +7468,13 @@ fn prepare_object_module_body_rows_with_source(
     let mut rows = Vec::new();
     // The configuration's own modules live under its managed-application
     // module group, like its other asset rows.
-    let owner = (properties.kind == "Configuration")
-        .then(|| configuration_asset_owner_uuid(xml_path))
-        .flatten()
-        .unwrap_or_else(|| properties.uuid.clone());
+    let owner = if properties.kind == "Configuration" {
+        let descriptor = read_stage_source(source, xml_path)?;
+        configuration_asset_owner_uuid_in_xml(std::str::from_utf8(&descriptor)?)
+            .unwrap_or_else(|| properties.uuid.clone())
+    } else {
+        properties.uuid.clone()
+    };
     for (suffix, _) in object_module_body_suffixes(&properties.kind) {
         let body_path = infer_object_module_body_path(xml_path, &properties.kind, suffix);
         let Some(body_path) = source_module_body_path(body_path) else {

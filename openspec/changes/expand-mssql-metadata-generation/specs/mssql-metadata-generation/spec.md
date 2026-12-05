@@ -18,6 +18,12 @@ role, and active and staged body layouts are proven.
 - **WHEN** generation publication is requested
 - **THEN** the planner refuses before writing metadata or changing the active generation
 
+#### Scenario: An existing configuration module is selected from source
+
+- **GIVEN** exact 8.3.27.2342 and a selected managed-application or external-connection module with a unique configuration module group
+- **WHEN** source apply prepares the existing module
+- **THEN** the module is bound to the same group in the held source and active database, and a missing or different group refuses before staging
+
 ### Requirement: Shared measured stage budget
 
 The activation planner SHALL enforce a measured maximum staged row count and
