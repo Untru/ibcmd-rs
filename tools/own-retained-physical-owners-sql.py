@@ -9,6 +9,7 @@ import argparse
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,8 @@ EMPTY_REFERENCE = bytes(16)
 EMPTY_GENERATION = b'\xef\xbb\xbf{0,\r\n{0}\r\n}'
 NAMES_TABLES = 'a07b62f0-1f01-484a-93d9-d42764cedac0.si'
 CURRENT_CONFIG = 'http://v8.1c.ru/8.1/data/enterprise/current-config'
+ENTERPRISE = 'http://v8.1c.ru/8.1/data/enterprise'
+XML_SCHEMA = 'http://www.w3.org/2001/XMLSchema'
 ATTRIBUTE_CLASSES = dict(zip((o[0] for o in OWNERS),(
     '31182525-9346-4595-81f8-6f91a72ebe06',
     '6e65cbf5-daa8-4d8d-bef8-59723f4e5777',
@@ -509,20 +512,45 @@ def require_register_caches(snapshot,source):
                [('atom','1'),('atom',str(len(pairs))),*[list(pair) for pair in pairs]],'0','0')
               for kind,name,identity,pairs,_ in require_register_source(source)]
     require([row for row in registry if row[1]==owner]==expected,'register registry member order or identity differs')
-    tree=ET.fromstring(xdto_xml(snapshot))
+    # QName-valued attributes remain lexical strings in ElementTree. Collect
+    # scoped declarations so that sibling properties can rebind d4p1 to
+    # different namespaces (Filter uses ENTERPRISE, Record CURRENT_CONFIG).
+    namespaces={}
+    scopes=[{}]
+    pending={}
+    parser=ET.iterparse(io.BytesIO(xdto_xml(snapshot)),events=('start-ns','start','end'))
+    for event,element in parser:
+        if event=='start-ns':
+            prefix,uri=element
+            pending[prefix]=uri
+        elif event=='start':
+            scopes.append({**scopes[-1],**pending} if pending else scopes[-1])
+            pending.clear()
+            if element.tag==XDTO_NS+'property':
+                namespaces[element]=scopes[-1]
+        else:
+            scopes.pop()
+    tree=parser.root
     def properties(category):
         found=[element for element in tree.iter(XDTO_NS+'objectType') if element.get('name')==
                f'InformationRegister{category}.{REGISTER[2]}']
         require(len(found)==1,'missing exact register XDTO type')
-        return [element.attrib for element in found[0].findall(XDTO_NS+'property')]
+        result=[]
+        for element in found[0].findall(XDTO_NS+'property'):
+            prefix,separator,name=element.get('type','').partition(':')
+            uri=namespaces[element].get(prefix)
+            require(separator and prefix and name and ':' not in name and uri,
+                    'register XDTO property QName is not bound')
+            result.append((element.attrib,uri))
+        return result
     require(properties('Record')==[
-        {'name':REGISTER_DIMENSION[0],'type':'xs:string'},
-        {'name':REGISTER_RESOURCE[0],'type':'d4p1:'+TARGET},
-        {'name':REGISTER_ANCHOR[0],'type':'d4p1:'+TARGET}], 'register Record XDTO differs')
-    require(properties('RecordKey')==[{'name':REGISTER_DIMENSION[0],'type':'xs:string','lowerBound':'0'}],
+        ({'name':REGISTER_DIMENSION[0],'type':'xs:string'},XML_SCHEMA),
+        ({'name':REGISTER_RESOURCE[0],'type':'d4p1:'+TARGET},CURRENT_CONFIG),
+        ({'name':REGISTER_ANCHOR[0],'type':'d4p1:'+TARGET},CURRENT_CONFIG)], 'register Record XDTO differs')
+    require(properties('RecordKey')==[({'name':REGISTER_DIMENSION[0],'type':'xs:string','lowerBound':'0'},XML_SCHEMA)],
             'register RecordKey XDTO differs')
-    require(properties('RecordSet')==[{'name':'Filter','type':'d4p1:Filter'},
-            {'name':'Record','type':'d4p1:InformationRegisterRecord.'+REGISTER[2],'lowerBound':'0','upperBound':'999999999'}],
+    require(properties('RecordSet')==[({'name':'Filter','type':'d4p1:Filter'},ENTERPRISE),
+            ({'name':'Record','type':'d4p1:InformationRegisterRecord.'+REGISTER[2],'lowerBound':'0','upperBound':'999999999'},CURRENT_CONFIG)],
             'register RecordSet XDTO differs')
 
 

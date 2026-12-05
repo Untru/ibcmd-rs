@@ -160,23 +160,41 @@ class RegisterControls(unittest.TestCase):
         def registry(rows):
             return ('{4,{5,'+','.join(classes)+'},{'+str(len(rows))+','+','.join(rows)+'}}').encode()
         before_registry=registry(records)
-        before=(f'<model xmlns="http://v8.1c.ru/8.1/xdto"><package>\r\n'
+        enterprise='http://v8.1c.ru/8.1/data/enterprise'
+        xs='http://www.w3.org/2001/XMLSchema'
+        before=(f'<model xmlns="http://v8.1c.ru/8.1/xdto" xmlns:xs="{xs}"><package>\r\n'
                 '\t\t<objectType name="InformationRegisterRecord.CovTemplate">\r\n'
                 '\t\t\t<property name="CovDimension" type="xs:string"/>\r\n'
                 f'\t\t\t<property xmlns:d4p1="{RUNNER.CURRENT_CONFIG}" name="{RUNNER.REGISTER_RESOURCE[0]}" type="d4p1:{RUNNER.TARGET}"/>\r\n'
                 f'\t\t\t<property xmlns:d4p1="{RUNNER.CURRENT_CONFIG}" name="{RUNNER.REGISTER_ANCHOR[0]}" type="d4p1:{RUNNER.TARGET}"/>\r\n'
                 '\t\t</objectType>\r\n'
                 '\t\t<objectType name="InformationRegisterRecordSet.CovTemplate">\r\n'
-                '\t\t\t<property name="Filter" type="d4p1:Filter"/>\r\n'
-                '\t\t\t<property name="Record" type="d4p1:InformationRegisterRecord.CovTemplate" lowerBound="0" upperBound="999999999"/>\r\n'
+                f'\t\t\t<property xmlns:d4p1="{enterprise}" name="Filter" type="d4p1:Filter"/>\r\n'
+                f'\t\t\t<property xmlns:d4p1="{RUNNER.CURRENT_CONFIG}" name="Record" type="d4p1:InformationRegisterRecord.CovTemplate" lowerBound="0" upperBound="999999999"/>\r\n'
                 '\t\t</objectType>\r\n\t\t<objectType name="InformationRegisterRecordKey.CovTemplate">\r\n'
                 '\t\t\t<property name="CovDimension" type="xs:string" lowerBound="0"/>\r\n'
                 '\t\t</objectType>\r\n</package></model>').encode()
         with patch.object(RUNNER.SQL,'registry_plain',return_value=before_registry),patch.object(RUNNER,'xdto_xml',return_value=before):
             RUNNER.require_register_caches({},source)
-        with patch.object(RUNNER.SQL,'registry_plain',return_value=before_registry),patch.object(RUNNER,'xdto_xml',return_value=before.replace(b'lowerBound="0"/>',b'lowerBound="1"/>')):
-            with self.assertRaises(RuntimeError):
-                RUNNER.require_register_caches({},source)
+        # Attribute QName values do not get resolved by ElementTree itself.
+        # The same textual prefix is legitimately rebound between Filter and
+        # Record, so both incorrect declarations and missing bindings must fail.
+        with patch.object(RUNNER.SQL,'registry_plain',return_value=before_registry):
+            bad=[before.replace(b'lowerBound="0"/>',b'lowerBound="1"/>'),
+                 before.replace(f'xmlns:xs="{xs}"'.encode(),b'xmlns:xs="urn:wrong"'),
+                 before.replace(f' xmlns:xs="{xs}"'.encode(),b''),
+                 before.replace(f'xmlns:d4p1="{enterprise}"'.encode(),b'xmlns:d4p1="urn:wrong"'),
+                 before.replace(f' xmlns:d4p1="{enterprise}"'.encode(),b''),
+                 before.replace(f'xmlns:d4p1="{RUNNER.CURRENT_CONFIG}" name="Record"'.encode(),
+                                f'xmlns:d4p1="{enterprise}" name="Record"'.encode()),
+                 before.replace(f' xmlns:d4p1="{RUNNER.CURRENT_CONFIG}" name="Record"'.encode(),b' name="Record"')]
+            for name in (RUNNER.REGISTER_RESOURCE[0],RUNNER.REGISTER_ANCHOR[0]):
+                attr=f'xmlns:d4p1="{RUNNER.CURRENT_CONFIG}" name="{name}"'.encode()
+                bad.extend([before.replace(attr,f'xmlns:d4p1="{enterprise}" name="{name}"'.encode()),
+                            before.replace(b' '+attr,f' name="{name}"'.encode())])
+            for xml in bad:
+                with self.subTest(xml=xml),patch.object(RUNNER,'xdto_xml',return_value=xml),self.assertRaises(RuntimeError):
+                    RUNNER.require_register_caches({},source)
         attr=RUNNER.REGISTER_ADDITION
         target=dict(source)
         path=RUNNER.path_for(RUNNER.REGISTER)
