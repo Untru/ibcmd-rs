@@ -61,7 +61,14 @@ impl NeedsNativeApply {
 
 impl fmt::Display for NeedsNativeApply {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.reason)
+        match self.command {
+            NativeCommand::Apply => formatter.write_str(&self.reason),
+            NativeCommand::Repair => write!(
+                formatter,
+                "{}: use `ibcmd-rs infobase config repair` for measured recovery states; unsupported states are refused before writing",
+                self.reason
+            ),
+        }
     }
 }
 
@@ -243,6 +250,17 @@ mod tests {
         assert!(wrapped.downcast_ref::<NeedsNativeApply>().is_some());
         let repair = NeedsNativeApply::repair("an unfinished operation");
         assert_eq!(repair.command, NativeCommand::Repair);
+        assert!(
+            repair
+                .to_string()
+                .contains("ibcmd-rs infobase config repair")
+        );
+        assert!(
+            repair
+                .to_string()
+                .contains("unsupported states are refused before writing")
+        );
+        assert!(!repair.to_string().contains("native"));
     }
 
     #[test]
@@ -309,6 +327,12 @@ mod tests {
             let typed = repair.downcast_ref::<NeedsNativeApply>().unwrap();
             assert_eq!(typed.command, NativeCommand::Repair);
             assert_eq!(typed.reason, "unfinished");
+            assert!(
+                repair
+                    .to_string()
+                    .contains("ibcmd-rs infobase config repair")
+            );
+            assert!(!repair.to_string().contains("native"));
         }
         // a drifted fingerprint is an ordinary failure
         for number in [

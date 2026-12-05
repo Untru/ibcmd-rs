@@ -81,9 +81,41 @@ def frozen(profile, case):
     snapshots = {label: require_file(source / (label + "-snapshot.json"),
                                     manifest["snapshots"][label]["sha256"])
                  for label in (state, state + "-default-after", "applied")}
+    receipt = manifest["cases"][state + "-default"]
+    removals = sorted(receipt["removed_relations"])
+    REQUIRE(receipt["repair_exit"] == 0 and receipt["after_status"] == [100]
+            and removals == sorted(observed["ng_names"]),
+            "repair oracle does not identify exact removed pending generation")
+    native_before = relation_map(load(snapshots[state]))
+    native_after = relation_map(load(snapshots[state + "-default-after"]))
+    REQUIRE(set(native_after) == set(native_before) - set(removals),
+            "sealed native relation census disagrees with its removal receipt")
     return {"profile": profile, "case": case, "archive": archive,
             "archive_sha256": observed["capture_dump_sha256"],
-            "manifest_sha256": entries[0]["sha256"], "snapshots": snapshots}
+            "manifest_sha256": entries[0]["sha256"], "snapshots": snapshots,
+            "expected_removals": removals}
+
+
+def relation_map(snapshot):
+    relation_rows = snapshot["relations"]
+    result = {row["relname"]: row for row in relation_rows}
+    REQUIRE(len(result) == len(relation_rows), "duplicate physical relation")
+    return result
+
+
+def repair_relation_facts(before, repaired, expected_removals):
+    old, new = relation_map(before), relation_map(repaired)
+    removed = sorted(set(old) - set(new))
+    added = sorted(set(new) - set(old))
+    survivors = set(old) & set(new)
+    return {
+        "expected_removed_relations": sorted(expected_removals),
+        "actual_removed_relations": removed,
+        "unexpected_added_relations": added,
+        "exact_removal_set": removed == sorted(expected_removals),
+        "no_added_relations": not added,
+        "surviving_relation_ids_exact": all(old[name] == new[name] for name in survivors),
+    }
 
 
 def portable_columns(snapshot):
@@ -154,31 +186,88 @@ def continuation_facts(after, native, before):
 
 
 class Case(OWN.OwnCase):
-    def __init__(self, args, root, plan):
+    def __init__(self, args, root, root_identity, plan, peak):
+        # Construction itself does not touch the file system or the database.
+        # prepare() owns the uniquely created case path before creating any
+        # children; main can account for and prune a partially prepared case.
         self.plan = plan
+        self.root_identity = root_identity
+        self.peak = peak
         self.database_oid = None
-        source = plan["archive"].parent
-        super().__init__(args, root, "postgres",
-                         (plan["profile"], plan["case"], source, source,
-                          {"source": {}}, {"source": {}}, None))
-        self.allowed_executables |= {PG_RESTORE.resolve(strict=True)}
-        self.receipt.update(comparison_mode="frozen-native-continuation",
-                            archive_sha256=plan["archive_sha256"],
-                            native_manifest_sha256=plan["manifest_sha256"],
-                            free_before_case=shutil.disk_usage(LAB).free)
+        self.args, self.backend, self.profile = args, "postgres", plan["profile"]
+        self.case = plan["case"]
+        self.run = root / f"postgres-{self.profile}-{self.case}"
+        self.temp = self.run / "tmp"
+        self.case_identity = None
+        self.prepared = False
+        self.create_attempted = False
+        self.native_db, self.own_db = SQL.Owned("postgres"), SQL.Owned("postgres")
+        self.allowed_executables = frozenset(path.resolve(strict=True) for path in
+                                             (args.binary, SQL.PG, SQL.PS, PG_RESTORE))
+        self.env = dict(os.environ, TEMP=str(self.temp), TMP=str(self.temp),
+                        LANG="en_US.UTF-8", PGPORT=SQL.PG_PORT, PGCONNECTTIMEOUT="5",
+                        PGCLIENTENCODING="UTF8")
+        self.receipt = {
+            "backend": self.backend, "profile": self.profile, "case": self.case,
+            "comparison_mode": "frozen-native-continuation", "native_invocations": 0,
+            "archive_sha256": plan["archive_sha256"],
+            "native_manifest_sha256": plan["manifest_sha256"],
+            "free_before_case": shutil.disk_usage(LAB).free,
+            "steps": [], "snapshots": {}, "cleanup": {},
+            "owned_targets": {"candidate": {"database": self.own_db.name, "directory": None}},
+        }
+
+    def prepare(self):
+        REQUIRE(OWN.path_identity(self.run.parent) == self.root_identity
+                and self.root_identity[0].parent == OWN.path_identity(LAB)[0],
+                "case parent is not the unique owned lab run")
+        REQUIRE(not self.run.exists() and not self.run.is_symlink(), "case path already exists")
+        REQUIRE(not self.own_db.directory.exists() and not self.own_db.directory.is_symlink(),
+                "unexpected disposable SQL directory")
+        REQUIRE(shutil.disk_usage(LAB).free >= SQL.RESERVE + self.peak,
+                "reserve plus peak required before case preparation")
+        self.run.mkdir()
+        self.case_identity = OWN.path_identity(self.run)
+        REQUIRE(self.case_identity[0].parent == self.root_identity[0], "case path escaped lab run")
+        self.temp.mkdir()
         self.record()
+        self.prepared = True
+
+    def create(self, db):
+        REQUIRE(self.prepared and db is self.own_db and not self.create_attempted
+                and OWN.path_identity(self.run) == self.case_identity,
+                "unexpected creation target")
+        REQUIRE(shutil.disk_usage(LAB).free >= SQL.RESERVE + self.peak,
+                "reserve plus peak required before database creation")
+        self.create_attempted = True
+        self.receipt["owned_targets"]["candidate"]["creation_attempted"] = True
+        self.record()
+        self.bind_pg("create-cluster")
+        REQUIRE(re.fullmatch(r"ibcmd817_registry_[0-9a-f]{8}", db.name), "invalid owned PG target")
+        REQUIRE(self.pg("create-absence", "postgres",
+                        f"SELECT count(*) FROM pg_database WHERE datname='{db.name}';") == "0",
+                "prospective database already exists")
+        # One successful administrative session must acknowledge CREATE and
+        # return its OID. If either part is unproven, cleanup may verify
+        # absence but must never adopt whatever later appears under the name.
+        oid = self.pg("create-with-oid", "postgres",
+                      f"CREATE DATABASE {db.name}; "
+                      f"SELECT oid::text FROM pg_database WHERE datname='{db.name}';")
+        REQUIRE(re.fullmatch(r"[1-9][0-9]*", oid), "creation OID not acknowledged")
+        self.database_oid = oid
+        db.created = True
+        self.receipt["owned_targets"]["candidate"]["oid"] = oid
+        self.record()
+        self.custody("created-custody", db)
 
     def custody(self, label, db, cleanup=False):
-        REQUIRE(db is self.own_db, "unexpected database target")
+        REQUIRE(db is self.own_db and db.created and self.database_oid is not None,
+                "unproven database creation identity; no custody adoption")
         super().custody(label, db, cleanup)
         oid = self.pg(label + "-oid", "postgres",
                       f"SELECT oid::text FROM pg_database WHERE datname='{db.name}';",
                       cleanup=cleanup)
         REQUIRE(re.fullmatch(r"[0-9]+", oid), "owned database OID absent")
-        if self.database_oid is None:
-            self.database_oid = oid
-            self.receipt["owned_targets"]["candidate"]["oid"] = oid
-            self.record()
         REQUIRE(oid == self.database_oid, "owned database was replaced")
 
     def archive_restore(self):
@@ -261,8 +350,12 @@ class Case(OWN.OwnCase):
         self.config("repair", self.own_db, "config", "repair")
         stage = self.capture_raw("after-repair")
         REQUIRE(across_restores(stage) == across_restores(repaired), "repair native postimage differs")
-        REQUIRE(all(row in before["relations"] for row in stage["relations"]),
-                "repair altered surviving relation identity")
+        relation_facts = repair_relation_facts(before, stage, self.plan["expected_removals"])
+        self.receipt["repair_relation_facts"] = relation_facts
+        self.record()
+        REQUIRE(relation_facts["exact_removal_set"] and relation_facts["no_added_relations"]
+                and relation_facts["surviving_relation_ids_exact"],
+                "repair changed a surviving relation or deviated from the measured removal set")
         self.config("repair-repeat", self.own_db, "config", "repair")
         REQUIRE(self.capture_raw("repair-repeat-state") == stage, "repeat repair mutated state")
         trial = self.public_apply("rehearsal", rehearsal=True)
@@ -311,6 +404,41 @@ class Case(OWN.OwnCase):
             self.receipt["free_after_case"] = shutil.disk_usage(LAB).free
             self.record()
 
+    def cleanup_partial(self, persist):
+        """No SQL was started; account for exactly the newly owned directory."""
+        receipt = {"case_path": str(self.run), "status": "not_created",
+                   "database": self.own_db.name, "database_created": False,
+                   "free_before_cleanup": shutil.disk_usage(LAB).free}
+        try:
+            REQUIRE(not self.prepared and not self.create_attempted,
+                    "partial cleanup cannot encompass a database operation")
+            if self.case_identity is None:
+                # A path may exist after failed mkdir or unproven identity
+                # readback. Do not acquire a new identity retroactively.
+                REQUIRE(not self.run.exists() and not self.run.is_symlink(),
+                        "unproven partial case path retained")
+            else:
+                identity, inventory = OWN.scratch_inventory(self.run, self.root_identity)
+                REQUIRE(identity == self.case_identity, "partially created case identity changed")
+                receipt.update(status="planned", bytes=inventory["bytes"])
+                persist(receipt)
+                guard = subprocess.run(
+                    [str(SQL.PS), "-NoProfile", "-NonInteractive", "-Command",
+                     OWN.scratch_process_guard_script([identity[0]])],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+                REQUIRE(guard.returncode == 0, "partial case process guard refused")
+                OWN.remove_verified_scratch(self.run, self.root_identity, identity)
+                receipt["status"] = "removed_verified"
+        except Exception as error:
+            receipt.update(status="retained_blocked", error=str(error))
+            if "bytes" not in receipt:
+                receipt.update(bytes=None, size_unverified="path custody not established")
+        finally:
+            receipt["free_after_cleanup"] = shutil.disk_usage(LAB).free
+            persist(receipt)
+        return receipt["status"] in ("not_created", "removed_verified")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -348,26 +476,67 @@ def main():
     args.sqlcmd = None
     root = LAB / ("own-pg-repair-cli-" + uuid.uuid4().hex)
     root.mkdir()
+    root_identity = OWN.path_identity(root)
     index = {"planned": len(plans), "build_info": build, "binary_sha256": SHA(args.binary),
              "native_invocations": 0, "cases": [], "complete": False}
     SQL.save(root / "manifest.json", index)
     for plan in plans:
-        SQL.reserve()
-        case = Case(args, root, plan)
-        try:
-            case.run_case()
-        except Exception as error:
-            case.receipt.update(success=False, error=str(error))
-            case.record()
-        finally:
-            case.cleanup()
-        index["cases"].append({"profile": case.profile, "case": case.case,
-                               "success": case.receipt.get("success", False),
-                               "cleanup": case.receipt["cleanup"],
-                               "receipt_sha256": SHA(case.run / "manifest.json")})
+        free = shutil.disk_usage(LAB).free
+        entry = {"profile": plan["profile"], "case": plan["case"],
+                 "free_before_case": free, "reserve_bytes": SQL.RESERVE,
+                 "peak_bytes": peak, "success": False,
+                 "case_path": str(root / f"postgres-{plan['profile']}-{plan['case']}")}
+        index["cases"].append(entry)
         SQL.save(root / "manifest.json", index)
-        if not OWN.cleanup_complete(case.receipt):
+        if free < SQL.RESERVE + peak:
+            index["stopped_reason"] = "reserve plus peak unavailable before next case"
+            entry["cleanup"] = {"status": "no resources created"}
+            SQL.save(root / "manifest.json", index)
+            return 1
+        case = None
+        cleanup_ok = False
+        interrupted = False
+        try:
+            case = Case(args, root, root_identity, plan, peak)
+            case.prepare()
+            case.run_case()
+        except (Exception, KeyboardInterrupt) as error:
+            entry["error"] = str(error) or type(error).__name__
+            interrupted = isinstance(error, KeyboardInterrupt)
+            if case is not None:
+                case.receipt.update(success=False, error=entry["error"])
+                if case.prepared:
+                    case.record()
+        finally:
+            try:
+                if case is None:
+                    # __init__ is intentionally non-mutating.
+                    entry["cleanup"] = {"status": "no resources created"}
+                    cleanup_ok = True
+                elif not case.prepared:
+                    def persist_partial(receipt):
+                        entry["cleanup"] = receipt
+                        SQL.save(root / "manifest.json", index)
+                    cleanup_ok = case.cleanup_partial(persist_partial)
+                else:
+                    entry["case_path"] = str(case.run)
+                    entry["owned_targets"] = case.receipt["owned_targets"]
+                    SQL.save(root / "manifest.json", index)
+                    case.cleanup()
+                    entry.update(success=case.receipt.get("success", False),
+                                 cleanup=case.receipt["cleanup"],
+                                 receipt_sha256=SHA(case.run / "manifest.json"))
+                    cleanup_ok = OWN.cleanup_complete(case.receipt)
+            except Exception as error:
+                entry["cleanup_error"] = str(error)
+                entry["success"] = False
+                cleanup_ok = False
+            entry["free_after_case"] = shutil.disk_usage(LAB).free
+            SQL.save(root / "manifest.json", index)
+        if not cleanup_ok or interrupted:
             index["stopped_reason"] = "previous cleanup not confirmed"
+            if interrupted and cleanup_ok:
+                index["stopped_reason"] = "interrupted; previous cleanup confirmed"
             SQL.save(root / "manifest.json", index)
             return 1
     index["complete"] = True

@@ -599,14 +599,14 @@ fn render_apply_script_mode(input: &ScriptInputs, leave_open: bool) -> Result<St
             "EXISTS (SELECT 1 FROM dbo.Config WHERE FileName IN ({unfinished}) OR FileName LIKE N'%.new') OR EXISTS (SELECT 1 FROM dbo.ConfigSave WHERE FileName IN ({unfinished_in_save}) OR FileName LIKE N'%.new')"
         ),
         code::UNFINISHED_OPERATION,
-        "an unfinished operation is recorded in Config or ConfigSave; run the native config repair first",
+        "an unfinished operation is recorded in Config or ConfigSave",
     );
     // A restructuring in flight leaves the schema storage in another state than 100.
     throw(
         &mut sql,
         "EXISTS (SELECT 1 FROM dbo.SchemaStorage WHERE Status <> 100)",
         code::UNFINISHED_SCHEMA,
-        "SchemaStorage is not in the settled state (Status 100): an interrupted restructuring; run the native config repair first",
+        "SchemaStorage is not in the settled state (Status 100): an interrupted restructuring",
     );
 
     // What the plan saw must still be there.
@@ -2273,6 +2273,18 @@ SELECT 1;"
         assert!(plain.contains(
             "FROM dbo.ConfigSave WHERE FileName IN (N'commit', N'dynamicCommit', N'dbStruFinal', N'convertPhase', N'erase_save', N'deleted') OR"
         ));
+    }
+
+    #[test]
+    fn unfinished_transaction_guards_keep_typed_reasons_without_native_repair_advice() {
+        let sql = render_apply_script(&inputs()).unwrap();
+        assert!(sql.contains("an unfinished operation is recorded in Config or ConfigSave"));
+        assert!(sql.contains(
+            "SchemaStorage is not in the settled state (Status 100): an interrupted restructuring"
+        ));
+        assert!(sql.contains(&format!("THROW {},", code::UNFINISHED_OPERATION)));
+        assert!(sql.contains(&format!("THROW {},", code::UNFINISHED_SCHEMA)));
+        assert!(!sql.contains("native config repair"));
     }
 
     #[test]

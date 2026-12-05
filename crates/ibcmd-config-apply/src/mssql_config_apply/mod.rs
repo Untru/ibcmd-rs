@@ -2728,7 +2728,7 @@ pub fn refusal_report(error: &anyhow::Error, database: &str) -> Option<serde_jso
         }));
     }
     if let Some(refusal) = error.downcast_ref::<NeedsNativeApply>() {
-        return Some(serde_json::json!({
+        let mut report = serde_json::json!({
             "refused": "needs_native_apply",
             "database": database,
             "native_command": match refusal.command {
@@ -2736,7 +2736,16 @@ pub fn refusal_report(error: &anyhow::Error, database: &str) -> Option<serde_jso
                 NativeCommand::Repair => "repair",
             },
             "reason": refusal.reason,
-        }));
+        });
+        // Keep the legacy discriminator for existing clients. Repair is now
+        // a separate own guarded command, not an external-process request.
+        if refusal.command == NativeCommand::Repair {
+            report["recovery_command"] = serde_json::json!("ibcmd-rs infobase config repair");
+            report["recovery_admission"] = serde_json::json!(
+                "measured states only; unsupported states refuse without writing"
+            );
+        }
+        return Some(report);
     }
     if let Some(refusal) = error.downcast_ref::<ExclusiveAccessRefused>() {
         return Some(serde_json::json!({
@@ -3137,6 +3146,19 @@ mod tests {
         let report = refusal_report(&native, "db").unwrap();
         assert_eq!(report["native_command"], "repair");
         assert_eq!(report["reason"], "unfinished");
+        assert_eq!(report["refused"], "needs_native_apply");
+        assert_eq!(
+            report["recovery_command"],
+            "ibcmd-rs infobase config repair"
+        );
+        assert_eq!(
+            report["recovery_admission"],
+            "measured states only; unsupported states refuse without writing"
+        );
+        let apply = anyhow::Error::new(NeedsNativeApply::apply("unsupported change"));
+        let apply_report = refusal_report(&apply, "db").unwrap();
+        assert_eq!(apply_report["native_command"], "apply");
+        assert!(apply_report.get("recovery_command").is_none());
         let sessions = anyhow::Error::new(ExclusiveAccessRefused {
             database: "db".to_owned(),
             sessions: Vec::new(),

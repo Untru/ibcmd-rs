@@ -205,13 +205,15 @@ exit 1 for what this version does not serve).
 
 | Exit | When |
 |---|---|
-| 0 | applied; nothing to apply |
+| 0 | applied; nothing to apply; explicitly requested PostgreSQL rehearsal with acknowledged rollback (no publication) |
 | 2 | a command-line error, the platform's words |
-| 1 | `требуется штатный config apply` (or `config repair`); a restructuring without `--recovery-backup` or `--i-have-a-backup`; an option this version does not serve; sessions connected together with `--session-terminate=force\|prompt` |
+| 1 | `требуется штатный config apply` for an unsupported apply; an interrupted operation requiring separate own `ibcmd-rs infobase config repair`; a restructuring without `--recovery-backup` or `--i-have-a-backup`; an option this version does not serve; sessions connected together with `--session-terminate=force\|prompt` |
 | -1 | a failed operation: no database, no connection, no password, other sessions connected, the apply's own failure (255 in a POSIX shell) |
 
 `--report=<file>` receives `{"operation": "infobase config apply", "ok": ..., "nothing_to_apply": ...,
 "apply": <the apply's report>}` on success and `{"operation", "ok": false, "error"}` otherwise.
+An explicit PostgreSQL rehearsal instead names `infobase config apply --rehearse`
+as the operation and sets `apply.rehearsal=true` and `apply.executed=false`.
 The recovery artifact of the apply (the bytes it overwrote) goes to its default folder,
 `%TEMP%\ibcmd-rs\config-apply-recovery\<db>-<token>`; the path is in the report.
 
@@ -284,7 +286,7 @@ unmeasured states without writing. Apply never invokes that command automaticall
 * Unit tests (`src/dropin/parse.rs`, `apply.rs`, `mod.rs`, `help.rs`; `cargo test --lib dropin`,
   39 tests): the platform's line of the lab scripts, the defaults, every word, the errors as
   measured, what is not served, the mapping of options and platform (the backup options too), the sorting of
-  the apply's typed errors and the messages (sessions, structural reasons, native apply and repair, backup), the
+  the apply's typed errors and the messages (sessions, structural reasons, unsupported apply, own recovery, backup), the
   generation as the platform prints it, the report file.
 * `tests/dropin_cli.rs` (10 tests): the process, without a database: every native command served
   or refused by name, the words and refusals before anything runs (exit codes and streams), the

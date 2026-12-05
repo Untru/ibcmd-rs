@@ -1134,6 +1134,7 @@ pub(super) fn is_pid_apply(args: &[OsString]) -> bool {
         && !scan.has(Opt::Help)
         && !scan.has(Opt::Version)
         && !scan.has(Opt::Remote)
+        && !scan.has(Opt::Rehearse)
         && scan
             .value(Opt::Pid)
             .is_some_and(|value| value.parse::<u32>().is_ok_and(|pid| pid != 0))
@@ -2067,6 +2068,20 @@ pub fn node_at(path: &[&str]) -> Option<&'static Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "platform-oracle")]
+    fn pid_oracle_does_not_select_own_rehearsal() {
+        let pid = ["config", "apply", "--pid=12345"];
+        assert!(is_pid_apply(&args(&pid)));
+        let mut rehearsal = pid.to_vec();
+        rehearsal.extend(["--dynamic=disable", "--rehearse"]);
+        assert!(!is_pid_apply(&args(&rehearsal)));
+        assert!(matches!(
+            parse(&rehearsal),
+            Err(Refusal::UnsupportedServer(_))
+        ));
+    }
 
     #[test]
     fn chart_series_names_default_values_forward_and_refuse_unknown() {
