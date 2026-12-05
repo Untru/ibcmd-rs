@@ -17,10 +17,10 @@ use ibcmd_schema::{graphical_scheme, metadata_kind as kind_name};
 pub(super) const MAX_PLAIN_ROW: usize = 8 * 1024 * 1024;
 pub(super) const MAX_GRAPH_ROWS: usize = 2048;
 pub(super) const MAX_GRAPH_BYTES: usize = 32 * 1024 * 1024;
-// ERP УХ 3.3.5.1 has 6,939 body-owning parent rows. Their 22.3 MB of
-// compressed descriptors inflate to 142.3 MB. Bound this scan separately
+// ERP УХ 3.3.5.1 has 9,031 body-owning parent rows. Their 26.3 MB of
+// compressed descriptors inflate to 157.2 MB. Bound this scan separately
 // from publication, overlay and per-row limits.
-pub(super) const MAX_OWNER_PROOF_ROWS: usize = 8192;
+pub(super) const MAX_OWNER_PROOF_ROWS: usize = 10240;
 pub(super) const MAX_OWNER_PROOF_PLAIN_BYTES: usize = 160 * 1024 * 1024;
 const MAX_OWNER_PROOF_CHILDREN: usize = 32768;
 
@@ -80,6 +80,8 @@ const FORM_PARENTS: &[&str] = &[
     "AccumulationRegister",
     "AccountingRegister",
     "CalculationRegister",
+    kind_name::ENUM_KIND,
+    kind_name::FILTER_CRITERION_KIND,
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -958,6 +960,44 @@ mod tests {
                 .measured_form_restamp(CHILD, &row(0, 1, Some(1)), &staged)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn enum_and_filter_criterion_bind_only_their_typed_forms() {
+        let body = crate::brace_list![
+            Brace::num(1),
+            crate::brace_list![
+                Brace::num(0),
+                crate::brace_list![
+                    Brace::num(13),
+                    header(CHILD),
+                    Brace::num(0),
+                    Brace::num(1),
+                    crate::brace_list![Brace::num(0)]
+                ]
+            ],
+            Brace::num(0)
+        ];
+        for kind in [kind_name::ENUM_KIND, kind_name::FILTER_CRITERION_KIND] {
+            assert!(Owners::may_own_bodies(kind));
+            let classes = crate::metadata_model::objects::owned_body_classes(kind).unwrap();
+            let groups = classes
+                .iter()
+                .map(|(class, role)| {
+                    if *role == kind_name::FORM_KIND {
+                        collection(class, "1", &[CHILD])
+                    } else {
+                        collection(class, "0", &[])
+                    }
+                })
+                .collect();
+            let mut owners: Owners = HashMap::from([(PARENT.to_owned(), kind)]).into();
+            owners.bind_children(PARENT, kind, &parent(groups)).unwrap();
+            assert!(!owners.admits(CHILD));
+            assert!(owners.bind_descriptor(OTHER, &body).is_err());
+            owners.bind_descriptor(CHILD, &body).unwrap();
+            assert_eq!(owners.role(CHILD, "0"), Some(BodyRole::Form));
+        }
     }
 
     #[test]
