@@ -1,0 +1,11 @@
+# Design
+
+The planner resolves the adopted defined type against the active main configuration and all relevant extensions. It identifies each dependent stored field and resolves the complete old and new type sets before it chooses a storage plan. A reference addition is admissible only for an evidenced platform version and storage layout. Any unknown dependency, removed or changed member, unsupported data conversion, or ambiguous type identity rejects the transition.
+
+For accepted transitions, the planner accounts for every affected schema, name mapping, type-set and derived cache, preserving existing rows and type identities. Publication remains transactional and guarded by the existing optimistic predicates. Analysis and all refusal paths precede staging and publication.
+
+For the observed SQL Server case, the existing register retains its base name and schema entry. The extension creates a second physical table and matching indexes in its namespace. A plan must distinguish this first switch from a rebuild of an extension table that already receives writes. For a first switch, bind both the base table schema and the absence of the target table, then copy the full stored payload, verify the copy, and remove the original rows only in the same transaction as the routing switch. Recheck the main and extension generations and the relevant service rows inside that transaction. A retry against the published generation must leave the retained values and their routing unchanged.
+
+Use independently observed states to resolve the extension schema entry, service record identities and payloads that make the runtime select the new table. Use the existing own-table DDL and payload comparison where their contracts match the measured layouts. Do not infer the routing from a table suffix or hash alone. The integration case establishes the physical row move. A focused fixture must also establish the routing and a read/write round trip through the effective reference type.
+
+Build and export sources through ibcmd-rs. Compare a platform-applied binary on a disposable copy only when that control is authorized. Keep the publication guard for transitions outside the known schema and service contracts.

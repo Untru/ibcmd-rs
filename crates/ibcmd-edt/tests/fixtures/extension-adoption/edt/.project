@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<projectDescription>
+  <name>TranslationProbe</name>
+  <buildSpec>
+    <buildCommand>
+      <name>org.eclipse.xtext.ui.shared.xtextBuilder</name>
+    </buildCommand>
+  </buildSpec>
+  <natures>
+    <nature>com._1c.g5.v8.dt.core.V8ExtensionNature</nature>
+    <nature>org.eclipse.xtext.ui.shared.xtextNature</nature>
+  </natures>
+</projectDescription>

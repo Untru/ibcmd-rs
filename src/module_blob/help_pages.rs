@@ -46,6 +46,13 @@ impl HtmlPageOwner {
     }
 }
 
+/// Checks the final LF that a complete canonical Help document loses on
+/// native export. All bytes inside the document must still match.
+pub(crate) fn help_html_source_input_equal(source: &[u8], exported: &[u8]) -> bool {
+    source.strip_suffix(b"\n") == Some(exported)
+        && crate::mssql_dump::normalize_help_html(source.to_vec(), |_| false) == exported
+}
+
 /// The bytes the platform stores for a page the export wrote as `page`.
 ///
 /// Only an attribute value is rewritten, and only one spelled exactly the way
@@ -248,6 +255,36 @@ fn is_help_link_reference(reference: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_source_roundtrip_allows_only_native_removal_of_the_last_lf() {
+        // BER710 report help uses the default HTML 4.0 DOCTYPE, a UTF-8
+        // BOM, a help stylesheet link, and one LF behind the final tag.
+        let page = concat!(
+            "\u{feff}<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">",
+            "<html><head><link rel=\"stylesheet\" type=\"text/css\" ",
+            "href=\"v8help://service_book/service_style\"></link></head>",
+            "<body>\n<p>Help text.</p>\n</body></html>",
+        );
+        let source = format!("{page}\n");
+        assert!(help_html_source_input_equal(
+            source.as_bytes(),
+            page.as_bytes()
+        ));
+        assert!(!help_html_source_input_equal(source.as_bytes(), b"<html/>"));
+        assert!(!help_html_source_input_equal(
+            format!("{page}\n\n").as_bytes(),
+            page.as_bytes(),
+        ));
+        assert!(!help_html_source_input_equal(
+            b"<html><body>Unclosed fragment\n",
+            b"<html><body>Unclosed fragment",
+        ));
+        assert!(!help_html_source_input_equal(
+            source.as_bytes(),
+            page.replace("Help text.", "Other text.").as_bytes(),
+        ));
+    }
 
     #[test]
     fn authored_help_reads_back_as_canonical_html() {

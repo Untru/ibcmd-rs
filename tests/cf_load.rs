@@ -93,6 +93,83 @@ fn load_without_changes_is_refused() {
 }
 
 #[test]
+fn adopted_form_event_edit_preserves_base_form_events() {
+    let (base, tree) = exported(
+        "adopted/form_events_shared",
+        "input.cfe",
+        "load-adopted-events",
+    );
+    let form = tree.join("Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form.xml");
+    let original = fs::read_to_string(&form).unwrap();
+    let edited = original.replacen(
+        "<Event name=\"BeforeClose\" callType=\"After\">",
+        "<Event name=\"BeforeClose\" callType=\"Before\">",
+        1,
+    );
+    assert_ne!(original, edited);
+    fs::write(&form, &edited).unwrap();
+
+    let output = fresh_output("load-adopted-events-out", "cfe");
+    let result = load(&tree, &output, &base);
+    assert!(
+        result.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let back = common::temp_dir("load-adopted-events-back");
+    let result = common::export(&output, &back);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let round_trip =
+        fs::read_to_string(back.join("Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form.xml"))
+            .unwrap();
+    let base_form = |xml: &str| {
+        let (_, rest) = xml.split_once("<BaseForm").unwrap();
+        rest.split_once("</BaseForm>").unwrap().0.to_owned()
+    };
+    assert_eq!(base_form(&original), base_form(&round_trip));
+    assert!(round_trip.contains(
+        "<Event name=\"OnCreateAtServer\" callType=\"Before\">ПриСозданииНаСервере</Event>"
+    ));
+    assert!(
+        round_trip.contains("<Event name=\"BeforeClose\" callType=\"Before\">Расш_Общий</Event>")
+    );
+}
+
+#[test]
+fn adopted_base_form_event_edit_is_refused_without_writing() {
+    let (base, tree) = exported(
+        "adopted/form_events_shared",
+        "input.cfe",
+        "load-adopted-base-event",
+    );
+    let form = tree.join("Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form.xml");
+    let original = fs::read_to_string(&form).unwrap();
+    let edited = original.replacen(
+        "<Event name=\"OnCreateAtServer\" callType=\"Before\">ПриСозданииНаСервере</Event>",
+        "<Event name=\"OnCreateAtServer\" callType=\"Before\">ПриСозданииИзменено</Event>",
+        1,
+    );
+    assert_ne!(original, edited);
+    fs::write(&form, edited).unwrap();
+
+    let output = fresh_output("load-adopted-base-event-out", "cfe");
+    let result = load(&tree, &output, &base);
+    assert!(!result.status.success());
+    let report = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(report.contains("does not export back"), "{report}");
+    assert!(!output.exists(), "unsupported edit published a file");
+}
+
+#[test]
 fn extension_module_edit_round_trips() {
     // A .cfe container has no `versions` entry; the edit must still load.
     let (base, tree) = exported("test_extension", "input.cfe", "load-cfe");
@@ -112,6 +189,78 @@ fn extension_module_edit_round_trips() {
     // edited export rather than dropping a generated file from either tree.
     assert!(!tree.join("ConfigDumpInfo.xml").exists());
     assert!(!back.join("ConfigDumpInfo.xml").exists());
+    common::assert_tree_eq(&tree, &back);
+}
+
+#[test]
+fn contextual_extension_load_keeps_external_reference_values_exact() {
+    let set = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/1c-fixtures/coverage/8.5.1.1150/extensions/combined-real-world");
+    let main = set.join("input/base");
+    let source = fs::read_to_string(set.join("variants/CovCombined.cfe.b64")).unwrap();
+    let base = fresh_output("load-context-base", "cfe");
+    fs::write(&*base, ibcmd_1c_text::decode_base64_mime(&source).unwrap()).unwrap();
+    let export = |cfe: &Path, tree: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "export"])
+            .arg(cfe)
+            .arg(tree)
+            .args([
+                "--platform",
+                "8.5.1.1150",
+                "--fail-on-opaque",
+                "--base-source",
+            ])
+            .arg(&main)
+            .output()
+            .unwrap()
+    };
+    let load = |tree: &Path, output: &Path, previous: &Path, contextual: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        command
+            .args(["cf", "load"])
+            .arg(tree)
+            .arg(output)
+            .arg("--base")
+            .arg(previous)
+            .args(["--platform", "8.5.1.1150"]);
+        if contextual {
+            command.arg("--base-source").arg(&main);
+        }
+        command.output().unwrap()
+    };
+    let check = |result: Output| {
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    let tree = common::temp_dir("load-context-tree");
+    check(export(&base, &tree));
+    assert_eq!(common::files(&tree).len(), 55);
+    let catalog = tree.join("Catalogs/Cov_ExternalRefs.xml");
+    let original = fs::read_to_string(&catalog).unwrap();
+    assert!(original.contains("Catalog.CovExternalCatalog.EmptyRef"));
+    assert!(original.contains("Enum.CovExternalEnum.EmptyRef"));
+    let same = fresh_output("load-context-same", "cfe");
+    let unedited = load(&tree, &same, &base, true);
+    assert!(!unedited.status.success());
+    assert!(String::from_utf8_lossy(&unedited.stderr).contains("no_changes"));
+    assert!(!same.exists());
+
+    let edited = original.replacen("<Comment/>", "<Comment>Contextual edit</Comment>", 1);
+    assert_ne!(edited, original);
+    fs::write(&catalog, &edited).unwrap();
+    let without = fresh_output("load-context-missing", "cfe");
+    assert!(!load(&tree, &without, &base, false).status.success());
+    assert!(!without.exists());
+
+    let output = fresh_output("load-context-compiled", "cfe");
+    check(load(&tree, &output, &base, true));
+    let back = common::temp_dir("load-context-back");
+    check(export(&output, &back));
     common::assert_tree_eq(&tree, &back);
 }
 

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <extInfo xsi:type="form:CatalogFormExtInfo">
+    <handlers><event>OnCreateAtServer</event><name>ProbeCreation</name></handlers>
+    <handlers><event>OnReadAtServer</event><name>ProbeRead</name></handlers>
+    <handlers><event>OnWriteAtServer</event><name>ProbeWrite</name></handlers>
+  </extInfo>
+</form:Form>

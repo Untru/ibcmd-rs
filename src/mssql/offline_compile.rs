@@ -39,6 +39,16 @@ pub fn compile_source_rows_offline(
     prefixes: &[String],
     fresh: &[String],
 ) -> Result<CompiledContainerRows> {
+    compile_source_rows_offline_with_base(source_root, base, prefixes, fresh, None)
+}
+
+pub(crate) fn compile_source_rows_offline_with_base(
+    source_root: &Path,
+    base: std::collections::HashMap<String, Vec<u8>>,
+    prefixes: &[String],
+    fresh: &[String],
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+) -> Result<CompiledContainerRows> {
     let has_versions = base.contains_key("versions");
     // The object rows' texts, to see whether a changed object's children
     // are still the base's.
@@ -100,6 +110,12 @@ pub fn compile_source_rows_offline(
             .and_then(|properties| properties.child_text("ObjectBelonging"))
             .map(str::trim)
             == Some("Adopted");
+        // Adopted common modules carry only their controlled fields. The
+        // ordinary metadata overlay expects a complete descriptor, including
+        // unchecked flags that native extension XML omits.
+        if adopted && properties.kind == "CommonModule" {
+            return Ok(false);
+        }
         // A subsystem is compiled whole from its XML: the patch of its base
         // row keeps the base's content list and does not reach a nested
         // subsystem (#417: an edited content, top-level or nested, did not
@@ -149,7 +165,10 @@ pub fn compile_source_rows_offline(
         }
     }
     let (metadata_xmls, common_module_xmls) = (metadata_xmls_in_base, common_module_xmls_in_base);
-    let source = MetadataSourceContext::new(source_root.to_path_buf());
+    let mut source = MetadataSourceContext::new(source_root.to_path_buf());
+    if let Some(main) = main {
+        crate::extension::base_context::install_source(&mut source, main)?;
+    }
     // Every row comes from PREFETCHED_BASE_ROWS; a request that reaches
     // the database is a bug and fails.
     let sql = SqlExec::detached("an offline compile reads no database");
@@ -201,7 +220,9 @@ pub fn compile_source_rows_offline(
     if !new_xmls.is_empty() {
         new_xmls.sort();
         new_xmls.dedup();
-        for object in super::empty_stage::prepare_empty_objects(source_root, &new_xmls)? {
+        for object in
+            super::empty_stage::prepare_empty_objects_with_base(source_root, &new_xmls, main)?
+        {
             if let Some(failure) = object.failures.first() {
                 bail!(
                     "the new object {} cannot be compiled ({} {}): {}",
@@ -765,6 +786,22 @@ mod tests {
         assert_eq!(
             super::with_call_type_blocks(&block, &stand_ins),
             "{2,a,\"Перед\",b,\"\",1,0,a,0,2,\"\",0,b,0,2,\"После\",1}"
+        );
+    }
+
+    #[test]
+    fn an_adopted_form_writes_change_and_validate_before_the_after_handler() {
+        let xml = "<Form><Events><Event name=\"OnCreateAtServer\" callType=\"ChangeAndValidate\">Validate</Event><Event name=\"OnCreateAtServer\" callType=\"After\">Finish</Event></Events></Form>";
+        let (_, stand_ins) = super::without_adoption(xml).unwrap();
+        let stand_in = format!("{}0", super::STAND_IN);
+        let block = format!("{{1,e,\"{stand_in}\",1,0,e,0,1}}");
+        assert_eq!(
+            super::with_call_type_blocks(&block, &stand_ins),
+            r#"{1,e,"Validate",1,0,e,3,2,"Finish",1}"#
+        );
+        assert!(
+            super::without_adoption(&xml.replace("callType=\"After\"", "callType=\"Before\""))
+                .is_err()
         );
     }
 

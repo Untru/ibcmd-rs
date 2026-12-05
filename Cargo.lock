@@ -783,6 +783,7 @@ dependencies = [
  "ibcmd-metadata-model",
  "ibcmd-module-blob",
  "ibcmd-mssql-live",
+ "ibcmd-platform-spec",
  "ibcmd-restructure",
  "ibcmd-restructure-engine",
  "ibcmd-sql",
@@ -1115,6 +1116,7 @@ dependencies = [
  "flate2",
  "ibcmd-schema",
  "serde",
+ "uuid",
 ]
 
 [[package]]
