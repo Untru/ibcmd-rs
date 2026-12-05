@@ -7,12 +7,17 @@ pub const SETTINGS: &str = "Settings";
 pub const CELL: &str = "c";
 pub const TYPE: &str = "type";
 pub const DOCUMENT_TYPE: &str = "SpreadsheetDocument";
+pub const VALUE_TYPE_UUID: &str = "e603103e-a318-4edc-a014-b1c6cf94d49f";
+pub const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 pub const ROW_ITEM: &str = "rowsItem";
 pub const ROW: &str = "row";
+pub const LANGUAGE_SETTINGS: &str = "languageSettings";
 pub const LANGUAGE_INFO: &str = "languageInfo";
 pub const FONT: &str = "font";
 pub const FORMAT: &str = "format";
 pub const MERGE: &str = "merge";
+pub const NAMED_ITEM: &str = "namedItem";
+pub const NAMED_ITEM_CELLS: &str = "NamedItemCells";
 pub const TEXT_FILL: &str = "Text";
 pub const ABSOLUTE_FONT: &str = "Absolute";
 
@@ -32,7 +37,12 @@ pub fn text_cell(format: usize, localized: &str) -> String {
     format!("{{16,{format},{localized},0}}")
 }
 
-pub fn text_format(font: Option<usize>, width: Option<u32>, fill: bool) -> String {
+pub fn text_format(
+    font: Option<usize>,
+    width: Option<u32>,
+    fill: bool,
+    protection: Option<bool>,
+) -> String {
     let mut mask = 0;
     let mut values = Vec::new();
     if let Some(font) = font {
@@ -46,6 +56,10 @@ pub fn text_format(font: Option<usize>, width: Option<u32>, fill: bool) -> Strin
     if fill {
         mask |= 32768;
         values.push("0".to_string());
+    }
+    if let Some(protection) = protection {
+        mask |= 65536;
+        values.push(u8::from(!protection).to_string());
     }
     if values.is_empty() {
         "{0}".to_string()
@@ -107,7 +121,7 @@ impl Document<'_> {
             .map(|value| format!(",{value}"))
             .collect::<String>();
         format!(
-            "{{0,1,\"Moxel\",{{\"#\",e603103e-a318-4edc-a014-b1c6cf94d49f,{{8,1,12,{},{},{{0}},0,\
+            "{{0,1,\"Moxel\",{{\"#\",{VALUE_TYPE_UUID},{{8,1,12,{},{},{{0}},0,\
              {{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{},2,{}{},\
              {{{},0,00000000-0000-0000-0000-000000000000,0}},{},0,0,0,0,0,0,0,0,{},{{0}},{{0}},{{0}},\"\",\
              {{{{0,6,6,{{\"N\",1000}},7,{{\"N\",1000}},8,{{\"N\",1000}},9,{{\"N\",1000}},10,{{\"N\",1000}},\
@@ -140,8 +154,12 @@ mod tests {
             row(0, 0, &[(0, cell)]),
             ",0,0,1,0,{16,1,{1,1,{\"ru\",\"Coverage\"}},0}"
         );
-        assert_eq!(text_format(Some(0), None, true), "{32769,0,0}");
-        assert_eq!(text_format(None, Some(20), false), "{128,20}");
+        assert_eq!(text_format(Some(0), None, true, None), "{32769,0,0}");
+        assert_eq!(text_format(None, Some(20), false, None), "{128,20}");
+        assert_eq!(
+            text_format(None, Some(72), false, Some(false)),
+            "{65664,72,1}"
+        );
         assert_eq!(
             absolute_font("\"Arial\"", 100, false, false, false, false, 100),
             "{7,0,575,100,0,0,0,400,0,0,0,0,0,0,0,0,\"Arial\",1,100}"
@@ -149,7 +167,7 @@ mod tests {
     }
     #[test]
     fn text_document_matches_the_complete_native_saved_record() {
-        let formats = vec![text_format(Some(0), None, true)];
+        let formats = vec![text_format(Some(0), None, true, None)];
         let fonts = vec![absolute_font(
             "\"Arial\"",
             100,

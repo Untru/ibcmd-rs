@@ -12,6 +12,22 @@ impl ExtensionControlledFormPropertyIds {
     pub const INFORMATION_REGISTER_DEFAULT_LIST_FORM: &str = "b69601f5-4cf6-11d4-9415-008048da11f9";
 }
 
+/// Service classes and property IDs from the adopted-type update on 8.3.27.2214 (#817).
+pub struct ExtensionDefinedTypeServiceLayout;
+
+impl ExtensionDefinedTypeServiceLayout {
+    pub const IDENTITY_MAP: &str = "92bc517f-0d2c-4f8b-93ca-4aed5b66b941";
+    pub const OBJECT_DELTA: &str = "9f90fecc-08d6-4f99-acd9-02ea4c3c112d";
+    pub const CONTROLLED_TYPE: &str = "b1053250-abe6-11d4-9434-004095e12fc7";
+    pub const TYPE_DESCRIPTION: &str = "f5c65050-3bbb-11d5-b988-0050bae0a95d";
+    pub const REGISTER_COLLECTIONS: &[&str] = &[
+        "13134202-f60b-11d5-a3c7-0050bae0a776", // Resources
+        "a2207540-1400-11d6-a3c7-0050bae0a776", // Attributes
+        "13134203-f60b-11d5-a3c7-0050bae0a776", // Dimensions
+    ];
+    pub const REGISTER_TAIL: &str = "698908ed-0576-4d61-83c0-0355f34aedea";
+}
+
 /// The scheduled-job service record and the table definition it names.
 pub struct ExtensionScheduledJobsLayout;
 

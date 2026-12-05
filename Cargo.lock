@@ -1115,6 +1115,7 @@ dependencies = [
  "flate2",
  "ibcmd-schema",
  "serde",
+ "uuid",
 ]
 
 [[package]]
