@@ -41,6 +41,7 @@ mod extension_update;
 mod file_apply;
 mod generation_id;
 pub mod help;
+mod mssql_extension_bundle;
 pub mod parse;
 mod postgres_apply;
 pub(crate) mod postgres_extension_export;
@@ -134,6 +135,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         ),
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
+        Ok(Invocation::ExportAllExtensions(request)) => extension_bundle::run(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::GenerationId(common)) => generation_id::run(common),
         Ok(Invocation::Check(common)) => check::run(common),

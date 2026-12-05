@@ -464,6 +464,61 @@ fn publish(
     Ok(())
 }
 
+/// Only directories actually created by this publication may be collected.
+/// A concurrent addition or identity replacement is preserved.
+struct NewParents {
+    paths: Vec<(PathBuf, FileIdentity)>,
+    keep: bool,
+}
+
+impl NewParents {
+    fn create(nearest: &Path, nearest_identity: &FileIdentity, parent: &Path) -> Result<Self> {
+        let mut created = Self {
+            paths: Vec::new(),
+            keep: false,
+        };
+        let mut path = nearest.to_owned();
+        for component in parent.strip_prefix(nearest)?.components() {
+            let std::path::Component::Normal(component) = component else {
+                anyhow::bail!("unclassified extension output parent component");
+            };
+            ensure!(
+                &directory_identity(nearest)? == nearest_identity,
+                "extension output ancestor changed while creating parents"
+            );
+            created.require_owned()?;
+            created.paths.try_reserve(1)?;
+            path.push(component);
+            fs::create_dir(&path)?;
+            let identity = directory_identity(&path)?;
+            created.paths.push((path.clone(), identity));
+        }
+        Ok(created)
+    }
+
+    fn require_owned(&self) -> Result<()> {
+        for (path, identity) in &self.paths {
+            ensure!(
+                &directory_identity(path)? == identity,
+                "extension output parent identity changed"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NewParents {
+    fn drop(&mut self) {
+        if !self.keep {
+            for (path, identity) in self.paths.iter().rev() {
+                if directory_identity(path).is_ok_and(|actual| &actual == identity) {
+                    let _ = fs::remove_dir(path);
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn atomic_output<P, T>(
     output: &Path,
     prepare: impl FnOnce() -> Result<P>,
@@ -488,11 +543,11 @@ pub(super) fn atomic_output<P, T>(
         file_identity(&open_parent_guard(nearest)?)? == nearest_identity,
         "extension export output ancestor identity changed"
     );
-    fs::create_dir_all(parent)?;
-    validate_unlinked_path(output)?;
-    let parent_guard = open_parent_guard(parent)?;
-    let parent_identity = file_identity(&parent_guard)?;
-    let stage_path = crate::mssql_extension_export::prepare_atomic_staging_root(output)?;
+    // Build the private payload next to the closest existing ancestor. This
+    // avoids creating output parent directories before a late database/codec
+    // failure has been ruled out.
+    let stage_path =
+        crate::mssql_extension_export::prepare_atomic_staging_root(&nearest.join("bundle-output"))?;
     let identity = match open_parent_guard(&stage_path).and_then(|file| file_identity(&file)) {
         Ok(identity) => identity,
         Err(error) => {
@@ -515,16 +570,47 @@ pub(super) fn atomic_output<P, T>(
     let stage_guard = open_parent_guard(&stage.path)?;
     let payload_guard = open_parent_guard(&payload)?;
     stage.require_payload(&payload, &payload_identity)?;
-    let result = render(prepared, &payload)?;
+    let result = match render(prepared, &payload) {
+        Ok(result) => result,
+        Err(error)
+            if error
+                .downcast_ref::<super::extension_bundle::UnboundBundleTree>()
+                .is_some() =>
+        {
+            stage.preserve = true;
+            return Err(error.context(format!(
+                "extension output stage preserved at {}",
+                stage.path.display()
+            )));
+        }
+        Err(error) => return Err(error),
+    };
     stage.require_payload(&payload, &payload_identity)?;
     crate::cancel::check()?;
     drop(payload_guard);
     validate_unlinked_path(output)?;
     ensure!(
-        file_identity(&open_parent_guard(parent)?)? == parent_identity,
+        file_identity(&open_parent_guard(nearest)?)? == nearest_identity,
+        "extension export output ancestor identity changed"
+    );
+    let mut parents = NewParents::create(nearest, &nearest_identity, parent)?;
+    let parent_guard = open_parent_guard(parent)?;
+    let parent_identity = file_identity(&parent_guard)?;
+    parents.require_owned()?;
+    validate_unlinked_path(output)?;
+    ensure!(
+        &parent_identity
+            == parents
+                .paths
+                .last()
+                .map(|(_, id)| id)
+                .unwrap_or(&nearest_identity)
+            && file_identity(&open_parent_guard(parent)?)? == parent_identity,
         "extension export output parent identity changed"
     );
     publish(&mut stage, &payload, &payload_identity, output, expected)?;
+    parents.keep = true;
+    drop(parent_guard);
     drop(stage_guard);
     Ok(result)
 }
@@ -540,7 +626,10 @@ pub(crate) fn export(
         || snapshot(target, name, requested),
         |captured, payload| {
             let report = super::extension_bundle::render_image(
-                &captured.image, payload, captured.version, captured.base,
+                &captured.image,
+                payload,
+                captured.version,
+                captured.base,
             )?;
             Ok((report, captured.version))
         },

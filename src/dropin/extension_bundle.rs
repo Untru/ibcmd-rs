@@ -37,20 +37,30 @@ fn validate_name(name: &str) -> Result<()> {
         .unwrap_or_default()
         .trim_end_matches(' ')
         .to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || ["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix).is_some_and(|suffix| {
-                matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
-            })
-        });
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ["COM", "LPT"].iter().any(|prefix| {
+        stem.strip_prefix(*prefix).is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    });
     ensure!(
         !name.is_empty()
             && name != "."
             && name != ".."
             && name.trim_end_matches([' ', '.']) == name
-            && !name.chars().any(|ch| ch.is_control() || "<>:\"/\\|?*".contains(ch))
+            && !name
+                .chars()
+                .any(|ch| ch.is_control() || "<>:\"/\\|?*".contains(ch))
             && !device
-            && matches!(Path::new(name).components().next(), Some(std::path::Component::Normal(_)))
+            && matches!(
+                Path::new(name).components().next(),
+                Some(std::path::Component::Normal(_))
+            )
             && Path::new(name).components().count() == 1,
         "extension name {name:?} is not a portable directory name"
     );
@@ -64,7 +74,10 @@ pub(super) fn render_image(
     base: BaseIndexProvider,
 ) -> Result<StorageImageSourceExportReport> {
     let report = crate::mssql_dump::extension::export_extension_image_to_source(
-        image, output, version, Some(base),
+        image,
+        output,
+        version,
+        Some(base),
     )?;
     ensure!(
         report.storage.failed == 0
@@ -72,11 +85,14 @@ pub(super) fn render_image(
             && report.storage.supported == report.storage.logical_entries
             && report.storage.entries.len() == report.storage.logical_entries,
         "extension writer is incomplete: {} failed and {} opaque storage rows",
-        report.storage.failed, report.storage.opaque
+        report.storage.failed,
+        report.storage.opaque
     );
     for required in ["Configuration.xml", "ConfigDumpInfo.xml"] {
         ensure!(
-            fs::symlink_metadata(output.join(required))?.file_type().is_file(),
+            fs::symlink_metadata(output.join(required))?
+                .file_type()
+                .is_file(),
             "extension writer omitted {required}"
         );
     }
@@ -88,16 +104,33 @@ pub(super) fn render_image(
 pub(crate) struct BundleWriter {
     root: PathBuf,
     expected: Option<BTreeSet<String>>,
-    completed: BTreeMap<String, FileIdentity>,
+    created: BTreeMap<String, FileIdentity>,
+    completed: BTreeSet<String>,
     entries: Vec<ExtensionBundleEntry>,
 }
+
+/// A replaced or unclassified stage entry is not owned scratch. The atomic
+/// publisher preserves its stage instead of recursively deleting that entry.
+#[derive(Debug)]
+pub(super) struct UnboundBundleTree;
+
+impl std::fmt::Display for UnboundBundleTree {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("extension bundle staging custody could not be confirmed")
+    }
+}
+
+impl std::error::Error for UnboundBundleTree {}
 
 impl BundleWriter {
     pub(crate) fn register_names<'a>(
         &mut self,
         names: impl IntoIterator<Item = &'a str>,
     ) -> Result<()> {
-        ensure!(self.expected.is_none(), "extension bundle inventory already registered");
+        ensure!(
+            self.expected.is_none(),
+            "extension bundle inventory already registered"
+        );
         let mut exact = BTreeSet::new();
         let mut folded = BTreeSet::new();
         for name in names {
@@ -120,18 +153,26 @@ impl BundleWriter {
         version: Version,
         base: BaseIndexProvider,
     ) -> Result<()> {
-        let expected = self.expected.as_ref().context("extension bundle has no inventory")?;
-        ensure!(expected.contains(name) && !self.completed.contains_key(name),
-            "unregistered or duplicate bundle child {name:?}");
+        let expected = self
+            .expected
+            .as_ref()
+            .context("extension bundle has no inventory")?;
+        ensure!(
+            expected.contains(name) && !self.created.contains_key(name),
+            "unregistered or duplicate bundle child {name:?}"
+        );
         crate::cancel::check()?;
         let child = self.root.join(name);
         fs::create_dir(&child)?;
         let guard = open_parent_guard(&child)?;
         let identity = file_identity(&guard)?;
+        self.created.insert(name.to_owned(), identity.clone());
         let report = render_image(image, &child, version, base)?;
-        ensure!(file_identity(&open_parent_guard(&child)?)? == identity,
-            "extension bundle child identity changed");
-        self.completed.insert(name.to_owned(), identity);
+        ensure!(
+            file_identity(&open_parent_guard(&child)?)? == identity,
+            "extension bundle child identity changed"
+        );
+        self.completed.insert(name.to_owned());
         self.entries.push(ExtensionBundleEntry {
             name: name.to_owned(),
             source_version: report.source_version,
@@ -141,19 +182,53 @@ impl BundleWriter {
         Ok(())
     }
 
-    fn finish(self) -> Result<Vec<ExtensionBundleEntry>> {
-        let expected = self.expected.context("extension bundle has no inventory")?;
-        ensure!(self.completed.keys().eq(expected.iter()), "extension bundle is incomplete");
+    fn check_custody(&self) -> Result<()> {
         let mut seen = BTreeSet::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            let name = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("non-UTF8 bundle child"))?;
-            let identity = self.completed.get(&name).context("unexpected extension bundle child")?;
-            ensure!(entry.file_type()?.is_dir() && seen.insert(name)
-                && &file_identity(&open_parent_guard(&entry.path())?)? == identity,
-                "extension bundle child changed before publication");
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("non-UTF8 bundle child"))?;
+            let identity = self
+                .created
+                .get(&name)
+                .context("unexpected extension bundle child")?;
+            ensure!(
+                entry.file_type()?.is_dir()
+                    && seen.insert(name)
+                    && &file_identity(&open_parent_guard(&entry.path())?)? == identity,
+                "extension bundle child changed before publication"
+            );
+            // A renderer's own partial files may be cleaned after an error,
+            // but a link or special file is never an admitted source asset.
+            let mut directories = vec![entry.path()];
+            while let Some(directory) = directories.pop() {
+                for child in fs::read_dir(&directory)? {
+                    let child = child?;
+                    let kind = child.file_type()?;
+                    crate::infobase::export_commands::validate_unlinked_path(&child.path())?;
+                    ensure!(
+                        kind.is_file() || kind.is_dir(),
+                        "unclassified bundle output entry"
+                    );
+                    if kind.is_dir() {
+                        directories.try_reserve(1)?;
+                        directories.push(child.path());
+                    }
+                }
+            }
         }
-        ensure!(seen == expected, "extension bundle child census differs");
+        ensure!(
+            seen.iter().eq(self.created.keys()),
+            "extension bundle child census differs"
+        );
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Vec<ExtensionBundleEntry>> {
+        let expected = self.expected.context("extension bundle has no inventory")?;
+        ensure!(self.completed == expected, "extension bundle is incomplete");
         Ok(self.entries)
     }
 }
@@ -162,17 +237,96 @@ pub(crate) fn write_bundle(
     output: &Path,
     producer: impl FnOnce(&mut BundleWriter) -> Result<()>,
 ) -> Result<ExtensionBundleReport> {
-    let extensions = atomic_output(output, || Ok(()), |(), payload| {
-        let mut writer = BundleWriter {
-            root: payload.to_owned(),
-            expected: None,
-            completed: BTreeMap::new(),
-            entries: Vec::new(),
-        };
-        producer(&mut writer)?;
-        writer.finish()
-    })?;
-    Ok(ExtensionBundleReport { output_dir: output.to_owned(), extensions })
+    let output = std::path::absolute(output)?;
+    let extensions = atomic_output(
+        &output,
+        || Ok(()),
+        |(), payload| {
+            let mut writer = BundleWriter {
+                root: payload.to_owned(),
+                expected: None,
+                created: BTreeMap::new(),
+                completed: BTreeSet::new(),
+                entries: Vec::new(),
+            };
+            let produced = producer(&mut writer);
+            writer.check_custody().context(UnboundBundleTree)?;
+            produced?;
+            writer.finish()
+        },
+    )?;
+    Ok(ExtensionBundleReport {
+        output_dir: output,
+        extensions,
+    })
+}
+
+pub(super) fn run(mut request: super::parse::ExportAllExtensionsRequest) -> i32 {
+    use super::{Operation, read_requested_password, sql_server_name};
+    use crate::{
+        infobase::{ConnectionRequest, PlatformNeed, resolve_connection},
+        sql::{SqlExec, SqlOptions},
+    };
+
+    const OPERATION: Operation = Operation {
+        command: "infobase config export all-extensions",
+        title: "Экспорт всех расширений конфигурации в XML",
+        ended: "завершен",
+    };
+    OPERATION.start();
+    if let Err(message) = read_requested_password(&mut request.common) {
+        return OPERATION.fail_with(&message, None);
+    }
+    if let Some(threads) = request.threads {
+        crate::parallel::request_workers(threads);
+    }
+    let result = (|| -> Result<ExtensionBundleReport> {
+        let common = &request.common;
+        let server = common.db_server.as_deref().map(sql_server_name);
+        let password_env = common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW");
+        let config = resolve_connection(ConnectionRequest {
+            settings: common.settings.as_deref(),
+            native_config: common.native_config.as_deref(),
+            format: None,
+            platform: common.platform,
+            source_version: common.source_version,
+            db_path: common.db_path.as_deref(),
+            dbms: common.dbms.as_deref(),
+            db_server: server.as_deref(),
+            db_name: common.db_name.as_deref(),
+            db_user: common.db_user.as_deref(),
+            db_pwd: common.db_pwd.as_deref(),
+            db_pwd_env: password_env,
+            // Each extension's dialect is observed in its own held CAS image;
+            // never probe an empty main configuration in a second snapshot.
+            need: PlatformNeed::Given,
+        })?;
+        let requested = config
+            .xml_version_given
+            .then(|| config.legacy_source_version())
+            .transpose()?;
+        if let Some(path) = &config.file_infobase {
+            return crate::file_extension_export::export_all(path, &request.path, requested);
+        }
+        if let Some(target) = config.postgres()? {
+            return super::postgres_extension_export::export_all(&target, &request.path, requested);
+        }
+        crate::infobase::ensure_mssql(&config.dbms)?;
+        let sql = SqlExec::from_options(SqlOptions {
+            sqlcmd: None,
+            bcp: None,
+            server: &config.db_server,
+            user: config.db_user.as_deref(),
+            password: config.db_pwd.as_deref(),
+            password_env,
+            trust_server_certificate: common.trust_server_certificate,
+        })?;
+        super::mssql_extension_bundle::export_all(&sql, &config.db_name, &request.path, requested)
+    })();
+    match result {
+        Ok(report) => OPERATION.succeed(None, &report),
+        Err(error) => OPERATION.fail_with(&format!("{error:#}"), None),
+    }
 }
 
 #[cfg(test)]
@@ -181,7 +335,10 @@ mod tests {
 
     #[test]
     fn bundle_names_refuse_cross_platform_aliases() {
-        for unsafe_name in ["", ".", "..", "a:b", "a/b", "a\\b", "a.", "a ", "CON.txt", "LPT¹", "a\n", "NUL .txt", "A*B"] {
+        for unsafe_name in [
+            "", ".", "..", "a:b", "a/b", "a\\b", "a.", "a ", "CON.txt", "LPT¹", "a\n", "NUL .txt",
+            "A*B",
+        ] {
             assert!(validate_name(unsafe_name).is_err(), "{unsafe_name:?}");
         }
         for name in ["Patch", "Расширение_Проверка", "A.b"] {
@@ -200,21 +357,65 @@ mod tests {
         let result = write_bundle(&output, |writer| {
             writer.register_names([])?;
             Ok(())
-        }).unwrap();
+        })
+        .unwrap();
         assert!(result.extensions.is_empty());
         assert!(fs::read_dir(&output).unwrap().next().is_none());
-        assert!(write_bundle(&output, |writer| {
-            writer.register_names([])?;
-            anyhow::bail!("late snapshot failure")
-        }).is_err());
+        assert!(
+            write_bundle(&output, |writer| {
+                writer.register_names([])?;
+                anyhow::bail!("late snapshot failure")
+            })
+            .is_err()
+        );
         assert!(fs::read_dir(&output).unwrap().next().is_none());
         fs::write(output.join("sentinel"), b"keep").unwrap();
         let called = std::cell::Cell::new(false);
-        assert!(write_bundle(&output, |_| {
-            called.set(true);
-            Ok(())
-        }).is_err());
+        assert!(
+            write_bundle(&output, |_| {
+                called.set(true);
+                Ok(())
+            })
+            .is_err()
+        );
         assert!(!called.get());
         assert_eq!(fs::read(output.join("sentinel")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn bundle_late_failure_creates_no_missing_output_parents() {
+        let scratch = crate::test_scratch::TestScratch::new("extension-bundle-parent");
+        let parent = scratch.join("nested");
+        let output = parent.join("deeper").join("bundle");
+        assert!(
+            write_bundle(&output, |writer| {
+                writer.register_names(["One"])?;
+                anyhow::bail!("late database failure")
+            })
+            .is_err()
+        );
+        assert!(!parent.exists());
+        assert!(write_bundle(&output, |writer| writer.register_names([])).is_ok());
+        assert!(output.is_dir());
+    }
+
+    #[test]
+    fn bundle_does_not_collect_an_unbound_stage_child() {
+        let scratch = crate::test_scratch::TestScratch::new("extension-bundle-custody");
+        let output = scratch.join("bundle");
+        let mut unexpected = None;
+        let error = write_bundle(&output, |writer| {
+            writer.register_names([])?;
+            let child = writer.root.join("unexpected");
+            fs::create_dir(&child)?;
+            let sentinel = child.join("sentinel");
+            fs::write(&sentinel, b"keep unknown data")?;
+            unexpected = Some(sentinel);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(error.downcast_ref::<UnboundBundleTree>().is_some());
+        assert!(!output.exists());
+        assert_eq!(fs::read(unexpected.unwrap()).unwrap(), b"keep unknown data");
     }
 }
