@@ -16,8 +16,8 @@ pub(super) const MAX_PLAIN_ROW: usize = 8 * 1024 * 1024;
 pub(super) const MAX_GRAPH_ROWS: usize = 2048;
 pub(super) const MAX_GRAPH_BYTES: usize = 32 * 1024 * 1024;
 
-/// Object/Manager roles actually present in the native matrix. Registry membership by
-/// itself is not admission: RecordSet, ValueManager and structural assets remain out.
+/// Object and manager roles measured in the native matrix. Other module roles
+/// are admitted below with their own owner class requirements.
 const MODULE_KINDS: &[&str] = &[
     "CommonModule",
     "Catalog",
@@ -36,6 +36,13 @@ const MODULE_KINDS: &[&str] = &[
     "DocumentJournal",
     "InformationRegister",
     "AccumulationRegister",
+];
+
+const RECORD_SET_MODULE_KINDS: &[&str] = &[
+    "InformationRegister",
+    "AccumulationRegister",
+    "AccountingRegister",
+    "CalculationRegister",
 ];
 
 const FORM_PARENTS: &[&str] = &[
@@ -238,7 +245,11 @@ impl Owners {
                 .owned
                 .get(uuid)
                 .is_some_and(|o| o.validated && o.template.is_some()),
-            Some(kind) => MODULE_KINDS.contains(&kind),
+            Some(kind) => {
+                MODULE_KINDS.contains(&kind)
+                    || RECORD_SET_MODULE_KINDS.contains(&kind)
+                    || kind == "CommonCommand"
+            }
             None => false,
         }
     }
@@ -265,15 +276,22 @@ impl Owners {
                 _ => {}
             }
         }
-        if !MODULE_KINDS.contains(&kind) {
-            return None;
-        }
         let route = SourceAssetRegistry.route_by_suffix(kind, suffix)?;
         match route.role() {
             SourceAssetRole::Module if kind == "CommonModule" => Some(BodyRole::CommonModule),
-            SourceAssetRole::ObjectModule | SourceAssetRole::ManagerModule => {
+            SourceAssetRole::ObjectModule | SourceAssetRole::ManagerModule
+                if MODULE_KINDS.contains(&kind) =>
+            {
                 Some(BodyRole::Module)
             }
+            SourceAssetRole::RecordSetModule if RECORD_SET_MODULE_KINDS.contains(&kind) => {
+                Some(BodyRole::Module)
+            }
+            SourceAssetRole::Help if RECORD_SET_MODULE_KINDS.contains(&kind) => {
+                Some(BodyRole::UnchangedHelp)
+            }
+            SourceAssetRole::ValueManagerModule if kind == "Constant" => Some(BodyRole::Module),
+            SourceAssetRole::CommandModule if kind == "CommonCommand" => Some(BodyRole::Module),
             _ => None,
         }
     }
@@ -546,6 +564,14 @@ pub(super) fn validate_body(role: BodyRole, blob: &[u8]) -> Result<()> {
                 }
             }
         }
+        BodyRole::Template(TemplateKind::GraphicalSchema)
+            if plain
+                .strip_prefix(b"\xef\xbb\xbf")
+                .unwrap_or(&plain)
+                .starts_with(b"{") =>
+        {
+            ibcmd_metadata_blob::validate_native_flowchart(&plain)?;
+        }
         BodyRole::Template(kind) => {
             decode_compatible_template(kind, blob)?;
         }
@@ -723,6 +749,37 @@ mod tests {
             })
             .collect()
     }
+
+    #[test]
+    fn new_module_roles_require_the_measured_owner_and_exact_suffix() {
+        for (kind, body, rejected) in [
+            ("Constant", "0", "2"),
+            ("InformationRegister", "1", "99"),
+            ("AccumulationRegister", "1", "99"),
+            ("AccountingRegister", "6", "99"),
+            ("CalculationRegister", "1", "99"),
+            ("CommonCommand", "2", "0"),
+        ] {
+            let owners: Owners = HashMap::from([(PARENT.to_owned(), kind)]).into();
+            assert!(owners.admits(PARENT), "{kind}");
+            assert_eq!(owners.role(PARENT, body), Some(BodyRole::Module), "{kind}");
+            assert_eq!(owners.role(PARENT, rejected), None, "{kind}");
+        }
+        for (kind, help) in [
+            ("InformationRegister", "0"),
+            ("AccumulationRegister", "0"),
+            ("AccountingRegister", "5"),
+            ("CalculationRegister", "0"),
+        ] {
+            let owners: Owners = HashMap::from([(PARENT.to_owned(), kind)]).into();
+            assert_eq!(owners.role(PARENT, help), Some(BodyRole::UnchangedHelp));
+        }
+
+        let unmeasured: Owners = HashMap::from([(PARENT.to_owned(), "Sequence")]).into();
+        assert!(!unmeasured.admits(PARENT));
+        assert_eq!(unmeasured.role(PARENT, "0"), None);
+    }
+
     #[test]
     fn ownership_refuses_foreign_unknown_count_duplicate_and_reparented_collections_atomically() {
         let groups = catalog_groups();

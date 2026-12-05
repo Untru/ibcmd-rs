@@ -17,6 +17,7 @@ number and sampled the result again after the second client connected.
 |---|---:|---:|---:|---:|
 | Text, spreadsheet and HTML templates | 9 rows | 6 rows | 7,497 ms | 7,121 ms |
 | Seven common templates and one nested DCS template | 19 rows | 11 rows | 7,414 ms | 6,806 ms |
+| Six module bodies and a graphical template | 32 rows | 16 rows | 19,088 ms | 3,363 ms |
 | Existing managed catalog form | 5 rows | 4 rows | 7,719 ms | 6,947 ms |
 | Managed forms of all 16 typed owner classes | 16 changed form bodies | 20 rows | 17,604 ms | 8,935 ms |
 | 253 existing common module bodies | 509 rows | 509 rows | 18,930 ms | 32,353 ms |
@@ -45,6 +46,17 @@ header, and both clients observed the expected marker. The compressed streams
 differed. The previous CLI refused the stage before writing and retained all
 11 staged rows with their original hashes.
 
+The seven-body stage changed one constant value-manager module, four register
+record-set modules, one common command and a graphical template. The same old
+client continued to read the five original callable module values and the
+original grid step. The new client read five updated callable values and the
+updated grid step. Both published all seven aliases and consumed `ConfigSave`.
+The six `info` records matched exactly. Reassembling the V8 pages and normalizing
+the BSL line endings gave six exact text matches, including the common command.
+The graphical template matched after inflation. The four accompanying register
+help bodies already matched after inflation and were admitted only as unchanged
+companions.
+
 The large stage had 253 changed module bodies, 253 unchanged descriptors,
 and three service rows. After apply both sides had empty `ConfigSave` and
 253 corresponding body aliases. The `info` and `text` elements matched
@@ -65,6 +77,8 @@ Candidate binaries (SHA-256):
   `c0dcfa33e7fd3cfb220a20d953d4a75ffcceab7ae91e0645b336328951168118`
 - Seven common templates and one nested DCS template.
   `6d768d867a1fba2373392cc16c2f3414be09d0052b0a865886f2e3a613a3eada`
+- Value-manager, record-set and command modules plus the graphical template.
+  `f820807bbaf69d650fba0730c5ae7826fa450e3451efd1307d8dcb87cf7e83f8`
 
 The row-limit unit tests exercise both 509 and 510 rows in all four planner
 modes. This page's runtime observations cover online activation.

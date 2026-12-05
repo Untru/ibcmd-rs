@@ -80,7 +80,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use ibcmd_1c_text::{crlf_line_breaks, format_1c_string, is_uuid_like_ascii};
 use ibcmd_form_native::{ConfigurationField, ConfigurationObject, ConfigurationObjects};
 use quick_xml::Reader;
@@ -2867,44 +2867,19 @@ pub fn pack_business_process_flowchart_blob_from_xml(
         inflate_raw(base_blob).context("failed to inflate base BusinessProcess Flowchart blob")?;
     let mut plain = String::from_utf8(inflated)
         .context("base BusinessProcess Flowchart blob is not valid UTF-8")?;
-    let body_start = plain
-        .find('{')
-        .ok_or_else(|| anyhow!("base BusinessProcess Flowchart body has no braced payload"))?;
-    let fields = scan_braced_fields(&plain, body_start)?;
-    if fields.first().map(|range| plain[range.clone()].trim()) != Some("5") {
-        return Err(anyhow!(
-            "base BusinessProcess Flowchart body does not start with type marker 5"
-        ));
-    }
-    let item_count = plain[fields
-        .get(2)
-        .ok_or_else(|| anyhow!("base BusinessProcess Flowchart has no item count"))?
-        .clone()]
-    .trim()
-    .parse::<usize>()
-    .context("invalid BusinessProcess Flowchart item count")?;
+    let fields = native_flowchart_fields(&plain)?;
     let mut replacements = Vec::<(Range<usize>, String)>::new();
+    patch_flowchart_grid(&plain, fields[1].clone(), xml, &mut replacements)?;
     let mut seen = BTreeSet::<String>::new();
-    let mut index = 3usize;
-    for _ in 0..item_count {
-        let code_range = fields
-            .get(index)
-            .ok_or_else(|| anyhow!("base BusinessProcess Flowchart item has no code"))?
-            .clone();
-        let code = plain[code_range].trim().to_string();
-        let body_range = fields
-            .get(index + 1)
-            .ok_or_else(|| anyhow!("base BusinessProcess Flowchart item has no body"))?
-            .clone();
+    for pair in fields[3..fields.len() - 1].chunks_exact(2) {
         collect_flowchart_item_replacements(
             &plain,
-            &code,
-            body_range,
+            plain[pair[0].clone()].trim(),
+            pair[1].clone(),
             &by_id,
             &mut seen,
             &mut replacements,
         )?;
-        index += 2;
     }
     let missing = by_id
         .keys()
@@ -2929,6 +2904,105 @@ pub fn pack_business_process_flowchart_blob_from_xml(
         plain_bytes: plain.len(),
         output_sha256,
     })
+}
+
+fn native_flowchart_fields(plain: &str) -> Result<Vec<Range<usize>>> {
+    let body = plain.trim_start_matches('\u{feff}').trim_start();
+    let start = plain.len() - body.len();
+    let fields = scan_braced_fields(plain, start)?;
+    ensure!(
+        plain[scan_balanced_braces(plain, start)?..]
+            .trim()
+            .is_empty()
+            && fields.first().map(|r| plain[r.clone()].trim()) == Some("5"),
+        "invalid native flowchart envelope"
+    );
+    let count = plain[fields
+        .get(2)
+        .context("missing flowchart item count")?
+        .clone()]
+    .trim()
+    .parse::<usize>()
+    .context("invalid flowchart item count")?;
+    ensure!(
+        count.checked_mul(2).and_then(|n| n.checked_add(4)) == Some(fields.len()),
+        "flowchart item count does not match the stored records"
+    );
+    plain[fields.last().expect("validated length").clone()]
+        .trim()
+        .parse::<i64>()
+        .context("invalid flowchart item counter")?;
+    Ok(fields)
+}
+
+fn flowchart_grid_ranges(plain: &str, scheme: Range<usize>) -> Result<Vec<Range<usize>>> {
+    let fields = scan_wrapped_braced_fields(plain, scheme)?;
+    ensure!(
+        fields.len() >= 5 && plain[fields[0].clone()].trim() == "1",
+        "unknown native flowchart scheme header"
+    );
+    Ok(fields)
+}
+
+fn patch_flowchart_grid(
+    plain: &str,
+    scheme: Range<usize>,
+    xml: &[u8],
+    replacements: &mut Vec<(Range<usize>, String)>,
+) -> Result<()> {
+    let source = xml::parse_element_tree(xml)?;
+    ensure!(source.name == "GraphicalSchema", "expected GraphicalSchema");
+    let grid = flowchart_grid_ranges(plain, scheme)?;
+    for (name, slot) in [("GridHorizontalStep", 3), ("GridVerticalStep", 4)] {
+        let mut values = source.children_named(name);
+        if let Some(value) = values.next() {
+            ensure!(
+                values.next().is_none() && value.children.is_empty(),
+                "invalid {name}"
+            );
+            let step = value
+                .text
+                .trim()
+                .parse::<i32>()
+                .with_context(|| format!("invalid {name}"))?;
+            replacements.push((grid[slot].clone(), step.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the bounded native brace representation of a graphical scheme.
+pub fn validate_native_flowchart(plain: &[u8]) -> Result<()> {
+    let plain = std::str::from_utf8(plain)?;
+    let fields = native_flowchart_fields(plain)?;
+    let grid = flowchart_grid_ranges(plain, fields[1].clone())?;
+    for range in &grid[3..=4] {
+        plain[range.clone()]
+            .trim()
+            .parse::<i32>()
+            .context("invalid native flowchart grid step")?;
+    }
+    let mut ids = BTreeSet::new();
+    for pair in fields[3..fields.len() - 1].chunks_exact(2) {
+        let code = plain[pair[0].clone()].trim();
+        ensure!(
+            matches!(
+                code,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10"
+            ),
+            "unknown native flowchart item code"
+        );
+        let body = scan_wrapped_braced_fields(plain, pair[1].clone())?;
+        let (id, _, _) = flowchart_base_ranges(
+            plain,
+            code,
+            body.first()
+                .context("missing native flowchart item header")?
+                .clone(),
+        )?;
+        ensure!(ids.insert(id), "duplicate native flowchart item ID");
+    }
+    Ok(())
 }
 
 pub fn business_process_flowchart_base_free_blockers(xml: &[u8]) -> Result<Vec<String>> {
@@ -16615,6 +16689,7 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <GraphicalSchema xmlns="http://v8.1c.ru/8.3/xcf/scheme" version="2.20">
+	<GridHorizontalStep>27</GridHorizontalStep>
 	<Items>
 		<Start id="1" uuid="{start_uuid}">
 			<Properties>
@@ -16648,6 +16723,11 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
         let packed = super::pack_business_process_flowchart_blob_from_xml(&base, xml.as_bytes())?;
         let text = String::from_utf8(super::inflate_raw(&packed.blob)?)?;
 
+        assert!(text.contains(&format!("{{1,{style},1,27,20}}")));
+        super::validate_native_flowchart(text.as_bytes())?;
+        assert!(
+            super::validate_native_flowchart(text.replace(",3,2,", ",2,2,").as_bytes()).is_err()
+        );
         assert!(text.contains(r#""StartRenamed",11"#));
         assert!(text.contains(r#""BeforeStartRenamed""#));
         assert!(text.contains(r#""LineRenamed",12"#));
