@@ -2522,4 +2522,38 @@ mod tests {
         assert!(error.downcast_ref::<OutputDirectoryNotEmpty>().is_some());
         assert!(out.join("x.txt").is_file());
     }
+
+    #[test]
+    fn postgres_named_extension_does_not_probe_main_generation_or_create_output() {
+        let scratch = Scratch::new("pg-named-extension-no-probe");
+        let load = settings_in(&scratch.0, &[]);
+        let mut args = export_args("ibcmd_rs_x");
+        args.dbms = Some("PostgreSQL".into());
+        args.db_server = Some("127.0.0.1:1".into());
+        args.db_user = Some("unused".into());
+        args.extension = Some("Example".into());
+        args.output_dir = scratch.0.join("out");
+        let config = resolve_connection_with(args.connection(), &load).unwrap();
+        assert!(config.postgres().unwrap().is_some());
+        assert!(config.postgres_snapshot.is_none());
+        assert!(!args.output_dir.exists());
+    }
+
+    #[test]
+    fn postgres_named_extension_refuses_nonempty_output_without_overwrite() {
+        let scratch = Scratch::new("pg-named-extension-not-empty");
+        let mut args = export_args("ibcmd_rs_x");
+        args.dbms = Some("PostgreSQL".into());
+        args.db_server = Some("127.0.0.1:1".into());
+        args.db_user = Some("unused".into());
+        args.source_version = Some(InfobaseConfigSourceVersion::V2_20);
+        args.extension = Some("Example".into());
+        args.overwrite = true;
+        args.output_dir = scratch.0.join("out");
+        fs::create_dir(&args.output_dir).unwrap();
+        fs::write(args.output_dir.join("sentinel"), b"keep").unwrap();
+        let error = export_config(&args).unwrap_err();
+        assert!(error.downcast_ref::<OutputDirectoryNotEmpty>().is_some(), "{error:#}");
+        assert_eq!(fs::read(args.output_dir.join("sentinel")).unwrap(), b"keep");
+    }
 }
