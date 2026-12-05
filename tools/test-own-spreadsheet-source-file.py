@@ -2,6 +2,8 @@
 import importlib.util
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, patch
+import uuid
 import zlib
 
 SPEC = importlib.util.spec_from_file_location('cycle', Path(__file__).with_name('own-spreadsheet-source-file.py'))
@@ -74,6 +76,105 @@ class Proof(unittest.TestCase):
                 CYCLE.verify_raw(packed(changed), False)
         with self.assertRaises(RuntimeError):
             CYCLE.verify_raw(packed(CYCLE.MOXCEL_PREFIX), False)
+
+    def test_cdi_requires_complete_parent_and_version_presence_and_raw_binding(self):
+        identity = CYCLE.IDENTITY
+        body_key = f'CommonTemplate.{CYCLE.NAME}.Template'
+        expected = {body_key: (identity + '.0', None, True)}
+        version = uuid.UUID('11feddba-1111-2222-3333-444444444444')
+        stored = {identity + '.0': version.bytes_le.hex() + '00000000'}
+        versions = {body_key: next(iter(stored.values()))}
+        CYCLE.bind_cdi(expected, versions, expected, stored)
+        for altered_id in ((identity + '.0', 'CommonTemplate.Other', True), (identity + '.0', None, False)):
+            with self.assertRaises(RuntimeError):
+                CYCLE.bind_cdi({body_key: altered_id}, versions, expected, stored)
+        for wrong in ({body_key: 'f' * 40}, {body_key: None}):
+            with self.assertRaises(RuntimeError):
+                CYCLE.bind_cdi(expected, wrong, expected, stored)
+        with self.assertRaises(RuntimeError):
+            CYCLE.bind_cdi(expected, versions, expected, stored | {'unrelated': 'f' * 40})
+
+    def test_versions_count_generation_and_no_duplicates_or_tail(self):
+        name = CYCLE.IDENTITY + '.0'
+        generation = '12345678-1234-1234-1234-123456789012'
+        version = '01234567-89ab-cdef-0123-456789abcdef'
+        raw = f'\ufeff{{1,2,"",{generation},"{name}",{version}}}'.encode()
+        self.assertEqual(CYCLE.parse_versions(raw), {name: uuid.UUID(version).bytes_le.hex() + '00000000'})
+        for changed in (raw.replace(b'{1,2,', b'{1,1,'), raw.replace(b'{1,2,', b'{1,3,'),
+                        raw.replace(b'""', b'"not-first"'), raw + b'junk',
+                        raw[:-1] + f',"{name}",{version}}}'.encode(), raw.replace(version.encode(), b'bad'),
+                        raw.replace(version.encode(), b'00000000-0000-0000-0000-000000000000'), b'\xff'):
+            with self.assertRaises(RuntimeError):
+                CYCLE.parse_versions(changed)
+
+    def test_version_delta_only_changes_body(self):
+        key = f'CommonTemplate.{CYCLE.NAME}.Template'
+        old = {key: 'a' * 40, 'Language.Ru': 'b' * 40}
+        changed = {key: 'c' * 40, 'Language.Ru': 'b' * 40}
+        CYCLE.verify_version_delta(old, changed)
+        for incorrect in (old, changed | {'Language.Ru': 'a' * 40}, {key: changed[key]}):
+            with self.assertRaises(RuntimeError):
+                CYCLE.verify_version_delta(old, incorrect)
+
+    def test_absence_uses_lstat_and_saved_directory_identity(self):
+        path = Mock()
+        path.exists.return_value = False  # Dangling link must not be absent.
+        path.lstat.return_value = object()
+        with self.assertRaises(RuntimeError):
+            CYCLE.require_absent(path)
+        path.lstat.side_effect = FileNotFoundError
+        CYCLE.require_absent(path)
+
+        parent = Path('F:/ibcmd-autonomy-817/witness')
+        child = parent / 'db'
+        old_parent, old_child = (parent, 1, 2), (child, 1, 3)
+        with patch.object(CYCLE.OWN, 'path_identity', side_effect=[old_parent, (child, 1, 4)]), \
+                patch.object(type(child), 'is_dir', return_value=True):
+            with self.assertRaises(RuntimeError):
+                CYCLE.bind_direct(child, old_parent, directory=True, saved=old_child)
+
+    def test_preparation_failure_records_case_without_deleting_unowned_target(self):
+        root = Path('F:/ibcmd-autonomy-817/witness')
+        identity = (root, 1, 2)
+        manifest = {'cases': []}
+        seen = []
+        def record(*_):
+            seen.append(len(manifest['cases']))
+        with patch.object(CYCLE.shutil, 'disk_usage', return_value=Mock(free=CYCLE.SQL.RESERVE + CYCLE.PEAK)), \
+                patch.object(CYCLE.SQL, 'save', side_effect=record), \
+                patch.object(CYCLE.OWN, 'path_identity', return_value=identity), \
+                patch.object(CYCLE, 'require_absent'), \
+                patch.object(type(root), 'mkdir', side_effect=RuntimeError('prepare failed')), \
+                patch.object(CYCLE.OWN, 'remove_verified_scratch') as remove:
+            self.assertFalse(CYCLE.run_case(Mock(), root, identity, '8.3.27.2214', manifest, {}, {}))
+            remove.assert_not_called()
+        self.assertEqual(seen[0], 1)
+        self.assertEqual(manifest['cases'][0]['error'], 'prepare failed')
+        self.assertTrue(manifest['cases'][0]['cleanup']['complete'])
+        self.assertEqual(manifest['cases'][0]['cleanup']['removed_bytes'], 0)
+
+    def test_bound_partial_scratch_cleaned_but_unbound_partial_retained(self):
+        root = Path('F:/ibcmd-autonomy-817/witness')
+        work = root / 'file-8.3.27.2214'
+        root_id, work_id = (root, 1, 2), (work, 1, 3)
+        inventory = {'files': 0, 'bytes': 0, 'evidence_hashes': {}}
+        for bind in (True, False):
+            manifest = {'cases': []}
+            with self.subTest(bind=bind), \
+                    patch.object(CYCLE.shutil, 'disk_usage', return_value=Mock(free=CYCLE.SQL.RESERVE + CYCLE.PEAK)), \
+                    patch.object(CYCLE.SQL, 'save'), patch.object(CYCLE.OWN, 'path_identity', return_value=root_id), \
+                    patch.object(CYCLE, 'require_absent'), \
+                    patch.object(type(root), 'mkdir', side_effect=[None, RuntimeError('prepare tmp failed')]), \
+                    patch.object(CYCLE, 'bind_direct', side_effect=[work_id] if bind else RuntimeError('unknown identity')), \
+                    patch.object(CYCLE.OWN, 'scratch_inventory', return_value=(work_id, inventory)), \
+                    patch.object(CYCLE.subprocess, 'run'), patch.object(CYCLE.OWN, 'remove_verified_scratch') as remove:
+                self.assertFalse(CYCLE.run_case(Mock(), root, root_id, '8.3.27.2214', manifest, {}, {}))
+                if bind:
+                    remove.assert_called_once_with(work, root_id, work_id)
+                else:
+                    remove.assert_not_called()
+                    self.assertIn('retain untouched', manifest['cases'][0]['cleanup']['error'])
+                self.assertEqual(manifest['cases'][0]['cleanup']['complete'], bind)
 
 
 if __name__ == '__main__':

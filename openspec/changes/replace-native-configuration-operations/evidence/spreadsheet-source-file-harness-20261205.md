@@ -38,10 +38,27 @@ Only the body path differs between the two independently authored source
 trees. The verifier compares every XML node, attribute, namespace-qualified
 name, ordered child and leaf text against the authored document. Symmetric
 insignificant layout whitespace handling does not remove semantic fields.
-Exact canonical-byte agreement is recorded separately. All other source
-files must match authored bytes exactly; the independently declared four
-ConfigDumpInfo identities and complete hierarchy must match, and the
-active ConfigDumpInfo must be unchanged during staging.
+This is a **semantic** body equality assertion, not a byte-parity gate:
+exact canonical-byte agreement is recorded separately because the public
+large-body export has not yet been executed. All other source files must
+match authored bytes exactly. The independently declared four
+ConfigDumpInfo identity/parent/version-presence triples (top-level,
+versioned) must match. Each of the four generations is bound to the actual
+stored `versions` row for that exact view. The parser admits the complete
+counted writer envelope (the four object identities plus the first global
+generation and optional `root`, `version`, `versions` service pairs),
+checks count, pair order of the first generation, UUID syntax, duplicate
+names, full consumption and UUID little-endian generation rendering.
+The effective view uses the selected physical row query. That legacy
+File reader folds the completed stage even without `--main-configuration`;
+it is **not** an active-only reader. The active view is obtained instead
+through public `config save --db` and `cf extract versions`, which retain
+the stored packed bytes (`write_rows_cf_with_policy`) and produce the exact
+selected raw and plain payloads. Their complete DEFLATE must agree.
+The active CDI and raw versions are unchanged during staging; the body
+generation alone must advance, all three unrelated source generations must
+remain exact, published versions must equal the staged versions, and the
+recovered CDI and stored versions bytes must equal the settled originals.
 
 The live matrix additionally reads the exact selected physical `.0` row
 via the public `mssql-dump-config --file-infobase` reader (no SQL server or
@@ -72,10 +89,22 @@ import/apply/export, edited active/staged separation, apply, export,
 no-stage repeat (unchanged image SHA-256), the exact staged recovery backup,
 and restored-copy reapply/export/physical readback. Neither the actual
 baseline export nor a previous actual tree is used to author the edit.
+Each readback checks the same image identity and complete file hash before
+and after. The original settled image and its exact staged backup remain
+bound and unchanged after repeat and restored-copy replay. This witnesses
+the authored metadata/source census, selected body and version rows, and
+whole-image nonmutation during read/repeat/replay; it does **not** claim an
+independent before/after semantic census of unrelated physical File tables
+or all hidden service rows across the actual apply mutation.
 
 The runner records compact receipts and inventory outside each disposable
 case, verifies no reparse points/links or active process, and removes only
-the inventoried direct child of its own manifest directory. A failure or
+the inventoried direct child of its own manifest directory. It registers
+the case before preparing scratch, binds saved identities for DB, restored,
+temporary, data, source, export and raw output directories, and uses
+`lstat` for absence, including dangling links. Partial owned preparation
+is inventoried and cleaned; unbound or changed identity stays untouched
+and is explicitly recorded as incomplete. A failure or
 incomplete cleanup stops subsequent cases; native source operations are
 never attempted. The 2 GiB allowance is a conservative test budget, not a
 production limit or measured footprint; actual removed bytes/free space
@@ -85,11 +114,18 @@ are recorded. No raw body, database, or generated XML tree enters Git.
 
 - RED: `python -B tools/test-own-spreadsheet-source-file.py` before the
   verifier existed (missing harness module).
-- GREEN: the same command, **5 tests passed**. Rejection checks cover
+- GREEN: the same command, **11 tests passed**. Rejection checks cover
   missing/wrong rows, duplicate index, changed text, language/format/group
   settings, unknown attributes/elements, malformed XML, unrelated source
   drift, missing/extra files, truncated/concatenated/trailing DEFLATE,
   plaintext overflow, wrong raw text counts/language and undersized body.
+- Review-fix RED: four additional tests failed before the full CDI/raw
+  binding, exact metadata-generation delta and custody helpers existed.
+  GREEN: full parent/version-presence triples and mismatched stored version,
+  malformed count/duplicate/tail, unrelated generation changes, dangling
+  directory entries, substituted saved identity, and partial preparation
+  cleanup/refusal. All tests use in-memory values or mocked filesystem
+  calls; no database or actual deletion occurs.
 - Full generated source and independent expected-source verification for
   both profiles and both states completed in memory, without an infobase.
 - `git diff --check` passed. No claim of native parity or of a successful

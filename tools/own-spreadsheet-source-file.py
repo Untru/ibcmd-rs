@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -101,6 +102,7 @@ def verify_document(data, edited, rows=ROWS, cell_size=CELL_SIZE):
              for item in items]
     return {'rows': len(items), 'text_bytes': sum(sizes), 'xml_bytes': len(data),
             'xml_sha256': digest(data), 'canonical_sha256': digest(expected),
+            'comparison': 'complete XML semantic equality; byte agreement reported separately',
             'exact_canonical_bytes': data == expected}
 
 
@@ -153,9 +155,75 @@ def authored_source(fixtures, profile, edited):
 def expected_ids(source):
     root = ET.fromstring(source['Configuration.xml']).find(MD + 'Configuration')
     language = ET.fromstring(source['Languages/Русский.xml']).find(MD + 'Language')
-    return {'Configuration.' + root.findtext(f'{MD}Properties/{MD}Name'): root.get('uuid'),
-            'Language.Русский': language.get('uuid'), f'CommonTemplate.{NAME}': IDENTITY,
-            f'CommonTemplate.{NAME}.Template': IDENTITY + '.0'}
+    # ConfigDumpInfo's writer emits all four stored entries top-level with
+    # configVersion (not a nested, unversioned child). The .0 body is a
+    # separate stored source-asset version, like its descriptor.
+    return {'Configuration.' + root.findtext(f'{MD}Properties/{MD}Name'): (root.get('uuid'), None, True),
+            'Language.Русский': (language.get('uuid'), None, True),
+            f'CommonTemplate.{NAME}': (IDENTITY, None, True),
+            f'CommonTemplate.{NAME}.Template': (IDENTITY + '.0', None, True)}
+
+
+def parse_versions(plain):
+    """Exact flat own-compiled main versions grammar for this four-row source.
+
+    The compiler emits the complete counted list. No uncounted native
+    historical tail, unquoted name, unknown UUID syntax or trailing text
+    is admitted by this intentionally narrow fixture witness.
+    """
+    try:
+        text = plain.decode('utf-8-sig')
+    except UnicodeDecodeError as error:
+        raise RuntimeError('invalid versions UTF-8') from error
+    head = re.match(r'\s*\{\s*1\s*,\s*(\d+)\s*,', text)
+    require(head is not None, 'invalid versions header')
+    count, offset, result = int(head[1]), head.end(), {}
+    pair = re.compile(r'\s*"([a-zA-Z0-9.\-]*)"\s*,\s*([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\s*([,}])')
+    require(1 <= count <= 8, 'unexpected fixture versions count')
+    for index in range(count):
+        match = pair.match(text, offset)
+        require(match is not None, 'invalid versions pair')
+        name, version, delimiter = match.groups()
+        require((name == '') == (index == 0) and name.lower() not in result, 'invalid or duplicate versions entry')
+        require(delimiter == ('}' if index + 1 == count else ','), 'versions count disagrees with pairs')
+        generation = uuid.UUID(version)
+        require(generation.int != 0, 'nil own-compiled generation')
+        result[name.lower()] = generation.bytes_le.hex() + '00000000'
+        offset = match.end()
+    require(not text[offset:].strip(), 'trailing versions text')
+    return {key: value for key, value in result.items() if key not in ('', 'root', 'version', 'versions')}
+
+
+def bind_cdi(ids, versions, expected, stored):
+    require(ids == expected, 'complete metadata identity/parent/version-presence differs')
+    require(set(versions) == set(expected) and set(stored) == {value[0].lower() for value in expected.values()},
+            'independent metadata or stored versions census differs')
+    require(all(versions[name] == stored[identity.lower()] and versions[name] is not None
+                for name, (identity, _, _) in expected.items()), 'CDI differs from stored row generations')
+
+
+def verify_version_delta(old, changed):
+    key = f'CommonTemplate.{NAME}.Template'
+    require(set(old) == set(changed) and key in old and old[key] != changed[key] and changed[key] is not None,
+            'retained body generation did not advance')
+    require(all(old[name] == changed[name] for name in old if name != key), 'unrelated metadata generation changed')
+
+
+def require_absent(path):
+    # lstat sees a dangling symlink/reparse point: exists() would not.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise RuntimeError(f'target is not absent: {path}')
+
+
+def bind_direct(path, parent, directory=False, saved=None):
+    require(OWN.path_identity(path.parent) == parent, 'owned parent identity changed')
+    identity = OWN.path_identity(path)
+    require(identity[0].parent == parent[0] and (path.is_dir() if directory else path.is_file()), 'unowned or wrong-kind direct child')
+    require(saved is None or saved == identity, 'saved child identity changed')
+    return identity
 
 
 def write_tree(folder, tree):
@@ -166,17 +234,19 @@ def write_tree(folder, tree):
         path.write_bytes(data)
 
 
-def read_tree(folder):
+def read_tree(folder, saved):
+    require(OWN.path_identity(folder) == saved, 'owned source tree identity changed')
     tree = {}
     pending = [folder]
     while pending:
         path = pending.pop()
         resolved = OWN.path_identity(path)[0]
-        require(resolved == folder.resolve() or resolved.is_relative_to(folder.resolve()), 'source escaped owned export')
+        require(resolved == saved[0] or resolved.is_relative_to(saved[0]), 'source escaped owned export')
         if path.is_dir():
             pending.extend(path.iterdir())
         else:
             tree[path.relative_to(folder).as_posix()] = path.read_bytes()
+    require(OWN.path_identity(folder) == saved, 'owned source tree identity changed during read')
     return tree
 
 
@@ -190,9 +260,9 @@ def own_env():
 def run_case(args, root, root_identity, profile, manifest, old, changed):
     require(shutil.disk_usage(LAB).free >= SQL.RESERVE + PEAK, 'insufficient per-case reserve')
     work = root / ('file-' + profile)
-    work.mkdir()
-    identity = OWN.path_identity(work)
-    case = {'profile': profile, 'success': False, 'steps': [], 'proofs': {}, 'native_invocations': 0}
+    identity, created = None, False
+    dirs = {}
+    case = {'profile': profile, 'owned_work': str(work), 'success': False, 'steps': [], 'proofs': {}, 'native_invocations': 0}
     manifest['cases'].append(case)
     save = lambda: SQL.save(root / 'manifest.json', manifest)
     save()
@@ -200,8 +270,17 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
     tmp = work / 'tmp'
     env.update(TEMP=str(tmp), TMP=str(tmp))
 
+    def remember_dir(path):
+        dirs[path] = bind_direct(path, identity, directory=True)
+
+    def check_dir(path):
+        require(path in dirs, 'unregistered owned directory')
+        return bind_direct(path, identity, directory=True, saved=dirs[path])
+
     def call(label, command):
         require(OWN.path_identity(work) == identity and OWN.path_identity(root) == root_identity, 'owned case identity changed')
+        check_dir(tmp)
+        check_dir(work / 'data')
         require(shutil.disk_usage(LAB).free >= SQL.RESERVE, 'lab reserve exhausted')
         require(SQL.fixture.sha(args.binary) == args.binary_sha256.lower(), 'sealed binary changed')
         proc = subprocess.run([str(args.binary), *map(str, command)], cwd=work, env=env, stdin=subprocess.DEVNULL,
@@ -213,107 +292,190 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         save()
         print(profile, label, proc.returncode, flush=True)
         require(proc.returncode == 0, label + ' refused')
+        check_dir(tmp)
+        check_dir(work / 'data')
 
-    def target(database):
-        require(database.name in ('db', 'restored') and OWN.path_identity(database)[0].parent == identity[0], 'unowned File target')
+    def target(database, creating=False):
+        require(database.name in ('db', 'restored'), 'unowned File target')
+        database_identity = check_dir(database)
         file = database / '1Cv8.1CD'
-        if file.exists():
-            require(OWN.path_identity(file)[0].parent == database.resolve(strict=True), 'unowned File image')
+        if creating:
+            require_absent(file)
+        else:
+            bind_direct(file, database_identity)
+        return file
+
+    def image(database):
+        file = target(database)
+        return bind_direct(file, dirs[database]), SQL.fixture.sha(file)
 
     def config(label, database, command, *arguments):
-        target(database)
+        target(database, creating=command == ['create'])
         call(label, ['infobase', *command, '--db-path=' + str(database), '--platform=' + profile,
                      '--data=' + str(work / 'data'), *arguments])
+        target(database)
+
+    def import_source(label, database, folder, expected):
+        require(read_tree(folder, check_dir(folder)) == expected, 'authored import source changed')
+        config(label, database, ['config', 'import'], folder)
 
     def check_export(label, database, source, edited, active=False):
+        unchanged = image(database)
         output = work / label
-        require(not output.exists(), 'export target already exists')
+        require_absent(output)
         config(label, database, ['config', 'export'], *(['--db'] if active else []), output)
-        actual = read_tree(output)
+        remember_dir(output)
+        actual = read_tree(output, dirs[output])
         require('ConfigDumpInfo.xml' in actual, 'ConfigDumpInfo missing')
         info = actual.pop('ConfigDumpInfo.xml')
+        require(all(not (node.text or '').strip() and not (node.tail or '').strip() for node in xml_tree(info).iter()),
+                'unexpected CDI text')
         ids, versions = OWN.dump_info(info, profile)
-        require({name: val[0] for name, val in ids.items()} == expected_ids(source), 'independent metadata identity census differs')
+        packed = versions_for_view(label + '-versions', database, active)
+        raw_versions = parse_versions(inflate_complete(packed, 64 * 1024))
+        bind_cdi(ids, versions, expected_ids(source), raw_versions)
         proof = verify_sources(actual, source, edited)
         require(proof['text_bytes'] > LEGACY_BYTES, 'authored source did not cross legacy limit')
         proof['metadata_ids_sha256'] = OWN.identity_digest(ids)
         proof['metadata_versions_sha256'] = OWN.identity_digest(versions)
         proof['dump_info_sha256'] = digest(info)
+        proof['raw_versions_sha256'] = digest(packed)
+        proof['metadata_versions'] = versions
+        require(image(database) == unchanged, 'readback modified target image')
         case['proofs'][label] = proof
         save()
-        return ids
+        return ids, versions
 
-    def check_raw(label, database, edited):
-        target(database)
+    def raw_selected(label, database, filename):
+        unchanged = image(database)
         output = work / label
-        require(not output.exists(), 'raw target already exists')
-        filename = IDENTITY + '.0'
+        require_absent(output)
         # Public read-only raw row query: --file-infobase explicitly selects
         # the File reader, despite the legacy command's mssql-dump-config name.
+        # This reader always folds a completed stage, even without the main
+        # flag: it is not a way to read active-only Config during staging.
         call(label, ['mssql-dump-config', '--file-infobase', database, '--file-name', filename,
                      '--platform', profile, '-o', output])
-        output_identity = OWN.path_identity(output)
-        require(output_identity[0].parent == identity[0], 'raw output escaped owned case')
+        remember_dir(output)
+        output_identity = dirs[output]
         data_path = output / 'manifest.json'
-        require(OWN.path_identity(data_path)[0].parent == output_identity[0], 'raw manifest escaped output')
+        bind_direct(data_path, output_identity)
         data = json.loads(data_path.read_bytes())
         require(data['subprocess_journal'] == [], 'unexpected subprocess in File row read')
         tables = [table for table in data['tables'] if table['rows']]
         require(len(tables) == 1 and tables[0]['table'].lower() == 'config', 'unexpected raw table census')
         packed = bytearray()
+        table = output / tables[0]['table']
+        table_identity = bind_direct(table, output_identity, directory=True)
         for part, row in enumerate(tables[0]['rows']):
             relative = f'{tables[0]["table"]}/{filename}__part{part}.bin'
             require(row['file_name'] == filename and row['part_no'] == part and row['binary_path'] == relative, 'raw row identity differs')
             path = output / relative
-            require(OWN.path_identity(path.parent)[0].parent == output_identity[0] and
-                    OWN.path_identity(path)[0].parent == path.parent.resolve(strict=True), 'raw row escaped output')
+            bind_direct(path, table_identity)
             payload = path.read_bytes()
             require(len(payload) == row['data_size'] == row['binary_bytes'], 'raw row length differs')
             packed.extend(payload)
-        result = verify_raw(bytes(packed), edited)
+        require(image(database) == unchanged, 'raw read modified target image')
+        return bytes(packed)
+
+    def versions_for_view(label, database, active):
+        if not active:
+            return raw_selected(label, database, 'versions')
+        # config save --db binds the active-only File snapshot. The save
+        # writer retains the stored packed payloads verbatim, and cf extract
+        # returns the exact packed and unpacked bytes of the selected entry.
+        unchanged = image(database)
+        archive = work / (label + '.cf')
+        require_absent(archive)
+        config(label + '-save-db', database, ['config', 'save'], '--db', archive)
+        archive_identity = bind_direct(archive, identity)
+        archive_sha = SQL.fixture.sha(archive)
+        output = work / label
+        require_absent(output)
+        call(label + '-extract', ['cf', 'extract', archive, 'versions', output])
+        remember_dir(output)
+        files = read_tree(output, dirs[output])
+        require(set(files) == {'packed.bin', 'unpacked.bin'}, 'unexpected version extraction artifacts')
+        require(inflate_complete(files['packed.bin'], 64 * 1024) == files['unpacked.bin'], 'extracted packed and plain versions disagree')
+        bind_direct(archive, identity, saved=archive_identity)
+        require(SQL.fixture.sha(archive) == archive_sha and image(database) == unchanged, 'active version read changed source')
+        return files['packed.bin']
+
+    def check_raw(label, database, edited):
+        result = verify_raw(raw_selected(label, database, IDENTITY + '.0'), edited)
         case['proofs'][label] = result
         save()
         return result
 
     try:
-        require(identity[0].parent == root_identity[0], 'case escaped owned run')
-        tmp.mkdir()
+        require(OWN.path_identity(root) == root_identity, 'owned run identity changed')
+        require_absent(work)
+        work.mkdir()
+        created = True
+        identity = bind_direct(work, root_identity, directory=True)
+        for folder in (tmp, work / 'data'):
+            require_absent(folder)
+            folder.mkdir()
+            remember_dir(folder)
         db = work / 'db'
+        require_absent(db)
         db.mkdir()
+        remember_dir(db)
         source, edit = work / 'source', work / 'edit'
+        require_absent(source)
         write_tree(source, old)
+        remember_dir(source)
+        require_absent(edit)
         write_tree(edit, changed)
+        remember_dir(edit)
         config('create', db, ['create'], '--create-database', '--locale=en_US')
-        config('initial-import', db, ['config', 'import'], source)
+        import_source('initial-import', db, source, old)
         config('initial-apply', db, ['config', 'apply'], '--dynamic=disable', '--force')
-        ids = check_export('baseline-export', db, old, False)
+        baseline_cdi = check_export('baseline-export', db, old, False)
         baseline_raw = check_raw('baseline-raw', db, False)
         file = db / '1Cv8.1CD'
-        config('edit-import', db, ['config', 'import'], edit)
-        staged = SQL.fixture.sha(file)
-        require(check_export('staged-export', db, changed, True) == ids, 'staged metadata identity changed')
-        require(check_export('staged-active-export', db, old, False, active=True) == ids, 'active changed during staging')
+        import_source('edit-import', db, edit, changed)
+        staged_image = image(db)
+        staged = staged_image[1]
+        staged_cdi = check_export('staged-export', db, changed, True)
+        verify_version_delta(baseline_cdi[1], staged_cdi[1])
+        require(check_export('staged-active-export', db, old, False, active=True) == baseline_cdi, 'active changed during staging')
         require(case['proofs']['staged-active-export']['dump_info_sha256'] == case['proofs']['baseline-export']['dump_info_sha256'],
                 'active metadata versions changed during staging')
-        require(SQL.fixture.sha(file) == staged, 'stage export modified database')
+        require(case['proofs']['staged-active-export']['raw_versions_sha256'] == case['proofs']['baseline-export']['raw_versions_sha256'],
+                'active raw versions changed during staging')
+        require(image(db) == staged_image, 'stage export modified database')
         config('edit-apply', db, ['config', 'apply'], '--dynamic=disable', '--force')
         backup = db / '1Cv8.1CD.ibcmd-rs.bak'
-        OWN.path_identity(backup)
+        backup_identity = bind_direct(backup, dirs[db])
         require(SQL.fixture.sha(backup) == staged, 'recovery backup differs from exact staged preimage')
-        require(check_export('applied-export', db, changed, True) == ids, 'published metadata identity changed')
+        settled_image = image(db)
+        applied_cdi = check_export('applied-export', db, changed, True)
+        require(applied_cdi == staged_cdi, 'published stored metadata versions differ from stage')
         applied_raw = check_raw('applied-raw', db, True)
         require(baseline_raw['plain_sha256'] != applied_raw['plain_sha256'] and baseline_raw['language_tuple_sha256'] == applied_raw['language_tuple_sha256'],
                 'retained raw body did not change as intended')
-        settled = SQL.fixture.sha(file)
+        settled = settled_image[1]
         config('repeat', db, ['config', 'apply'], '--dynamic=disable', '--force')
-        require(SQL.fixture.sha(file) == settled, 'no-stage repeat changed database')
+        require(image(db) == settled_image, 'no-stage repeat changed database')
+        bind_direct(backup, dirs[db], saved=backup_identity)
+        require(SQL.fixture.sha(backup) == staged, 'repeat changed recovery backup')
         restored = work / 'restored'
+        require_absent(restored)
         restored.mkdir()
+        remember_dir(restored)
+        require_absent(restored / file.name)
         shutil.copyfile(backup, restored / file.name)
-        require(SQL.fixture.sha(restored / file.name) == staged, 'recovery source differs from staged preimage')
+        require(image(restored)[1] == staged, 'recovery source differs from staged preimage')
         config('restored-reapply', restored, ['config', 'apply'], '--dynamic=disable', '--force')
-        require(check_export('recovered-export', restored, changed, True) == ids, 'recovered metadata identity changed')
+        require(check_export('recovered-export', restored, changed, True) == applied_cdi, 'recovered metadata identity/versions changed')
+        require(case['proofs']['recovered-export']['dump_info_sha256'] == case['proofs']['applied-export']['dump_info_sha256'] and
+                case['proofs']['recovered-export']['raw_versions_sha256'] == case['proofs']['applied-export']['raw_versions_sha256'],
+                'recovered CDI or raw versions differs')
         require(check_raw('recovered-raw', restored, True) == applied_raw, 'recovery changed physical body')
+        require(image(db) == settled_image, 'recovery changed original settled database')
+        bind_direct(backup, dirs[db], saved=backup_identity)
+        require(SQL.fixture.sha(backup) == staged, 'recovery changed original staged backup')
         case.update(success=True, staged_sha256=staged, settled_sha256=settled)
     except Exception as error:
         case['error'] = str(error)
@@ -322,14 +484,19 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         save()
         try:
             free_before = shutil.disk_usage(LAB).free
-            actual_identity, inventory = OWN.scratch_inventory(work, root_identity)
-            require(actual_identity == identity, 'File case identity changed before cleanup')
-            case['cleanup']['inventory'] = inventory
-            save()
-            subprocess.run([str(SQL.PS), '-NoProfile', '-NonInteractive', '-Command', OWN.scratch_process_guard_script([identity[0]])],
-                           check=True, capture_output=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
-            OWN.remove_verified_scratch(work, root_identity, identity)
-            case['cleanup'].update(complete=True, removed_bytes=inventory['bytes'], free_before=free_before,
+            removed = 0
+            if created:
+                require(identity is not None, 'partial case identity could not be bound; retain untouched')
+                actual_identity, inventory = OWN.scratch_inventory(work, root_identity)
+                require(actual_identity == identity, 'File case identity changed before cleanup')
+                case['cleanup']['inventory'] = inventory
+                save()
+                subprocess.run([str(SQL.PS), '-NoProfile', '-NonInteractive', '-Command', OWN.scratch_process_guard_script([identity[0]])],
+                               check=True, capture_output=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+                OWN.remove_verified_scratch(work, root_identity, identity)
+                removed = inventory['bytes']
+            require_absent(work)
+            case['cleanup'].update(complete=True, removed_bytes=removed, free_before=free_before,
                                    free_after=shutil.disk_usage(LAB).free)
         except Exception as error:
             case['cleanup']['error'] = str(error)
