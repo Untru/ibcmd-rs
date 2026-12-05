@@ -47,6 +47,30 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+pub(crate) fn decode_base64(source: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    let (mut buffer, mut bits) = (0_u32, 0_u8);
+    for &byte in source {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => panic!("invalid Base64 byte 0x{byte:02x}"),
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            output.push(((buffer >> bits) & 0xff) as u8);
+            buffer &= (1_u32 << bits) - 1;
+        }
+    }
+    output
+}
+
 /// File names as the platform composes them: `й`/`ё` may come decomposed from
 /// some file systems.
 pub(crate) fn compose(path: &str) -> String {
@@ -117,14 +141,34 @@ pub(crate) struct Exported {
 /// Exports `file` with ibcmd-rs into `out`; the tree, or the command's last
 /// stderr line when it refuses.
 pub(crate) fn cf_export(file: &Path, out: &Path, source_version: &str) -> Result<Exported, String> {
-    let export = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+    cf_export_with_base(file, out, source_version, None)
+}
+
+/// The native CFE of the real-world extension retains external type UUIDs,
+/// but not the names of main-configuration objects. Its public fixture
+/// includes the separately proven main XML tree used by the native writer.
+pub(crate) fn extension_base_source(set: &Path) -> Option<PathBuf> {
+    (set.file_name().and_then(|name| name.to_str()) == Some("combined-real-world"))
+        .then(|| set.join("input/base"))
+}
+
+pub(crate) fn cf_export_with_base(
+    file: &Path,
+    out: &Path,
+    source_version: &str,
+    base_source: Option<&Path>,
+) -> Result<Exported, String> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
         .args(["cf", "export"])
         .arg(file)
         .arg(out)
         .args(["--source-version", source_version])
-        .env("PATH", "")
-        .output()
-        .unwrap();
+        .env("PATH", "");
+    if let Some(base) = base_source {
+        command.arg("--base-source").arg(base);
+    }
+    let export = command.output().unwrap();
     export_result(export.status.success(), &export.stdout, &export.stderr, out)
 }
 
