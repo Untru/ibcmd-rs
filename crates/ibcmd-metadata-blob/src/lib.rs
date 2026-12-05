@@ -47,21 +47,22 @@ mod source_seam_tests;
 // helpers they share with it by these names.
 use ibcmd_form_writer::{
     ALWAYS_USED_CONSTANTS_CLEAR, ALWAYS_USED_CONSTANTS_SOURCE, MetadataTypePatternElement,
-    NATIVE_ZERO_UUID, StringAllowedLengthCoding, common_command_group_uuid, compact_1c_value,
-    format_1c_synonyms, format_metadata_type_pattern, format_metadata_type_pattern_element,
-    format_schedule_date, format_schedule_time, format_style_body_color_value,
-    one_c_values_equal_ignoring_ws, pack_form_body_blob_from_form_xml_base_free_through,
-    pack_form_body_blob_from_form_xml_through, parse_metadata_type_pattern_elements,
-    parse_optional_xml_bool, parse_xml_bool_text, path_ends_with, style_body_key_for_name,
-    style_body_ref_key, style_body_standard_code_for_name, xml_attrs_map,
+    NATIVE_ZERO_UUID, RAW_TYPE_ID_PREFIX, StringAllowedLengthCoding, StyleBodyReference,
+    common_command_group_uuid, compact_1c_value, format_1c_synonyms, format_metadata_type_pattern,
+    format_metadata_type_pattern_element, format_schedule_date, format_schedule_time,
+    format_style_body_color_value, one_c_values_equal_ignoring_ws,
+    pack_form_body_blob_from_form_xml_base_free_through, pack_form_body_blob_from_form_xml_through,
+    parse_metadata_type_pattern_elements, parse_optional_xml_bool, parse_xml_bool_text,
+    path_ends_with, resolve_style_body_reference, style_body_key_for_name, style_body_ref_key,
+    style_body_standard_code_for_name, xml_attrs_map,
 };
 pub use ibcmd_form_writer::{
     FORM_DYNAMIC_LIST_TYPE_UUID, FormXmlAttribute, FormXmlBodyProperties,
     FormXmlDynamicListSettings, FormXmlListSettings, FormXmlListSettingsOrder, LocalizedString,
-    NATIVE_EMPTY_SETTINGS, STD_PICTURE_VALUES, XML_2_21_TREE_IN_LAYOUT_8_3,
-    compile_native_form_body_8_3, form_base_free_model_blockers, native_item_color,
-    native_picture_from_parts, parse_form_body_blob, parse_form_xml_body_properties,
-    validate_form_xml_document, xml_local_name,
+    NATIVE_EMPTY_SETTINGS, XML_2_21_TREE_IN_LAYOUT_8_3, compile_native_form_body_8_3,
+    form_base_free_model_blockers, native_item_color, native_picture_from_parts,
+    parse_form_body_blob, parse_form_xml_body_properties, validate_form_xml_document,
+    xml_local_name,
 };
 pub use ibcmd_form_writer::{dynamic_list, form_chart, form_planner};
 // What the tests here read of the writer.
@@ -123,11 +124,7 @@ use ibcmd_form_body::record_text::{
 pub use ibcmd_form_body::FormBodyRevision;
 
 // Platform-level 1C standard pictures and form type IDs, not database metadata UUIDs.
-const STD_PICTURE_USER_UUID: &str = "6ff3ddbd-56e3-4ddf-a5bf-048c1e2dfb2f";
 const STD_PICTURE_INFORMATION_REGISTER_UUID: &str = "5b87ad1b-d8cc-43c1-b5c4-dc43613c518c";
-const STD_PICTURE_INFORMATION_UUID: &str = "4b54770b-d069-4c0e-9b17-5cc2a01134d9";
-const STD_PICTURE_SAVE_FILE_UUID: &str = "818ab7d0-4654-4542-bd5e-fd9d1352b5a1";
-const STD_PICTURE_LOAD_REPORT_SETTINGS_UUID: &str = "283ecabd-aaed-41d1-ad46-6cca91c29120";
 
 #[derive(Debug, Serialize)]
 pub struct ModuleBlobPackReport {
@@ -355,6 +352,10 @@ pub trait OriginalSourceTree: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct MetadataSourceContext {
     source_root: PathBuf,
+    /// Read-only names of the main configuration an extension extends, used
+    /// only when an object file is absent from the extension's tree.
+    external_types: Arc<HashMap<String, String>>,
+    external_objects: Arc<HashMap<String, String>>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
     ///
     /// A field id is the field's own `uuid=`, so placing a dotted data path
@@ -409,6 +410,8 @@ impl MetadataSourceContext {
         Self {
             role_rights_source: Arc::new(SourceTreeRoleRightsSource::new(source_root.clone())),
             source_root,
+            external_types: Arc::default(),
+            external_objects: Arc::default(),
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
             generated_type_ids: Arc::new(Mutex::new(BTreeMap::new())),
@@ -419,6 +422,15 @@ impl MetadataSourceContext {
             preloaded: PreloadedSourceFiles::default(),
             original_source: None,
         }
+    }
+
+    pub fn set_external_references(
+        &mut self,
+        types: HashMap<String, String>,
+        objects: HashMap<String, String>,
+    ) {
+        self.external_types = Arc::new(types);
+        self.external_objects = Arc::new(objects);
     }
 
     /// A context whose resolvers read the given files from memory: `files`
@@ -647,9 +659,17 @@ impl MetadataSourceContext {
             .source_root
             .join("DefinedTypes")
             .join(format!("{name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read DefinedType XML {}", path.display()))?;
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_types.get(&format!("DefinedType.{name}")) {
+                    return Ok(id.clone());
+                }
+                return Err(error)
+                    .with_context(|| format!("failed to read DefinedType XML {}", path.display()));
+            }
+            other => other
+                .with_context(|| format!("failed to read DefinedType XML {}", path.display()))?,
+        };
         parse_defined_type_type_id(&xml, name)
             .with_context(|| format!("failed to resolve TypeId from {}", path.display()))
     }
@@ -712,9 +732,19 @@ impl MetadataSourceContext {
             .strip_prefix(prefix)
             .ok_or_else(|| anyhow!("unsupported {expected_kind} reference: {reference}"))?;
         let path = self.source_root.join(folder).join(format!("{name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read {expected_kind} XML {}", path.display()))?;
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_objects.get(reference.trim()) {
+                    return Ok(id.clone());
+                }
+                return Err(error).with_context(|| {
+                    format!("failed to read {expected_kind} XML {}", path.display())
+                });
+            }
+            other => other.with_context(|| {
+                format!("failed to read {expected_kind} XML {}", path.display())
+            })?,
+        };
         let properties = parse_simple_metadata_xml_properties(&xml)?;
         if properties.kind != expected_kind {
             return Err(anyhow!(
@@ -822,9 +852,18 @@ impl MetadataSourceContext {
             }
         }
         let path = self.source_root.join(folder).join(format!("{name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read metadata XML {}", path.display()))?;
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_types.get(generated_type_name) {
+                    return Ok(id.clone());
+                }
+                return Err(error)
+                    .with_context(|| format!("failed to read metadata XML {}", path.display()));
+            }
+            other => {
+                other.with_context(|| format!("failed to read metadata XML {}", path.display()))?
+            }
+        };
         parse_generated_type_type_id(&xml, generated_type_name)
             .with_context(|| format!("failed to resolve TypeId from {}", path.display()))
     }
@@ -1167,24 +1206,55 @@ impl MetadataSourceContext {
     }
 }
 
+/// How an MXL picture reference is stored: a negative code for a platform
+/// icon, or a uuid for everything else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MxlPictureReference {
+    /// A platform icon, stored by its negative code.
+    Code(i64),
+    /// A picture stored by identifier.
+    Uuid(String),
+}
+
+/// Resolve an MXL picture name to the form its record stores.
+///
+/// The `v8ui:` space holds two kinds of picture: the identifiers in the
+/// platform table and a configuration's own common pictures. A declared common
+/// picture has priority, the same rule the style-item lookup follows; only an
+/// absent file permits the platform vocabulary. A platform icon is stored by a
+/// negative code, everything else by a uuid.
+pub fn resolve_mxl_picture(
+    name: &str,
+    source: Option<&dyn MetadataSource>,
+) -> Result<MxlPictureReference> {
+    if let Some(source) = source {
+        match source.resolve_common_picture_uuid(&format!("CommonPicture.{name}")) {
+            Ok(uuid) => return Ok(MxlPictureReference::Uuid(uuid)),
+            Err(error) => {
+                if !is_not_found(&error) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    if let Some(code) = ibcmd_1c_vocab::picture_code(name) {
+        return Ok(MxlPictureReference::Code(code));
+    }
+    ibcmd_1c_vocab::standard_picture_uuid(&format!("StdPicture.{name}"))
+        .map(|uuid| MxlPictureReference::Uuid(uuid.to_owned()))
+        .ok_or_else(|| anyhow!("picture ref v8ui:{name} needs the configuration"))
+}
+
 /// Resolve an MXL picture name to a UUID. A declared common picture has
 /// priority over the platform vocabulary. Only an absent file permits the
 /// built-in fallback, so a damaged common picture remains an error.
 pub fn resolve_mxl_picture_uuid(name: &str, source: Option<&dyn MetadataSource>) -> Result<String> {
-    let builtin =
-        || ibcmd_1c_vocab::standard_picture_uuid(&format!("StdPicture.{name}")).map(str::to_owned);
-    let Some(source) = source else {
-        return builtin().ok_or_else(|| anyhow!("picture ref v8ui:{name} needs the configuration"));
-    };
-    source
-        .resolve_common_picture_uuid(&format!("CommonPicture.{name}"))
-        .or_else(|error| {
-            if is_not_found(&error) {
-                builtin().ok_or(error)
-            } else {
-                Err(error)
-            }
-        })
+    match resolve_mxl_picture(name, source)? {
+        MxlPictureReference::Uuid(uuid) => Ok(uuid),
+        MxlPictureReference::Code(_) => Err(anyhow!(
+            "picture ref v8ui:{name} is stored by a code, not by a uuid"
+        )),
+    }
 }
 
 /// Whether reading the tree failed because a file or a folder is not there.
@@ -1537,16 +1607,19 @@ fn style_body_key_node(name: &str, source: Option<&MetadataSourceContext>) -> Re
 
 fn style_body_ref_node(
     reference: &str,
+    expected: Option<ibcmd_1c_vocab::style_item::Kind>,
     source: Option<&MetadataSourceContext>,
 ) -> Result<StyleNode> {
-    let reference = reference.trim();
-    let name = reference
-        .strip_prefix("style:")
-        .ok_or_else(|| anyhow!("unsupported Style reference: {reference}"))?;
-    if style_body_standard_code_for_name(name).is_some() || name.starts_with("StyleItem.") {
-        return style_body_key_node(name, source);
-    }
-    style_body_key_node(&format!("StyleItem.{name}"), source)
+    let reference = resolve_style_body_reference(
+        reference,
+        expected,
+        source.map(|source| source as &dyn MetadataSource),
+    )?;
+    let values = match reference {
+        StyleBodyReference::Standard(code) => vec![StyleNode::token(code.to_string())],
+        StyleBodyReference::Custom(uuid) => vec![StyleNode::token("0"), StyleNode::token(uuid)],
+    };
+    Ok(StyleNode::List(values))
 }
 
 /// One `{<key>,<kind>,<value>}` item: kind 0 a color `{3,<variant>,<code>}`
@@ -1572,7 +1645,7 @@ fn style_body_item_node(
                 StyleNode::List(vec![
                     StyleNode::token("3"),
                     StyleNode::token("1"),
-                    style_body_ref_node(reference, source)?,
+                    style_body_ref_node(reference, None, source)?,
                     StyleNode::token("0"),
                     StyleNode::token("0"),
                     StyleNode::token("0"),
@@ -1641,15 +1714,17 @@ fn style_body_color_node(value: &str, source: Option<&MetadataSourceContext>) ->
             )]),
         )
     } else if value.starts_with("web:") {
-        let code = (-1..=512)
-            .find(|code| ibcmd_1c_vocab::style_web_color_name(*code) == Some(value))
+        let code = ibcmd_1c_vocab::spellings::web_code(value)
             .ok_or_else(|| anyhow!("unsupported Style web color: {value}"))?;
         (
             "2",
             StyleNode::List(vec![StyleNode::token(code.to_string())]),
         )
     } else if value.starts_with("style:") {
-        ("3", style_body_ref_node(value, source)?)
+        (
+            "3",
+            style_body_ref_node(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?,
+        )
     } else {
         return Err(anyhow!("unsupported Style color value: {value}"));
     };
@@ -1709,7 +1784,11 @@ fn style_body_font_node(
         StyleNode::token("7"),
         StyleNode::token("2"),
         StyleNode::token(mask.to_string()),
-        style_body_ref_node(reference, source)?,
+        style_body_ref_node(
+            reference,
+            Some(ibcmd_1c_vocab::style_item::Kind::Font),
+            source,
+        )?,
     ];
     values.extend(members);
     values.push(StyleNode::token("1"));
@@ -2115,7 +2194,13 @@ fn format_style_body_border_value(
 ) -> Result<String> {
     let reference = attrs
         .get("ref")
-        .map(|value| style_body_ref_key(value, source.map(|source| source as &dyn MetadataSource)))
+        .map(|value| {
+            style_body_ref_key(
+                value,
+                None,
+                source.map(|source| source as &dyn MetadataSource),
+            )
+        })
         .transpose()?
         .unwrap_or_else(|| "{-18}".to_string());
     Ok(format!("{{3,1,{reference},0,0,0}}"))
@@ -5722,6 +5807,7 @@ fn parse_defined_type_xml_properties(
                 let value = unescape(value.as_ref())?;
                 append_metadata_type_xml_text(
                     "DefinedType",
+                    true,
                     &path,
                     value.as_ref(),
                     &mut types,
@@ -5736,6 +5822,7 @@ fn parse_defined_type_xml_properties(
             Ok(Event::CData(text)) => {
                 append_metadata_type_xml_text(
                     "DefinedType",
+                    true,
                     &path,
                     text.xml_content()?.as_ref(),
                     &mut types,
@@ -5758,6 +5845,7 @@ fn parse_defined_type_xml_properties(
                 };
                 append_metadata_type_xml_text(
                     "DefinedType",
+                    true,
                     &path,
                     &value,
                     &mut types,
@@ -6990,66 +7078,11 @@ fn parse_common_command_picture(
 }
 
 fn common_command_standard_picture_code(reference: &str) -> Option<i32> {
-    match reference.trim() {
-        "StdPicture.InputFieldClear" => Some(-2),
-        "StdPicture.MoveUp" => Some(-3),
-        "StdPicture.MoveDown" => Some(-4),
-        "StdPicture.InputFieldOpen" => Some(-7),
-        "StdPicture.MoveRight" => Some(-9),
-        "StdPicture.CheckAll" => Some(-10),
-        "StdPicture.UncheckAll" => Some(-11),
-        _ => None,
-    }
+    ibcmd_1c_vocab::command_code(reference.trim())
 }
 
 fn common_command_standard_picture_uuid(reference: &str) -> Option<&'static str> {
-    match reference.trim() {
-        "StdPicture.Information" => Some(STD_PICTURE_INFORMATION_UUID),
-        "StdPicture.SaveFile" => Some(STD_PICTURE_SAVE_FILE_UUID),
-        "StdPicture.User" => Some(STD_PICTURE_USER_UUID),
-        "StdPicture.LoadReportSettings" => Some(STD_PICTURE_LOAD_REPORT_SETTINGS_UUID),
-        "StdPicture.Change" => Some("97b2cc97-d5c6-45fb-9824-9d6d73db21fe"),
-        "StdPicture.Task" => Some("37cf7cc0-abad-4385-b597-6fd2d8dc085a"),
-        "StdPicture.ChooseValue" => Some("2f130057-bb2a-4e22-bba5-e108fac26940"),
-        "StdPicture.DataHistory" => Some("e8a49985-fef7-45a9-b6bb-ddd2b9028172"),
-        "StdPicture.BusinessProcessObject" => Some("a24cff7f-a1a5-4403-af82-a7b31852cde9"),
-        "StdPicture.CloneObject" => Some("f6532868-30b9-44ab-803c-78f0f0b06b02"),
-        "StdPicture.CloneListItem" => Some("448d6f55-d885-496c-870d-d1bd78374745"),
-        "StdPicture.EventLog" => Some("723765ab-0b92-4745-a621-1ba0f77c92c9"),
-        "StdPicture.EventLogByUser" => Some("4fddea39-5129-4b4c-83fe-4e443cd61940"),
-        "StdPicture.Find" => Some("ffab30f1-da11-44b5-b34c-24da22badcf4"),
-        "StdPicture.CreateInitialImage" => Some("4d2570b5-205f-413c-b4cc-b2097f61684f"),
-        "StdPicture.GenerateReport" => Some("0ce78048-0196-4f80-a781-9829cdb7f43e"),
-        "StdPicture.MarkToDelete" => Some("18492a87-2fe4-44af-b218-304897fed020"),
-        "StdPicture.Post" => Some("20ebc47b-f4d9-439c-acd3-fdc624fbac2a"),
-        "StdPicture.Reread" => Some("8f29e0e2-d5e6-41e8-a34d-9a0288156322"),
-        "StdPicture.Report" => Some("db817ee1-fd28-4e7f-bb4a-53686b2b153c"),
-        "StdPicture.ScheduledJob" => Some("1970a480-9b38-405e-9d9e-8209f3fad5f1"),
-        "StdPicture.SetDateInterval" => Some("58174855-39be-462e-8723-cb2d95182146"),
-        "StdPicture.SetTime" => Some("55ef0776-5ee4-4daf-9a9b-70d63643ab8d"),
-        "StdPicture.Refresh" => Some("fc4f29e0-d168-4fe0-8e64-e982fabf2595"),
-        "StdPicture.SortListAsc" => Some("91022b99-b610-48ad-954e-a297848081ce"),
-        "StdPicture.SortListDesc" => Some("1fa32fdb-a180-418f-a6eb-db7516b7a30b"),
-        "StdPicture.UndoPosting" => Some("8ca4ea33-603d-4992-8a41-c7924b5bd40b"),
-        "StdPicture.Write" => Some("894cf65b-4109-4533-a1d7-c87b1fcc80a3"),
-        "StdPicture.WriteAndClose" => Some("e6fc55a0-3d58-4b15-bdd3-717453929598"),
-        "StdPicture.Delete" => Some("08a45a70-c221-4339-b3b1-9f11cb22147d"),
-        other => std_picture_value_uuid(other),
-    }
-}
-
-/// The uuid a `StdPicture.<Name>` is stored under when the form writer's
-/// measured table (`STD_PICTURE_VALUES`) spells it `{0,<uuid>}` -- the same
-/// uuids the exporter names back.
-fn std_picture_value_uuid(reference: &str) -> Option<&'static str> {
-    let name = reference.trim().strip_prefix("StdPicture.")?;
-    let value = STD_PICTURE_VALUES
-        .iter()
-        .find_map(|(candidate, value)| (*candidate == name).then_some(*value))?;
-    value
-        .strip_prefix("{0,")
-        .and_then(|rest| rest.strip_suffix('}'))
-        .filter(|uuid| is_uuid_like_ascii(uuid.as_bytes()))
+    ibcmd_1c_vocab::standard_picture_uuid(reference.trim())
 }
 
 fn parse_command_group_picture(
@@ -7079,7 +7112,7 @@ fn parse_command_group_picture(
             pixel,
         });
     }
-    if let Some(uuid) = std_picture_value_uuid(&reference) {
+    if let Some(uuid) = ibcmd_1c_vocab::standard_picture_uuid(&reference) {
         let load_transparent = parse_required_metadata_bool(
             "CommandGroup",
             "Picture/LoadTransparent",
@@ -7445,6 +7478,7 @@ fn append_constant_xml_text(
 ) {
     append_metadata_type_xml_text(
         "Constant",
+        false,
         path,
         value,
         types,
@@ -7474,6 +7508,7 @@ fn append_constant_xml_text(
 )]
 fn append_metadata_type_xml_text(
     kind: &str,
+    accept_raw_type_ids: bool,
     path: &[String],
     value: &str,
     types: &mut Vec<String>,
@@ -7500,6 +7535,8 @@ fn append_metadata_type_xml_text(
     }
     if path_ends_with(path, &[kind, "Properties", "Type", "Type"]) {
         types.push(value.to_string());
+    } else if accept_raw_type_ids && path_ends_with(path, &[kind, "Properties", "Type", "TypeId"]) {
+        types.push(format!("{RAW_TYPE_ID_PREFIX}{}", value.trim()));
     } else if path_ends_with(
         path,
         &[kind, "Properties", "Type", "StringQualifiers", "Length"],
@@ -9267,6 +9304,29 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
     }
 
     #[test]
+    fn defined_type_retains_an_external_type_id_in_source_order() {
+        let xml = r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core">
+  <DefinedType uuid="aaaaaaaa-1111-4000-8000-000000000001">
+    <Properties>
+      <Name>StoredValue</Name>
+      <Type>
+        <v8:Type>xs:boolean</v8:Type>
+        <v8:TypeId>bbbbbbbb-2222-4000-8000-000000000002</v8:TypeId>
+        <v8:Type>xs:dateTime</v8:Type>
+      </Type>
+    </Properties>
+  </DefinedType>
+</MetaDataObject>"#;
+        let props = super::parse_defined_type_xml_properties(xml.as_bytes(), None).unwrap();
+        assert_eq!(
+            super::format_metadata_type_pattern(&props.value_types),
+            r##"{"Pattern",{"B"},{"#",bbbbbbbb-2222-4000-8000-000000000002},{"D"}}"##
+        );
+        let invalid = xml.replace("bbbbbbbb-2222-4000-8000-000000000002", "unknown");
+        assert!(super::parse_defined_type_xml_properties(invalid.as_bytes(), None).is_err());
+    }
+
+    #[test]
     fn patches_common_command_metadata_fields() {
         let mut active = b"\xEF\xBB\xBF".to_vec();
         active.extend_from_slice(
@@ -9651,6 +9711,26 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
                 text.contains(&format!("{{{{{code}}},1,{{7,2,0,{{{code}}},1,100}}}}")),
                 "{text}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_platform_border_as_style_colour_or_font() -> anyhow::Result<()> {
+        let base = super::deflate_raw(b"{2,0,{0}}")?;
+        for item in [
+            r#"<Item name="FormTextColor"><Color>style:ControlBorder</Color></Item>"#,
+            r#"<Item name="NormalTextFont"><Font kind="StyleItem" ref="style:ControlBorder"/></Item>"#,
+        ] {
+            let xml = format!("<Style>{item}</Style>");
+            for base in [&[][..], base.as_slice()] {
+                let result =
+                    super::pack_style_body_blob_from_xml_with_base(base, xml.as_bytes(), None);
+                assert!(
+                    result.is_err(),
+                    "accepted incompatible Style reference: {item}"
+                );
+            }
         }
         Ok(())
     }
@@ -16773,7 +16853,9 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
 
         let packed = super::pack_simple_metadata_blob_from_xml(&base_blob, xml).unwrap();
         let inflated = String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap();
-        assert!(inflated.contains(super::STD_PICTURE_USER_UUID));
+        assert!(
+            inflated.contains(ibcmd_1c_vocab::standard_picture_uuid("StdPicture.User").unwrap())
+        );
         assert!(
             inflated.contains("{4,1,{0,6ff3ddbd-56e3-4ddf-a5bf-048c1e2dfb2f},\"\",-1,-1,0,0,\"\"}")
         );
@@ -16829,7 +16911,9 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
 
         let packed = super::pack_simple_metadata_blob_from_xml(&base_blob, xml).unwrap();
         let inflated = String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap();
-        assert!(inflated.contains(super::STD_PICTURE_LOAD_REPORT_SETTINGS_UUID));
+        assert!(inflated.contains(
+            ibcmd_1c_vocab::standard_picture_uuid("StdPicture.LoadReportSettings").unwrap()
+        ));
         assert!(
             inflated.contains("{4,1,{0,283ecabd-aaed-41d1-ad46-6cca91c29120},\"\",-1,-1,1,0,\"\"}")
         );

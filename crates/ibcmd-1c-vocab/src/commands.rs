@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use ibcmd_1c_text::{parse_1c_bool_flag, split_1c_braced_fields};
 
-use crate::standard_picture_name;
+use crate::{picture_name, standard_picture_name};
 
 /// Names the platform writes for the shortcut bitmask's CTRL and ALT bits.
 ///
@@ -258,6 +258,17 @@ pub fn parse_common_command_picture_value(
         }
         if ref_fields.first()?.trim() == "-200" {
             return Some((Some("StdPicture.Clear".to_string()), load_transparent));
+        }
+        // The chain above spells the codes the reference trees named. The
+        // measured table carries the rest (`-12`, `-700`, `-1400`) and stays
+        // the one source the packing side writes from, so a code it knows is
+        // read from it rather than repeated here.
+        if let Some(name) = ref_fields
+            .first()
+            .and_then(|field| field.trim().parse::<i64>().ok())
+            .and_then(picture_name)
+        {
+            return Some((Some(format!("StdPicture.{name}")), load_transparent));
         }
         if ref_fields.first()?.trim() == "0" {
             // Same bare-index reference the register table admits; reading past

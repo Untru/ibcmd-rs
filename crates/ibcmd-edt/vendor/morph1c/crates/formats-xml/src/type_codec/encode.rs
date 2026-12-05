@@ -175,6 +175,7 @@ fn verify_qualifier_matches(id: &str, q: &TypeQualifier) -> Result<(), String> {
         ("String", TypeQualifier::String { .. })
             | ("Number", TypeQualifier::Number { .. })
             | ("Date", TypeQualifier::Date { .. })
+            | ("BinaryData", TypeQualifier::Binary { .. })
     );
     if ok {
         Ok(())
@@ -230,11 +231,16 @@ fn encode_qualifier_edt(q: &TypeQualifier) -> Result<OutElement, String> {
             }
             Ok(block_or_self_closing("", "dateQualifiers", leaves))
         }
-        TypeQualifier::Binary { .. } => Err(
-            "Type: BinaryDataQualifiers EDT encoding is UNKNOWN (not exercised by SSL — §6 \
-             UNKNOWNS); refusing to guess (§1.0)"
-                .into(),
-        ),
+        TypeQualifier::Binary { length, fixed } => {
+            let mut leaves = Vec::new();
+            if *length != 0 {
+                leaves.push(OutElement::leaf("", "length", length.to_string()));
+            }
+            if *fixed {
+                leaves.push(OutElement::leaf("", "fixed", "true"));
+            }
+            Ok(block_or_self_closing("", "binaryQualifiers", leaves))
+        }
     }
 }
 
@@ -275,11 +281,16 @@ fn encode_qualifier_designer(q: &TypeQualifier) -> Result<OutElement, String> {
             ));
             Ok(b)
         }
-        TypeQualifier::Binary { .. } => Err(
-            "Type: BinaryDataQualifiers Designer encoding is UNKNOWN (not exercised by SSL — §6 \
-             UNKNOWNS); refusing to guess (§1.0)"
-                .into(),
-        ),
+        TypeQualifier::Binary { length, fixed } => {
+            let mut b = OutElement::branch("v8", "BinaryDataQualifiers");
+            b.push(OutElement::leaf("v8", "Length", length.to_string()));
+            b.push(OutElement::leaf(
+                "v8",
+                "AllowedLength",
+                if *fixed { "Fixed" } else { "Variable" },
+            ));
+            Ok(b)
+        }
     }
 }
 

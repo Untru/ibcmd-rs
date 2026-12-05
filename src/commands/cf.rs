@@ -436,11 +436,12 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             report: Box::new(CfCommandReport::Load(report)),
         });
     }
-    match crate::load::load_onto_base(
+    match crate::load::load_onto_base_with_main_source(
         &args.source_dir,
         &args.base,
         &args.output,
         args.source_version,
+        args.base_source.as_deref(),
     ) {
         Ok(loaded) => {
             report.ok = true;
@@ -677,6 +678,15 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         crate::compiler::artifact::discover_source_package(&args.source_dir).map_err(|source| {
             bootstrap_failure(&args, "bootstrap_package_invalid", format!("{source:#}"))
         })?;
+    if args.base_source.is_some()
+        && package.intent != crate::compiler::artifact::PackageIntent::Extension
+    {
+        return Err(bootstrap_failure(
+            &args,
+            "bootstrap_package_invalid",
+            "--base-source requires an extension source package".to_owned(),
+        ));
+    }
     if args.base_free
         && matches!(
             package.intent,
@@ -916,10 +926,21 @@ fn bootstrap_extension(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
-    let compilation = crate::extension::build::patch(&args.source_dir, args.source_version)
-        .map_err(|source| {
-            bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
-        })?;
+    let compilation = if let Some(base_source) = &args.base_source {
+        crate::extension::base_context::require_separate_destination(base_source, &args.output)
+            .and_then(|()| {
+                crate::extension::build::patch_with_base(
+                    &args.source_dir,
+                    args.source_version,
+                    Some(base_source),
+                )
+            })
+    } else {
+        crate::extension::build::patch(&args.source_dir, args.source_version)
+    }
+    .map_err(|source| {
+        bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
+    })?;
     let storage_entries = compilation.patch.len();
     let limits = limits_for_len(compilation.retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
@@ -1331,6 +1352,25 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     };
     // An external data processor/report (.epf/.erf) is the same container
     // family; the adapter answers `None` for configurations and extensions.
+    if args.base_source.is_some() && !crate::extension::is_extension(&archive) {
+        return Err(export_failure(
+            &args,
+            profile.clone(),
+            "export_failed",
+            "--base-source requires an extension (.cfe)".to_owned(),
+        ));
+    }
+    if let Some(base_source) = &args.base_source {
+        crate::extension::base_context::require_separate_destination(base_source, &target)
+            .map_err(|source| {
+                export_failure(
+                    &args,
+                    profile.clone(),
+                    "export_failed",
+                    format!("{source:#}"),
+                )
+            })?;
+    }
     let external = crate::external::export::export_if_external(
         &archive,
         &target,
@@ -1347,11 +1387,12 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     })?;
     let export = match external {
         Some(report) => report,
-        None => crate::extension::export_packed_cf_archive_to_source(
+        None => crate::extension::export_packed_cf_archive_with_base(
             archive,
             &target,
             overwrite,
             args.source_version,
+            args.base_source.as_deref(),
         )
         .map_err(|source| {
             export_failure(
@@ -2682,6 +2723,7 @@ mod tests {
             output: output.clone(),
             platform: None,
             source_version: crate::legacy_version::InfobaseConfigSourceVersion::V2_20,
+            base_source: None,
             target_profile: "platform-8.3.27.1989".to_owned(),
             profile_dir: None,
             revision: CfRevision::Format16,

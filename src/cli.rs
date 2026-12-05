@@ -25,6 +25,8 @@ pub struct Cli {
 pub enum Commands {
     /// Convert complete configurations offline through explicit format and profile adapters.
     Convert(ConvertArgs),
+    /// Preview, apply or build offline configuration translations.
+    Translate(crate::commands::translate::TranslateArgs),
     /// Inspect, verify, export, or overlay CF without an installed 1C platform.
     Cf(CfArgs),
     /// Drop-in `ibcmd infobase`: `config export`, `config import`,
@@ -40,6 +42,8 @@ pub enum Commands {
     /// stdout in Content-Length frames, as a language server; one process per
     /// editor window. Not the platform's `ibcmd server`.
     Serve(ServeArgs),
+    /// Persistent operator-bound configuration session over local stdio.
+    Agent(crate::server::AgentArgs),
     /// Compile one confirmed SQL editor import received on stdin.
     #[command(hide = true)]
     EditorSqlStageWorker,
@@ -536,6 +540,10 @@ pub struct CfExportArgs {
     /// Target source XML dialect.
     #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
     pub source_version: InfobaseConfigSourceVersion,
+    /// Read-only native XML dump of the main configuration an extension
+    /// extends. Resolves references not present in the CFE itself.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["index", "update"])]
+    pub base_source: Option<PathBuf>,
     /// Replace files under the output directory.
     #[arg(long, alias = "force")]
     pub overwrite: bool,
@@ -623,6 +631,10 @@ pub struct CfLoadArgs {
     /// The .cf/.cfe/.epf/.erf the tree was exported from.
     #[arg(long)]
     pub base: PathBuf,
+    /// Read-only native XML dump of the main configuration an extension
+    /// extends. Used on both exports and while compiling edited descriptors.
+    #[arg(long, value_name = "DIR")]
+    pub base_source: Option<PathBuf>,
     /// Platform the tree's XML is for: a release (8.3.27, 8.5.1) or an exact
     /// build; 8.3.x reads XML 2.20, 8.5.x 2.21.
     #[arg(
@@ -657,6 +669,10 @@ pub struct CfBootstrapArgs {
     /// platform); independent from the container revision.
     #[arg(long, value_enum, default_value_t = InfobaseConfigSourceVersion::V2_20, hide = true)]
     pub source_version: InfobaseConfigSourceVersion,
+    /// Read-only native XML dump of the main configuration an extension
+    /// extends. Gives names and TypeIds without adding base objects to CFE.
+    #[arg(long, value_name = "DIR")]
+    pub base_source: Option<PathBuf>,
     /// Exact target platform profile selecting native family layouts. When
     /// omitted, CFE uses the source dialect's platform; --platform selects
     /// the base-free CF target, otherwise CF defaults to 8.3.27.1989.
@@ -771,6 +787,8 @@ pub struct InfobaseConfigExportArgs {
     /// sqlcmd.exe (and bcp.exe beside it) to run instead of the built-in SQL
     /// Server client, as ibcmd-rs 0.2 did (`--sqlcmd`).
     pub sqlcmd: Option<PathBuf>,
+    /// Trust the SQL Server TLS certificate without CA validation (`--trust-server-certificate`).
+    pub trust_server_certificate: bool,
     /// Clear a non-empty output directory first (the research round trip).
     /// The drop-in export refuses one, as the platform's own export does.
     /// Export this configuration extension instead of the configuration
@@ -833,6 +851,8 @@ pub struct InfobaseConfigImportArgs {
     /// sqlcmd.exe (and bcp.exe beside it) to run instead of the built-in SQL
     /// Server client, as ibcmd-rs 0.2 did (`--sqlcmd`).
     pub sqlcmd: Option<PathBuf>,
+    /// Trust the SQL Server TLS certificate without CA validation (`--trust-server-certificate`).
+    pub trust_server_certificate: bool,
     /// Replace existing ConfigSave rows before staging import rows (an
     /// import always does, as the platform's own does).
     pub replace_config_save: bool,
@@ -855,7 +875,11 @@ pub struct InfobaseConfigImportArgs {
     pub stage_mode: InfobaseImportStageMode,
     /// Check the state the stage would leave against the tree first.
     pub verify: InfobaseImportVerify,
-    /// Root directory with hierarchical XML sources.
+    /// When set, `source_dir` is an EDT project converted in an ephemeral
+    /// private XML stage using this explicit EDT profile before touching the
+    /// target infobase (`--source-format edt --source-profile <profile>`).
+    pub edt_source_profile: Option<String>,
+    /// Root directory with hierarchical XML or EDT sources.
     pub source_dir: PathBuf,
 }
 
@@ -882,6 +906,8 @@ pub struct InfobaseConfigSaveArgs {
     /// sqlcmd.exe (and bcp.exe beside it) to run instead of the built-in SQL
     /// Server client (`--sqlcmd`).
     pub sqlcmd: Option<PathBuf>,
+    /// Trust the SQL Server TLS certificate without CA validation (`--trust-server-certificate`).
+    pub trust_server_certificate: bool,
     /// `--db`: the database configuration (Config) instead of the main one.
     pub database_configuration: bool,
     /// Replace an existing file.
@@ -905,6 +931,7 @@ pub struct InfobaseConfigLoadArgs {
     pub db_pwd_env: String,
     /// `--sqlcmd`: sqlcmd.exe in place of the built-in SQL Server client.
     pub sqlcmd: Option<PathBuf>,
+    pub trust_server_certificate: bool,
     /// The `.cf` to stage.
     pub input: PathBuf,
 }
@@ -2951,6 +2978,9 @@ pub struct MssqlStageSourceObjectsArgs {
     /// Environment variable containing the SQL password.
     #[arg(long, default_value = "IBCMD_DB_PSW")]
     pub sql_pwd_env: String,
+    /// Trust the SQL Server certificate without validating its chain.
+    #[arg(long)]
+    pub trust_server_certificate: bool,
     /// Target database name.
     #[arg(long)]
     pub database: String,

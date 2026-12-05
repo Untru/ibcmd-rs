@@ -422,6 +422,7 @@ mod tests {
                 _ => assert_eq!(
                     platform_constants,
                     [
+                        ("platform.dcs.empty_picture", "stored"),
                         (
                             "platform.feature.palette-colors",
                             "2dd2d9e1-40c8-430b-a433-a81ec6856ab0"

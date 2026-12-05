@@ -32,6 +32,10 @@ pub struct MssqlSaveConfigArgs {
     /// Environment variable containing the SQL Server password.
     #[arg(long, default_value = "IBCMD_DB_PSW")]
     pub sql_pwd_env: String,
+    /// Trust the SQL Server TLS certificate without CA validation (for local/dev
+    /// self-signed certificates).
+    #[arg(long)]
+    pub trust_server_certificate: bool,
     /// SQL Server database name (not needed with --rows-dir).
     #[arg(long, default_value = "")]
     pub database: String,
@@ -77,6 +81,10 @@ pub struct MssqlDumpConfigArgs {
     /// Environment variable containing the SQL Server password.
     #[arg(long, default_value = "IBCMD_DB_PSW")]
     pub sql_pwd_env: String,
+    /// Trust the SQL Server TLS certificate without CA validation (for local/dev
+    /// self-signed certificates).
+    #[arg(long)]
+    pub trust_server_certificate: bool,
     /// SQL Server database name (not needed with --rows-dir).
     #[arg(long, default_value = "")]
     pub database: String,

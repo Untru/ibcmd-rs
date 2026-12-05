@@ -23,6 +23,7 @@ pub mod external_data_source_children;
 pub mod external_named;
 pub mod form_source_defaults;
 pub mod interface;
+pub mod role_rights;
 pub mod spreadsheet_value_list;
 
 use std::borrow::Cow;
@@ -37,6 +38,80 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+/// Native UUID-valued source text accepts the parser's standard spellings.
+pub fn source_uuid_is_nil(value: &str) -> bool {
+    Uuid::parse_str(value.trim()).is_ok_and(|uuid| uuid.is_nil())
+}
+
+/// Settings pictures in a 2.21 DCS template use one companion file per
+/// observed PNG. Multiple references to the same picture share that file.
+pub const DCS_PICTURE_PNG_FILE: &str = "value.png";
+pub const DCS_INLINE_PICTURE_NS: &str = "http://v8.1c.ru/8.1/data/ui";
+pub const DCS_PICTURE_PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+pub const DCS_NONTRANSPARENT_ATTRIBUTE: &str = " t=\"false\"";
+
+pub fn dcs_readable_picture_xml(
+    tag: &str,
+    prefix: &str,
+    namespace: &str,
+    reference: &str,
+    transparent: bool,
+) -> String {
+    format!(
+        "<{tag} xmlns:{prefix}=\"{namespace}\" xsi:type=\"{prefix}:Picture\">\r\n\
+         \t<{prefix}:Ref>{reference}</{prefix}:Ref>\r\n\
+         \t<{prefix}:LoadTransparent>{transparent}</{prefix}:LoadTransparent>\r\n\
+         </{tag}>\r\n"
+    )
+}
+
+pub fn dcs_readable_picture_members<'a>(
+    prefix: &str,
+    reference: &'a str,
+    transparency: &str,
+) -> Option<(&'a str, bool)> {
+    let reference = reference
+        .strip_prefix(&format!("<{prefix}:Ref>"))?
+        .strip_suffix(&format!("</{prefix}:Ref>"))?;
+    let transparent = transparency
+        .strip_prefix(&format!("<{prefix}:LoadTransparent>"))?
+        .strip_suffix(&format!("</{prefix}:LoadTransparent>"))?
+        .parse()
+        .ok()?;
+    Some((reference, transparent))
+}
+
+pub fn dcs_picture_ends_line(closing_tag_and_tail: &str, tag: &str) -> bool {
+    closing_tag_and_tail
+        .strip_prefix(&format!("</{tag}>"))
+        .is_some_and(|trailing| trailing.trim().is_empty())
+}
+
+pub fn dcs_inline_picture_xml(tag: &str, base64: &str) -> String {
+    format!("<{tag} xsi:type=\"v8ui:Picture\">{base64}</{tag}>\r\n")
+}
+
+pub fn dcs_nontransparent_picture_xml(tag: &str, reference: &str) -> String {
+    format!("<{tag} xsi:type=\"v8ui:Picture\" t=\"false\" ref=\"{reference}\"/>\r\n")
+}
+
+pub fn dcs_absolute_picture_xml(tag: &str, prefix: &str, namespace: &str) -> String {
+    let [absolute, transparent] = dcs_absolute_picture_members(prefix);
+    format!(
+        "<{tag} xmlns:{prefix}=\"{namespace}\" xsi:type=\"{prefix}:Picture\">\r\n\
+         \t{absolute}\r\n\
+         \t{transparent}\r\n\
+         </{tag}>\r\n"
+    )
+}
+
+pub fn dcs_absolute_picture_members(prefix: &str) -> [String; 2] {
+    [
+        format!("<{prefix}:Abs>{DCS_PICTURE_PNG_FILE}</{prefix}:Abs>"),
+        format!("<{prefix}:LoadTransparent>true</{prefix}:LoadTransparent>"),
+    ]
+}
+
 /// Empty action panels generated in the appended field and table tails by 8.5.
 #[derive(Clone, Copy)]
 pub struct FormGeneratedActionPanel {
@@ -45,6 +120,11 @@ pub struct FormGeneratedActionPanel {
     owner_name_slot: usize,
     kind: u8,
     suffix: &'static str,
+}
+
+/// Native catalog lists publish both names of an unresolved column.
+pub fn collapse_form_standard_attribute_list_twins(owner_kind: &str) -> bool {
+    owner_kind != "Catalog"
 }
 
 const FORM_GENERATED_ACTION_PANELS: [FormGeneratedActionPanel; 3] = [
@@ -78,7 +158,7 @@ impl FormGeneratedActionPanel {
     pub fn slots(
         owner_revision: &str,
         owner_len: usize,
-        has_field_prefix: bool,
+        has_common_prefix: bool,
     ) -> impl Iterator<Item = (usize, usize, Self)> + '_ {
         FORM_GENERATED_ACTION_PANELS
             .into_iter()
@@ -87,8 +167,7 @@ impl FormGeneratedActionPanel {
                     return None;
                 }
                 let slot = owner_len.checked_sub(panel.tail_offset)?;
-                let name =
-                    panel.owner_name_slot + usize::from(has_field_prefix && owner_revision == "48");
+                let name = panel.owner_name_slot + usize::from(has_common_prefix);
                 Some((slot, name, panel))
             })
     }
@@ -2039,6 +2118,10 @@ where
             let data_path = match link.reference {
                 FormChoiceParameterLinkReference::FormAttribute {
                     attribute_id,
+                    terminal: FormChoiceParameterLinkTerminal::Absent,
+                } if attribute_id == "0" => attribute_id,
+                FormChoiceParameterLinkReference::FormAttribute {
+                    attribute_id,
                     terminal,
                 } => {
                     let attribute_name = resolve_attribute(&attribute_id).ok_or(
@@ -2119,9 +2202,13 @@ where
             else {
                 unreachable!("table links are rejected by the terminal resolver")
             };
-            let data_path = resolve(&attribute_id, &terminal).ok_or_else(|| {
-                FormChoiceParameterLinksParseError::UnresolvedAttribute(attribute_id.clone())
-            })?;
+            let data_path = if attribute_id == "0" {
+                attribute_id
+            } else {
+                resolve(&attribute_id, &terminal).ok_or(
+                    FormChoiceParameterLinksParseError::UnresolvedAttribute(attribute_id),
+                )?
+            };
             Ok(FormChoiceParameterLink::new(
                 link.name,
                 data_path,
@@ -2210,6 +2297,12 @@ where
     primary
         .into_iter()
         .map(|link| {
+            if matches!(&link.reference,
+                FormChoiceParameterLinkReference::FormAttribute { attribute_id, terminal: FormChoiceParameterLinkTerminal::Absent }
+                if attribute_id == "0")
+            {
+                return Ok(FormChoiceParameterLink::new(link.name, "0".into(), link.value_change));
+            }
             let unresolved = match &link.reference {
                 FormChoiceParameterLinkReference::FormAttribute { attribute_id, .. } => {
                     attribute_id.clone()
@@ -2269,7 +2362,13 @@ fn parse_raw_form_choice_parameter_links(
         cursor += 1;
         let reference = match (mode, owner.as_slice()) {
             ("1", [attribute_id]) => FormChoiceParameterLinkReference::FormAttribute {
-                attribute_id: canonical_positive_id(attribute_id)?,
+                // A single zero path is exported as <DataPath>0</DataPath>.
+                // Owners of two-segment paths still require a positive id.
+                attribute_id: if attribute_id.trim() == "0" {
+                    "0".into()
+                } else {
+                    canonical_positive_id(attribute_id)?
+                },
                 terminal: FormChoiceParameterLinkTerminal::Absent,
             },
             ("2", [attribute_id]) => {
@@ -3845,6 +3944,48 @@ mod form_choice_parameters_tests {
                 "99".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn form_choice_parameter_links_keep_the_stored_zero_path() {
+        let primary = r#"{5006,1,"Filter.Example",1,{0},1}"#;
+        let mirror = r#"{5007,1,"Filter.Example",1,{0},1,"",""}"#;
+        let links =
+            parse_form_choice_parameter_links_with_reference_resolver(primary, mirror, |_| None)
+                .unwrap();
+        assert_eq!(links[0].data_path(), "0");
+        assert_eq!(
+            links[0].value_change(),
+            FormChoiceParameterLinkValueChange::DontChange
+        );
+        assert_eq!(
+            parse_form_choice_parameter_links(primary, mirror, |_| None).unwrap(),
+            links
+        );
+        assert_eq!(
+            parse_form_choice_parameter_links_with_terminal_resolver(primary, mirror, |_, _| None)
+                .unwrap(),
+            links
+        );
+        assert_eq!(
+            parse_form_choice_parameter_links_with_reference_resolver(
+                primary,
+                &mirror.replace("{0}", "{2}"),
+                |_| None
+            ),
+            Err(FormChoiceParameterLinksParseError::MirrorMismatch),
+        );
+        for invalid in [
+            primary.replace("{0}", "{00}"),
+            primary.replace("1,{0}", "2,{0},{-7}"),
+        ] {
+            assert_eq!(
+                parse_form_choice_parameter_links_with_reference_resolver(&invalid, mirror, |_| {
+                    None
+                }),
+                Err(FormChoiceParameterLinksParseError::PrimaryMalformed),
+            );
+        }
     }
 }
 
@@ -5737,6 +5878,44 @@ pub const CONFIGURATION_PROPERTIES_EVIDENCED_DEFAULT_BLOCK_SOURCE_SHA256: &str =
 /// that must fail closed instead of calling into this policy.
 pub struct ConfigurationPropertiesEvidencedDefaultBlockPolicy;
 
+/// Adopted configuration property identifiers used in extension headers.
+pub const EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY: &str = "5e3c8a23-7453-4785-a338-2c0d78700e74";
+pub const EXTENSION_DEFAULT_STYLE_PROPERTY: &str = "ac8f7099-e6c4-4a11-aa97-26105d03cfbc";
+pub const EXTENSION_EXTENDED_OBJECT_PROPERTY: &str = "9595ddd6-e72c-47ad-a156-672db811628c";
+
+/// The measured extension-header Notify state belongs to adopted attributes.
+pub fn extension_extended_object_notify_supported(kind: &str) -> bool {
+    kind == "Attribute"
+}
+
+/// An exchange plan's standard attributes may also be characteristic sources.
+pub fn characteristic_source_is_exchange_plan(source: &str) -> bool {
+    source.split('.').next() == Some("ExchangePlan")
+}
+
+/// Defaults evidenced for standard attributes in older source dialects.
+pub fn legacy_standard_attribute_property_default(
+    kind: &str,
+    attribute: Option<&str>,
+    property: &str,
+) -> Option<i64> {
+    if property != "TypeReductionMode" {
+        return None;
+    }
+    match (kind, attribute) {
+        ("Enum", Some("Ref" | "Order")) => Some(0),
+        ("Catalog", Some("Owner")) => Some(2),
+        (
+            "Catalog",
+            Some(
+                "PredefinedDataName" | "Predefined" | "Ref" | "DeletionMark" | "IsFolder"
+                | "Parent" | "Description" | "Code",
+            ),
+        ) => Some(0),
+        _ => None,
+    }
+}
+
 impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// `ScriptVariant`, verbatim from the sha-bound evidence.
     ///
@@ -6024,6 +6203,11 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// fixture `search_form` (8.3.27.2214) pins it again.
     pub fn default_search_form_tuple_field(&self) -> usize {
         37
+    }
+
+    /// Tuple field used by the configuration encoder for `<DefaultStyle>`.
+    pub fn default_style_tuple_field(&self) -> usize {
+        9
     }
 
     /// Tuple fields of the 61-field Configuration `<Properties>` tuple that
@@ -18639,6 +18823,49 @@ pub mod metadata_storage_facts {
             })
     }
 
+    /// QName-valued members of a source type description. These tags are
+    /// schema vocabulary, not metadata object-name exceptions.
+    pub fn type_description_name_member(local_name: &str) -> bool {
+        matches!(local_name, "Type" | "TypeSet")
+    }
+
+    /// Canonical lexical prefix used by the storage type vocabulary when an
+    /// XML QName binds its prefix to this namespace. A generated-depth
+    /// spelling is canonicalized to d0p1, with the schema-known local name
+    /// and URI required together.
+    pub fn canonical_type_qname_prefix(namespace: &str, local: &str) -> Option<&'static str> {
+        Some(match namespace {
+            "http://v8.1c.ru/8.1/data/enterprise/current-config" => "cfg",
+            "http://www.w3.org/2001/XMLSchema" => "xs",
+            "http://v8.1c.ru/8.1/data/core" => "v8",
+            "http://v8.1c.ru/8.1/data/ui" => "v8ui",
+            "http://v8.1c.ru/8.1/data/enterprise" => "ent",
+            "http://v8.1c.ru/8.1/data-composition-system/core" => "dcscor",
+            "http://v8.1c.ru/8.1/data-composition-system/settings" => "dcsset",
+            "http://v8.1c.ru/8.2/data/spreadsheet" => "mxl",
+            "http://v8.1c.ru/8.2/data/formatted-document" => "fd",
+            "http://v8.1c.ru/8.3/data/pdf" => "pdfdoc",
+            "http://v8.1c.ru/8.3/data/planner" => "pl",
+            "http://v8.1c.ru/8.3/data/entext" if local == "ConditionalAppearance" => "d0p1",
+            other
+                if data_processor_builtin_type_namespace_uri_ignoring_prefix(&format!(
+                    "d0p1:{local}"
+                )) == Some(other) =>
+            {
+                "d0p1"
+            }
+            _ => return None,
+        })
+    }
+
+    /// Apply the schema's namespace policy to an XML type name. The caller
+    /// supplies the in-scope binding; unknown bindings cannot be guessed.
+    pub fn canonical_type_name_in_namespace(raw: &str, namespace: &str) -> Option<String> {
+        let (_, local) = raw.trim().split_once(':')?;
+        let prefix = canonical_type_qname_prefix(namespace, local)?;
+        Some(format!("{prefix}:{local}"))
+    }
+
     /// Whether a namespace prefix is one the platform generates as
     /// `d<N>p1`, N being the depth of the element that declares it.
     pub fn generated_type_prefix(prefix: &str) -> bool {
@@ -18769,20 +18996,29 @@ pub mod metadata_storage_facts {
         )
     }
 
+    /// Stored control border styles with their XML spellings.
+    pub const CONTROL_BORDER_STYLES: &[(&str, i64)] = &[
+        ("WithoutBorder", 0),
+        ("Single", 1),
+        ("Embossed", 2),
+        ("Indented", 3),
+        ("Underline", 4),
+        ("DoubleUnderline", 5),
+        ("Rounded", 6),
+        ("Overline", 7),
+        ("Double", 200),
+    ];
+
     /// Stored control border style to XML spelling.
     pub fn border_style_xml(value: &str) -> Option<&'static str> {
-        match value.trim() {
-            "0" => Some("WithoutBorder"),
-            "1" => Some("Single"),
-            "2" => Some("Embossed"),
-            "3" => Some("Indented"),
-            "4" => Some("Underline"),
-            "5" => Some("DoubleUnderline"),
-            "6" => Some("Rounded"),
-            "7" => Some("Overline"),
-            "200" => Some("Double"),
-            _ => None,
+        let value = value.trim();
+        let code = value.parse::<i64>().ok()?;
+        if value != code.to_string() {
+            return None;
         }
+        CONTROL_BORDER_STYLES
+            .iter()
+            .find_map(|&(name, candidate)| (candidate == code).then_some(name))
     }
 
     /// Stored font kind that names the automatic GUI font.

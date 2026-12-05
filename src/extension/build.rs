@@ -16,6 +16,8 @@ use ibcmd_core::storage::{
 use std::collections::BTreeMap;
 use std::path::Path;
 
+pub(crate) mod source_equivalence;
+
 pub(crate) struct Compilation {
     pub patch: StoragePatch,
     pub retained: usize,
@@ -25,7 +27,22 @@ pub(crate) struct Compilation {
     pub non_source_files: usize,
 }
 pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
-    let stage = crate::mssql::empty_stage::prepare_empty_stage(root, Some(version.as_str()))?;
+    patch_with_base(root, version, None)
+}
+
+pub(crate) fn patch_with_base(
+    root: &Path,
+    version: InfobaseConfigSourceVersion,
+    base_source: Option<&Path>,
+) -> Result<Compilation> {
+    let base = base_source
+        .map(|root| super::base_context::read(root, version))
+        .transpose()?;
+    let stage = crate::mssql::empty_stage::prepare_empty_stage_with_base(
+        root,
+        Some(version.as_str()),
+        base.as_ref(),
+    )?;
     if !stage.context.extension {
         bail!("CFE compilation requires an extension source package");
     }
@@ -35,8 +52,13 @@ pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result
         .collect::<Vec<_>>();
     if !failures.is_empty() {
         bail!(
-            "{} extension rows cannot be compiled without a base:\n{}",
+            "{} extension rows cannot be compiled {}:\n{}",
             failures.len(),
+            if base.is_some() {
+                "with the supplied main-configuration reference context"
+            } else {
+                "without a base"
+            },
             failures.join("\n")
         );
     }
@@ -65,7 +87,13 @@ pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result
         "configinfo".into(),
         crate::module_blob::deflate_raw(&manifest)?,
     );
-    verify_source(root, &entries, version)?;
+    verify_source(
+        root,
+        &entries,
+        version,
+        base.as_ref(),
+        &stage.context.descriptors.index,
+    )?;
     let retained: usize = entries.values().map(Vec::len).sum();
     let patch = entries
         .into_iter()
@@ -292,6 +320,7 @@ fn collect_headers(
                     let id = state_guid(&e.name, name)?;
                     let code = match state {
                         "Extended" => 3,
+                        "Notify" if e.name == "EventSubscription" && name == "Source" => 4,
                         "MultiState" => {
                             if p.child(name).and_then(|p| p.child("CheckValue")).is_some() {
                                 2
@@ -300,6 +329,11 @@ fn collect_headers(
                             }
                         }
                         "Controlled" | "Checked" => 2,
+                        "Notify"
+                            if e.name == "Attribute" && name == "ExtendedConfigurationObject" =>
+                        {
+                            4
+                        }
                         other => bail!("unsupported extension property state {other}"),
                     };
                     states.insert(id.into(), code);
@@ -394,6 +428,16 @@ fn fill_uncontrolled(e: &mut Element) {
         if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
             let defaults: &[(&str, &str)] = match e.name.as_str() {
                 "CommonModule" => &[("ReturnValuesReuse", "DontUse")],
+                "CommandGroup" => &[("Representation", "Auto")],
+                "CommonAttribute" => &[
+                    ("FullTextSearch", "Use"),
+                    ("DataSeparation", "DontUse"),
+                    ("AutoUse", "DontUse"),
+                    ("UsersSeparation", "DontUse"),
+                    ("AuthenticationSeparation", "DontUse"),
+                    ("SeparatedDataUse", "Independently"),
+                    ("ConfigurationExtensionsSeparation", "DontUse"),
+                ],
                 "CommonCommand" | "Command" => &[
                     ("Group", "0:00000000-0000-0000-0000-000000000000"),
                     ("Representation", "Auto"),
@@ -412,6 +456,35 @@ fn fill_uncontrolled(e: &mut Element) {
                         ..Default::default()
                     });
                 }
+            }
+            if e.name == "StyleItem" && p.child("Type").is_none() && p.child("Value").is_none() {
+                // An unmodified adopted style item stores the platform's black
+                // colour placeholder; these fields remain uncontrolled.
+                p.children.push(Element {
+                    name: "Type".into(),
+                    text: "Color".into(),
+                    ..Default::default()
+                });
+            }
+            if matches!(
+                e.name.as_str(),
+                "ExchangePlan" | "ChartOfCharacteristicTypes"
+            ) && p.child("InputByString").is_none()
+                && let Some(name) = p.child_text("Name")
+            {
+                let input_fields = ["Description", "Code"]
+                    .into_iter()
+                    .map(|field| Element {
+                        name: "Field".into(),
+                        text: format!("{}.{name}.StandardAttribute.{field}", e.name),
+                        ..Default::default()
+                    })
+                    .collect();
+                p.children.push(Element {
+                    name: "InputByString".into(),
+                    children: input_fields,
+                    ..Default::default()
+                });
             }
             if e.name == "StyleItem" && p.child("Value").is_none() {
                 let value = match p.child_text("Type") {
@@ -477,13 +550,15 @@ fn verify_source(
     root: &Path,
     entries: &BTreeMap<String, Vec<u8>>,
     version: InfobaseConfigSourceVersion,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    source_index: &crate::metadata_model::index::ConfigIndex,
 ) -> Result<()> {
     let out = ExportScratch(std::env::temp_dir().join(format!(
         "ibcmd-cfe-build-{}-{}",
         std::process::id(),
         uuid::Uuid::new_v4()
     )));
-    let report = super::export_entries_to_source(
+    let report = super::export_entries_with_base_to_source(
         "storage:cfe-bootstrap",
         entries
             .iter()
@@ -492,6 +567,7 @@ fn verify_source(
         &out.0,
         false,
         version,
+        base,
     )?;
     if report.storage.failed != 0 || report.storage.opaque != 0 {
         let errors = report
@@ -527,7 +603,15 @@ fn verify_source(
         .collect::<std::collections::BTreeSet<_>>();
     let differences = names
         .into_iter()
-        .filter(|n| expected.get(*n) != actual.get(*n))
+        .filter(|n| match (expected.get(*n), actual.get(*n)) {
+            (Some(expected), Some(actual)) if expected == actual => false,
+            (Some(expected), Some(actual)) if n.ends_with(".xml") => {
+                !source_equivalence::native_normalization(expected, actual, base, |name| {
+                    source_index.generated_types.contains_key(name)
+                })
+            }
+            _ => true,
+        })
         .cloned()
         .collect::<Vec<_>>();
     if !differences.is_empty() {
@@ -543,6 +627,41 @@ fn verify_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_form_and_style_are_controlled_when_present() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.21").unwrap();
+        let xml = "<MetaDataObject><Configuration uuid=\"10000000-0000-4000-8000-000000000001\"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Test</Name><Comment/><DefaultSearchForm/><DefaultStyle/></Properties></Configuration></MetaDataObject>";
+        let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object().unwrap(), &context, &mut headers).unwrap();
+        let header = headers.values().next().unwrap();
+        let encoded = format!("{header:?}");
+        assert!(encoded.contains("5e3c8a23-7453-4785-a338-2c0d78700e74"));
+        assert!(encoded.contains("ac8f7099-e6c4-4a11-aa97-26105d03cfbc"));
+    }
+
+    #[test]
+    fn adopted_style_item_without_type_uses_native_uncontrolled_default() {
+        let xml = "<MetaDataObject><StyleItem uuid=\"10000000-0000-4000-8000-000000000001\"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Style</Name><Comment/></Properties></StyleItem></MetaDataObject>";
+        let document = MetadataXml::parse(xml.as_bytes()).unwrap();
+        let mut element = document.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        assert_eq!(
+            element
+                .path(&["Properties", "Type"])
+                .map(|x| x.text.as_str()),
+            Some("Color")
+        );
+        assert_eq!(
+            element
+                .path(&["Properties", "Value"])
+                .map(|x| x.text.as_str()),
+            Some("#000000")
+        );
+    }
+
     fn source_fixture() -> ExportScratch {
         let root = ExportScratch(
             std::env::temp_dir().join(format!("ibcmd-cfe-builder-test-{}", uuid::Uuid::new_v4())),
@@ -582,6 +701,62 @@ mod tests {
             assert!(!names.contains(forbidden));
         }
     }
+    #[test]
+    fn adopted_metadata_fills_uncontrolled_encoder_values() {
+        let input = r#"<MetaDataObject version="2.20">
+          <CommonAttribute><Properties><ObjectBelonging>Adopted</ObjectBelonging>
+          <FullTextSearch>DontUse</FullTextSearch></Properties></CommonAttribute>
+        </MetaDataObject>"#;
+        let doc = MetadataXml::parse(input.as_bytes()).unwrap();
+        let mut element = doc.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        let properties = element.child("Properties").unwrap();
+        assert_eq!(properties.child_text("FullTextSearch"), Some("DontUse"));
+        assert_eq!(properties.child_text("DataSeparation"), Some("DontUse"));
+        assert_eq!(
+            properties.child_text("SeparatedDataUse"),
+            Some("Independently")
+        );
+        let group = input.replace("CommonAttribute", "CommandGroup");
+        let doc = MetadataXml::parse(group.as_bytes()).unwrap();
+        let mut element = doc.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        assert_eq!(
+            element
+                .child("Properties")
+                .unwrap()
+                .child_text("Representation"),
+            Some("Auto")
+        );
+    }
+
+    #[test]
+    fn adopted_reference_metadata_fills_the_native_search_order() {
+        for kind in ["ExchangePlan", "ChartOfCharacteristicTypes"] {
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind}><Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging><Name>Sample</Name>
+                </Properties></{kind}></MetaDataObject>"#,
+            );
+            let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
+            let mut element = doc.object().unwrap().clone();
+            fill_uncontrolled(&mut element);
+            let fields = element
+                .path(&["Properties", "InputByString"])
+                .unwrap()
+                .children_named("Field")
+                .map(|field| field.text.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                fields,
+                [
+                    format!("{kind}.Sample.StandardAttribute.Description"),
+                    format!("{kind}.Sample.StandardAttribute.Code"),
+                ]
+            );
+        }
+    }
+
     #[test]
     fn unknown_controlled_property_is_refused_instead_of_dropped() {
         let root = source_fixture();

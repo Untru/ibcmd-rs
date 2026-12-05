@@ -4,6 +4,16 @@ Status on 2026-10-23: **blocked, not measured**. This runbook and the synthetic
 artifact-gate tests are preparation, not ERP УХ acceptance. Base: master
 `f9ebb8dd`; no donor PR or stacked implementation is required.
 
+Preparation update (2026-12-01): an authorized local SQL Server2019/native2214
+endpoint and preserved ERP УХ3.3.3.3 input identity are now established. A tiny
+new-infobase control proves the secure existing-login connection, F-drive XEL
+output and process-scoped collector without capturing shared-server traffic.
+See [the measured controller protocol](../../openspec/changes/capture-scoped-native-sql/evidence/tiny-native-control-20261201.md).
+This is **NOT whole #336 acceptance**: neither remaining ERP УХ trace has run.
+Complete per-physical-part evidence still needs its separate control; heavy ERP
+operations await the coordinated corpus/I/O window. The older inventory below
+is historical, not a claim that no usable SQL endpoint exists today.
+
 Existing evidence stays valid: BSP 8.3.27 modules/attribute/new database,
 BSP 8.5 modules, and ERP УХ 8.3.27 modules (native-apply-trace.md §§10–12).
 Do not rerun them to fill the two missing cells. The old reduced scope excluded

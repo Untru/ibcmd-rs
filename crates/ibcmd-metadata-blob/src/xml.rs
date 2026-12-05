@@ -21,6 +21,10 @@ pub struct Element {
     /// default `xmlns`), in document order: a QName value such as a web
     /// service's `d6p1:ExchangeFeatures` resolves its prefix here.
     pub namespaces: Vec<(String, String)>,
+    /// Resolved namespace URI of the text QName in a `Type` or `TypeSet`
+    /// element. This is separate from the lexical declarations: ancestor
+    /// namespace bindings must not be copied into the serialized XML.
+    pub type_name_namespace: Option<String>,
 }
 
 impl Element {
@@ -139,6 +143,7 @@ fn element_from_start(start: &BytesStart<'_>) -> Result<Element> {
         children: Vec::new(),
         text: String::new(),
         namespaces,
+        type_name_namespace: None,
     })
 }
 
@@ -224,7 +229,22 @@ fn parse_element_forest_with(
                 }
             }
             Ok(Event::End(_)) => {
-                let element = stack.pop().ok_or_else(|| anyhow!("unbalanced XML"))?;
+                let mut element = stack.pop().ok_or_else(|| anyhow!("unbalanced XML"))?;
+                if ibcmd_schema::metadata_storage_facts::type_description_name_member(&element.name)
+                    && let Some((prefix, _)) = element.text.trim().split_once(':')
+                {
+                    element.type_name_namespace = element
+                        .namespaces
+                        .iter()
+                        .chain(
+                            stack
+                                .iter()
+                                .rev()
+                                .flat_map(|ancestor| ancestor.namespaces.iter()),
+                        )
+                        .find(|(name, _)| name == prefix)
+                        .map(|(_, uri)| uri.clone());
+                }
                 events(ElementTextEvent::End);
                 match stack.last_mut() {
                     Some(parent) => parent.children.push(element),

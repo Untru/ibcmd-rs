@@ -21,7 +21,9 @@ use ibcmd_core::limits::ResourceLimits;
 use ibcmd_core::storage::{StorageEntry, StorageImage};
 
 use crate::legacy_version::InfobaseConfigSourceVersion;
-use crate::load::compiled::{compile_edit, is_dropped, new_entry, with_payload};
+use crate::load::compiled::{
+    compile_edit_with_base_references, is_dropped, new_entry, with_payload,
+};
 use crate::load::{TreeDiff, keys_by_output, relative_files};
 use crate::mssql_extension_stage::ExtensionStageRow;
 use crate::sql::SqlExec;
@@ -130,12 +132,14 @@ pub(crate) fn compile_tree_edit_for_restructure(
             report.storage.opaque
         );
     }
+    let main = crate::mssql_dump::extension::base_index_provider(sql, database, source_version)();
     compile_tree_edit_from_export(
         input_dir,
         active,
         prefixes,
         &base_export.0,
         keys_by_output(&report),
+        main.as_ref(),
         |image, expected| {
             verify_export(
                 image,
@@ -146,6 +150,7 @@ pub(crate) fn compile_tree_edit_for_restructure(
                     database,
                     source_version,
                 )),
+                main.as_ref(),
             )
         },
     )
@@ -157,6 +162,7 @@ fn compile_tree_edit_from_export(
     prefixes: &[String],
     base_export: &Path,
     mut keys: BTreeMap<String, String>,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
     verify: impl FnOnce(&StorageImage, &Expected<'_>) -> Result<()>,
 ) -> Result<Option<TreeEdit>> {
     let mut diff = diff_trees_normalized(base_export, input_dir)?;
@@ -215,20 +221,26 @@ fn compile_tree_edit_from_export(
     } else {
         None
     };
-    let mut edit = compile_edit(input_dir, base_rows, &compile_diff, &keys)
-        .map_err(|error| {
-            let text = error.to_string();
-            if text.contains("has already run in this process") {
-                anyhow!(
-                    "the staging compiler reads its base rows from a process-wide table, so one \
+    let mut edit = compile_edit_with_base_references(
+        input_dir,
+        base_rows,
+        &compile_diff,
+        &keys,
+        main,
+    )
+    .map_err(|error| {
+        let text = error.to_string();
+        if text.contains("has already run in this process") {
+            anyhow!(
+                "the staging compiler reads its base rows from a process-wide table, so one \
                      process compiles one extension's tree; load each changed extension with its \
                      own --extension"
-                )
-            } else {
-                anyhow!("{text}")
-            }
-        })
-        .context("failed to compile the changed objects")?;
+            )
+        } else {
+            anyhow!("{text}")
+        }
+    })
+    .context("failed to compile the changed objects")?;
     if let Some((key, base, old, new)) = version_row {
         let current = edit.rows.get(&key).unwrap_or(&base);
         let packed = patch_root_version(current, &key, &old, &new)?;
@@ -742,6 +754,7 @@ fn verify_export(
     expected: &Expected<'_>,
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<crate::mssql_dump::extension::BaseIndexProvider>,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<()> {
     let scratch = Scratch::new("proposed");
     crate::mssql_dump::extension::export_extension_image_to_source(
@@ -758,17 +771,36 @@ fn verify_export(
         paths.extend(relative_files(expected.active_export)?);
     }
     let mut differ = Vec::new();
+    let mut source_context = None;
     for path in &paths {
         if path == CONFIG_DUMP_INFO {
             continue;
         }
         let want = expected.root_of(path).join(path);
         let same = match (want.is_file(), back.contains(path)) {
-            (true, true) => same_content(
-                path,
-                &std::fs::read(&want).context("expected file")?,
-                &std::fs::read(scratch.0.join(path)).context("exported file")?,
-            ),
+            (true, true) => {
+                let left = std::fs::read(&want).context("expected file")?;
+                let right = std::fs::read(scratch.0.join(path)).context("exported file")?;
+                if same_content(path, &left, &right) {
+                    true
+                } else if main.is_some() && path.ends_with(".xml") {
+                    if source_context.is_none() {
+                        source_context = Some(crate::metadata_model::DescriptorContext::new(
+                            expected.tree,
+                            source_version.as_str(),
+                        )?);
+                    }
+                    let context = source_context.as_ref().expect("source context initialized");
+                    crate::extension::build::source_equivalence::native_normalization(
+                        &left,
+                        &right,
+                        main,
+                        |name| context.index.generated_types.contains_key(name),
+                    )
+                } else {
+                    false
+                }
+            }
             (false, false) => true,
             _ => false,
         };
@@ -832,6 +864,10 @@ pub(crate) fn structural_refusals(diff: &TreeDiff, root_edit_supported: bool) ->
 
 fn is_tableless_family(family: &str) -> bool {
     TABLELESS_FAMILIES.iter().any(|(dir, _)| *dir == family)
+}
+
+pub(crate) fn is_tableless_root_child(tag: &str) -> bool {
+    TABLELESS_FAMILIES.iter().any(|(_, child)| *child == tag)
 }
 
 fn subsystem_metadata_path(mut parts: &[&str]) -> bool {
@@ -924,7 +960,7 @@ fn root_policy(
         if all_families {
             crate::mssql_dump::root_family_folder(tag).is_some()
         } else {
-            TABLELESS_FAMILIES.iter().any(|(_, child)| *child == tag)
+            is_tableless_root_child(tag)
         }
     })
 }
@@ -1561,8 +1597,9 @@ mod tests {
             &[],
             &base.0,
             keys_by_output(&report),
+            None,
             |image, expected| {
-                verify_export(image, expected, version, None)?;
+                verify_export(image, expected, version, None, None)?;
                 let native_check = Scratch::new("dialog-native-compare");
                 let report = crate::mssql_dump::extension::export_extension_image_to_source(
                     image,

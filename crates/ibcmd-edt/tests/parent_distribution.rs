@@ -73,6 +73,36 @@ fn an_edt_distr_file_reads_as_the_designer_supplier_list_and_writes_back() {
 }
 
 #[test]
+fn recent_edt_implicit_used_is_canonicalized_but_mixed_or_false_is_rejected() {
+    let edt = tempfile::tempdir().unwrap();
+    write(Format::Edt, &seed(), edt.path());
+    let path = root_dir(edt.path()).join("Configuration.distr");
+    let implicit = DISTR.replace(" used=\"true\"", "");
+    std::fs::write(&path, implicit).unwrap();
+    let config = read_config(Format::Edt, edt.path(), &options()).unwrap().0;
+
+    let designer = tempfile::tempdir().unwrap();
+    write(Format::Designer, &config, designer.path());
+    assert_eq!(
+        std::fs::read(designer.path().join("Ext/ParentConfigurations.bin")).unwrap(),
+        BIN.as_bytes()
+    );
+    let again = tempfile::tempdir().unwrap();
+    write(Format::Edt, &config, again.path());
+    assert_eq!(
+        std::fs::read(root_dir(again.path()).join("Configuration.distr")).unwrap(),
+        DISTR.as_bytes()
+    );
+    for invalid in [
+        DISTR.replacen(" used=\"true\"", "", 1),
+        DISTR.replace(" used=\"true\"", " used=\"false\""),
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        assert!(read_config(Format::Edt, edt.path(), &options()).is_err());
+    }
+}
+
+#[test]
 fn a_designer_supplier_list_stays_a_bin_file_in_edt() {
     let designer = tempfile::tempdir().unwrap();
     write(Format::Designer, &seed(), designer.path());
