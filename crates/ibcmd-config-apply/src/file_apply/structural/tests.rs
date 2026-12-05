@@ -862,6 +862,62 @@ fn populated_document_and_exchange_plan_remove_own_reference_attributes() {
     verify_populated_document_and_exchange_plan_fields(true);
 }
 
+#[test]
+fn retained_document_retirement_requires_exact_deleted_census_on_both_profiles() {
+    use crate::restructure::plan::NameAllocation;
+    let targets = &EXTRA_REFERENCE_TARGETS[..1];
+    let identity = uuid::Uuid::from_u128(0x8750_2180).to_string();
+    let attribute = named_reference_attribute("Catalog", "CovTemplate", "RetiredRef", &identity)
+        .replace("<Use>ForItem</Use>", "");
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let policy = match profile {
+            BootstrapProfile::Platform83 => NameAllocation::AppendOnly,
+            BootstrapProfile::Platform85 => NameAllocation::Platform85_1529,
+        };
+        let scratch = fixture();
+        let source = |attributes: &[(&str, &str)]| {
+            rows_with_owner_attributes(&scratch, profile, 12, "", false, targets, attributes)
+        };
+        stage(&scratch, source(&[]));
+        file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        stage(&scratch, source(&[("Document", attribute.as_str())]));
+        file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        let image = scratch.0.join("1Cv8.1CD");
+        let backup_path = ibcmd_filedb::backup_file(&scratch.0);
+        for case in ["missing", "empty", "duplicate"] {
+            if case == "duplicate" {
+                stage_with_deleted(&scratch, source(&[]), &[&identity, &identity]);
+            } else {
+                stage(&scratch, source(&[]));
+                if case == "missing" {
+                    let mut db = FileDb::open(&scratch.0).unwrap();
+                    let mut rows = db.config_rows("CONFIGSAVE").unwrap();
+                    rows.retain(|row| row.file_name != "deleted");
+                    drop(db);
+                    open_for_write(&scratch.0)
+                        .unwrap()
+                        .replace("CONFIGSAVE", &rows)
+                        .unwrap();
+                }
+            }
+            let before = fs::read(&image).unwrap();
+            let backup = fs::read(&backup_path).unwrap();
+            let error = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("own field retirement"),
+                "{profile:?} {case}: {error:#}"
+            );
+            assert_eq!(fs::read(&image).unwrap(), before);
+            assert_eq!(fs::read(&backup_path).unwrap(), backup);
+        }
+        stage_with_deleted(&scratch, source(&[]), &[&identity]);
+        let result = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+            .unwrap_or_else(|error| panic!("{profile:?} complete Document retirement: {error:#}"));
+        assert_eq!(result.restructured_tables, 1);
+    }
+}
+
 fn verify_populated_document_and_exchange_plan_fields(verify_removal: bool) {
     use crate::restructure::plan::NameAllocation;
     let targets = EXTRA_REFERENCE_TARGETS
