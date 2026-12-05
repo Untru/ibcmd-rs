@@ -36,6 +36,13 @@
 - [ ] 7. Inventory and implement remaining native command families and options;
   a recorded unsupported command remains open acceptance work.
   [Current command contracts and exact remaining evidence](evidence/task7-command-contracts-20261205.md).
+- [ ] 7-extension-bundle-export. Implement protected own directory export of
+  all active local extensions, complete/atomic publication on File, PostgreSQL
+  and MSSQL, both exact profiles; empty, corrupt, collisions and nonmutation
+  tests. Exact native bundle format remains separate. [Design](design-extension-bundle.md).
+- [ ] 7-extension-bundle-import. Implement complete preflight and atomic
+  batch import on all three backends and both profiles, repeat and recovery;
+  not independent named commits. [Design](design-extension-bundle.md).
 - [x] 7-extension-export-pg. Implement named full active-image
   PostgreSQL extension export using the shared CAS/source codecs, one
   protected registry/content/base generation and atomic output. Prove both
