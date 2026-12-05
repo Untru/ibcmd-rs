@@ -13,10 +13,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ibcmd_cf::archive::decode_packed_archive_with_policy;
 use ibcmd_core::{
-    artifact::{StorageProfileId, StorageProvenance},
+    artifact::StorageProfileId,
     limits::ResourceLimits,
     source_policy::SourceOperationPolicy,
-    storage::{StorageBuildError, StorageImage, StorageOrigin},
+    storage::{StorageBuildError, StorageImage, StorageOrigin, StorageProvenance},
 };
 use ibcmd_mssql_extensions::{
     cas::{CasGraphError, CasHash, CasManifest, CasStorageRow, resolve_cas_storage_image_with_origin, validate_content_bytes, verify_complete_cas_graph},
