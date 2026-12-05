@@ -28,6 +28,15 @@ impl ExtensionDefinedTypeServiceLayout {
     pub const REGISTER_TAIL: &str = "698908ed-0576-4d61-83c0-0355f34aedea";
 }
 
+/// Catalogue change-registration payloads and table names observed on 8.3.27.2214 (#817).
+pub struct ExtensionCatalogRegistrationLayout;
+
+impl ExtensionCatalogRegistrationLayout {
+    pub const TABLE_KIND: &str = "ReferenceChngR";
+    pub const SERVICE_DATA_INT: i64 = 0;
+    pub const SERVICE_DATA_TYPE: i64 = 1;
+}
+
 /// The scheduled-job service record and the table definition it names.
 pub struct ExtensionScheduledJobsLayout;
 

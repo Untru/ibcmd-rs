@@ -347,7 +347,7 @@ pub(crate) fn require_nonstructural_compiled_source_transition(
         ibcmd_xml::extension_root::compiled_extension_root_edit(
             old.as_bytes(),
             new.as_bytes(),
-            |tag| TABLELESS_FAMILIES.iter().any(|(_, child)| *child == tag),
+            is_tableless_root_child,
         )
     })
 }
@@ -903,6 +903,10 @@ fn is_tableless_family(family: &str) -> bool {
     TABLELESS_FAMILIES.iter().any(|(dir, _)| *dir == family)
 }
 
+pub(crate) fn is_tableless_root_child(tag: &str) -> bool {
+    TABLELESS_FAMILIES.iter().any(|(_, child)| *child == tag)
+}
+
 fn subsystem_metadata_path(mut parts: &[&str]) -> bool {
     loop {
         match parts {
@@ -993,7 +997,7 @@ fn root_policy(
         if all_families {
             crate::mssql_dump::root_family_folder(tag).is_some()
         } else {
-            TABLELESS_FAMILIES.iter().any(|(_, child)| *child == tag)
+            is_tableless_root_child(tag)
         }
     })
 }

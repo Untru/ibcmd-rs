@@ -139,15 +139,34 @@ impl CasManifest {
         packed_root: &[u8],
         check: &mut dyn FnMut() -> Result<(), CasGraphError>,
     ) -> Result<Self, CasGraphError> {
+        Self::decode_for_scope(packed_root, check, CasReadScope::General)
+    }
+
+    /// Decode only a persisted SQL dependency graph. Legacy SQL formats
+    /// remain inadmissible for general graph consumers and publication.
+    #[doc(hidden)]
+    pub fn decode_sql_dependency_for_admission(
+        packed_root: &[u8],
+        check: &mut dyn FnMut() -> Result<(), CasGraphError>,
+    ) -> Result<Self, CasGraphError> {
+        Self::decode_for_scope(packed_root, check, CasReadScope::SqlDependency)
+    }
+
+    fn decode_for_scope(
+        packed_root: &[u8],
+        check: &mut dyn FnMut() -> Result<(), CasGraphError>,
+        scope: CasReadScope,
+    ) -> Result<Self, CasGraphError> {
         let plain =
             inflate_stream(packed_root, None, true, check).map_err(|error| match error {
                 StreamError::Interrupted(error) => error,
                 StreamError::Invalid(reason) => CasGraphError::InvalidRootCompression(reason),
             })?;
-        let decoded = crate::mssql_extension_stage::validate_configinfo_manifest_for_admission(
-            &plain,
-            &mut || check().map_err(|e| e.to_string()),
-        )
+        let mut interrupted = || check().map_err(|e| e.to_string());
+        let decoded = match scope {
+            CasReadScope::SqlDependency => crate::mssql_extension_stage::validate_read_only_sql_configinfo_manifest_for_admission(&plain, &mut interrupted),
+            CasReadScope::General | CasReadScope::File => crate::mssql_extension_stage::validate_configinfo_manifest_for_admission(&plain, &mut interrupted),
+        }
         .map_err(|error| match error {
             crate::mssql_extension_stage::ExtensionStageError::Interrupted(reason) => {
                 CasGraphError::Interrupted(reason)
@@ -237,14 +256,21 @@ pub fn visit_file_cas<'a>(
     check: &mut dyn FnMut() -> Result<(), CasGraphError>,
     mut visit: impl FnMut(CasReadRecord<'_>) -> Result<(), CasGraphError>,
 ) -> Result<(), CasGraphError> {
-    walk_cas(root, lookup, retain, check, true, |record, _| {
-        visit(CasReadRecord {
-            name: record.name,
-            packed: record.packed,
-            plain: record.plain.as_deref(),
-            configuration_root: record.configuration_root,
-        })
-    })
+    walk_cas(
+        root,
+        lookup,
+        retain,
+        check,
+        CasReadScope::File,
+        |record, _| {
+            visit(CasReadRecord {
+                name: record.name,
+                packed: record.packed,
+                plain: record.plain.as_deref(),
+                configuration_root: record.configuration_root,
+            })
+        },
+    )
 }
 
 /// Validate every packed payload of a complete already-selected graph
@@ -256,7 +282,14 @@ pub fn verify_complete_cas_graph<'a>(
     lookup: impl Fn(CasHash) -> Option<&'a [u8]>,
     check: &mut dyn FnMut() -> Result<(), CasGraphError>,
 ) -> Result<(), CasGraphError> {
-    walk_cas(root, lookup, |_| Ok(false), check, false, |_, _| Ok(()))
+    walk_cas(
+        root,
+        lookup,
+        |_| Ok(false),
+        check,
+        CasReadScope::General,
+        |_, _| Ok(()),
+    )
 }
 
 struct OwnedCasRecord<'a> {
@@ -267,12 +300,19 @@ struct OwnedCasRecord<'a> {
     content_hash: CasHash,
 }
 
+#[derive(Clone, Copy)]
+enum CasReadScope {
+    General,
+    File,
+    SqlDependency,
+}
+
 fn walk_cas<'a>(
     root: CasHash,
     lookup: impl Fn(CasHash) -> Option<&'a [u8]>,
     mut retain: impl FnMut(&str) -> Result<bool, CasGraphError>,
     check: &mut dyn FnMut() -> Result<(), CasGraphError>,
-    file_profile: bool,
+    scope: CasReadScope,
     mut visit: impl FnMut(
         OwnedCasRecord<'_>,
         &mut dyn FnMut() -> Result<(), CasGraphError>,
@@ -281,8 +321,8 @@ fn walk_cas<'a>(
     check()?;
     let packed = lookup(root).ok_or(CasGraphError::MissingRoot(root))?;
     validate_content_bytes(root, packed, check)?;
-    let manifest = CasManifest::decode_for_admission(packed, check)?;
-    if file_profile && manifest.identity().storage_format != 80327 {
+    let manifest = CasManifest::decode_for_scope(packed, check, scope)?;
+    if matches!(scope, CasReadScope::File) && manifest.identity().storage_format != 80327 {
         return Err(CasGraphError::InvalidManifest(format!(
             "file extension storage format {} is not the measured 80327 profile",
             manifest.identity().storage_format
@@ -365,7 +405,7 @@ pub fn resolve_file_cas_storage_image(
         StorageProvenance::new(&format!("file:configcas-root:{root_hash}"))
             .expect("fixed-width File CAS identity"),
     );
-    materialize::resolve(root_hash, rows, origin, true)
+    materialize::resolve(root_hash, rows, origin, CasReadScope::File)
 }
 
 /// Shared graph validation; each container adapter supplies its own provenance.
@@ -375,7 +415,23 @@ pub fn resolve_cas_storage_image_with_origin(
     rows: impl IntoIterator<Item = CasStorageRow>,
     origin: StorageOrigin,
 ) -> std::result::Result<StorageImage, CasGraphError> {
-    materialize::resolve(root_hash, rows, origin, false)
+    materialize::resolve(root_hash, rows, origin, CasReadScope::General)
+}
+
+/// Materialize a persisted SQL dependency graph for inspection only. This
+/// explicit path admits the observed legacy SQL manifest dialects without
+/// changing standard/file graph resolution or either write gate.
+#[doc(hidden)]
+pub fn resolve_sql_cas_dependency_image(
+    root_hash: CasHash,
+    rows: impl IntoIterator<Item = CasStorageRow>,
+) -> Result<StorageImage, CasGraphError> {
+    let origin = StorageOrigin::new(
+        StorageProfileId::parse("storage:mssql-configcas").expect("static CAS storage profile"),
+        StorageProvenance::new(&format!("mssql:configcas-root:{root_hash}"))
+            .expect("fixed-width CAS root identity"),
+    );
+    materialize::resolve(root_hash, rows, origin, CasReadScope::SqlDependency)
 }
 
 #[doc(hidden)]

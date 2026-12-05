@@ -23621,9 +23621,9 @@ pub fn parse_metadata_type_pattern_elements(
         .collect()
 }
 
-/// A form attribute's `<v8:TypeId>` (a type the export could not name),
-/// kept among its type names under this prefix.
-const RAW_TYPE_ID_PREFIX: &str = "#type-id:";
+/// Marks a raw `<v8:TypeId>` among the type names passed to the shared pattern parser.
+#[doc(hidden)]
+pub const RAW_TYPE_ID_PREFIX: &str = "#type-id:";
 
 #[allow(clippy::too_many_arguments)]
 fn parse_metadata_type_pattern_element(

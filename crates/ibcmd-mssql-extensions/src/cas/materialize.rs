@@ -5,7 +5,7 @@ pub(super) fn resolve(
     root: CasHash,
     rows: impl IntoIterator<Item = CasStorageRow>,
     origin: StorageOrigin,
-    file_profile: bool,
+    scope: CasReadScope,
 ) -> Result<StorageImage, CasGraphError> {
     let mut by_hash = std::collections::HashMap::new();
     for row in rows {
@@ -27,7 +27,7 @@ pub(super) fn resolve(
         |hash| by_hash.get(&hash).map(|row| row.packed.as_slice()),
         |_| Ok(true),
         &mut cancellation,
-        file_profile,
+        scope,
         |record, check| {
             let mut packed = Vec::new();
             packed

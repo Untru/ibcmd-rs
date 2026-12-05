@@ -46,11 +46,17 @@ impl MssqlStorageTable {
 
 #[cfg(test)]
 use ibcmd_mssql_extensions::cas::checked_budget_add;
-use ibcmd_mssql_extensions::cas::validate_content_hash;
 pub use ibcmd_mssql_extensions::cas::{
     CasGraphError, CasHash, CasManifest, CasManifestEntry, CasStorageRow,
     resolve_cas_storage_image, resolve_cas_storage_image_with_origin,
 };
+use ibcmd_mssql_extensions::cas::{resolve_sql_cas_dependency_image, validate_content_hash};
+
+#[derive(Clone, Copy)]
+enum CasReadMode {
+    Standard,
+    SqlDependencyScan,
+}
 
 fn cas_row_from_binary(row: BinaryConfigRow) -> std::result::Result<CasStorageRow, CasGraphError> {
     if row.part_no != 0 {
@@ -108,6 +114,42 @@ pub fn fetch_cas_storage_image_layered(
     root_hash: CasHash,
     supplied: Vec<CasStorageRow>,
 ) -> Result<(StorageImage, CasManifest)> {
+    fetch_cas_storage_image_for(
+        sql,
+        database,
+        table,
+        root_hash,
+        supplied,
+        CasReadMode::Standard,
+    )
+}
+
+/// Reads a persisted SQL extension graph for dependency inspection, including
+/// legacy formats whose write and activation paths require the standard decoder.
+pub fn fetch_sql_cas_dependency_image(
+    sql: &SqlExec,
+    database: &str,
+    root_hash: CasHash,
+) -> Result<StorageImage> {
+    Ok(fetch_cas_storage_image_for(
+        sql,
+        database,
+        MssqlStorageTable::ConfigCas,
+        root_hash,
+        Vec::new(),
+        CasReadMode::SqlDependencyScan,
+    )?
+    .0)
+}
+
+fn fetch_cas_storage_image_for(
+    sql: &SqlExec,
+    database: &str,
+    table: MssqlStorageTable,
+    root_hash: CasHash,
+    supplied: Vec<CasStorageRow>,
+    mode: CasReadMode,
+) -> Result<(StorageImage, CasManifest)> {
     if !table.is_content_addressed() {
         bail!(
             "{} is not a content-addressed storage table",
@@ -135,7 +177,15 @@ pub fn fetch_cas_storage_image_layered(
         }
     };
     validate_content_hash(&root_row)?;
-    let manifest = CasManifest::decode(&root_row.packed)?;
+    let manifest = match mode {
+        CasReadMode::Standard => CasManifest::decode(&root_row.packed)?,
+        CasReadMode::SqlDependencyScan => {
+            CasManifest::decode_sql_dependency_for_admission(&root_row.packed, &mut || {
+                crate::cancel::check()
+                    .map_err(|error| CasGraphError::Interrupted(error.to_string()))
+            })?
+        }
+    };
     let referenced = manifest.referenced_hashes();
     if referenced.contains(&root_hash) {
         bail!("CAS root {root_hash} references itself");
@@ -164,8 +214,11 @@ pub fn fetch_cas_storage_image_layered(
             .map(cas_row_from_binary)
             .collect::<std::result::Result<Vec<_>, _>>()?,
     );
-    let image = resolve_cas_storage_image(root_hash, rows)
-        .context("failed to resolve selected CAS root")?;
+    let image = match mode {
+        CasReadMode::Standard => resolve_cas_storage_image(root_hash, rows),
+        CasReadMode::SqlDependencyScan => resolve_sql_cas_dependency_image(root_hash, rows),
+    }
+    .context("failed to resolve selected CAS root")?;
     Ok((image, manifest))
 }
 
@@ -410,6 +463,10 @@ mod tests {
     }
 
     fn manifest(entries: &[(&str, CasHash)]) -> CasStorageRow {
+        manifest_with_format(entries, 80_324)
+    }
+
+    fn manifest_with_format(entries: &[(&str, CasHash)], storage_format: u32) -> CasStorageRow {
         assert!(
             !entries.is_empty(),
             "a native configinfo always maps its root UUID"
@@ -427,10 +484,46 @@ mod tests {
             .map(|(name, hash)| format!(",\"{}\",{}", name.replace('"', "\"\""), base64(*hash)))
             .collect::<String>();
         row(format!(
-            "{{0,{{216,0,{{80324,0}}}}}},\r\n{{2,{configuration_id},}},\r\n{{{}{fields}}}",
+            "{{0,{{216,0,{{{storage_format},0}}}}}},\r\n{{2,{configuration_id},}},\r\n{{{}{fields}}}",
             mappings.len()
         )
         .as_bytes())
+    }
+
+    #[test]
+    fn general_cas_resolution_refuses_legacy_sql_dependency_manifests() {
+        let content = row(b"dependency configuration");
+        for format in [80_313, 80_317, 80_320] {
+            let root = manifest_with_format(&[("dependency", content.hash)], format);
+            assert!(matches!(
+                CasManifest::decode(&root.packed),
+                Err(CasGraphError::InvalidManifest(_))
+            ));
+            assert!(matches!(
+                resolve_cas_storage_image(root.hash, [root.clone(), content.clone()]),
+                Err(CasGraphError::InvalidManifest(_))
+            ));
+            assert!(
+                ibcmd_mssql_extensions::cas::resolve_file_cas_storage_image(
+                    root.hash,
+                    [root.clone(), content.clone()]
+                )
+                .is_err()
+            );
+            let image =
+                resolve_sql_cas_dependency_image(root.hash, [root.clone(), content.clone()])
+                    .unwrap();
+            assert!(image.entries().iter().any(|entry| {
+                entry.logical_name().as_str() == "dependency"
+                    && entry.unpacked_payload() == b"dependency configuration"
+            }));
+            assert!(resolve_sql_cas_dependency_image(root.hash, [root.clone()]).is_err());
+            let mut corrupted = content.clone();
+            corrupted.packed.push(0);
+            assert!(resolve_sql_cas_dependency_image(root.hash, [root, corrupted]).is_err());
+        }
+        let unknown = manifest_with_format(&[("dependency", content.hash)], 80_314);
+        assert!(resolve_sql_cas_dependency_image(unknown.hash, [unknown, content]).is_err());
     }
 
     #[test]

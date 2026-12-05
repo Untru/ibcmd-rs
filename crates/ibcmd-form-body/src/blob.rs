@@ -8,8 +8,10 @@
 
 use std::ops::Range;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
+use ibcmd_1c_text::{decode_base64_mime, extract_base64_payload};
 
+use crate::form_body::{decode_form_server_state_chunks, parse_form_setting_string};
 use crate::form_root_42;
 use crate::record_text::{parse_1c_quoted_string, scan_braced_fields};
 
@@ -209,4 +211,147 @@ fn validate_period_field_records(record: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Searches a managed form for native type IDs. The module text is separate
+/// from the layout and property records. Binary picture payloads carry no type
+/// patterns, while embedded XML and DynamicList ServerState can contain TypeId.
+pub fn managed_form_uses_type(plain: &str, references: &[String]) -> Result<bool> {
+    let ParsedFormBodyBlob {
+        layout, trailing, ..
+    } = parse_form_body_plain(plain)?;
+    let server_state = ibcmd_schema::bundled_dcs_form_server_state_policy()?;
+    for record in std::iter::once(&layout).chain(&trailing) {
+        if contains_reference(record, references)
+            || embedded_type_reference(record, references, server_state.property_bag_key())?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Inspect the declarative value of an ordinary form's stored form element.
+pub fn ordinary_form_records_use_type(plain: &str, references: &[String]) -> Result<bool> {
+    let record = plain.trim_start_matches('\u{feff}').trim();
+    ensure!(
+        ibcmd_1c_text::scan_1c_braced_value(record, 0) == Some(record.len()),
+        "ordinary form layout is not a complete brace record"
+    );
+    let server_state = ibcmd_schema::bundled_dcs_form_server_state_policy()?;
+    Ok(contains_reference(record, references)
+        || embedded_type_reference(record, references, server_state.property_bag_key())?)
+}
+
+fn contains_reference(text: &str, references: &[String]) -> bool {
+    let text = text.to_ascii_lowercase();
+    references.iter().any(|reference| text.contains(reference))
+}
+
+fn embedded_type_reference(
+    record: &str,
+    references: &[String],
+    server_state_key: &str,
+) -> Result<bool> {
+    let mut pending = vec![(record.trim(), 0)];
+    while let Some((value, depth)) = pending.pop() {
+        ensure!(
+            depth <= ibcmd_core::limits::DEFAULT_MAX_CONTAINER_DEPTH,
+            "form type dependency scan exceeded the container depth limit"
+        );
+        let Some(record_body) = value.strip_prefix('{') else {
+            continue;
+        };
+        if record_body.starts_with('#') {
+            let Some(encoded) = extract_base64_payload(value) else {
+                continue;
+            };
+            let decoded =
+                decode_base64_mime(encoded).context("invalid embedded Base64 form payload")?;
+            if let Ok(text) = std::str::from_utf8(&decoded)
+                && text
+                    .trim_start_matches('\u{feff}')
+                    .trim_start()
+                    .starts_with('<')
+                && contains_reference(text, references)
+            {
+                return Ok(true);
+            }
+            continue;
+        }
+        let ranges = scan_braced_fields(value, 0)?;
+        let fields = ranges
+            .iter()
+            .map(|range| value[range.clone()].trim())
+            .collect::<Vec<_>>();
+        for pair in fields.windows(2) {
+            if parse_1c_quoted_string(pair[0]).ok().as_deref() == Some(server_state_key)
+                && let Some(encoded) = parse_form_setting_string(pair[1])
+            {
+                let decoded = decode_base64_mime(&encoded)
+                    .and_then(|bytes| decode_form_server_state_chunks(&bytes))
+                    .context("unreadable managed-form ServerState")?;
+                let text = std::str::from_utf8(&decoded)
+                    .context("managed-form ServerState XML is not UTF-8")?;
+                ensure!(
+                    text.trim_start_matches('\u{feff}')
+                        .trim_start()
+                        .starts_with('<'),
+                    "unrecognized managed-form ServerState document"
+                );
+                if contains_reference(text, references) {
+                    return Ok(true);
+                }
+            }
+        }
+        pending.extend(
+            fields
+                .into_iter()
+                .filter(|field| field.starts_with('{'))
+                .map(|field| (field, depth + 1)),
+        );
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::form_body::encode_form_server_state_chunks;
+    use ibcmd_1c_text::encode_base64;
+
+    #[test]
+    fn scans_type_ids_inside_server_state_and_base64_xml() {
+        let type_id = uuid::Uuid::from_u128(0x123).to_string();
+        let references = vec![type_id.clone()];
+        let xml = format!("<settings><TypeId>{type_id}</TypeId></settings>");
+        let chunks = encode_form_server_state_chunks(xml.as_bytes(), &[xml.len()]).unwrap();
+        let state = encode_base64(&chunks);
+        let server_state = format!(r#"{{4,{{49}},"",{{"ServerState",{{"S","{state}"}}}}}}"#);
+        let appearance = encode_base64(xml.as_bytes());
+        let embedded = format!(r#"{{4,{{49}},"",{{#base64:{appearance}}}}}"#);
+        let picture = encode_base64(&[0xfe, 0x98]);
+        let unrelated = format!(r#"{{4,{{49}},"",{{#base64:{picture}}}}}"#);
+
+        assert!(managed_form_uses_type(&server_state, &references).unwrap());
+        assert!(managed_form_uses_type(&embedded, &references).unwrap());
+        assert!(!managed_form_uses_type(&unrelated, &references).unwrap());
+    }
+
+    #[test]
+    fn accepts_an_unrelated_attribute_named_like_the_server_state_property() {
+        let attribute = r#"{4,{49},"",{9,{42},0,"ServerState",{1,0},"Description"}}"#;
+        assert!(!managed_form_uses_type(attribute, &[]).unwrap());
+    }
+
+    #[test]
+    fn refuses_unreadable_managed_form_server_state() {
+        let malformed = r#"{4,{49},"",{"ServerState",{"S","SGVsbG8="}}}"#;
+        let error = managed_form_uses_type(malformed, &[]).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unreadable managed-form ServerState")
+        );
+    }
 }

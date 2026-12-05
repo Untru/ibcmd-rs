@@ -33,6 +33,8 @@ const READABLE_CONFIGINFO_STORAGE_FORMATS_85: [u32; 2] = [80_327, 80_501];
 /// Older standalone CFE inputs backed by the platform-made compatibility-form
 /// fixtures. They are readable containers, not evidenced SQL staging targets.
 const READABLE_LEGACY_CONTAINER_STORAGE_FORMATS: [u32; 3] = [80_318, 80_319, 80_322];
+/// Older stored SQL manifests observed during extension dependency scans.
+const READ_ONLY_LEGACY_SQL_STORAGE_FORMATS: [u32; 3] = [80_313, 80_317, 80_320];
 const MAX_CONFIGINFO_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CONFIGINFO_DESCRIPTOR_BYTES: usize = 64 * 1024;
 const STAGE_SQL_FIXED_OVERHEAD_BYTES: usize = 64 * 1024;
@@ -338,6 +340,36 @@ pub fn validate_configinfo_manifest_for_admission(
     check: &mut dyn FnMut() -> Result<(), String>,
 ) -> Result<ConfigInfoManifest, ExtensionStageError> {
     validate_manifest_with_format_gate(bytes, validate_readable_storage_format, false, check)
+}
+
+/// Read a persisted CAS graph without admitting its format for staging, activation or CFE generation.
+pub fn validate_read_only_sql_configinfo_manifest(
+    bytes: &[u8],
+) -> Result<ConfigInfoManifest, ExtensionStageError> {
+    validate_read_only_sql_configinfo_manifest_for_admission(bytes, &mut || {
+        resources::check().map_err(|error| error.to_string())
+    })
+}
+
+/// Same dedicated dependency-read gate with the extracted Source parser's
+/// cancellation and representable-resource accounting; never a write gate.
+#[doc(hidden)]
+pub fn validate_read_only_sql_configinfo_manifest_for_admission(
+    bytes: &[u8],
+    check: &mut dyn FnMut() -> Result<(), String>,
+) -> Result<ConfigInfoManifest, ExtensionStageError> {
+    validate_manifest_with_format_gate(
+        bytes,
+        |storage_format| {
+            if READ_ONLY_LEGACY_SQL_STORAGE_FORMATS.contains(&storage_format) {
+                Ok(())
+            } else {
+                validate_readable_storage_format(storage_format)
+            }
+        },
+        false,
+        check,
+    )
 }
 
 /// Validates a standalone CFE's manifest, including evidenced older container
@@ -1431,6 +1463,27 @@ mod tests {
         // Future formats require evidence even when reading a standalone file.
         let future = text.replace("80321", "80328");
         assert!(validate_container_configinfo_manifest(future.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn reads_observed_legacy_sql_manifests_without_authorizing_writes() {
+        let plain = generate_configinfo_manifest(&identity(), &content_rows()).unwrap();
+        let text = String::from_utf8(plain).unwrap();
+        for format in [80_313, 80_317, 80_320] {
+            let legacy = text.replace("80321", &format.to_string());
+            let parsed = validate_read_only_sql_configinfo_manifest(legacy.as_bytes()).unwrap();
+            assert_eq!(parsed.storage_format, format);
+            assert_eq!(
+                parsed.identity.configuration_id,
+                identity().configuration_id
+            );
+            assert_eq!(parsed.entries.len(), 2);
+            assert!(validate_configinfo_manifest(legacy.as_bytes()).is_err());
+            assert!(generate_configinfo_manifest(&parsed.identity, &content_rows()).is_err());
+            assert!(
+                generate_container_configinfo_manifest(&parsed.identity, &content_rows()).is_err()
+            );
+        }
     }
 
     #[test]
