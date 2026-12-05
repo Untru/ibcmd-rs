@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:DefinedType xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="55555555-5555-4555-8555-55555555555c" extendedConfigurationObject="66666666-6666-4666-8666-66666666666c">
+  <producedTypes>
+    <containerType typeId="55555555-5555-4555-8555-55555555555d" valueTypeId="55555555-5555-4555-8555-55555555555e"/>
+  </producedTypes>
+  <name>InheritedText</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:DefinedTypeExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension>
+      <types><state>Checked</state><type>String</type></types>
+      <stringQualifiers><length>24</length></stringQualifiers>
+    </typeExtension>
+  </extension>
+  <type/>
+</mdclass:DefinedType>

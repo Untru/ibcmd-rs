@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::Value;
 use walkdir::WalkDir;
 
-use crate::cli::DumpSourcesArgs;
+use crate::cli::{DumpSourcesArgs, InfobaseConfigSourceVersion};
 use crate::runtime_evidence_schema::{SanitizedRuntimeArgumentKind, SubprocessJournalSchema};
 
 #[derive(Debug, Serialize)]
@@ -468,7 +468,7 @@ fn resolve_config(args: &DumpSourcesArgs) -> Result<DumpConfig> {
         &args.password_env,
     )?;
 
-    let ibcmd = resolve_ibcmd(args.ibcmd.as_deref())?;
+    let ibcmd = resolve_ibcmd(args.ibcmd.as_deref(), InfobaseConfigSourceVersion::V2_20)?;
     let output_dir = absolute_path(&args.output_dir)?;
     let data_dir = match &args.data_dir {
         Some(path) => absolute_path(path)?,
@@ -557,7 +557,10 @@ fn first_value(cli: Option<&str>, settings: Option<String>) -> Option<String> {
         .or(settings)
 }
 
-pub(crate) fn resolve_ibcmd(explicit: Option<&Path>) -> Result<PathBuf> {
+pub(crate) fn resolve_ibcmd(
+    explicit: Option<&Path>,
+    xml: InfobaseConfigSourceVersion,
+) -> Result<PathBuf> {
     if let Some(path) = explicit {
         if path.is_file() {
             return absolute_path(path);
@@ -572,39 +575,23 @@ pub(crate) fn resolve_ibcmd(explicit: Option<&Path>) -> Result<PathBuf> {
         }
     }
 
-    let preferred = PathBuf::from(r"C:\Program Files\1cv8\8.3.27.1989\bin\ibcmd.exe");
-    if preferred.is_file() {
-        return Ok(preferred);
-    }
+    Ok(installed_ibcmd(&common_1c_roots(), xml)?.unwrap_or_else(|| PathBuf::from("ibcmd")))
+}
 
-    let mut candidates = Vec::new();
-    for root in common_1c_roots() {
-        if !root.is_dir() {
-            continue;
-        }
-        for entry in
-            fs::read_dir(&root).with_context(|| format!("failed to read {}", root.display()))?
-        {
-            let entry = entry?;
-            let version_dir = entry.path();
-            let candidate = version_dir.join(r"bin\ibcmd.exe");
-            if candidate.is_file()
-                && version_dir
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("8.3."))
-            {
-                candidates.push(candidate);
+fn installed_ibcmd(roots: &[PathBuf], xml: InfobaseConfigSourceVersion) -> Result<Option<PathBuf>> {
+    // The registry lists exact builds in version order. Probe only directories
+    // of builds that declare the requested dialect.
+    for platform in crate::platform::known()?.into_iter().rev() {
+        if platform.is_exact_build() && platform.xml_version() == xml {
+            for root in roots {
+                let exe = root.join(platform.display()).join("bin").join("ibcmd.exe");
+                if exe.is_file() {
+                    return Ok(Some(exe));
+                }
             }
         }
     }
-
-    candidates.sort_by(|left, right| version_key(right).cmp(&version_key(left)));
-    if let Some(candidate) = candidates.into_iter().next() {
-        return Ok(candidate);
-    }
-
-    Ok(PathBuf::from("ibcmd"))
+    Ok(None)
 }
 
 fn common_1c_roots() -> Vec<PathBuf> {
@@ -616,17 +603,6 @@ fn common_1c_roots() -> Vec<PathBuf> {
         roots.push(PathBuf::from(program_files_x86).join("1cv8"));
     }
     roots
-}
-
-fn version_key(path: &Path) -> Vec<u32> {
-    path.parent()
-        .and_then(Path::parent)
-        .and_then(Path::file_name)
-        .and_then(|name| name.to_str())
-        .unwrap_or_default()
-        .split('.')
-        .map(|part| part.parse::<u32>().unwrap_or(0))
-        .collect()
 }
 
 fn absolute_path(path: &Path) -> Result<PathBuf> {
@@ -830,9 +806,30 @@ mod tests {
     }
 
     #[test]
-    fn version_key_reads_1c_version_directory() {
-        let path = PathBuf::from(r"C:\Program Files\1cv8\8.3.27.1989\bin\ibcmd.exe");
-        assert_eq!(version_key(&path), vec![8, 3, 27, 1989]);
+    fn installed_oracle_matches_only_known_builds_of_the_requested_dialect() {
+        let root = crate::test_scratch::TestScratch::new("ibcmd-platform-search");
+        let roots = [root.to_path_buf()];
+        let exe = |build: &str| root.join(build).join("bin").join("ibcmd.exe");
+        for build in ["8.3.27.9999", "8.3.24.1819"] {
+            let path = exe(build);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, []).unwrap();
+        }
+        use InfobaseConfigSourceVersion::{V2_20, V2_21};
+        assert_eq!(installed_ibcmd(&roots, V2_20).unwrap(), None);
+        for build in ["8.3.27.1989", "8.3.27.2214", "8.5.1.1150"] {
+            let path = exe(build);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, []).unwrap();
+        }
+        assert_eq!(
+            installed_ibcmd(&roots, V2_20).unwrap(),
+            Some(exe("8.3.27.2214"))
+        );
+        assert_eq!(
+            installed_ibcmd(&roots, V2_21).unwrap(),
+            Some(exe("8.5.1.1150"))
+        );
     }
 
     #[test]

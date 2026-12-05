@@ -339,7 +339,7 @@ def execute_routes(args) -> dict:
     oracle.write_json(args.run / "edt-version.json", {"actual": actual, "expected": args.edt_build})
     if actual != args.edt_build:
         raise Error(f"Installed EDT exact version mismatch: {actual!r}")
-    runtime = {"2.20": "8.3.27", "2.21": "8.5.1"}[args.source_version]
+    runtime = oracle.RUNTIME_BY_XML[args.source_version]
     # A genuine import/export from the same XML supplies the same-serializer control.
     cap.edt("edt-import-native", ["import", "--version", runtime,
         "--configuration-files", str(args.native), "--project-name", "NativeControl", "--build", "true"],
@@ -506,7 +506,7 @@ def parser():
     for name in ("lab-root", "native", "run", "ours-exe", "edt-exe", "edt-vm", "edt-installation-manifest"):
         result.add_argument(f"--{name}", type=Path, required=True)
     result.add_argument("--edt-vm-library", type=Path, help="Explicit verified Server VM library; must be included in the installation manifest")
-    result.add_argument("--source-version", choices=("2.20", "2.21"), required=True)
+    result.add_argument("--source-version", choices=tuple(oracle.RUNTIME_BY_XML), required=True)
     result.add_argument("--edt-build", required=True)
     result.add_argument("--timeout", type=int, default=7200)
     result.add_argument("--heap-gib", type=int, default=4)

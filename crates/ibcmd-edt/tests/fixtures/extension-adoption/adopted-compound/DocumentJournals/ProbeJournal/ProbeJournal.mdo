@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:DocumentJournal xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="d1000000-0000-4000-8000-0000000000fa" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000fa">
+  <producedTypes>
+    <selectionType typeId="a1000000-0000-4000-8000-000000001f40" valueTypeId="a1000000-0000-4000-8000-000000001f41"/>
+    <listType typeId="a1000000-0000-4000-8000-000000001f42" valueTypeId="a1000000-0000-4000-8000-000000001f43"/>
+    <managerType typeId="a1000000-0000-4000-8000-000000001f44" valueTypeId="a1000000-0000-4000-8000-000000001f45"/>
+  </producedTypes>
+  <name>ProbeJournal</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:DocumentJournalExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+  </extension>
+  <columns uuid="d1000000-0000-4000-8000-0000000000fb" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000fb">
+    <name>Ready</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:ColumnExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+  </extension>
+  </columns>
+
+  <forms uuid="d1000000-0000-4000-8000-000000000104" extendedConfigurationObject="b1000000-0000-4000-8000-000000000104">
+    <name>InheritedList</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFormExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <form>Extended</form>
+    </extension>
+  </forms>
+</mdclass:DocumentJournal>
