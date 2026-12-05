@@ -594,6 +594,25 @@ fn write_edit_with_policy(
             versions = without_versions_entries(&versions, |name| is_dropped(dropped, name))?;
         }
         rows.insert("versions".to_owned(), versions);
+    } else if policy == SourceOperationPolicy::Source
+        && archive
+            .image()
+            .entries()
+            .iter()
+            .any(|entry| entry.logical_key().as_str() == "configinfo")
+    {
+        // The Source-policy CFE branch requires a complete captured preimage.
+        // Retain its entire opaque identity record, not a reconstructed one.
+        let configinfo = rewrite_source_configinfo(
+            archive
+                .image()
+                .entries()
+                .iter()
+                .map(|entry| (entry.logical_key().as_str(), entry.packed_payload())),
+            &rows,
+            dropped,
+        )?;
+        rows.insert("configinfo".into(), configinfo);
     } else if let Some(configinfo) = base_payload("configinfo") {
         // An extension: configinfo keeps the SHA-1 of every entry's packed
         // bytes, and a platform updating an installed extension keeps each
@@ -892,6 +911,221 @@ fn with_configinfo(
         kept.join(","),
         &text[start + block.len()..]
     ))
+}
+
+/// Update only the logical mapping of a complete, already decoded CFE
+/// archive. A database caller must still validate the returned archive's
+/// descriptor semantics, profile, and protected preimage before staging it.
+/// The public compatibility route continues using its historical policy;
+/// this primitive is the Source-policy compiled writer's CFE branch.
+fn rewrite_source_configinfo<'a>(
+    base_rows: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    rows: &BTreeMap<String, Vec<u8>>,
+    dropped: &BTreeSet<String>,
+) -> Result<Vec<u8>> {
+    use crate::mssql_extension_stage::validate_configinfo_manifest_for_admission;
+    use anyhow::ensure;
+    use ibcmd_cf::payload::PayloadDecoder;
+    use sha1::{Digest, Sha1};
+    use std::io::Write;
+
+    fn packed_digest(bytes: &[u8]) -> Result<[u8; 20]> {
+        let mut digest = Sha1::new();
+        for chunk in bytes.chunks(8192) {
+            super::source_policy_check()?;
+            digest.update(chunk);
+        }
+        super::source_policy_check()?;
+        Ok(digest.finalize().into())
+    }
+
+    // `root` and `versions` are main CF service rows. Do not let them
+    // enter a CFE through the generic compiled row writer.
+    fn reserved(name: &str) -> bool {
+        ["configinfo", "root", "versions"]
+            .iter()
+            .any(|key| key.eq_ignore_ascii_case(name.trim_end_matches(' ')))
+    }
+
+    let mut base = Vec::new();
+    let mut packed_root = None;
+    for (name, packed) in base_rows {
+        super::source_policy_check()?;
+        if name == "configinfo" {
+            ensure!(
+                packed_root.replace(packed).is_none(),
+                "duplicate CFE configinfo"
+            );
+        } else {
+            ensure!(!reserved(name), "reserved CFE content row {name}");
+            base.try_reserve(1)
+                .map_err(|error| allocation("CFE manifest preimage", error))?;
+            base.push((name, packed));
+        }
+    }
+    let packed_root = packed_root.context("missing CFE configinfo")?;
+    let plain = super::source_overlay::unpack(packed_root, &mut super::source_policy_check)?;
+    let mut check_text = || super::source_policy_check().map_err(|error| error.to_string());
+    let manifest = validate_configinfo_manifest_for_admission(&plain, &mut check_text)?;
+    ensure!(
+        !manifest.identity.configuration_id.is_nil(),
+        "nil CFE configuration root"
+    );
+    base.sort_unstable_by_key(|(name, _)| *name);
+    ensure!(
+        base.len() == manifest.entries.len(),
+        "CFE manifest does not cover the complete archive"
+    );
+    for key in dropped {
+        ensure!(!reserved(key), "cannot remove CFE service row {key}");
+    }
+
+    let capacity = base
+        .len()
+        .checked_add(rows.len())
+        .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
+    let mut mapping = Vec::new();
+    mapping
+        .try_reserve_exact(capacity)
+        .map_err(|error| allocation("CFE manifest candidate mapping", error))?;
+    // Prove the entire base, even for entries the edit is about to replace
+    // or delete. A damaged base cannot become valid by editing over it.
+    for ((name, packed), declared) in base.iter().copied().zip(&manifest.entries) {
+        ensure!(
+            name == declared.logical_name,
+            "CFE manifest coverage differs at {name}"
+        );
+        let digest = packed_digest(packed)?;
+        ensure!(
+            digest == declared.packed_sha1,
+            "CFE manifest packed digest differs at {name}"
+        );
+        if !rows.contains_key(name) && !is_dropped(dropped, name) {
+            mapping.push((name, digest));
+        }
+    }
+    for (name, packed) in rows {
+        ensure!(!reserved(name), "cannot replace CFE service row {name}");
+        ensure!(
+            !is_dropped(dropped, name),
+            "CFE row is both replaced and removed: {name}"
+        );
+        // Stream validation does not retain another complete plaintext. This
+        // is Source, not the bounded research/legacy decoder.
+        PayloadDecoder::with_policy(
+            ResourceLimits::for_input_bytes(packed.len() as u64),
+            SourceOperationPolicy::Source,
+        )
+        .verify_with_check(
+            PayloadEncoding::RawDeflate,
+            packed,
+            &mut super::source_policy_check,
+        )?;
+        let digest = packed_digest(packed)?;
+        if let Ok(index) = base.binary_search_by_key(&name.as_str(), |(key, _)| *key) {
+            ensure!(
+                digest != manifest.entries[index].packed_sha1 || packed.as_slice() == base[index].1,
+                "CFE replacement changes packed bytes under the same digest at {name}"
+            );
+        }
+        mapping.push((name.as_str(), digest));
+    }
+    mapping.sort_unstable_by_key(|(name, _)| *name);
+    let same_mapping = |before: &[crate::mssql_extension_stage::ConfigInfoEntry]| {
+        before.len() == mapping.len()
+            && before.iter().zip(&mapping).all(|(entry, (name, digest))| {
+                entry.logical_name == *name && entry.packed_sha1 == *digest
+            })
+    };
+    if same_mapping(&manifest.entries) {
+        // A genuine no-op does not recompress the independent identity row.
+        return copy_source_bytes(packed_root);
+    }
+
+    // The shared typed grammar already validated the three records. Locate
+    // the final mapping span with its brace walker, retaining the original
+    // bytes before and after it (including BOM, delimiter and whitespace).
+    let text = std::str::from_utf8(&plain)?;
+    let mut start = text.len() - text.trim_start_matches('\u{feff}').len();
+    let skip_delimiters = |mut offset: usize| -> Result<usize> {
+        while text
+            .as_bytes()
+            .get(offset)
+            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b',')
+        {
+            if offset.is_multiple_of(8192) {
+                super::source_policy_check()?;
+            }
+            offset += 1;
+        }
+        Ok(offset)
+    };
+    for _ in 0..2 {
+        start = skip_delimiters(start)?;
+        start = ibcmd_1c_text::scan_1c_braced_value(text, start)
+            .context("CFE identity record boundary")?;
+    }
+    let start = skip_delimiters(start)?;
+    let end = text
+        .trim_end_matches(|ch: char| ch.is_ascii_whitespace() || ch == ',')
+        .len();
+    ensure!(
+        text.as_bytes().get(start) == Some(&b'{')
+            && end > start
+            && text.as_bytes()[end - 1] == b'}',
+        "CFE mapping record boundary"
+    );
+
+    fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+        out.try_reserve(bytes.len())
+            .map_err(|error| allocation("CFE manifest plaintext", error))?;
+        for chunk in bytes.chunks(8192) {
+            super::source_policy_check()?;
+            out.extend_from_slice(chunk);
+        }
+        Ok(())
+    }
+    let mut rewritten = copy_source_bytes(&plain[..start])?;
+    rewritten
+        .try_reserve(64)
+        .map_err(|error| allocation("CFE manifest count", error))?;
+    write!(&mut rewritten, "{{{}", mapping.len())?;
+    for (name, digest) in &mapping {
+        super::source_policy_check()?;
+        let required = name
+            .len()
+            .checked_mul(2)
+            .and_then(|size| size.checked_add(64))
+            .ok_or(StorageBuildError::RetainedByteCountOverflow)?;
+        rewritten
+            .try_reserve(required)
+            .map_err(|error| allocation("CFE manifest logical mapping", error))?;
+        rewritten.extend_from_slice(b",\"");
+        for chunk in name.as_bytes().chunks(8192) {
+            super::source_policy_check()?;
+            for byte in chunk {
+                rewritten.push(*byte);
+                if *byte == b'"' {
+                    rewritten.push(*byte);
+                }
+            }
+        }
+        write!(
+            &mut rewritten,
+            "\",{}",
+            crate::module_blob::encode_base64(digest)
+        )?;
+    }
+    append(&mut rewritten, b"}")?;
+    append(&mut rewritten, &plain[end..])?;
+    let verified = validate_configinfo_manifest_for_admission(&rewritten, &mut check_text)?;
+    ensure!(
+        verified.identity == manifest.identity && same_mapping(&verified.entries),
+        "CFE manifest identity or mapping changed during rewrite"
+    );
+    ibcmd_module_blob::deflate_raw_checked(&rewritten, &mut || {
+        super::source_policy_check().map_err(Into::into)
+    })
 }
 
 /// `key` is a dropped entry or one of its bodies (`<key>.<n>`).
