@@ -108,6 +108,83 @@ enum Scenario {
     PostimageDrift,
     ShortUpdate,
     StorageCatalog,
+    BundleDistinct,
+    BundleMixedDialect,
+    BundleLateMissing,
+    BundleNonlocal,
+    BundleEmpty,
+    BundleCommitRollback,
+}
+
+fn bundle_fixture(
+    profile: u32,
+    scenario: Scenario,
+) -> (RegistryRows, BTreeMap<String, Vec<CasPart>>) {
+    let (mut rows, mut cas) = fixture(profile, Epoch::Pg(2));
+    if scenario == Scenario::BundleEmpty {
+        rows.clear();
+        return (rows, cas);
+    }
+    if !matches!(
+        scenario,
+        Scenario::BundleDistinct
+            | Scenario::BundleMixedDialect
+            | Scenario::BundleLateMissing
+            | Scenario::BundleNonlocal
+            | Scenario::BundleCommitRollback
+    ) {
+        return (rows, cas);
+    }
+    let configuration = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000002").unwrap();
+    let content = crate::module_blob::deflate_raw(b"distinct second bundle child").unwrap();
+    let manifest = generate_container_configinfo_manifest(
+        &ConfigInfoIdentity {
+            storage_format: if scenario == Scenario::BundleMixedDialect {
+                if profile == 80327 { 80501 } else { 80327 }
+            } else {
+                profile
+            },
+            configuration_id: configuration,
+            descriptor: b"other independent fixture descriptor".to_vec(),
+        },
+        &[ExtensionStageRow::new(
+            configuration.to_string(),
+            content.clone(),
+        )],
+    )
+    .unwrap();
+    let packed = crate::module_blob::deflate_raw(&manifest).unwrap();
+    let root = CasHash::for_packed_bytes(&packed);
+    for (is_root, bytes) in [(true, packed), (false, content)] {
+        if !is_root && scenario == Scenario::BundleLateMissing {
+            continue;
+        }
+        let name = CasHash::for_packed_bytes(&bytes).to_hex();
+        let size = bytes.len() as u64;
+        // The distinct peer also proves complete physical multipart reads.
+        cas.insert(
+            name.clone(),
+            bytes
+                .chunks(bytes.len().div_ceil(2))
+                .enumerate()
+                .map(|(part, bytes)| CasPart {
+                    name: name.clone(),
+                    part: part as u32,
+                    size,
+                    attributes: 0,
+                    bytes: bytes.to_vec(),
+                })
+                .collect(),
+        );
+    }
+    let peer = rows.get_mut(&[2; 16]).unwrap();
+    peer.blob[L::MAGIC.len()..L::PREFIX_BYTES].copy_from_slice(root.as_bytes());
+    let active = peer.blob.len() - L::TRAILER_BYTES + L::TRAILER_ACTIVE;
+    peer.blob[active] = L::BOOL_FALSE;
+    peer.purpose = 1;
+    peer.distributed = scenario == Scenario::BundleNonlocal;
+    assert!(!decode_extension_zipped_info(&peer.blob).unwrap().active);
+    (rows, cas)
 }
 
 fn sr(values: Vec<SqlValue>) -> SqlRow {
@@ -359,7 +436,7 @@ fn mock_pg(listener: TcpListener, profile: u32, scenario: Scenario) -> (Vec<Stri
     stream.read_exact(&mut startup).unwrap();
     send(&mut stream, b'R', &0u32.to_be_bytes());
     send(&mut stream, b'Z', b"I");
-    let (mut rows, mut cas) = fixture(profile, Epoch::Pg(2));
+    let (mut rows, mut cas) = bundle_fixture(profile, scenario);
     // The selected manifest does not reach this intentionally invalid
     // compressed row. A named export must never scan the whole CAS store.
     let unrelated = b"unrelated opaque CAS row".to_vec();
@@ -484,7 +561,11 @@ fn mock_pg(listener: TcpListener, profile: u32, scenario: Scenario) -> (Vec<Stri
                 &[&hex(crate::restructure::storage::EMPTY_GENERATION)],
             );
         } else if query.starts_with("SELECT count(*),coalesce(max(octet_length") {
-            wire_row(&mut stream, &["2", "32", "200", "34"]);
+            if rows.is_empty() {
+                wire_row(&mut stream, &["0", "0", "0", "0"]);
+            } else {
+                wire_row(&mut stream, &[&rows.len().to_string(), "32", "200", "34"]);
+            }
         } else if query == "SELECT count(*) FROM ONLY public._extensionsinfongs" {
             wire_row(&mut stream, &["0"]);
         } else if query.starts_with("SELECT encode(_idrref,'hex')") {
@@ -561,7 +642,11 @@ fn mock_pg(listener: TcpListener, profile: u32, scenario: Scenario) -> (Vec<Stri
                 }
             }
         } else if query == "COMMIT" {
-            tag = "COMMIT";
+            tag = if scenario == Scenario::BundleCommitRollback {
+                "ROLLBACK"
+            } else {
+                "COMMIT"
+            };
         } else if query == "ROLLBACK" {
             tag = "ROLLBACK";
             rows = original.clone();
@@ -711,6 +796,161 @@ fn postgres_named_extension_protected_wire_snapshot_only_reads_selected_graph() 
                     );
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn postgres_bundle_reads_every_local_peer_in_one_held_snapshot_or_refuses() {
+    use crate::dropin::postgres_extension_export::read_bundle_for_wire_test;
+    use crate::legacy_version::InfobaseConfigSourceVersion as V;
+    for (profile, version, other_version) in
+        [(80327, V::V2_20, V::V2_21), (80501, V::V2_21, V::V2_20)]
+    {
+        for (
+            scenario,
+            requested,
+            valid,
+            registered_count,
+            image_count,
+            cas_reads,
+            base_reads,
+            completion,
+        ) in [
+            (
+                Scenario::BundleDistinct,
+                Some(version),
+                true,
+                2,
+                2,
+                4,
+                1,
+                "COMMIT",
+            ),
+            (
+                Scenario::BundleMixedDialect,
+                None,
+                true,
+                2,
+                2,
+                4,
+                1,
+                "COMMIT",
+            ),
+            (
+                Scenario::BundleMixedDialect,
+                Some(version),
+                false,
+                2,
+                1,
+                4,
+                1,
+                "ROLLBACK",
+            ),
+            (
+                Scenario::BundleLateMissing,
+                None,
+                false,
+                2,
+                1,
+                4,
+                1,
+                "ROLLBACK",
+            ),
+            (
+                Scenario::BundleNonlocal,
+                None,
+                false,
+                0,
+                0,
+                0,
+                0,
+                "ROLLBACK",
+            ),
+            (Scenario::BundleEmpty, None, true, 0, 0, 0, 0, "COMMIT"),
+            (
+                Scenario::BundleCommitRollback,
+                None,
+                false,
+                2,
+                2,
+                4,
+                1,
+                "COMMIT",
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let worker = thread::spawn(move || mock_pg(listener, profile, scenario));
+            let target = PgTarget::new(&addr, "synthetic", Some("synthetic"), None).unwrap();
+            let mut registered = Vec::new();
+            let mut images = Vec::new();
+            let result =
+                read_bundle_for_wire_test(&target, requested, &mut registered, &mut images);
+            let (queries, rows) = worker.join().unwrap();
+            assert_eq!(result.is_ok(), valid, "{profile}/{scenario:?}: {result:?}");
+            assert_eq!(registered.len(), registered_count);
+            if registered_count != 0 {
+                assert_eq!(registered, ["CoverageProbe", "OtherProbe"]);
+            }
+            assert_eq!(images.len(), image_count);
+            if image_count != 0 {
+                assert_eq!(images[0], ("CoverageProbe".to_owned(), version, 1));
+            }
+            if image_count == 2 {
+                assert_eq!(
+                    images[1],
+                    (
+                        "OtherProbe".to_owned(),
+                        if scenario == Scenario::BundleMixedDialect {
+                            other_version
+                        } else {
+                            version
+                        },
+                        1
+                    )
+                );
+            }
+            assert_eq!(rows, bundle_fixture(profile, scenario).0);
+            assert_eq!(
+                queries[0],
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+            );
+            assert_eq!(queries.iter().filter(|q| q.starts_with("BEGIN")).count(), 1);
+            assert_eq!(
+                queries
+                    .iter()
+                    .filter(|q| q.starts_with("LOCK TABLE"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                queries
+                    .iter()
+                    .filter(|q| q.starts_with("SELECT encode(_idrref,'hex')"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                queries
+                    .iter()
+                    .filter(|q| q.starts_with("SELECT filename::text,partno::bigint"))
+                    .count(),
+                cas_reads
+            );
+            assert_eq!(
+                queries
+                    .iter()
+                    .filter(|q| q.as_str()
+                        == "SELECT DISTINCT filename::text COLLATE \"C\" FROM ONLY public.config")
+                    .count(),
+                base_reads
+            );
+            assert!(queries[2].contains("ACCESS SHARE MODE NOWAIT"));
+            assert!(!queries.iter().any(|q| q.starts_with("UPDATE")
+                || q.starts_with("INSERT")
+                || q.starts_with("DELETE")));
+            assert_eq!(queries.last().unwrap(), completion);
         }
     }
 }

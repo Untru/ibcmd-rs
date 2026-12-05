@@ -244,3 +244,43 @@ fn named_local_active_root_validates_whole_registry_and_exact_name() {
         );
     }
 }
+
+#[test]
+fn all_local_active_roots_preserve_complete_registry_and_reject_any_unclassified_member() {
+    let make = |id: u8, name: &str, order: i64, scope: i64, distributed: bool, digest: u8| {
+        let mut packed = envelope(L::UNSAFE_ENABLED_HEADER, false);
+        packed[L::MAGIC.len()..L::PREFIX_BYTES].fill(digest);
+        NativeRegistryEntry::from_fields(
+            [id; 16],
+            name.into(),
+            order,
+            0,
+            scope,
+            distributed,
+            &packed,
+        )
+        .unwrap()
+    };
+    // Inactive use flags are not a reason to omit a stored active image.
+    let first = make(1, "First", 2, 1, false, 7);
+    let second = make(2, "Second", 1, 1, false, 9);
+    let actual = all_local_active_roots(&[first.clone(), second.clone()]).unwrap();
+    assert_eq!(
+        actual
+            .iter()
+            .map(|(name, hash)| (name.as_str(), hash.to_hex()))
+            .collect::<Vec<_>>(),
+        vec![("First", "07".repeat(20)), ("Second", "09".repeat(20))]
+    );
+    assert!(all_local_active_roots(&[]).unwrap().is_empty());
+    for invalid in [
+        make(2, "Other", 1, 0, false, 9),
+        make(2, "Other", 1, 1, true, 9),
+        make(2, "Other", 1, 1, false, 0),
+        make(2, "FIRST", 1, 1, false, 9),
+        make(1, "Other", 1, 1, false, 9),
+        make(2, "Other", 2, 1, false, 9),
+    ] {
+        assert!(all_local_active_roots(&[first.clone(), invalid]).is_err());
+    }
+}
