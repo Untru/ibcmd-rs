@@ -45,6 +45,7 @@ The updater SHALL resolve a new adopted descriptor to the active main configurat
 - **THEN** it resolves the reference tables using the verified base identities
 - **AND** the identity map, any new namespace, the new physical tables, and the active extension root are published atomically
 - **AND** the adopted objects retain their existing base tables without new allocations
+- **AND** a conflict with an existing physical table or a disagreement between the base cache and DBNames is rejected before staging
 
 #### Scenario: A retained code-only extension first allocates physical storage
 
@@ -52,6 +53,7 @@ The updater SHALL resolve a new adopted descriptor to the active main configurat
 - **WHEN** the extension update is published on the measured platform profile
 - **THEN** the allocator uses the shared counter and creates both namespace rows in the same transaction as the new tables
 - **AND** a missing half of an existing namespace causes a refusal before staging
+- **AND** active metadata and service identities must establish that the selected extension has no previously allocated storage
 
 #### Scenario: An extension adopts metadata and adds its own fields
 

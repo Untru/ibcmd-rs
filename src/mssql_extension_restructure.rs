@@ -1665,7 +1665,8 @@ fn reference_tables(
 ) -> Result<RefTables> {
     let p = param(s, "a07b62f0-1f01-484a-93d9-d42764cedac0.si")?;
     let text = inflate(&p.data).unwrap_or_else(|_| p.data.clone());
-    let mut refs = RefTables::build(&NamesTables::parse(&text)?);
+    let cached = NamesTables::parse(&text)?;
+    let mut refs = RefTables::build(&cached);
     let mut aliases = Vec::new();
     for o in objects
         .iter()
@@ -1693,25 +1694,27 @@ fn reference_tables(
         // type will still fail the ordinary field admission check.
         active_identities = IdentityMap::parse(payload).ok();
     }
-    if let Some(identities) = proposed_identities.or(active_identities.as_ref()) {
+    if !aliases.is_empty()
+        && let Some(identities) = proposed_identities.or(active_identities.as_ref())
+    {
+        let base_names = DbNames::parse_row(&param(s, "DBNames")?.data)?;
         for (adoption, reference) in aliases {
             if !identities.contains_adoption(adoption.adopted, adoption.base) {
                 continue;
             }
-            let table = refs
-                .of_object(&adoption.base.to_string())
-                .with_context(|| {
-                    format!(
-                        "{}: published adoption has no base reference table",
-                        adoption.path
-                    )
-                })?
-                .to_owned();
+            let base_id = adoption.base.to_string();
+            let allocation = allocated_adoption_table(&base_names, &adoption)?;
+            let table = format!("{}{allocation}", adoption.table_kind);
+            let mut cached_entries = cached
+                .entries
+                .iter()
+                .filter(|entry| entry.object.eq_ignore_ascii_case(&base_id));
             anyhow::ensure!(
-                table
-                    .strip_prefix(&adoption.table_kind)
-                    .and_then(|number| number.parse::<u64>().ok())
-                    .is_some_and(|number| number > 0)
+                cached_entries
+                    .next()
+                    .and_then(|entry| entry.table.as_ref())
+                    .is_some_and(|entry| entry.sql == table && entry.number == allocation)
+                    && cached_entries.next().is_none()
                     && refs
                         .get(&reference)
                         .is_none_or(|existing| existing == table),
@@ -1722,6 +1725,74 @@ fn reference_tables(
         }
     }
     Ok(refs)
+}
+
+fn allocated_adoption_table(names: &DbNames, adoption: &ChildlessAdoption) -> Result<u64> {
+    let base_id = adoption.base.to_string();
+    let mut matching = names
+        .entries_of(&base_id)
+        .filter(|entry| entry.kind == adoption.table_kind);
+    let entry = matching
+        .next()
+        .with_context(|| format!("{}: base metadata has no allocated table", adoption.path))?;
+    anyhow::ensure!(
+        entry.number > 0
+            && entry.number <= names.max
+            && matching.next().is_none()
+            && names
+                .entries
+                .iter()
+                .filter(|candidate| {
+                    candidate.kind == entry.kind && candidate.number == entry.number
+                })
+                .count()
+                == 1,
+        "{}: base table allocation is ambiguous",
+        adoption.path
+    );
+    Ok(entry.number)
+}
+
+fn require_code_only_active_extension(
+    base: &Path,
+    objects: &[Object],
+    s: &ExtensionRestructureState,
+    extension_id: [u8; 16],
+) -> Result<()> {
+    let cfg = MetadataXml::parse(&std::fs::read(base.join("Configuration.xml"))?)?;
+    let children = cfg
+        .object()?
+        .child("ChildObjects")
+        .context("active configuration child list is absent")?;
+    for child in &children.children {
+        anyhow::ensure!(
+            matches!(child.name.as_str(), "Language" | "Catalog" | "Enum")
+                || crate::mssql_extension_tree_load::is_tableless_root_child(&child.name),
+            "active extension descriptor {} has unproven storage; refusing to create a fresh DBNames namespace",
+            child.name
+        );
+    }
+    let mut expected_adoptions = Vec::new();
+    for object in objects {
+        anyhow::ensure!(
+            object.adopted()?,
+            "active extension object {} owns storage; refusing to create a fresh DBNames namespace",
+            object.label()
+        );
+        let adoption = ChildlessAdoption::classify(object, &object.label()).context(
+            "active extension adoption has unproven storage; refusing to create a fresh DBNames namespace",
+        )?;
+        expected_adoptions.push((adoption.adopted, adoption.base));
+    }
+    let installed = identity_service_row(s, extension_id)?
+        .map(IdentityMap::parse)
+        .transpose()?
+        .unwrap_or_else(IdentityMap::empty);
+    anyhow::ensure!(
+        installed.matches_childless_adoptions(&expected_adoptions),
+        "active extension service identities do not prove a code-only DBNames namespace"
+    );
+    Ok(())
 }
 fn common(root: &Path, image: &StorageImage) -> Result<CommonAttributes> {
     let doc = MetadataXml::parse(&std::fs::read(root.join("Configuration.xml"))?)?;
@@ -2246,6 +2317,7 @@ fn plan_with_main_context(
             context.allow_first_namespace && !steps.is_empty(),
             "initial physical extension storage requires a measured profile and a new allocation"
         );
+        require_code_only_active_extension(base, &old, s, extension_id)?;
         DbNames {
             max: 0,
             entries: vec![],
@@ -2680,7 +2752,11 @@ fn plan_with_main_context(
     }
     Ok(Some(ExtensionRestructurePlan {
         sql: phase,
-        admission_sql: (owned_preflight.is_some() || !tables_to_relocate.is_empty()).then(|| {
+        admission_sql: (target.is_none()
+            || adoptions.is_some()
+            || owned_preflight.is_some()
+            || !tables_to_relocate.is_empty())
+        .then(|| {
             let mut sql = owned_preflight.unwrap_or_default().to_owned();
             sql.push_str(&plan.preflight_sql());
             sql
@@ -2726,9 +2802,7 @@ fn prepare_adoption_publication<'a>(
         None => IdentityMap::empty(),
     };
     for change in changes {
-        let table = base_names
-            .number_of(&change.base.to_string(), &change.table_kind)
-            .with_context(|| format!("{}: base metadata has no allocated table", change.path))?;
+        let table = allocated_adoption_table(&base_names, change)?;
         base_schema.named(&format!("{}{table}", change.table_kind))?;
         identity
             .add_adoption(change.adopted, change.base)
@@ -2848,7 +2922,7 @@ mod tests {
         let extension_id = Uuid::from_u128(45).to_bytes_le();
         let registry = Uuid::parse_str(&extension_namespace_prefix(extension_id)).unwrap();
         let base_type = Uuid::from_u128(46).to_string();
-        let cache = NamesTables {
+        let mut native_cache = NamesTables {
             entries: vec![crate::restructure::caches::names_tables::Entry {
                 name: adoption.logical_name.clone(),
                 russian_name: "Справочник.Справочник".into(),
@@ -2862,17 +2936,33 @@ mod tests {
                 }),
             }],
             rest: vec![],
-        }
-        .render();
+        };
+        let cache = native_cache.render();
+        let mut base_names = DbNames {
+            max: 0,
+            entries: vec![],
+        };
+        base_names
+            .append(&adoption.base.to_string(), "Reference", 70)
+            .unwrap();
+        let base_data = base_names.to_row().unwrap();
         let mut map = IdentityMap::empty();
         map.add_adoption(adoption.adopted, adoption.base).unwrap();
         let mut state = ExtensionRestructureState {
-            params: vec![Param {
-                name: "a07b62f0-1f01-484a-93d9-d42764cedac0.si".into(),
-                size: cache.len() as i64,
-                data: cache,
-                part: 0,
-            }],
+            params: vec![
+                Param {
+                    name: "a07b62f0-1f01-484a-93d9-d42764cedac0.si".into(),
+                    size: cache.len() as i64,
+                    data: cache.clone(),
+                    part: 0,
+                },
+                Param {
+                    name: "DBNames".into(),
+                    size: base_data.len() as i64,
+                    data: base_data,
+                    part: 0,
+                },
+            ],
             schemas: vec![],
             services: vec![(registry.to_bytes_le().to_vec(), map.to_bytes(), 0, 0)],
         };
@@ -2890,6 +2980,23 @@ mod tests {
         .unwrap();
         assert_eq!(refs.get(&base_type), Some("Reference70"));
         assert_eq!(refs.get(type_id), Some("Reference70"));
+
+        let stale = native_cache.entries[0].table.as_mut().unwrap();
+        stale.number = 71;
+        stale.sql = "Reference71".into();
+        state.params[0].data = native_cache.render();
+        let mismatch = reference_tables(
+            &state,
+            std::slice::from_ref(&object),
+            &names,
+            extension_id,
+            None,
+        );
+        assert!(
+            mismatch.is_err(),
+            "stale cache mapped a different physical table"
+        );
+        state.params[0].data = cache;
 
         let mut different = IdentityMap::empty();
         different
@@ -2966,6 +3073,50 @@ mod tests {
         assert!(target_namespace_rows(&state, name).is_err());
         state.params.remove(0);
         assert!(target_namespace_rows(&state, name).is_err());
+    }
+
+    #[test]
+    fn first_extension_namespace_requires_active_metadata_without_storage() {
+        let active = Scratch::new().unwrap();
+        let path = active.0.join("Configuration.xml");
+        let source = |children| {
+            format!(
+                r#"<MetaDataObject version="2.20"><Configuration>
+                <ChildObjects>{children}</ChildObjects>
+                </Configuration></MetaDataObject>"#
+            )
+        };
+        let state = ExtensionRestructureState {
+            params: vec![],
+            schemas: vec![],
+            services: vec![],
+        };
+        std::fs::write(
+            &path,
+            source("<Language>Russian</Language><CommonModule>API</CommonModule>"),
+        )
+        .unwrap();
+        require_code_only_active_extension(&active.0, &[], &state, [0; 16]).unwrap();
+
+        std::fs::write(&path, source("<Constant>FeatureEnabled</Constant>")).unwrap();
+        let result = require_code_only_active_extension(&active.0, &[], &state, [0; 16]);
+        assert!(format!("{:#}", result.unwrap_err()).contains("unproven storage"));
+
+        std::fs::write(&path, source("<Catalog>OwnedCatalog</Catalog>")).unwrap();
+        let xml = MetadataXml::parse(
+            b"<MetaDataObject><Catalog><Properties><Name>OwnedCatalog</Name></Properties></Catalog></MetaDataObject>",
+        )
+        .unwrap();
+        let owned = Object {
+            family: "Catalogs".into(),
+            kind: "Catalog".into(),
+            uuid: Uuid::from_u128(67).to_string(),
+            name: "OwnedCatalog".into(),
+            element: xml.object().unwrap().clone(),
+            row: Brace::num(0),
+        };
+        let result = require_code_only_active_extension(&active.0, &[owned], &state, [0; 16]);
+        assert!(format!("{:#}", result.unwrap_err()).contains("owns storage"));
     }
 
     #[test]

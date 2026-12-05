@@ -138,6 +138,15 @@ impl IdentityMap {
         self.adopted_to_base.contains(&(adopted, base))
     }
 
+    pub fn matches_childless_adoptions(&self, expected: &[(Uuid, Uuid)]) -> bool {
+        self.expanded_types.is_empty()
+            && self.adopted_to_base.len() == expected.len()
+            && self
+                .adopted_to_base
+                .iter()
+                .all(|adoption| expected.contains(adoption))
+    }
+
     pub fn add_adoption(&mut self, adopted: Uuid, base: Uuid) -> Result<()> {
         checked_id(adopted)?;
         checked_id(base)?;
