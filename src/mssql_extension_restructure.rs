@@ -13,17 +13,21 @@ use ibcmd_core::storage::StorageImage;
 use ibcmd_restructure::extension::{
     NameRequest, NameStep, SchemaPlan, TableChange, allocate_extension_names,
 };
+use ibcmd_restructure::extension_routing::{IdentityMap, ObjectDeltaContext};
 use ibcmd_restructure::scheduled_jobs::{Job as ScheduledJob, Service as JobService};
 use ibcmd_schema::extension_schema::{
     ExtensionScheduledJobsLayout as JobsLayout, ExtensionServiceScopeLayout as ScopeLayout,
 };
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::metadata_model::DescriptorContext;
 use crate::metadata_model::brace::{Brace, parse_row};
 use crate::metadata_model::xml::{Element, MetadataXml};
 use crate::mssql_config_apply::model::{hex_upper, quote_ident, quote_string};
-use crate::mssql_extension_stage::{ExtensionStagePlan, extension_namespace_prefix};
+use crate::mssql_extension_stage::{
+    ExtensionRegistrySnapshot, ExtensionStagePlan, extension_namespace_prefix,
+};
 use crate::mssql_platform_profile::MssqlNativePlatformProfile;
 use crate::restructure::caches::facts::ObjectFacts;
 use crate::restructure::caches::members::{Member, Members};
@@ -365,19 +369,46 @@ fn added_defined_type_members(
     Ok(members.difference(&old_members).cloned().collect())
 }
 
+struct DefinedTypeChange {
+    adopted: Uuid,
+    base: Uuid,
+    catalog: String,
+    path: String,
+}
+
+#[derive(Default)]
+struct Transition {
+    objects: Vec<String>,
+    defined_type: Option<DefinedTypeChange>,
+}
+
+impl Transition {
+    fn is_empty(&self) -> bool {
+        self.objects.is_empty() && self.defined_type.is_none()
+    }
+}
+
 /// Inspect every changed path: a schema planner never turns ignored families
 /// into an accidental permission to publish an unmodeled metadata change.
-fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<Vec<String>> {
+fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<Transition> {
     validate_identities(old, new)?;
     let a = crate::load::relative_files(base)?;
     let b = crate::load::relative_files(next)?;
-    let mut changed = Vec::new();
+    let mut changed = Transition::default();
     for path in a.union(&b) {
         if path == "ConfigDumpInfo.xml" {
             continue;
         }
-        let left = std::fs::read(base.join(path)).ok();
-        let right = std::fs::read(next.join(path)).ok();
+        let left = a
+            .contains(path)
+            .then(|| std::fs::read(base.join(path)))
+            .transpose()
+            .with_context(|| format!("could not read active descriptor {path}"))?;
+        let right = b
+            .contains(path)
+            .then(|| std::fs::read(next.join(path)))
+            .transpose()
+            .with_context(|| format!("could not read proposed descriptor {path}"))?;
         if left == right {
             continue;
         }
@@ -418,13 +449,25 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
         if family == "DefinedTypes" && parts.len() == 2 && path.ends_with(".xml") {
             let members = added_defined_type_members(left.as_deref(), right.as_deref())
                 .with_context(|| format!("unsupported defined type transition in {path}"))?;
-            if !members.is_empty() {
-                bail!(
-                    "defined type expansion in {path} ({}) requires a dependent table and service routing plan",
-                    members.into_iter().collect::<Vec<_>>().join(", ")
-                );
-            }
-            bail!("unmodeled defined type transition in {path}");
+            let xml = MetadataXml::parse(right.as_deref().context("defined type is absent")?)?;
+            let defined_type = xml.object()?;
+            let (base, proposed_members) = adopted_defined_type(defined_type)?;
+            anyhow::ensure!(
+                members.len() == 1 && proposed_members.len() == 1 && changed.defined_type.is_none(),
+                "expected the first addition of one reference to one defined type, in {path}"
+            );
+            let catalog = members
+                .iter()
+                .next()
+                .and_then(|member| member.strip_prefix("CatalogRef."))
+                .context("defined type addition is not a catalog reference")?;
+            changed.defined_type = Some(DefinedTypeChange {
+                adopted: Uuid::parse_str(&id(defined_type)?)?,
+                base,
+                catalog: catalog.to_owned(),
+                path: path.to_owned(),
+            });
+            continue;
         }
         if DATA.contains(&family) {
             // A separate schema delta does not prove the lifecycle of a
@@ -463,7 +506,7 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                     }
                     validate_new(n)?;
                 }
-                changed.push(n.uuid.clone());
+                changed.objects.push(n.uuid.clone());
                 continue;
             }
             if path.contains("/Ext/") {
@@ -759,6 +802,95 @@ fn state(
         services,
     })
 }
+
+struct MainTypeContext {
+    defined_type: crate::mssql_dump::extension::BaseDefinedType,
+    metadata_fingerprint: Vec<u8>,
+    other_extensions: Vec<ExtensionRegistrySnapshot>,
+}
+
+fn check_other_extensions(
+    sql: &SqlExec,
+    database: &str,
+    selected: [u8; 16],
+    base: Uuid,
+    generated_type: Uuid,
+) -> Result<Vec<ExtensionRegistrySnapshot>> {
+    use crate::mssql_dump::cas::{
+        CasHash, MssqlStorageTable, fetch_cas_storage_image_with_manifest,
+    };
+
+    let references = [base.to_string(), generated_type.to_string()];
+    let mut snapshots = Vec::new();
+    for extension in crate::mssql_extensions::list_extensions_on(sql, database)?.extensions {
+        if extension.physical_registry_id == selected {
+            continue;
+        }
+        if extension.active {
+            let root = CasHash::parse_hex(&extension.active_cas_root)?;
+            let (image, _) = fetch_cas_storage_image_with_manifest(
+                sql,
+                database,
+                MssqlStorageTable::ConfigCas,
+                root,
+            )?;
+            for entry in image
+                .entries()
+                .iter()
+                .filter(|entry| Uuid::parse_str(entry.logical_key().as_str()).is_ok())
+            {
+                let text = String::from_utf8(inflate(entry.packed_payload())?)?;
+                let text = text.to_ascii_lowercase();
+                anyhow::ensure!(
+                    references.iter().all(|id| !text.contains(id)),
+                    "active extension {:?} also uses the base defined type in descriptor {}",
+                    extension.name,
+                    entry.logical_key().as_str()
+                );
+            }
+        }
+        snapshots.push(ExtensionRegistrySnapshot {
+            extension_id: extension.physical_registry_id,
+            version: extension.registry_version,
+            zipped_info: extension.zipped_info,
+        });
+    }
+    Ok(snapshots)
+}
+
+fn main_metadata_fingerprint_sql(locked: bool) -> String {
+    let lock = if locked {
+        " WITH(UPDLOCK,HOLDLOCK)"
+    } else {
+        " WITH(HOLDLOCK)"
+    };
+    format!(
+        "SELECT HASHBYTES('SHA2_256', STRING_AGG(CONVERT(varchar(max), CONCAT(\
+        FileName, '|', PartNo, '|', DataSize, '|', CONVERT(varchar(64), HASHBYTES('SHA2_256', BinaryData), 2))), ',')\
+        WITHIN GROUP(ORDER BY FileName COLLATE Latin1_General_100_BIN2, PartNo))\
+        FROM dbo.Config{lock} WHERE CHARINDEX(N'.',FileName)=0"
+    )
+}
+
+fn main_metadata_fingerprint(sql: &SqlExec, database: &str) -> Result<Vec<u8>> {
+    let client = sql
+        .client()
+        .context("defined-type update requires the built-in SQL client")?;
+    let mut rows = client.query_rows(
+        &format!(
+            "USE {}; {}",
+            quote_ident(database)?,
+            main_metadata_fingerprint_sql(false)
+        ),
+        &[],
+    )?;
+    let [row] = rows.as_mut_slice() else {
+        bail!("expected a single main metadata fingerprint");
+    };
+    let fingerprint = row.take_binary(0)?;
+    anyhow::ensure!(fingerprint.len() == 32, "invalid main metadata fingerprint");
+    Ok(fingerprint)
+}
 fn param<'a>(s: &'a ExtensionRestructureState, name: &str) -> Result<&'a Param> {
     let v: Vec<_> = s.params.iter().filter(|p| p.name == name).collect();
     if v.len() != 1 || v[0].part != 0 || v[0].size != v[0].data.len() as i64 {
@@ -838,6 +970,165 @@ fn replace_param(sql: &mut String, p: &Param, after: &[u8]) {
         return;
     }
     writeln!(sql,"UPDATE dbo.Params SET BinaryData=0x{},DataSize={},Creation=DATEADD(year,2000,SYSUTCDATETIME()),Modified=DATEADD(year,2000,SYSUTCDATETIME()) WHERE FileName=N'{}' AND PartNo=0 AND DataSize={} AND HASHBYTES('SHA2_256',BinaryData)=0x{}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension names publication lost race',1;",hex_upper(after),after.len(),quote_string(&p.name),p.size,digest(&p.data)).unwrap();
+}
+
+struct TypeRouting<'a> {
+    tables: Vec<String>,
+    main_schema: &'a [u8],
+    publication: String,
+}
+
+fn type_routing<'a>(
+    change: &DefinedTypeChange,
+    main: &MainTypeContext,
+    objects: &[Object],
+    names: &DbNames,
+    s: &'a ExtensionRestructureState,
+    scope: &ServiceScope,
+) -> Result<TypeRouting<'a>> {
+    let qualified = format!("cfg:CatalogRef.{}", change.catalog);
+    anyhow::ensure!(
+        !main.defined_type.members.contains(&qualified),
+        "catalog reference already belongs to the base type: {qualified}"
+    );
+    let [catalog] = objects
+        .iter()
+        .filter(|object| object.kind == "Catalog" && object.name == change.catalog)
+        .collect::<Vec<_>>()[..]
+    else {
+        bail!("expected a single catalog referenced by {qualified} in the extension");
+    };
+    anyhow::ensure!(
+        !catalog.adopted()? && names.number_of(&catalog.uuid, "Reference").is_some(),
+        "new defined-type reference requires a storage mapping for its own catalog"
+    );
+    let reference_type = Uuid::parse_str(
+        &ObjectFacts::parse(&catalog.kind, &catalog.row)?
+            .generated_type("Ref")?
+            .type_id,
+    )?;
+    let main_schema = &s
+        .schemas
+        .iter()
+        .find(|schema| schema.id == 0)
+        .context("main schema is absent")?
+        .current;
+    let schema = DbSchema::parse(main_schema)?;
+    let base_names = DbNames::parse_row(&param(s, "DBNames")?.data)?;
+    let registry = Uuid::parse_str(&extension_namespace_prefix(scope.extension_id))?;
+    let identity_id = registry.to_bytes_le();
+    let [(.., identity, 0, 0)] = s
+        .services
+        .iter()
+        .filter(|(key, ..)| key.as_slice() == identity_id)
+        .collect::<Vec<_>>()[..]
+    else {
+        bail!("expected a single native service identity map for the extension");
+    };
+    let mut mapping = IdentityMap::parse(identity)?;
+    mapping.add_expansion(
+        change.adopted,
+        change.base,
+        main.defined_type.generated_type,
+    )?;
+    let context = ObjectDeltaContext::from_register_services(
+        registry,
+        s.services
+            .iter()
+            .filter(|(_, _, int, kind)| *int == 0 && *kind == 0)
+            .map(|(_, data, _, _)| data.as_slice()),
+    )?;
+    let mut destinations = BTreeMap::from([(change.base, context.defined_type(reference_type)?)]);
+    let mut tables = BTreeMap::new();
+    for &(register, dimension) in &main.defined_type.dimensions {
+        let table_number = base_names
+            .number_of(&register.to_string(), "InfoRg")
+            .context("dependent register lacks a DBNames table")?;
+        let field_number = base_names
+            .number_of(&dimension.to_string(), "Fld")
+            .context("dependent dimension lacks a DBNames field")?;
+        let logical = format!("InfoRg{table_number}");
+        let field_name = format!("Fld{field_number}");
+        let table = schema.named(&logical)?;
+        let fields = table.fields()?;
+        let [field] = fields
+            .iter()
+            .filter(|field| field.name == field_name)
+            .collect::<Vec<_>>()[..]
+        else {
+            bail!("dependent dimension {field_name} is absent or ambiguous in {logical}");
+        };
+        let [tag, reference] = field.types.as_slice() else {
+            bail!("{logical}/{field_name} does not have composite reference storage");
+        };
+        anyhow::ensure!(
+            tag.tag == "E"
+                && reference.tag == "R"
+                && reference.reference.is_empty()
+                && reference.k == 4
+                && !field.nullable
+                && table
+                    .indexes()?
+                    .iter()
+                    .any(|index| index.unique && index.fields.contains(&field_name)),
+            "{logical}/{field_name} is outside the measured composite dimension layout"
+        );
+        anyhow::ensure!(
+            tables.insert(table_number, logical).is_none()
+                && destinations
+                    .insert(register, context.register(dimension, reference_type)?)
+                    .is_none(),
+            "two dependencies resolve to the same register or service identity"
+        );
+    }
+    let mut publication = String::new();
+    publish_service(
+        &mut publication,
+        scope,
+        identity_id,
+        Some(identity),
+        &mapping.to_bytes(),
+    );
+    for (id, data) in destinations {
+        let id = id.to_bytes_le();
+        anyhow::ensure!(
+            !s.services.iter().any(|(key, ..)| key.as_slice() == id),
+            "defined-type service identity is already routed by an installed extension"
+        );
+        publish_service(&mut publication, scope, id, None, &data);
+    }
+    Ok(TypeRouting {
+        tables: tables.into_values().collect(),
+        main_schema,
+        publication,
+    })
+}
+
+fn publish_service(
+    sql: &mut String,
+    scope: &ServiceScope,
+    id: [u8; 16],
+    before: Option<&[u8]>,
+    data: &[u8],
+) {
+    let key = hex_upper(&id);
+    let payload = hex_upper(data);
+    let predicate = scope.predicate("_ExtensionsRestruct");
+    if let Some(before) = before {
+        writeln!(sql,"UPDATE dbo._ExtensionsRestruct SET _RestructData=0x{payload} WHERE _ExtDataID=0x{key} AND _RestructDataInt=0 AND _RestructDataType=0 AND DATALENGTH(_RestructData)={} AND HASHBYTES('SHA2_256',_RestructData)=0x{} AND {predicate}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension service row changed before publication',1;",before.len(),digest(before)).unwrap();
+    } else {
+        writeln!(sql,"IF EXISTS(SELECT 1 FROM dbo._ExtensionsRestruct WITH(UPDLOCK,HOLDLOCK) WHERE _ExtDataID=0x{key} AND {predicate}) THROW 57505,N'Extension service row appeared after planning',1; INSERT dbo._ExtensionsRestruct(_ExtDataID,_RestructData,_RestructDataInt,_RestructDataType{}) SELECT 0x{key},0x{payload},0,0{} FROM dbo._ExtensionsInfo ctx WITH(UPDLOCK,HOLDLOCK) WHERE {}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension service row context copy lost race',1;",scope.insert_columns(),scope.insert_values(),scope.registry_predicate()).unwrap();
+    }
+    assert_hash(
+        sql,
+        "_ExtensionsRestruct",
+        &format!(
+            "_ExtDataID=0x{key} AND _RestructDataInt=0 AND _RestructDataType=0 AND {predicate}"
+        ),
+        "_RestructData",
+        data,
+        "",
+    );
 }
 
 fn reference_tables(
@@ -1155,8 +1446,8 @@ pub(crate) fn prepare(
     crate::mssql_extension_tree_load::require_structural_root_correspondence(&base, &next)?;
     let old = objects(&base, active)?;
     let new = objects(&next, &proposed)?;
-    let changed: BTreeSet<_> = classify(&base, &next, &old, &new)?.into_iter().collect();
-    if changed.is_empty() {
+    let transition = classify(&base, &next, &old, &new)?;
+    if transition.is_empty() {
         return Ok(None);
     }
     with_structural_sql_capability(
@@ -1168,7 +1459,45 @@ pub(crate) fn prepare(
         },
         || {
             let s = state(sql, database, extension_id)?;
-            plan_from_source_trees(&base, &next, active, &proposed, extension_id, &s)
+            let main = if let Some(change) = &transition.defined_type {
+                anyhow::ensure!(
+                    profile == MssqlNativePlatformProfile::Platform8_3_27_2214,
+                    "defined-type expansion is measured only on platform 8.3.27.2214"
+                );
+                let metadata_fingerprint = main_metadata_fingerprint(sql, database)?;
+                let defined_type = crate::mssql_dump::extension::read_base_defined_type(
+                    sql,
+                    database,
+                    change.base,
+                )?;
+                anyhow::ensure!(
+                    main_metadata_fingerprint(sql, database)? == metadata_fingerprint,
+                    "main metadata changed during the defined-type dependency scan"
+                );
+                let other_extensions = check_other_extensions(
+                    sql,
+                    database,
+                    extension_id,
+                    change.base,
+                    defined_type.generated_type,
+                )?;
+                Some(MainTypeContext {
+                    defined_type,
+                    metadata_fingerprint,
+                    other_extensions,
+                })
+            } else {
+                None
+            };
+            plan_with_main_context(
+                &base,
+                &next,
+                active,
+                &proposed,
+                extension_id,
+                &s,
+                main.as_ref(),
+            )
         },
     )
 }
@@ -1183,13 +1512,26 @@ pub fn plan_from_source_trees(
     extension_id: [u8; 16],
     s: &ExtensionRestructureState,
 ) -> Result<Option<ExtensionRestructurePlan>> {
+    plan_with_main_context(base, next, active, proposed, extension_id, s, None)
+}
+
+fn plan_with_main_context(
+    base: &Path,
+    next: &Path,
+    active: &StorageImage,
+    proposed: &StorageImage,
+    extension_id: [u8; 16],
+    s: &ExtensionRestructureState,
+    main: Option<&MainTypeContext>,
+) -> Result<Option<ExtensionRestructurePlan>> {
     crate::mssql_extension_tree_load::require_structural_root_correspondence(base, next)?;
     let old = objects(base, active)?;
     let new = objects(next, proposed)?;
-    let changed: BTreeSet<_> = classify(base, next, &old, &new)?.into_iter().collect();
-    if changed.is_empty() {
+    let transition = classify(base, next, &old, &new)?;
+    if transition.is_empty() {
         return Ok(None);
     }
+    let changed: BTreeSet<_> = transition.objects.into_iter().collect();
     if s.schemas
         .iter()
         .any(|r| r.status != 100 || r.created != EMPTY_GENERATION || r.dropped != EMPTY_GENERATION)
@@ -1309,9 +1651,46 @@ pub fn plan_from_source_trees(
             after: e,
         });
     }
-    let plan = SchemaPlan::build(&schema.current, &changes)?;
     let scope = ServiceScope::from_schemas(&s.schemas, extension_id)?;
     let mut phase = guard_state(&s, &scope);
+    let routing = if let Some(change) = &transition.defined_type {
+        let main = main.context("defined type expansion requires the active main metadata")?;
+        let plan = type_routing(change, main, &new, &new_names, s, &scope)?;
+        labels.push(change.path.clone());
+        writeln!(phase, "DECLARE @MainMetadataFingerprint varbinary(32)=({}); IF @MainMetadataFingerprint IS NULL OR @MainMetadataFingerprint<>0x{} THROW 57500,N'Main metadata changed before defined-type publication',1;",
+            main_metadata_fingerprint_sql(true), hex_upper(&main.metadata_fingerprint)).unwrap();
+        writeln!(phase, "IF (SELECT COUNT_BIG(*) FROM dbo._ExtensionsInfo WITH(UPDLOCK,HOLDLOCK) WHERE _IDRRef<>0x{})<>{} THROW 57500,N'Other extension registry rows changed before defined-type publication',1;",
+            hex_upper(&extension_id), main.other_extensions.len()).unwrap();
+        for snapshot in &main.other_extensions {
+            assert_hash(
+                &mut phase,
+                "_ExtensionsInfo",
+                &format!(
+                    "_IDRRef=0x{} AND _Version=0x{}",
+                    hex_upper(&snapshot.extension_id),
+                    hex_upper(&snapshot.version)
+                ),
+                "_ExtensionZippedInfo",
+                &snapshot.zipped_info,
+                "",
+            );
+        }
+        Some(plan)
+    } else {
+        None
+    };
+    let plan = match &routing {
+        Some(routing) => {
+            let tables: Vec<_> = routing.tables.iter().map(String::as_str).collect();
+            SchemaPlan::build_with_base_relocations(
+                &schema.current,
+                &changes,
+                &routing.main_schema,
+                &tables,
+            )?
+        }
+        None => SchemaPlan::build(&schema.current, &changes)?,
+    };
     for (_, n) in &enums {
         let logical = format!(
             "Enum{}",
@@ -1327,6 +1706,9 @@ pub fn plan_from_source_trees(
         }
     }
     phase.push_str(&plan.ddl()?);
+    if let Some(routing) = &routing {
+        phase.push_str(&routing.publication);
+    }
     let mut tables = plan
         .tables
         .iter()
@@ -1438,8 +1820,16 @@ pub fn plan_from_source_trees(
             writeln!(phase,"IF EXISTS(SELECT 1 FROM dbo._ExtensionsRestruct WITH(UPDLOCK,HOLDLOCK) WHERE _ExtDataID=0x{} AND {}) THROW 57505,N'Scheduled-job mapping appeared after planning',1; INSERT dbo._ExtensionsRestruct(_ExtDataID,_RestructData,_RestructDataInt,_RestructDataType{}) SELECT 0x{},0x{},0,0{} FROM dbo._ExtensionsInfo ctx WITH(UPDLOCK,HOLDLOCK) WHERE {}; IF @@ROWCOUNT<>1 THROW 57505,N'Scheduled-job context copy lost race',1;",hex_upper(&id),scope.predicate("_ExtensionsRestruct"),scope.insert_columns(),hex_upper(&id),hex_upper(&row),scope.insert_values(),scope.registry_predicate()).unwrap();
         }
     }
-    let after_names = new_names.to_row()?;
-    let after_system_names = new_system.to_row()?;
+    let after_names = if new_names == names {
+        target.data.clone()
+    } else {
+        new_names.to_row()?
+    };
+    let after_system_names = if new_system == system_names {
+        system.data.clone()
+    } else {
+        new_system.to_row()?
+    };
     if target.data != after_names || system.data != after_system_names {
         tables.push("Params".to_owned());
     }
@@ -1470,7 +1860,7 @@ pub fn plan_from_source_trees(
         "",
     );
     tables.push("SchemaStorage".to_owned());
-    if after_scheduled_jobs.is_some() {
+    if after_scheduled_jobs.is_some() || routing.is_some() {
         tables.push("_ExtensionsRestruct".to_owned());
     }
     Ok(Some(ExtensionRestructurePlan {
@@ -1505,6 +1895,21 @@ mod tests {
             added_defined_type_members(None, Some(aliased.as_bytes())).unwrap(),
             members
         );
+    }
+
+    #[test]
+    fn a_new_adopted_type_requires_a_schema_plan() {
+        let base = Scratch::new().unwrap();
+        let next = Scratch::new().unwrap();
+        let path = "DefinedTypes/Владелец.xml";
+        std::fs::create_dir(next.0.join("DefinedTypes")).unwrap();
+        std::fs::write(next.0.join(path), WIDENED_ADOPTED_TYPE).unwrap();
+        let change = classify(&base.0, &next.0, &[], &[]).unwrap();
+        assert!(!change.is_empty());
+        let defined_type = change.defined_type.unwrap();
+        assert_eq!(defined_type.path, path);
+        assert_eq!(defined_type.catalog, "ТестРасширение_Свой");
+        assert_ne!(defined_type.base, defined_type.adopted);
     }
 
     #[test]
@@ -1776,7 +2181,7 @@ mod tests {
         let changed = classify(&base, &next, &old, &new).unwrap();
         assert!(new.iter().any(|o| o.kind == "Catalog"
             && !old.iter().any(|before| before.uuid == o.uuid)
-            && changed.contains(&o.uuid)));
+            && changed.objects.contains(&o.uuid)));
         let state = ExtensionRestructureState {
             params: vec![],
             schemas: vec![],

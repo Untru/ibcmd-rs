@@ -44,8 +44,11 @@ use super::{
 use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::sql::SqlExec;
 
+mod defined_types;
 mod form;
 mod project;
+#[doc(hidden)]
+pub use defined_types::{BaseDefinedType, read_base_defined_type};
 #[doc(hidden)]
 pub mod properties;
 pub(super) mod root;

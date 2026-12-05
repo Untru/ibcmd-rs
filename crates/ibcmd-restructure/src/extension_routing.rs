@@ -168,6 +168,52 @@ pub struct ObjectDeltaContext {
 }
 
 impl ObjectDeltaContext {
+    /// Recover the shared correlation UUID from existing register records of the
+    /// selected extension. Other object families can carry a different value.
+    pub fn from_register_services<'a>(
+        registry_id: Uuid,
+        rows: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self> {
+        let prefix = format!("\u{feff}{},\r\n", Layout::OBJECT_DELTA);
+        let mut ids = BTreeSet::new();
+        for payload in rows {
+            let Some(body) = payload.strip_prefix(prefix.as_bytes()) else {
+                continue;
+            };
+            let body = parse_row(body)?;
+            let Some([version, fields, _]) = body.as_list() else {
+                bail!("incomplete object service record");
+            };
+            let Some([owner, correlation, collections, ..]) = fields.as_list() else {
+                bail!("incomplete object service identity");
+            };
+            if parse_id(owner)? != registry_id {
+                continue;
+            }
+            let Some((_, collections)) = collections.as_list().and_then(|list| list.split_first())
+            else {
+                continue;
+            };
+            if collections
+                .iter()
+                .map(|entry| entry.at(&[0]).and_then(Brace::as_atom))
+                .eq(Layout::REGISTER_COLLECTIONS.iter().copied().map(Some))
+            {
+                if version.as_atom() != Some("1") {
+                    bail!("unsupported register service version");
+                }
+                ids.insert(parse_id(correlation)?);
+            }
+        }
+        if ids.len() != 1 {
+            bail!("expected a single correlation UUID in existing register service records");
+        }
+        Ok(Self {
+            registry_id,
+            correlation_id: ids.pop_first().unwrap(),
+        })
+    }
+
     fn record(&self, entries: Vec<Brace>) -> Result<Vec<u8>> {
         checked_id(self.registry_id)?;
         checked_id(self.correlation_id)?;
