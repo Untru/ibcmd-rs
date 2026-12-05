@@ -252,6 +252,8 @@ fn restructure_gate<'a>(
     options: &ConfigApplyOptions,
 ) -> Result<Box<dyn StructuralGate + 'a>> {
     let mut plan_options = crate::restructure::plan::PlanOptions::default();
+    plan_options.mssql_s1g_scope =
+        options.platform_profile == MssqlNativePlatformProfile::Platform8_3_27_2214;
     if options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1529 {
         plan_options.name_allocation = crate::restructure::plan::NameAllocation::Platform85_1529;
     }

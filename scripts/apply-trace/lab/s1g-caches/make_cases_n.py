@@ -18,8 +18,9 @@ import sys
 import uuid
 
 sys.stdout.reconfigure(encoding='utf-8')
-TREE = r'F:\ibcmd\lab\05\s1g\n\tree'
-OUT = r'F:\ibcmd\lab\05\s1g\n'
+TREE = os.environ.get("IBCMD_RS_S1G_NATIVE_TREE", r'F:\ibcmd\lab\05\s1g\n\tree')
+OUT = os.environ.get("IBCMD_RS_S1G_CASE_DIR", r'F:\ibcmd\lab\05\s1g\n')
+CATALOG_SKELETON = os.environ.get("IBCMD_RS_S1G_CATALOG_SKELETON")
 UUID = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 CR, LF = chr(13), chr(10)
 
@@ -131,7 +132,8 @@ def table_section(name, syn, attributes, indent):
 
 
 def catalog_from(skeleton, name, syn, attributes_xml, sections_xml='', hierarchical=None, code=None, description=None):
-    text, bom, crlf = read(os.path.join(TREE, 'Catalogs', skeleton + '.xml'))
+    path = CATALOG_SKELETON or os.path.join(TREE, 'Catalogs', skeleton + '.xml')
+    text, bom, crlf = read(path)
     old = skeleton
     text = renew(text)
     text = text.replace(old, name)

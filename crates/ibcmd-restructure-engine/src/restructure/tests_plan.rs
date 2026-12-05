@@ -258,6 +258,111 @@ fn the_phase_text_is_the_statements_with_assertions() {
 }
 
 #[test]
+fn a_populated_predefined_heap_guards_its_storage_before_any_ddl() {
+    use crate::restructure::plan::TablePlan;
+    use crate::restructure::plan::value::ColumnValue;
+    use crate::restructure::schema::{Column, PhysicalTable};
+
+    let mut plan = plan(&inputs(OLD_ROW, NEW_ROW), &options()).unwrap();
+    let columns = vec![Column {
+        name: "_PDInitialized".to_owned(),
+        sql_type: SqlType::Binary(1),
+        nullable: false,
+        identity: false,
+    }];
+    plan.objects[0].tables.push(TablePlan {
+        old_columns: columns.clone(),
+        table: PhysicalTable {
+            name: "_RefSInf100".to_owned(),
+            columns,
+            inline_pk: None,
+            indexes: Vec::new(),
+            implicit_prefix: 0,
+        },
+        insert_columns: vec!["_PDInitialized".to_owned()],
+        insert_values: vec!["T4._PDInitialized".to_owned()],
+        copy_values: vec![ColumnValue::Source {
+            table: "_RefSInf100".into(),
+            column: "_PDInitialized".into(),
+        }],
+        create: false,
+    });
+
+    let statements = plan.statements();
+    let guard_position = statements
+        .iter()
+        .position(|statement| {
+            statement.phase == Phase::Guard && statement.sql.contains("dbo._RefSInf100")
+        })
+        .expect("the standalone executor and dumped statements must guard the heap");
+    let guard = &statements[guard_position];
+    let first_ddl = statements
+        .iter()
+        .position(|statement| statement.phase == Phase::Create)
+        .unwrap();
+    assert!(guard_position < first_ddl);
+    for predicate in [
+        "is_tracked_by_cdc = 1",
+        "is_sparse = 1",
+        "collation_name <> CONVERT(sysname, DATABASEPROPERTYEX",
+        "sys.partitions",
+        "data_compression <> 0",
+        "partition_number <> 1",
+        "sys.filegroups",
+        "is_default = 1",
+        "lock_escalation <> 1",
+        "large_value_types_out_of_row = 1",
+        "lob_data_space_id <> 0",
+    ] {
+        assert!(guard.sql.contains(predicate), "missing guard {predicate}");
+    }
+    assert!(guard.sql.contains("THROW 57404,"));
+
+    let phase_sql = plan.phase_sql("@now").unwrap();
+    let guard_position = phase_sql.find(&guard.sql).unwrap();
+    assert!(
+        guard_position
+            < phase_sql
+                .find("-- restructure: the new generation")
+                .unwrap()
+    );
+}
+
+#[test]
+fn populated_predefined_heap_is_not_admitted_by_the_default_portable_plan() {
+    use crate::restructure::plan::NameAllocation;
+    use crate::restructure::plan::value::ColumnValue;
+    let mut input = inputs(OLD_ROW, NEW_ROW);
+    let mut schema = DbSchema::parse(&input.schema).unwrap();
+    let heap = parse_row(br#"{"RefSInf4877","N",4877,"",{1,{"PDInitialized",0,{1,{"L",0,0,"",0}},"",0}},{0},{0},1,"R",{0},{0},"",0,0}"#).unwrap();
+    schema.insert_rebuilt(heap);
+    input.schema = schema.to_text();
+    input.predefined_tables.insert("RefSInf4877".into());
+    assert!(error_of(&input).contains("companion table RefSInf4877"));
+    let mut opts = options();
+    opts.mssql_s1g_scope = true;
+    let admitted = plan(&input, &opts).unwrap();
+    let companion = admitted
+        .tables()
+        .find(|table| table.copies_predefined_state())
+        .unwrap();
+    assert_eq!(companion.insert_columns, ["_PDInitialized"]);
+    assert_eq!(
+        companion.copy_values,
+        [ColumnValue::Source {
+            table: "_RefSInf4877".into(),
+            column: "_PDInitialized".into()
+        }]
+    );
+    assert_eq!(
+        companion.insert_values[0],
+        format!("T{}._PDInitialized", admitted.objects[0].tables.len())
+    );
+    opts.name_allocation = NameAllocation::Platform85_1529;
+    assert!(plan(&input, &opts).is_err());
+}
+
+#[test]
 fn the_phase_text_asserts_that_what_the_extensions_keep_is_untouched() {
     let plan = plan(&inputs(OLD_ROW, NEW_ROW), &options()).unwrap();
     let text = plan.phase_sql("@now").unwrap();

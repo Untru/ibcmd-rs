@@ -1061,7 +1061,21 @@ match of `S1Operation` and one more set in the agreement of the two decoders; `a
 appears). Each sub-issue starts with the corpus test of its case (`tests_corpus.rs`: the plan made offline from the staged
 snapshot against the native result), which is the quick loop; the twin run of 12.6 closes it.
 
-Not in S1 and not filed: types by reference and composite types (need the map from type ids to tables), predefined data, registers.
+S1-G adds the case h combinations to S1. Own unindexed attributes can use a resolved single reference or the
+measured number/string/single-reference composite. The type-to-table map comes from `a07b62f0`. When a catalog with
+a populated `RefSInf` gains only own attributes, rebuild its measured companion heap after the catalog with the old
+definition and rows. The companion must have the storage layout that the rebuild can reproduce: one uncompressed
+heap on the default filegroup, with native lock escalation and column/LOB options. Both apply and standalone plans
+refuse unsupported storage options or dependent schema entries before creating the new generation.
+Other composite layouts and changes to predefined items remain outside S1, as do registers.
+See the [case h twin evidence](evidence/derived-caches/issue403-2342.md#through-apply-controls).
+
+In the shared native-free planner, the composite and populated `RefSInf` slice is admitted only by the verified
+MSSQL 8.3.27.2214 S1 executor; File, PostgreSQL, and other exact builds retain their previous boundaries.
+The reference still needs the complete active/staged descriptor and allocation proof, not merely the type-to-table
+cache. The standalone research command can display the guarded plan with `--dry-run`; executing this slice requires
+`--through-apply`, which verifies the exact profile. The earlier twin measurements do not establish live acceptance
+for these later integrated planner paths.
 
 ### 12.8 The first step: attributes of every primitive type on catalogs and documents
 

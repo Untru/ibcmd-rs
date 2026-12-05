@@ -14,7 +14,10 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
 use uuid::Uuid;
 
-use super::Inputs;
+use super::{
+    COMPOSITE_DISCRIMINATOR_TAG, Inputs, NUMBER_TAG, PATTERN_REFERENCE_TAG, PATTERN_TAG,
+    REFERENCE_TAG, STRING_TAG,
+};
 use crate::metadata_model::brace::{Brace, parse_row_strict};
 use crate::restructure::object::{RetainedInformationRegister, WorkflowShape};
 use crate::restructure::{
@@ -734,6 +737,63 @@ impl<'a> References<'a> {
         self.binding_id(id)
     }
 
+    /// The single non-indexed Number/String/direct-reference composite
+    /// measured for MSSQL S1-G. Resolve its one reference with the same
+    /// complete active + staged descriptor proof as a direct field.
+    fn mssql_s1g_binding(&self, pattern: &Brace) -> Result<Entry> {
+        let items = pattern.as_list().context("S1-G composite has no pattern")?;
+        ensure!(
+            items.len() == 4 && items.first().and_then(Brace::as_str) == Some(PATTERN_TAG),
+            "S1-G composite must contain exactly Number, String and one direct reference"
+        );
+        let mut tags = BTreeSet::new();
+        let mut reference = None;
+        for item in &items[1..] {
+            let fields = item
+                .as_list()
+                .context("S1-G composite item is not a list")?;
+            let tag = fields
+                .first()
+                .and_then(Brace::as_str)
+                .context("S1-G composite item has no tag")?;
+            let supported = matches!(tag, NUMBER_TAG | STRING_TAG | PATTERN_REFERENCE_TAG);
+            ensure!(
+                supported && tags.insert(tag),
+                "S1-G composite has unsupported or duplicate item"
+            );
+            if tag == PATTERN_REFERENCE_TAG {
+                let [_, identity] = fields else {
+                    anyhow::bail!("S1-G reference item has unexpected fields");
+                };
+                reference = Some(wire_id(
+                    identity
+                        .as_atom()
+                        .context("S1-G reference type is not a UUID")?,
+                )?);
+            }
+        }
+        self.binding_id(reference.context("S1-G composite reference is absent")?)
+    }
+
+    pub(super) fn mssql_s1g_types(&self, attribute: &AttributeFacts) -> Result<Vec<TypeEntry>> {
+        let entry = self.mssql_s1g_binding(&attribute.pattern_node)?;
+        let table = entry
+            .table
+            .context("validated composite reference has no table")?;
+        let refs = RefTables::default().with_table(&entry.object, &table.type_id, &table.sql);
+        let types = attribute_pattern_types(&attribute.name, &attribute.pattern_node, &refs)?;
+        ensure!(
+            types.iter().map(|part| part.tag.as_str()).eq([
+                COMPOSITE_DISCRIMINATOR_TAG,
+                NUMBER_TAG,
+                STRING_TAG,
+                REFERENCE_TAG
+            ]) && types.last().is_some_and(|part| !part.reference.is_empty()),
+            "S1-G composite lowering differs from the measured typed field"
+        );
+        Ok(types)
+    }
+
     fn binding_id(&self, id: Uuid) -> Result<Entry> {
         if let Some(entry) = self.bindings.borrow().get(&id) {
             return Ok(entry.clone());
@@ -1078,10 +1138,14 @@ impl<'a> References<'a> {
         field: &TypeEntry,
         nullable: bool,
     ) -> Result<String> {
-        if field.tag != "R" {
+        if field.tag != REFERENCE_TAG && field.tag != COMPOSITE_DISCRIMINATOR_TAG {
             return xdto::property_line(field, &attribute.name, nullable);
         }
-        let entry = self.binding(&attribute.pattern_node)?;
+        let entry = if field.tag == COMPOSITE_DISCRIMINATOR_TAG {
+            self.mssql_s1g_binding(&attribute.pattern_node)?
+        } else {
+            self.binding(&attribute.pattern_node)?
+        };
         let names = RefNames::build(&NamesTables {
             entries: vec![entry],
             rest: Vec::new(),

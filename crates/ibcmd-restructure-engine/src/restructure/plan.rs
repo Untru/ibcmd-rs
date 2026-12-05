@@ -33,7 +33,7 @@ use value::{ColumnValue, FolderCondition, FolderMarker};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::metadata_model::brace::{Brace, parse_row};
@@ -54,6 +54,15 @@ use crate::restructure::schema::{
 use crate::restructure::storage::EMPTY_GENERATION;
 use crate::restructure::xdto;
 use exact_name_allocation::ReusableNames;
+
+const PREDEFINED_STATE_TABLE_KIND: &str = "RefSInf";
+const PREDEFINED_INITIALIZED_COLUMN: &str = "_PDInitialized";
+const COMPOSITE_DISCRIMINATOR_TAG: &str = "E";
+const REFERENCE_TAG: &str = "R";
+const NUMBER_TAG: &str = "N";
+const STRING_TAG: &str = "S";
+const PATTERN_TAG: &str = "Pattern";
+const PATTERN_REFERENCE_TAG: &str = "#";
 
 /// The staged image against the stored one, reduced to what the plan reads.
 #[derive(Clone, Debug, Default)]
@@ -112,6 +121,10 @@ pub struct PlanOptions {
     /// Native numbering policy for existing configurations. The historical
     /// monotonically increasing policy remains the default.
     pub name_allocation: NameAllocation,
+    /// Evidence from the MSSQL S1-G case h: only the bound native SQL
+    /// executor can rebuild populated predefined-state heaps and the
+    /// measured composite addition. Portable backends must leave this off.
+    pub mssql_s1g_scope: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -288,6 +301,16 @@ impl TablePlan {
             copy_values: Vec::new(),
             create: true,
         }
+    }
+
+    pub(super) fn copies_predefined_state(&self) -> bool {
+        !self.create
+            && self.table.name.strip_prefix('_').is_some_and(|name| {
+                name.strip_prefix(PREDEFINED_STATE_TABLE_KIND)
+                    .is_some_and(|number| {
+                        !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
     }
 }
 
@@ -1156,6 +1179,7 @@ struct Stored<'a> {
     main_names: &'a DbNames,
     predefined: &'a BTreeSet<String>,
     references: &'a references::References<'a>,
+    mssql_s1g_scope: bool,
 }
 
 /// What the objects share while they are planned one after another.
@@ -1383,6 +1407,8 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         main_names: &main_names,
         predefined: &inputs.predefined_tables,
         references: &references,
+        mssql_s1g_scope: options.mssql_s1g_scope
+            && options.name_allocation == NameAllocation::AppendOnly,
     };
 
     // The created objects take their numbers first, all of them (`create::allocate`: the main tables, then the
@@ -1435,9 +1461,13 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             reserves.remove(0);
             running.reserve();
         }
-        let (object, entry) =
+        let (object, entry, companion) =
             plan_object(&stored, &mut running, &mut reusable, item, options.method)?;
         entries.push((object.object.clone(), entry));
+        if let Some(companion) = companion {
+            let name = TableView::new(&companion)?.name().to_owned();
+            entries.push((name, companion));
+        }
         objects.push(object);
     }
     for _ in reserves {
@@ -1618,7 +1648,7 @@ fn plan_object(
     reusable: &mut Option<ReusableNames>,
     item: &Prepared,
     method: Method,
-) -> Result<(ObjectPlan, Brace)> {
+) -> Result<(ObjectPlan, Brace, Option<Brace>)> {
     let new_facts = &item.new;
     let kind = new_facts.kind();
     let object = format!("{}{}", kind.table_kind(), item.number);
@@ -1694,32 +1724,50 @@ fn plan_object(
     }
     // The tables the object's other names stand for. The change-registration table of an exchange
     // plan (`ReferenceChngR`, `DocumentChngR`) is not rebuilt with the object (cases a2, b); the
-    // predefined-data table (`RefSInf`) is empty for a catalog without predefined items and was not
-    // rebuilt either, but for the catalog that has them (14 of 75) the platform rebuilt it with the
-    // object (case h): that one is refused. Any other table of the object is refused.
+    // predefined-data table (`RefSInf`) stays put when empty. In case h the platform rebuilt the
+    // populated table after the catalog, copying its state without modifying its definition.
     let change_registration = format!("{}ChngR", kind.table_kind());
+    let mut companion = None;
     for entry in stored.main_names.entries_of(new_facts.uuid()) {
         if entry.kind == kind.table_kind() {
             continue;
         }
         let table = format!("{}{}", entry.kind, entry.number);
-        if stored.schema.position(&table).is_none() {
+        let Some(position) = stored.schema.position(&table) else {
+            continue;
+        };
+        if entry.kind == change_registration {
             continue;
         }
-        let harmless = if typed_companions.contains(&table) || entry.kind == change_registration {
-            true
-        } else if entry.kind == "RefSInf" {
-            !stored.predefined.contains(&table)
-        } else {
-            false
-        };
-        if !harmless {
-            bail!(
-                "{} {} has the companion table {table}: the platform rebuilds it with the object (predefined data?), not supported",
-                kind.label(),
-                new_facts.name()
-            );
+        if typed_companions.contains(&table) {
+            continue;
         }
+        if entry.kind == PREDEFINED_STATE_TABLE_KIND {
+            if !stored.predefined.contains(&table) {
+                continue;
+            }
+            if stored.mssql_s1g_scope
+                && kind == ObjectKind::Catalog
+                && method == Method::Rebuild
+                && companion.is_none()
+                && item.change.removed.is_empty()
+                && item.change.retyped.is_empty()
+                && item.change.reindexed.is_empty()
+                && item
+                    .change
+                    .added
+                    .iter()
+                    .all(|uuid| new_facts.attributes().iter().any(|attr| &attr.uuid == uuid))
+            {
+                companion = Some(stored.schema.tables()[position].clone());
+                continue;
+            }
+        }
+        bail!(
+            "{} {} has the companion table {table}: the platform rebuilds it with the object (predefined data?), not supported",
+            kind.label(),
+            new_facts.name()
+        );
     }
     let old_position = stored
         .schema
@@ -1908,6 +1956,20 @@ fn plan_object(
         let entries = stored
             .references
             .types(attribute)
+            .or_else(|original| {
+                if stored.mssql_s1g_scope
+                    && indexing == 0
+                    && method == Method::Rebuild
+                    && matches!(kind, ObjectKind::Catalog | ObjectKind::Document)
+                {
+                    stored
+                        .references
+                        .mssql_s1g_types(attribute)
+                        .with_context(|| original.to_string())
+                } else {
+                    Err(original)
+                }
+            })
             .with_context(|| format!("attribute {}", attribute.name))?;
         let nullable = new_facts.nullable(attribute, has_folder);
         let number = match reusable {
@@ -2081,10 +2143,15 @@ fn plan_object(
     if old_tables.len() + created.len() != new_tables.len() {
         bail!("the rebuild changes the number of tables of {object}");
     }
-    let every_addition: Vec<&Addition> = additions
+    let mut new_fields_by_column = HashMap::new();
+    for addition in additions
         .iter()
-        .chain(sections.iter().flat_map(|section| section.additions.iter()))
-        .collect();
+        .chain(sections.iter().flat_map(|section| &section.additions))
+    {
+        for column in field_columns(&addition.field)? {
+            new_fields_by_column.insert(column.name, addition);
+        }
+    }
     let mut tables = Vec::new();
     for (index, after) in new_tables.into_iter().enumerate() {
         let Some(before) = old_tables.get(index) else {
@@ -2121,10 +2188,7 @@ fn plan_object(
             }
             // The new field this column belongs to (`_Fld1`, `_Fld1_S`, ...): its first type entry
             // and the folder marker of a nullable one.
-            let new_field = every_addition.iter().find(|addition| {
-                let base = format!("_{}", addition.field.name);
-                column.name == base || column.name.starts_with(&format!("{base}_"))
-            });
+            let new_field = new_fields_by_column.get(&column.name).copied();
             let widened = widenings
                 .iter()
                 .any(|widening| column.name == format!("_{}", widening.after.name));
@@ -2147,6 +2211,57 @@ fn plan_object(
             insert_columns,
             insert_values,
             copy_values,
+            create: false,
+        });
+    }
+    if let Some(companion) = &companion {
+        let view = TableView::new(companion)?;
+        let [table] = physical_tables(&view)?.try_into().map_err(|_: Vec<_>| {
+            anyhow::anyhow!(
+                "unsupported subtable in predefined-data companion {}",
+                view.name()
+            )
+        })?;
+        ensure!(
+            table.inline_pk.is_none()
+                && table.indexes.is_empty()
+                && table.columns.first().is_some_and(|column| {
+                    column.name == PREDEFINED_INITIALIZED_COLUMN
+                        && matches!(column.sql_type, SqlType::Boolean | SqlType::Binary(1))
+                        && !column.nullable
+                })
+                && table
+                    .columns
+                    .iter()
+                    .all(|column| { !column.identity && column.sql_type != SqlType::Timestamp }),
+            "unsupported predefined-data companion table {}",
+            view.name()
+        );
+        let copy_values = table
+            .columns
+            .iter()
+            .map(|column| ColumnValue::Source {
+                table: table.name.clone(),
+                column: column.name.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut companion_sources: Vec<_> =
+            tables.iter().map(|plan| plan.table.name.as_str()).collect();
+        companion_sources.push(&table.name);
+        let insert_values = copy_values
+            .iter()
+            .map(|value| value.mssql(&companion_sources))
+            .collect::<Result<Vec<_>>>()?;
+        tables.push(TablePlan {
+            old_columns: table.columns.clone(),
+            insert_columns: table
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            insert_values,
+            copy_values,
+            table,
             create: false,
         });
     }
@@ -2199,6 +2314,7 @@ fn plan_object(
             created: false,
         },
         entry,
+        companion,
     ))
 }
 
@@ -3098,6 +3214,23 @@ impl Plan {
                 Phase::Guard,
                 format!("verify source register key and fields {}", relation.name),
                 crate::restructure::script::read_only_relation_guard(&relation),
+                Vec::new(),
+                None,
+            );
+        }
+        for table in self
+            .tables()
+            .filter(|table| table.copies_predefined_state())
+        {
+            let mut guard = String::new();
+            crate::restructure::script::guard_predefined_state(&mut guard, &table.table);
+            push(
+                Phase::Guard,
+                format!(
+                    "the predefined-state heap {} can be recreated",
+                    table.table.name
+                ),
+                guard,
                 Vec::new(),
                 None,
             );

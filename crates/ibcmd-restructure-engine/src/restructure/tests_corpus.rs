@@ -29,7 +29,10 @@ struct Snapshot {
 
 impl Snapshot {
     fn open(db: &str, label: &str) -> Option<Self> {
-        let root = lab()?;
+        Self::open_at(lab()?, db, label)
+    }
+
+    fn open_at(root: PathBuf, db: &str, label: &str) -> Option<Self> {
         let dir = root.join("snap").join(db).join(label);
         let text = std::fs::read_to_string(dir.join("svc.json")).ok()?;
         Some(Self {
@@ -403,6 +406,97 @@ native: {:?}",
         .map(|position| ours.view(position).unwrap().name().to_owned())
         .collect();
     assert_eq!(tail, rebuilt);
+}
+
+/// A separate staged/native pair for case h, with the original attribute types
+/// and tabular-section changes, captured with `scripts/restructure-lab/snapshot.py`.
+#[test]
+#[ignore = "requires the full issue 403 case h lab snapshots"]
+fn corpus_plan_of_full_case_h_equals_the_native_result() {
+    let root = PathBuf::from(
+        std::env::var_os("IBCMD_RS_S1G_H_LAB").expect("set the case h snapshot store"),
+    );
+    let staged = Snapshot::open_at(root.clone(), "ibcmd_rs_04_403_c_own", "before").unwrap();
+    let native = Snapshot::open_at(root, "ibcmd_rs_403_bsp311_2342", "native-final").unwrap();
+    let mut inputs = inputs_of(&staged);
+    let sizes = std::fs::read_to_string(staged.dir.join("tables.tsv")).unwrap();
+    for (name, count) in sizes.lines().filter_map(|line| line.split_once('\t')) {
+        if name.starts_with("_RefSInf") && count.split('\t').next().unwrap() != "0" {
+            inputs.predefined_tables.insert(name[1..].to_owned());
+        }
+    }
+    let options = PlanOptions {
+        mssql_s1g_scope: true,
+        ..PlanOptions::default()
+    };
+    let plan = plan(&inputs, &options).unwrap();
+    assert!(
+        plan.new_schema == native.schema(),
+        "case h DBSchema differs"
+    );
+    let native_names = inflate(&native.row("Params", "DBNames").unwrap()).unwrap();
+    assert!(
+        plan.new_names_text == native_names,
+        "case h DBNames differs"
+    );
+
+    let mut count = 0;
+    for (name, part) in native.rows("Params").keys() {
+        if *part != 0 || !name.ends_with(".si") {
+            continue;
+        }
+        let expected = inflate(&native.row("Params", name).unwrap()).unwrap();
+        let proposed = plan.caches.iter().find(|update| update.row_name == *name);
+        let unchanged;
+        let bytes = if let Some(update) = proposed {
+            assert!(!update.what.contains("approximate"), "approximate {name}");
+            &update.row
+        } else {
+            unchanged = staged.row("Params", name).unwrap();
+            &unchanged
+        };
+        assert!(
+            inflate(bytes).unwrap() == expected,
+            "case h cache {name} differs"
+        );
+        count += 1;
+    }
+    assert_eq!(count, 16);
+
+    let companions: Vec<_> = plan
+        .tables()
+        .filter(|table| table.copies_predefined_state())
+        .collect();
+    let [companion] = companions.as_slice() else {
+        panic!("expected one populated companion rebuild")
+    };
+    assert_eq!(companion.table.name, "_RefSInf3901");
+    assert_eq!(companion.insert_columns, ["_PDInitialized", "_Fld2683"]);
+    assert_eq!(
+        companion.insert_values,
+        ["T3._PDInitialized", "T3._Fld2683"]
+    );
+
+    let (object, addition) = plan
+        .objects
+        .iter()
+        .find_map(|object| {
+            object
+                .additions
+                .iter()
+                .find(|addition| addition.name == "ДемоСоставной")
+                .map(|addition| (object, addition))
+        })
+        .unwrap();
+    let table = &object.tables[0];
+    let column = format!("_{}_TYPE", addition.field.name);
+    let index = table
+        .insert_columns
+        .iter()
+        .position(|name| name == &column)
+        .unwrap();
+    // The first native generation loads Undefined into the composite column.
+    assert_eq!(table.insert_values[index], "0x01");
 }
 
 /// The plan of case a2 made from the staged snapshot against what the native apply produced.

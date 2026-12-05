@@ -6,6 +6,7 @@ use crate::restructure::schema::{Column, SqlType, TypeEntry, sql_type};
 
 /// Measured empty value-storage payload, shared by typed backend lowerers.
 pub use ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES;
+const COMPOSITE_DISCRIMINATOR_COLUMN_SUFFIX: &str = "_TYPE";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FolderMarker {
@@ -34,11 +35,16 @@ pub struct FolderCondition {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NativeDefault {
     BooleanFalse,
+    /// Undefined discriminator of the measured S1-G composite field.
+    UndefinedDiscriminator,
     EmptyReference,
     EmptyTableKey,
     ZeroBinary(u32),
     UndefinedValueStorage,
-    NumericZero { precision: u32, scale: u32 },
+    NumericZero {
+        precision: u32,
+        scale: u32,
+    },
     IntegerZero,
     EmptyDate,
     EmptyString,
@@ -51,6 +57,12 @@ impl NativeDefault {
             SqlType::Boolean => Self::BooleanFalse,
             SqlType::Reference => Self::EmptyReference,
             SqlType::TableKey => Self::EmptyTableKey,
+            SqlType::Binary(1)
+                if entry.is_some_and(|entry| entry.tag == super::COMPOSITE_DISCRIMINATOR_TAG)
+                    && column.name.ends_with(COMPOSITE_DISCRIMINATOR_COLUMN_SUFFIX) =>
+            {
+                Self::UndefinedDiscriminator
+            }
             SqlType::Binary(length) => Self::ZeroBinary(length),
             SqlType::VarBinaryMax => match entry {
                 Some(entry)
@@ -76,6 +88,10 @@ impl NativeDefault {
     pub fn mssql(&self) -> String {
         match self {
             Self::BooleanFalse => "0x00".into(),
+            Self::UndefinedDiscriminator => format!(
+                "0x{}",
+                crate::text::hex_upper(&ibcmd_restructure::schema::UNDEFINED_DISCRIMINATOR)
+            ),
             Self::EmptyReference => format!("0x{}", "00".repeat(16)),
             Self::EmptyTableKey => format!("0x{}", "00".repeat(4)),
             Self::ZeroBinary(length) => format!("0x{}", "00".repeat(*length as usize)),
@@ -243,6 +259,32 @@ mod tests {
         assert_eq!(
             NativeDefault::EmptyDate.mssql(),
             "CAST('2001-01-01T00:00:00' AS DATETIME2(0))"
+        );
+    }
+
+    #[test]
+    fn measured_composite_discriminator_is_typed_undefined_not_zero() {
+        let composite = TypeEntry::new("E", 0, 0, "", 0);
+        let mut discriminator = column(SqlType::Binary(1), false);
+        discriminator.name = "_Fld10_TYPE".into();
+        let value =
+            ColumnValue::default_for(&discriminator, "_Reference20", None, Some(&composite))
+                .unwrap();
+        assert_eq!(
+            value,
+            ColumnValue::Default {
+                value: NativeDefault::UndefinedDiscriminator,
+                column_type: SqlType::Binary(1),
+                when: None,
+            }
+        );
+        assert_eq!(value.mssql(&["_Reference20"]).unwrap(), "0x01");
+        assert_eq!(
+            ColumnValue::default_for(&discriminator, "_Reference20", None, None)
+                .unwrap()
+                .mssql(&["_Reference20"])
+                .unwrap(),
+            "0x00"
         );
     }
 

@@ -347,6 +347,9 @@ fn plan_options(args: &MssqlRestructureArgs) -> PlanOptions {
         names_version: args.names_version.clone(),
         skip_xdto: args.skip_xdto,
         skip_registry: args.skip_registry,
+        // Only through-apply verifies the exact 2214 profile. The standalone
+        // research command may show the plan, but cannot execute this slice.
+        mssql_s1g_scope: args.through_apply || args.dry_run,
         method: if args.alter_add {
             Method::AlterAdd
         } else {

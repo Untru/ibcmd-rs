@@ -347,6 +347,9 @@ pub(super) fn attribute_pattern_types(
     }
     let items = refs.expand(&items[1..])?;
     let items = items.as_slice();
+    if items.is_empty() {
+        bail!("attribute {name} has no resolved type pattern items");
+    }
     let reference = |item: &Brace| -> Option<String> {
         let fields = item.as_list()?;
         if fields.first().and_then(Brace::as_str) != Some("#") {
@@ -962,3 +965,30 @@ pub(crate) fn node_entry(
 
 #[cfg(test)]
 mod defined_graph_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_composite_with_one_reference_keeps_its_typed_column() {
+        let refs = RefTables::default()
+            .with_table("a", "a_type", "Reference33")
+            .with_table("b", "b_type", "Enum51");
+        let pattern = |text: &[u8]| crate::metadata_model::brace::parse_row(text).unwrap();
+        let one = pattern(br##"{"Pattern",{"#",a_type},{"S",15,1},{"N",10,2}}"##);
+        let types = attribute_pattern_types("Test", &one, &refs).unwrap();
+        assert_eq!(
+            types,
+            vec![
+                TypeEntry::new("E", 0, 0, "", 0),
+                TypeEntry::new("N", 10, 2, "", 0),
+                TypeEntry::new("S", 0x8000_000f, 0, "", 0),
+                TypeEntry::new("R", 0, 0, "Reference33", 3),
+            ]
+        );
+        let two = pattern(br##"{"Pattern",{"#",a_type},{"#",b_type},{"N",10,2}}"##);
+        let types = attribute_pattern_types("Test", &two, &refs).unwrap();
+        assert_eq!(types.last(), Some(&TypeEntry::new("R", 0, 0, "", 4)));
+    }
+}

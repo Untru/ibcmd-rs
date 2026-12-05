@@ -163,6 +163,10 @@ fn count(node: &Brace) -> Result<usize> {
 
 /// Existing canonical tagged metadata-reference shape; keeps nil as an empty value.
 fn metadata_target(node: &Brace) -> Result<String> {
+    Ok(metadata_target_atom(node)?.to_ascii_lowercase())
+}
+
+pub(super) fn metadata_target_atom(node: &Brace) -> Result<&str> {
     let [tag, class, target] = node.as_list().context("reference is not a list")? else {
         anyhow::bail!("reference wrapper arity");
     };
@@ -175,10 +179,12 @@ fn metadata_target(node: &Brace) -> Result<String> {
         anyhow::bail!("reference target arity");
     };
     ensure!(version.as_atom() == Some("1"), "reference target version");
-    uuid(target.as_atom().context("reference target atom")?)
+    let target = target.as_atom().context("reference target atom")?;
+    ensure!(root::is_uuid(target), "invalid UUID {target}");
+    Ok(target)
 }
 
-fn set_links(value: &Brace) -> Result<Vec<String>> {
+pub(super) fn set_link_members(value: &Brace) -> Result<&[Brace]> {
     let [tag, class, body] = value.as_list().context("set aggregate list")? else {
         anyhow::bail!("set aggregate arity");
     };
@@ -194,8 +200,12 @@ fn set_links(value: &Brace) -> Result<Vec<String>> {
         version.as_atom() == Some("0") && count(n)? == members.len(),
         "set aggregate version/count"
     );
+    Ok(members)
+}
+
+fn set_links(value: &Brace) -> Result<Vec<String>> {
     let mut seen = BTreeSet::new();
-    members
+    set_link_members(value)?
         .iter()
         .map(|member| {
             let id = metadata_target(member)?;
