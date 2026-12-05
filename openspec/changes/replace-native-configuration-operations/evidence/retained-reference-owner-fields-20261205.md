@@ -136,3 +136,32 @@ controls for mixed descriptor/registration edits, own-field removals and
 type changes, historical 1529 allocation cleanup, other structural owners,
 distributed registration and arbitrary composition require separate
 implementation and acceptance. This evidence does not close issue #817.
+
+## Fresh File retirement cycle (2026-12-05)
+
+The public XML preparation gap was reproduced (apply refused an absent
+inline deletion census) and corrected in the shared staging route. It now
+derives distinct flag-1 inline member retirements from the active descriptor
+preimage and complete effective postimage; physical Config removals remain
+flag-0. Moved/live aliases are refused before staging rather than called
+retired. The repeated selected-import proof uses the active, not already
+staged, preimage so an un-published addition is not reported as a deletion.
+
+Sealed clean `b958f5af57670f8aa6c01e89a2a8640b858504c5`, binary SHA-256
+`f954758062e016bdab7eaca3d09ec60f0450a5b68a42f0761041d1b3b9196943`.
+`tools/own-retained-reference-file.py --owner-fields --retire-fields`
+completed both exact profiles 8.3.27.2214 and 8.5.1.1529: 28/28 public
+CLI steps, including initial import/apply/export, edit, retirement, repeat
+and restored-copy reapply/export. Source identity checks passed; no native
+invocations. These are separate from the populated File engine structural
+tests and from pending populated SQL retirement evidence.
+
+Manifest `own-retained-reference-file-1158b39dea7444708bd0660a6fbc9ac4/manifest.json`,
+SHA-256 `666f8f2a8fa93e6b2724600e72e30869496ca67571224e07fa831b5785d53da2`.
+Both owned case directories independently verified absent after immediate
+cleanup (19,754,873 and 19,764,610 bytes removed, respectively; only the
+9,879-byte manifest retained). The previously recorded small technically
+blocked Node cache remains accounted under the revised immediate-cleanup
+rule; no bypass or new compilation cache. Adequate space was checked before
+the later runs. SQL data/recovery and remaining historical allocations are
+still measured separately; #817 remains open.

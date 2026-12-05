@@ -223,5 +223,37 @@ possible store type. Unmeasured nil Location remains outside this proof.
 The corrected own-only `combined_functional_option_preserves_qualified_form_references_both_profiles`
 passed **1/1** on both exact profiles (98.97 seconds in the debug harness).
 
-Sealed SQL runtime acceptance remains required; task 6-fo-programmatic
-is not yet checked.
+## Fresh unified candidate (2026-12-05)
+
+Re-ran both scoped SQL scenarios on the same clean platform-free binary
+`b958f5af57670f8aa6c01e89a2a8640b858504c5`, SHA-256
+`f954758062e016bdab7eaca3d09ec60f0450a5b68a42f0761041d1b3b9196943`.
+The commands use `tools/own-functional-option-stores-sql.py` with
+`--scenario order-privilege` or `--scenario programmatic-catalog`, each
+backend/profile separately and the sealed identity and owned-target guard.
+All eight completed successfully, including 20 positive transitions and
+four intentional non-Boolean visibility refusals with unchanged preimage
+and own reset. The four programmatic runs retain two populated Catalog
+records with opposite Boolean values and one nonempty string Constant;
+physical schema and unrelated data remain exact. No native invocations.
+
+| Scenario | Backend / profile | Manifest under lab root | SHA-256 |
+| --- | --- | --- | --- |
+| order-privilege | MSSQL 27 | `own-functional-option-stores-sql-cdce6d8c53e04f0b84ef4d8a139d3b03/manifest.json` | `5ce3aa6ed6ae4da58018ee279b5fd7cd20d884a6b8f68cc025a2de87536739da` |
+| order-privilege | PostgreSQL 27 | `own-functional-option-stores-sql-6b229686df3641aaad8e978c77dcf7e8/manifest.json` | `69da56f119779fcfea01030e8971767c9f33cccd3ed8c5a13d5c39463fb19466` |
+| order-privilege | MSSQL 85 | `own-functional-option-stores-sql-2d5de604481e44aeb47b24f2b3dd9529/manifest.json` | `27ef5f6555307b1593e54c87c1016c4741eff5d8777fa9ea18a43e23afb310d1` |
+| order-privilege | PostgreSQL 85 | `own-functional-option-stores-sql-a42f88bb48924dd294922fefcb7c1b81/manifest.json` | `e9333110dd7419827eeeaeae16c2b1118db48ccfa3b89c1146d873cd3fec7b22` |
+| programmatic-catalog | MSSQL 27 | `own-functional-option-stores-sql-eb5761933ef245939666af23e7d3e16b/manifest.json` | `73ba44b69cc39452caf9b9067c858137693ffd60c2156a2dafef381472474790` |
+| programmatic-catalog | PostgreSQL 27 | `own-functional-option-stores-sql-3ba114f6439e4d46bfc58da155d30a61/manifest.json` | `28b1a921bdba61e10416f8aa5c0ee8631028ead990ab78a93337ebee1fbd7694` |
+| programmatic-catalog | MSSQL 85 | `own-functional-option-stores-sql-20c011a31dca47f1a2618437ec56bb38/manifest.json` | `106ca4816befd571dfb06584db08c227f514bb0a2f61ff3a8bd391a5dffd8311` |
+| programmatic-catalog | PostgreSQL 85 | `own-functional-option-stores-sql-261191f59cec481984b5f025e9c5fc5e/manifest.json` | `f576aea9459b6422ed50c59459442d13df8cae0256a910e4b085701635313fe4` |
+
+All eight owned databases were dropped and their absence independently
+verified, their generated source seeds and case scratch removed immediately
+after each case (39,713,672 bytes total, excluding physical DB files).
+Retained compact manifests, minimal logs and normalized census snapshots
+total 40,034,243 bytes; these substantiate the exact preservation checks,
+not full database copies. No garbage remains from this matrix.
+The measured 6-fo-order / 6-fo-programmatic lanes are confirmed on the
+unified candidate; unmeasured nil/disabled and other store classes remain
+separate requirements. Full project CI and issue #817 closure are not implied.
