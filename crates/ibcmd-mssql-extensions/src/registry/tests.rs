@@ -209,14 +209,14 @@ fn named_local_active_root_validates_whole_registry_and_exact_name() {
     };
     let selected = entry(1, "Patch", 1, 1, false);
     assert_eq!(
-        named_local_active_root(&[selected.clone()], "Patch")
+        named_local_active_root(std::slice::from_ref(&selected), "Patch")
             .unwrap()
             .unwrap()
             .to_hex(),
         "07".repeat(20)
     );
     assert!(
-        named_local_active_root(&[selected.clone()], "patch")
+        named_local_active_root(std::slice::from_ref(&selected), "patch")
             .unwrap()
             .is_none()
     );
