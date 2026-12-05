@@ -72,7 +72,9 @@ def xml_tree(data):
     try:
         # No comments, processing instructions or unclassified extensions can
         # disappear in a one-way comparison. Only layout whitespace is ignored.
-        require(b'<!' not in data and data.count(b'<?') == 1, 'unsupported XML markup')
+        declaration = rb'(?:\xef\xbb\xbf)?<\?xml\s+version\s*=\s*(["\'])1\.0\1\s+encoding\s*=\s*(["\'])(?i:UTF-8)\2\s*\?>'
+        require(re.match(declaration, data) is not None and b'<!' not in data and data.count(b'<?') == 1,
+                'missing UTF-8 XML declaration or unsupported XML markup')
         return ET.fromstring(data)
     except ET.ParseError as error:
         raise RuntimeError('invalid spreadsheet XML') from error
@@ -191,7 +193,9 @@ def parse_versions(plain):
         result[name.lower()] = generation.bytes_le.hex() + '00000000'
         offset = match.end()
     require(not text[offset:].strip(), 'trailing versions text')
-    return {key: value for key, value in result.items() if key not in ('', 'root', 'version', 'versions')}
+    services = {'', 'root', 'version', 'versions'}
+    require(services <= set(result), 'missing own-compiled versions service entry')
+    return {key: value for key, value in result.items() if key not in services}
 
 
 def bind_cdi(ids, versions, expected, stored):
@@ -224,6 +228,23 @@ def bind_direct(path, parent, directory=False, saved=None):
     require(identity[0].parent == parent[0] and (path.is_dir() if directory else path.is_file()), 'unowned or wrong-kind direct child')
     require(saved is None or saved == identity, 'saved child identity changed')
     return identity
+
+
+def verify_registered(work, work_identity, dirs, files, pending):
+    """Recheck every claimed identity; never re-adopt a changed path.
+
+    Pending paths were proven absent (or rejected there), not created and
+    bound successfully. Any pending occupant blocks whole-case deletion.
+    """
+    for path, saved in dirs.items():
+        bind_direct(path, work_identity, directory=True, saved=saved)
+    for path, saved in files.items():
+        parent = work_identity if path.parent == work else dirs[path.parent]
+        bind_direct(path, parent, saved=saved)
+    for path in pending:
+        require_absent(path)
+    direct = set(dirs) | {path for path in files if path.parent == work}
+    require(set(work.iterdir()) == direct, 'unexpected unregistered direct child; retain case untouched')
 
 
 def write_tree(folder, tree):
@@ -261,7 +282,7 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
     require(shutil.disk_usage(LAB).free >= SQL.RESERVE + PEAK, 'insufficient per-case reserve')
     work = root / ('file-' + profile)
     identity, created = None, False
-    dirs = {}
+    dirs, files, pending = {}, {}, set()
     case = {'profile': profile, 'owned_work': str(work), 'success': False, 'steps': [], 'proofs': {}, 'native_invocations': 0}
     manifest['cases'].append(case)
     save = lambda: SQL.save(root / 'manifest.json', manifest)
@@ -270,12 +291,35 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
     tmp = work / 'tmp'
     env.update(TEMP=str(tmp), TMP=str(tmp))
 
+    def expect_new(path):
+        require(path not in dirs and path not in files and path not in pending, 'path already registered')
+        pending.add(path)  # Record even a refused occupant; never delete it.
+        require_absent(path)
+
     def remember_dir(path):
+        require(path in pending, 'unplanned directory creation')
         dirs[path] = bind_direct(path, identity, directory=True)
+        pending.remove(path)
 
     def check_dir(path):
         require(path in dirs, 'unregistered owned directory')
         return bind_direct(path, identity, directory=True, saved=dirs[path])
+
+    def parent_of(path):
+        return identity if path.parent == work else check_dir(path.parent)
+
+    def remember_file(path, own_mutation=False):
+        require(path in pending or (own_mutation and path in files), 'unplanned file output or rebind')
+        files[path] = bind_direct(path, parent_of(path))
+        pending.discard(path)
+
+    def check_file(path):
+        require(path in files, 'unregistered owned file')
+        return bind_direct(path, parent_of(path), saved=files[path])
+
+    def check_custody():
+        require(OWN.path_identity(work) == identity and OWN.path_identity(root) == root_identity, 'owned case identity changed')
+        verify_registered(work, identity, dirs, files, pending)
 
     def call(label, command):
         require(OWN.path_identity(work) == identity and OWN.path_identity(root) == root_identity, 'owned case identity changed')
@@ -283,6 +327,7 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         check_dir(work / 'data')
         require(shutil.disk_usage(LAB).free >= SQL.RESERVE, 'lab reserve exhausted')
         require(SQL.fixture.sha(args.binary) == args.binary_sha256.lower(), 'sealed binary changed')
+        check_custody()
         proc = subprocess.run([str(args.binary), *map(str, command)], cwd=work, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=300, creationflags=subprocess.CREATE_NO_WINDOW)
         case['steps'].append({'label': label, 'exit': proc.returncode,
@@ -297,32 +342,54 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
 
     def target(database, creating=False):
         require(database.name in ('db', 'restored'), 'unowned File target')
-        database_identity = check_dir(database)
+        check_dir(database)
         file = database / '1Cv8.1CD'
         if creating:
             require_absent(file)
         else:
-            bind_direct(file, database_identity)
+            check_file(file)
         return file
 
     def image(database):
         file = target(database)
-        return bind_direct(file, dirs[database]), SQL.fixture.sha(file)
+        image_identity = check_file(file)
+        sha = SQL.fixture.sha(file)
+        check_file(file)
+        return image_identity, sha
 
-    def config(label, database, command, *arguments):
-        target(database, creating=command == ['create'])
+    def config(label, database, command, *arguments, mutation=False):
+        creating = command == ['create']
+        if creating:
+            require(mutation, 'create must register owned image mutation')
+            check_dir(database)
+            expect_new(database / '1Cv8.1CD')
+        file = target(database, creating=creating)
+        backup = database / '1Cv8.1CD.ibcmd-rs.bak'
+        if mutation and backup not in files and backup not in pending:
+            expect_new(backup)
+        # call rechecks every saved/pending path immediately before launch.
+        # Rebind an image only after an explicitly authorized successful
+        # creating/importing/applying operation, never a read or the no-op.
         call(label, ['infobase', *command, '--db-path=' + str(database), '--platform=' + profile,
                      '--data=' + str(work / 'data'), *arguments])
+        if mutation:
+            remember_file(file, own_mutation=True)
+            try:
+                backup.lstat()
+            except FileNotFoundError:
+                require(backup in pending, 'successful mutation removed previously registered backup')
+            else:
+                remember_file(backup, own_mutation=True)
         target(database)
 
     def import_source(label, database, folder, expected):
         require(read_tree(folder, check_dir(folder)) == expected, 'authored import source changed')
-        config(label, database, ['config', 'import'], folder)
+        config(label, database, ['config', 'import'], folder, mutation=True)
 
     def check_export(label, database, source, edited, active=False):
         unchanged = image(database)
         output = work / label
-        require_absent(output)
+        expect_new(output)
         config(label, database, ['config', 'export'], *(['--db'] if active else []), output)
         remember_dir(output)
         actual = read_tree(output, dirs[output])
@@ -349,7 +416,7 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
     def raw_selected(label, database, filename):
         unchanged = image(database)
         output = work / label
-        require_absent(output)
+        expect_new(output)
         # Public read-only raw row query: --file-infobase explicitly selects
         # the File reader, despite the legacy command's mssql-dump-config name.
         # This reader always folds a completed stage, even without the main
@@ -386,18 +453,18 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         # returns the exact packed and unpacked bytes of the selected entry.
         unchanged = image(database)
         archive = work / (label + '.cf')
-        require_absent(archive)
+        expect_new(archive)
         config(label + '-save-db', database, ['config', 'save'], '--db', archive)
-        archive_identity = bind_direct(archive, identity)
+        remember_file(archive)
         archive_sha = SQL.fixture.sha(archive)
         output = work / label
-        require_absent(output)
+        expect_new(output)
         call(label + '-extract', ['cf', 'extract', archive, 'versions', output])
         remember_dir(output)
         files = read_tree(output, dirs[output])
         require(set(files) == {'packed.bin', 'unpacked.bin'}, 'unexpected version extraction artifacts')
         require(inflate_complete(files['packed.bin'], 64 * 1024) == files['unpacked.bin'], 'extracted packed and plain versions disagree')
-        bind_direct(archive, identity, saved=archive_identity)
+        check_file(archive)
         require(SQL.fixture.sha(archive) == archive_sha and image(database) == unchanged, 'active version read changed source')
         return files['packed.bin']
 
@@ -414,23 +481,23 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         created = True
         identity = bind_direct(work, root_identity, directory=True)
         for folder in (tmp, work / 'data'):
-            require_absent(folder)
+            expect_new(folder)
             folder.mkdir()
             remember_dir(folder)
         db = work / 'db'
-        require_absent(db)
+        expect_new(db)
         db.mkdir()
         remember_dir(db)
         source, edit = work / 'source', work / 'edit'
-        require_absent(source)
+        expect_new(source)
         write_tree(source, old)
         remember_dir(source)
-        require_absent(edit)
+        expect_new(edit)
         write_tree(edit, changed)
         remember_dir(edit)
-        config('create', db, ['create'], '--create-database', '--locale=en_US')
+        config('create', db, ['create'], '--create-database', '--locale=en_US', mutation=True)
         import_source('initial-import', db, source, old)
-        config('initial-apply', db, ['config', 'apply'], '--dynamic=disable', '--force')
+        config('initial-apply', db, ['config', 'apply'], '--dynamic=disable', '--force', mutation=True)
         baseline_cdi = check_export('baseline-export', db, old, False)
         baseline_raw = check_raw('baseline-raw', db, False)
         file = db / '1Cv8.1CD'
@@ -445,9 +512,9 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         require(case['proofs']['staged-active-export']['raw_versions_sha256'] == case['proofs']['baseline-export']['raw_versions_sha256'],
                 'active raw versions changed during staging')
         require(image(db) == staged_image, 'stage export modified database')
-        config('edit-apply', db, ['config', 'apply'], '--dynamic=disable', '--force')
+        config('edit-apply', db, ['config', 'apply'], '--dynamic=disable', '--force', mutation=True)
         backup = db / '1Cv8.1CD.ibcmd-rs.bak'
-        backup_identity = bind_direct(backup, dirs[db])
+        backup_identity = check_file(backup)
         require(SQL.fixture.sha(backup) == staged, 'recovery backup differs from exact staged preimage')
         settled_image = image(db)
         applied_cdi = check_export('applied-export', db, changed, True)
@@ -461,13 +528,17 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         bind_direct(backup, dirs[db], saved=backup_identity)
         require(SQL.fixture.sha(backup) == staged, 'repeat changed recovery backup')
         restored = work / 'restored'
-        require_absent(restored)
+        expect_new(restored)
         restored.mkdir()
         remember_dir(restored)
-        require_absent(restored / file.name)
+        expect_new(restored / file.name)
+        check_file(backup)
+        check_custody()
         shutil.copyfile(backup, restored / file.name)
+        remember_file(restored / file.name)
+        check_file(backup)
         require(image(restored)[1] == staged, 'recovery source differs from staged preimage')
-        config('restored-reapply', restored, ['config', 'apply'], '--dynamic=disable', '--force')
+        config('restored-reapply', restored, ['config', 'apply'], '--dynamic=disable', '--force', mutation=True)
         require(check_export('recovered-export', restored, changed, True) == applied_cdi, 'recovered metadata identity/versions changed')
         require(case['proofs']['recovered-export']['dump_info_sha256'] == case['proofs']['applied-export']['dump_info_sha256'] and
                 case['proofs']['recovered-export']['raw_versions_sha256'] == case['proofs']['applied-export']['raw_versions_sha256'],
@@ -487,12 +558,14 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
             removed = 0
             if created:
                 require(identity is not None, 'partial case identity could not be bound; retain untouched')
+                check_custody()
                 actual_identity, inventory = OWN.scratch_inventory(work, root_identity)
                 require(actual_identity == identity, 'File case identity changed before cleanup')
                 case['cleanup']['inventory'] = inventory
                 save()
                 subprocess.run([str(SQL.PS), '-NoProfile', '-NonInteractive', '-Command', OWN.scratch_process_guard_script([identity[0]])],
                                check=True, capture_output=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
+                check_custody()
                 OWN.remove_verified_scratch(work, root_identity, identity)
                 removed = inventory['bytes']
             require_absent(work)

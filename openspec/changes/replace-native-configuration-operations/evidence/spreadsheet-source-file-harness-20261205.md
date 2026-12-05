@@ -38,6 +38,9 @@ Only the body path differs between the two independently authored source
 trees. The verifier compares every XML node, attribute, namespace-qualified
 name, ordered child and leaf text against the authored document. Symmetric
 insignificant layout whitespace handling does not remove semantic fields.
+A genuine leading XML 1.0 UTF-8 declaration is required (optional BOM);
+other processing instructions, comments or declarations cannot disappear
+from the structural comparison.
 This is a **semantic** body equality assertion, not a byte-parity gate:
 exact canonical-byte agreement is recorded separately because the public
 large-body export has not yet been executed. All other source files must
@@ -46,7 +49,7 @@ ConfigDumpInfo identity/parent/version-presence triples (top-level,
 versioned) must match. Each of the four generations is bound to the actual
 stored `versions` row for that exact view. The parser admits the complete
 counted writer envelope (the four object identities plus the first global
-generation and optional `root`, `version`, `versions` service pairs),
+generation and all three required `root`, `version`, `versions` service pairs),
 checks count, pair order of the first generation, UUID syntax, duplicate
 names, full consumption and UUID little-endian generation rendering.
 The effective view uses the selected physical row query. That legacy
@@ -102,9 +105,16 @@ case, verifies no reparse points/links or active process, and removes only
 the inventoried direct child of its own manifest directory. It registers
 the case before preparing scratch, binds saved identities for DB, restored,
 temporary, data, source, export and raw output directories, and uses
-`lstat` for absence, including dangling links. Partial owned preparation
-is inventoried and cleaned; unbound or changed identity stays untouched
-and is explicitly recorded as incomplete. A failure or
+`lstat` for absence, including dangling links. Every bound image and backup
+file identity is rechecked immediately before execution; only an expected,
+successful own create/import/apply operation permits the corresponding
+image or backup to be rebound. A read and the no-op repeat cannot. Before
+whole-case removal, both the saved directory/file identities and complete
+direct-child census are verified, including after the idle-process guard.
+Partial owned preparation is inventoried and cleaned only while the
+registered paths remain bound or absent; unknown occupants, unbound
+outputs or changed registered identities leave the entire case untouched
+and explicitly record incomplete cleanup. A failure or
 incomplete cleanup stops subsequent cases; native source operations are
 never attempted. The 2 GiB allowance is a conservative test budget, not a
 production limit or measured footprint; actual removed bytes/free space
@@ -114,7 +124,7 @@ are recorded. No raw body, database, or generated XML tree enters Git.
 
 - RED: `python -B tools/test-own-spreadsheet-source-file.py` before the
   verifier existed (missing harness module).
-- GREEN: the same command, **11 tests passed**. Rejection checks cover
+- GREEN: the same command, **14 tests passed**. Rejection checks cover
   missing/wrong rows, duplicate index, changed text, language/format/group
   settings, unknown attributes/elements, malformed XML, unrelated source
   drift, missing/extra files, truncated/concatenated/trailing DEFLATE,
@@ -126,6 +136,12 @@ are recorded. No raw body, database, or generated XML tree enters Git.
   directory entries, substituted saved identity, and partial preparation
   cleanup/refusal. All tests use in-memory values or mocked filesystem
   calls; no database or actual deletion occurs.
+- Second review RED: a leading arbitrary PI, a non-UTF-8 declaration and
+  a missing required service entry (with consistent adjusted count) were
+  accepted before the fix, and the registered-identity verifier did not
+  exist. GREEN: all are refused, saved image identity and unexpected
+  direct-child drift are rejected, and simulated partial failure with a
+  replaced registered directory cannot reach the deletion helper.
 - Full generated source and independent expected-source verification for
   both profiles and both states completed in memory, without an infobase.
 - `git diff --check` passed. No claim of native parity or of a successful
