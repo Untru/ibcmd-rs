@@ -36,6 +36,7 @@ pub(crate) mod compiled;
 mod external;
 mod identity_moves;
 pub(crate) mod index;
+pub(crate) mod reference_index_wire;
 mod seed;
 mod source_overlay;
 pub use seed::build_external;

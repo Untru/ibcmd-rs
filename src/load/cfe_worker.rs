@@ -419,3 +419,42 @@ pub(super) fn load_with_index(
         }
     }
 }
+
+#[cfg(test)]
+mod wire_custody_tests {
+    use super::*;
+
+    #[test]
+    fn complete_tree_stamp_includes_operational_file_bytes() {
+        let work = crate::test_scratch::TestScratch::new("whole-cfe-tree");
+        fs::create_dir(work.join(".git")).unwrap();
+        let file = work.join(".git").join("config");
+        fs::write(&file, b"original").unwrap();
+        let before = tree_stamp(&work).unwrap();
+        fs::write(&file, b"modified").unwrap();
+        assert_ne!(tree_stamp(&work).unwrap(), before);
+    }
+
+    #[test]
+    fn publication_reports_committed_path_on_postcommit_obstruction() {
+        let work = crate::test_scratch::TestScratch::new("cfe-wire-postcommit");
+        let final_path = work.join("published.cfe");
+        let mut stage = OutputStage::new(&final_path).unwrap();
+        fs::write(&stage.candidate, b"verified fixture").unwrap();
+        stage.candidate_stamp = Some(stamp(&stage.candidate).unwrap());
+        let error = stage
+            .publish_with_postcheck(&final_path, |_| {
+                anyhow::bail!("test postcommit obstruction")
+            })
+            .unwrap_err();
+        assert!(stage.committed && final_path.exists());
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("already published")
+                && message.contains("published.cfe")
+                && message.contains("test postcommit obstruction")
+        );
+        stage.cleanup().unwrap();
+        assert!(final_path.exists() && !stage.dir.exists());
+    }
+}
