@@ -35,12 +35,16 @@
   and profile-specific positive/negative tests without backend changes.
 - [ ] 7. Inventory and implement remaining native command families and options;
   a recorded unsupported command remains open acceptance work.
-- [ ] 7-extension-export-pg. Implement the still-refused named full
+- [x] 7-extension-export-pg. Implement named full active-image
   PostgreSQL extension export using the shared CAS/source codecs, one
   protected registry/content/base generation and atomic output. Prove both
   observed profiles, complete active-graph source, corruption/refusal and
   unchanged database/cleanup. Prepared and batch routes remain separate
   acceptance. [Design](design-postgres-extension-export.md).
+  [Own-only live proof](evidence/own-postgres-named-extension-export-harness-20261205.md):
+  both exact profiles, six complete source trees and eight expected refusals,
+  all read snapshots unchanged; native XML byte parity and writes outside
+  this active-image scope remain separate.
 - [ ] 7-export-query-pg. Implement main `config export info/status/objects`
   on PostgreSQL with one protected read-only generation and the existing
   native output/selection contract. Prove route and snapshot ownership in
@@ -48,15 +52,20 @@
   on both PostgreSQL platform profiles before marking this item done.
   [Final query replay](evidence/postgres-query-eds-ownership-20261203.md):
   107/108 matching controls, including all explicitly selected runtimes.
-  The truly empty implicit 85 runtime dialect difference remains recorded;
-  synthetic Configuration/Language selections are not yet proven.
+  The sole mismatch is one dialect byte in the truly empty, unbound 85
+  runtime: explicitly selecting 1529 already matches native; the empty
+  physical image cannot determine the missing runtime, so the documented
+  default is retained. Synthetic Configuration/Language selections are not
+  yet proven and prevent full closure.
 - [ ] 7-extension-query. Implement local extension `list` and `info --name`
   with a shared, strict active-registry reader and exact native stdout on
   File, PostgreSQL and MSSQL. Prove empty, prepared, populated, ordering,
   controls, missing name and unsupported registry states; all inputs remain
   unchanged. Extension mutation and remote/authenticated scopes stay open.
-  The measured local matrix passed; remaining SQL prepared/mixed states
-  and the Linux oracle are explicitly unproven.
+  The measured local matrix passed. PG now confirms exact BEGIN/COMMIT
+  tags and transaction status before publishing stdout; the mixed active
+  zero/nonzero-digest wire replay and failure controls pass. Actual native
+  SQL prepared/mixed states and the Linux oracle remain unproven.
   Evidence: [native registry queries](evidence/native-extension-registry-queries-20261203.md).
 - [ ] 7-extension-create. Derive the measured default extension creation
   graph for both profiles and all three purposes. Prove native acceptance
@@ -77,7 +86,10 @@
   [measured update evidence](evidence/native-extension-update-20261203.md).
   Sealed candidate File replay matched all 12 native changes across both
   profiles; SQL execution contracts are covered by offline backend tests.
-  SQL live candidate replay and native repeat/profile-clear parity remain open.
+  Both PostgreSQL profiles now pass seven own live transitions, two noops
+  and six refusals each on the frozen preimages, with CAS/catalog preservation
+  and cleanup. [Evidence](evidence/own-extension-update-pg-harness-20261205.md).
+  MSSQL live replay and native same-stage repeat/profile-clear parity remain open.
 - [ ] 8. Prove the complete candidate cycle without native executables on
   both platform profiles and all three backends, including application data,
   failures, repeat and recovery. Preserve immutable manifests.

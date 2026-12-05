@@ -126,5 +126,32 @@ C 40,030,674,944 → 40,030,740,480; E 339,062,132,736 → 339,062,132,736;
 F 266,766,508,032 → 266,766,508,032. Other tasks concurrently use these
 shared disks; the offline runner created no disposable resources. The clean
 source-only worktree remains for integration, not as a build/cache scratch.
-The actual live matrix remains
-unrun until a sealed candidate and authorized test queue are provided.
+## Live result — 2026-12-05
+
+The candidate was rebuilt from clean `b6d7672a6dafe93e3dc9044085105aa591de945d`
+with an explicitly embedded source identity, `dirty=false`, binary SHA-256
+`6917c07b77063c391f393fbd985379175a63e575a5efe297bc326fd909b2dc60`.
+The own-only live harness SHA-256 was
+`c8a5e779e39b1699dccb13efcd12d6ca239977e9bba0210940a3b99b6b127419`.
+Each sealed candidate ran with native executables unavailable. The separate
+local PostgreSQL databases each used about 10.7 MB. Both profiles passed
+three complete named exports and four refusals, including exact CAS control
+restoration, unrelated distributed entry, absent name and occupied output.
+Full before/after SQL snapshots were unchanged for each export. Each tree
+had exactly three source files (Configuration, Role, ConfigDumpInfo), and
+the complete independent descriptor/graph expectations held. There were
+zero native invocations, no scratch retained, both owned databases dropped
+and absence verified. The exact receipt hashes were independently read back:
+
+| Platform | Lab manifest root (under `F:/ibcmd-autonomy-817`) | Manifest SHA-256 | Case SHA-256 |
+|---|---|---|---|
+| 8.3.27.2214 | `own-pg-named-extension-export-16444ca6185346eda3f92430982e8a1f` | `24f78578631ecd58226270cde8ad799ba8272b307ad86a21d4575f81e850aef6` | `34261e5623883d6d4c9120bd1200acf71948135b1cc4f3b8cdc69044fd56cbc6` |
+| 8.5.1.1529 | `own-pg-named-extension-export-234aa55be61b4c649ccc12391ba2ccea` | `24064fcdef2f298139a2984cff173afe453af7cef86e802b1d330d6b3259da6e` | `d9d49645ab685a3c6668987e8fd45c78efc7f09a399fa9ea21c461685c4b207f` |
+
+The runtimes were 29.99/31.40 s. Immediate cycle cleanup removed
+7,172,672/7,175,028 bytes; each database was 10,729,151 bytes and dropped
+with verified absence, final scratch manifests report `complete=true`,
+`retained={}`. Free space on F after each database cleanup was
+264,633,233,408/264,644,935,680 bytes. This closes the scoped local settled
+named PostgreSQL export increment, not prepared/batch, SQL import, remote
+or native XML byte parity. Those contexts remain open.
