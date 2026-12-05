@@ -368,7 +368,7 @@ fn edt_extension_adoption_retains_compound_register_children() {
 #[test]
 fn edt_extension_adoption_preserves_absent_register_type_ids() {
     let root = extension_adoption_fixture();
-    let source = read_xml_source(&root.join("edt"), ReaderLimits::default()).unwrap();
+    let source = read_xml_source(root.join("edt"), ReaderLimits::default()).unwrap();
     let config_path = "src/Configuration/Configuration.mdo";
     let config = std::fs::read_to_string(root.join("edt").join(config_path))
         .unwrap()

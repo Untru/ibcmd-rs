@@ -186,6 +186,7 @@ pub struct FormExtensionExport {
 /// Immutable dependencies supplied by the source-asset caller for one form.
 /// Form-local indexes deliberately remain inside the parser.
 pub struct FormParseContext<'a> {
+    inherited_bindings: Option<&'a InheritedFormBindingRecords>,
     /// Type ids the exported object carries from outside its configuration
     /// (`copyinfo` of an external data processor). The platform cannot name a
     /// `<UseAlways>` path through such a type and writes the raw
@@ -248,6 +249,14 @@ pub struct FormParseContext<'a> {
     extension_export: Option<FormExtensionExport>,
 }
 
+/// Main-form declaration records are resolution input only. They never
+/// become declarations of the extension's own body or of its BaseForm.
+#[derive(Debug)]
+pub struct InheritedFormBindingRecords {
+    pub attributes: String,
+    pub commands: Vec<(String, String)>,
+}
+
 pub trait FormItemTraceSink {
     fn record(&self, event: FormItemTraceEvent);
     fn record_schema(&self, _event: FormItemSchemaTraceEvent) {}
@@ -287,6 +296,7 @@ impl<'a> FormParseContext<'a> {
         extension_export: Option<FormExtensionExport>,
     ) -> Self {
         Self {
+            inherited_bindings: None,
             foreign_types: None,
             type_index,
             type_index_collisions,
@@ -309,6 +319,14 @@ impl<'a> FormParseContext<'a> {
             trace_sink: None,
             extension_export,
         }
+    }
+
+    pub fn with_inherited_bindings(
+        mut self,
+        bindings: Option<&'a InheritedFormBindingRecords>,
+    ) -> Self {
+        self.inherited_bindings = bindings;
+        self
     }
 
     pub fn with_form_reference_index(
@@ -510,6 +528,28 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.foreign_types,
         context.extension_export.is_some(),
     );
+    let own_attribute_count = attributes.len();
+    if let Some(inherited) = context.inherited_bindings {
+        let inherited_attributes = extract_form_body_attributes_with_dcs_type_index(
+            std::slice::from_ref(&inherited.attributes),
+            context.type_index,
+            context.dcs_type_index,
+            context.object_refs,
+            context.metadata_field_declarations,
+            context.object_ref_index,
+            context.foreign_types,
+            context.extension_export.is_some(),
+        );
+        for inherited in inherited_attributes {
+            if !attributes.iter().any(|own| {
+                own.id == inherited.id
+                    || own.name == inherited.name
+                    || (own.main_attribute && inherited.main_attribute)
+            }) {
+                attributes.push(inherited);
+            }
+        }
+    }
     let attribute_save_field_bindings = extract_form_body_attribute_save_field_bindings(
         &body.trailing,
         context.type_index,
@@ -610,9 +650,9 @@ fn extract_form_body_xml_from_body_detailed_single(
         &form_fields,
         context.form_reference_index.unwrap_or(context.object_refs),
     );
-    properties.use_for_folders_and_items = properties
-        .use_for_folders_and_items
-        .or_else(|| form_default_use_for_folders_and_items(&form_fields, &attributes));
+    properties.use_for_folders_and_items = properties.use_for_folders_and_items.or_else(|| {
+        form_default_use_for_folders_and_items(&form_fields, &attributes[..own_attribute_count])
+    });
     let child_item_indexes_cpu_ms = elapsed_ms(started);
 
     let started = Instant::now();
@@ -621,6 +661,17 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.object_refs,
         &child_item_indexes.item_name_by_id,
     );
+    let own_command_count = commands.len();
+    if let Some(inherited) = context.inherited_bindings {
+        for (id, name) in &inherited.commands {
+            if !commands
+                .iter()
+                .any(|own| own.id == *id || own.name == *name)
+            {
+                commands.push(FormCommand::inherited(id, name));
+            }
+        }
+    }
     if let Some(timings) = timings.as_deref_mut() {
         timings.source_asset_form_commands_cpu_ms += elapsed_ms(started);
     }
@@ -855,6 +906,8 @@ fn extract_form_body_xml_from_body_detailed_single(
     if let Some(timings) = timings.as_deref_mut() {
         timings.source_asset_form_command_interface_cpu_ms += elapsed_ms(started);
     }
+    attributes.truncate(own_attribute_count);
+    commands.truncate(own_command_count);
 
     let mut diagnostics = Vec::new();
     collect_opaque_choice_list_diagnostics(&child_items, &mut diagnostics);
@@ -1848,6 +1901,31 @@ pub struct FormCommand {
     /// The call type of the handler on an adopted form, `None` where the
     /// writer spells no `callType` (`form_extension::FormAdoption::mark`).
     pub(super) call_type: Option<&'static str>,
+}
+
+impl FormCommand {
+    fn inherited(id: &str, name: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            reference_uuid: ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID.to_owned(),
+            name: name.to_owned(),
+            title: Vec::new(),
+            tooltip: Vec::new(),
+            picture_ref: None,
+            picture_load_transparent: false,
+            picture_transparent_pixel: None,
+            shortcut: None,
+            use_rights: None,
+            action: String::new(),
+            extra_actions: Vec::new(),
+            primary_action_change_and_validate: false,
+            representation: None,
+            functional_options: Vec::new(),
+            modifies_saved_data: None,
+            current_row_use: None,
+            call_type: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

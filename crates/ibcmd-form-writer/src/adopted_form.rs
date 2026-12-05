@@ -144,29 +144,51 @@ pub fn compile_adopted_form_body_base_free(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<Option<String>> {
+    compile_adopted_form_body_with_inherited(form_xml, module_text, source, items_root, None)
+}
+
+pub(super) fn compile_adopted_form_body_with_inherited(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    inherited_form: Option<&crate::FormXmlBodyProperties>,
+) -> Result<Option<String>> {
     let xml = std::str::from_utf8(form_xml).context("Form.xml is not UTF-8")?;
     let split = split_form_base_xml(xml)?;
     if split.is_none() {
         let document = ibcmd_xml::XmlReader::from_slice(form_xml)?;
-        if !has_event_interceptors(document.root()) {
+        if inherited_form.is_none() && !has_event_interceptors(document.root()) {
             return Ok(None);
         }
     }
     let (own_xml, call_types) = without_adoption(xml)?;
-    let own = crate::compile_native_form_body_ordinary(
-        own_xml.as_bytes(),
-        module_text,
-        source,
-        items_root,
-    )?;
+    let compile = |xml: &str, module| {
+        if inherited_form.is_some() && !crate::form::load_8_5_1::is_xml_2_21_form(xml.as_bytes()) {
+            crate::compile_native_form_body_8_3_with_bindings(
+                xml.as_bytes(),
+                module,
+                source,
+                items_root,
+                inherited_form,
+            )
+        } else {
+            crate::compile_native_form_body_ordinary(xml.as_bytes(), module, source, items_root)
+        }
+    };
+    let own = compile(&own_xml, module_text)?;
     let own = with_call_type_blocks(&own, &call_types);
     let Some((_, base_xml)) = split else {
         ibcmd_form_body::parse_form_body_plain(&own)
             .context("source-built adopted form does not parse back")?;
         return Ok(Some(own));
     };
-    let base =
-        crate::compile_native_form_body_through(base_xml.as_bytes(), None, source, items_root)?;
+    let base = if inherited_form.is_some() {
+        let (base_xml, base_call_types) = without_adoption(&base_xml)?;
+        with_call_type_blocks(&compile(&base_xml, None)?, &base_call_types)
+    } else {
+        crate::compile_native_form_body_through(base_xml.as_bytes(), None, source, items_root)?
+    };
     let trimmed = own.trim_end();
     let head = trimmed
         .strip_suffix(",0,0}")
@@ -561,6 +583,86 @@ pub fn with_call_type_blocks(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sparse_form_uses_inherited_command_and_attribute_without_declaring_them()
+    -> anyhow::Result<()> {
+        const HEAD: &str = r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xs="http://www.w3.org/2001/XMLSchema" version="2.20">"#;
+        let declarations = format!(
+            r#"{HEAD}
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+    <Attributes><Attribute id="7" name="Flag"><Type><v8:Type>xs:boolean</v8:Type></Type></Attribute></Attributes>
+    <Commands><Command id="4" name="Run"/></Commands>
+</Form>"#
+        );
+        let sparse = format!(
+            r#"{HEAD}
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+    <ChildItems>
+        <CheckBoxField name="FlagField" id="1"><DataPath>Flag</DataPath><ContextMenu name="FlagMenu" id="2"/><ExtendedTooltip name="FlagTip" id="3"/></CheckBoxField>
+        <Button name="RunButton" id="4"><Type>UsualButton</Type><CommandName>Form.Command.Run</CommandName><ExtendedTooltip name="RunTip" id="5"/></Button>
+    </ChildItems>
+    <Attributes/>
+    <BaseForm version="2.20"><AutoCommandBar name="InheritedBar" id="-1"/><Attributes/></BaseForm>
+</Form>"#
+        );
+        assert!(
+            crate::compile_native_form_body_through(sparse.as_bytes(), None, None, None).is_err()
+        );
+        let packed = crate::pack_native_adopted_form_with_bindings(
+            sparse.as_bytes(),
+            None,
+            None,
+            None,
+            declarations.as_bytes(),
+        )?;
+        let raw = ibcmd_module_blob::inflate_raw(&packed.blob)?;
+        let body = ibcmd_form_body::parse_form_body_plain(std::str::from_utf8(&raw)?)?;
+        assert!(body.layout.contains("{1,{7}}"));
+        assert!(body.layout.contains(&format!(
+            "{{4,{}}}",
+            ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID
+        )));
+        assert!(!body.trailing[0].contains("Flag"));
+        assert_eq!(body.trailing[2].trim(), "{0,0}");
+        let main =
+            crate::compile_native_form_body_through(declarations.as_bytes(), None, None, None)?;
+        let main = ibcmd_form_body::parse_form_body_plain(&main)?;
+        let inherited = ibcmd_form_body::form_body::InheritedFormBindingRecords {
+            attributes: main.trailing[0].clone(),
+            commands: vec![("4".to_owned(), "Run".to_owned())],
+        };
+        let names = std::collections::BTreeMap::new();
+        let collisions = std::collections::BTreeSet::new();
+        let dcs = ibcmd_form_body::DcsTypeIndex::default();
+        let field_types = std::sync::Arc::new(Default::default());
+        let fields = ibcmd_form_body::InformationRegisterFieldReferenceIndex::default();
+        let masters = std::sync::Arc::new(Default::default());
+        let context = ibcmd_form_body::form_body::FormParseContext::new(
+            &names,
+            &collisions,
+            &dcs,
+            &names,
+            &field_types,
+            &fields,
+            &masters,
+            None,
+            None,
+        )
+        .with_inherited_bindings(Some(&inherited));
+        let Some(ibcmd_form_body::form_body::DetailedFormBodyExtraction::Emitted { xml, .. }) =
+            ibcmd_form_body::form_body::extract_form_body_xml_from_body_detailed_timed(
+                &body, &context, None, None,
+            )
+        else {
+            anyhow::bail!("the sparse adopted form could not be read back");
+        };
+        assert!(xml.contains("<DataPath>Flag</DataPath>"));
+        assert!(xml.contains("<CommandName>Form.Command.Run</CommandName>"));
+        assert!(!xml.contains("<Attribute name=\"Flag\""));
+        assert!(!xml.contains("<Command name=\"Run\""));
+        Ok(())
+    }
+
     #[test]
     fn compiles_interceptors_without_a_separate_base_form() {
         for dialect in ["2.20", "2.21"] {

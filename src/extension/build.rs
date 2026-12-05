@@ -16,6 +16,9 @@ use ibcmd_core::storage::{
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use super::adopted_type_witness::{self, DescriptorOverrides};
+use super::inherited_form_body::ProjectedForms;
+
 pub(crate) mod source_equivalence;
 
 pub(crate) struct Compilation {
@@ -25,23 +28,31 @@ pub(crate) struct Compilation {
     pub metadata_files: usize,
     pub asset_files: usize,
     pub non_source_files: usize,
+    pub materialized_form_assets: Vec<String>,
 }
-pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
-    patch_with_base(root, version, None)
+#[cfg(test)]
+fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
+    patch_with_context(root, version, None, None)
 }
 
-pub(crate) fn patch_with_base(
+pub(crate) fn patch_with_context(
     root: &Path,
     version: InfobaseConfigSourceVersion,
     base_source: Option<&Path>,
+    extension_source: Option<&Path>,
 ) -> Result<Compilation> {
     let base = base_source
         .map(|root| super::base_context::read(root, version))
         .transpose()?;
+    let overrides = extension_source
+        .map(|witness| adopted_type_witness::prepare(root, witness, version))
+        .transpose()?
+        .unwrap_or_default();
     let stage = crate::mssql::empty_stage::prepare_empty_stage_with_base(
         root,
         Some(version.as_str()),
         base.as_ref(),
+        Some(&overrides),
     )?;
     if !stage.context.extension {
         bail!("CFE compilation requires an extension source package");
@@ -92,7 +103,9 @@ pub(crate) fn patch_with_base(
         &entries,
         version,
         base.as_ref(),
-        &stage.context.descriptors.index,
+        &stage.context.descriptors,
+        &overrides,
+        &stage.projected_forms,
     )?;
     let retained: usize = entries.values().map(Vec::len).sum();
     let patch = entries
@@ -118,6 +131,14 @@ pub(crate) fn patch_with_base(
         })
         .count();
     let source_files = stage.tree_files.len() - non_source_files;
+    let materialized_form_assets = stage
+        .projected_forms
+        .keys()
+        .map(|path| {
+            path.strip_prefix(root)
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(Compilation {
         patch: StoragePatch::with_retained_byte_limit(patch, retained.saturating_mul(2))?,
         retained,
@@ -125,6 +146,7 @@ pub(crate) fn patch_with_base(
         metadata_files,
         asset_files: source_files.saturating_sub(metadata_files),
         non_source_files,
+        materialized_form_assets,
     })
 }
 
@@ -551,7 +573,9 @@ fn verify_source(
     entries: &BTreeMap<String, Vec<u8>>,
     version: InfobaseConfigSourceVersion,
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
-    source_index: &crate::metadata_model::index::ConfigIndex,
+    descriptors: &DescriptorContext,
+    expected_overrides: &DescriptorOverrides,
+    projected_forms: &ProjectedForms,
 ) -> Result<()> {
     let out = ExportScratch(std::env::temp_dir().join(format!(
         "ibcmd-cfe-build-{}-{}",
@@ -595,25 +619,73 @@ fn verify_source(
         }
         Ok(files)
     }
-    let expected = files(root)?;
+    let mut expected = files(root)?;
+    for (path, bytes) in expected_overrides {
+        let relative = path
+            .strip_prefix(root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let entry = expected
+            .get_mut(&relative)
+            .context("missing completed source descriptor")?;
+        *entry = bytes.as_ref().clone();
+    }
+    for (path, bytes) in projected_forms {
+        let relative = path
+            .strip_prefix(root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if expected
+            .insert(relative.clone(), bytes.as_ref().clone())
+            .is_some()
+        {
+            bail!(
+                "a source file appeared where an inherited form layout was projected: {relative}"
+            );
+        }
+    }
     let actual = files(&out.0)?;
     let names = expected
         .keys()
         .chain(actual.keys())
         .collect::<std::collections::BTreeSet<_>>();
-    let differences = names
-        .into_iter()
-        .filter(|n| match (expected.get(*n), actual.get(*n)) {
-            (Some(expected), Some(actual)) if expected == actual => false,
-            (Some(expected), Some(actual)) if n.ends_with(".xml") => {
-                !source_equivalence::native_normalization(expected, actual, base, |name| {
-                    source_index.generated_types.contains_key(name)
-                })
-            }
-            _ => true,
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let differences =
+        names
+            .into_iter()
+            .filter(|n| match (expected.get(*n), actual.get(*n)) {
+                (Some(expected), Some(actual)) if expected == actual => false,
+                (Some(expected), Some(actual)) if n.ends_with(".xml") => {
+                    let role_rights = n
+                        .strip_prefix("Roles/")
+                        .and_then(|path| path.split_once('/'))
+                        .is_some_and(|(_, path)| path == "Ext/Rights.xml");
+                    !(source_equivalence::native_normalization(expected, actual, base, |name| {
+                    descriptors.index.generated_types.contains_key(name)
+                }) || (n.ends_with("/Ext/Template.xml")
+                    && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(
+                        expected, actual,
+                    ))
+                    || (n.ends_with("/Ext/Form.xml")
+                        && ibcmd_xml::source_defaults::implicit_form_control_services_input_equal(
+                            expected, actual,
+                        ))
+                    || (n.ends_with("/Ext/Form.xml")
+                        && descriptors.source.has_external_form_sources()
+                        && stale_form_command_projection_matches(
+                            root, n, expected, actual, descriptors,
+                        ).unwrap_or(false))
+                    || (role_rights
+                        && crate::compiler::bodies::role_rights_writer::source_input_matches(
+                            expected,
+                            actual,
+                            descriptors.source.role_rights_source(),
+                        )
+                        .unwrap_or(false)))
+                }
+                _ => true,
+            })
+            .cloned()
+            .collect::<Vec<_>>();
     if !differences.is_empty() {
         bail!(
             "compiled extension export differs in {} source files: {}; scratch {}",
@@ -624,6 +696,29 @@ fn verify_source(
     }
     Ok(())
 }
+
+fn stale_form_command_projection_matches(
+    root: &Path,
+    relative: &str,
+    expected: &[u8],
+    actual: &[u8],
+    descriptors: &DescriptorContext,
+) -> Result<bool> {
+    let Some(owner) = relative.strip_suffix("/Ext/Form.xml") else {
+        return Ok(false);
+    };
+    let descriptor = std::fs::read(root.join(format!("{owner}.xml")))?;
+    let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(&descriptor)? else {
+        return Ok(false);
+    };
+    let Some(main) = descriptors.source.external_form_source(&main_uuid)? else {
+        return Ok(false);
+    };
+    let projected = ibcmd_xml::source_defaults::project_stale_base_form_commands(expected, &main);
+    Ok(projected
+        .is_some_and(|projected| ibcmd_xml::equal_ignoring_source_formatting(&projected, actual)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

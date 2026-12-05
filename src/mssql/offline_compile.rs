@@ -110,6 +110,12 @@ pub(crate) fn compile_source_rows_offline_with_base(
             .and_then(|properties| properties.child_text("ObjectBelonging"))
             .map(str::trim)
             == Some("Adopted");
+        // Adopted common modules carry only their controlled fields. The
+        // ordinary metadata overlay expects a complete descriptor, including
+        // unchecked flags that native extension XML omits.
+        if adopted && properties.kind == "CommonModule" {
+            return Ok(false);
+        }
         // A subsystem is compiled whole from its XML: the patch of its base
         // row keeps the base's content list and does not reach a nested
         // subsystem (#417: an edited content, top-level or nested, did not

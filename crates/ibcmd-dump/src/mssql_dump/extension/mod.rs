@@ -27,7 +27,7 @@
 //! writes for an adopted object.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -448,6 +448,10 @@ impl std::fmt::Debug for ExtensionContext {
 pub struct ResolvedIndexes {
     pub type_index: BTreeMap<String, String>,
     pub object_refs: BTreeMap<String, String>,
+    /// Managed-form XML bodies in the explicitly supplied main source, by
+    /// their form descriptor UUID. This index never adds an extension entry.
+    pub form_sources: BTreeMap<String, PathBuf>,
+    pub main_source_root: Option<PathBuf>,
     /// Standard fields declared by main-configuration catalogues, keyed by
     /// the catalogue object UUID (not its mutable name).
     pub catalog_fields: BTreeMap<String, ibcmd_form_body::MetadataTableStandardAttributes>,
@@ -508,9 +512,7 @@ impl ExtensionContext {
         let _ = self.indexes.set(ResolvedIndexes {
             type_index: type_index.clone(),
             object_refs: object_refs.clone(),
-            catalog_fields: BTreeMap::new(),
-            constant_type_patterns: BTreeMap::new(),
-            compatibility_mode: None,
+            ..ResolvedIndexes::default()
         });
     }
 
@@ -1459,6 +1461,7 @@ pub(crate) fn base_indexes_from_rows(
             &texts,
             source_version,
         ),
+        ..ResolvedIndexes::default()
     }
 }
 
