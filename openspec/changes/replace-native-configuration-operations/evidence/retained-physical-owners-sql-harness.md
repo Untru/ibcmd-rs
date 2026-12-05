@@ -34,6 +34,12 @@ Populating each test field assigns the two distinct existing Catalog
 identities by owned row identity and compares all other rows/cells and the
 catalog. MSSQL catalog verification covers the fields actually captured by
 the existing census helper; it does not claim unobserved physical facts.
+The stored-schema proof checks byte equality of `DBSchema.SerializedData`
+and the main `SchemaStorage.CurrentSchema`, exact settled status and empty
+generation markers. The complete decoded schema permits only the selected
+nonnullable `Fld<n>` typed Catalog reference field addition/retirement and
+the measured movement of that rebuilt table within the schema list. All
+other serialized table declarations and non-main storage rows are exact.
 
 By default exact recovery and reapplication are checked for every
 transition. The explicitly smaller `--recovery-scope representative` scope
@@ -55,11 +61,25 @@ export and recovery artifact; the existing database cleanup proves absence
 before the next case. An exact cleanup failure is not retried through a
 broader enclosing directory.
 
+PostgreSQL creates the disposable database explicitly from `template0` in
+`pg_default`; the template and owned database must occupy only `pg_default`.
+Before creating or modifying a database, the runner binds the cluster,
+base/global directories, every registered tablespace location and its
+expected mapping under the F lab. Effective default and temporary tablespace
+settings cannot redirect writes. The created database OID and actual
+`base/<OID>` directory identity are retained and verified before subsequent
+operations/cleanup. MSSQL binds the created database ID, creation time and
+the original exact SQL directory identity before calls; the final drop and
+restore commands recheck both data/log paths, creation identity and absence
+of sessions in their own command connection. A changed or unresolved identity
+blocks mutation or deletion, rather than trusting the reusable name alone.
+
 Static checks (2026-12-05): Python AST parse, exact pinned source
 generation and reversible independent edits on 8.3.27.2214 and 8.5.1.1529,
-`python -B tools/test-own-retained-physical-owners-sql.py` (11 passed,
+`python -B tools/test-own-retained-physical-owners-sql.py` (16 passed,
 including negative mutations of XDTO, registry, ConfigDumpInfo, unrelated
 service payloads, field mapping, PostgreSQL column definition and
-permission-error absence).
+permission-error absence, serialized schema/idle state, SQL database identity
+and lab path custody).
 No live SQL execution is asserted by this document. Live PASS requires
 the sealed run's actual per-backend/profile receipts and cleanup verification.

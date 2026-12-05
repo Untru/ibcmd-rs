@@ -7,7 +7,7 @@ import unittest
 import uuid
 import zlib
 from copy import deepcopy
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location(
@@ -25,6 +25,91 @@ def relations():
 
 
 class Controls(unittest.TestCase):
+    def test_postgres_custody_binds_identity_and_default_occupancy(self):
+        row={'oid':'15289','tablespace':'1663','occupied':['1663']}
+        bound=RUNNER.pg_db_identity([row], '1663')
+        self.assertEqual(bound,'15289')
+        for mutation in ({'tablespace':'8000'}, {'occupied':['1663','8000']}, {'occupied':[]}, {'oid':'0'}):
+            with self.assertRaises(RuntimeError):
+                RUNNER.pg_db_identity([{**row,**mutation}], '1663')
+        with self.assertRaises(RuntimeError):
+            RUNNER.pg_db_identity([row,row], '1663')
+
+    def test_mssql_custody_identity_requires_one_exact_created_database(self):
+        identity=RUNNER.ms_db_identity('42|2026-12-05T17:03:59.123')
+        self.assertEqual(identity,(42,'2026-12-05T17:03:59.123'))
+        for text in ('','0|2026-12-05T17:03:59.123','42|invalid',
+                      '42|2026-12-05T17:03:59.123\n43|2026-12-05T17:03:59.123'):
+            with self.assertRaises(RuntimeError):
+                RUNNER.ms_db_identity(text)
+
+    def test_path_custody_refuses_changed_ancestor_and_outside_lab(self):
+        lab=Path('F:/synthetic-lab').absolute()
+        parent=(lab,1,10)
+        nested=lab/'pg'/'base'
+        def identity(path):
+            return (path,1,10 if path==lab else 11 if path==nested.parent else 12)
+        with patch.object(RUNNER.OWN,'path_identity',side_effect=identity),patch.object(Path,'is_dir',return_value=True):
+            self.assertEqual(RUNNER.contained_directory(nested,parent),(nested,1,12))
+            with self.assertRaises(RuntimeError):
+                RUNNER.contained_directory(nested,(lab,1,99))
+            with self.assertRaises(RuntimeError):
+                RUNNER.contained_directory(lab.parent/'unowned',parent)
+        def redirected(path):
+            return (lab.parent/'unowned',1,99) if path==nested.parent else identity(path)
+        with patch.object(RUNNER.OWN,'path_identity',side_effect=redirected),patch.object(Path,'is_dir',return_value=True):
+            with self.assertRaises(RuntimeError):
+                RUNNER.contained_directory(nested,parent)
+
+    def test_reusable_database_name_cannot_replace_saved_identity(self):
+        obj=object.__new__(RUNNER.Case)
+        db=Mock(created=True,name='synthetic')
+        obj.own_db=db
+        obj.require_case_identity=Mock()
+        obj.db_identity=(Path('F:/synthetic'),1,42)
+        obj.db_parent_identity=(Path('F:/synthetic-parent'),1,17)
+        obj.backend='postgres'
+        obj.db_catalog_identity='7000'
+        obj.bind_pg=Mock(return_value='1663')
+        obj.pg_catalog_identity=Mock(return_value='8000')
+        with self.assertRaisesRegex(RuntimeError,'OID or physical directory identity changed'):
+            obj.custody('candidate-cleanup',db,cleanup=True)
+        obj.backend='mssql'
+        obj.db_catalog_identity=(42,'2026-12-05T17:03:59.123')
+        obj.ms_catalog_identity=Mock(return_value=(42,'2026-12-05T17:04:00.123'))
+        with patch.object(RUNNER,'contained_directory',return_value=obj.db_identity):
+            with self.assertRaisesRegex(RuntimeError,'database id or creation time changed'):
+                obj.custody('candidate-cleanup',db,cleanup=True)
+
+    def test_serialized_schema_matches_exact_field_edit_and_only_measured_move(self):
+        def table(name,fields):
+            return '{"'+name+'","N",1,"",{'+str(len(fields))+''.join(','+field for field in fields)+'},{0},{0},1,"R",{0},{0},"",0,0}'
+        field='{"Fld70",0,{1,{"R",0,0,"Reference20",3}},"",0}'
+        old=[table('Chrc40',[]),table('Reference20',[]),table('ConfigChngR',[])]
+        new=[table('Reference20',[]),table('Chrc40',[field]),table('ConfigChngR',[])]
+        def snapshot(entries,status=100,dropped=None,other=()):
+            data=('\ufeff{0,{'+str(len(entries))+','+','.join(entries)+'}}').encode()
+            row=lambda v:RUNNER.row_bytes(v,'postgres')
+            settled={'schemaid':0,'status':status,'currentschema':row(data),
+                     'newgencreated':row(RUNNER.EMPTY_GENERATION),'newgendropped':row(dropped or RUNNER.EMPTY_GENERATION)}
+            return {'tables':{'dbschema':[{'serializeddata':row(data)}],
+                              'schemastorage':[settled,*other]}}
+        before,after=snapshot(old),snapshot(new)
+        RUNNER.stored_schema_delta(before,after,'_chrc40','_reference20',70,True)
+        retired=[table('Reference20',[]),table('Chrc40',[]),table('ConfigChngR',[])]
+        RUNNER.stored_schema_delta(after,snapshot(retired),'_chrc40','_reference20',70,False)
+        negatives=[snapshot(new,200),snapshot(new,dropped=b'not settled'),
+                   snapshot(new,other=[{'schemaid':1}]),
+                   snapshot([table('Chrc40',[field]),table('Reference20',[]),table('ConfigChngR',[])]),
+                   snapshot([table('Reference20',[field]),table('Chrc40',[field]),table('ConfigChngR',[])]),
+                   snapshot([table('Reference20',[]),table('Chrc40',[field.replace('Reference20','Reference21')]),table('ConfigChngR',[])])]
+        mismatched=deepcopy(after)
+        mismatched['tables']['schemastorage'][0]['currentschema']=before['tables']['dbschema'][0]['serializeddata']
+        negatives.append(mismatched)
+        for mutated in negatives:
+            with self.assertRaises(RuntimeError):
+                RUNNER.stored_schema_delta(before,mutated,'_chrc40','_reference20',70,True)
+
     def test_synthetic_relations_are_linked_and_not_system_rows(self):
         rows=RUNNER.seed_records(relations())
         self.assertEqual(len(rows),10)

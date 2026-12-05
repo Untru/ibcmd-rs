@@ -7,6 +7,7 @@ Dry-run by default. No native platform process and no private source trees.
 """
 import argparse
 import base64
+import hashlib
 import importlib.util
 import json
 import os
@@ -42,6 +43,8 @@ FIELD = re.compile(r'_[a-z][a-z0-9_]*', re.I)
 DONOR_ID = '70c725c6-f28c-5078-aa6a-9abe0eac6aae'
 TARGET = 'CatalogRef.CovTemplate'
 EMPTY_REFERENCE = bytes(16)
+# ibcmd-restructure-engine::storage's measured settled generation marker.
+EMPTY_GENERATION = b'\xef\xbb\xbf{0,\r\n{0}\r\n}'
 NAMES_TABLES = 'a07b62f0-1f01-484a-93d9-d42764cedac0.si'
 CURRENT_CONFIG = 'http://v8.1c.ru/8.1/data/enterprise/current-config'
 ATTRIBUTE_CLASSES = dict(zip((o[0] for o in OWNERS),(
@@ -371,6 +374,80 @@ def row_bytes(value, backend):
     return {'binary':base64.b64encode(value).decode('ascii')} if backend=='mssql' else '\\x'+value.hex()
 
 
+def binary_value(value):
+    if isinstance(value,dict):
+        require(set(value)=={'binary'},'unrecognized serialized SQL binary')
+        return base64.b64decode(value['binary'],validate=True)
+    require(isinstance(value,str) and value.startswith('\\x'),'unrecognized serialized SQL bytea')
+    return bytes.fromhex(value[2:])
+
+
+def settled_schema(snapshot):
+    # The native idle protocol binds the main DBSchema bytes exactly to the
+    # CurrentSchema of SchemaID 0. The other storage rows are not ours to edit.
+    raw=REF.rows(snapshot,REF.relation(snapshot,'dbschema'))
+    require(len(raw)==1 and set(raw[0])=={'serializeddata'},'unexpected DBSchema census')
+    data=binary_value(raw[0]['serializeddata'])
+    storage=REF.rows(snapshot,REF.relation(snapshot,'schemastorage'))
+    rows={}
+    for row in storage:
+        require(set(row)=={'schemaid','status','currentschema','newgencreated','newgendropped'},
+                'unknown SchemaStorage row shape')
+        identity=row['schemaid']
+        require(type(identity) is int and identity>=0 and identity not in rows,'ambiguous schema id')
+        require(row['status']==100 and binary_value(row['newgencreated'])==EMPTY_GENERATION
+                and binary_value(row['newgendropped'])==EMPTY_GENERATION,'schema generation not settled')
+        rows[identity]=row
+    require(0 in rows and binary_value(rows[0]['currentschema'])==data,
+            'main CurrentSchema differs from DBSchema')
+    root=HELPER.brace_tree(data)
+    require(isinstance(root,list) and len(root)==2 and atom(root[0])=='0', 'unknown DBSchema envelope')
+    tables=root[1]
+    require(isinstance(tables,list) and tables and int(atom(tables[0]))==len(tables)-1,'invalid DBSchema table census')
+    names=set()
+    for table in tables[1:]:
+        # Mirror the native TableView core, retaining every unparsed slot in
+        # the exact comparison below. The field list is its documented slot.
+        require(isinstance(table,list) and len(table)>=14 and isinstance(table[0],str)
+                and table[0].lower() not in names and isinstance(table[4],list)
+                and table[4] and int(atom(table[4][0]))==len(table[4])-1,
+                'invalid or aliased serialized table/field census')
+        names.add(table[0].lower())
+    return tables[1:],{k:v for k,v in rows.items() if k!=0},hashlib.sha256(data).hexdigest()
+
+
+def stored_schema_delta(before,after,main,catalog,number,adding):
+    old,old_storage,old_digest=settled_schema(before)
+    new,new_storage,new_digest=settled_schema(after)
+    require(old_storage==new_storage,'unrelated settled SchemaStorage row changed')
+    match=lambda table,relation:'_'+table[0].lower()==relation.lower()
+    selected=[(i,t) for i,t in enumerate(old) if match(t,main)]
+    refs=[t for t in old if match(t,catalog)]
+    require(len(selected)==len(refs)==1,'stored schema does not bind the exact owner/reference target')
+    at,entry=selected[0]
+    require(entry[1]=='N' and refs[0][1]=='N','stored reference table class differs')
+    # The retained single-reference FieldEntry has one typed reference and a
+    # NOT NULL marker, as checked independently against the actual SQL DDL.
+    field=[f'Fld{number}',('atom','0'),[('atom','1'),['R',('atom','0'),('atom','0'),refs[0][0],('atom','3')]],'',('atom','0')]
+    old_fields=entry[4][1:]
+    if adding:
+        require(not any(f[0]==field[0] for f in old_fields),'stored own field already exists')
+        fields=old_fields+[field]
+    else:
+        require(bool(old_fields) and old_fields[-1]==field,'stored retired own field type/order differs')
+        fields=old_fields[:-1]
+    edited=list(entry)
+    edited[4]=[('atom',str(len(fields))),*fields]
+    expected=old[:at]+old[at+1:]
+    # DbSchema::insert_rebuilt moves the sole rebuilt owner just before the
+    # final ConfigChngR, or to the end. Companion entries remain byte-typed exact.
+    position=len(expected)-int(bool(expected) and expected[-1][0]=='ConfigChngR')
+    expected.insert(position,edited)
+    require(new==expected,'stored schema contains a change outside the exact selected physical field/rebuild')
+    return {'before_sha256':old_digest,'after_sha256':new_digest,'idle_schema_storage_exact':True,
+            'typed_field_and_unrelated_schema_exact':True}
+
+
 def stable_rows(rows, *, omit_version=False):
     return sorted(SQL.canonical({key:value for key,value in row.items() if not(omit_version and key=='_version')})
                   for row in rows)
@@ -561,6 +638,41 @@ def absent(path):
     return False
 
 
+def contained_directory(path,parent_identity):
+    # Validate every component of a path below the saved lab root. Resolving
+    # only the last directory can follow an intermediate junction unnoticed.
+    root=parent_identity[0]
+    path=Path(path).absolute()
+    require(path!=root and path.is_relative_to(root),'directory outside owned lab root')
+    require(OWN.path_identity(root)==parent_identity,'saved lab parent identity changed')
+    cursor=root
+    for part in path.relative_to(root).parts:
+        require(part not in ('','.','..'),'ambiguous lab directory path')
+        cursor=cursor/part
+        identified=OWN.path_identity(cursor)
+        require(identified[0]==cursor and cursor.is_dir(),'unsafe lab directory component')
+    return identified
+
+
+def valid_oid(value):
+    return isinstance(value,str) and re.fullmatch(r'[1-9][0-9]*',value) and int(value)<=0xffffffff
+
+
+def pg_db_identity(rows,default):
+    require(isinstance(rows,list) and len(rows)==1,'owned PostgreSQL database missing or ambiguous')
+    row=rows[0]
+    require(set(row)=={'oid','tablespace','occupied'} and valid_oid(row['oid'])
+            and row['tablespace']==default and row['occupied']==[default],
+            'PostgreSQL database is not confined to its exact pg_default occupancy')
+    return row['oid']
+
+
+def ms_db_identity(text):
+    match=re.fullmatch(r'([1-9][0-9]*)\|(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?)',text)
+    require(match and int(match[1])>4,'MSSQL database creation identity absent or ambiguous')
+    return int(match[1]),match[2]
+
+
 class Case(OWNER.Case):
     def __init__(self,args,root,root_identity,backend,profile,source_hashes,peak):
         # Construction is non-mutating. prepare() records the newly owned
@@ -571,7 +683,12 @@ class Case(OWNER.Case):
         self.run=root/f'{backend}-{profile}-{self.case}'
         self.temp=self.run/'tmp'
         self.case_identity=None
+        self.temp_identity=None
+        self.lab_identity=OWN.path_identity(LAB)
         self.db_identity=None
+        self.db_parent_identity=None
+        self.db_catalog_identity=None
+        self.pg_scope=None
         self.prepared=False
         self.create_attempted=False
         self.native_db,self.own_db=SQL.Owned(backend),SQL.Owned(backend)
@@ -597,6 +714,7 @@ class Case(OWNER.Case):
         self.case_identity=OWN.path_identity(self.run)
         require(self.case_identity[0].parent==self.root_identity[0],'case identity escaped run')
         self.temp.mkdir()
+        self.temp_identity=OWN.path_identity(self.temp)
         self.record()
         self.prepared=True
 
@@ -604,9 +722,165 @@ class Case(OWNER.Case):
         require(self.prepared and OWN.path_identity(self.run)==self.case_identity
                 and OWN.path_identity(self.run.parent)==self.root_identity,'case identity changed before create')
         require(shutil.disk_usage(LAB).free>=SQL.RESERVE+self.peak,'case creation exceeds reserve plus peak')
-        super().create(db)
-        if self.backend=='mssql':
-            self.db_identity=OWN.path_identity(db.directory)
+        require(db is self.own_db and not self.create_attempted,'unexpected repeated database creation')
+        if self.backend=='postgres':
+            default=self.bind_pg('pg-cluster-create')
+            # Explicit template/default storage; a template with foreign
+            # occupied tablespaces is not an admissible disposable source.
+            self.pg_catalog_identity('pg-template-custody','template0',default)
+            require(self.pg('pg-absent','postgres',f"SELECT count(*) FROM pg_database WHERE datname='{db.name}';")=='0','PG base exists')
+            self.create_attempted=True
+            self.pg('pg-create','postgres',f'CREATE DATABASE {db.name} TEMPLATE template0 TABLESPACE pg_default;')
+            db.created=True
+            self.db_catalog_identity=self.pg_catalog_identity('pg-created-identity',db.name,default)
+            self.db_identity=contained_directory(SQL.PG_ROOT/'base'/self.db_catalog_identity,self.pg_scope[0])
+        else:
+            require(self.ms('ms-absent',f"SET NOCOUNT ON; SELECT count(*) FROM sys.databases WHERE name=N'{db.name}';")=='0','MSSQL base exists')
+            self.db_parent_identity=contained_directory(db.directory.parent,self.lab_identity)
+            require(absent(db.directory),'MSSQL disposable directory already exists')
+            self.create_attempted=True
+            db.directory.mkdir()
+            self.db_identity=contained_directory(db.directory,self.db_parent_identity)
+            self.ms_helper('ms-create',db,'create')
+            db.created=True
+            self.db_catalog_identity=self.ms_catalog_identity('ms-created-identity',db)
+        self.receipt['owned_targets']['candidate'].update(catalog_identity=self.db_catalog_identity,
+                                                           physical_identity=list(map(str,self.db_identity)))
+        self.record()
+        self.custody('created-custody',db)
+
+    def bind_pg(self,label,cleanup=False):
+        super().bind_pg(label+'-data-directory',cleanup)
+        cluster=contained_directory(SQL.PG_ROOT,self.lab_identity)
+        base=contained_directory(SQL.PG_ROOT/'base',cluster)
+        global_space=contained_directory(SQL.PG_ROOT/'global',cluster)
+        links=contained_directory(SQL.PG_ROOT/'pg_tblspc',cluster)
+        rows=json.loads(self.pg(label+'-tablespaces','postgres',
+            "SELECT coalesce(json_agg(json_build_object('oid',oid::text,'name',spcname,'location',pg_tablespace_location(oid)) ORDER BY oid),'[]'::json) FROM pg_tablespace;",cleanup=cleanup))
+        names=set()
+        locations={}
+        default=None
+        for row in rows:
+            oid,name,location=row['oid'],row['name'],row['location']
+            require(valid_oid(oid) and oid not in locations and name not in names,'ambiguous PostgreSQL tablespace')
+            names.add(name)
+            if name in ('pg_default','pg_global'):
+                require(location=='','unexpected built-in tablespace location')
+                locations[oid]=base if name=='pg_default' else global_space
+                if name=='pg_default':
+                    default=oid
+            else:
+                require(isinstance(location,str) and Path(location).is_absolute(),'unresolved PostgreSQL tablespace location')
+                physical=contained_directory(Path(location),self.lab_identity)
+                link=links[0]/oid
+                require(link.resolve(strict=True)==physical[0],'PostgreSQL tablespace link differs from catalog')
+                locations[oid]=physical
+        require({'pg_default','pg_global'}<=names and default is not None,'missing built-in tablespaces')
+        # Detect orphan/extra tablespace mappings without ever deleting any.
+        custom={row['oid'] for row in rows if row['name'] not in ('pg_default','pg_global')}
+        require({path.name for path in links[0].iterdir()}==custom,'unclassified PostgreSQL tablespace link')
+        scope=(cluster,base,global_space,links,locations,default)
+        if self.pg_scope is None:
+            self.pg_scope=scope
+            self.receipt['pg_tablespace_custody']={oid:list(map(str,identity)) for oid,identity in locations.items()}
+            self.record()
+        require(self.pg_scope==scope,'saved PostgreSQL cluster/tablespace identities changed')
+        return default
+
+    def pg_catalog_identity(self,label,name,default,cleanup=False):
+        require(name in ('template0',self.own_db.name),'unowned PostgreSQL database identity query')
+        rows=json.loads(self.pg(label,'postgres',
+            "SELECT coalesce(json_agg(json_build_object('oid',d.oid::text,'tablespace',d.dattablespace::text,"
+            "'occupied',coalesce((SELECT json_agg(t.oid::text ORDER BY t.oid) FROM pg_tablespace t "
+            "WHERE t.spcname<>'pg_global' AND d.oid IN (SELECT pg_tablespace_databases(t.oid))),'[]'::json))),'[]'::json) "
+            f"FROM pg_database d WHERE d.datname='{name}';",cleanup=cleanup))
+        return pg_db_identity(rows,default)
+
+    def ms_catalog_identity(self,label,db,cleanup=False):
+        return ms_db_identity(self.ms(label,
+            "SET NOCOUNT ON; SELECT CONVERT(varchar(12),database_id)+'|'+CONVERT(varchar(33),create_date,126) "
+            f"FROM sys.databases WHERE name=N'{db.name}';",cleanup=cleanup))
+
+    def custody(self,label,db,cleanup=False):
+        self.require_case_identity()
+        require(db is self.own_db and db.created and self.db_identity is not None
+                and self.db_catalog_identity is not None,'unbound owned SQL database')
+        if self.backend=='postgres':
+            default=self.bind_pg(label+'-cluster',cleanup)
+            require(self.pg_catalog_identity(label+'-database',db.name,default,cleanup)==self.db_catalog_identity
+                    and contained_directory(SQL.PG_ROOT/'base'/self.db_catalog_identity,self.pg_scope[0])==self.db_identity,
+                    'PostgreSQL database OID or physical directory identity changed')
+            if not cleanup:
+                settings=json.loads(self.pg(label+'-default-settings',db.name,
+                    "SELECT json_build_object('default',current_setting('default_tablespace'),'temp',current_setting('temp_tablespaces'));"))
+                require(set(settings)=={'default','temp'} and all(value in ('','pg_default') for value in settings.values()),
+                        'non-default effective PostgreSQL storage settings')
+        else:
+            require(contained_directory(db.directory,self.db_parent_identity)==self.db_identity,
+                    'MSSQL directory identity changed')
+            require(self.ms_catalog_identity(label+'-database',db,cleanup)==self.db_catalog_identity,
+                    'MSSQL database id or creation time changed')
+            return super().custody(label,db,cleanup)
+
+    def call(self,label,argv,**kwargs):
+        self.require_case_identity()
+        if not kwargs.get('cleanup') or not absent(self.temp):
+            require(self.temp_identity is not None and OWN.path_identity(self.temp)==self.temp_identity,
+                    'saved case temporary directory identity changed')
+        if self.backend=='mssql' and self.db_identity is not None and not absent(self.own_db.directory):
+            require(contained_directory(self.own_db.directory,self.db_parent_identity)==self.db_identity,
+                    'MSSQL directory identity changed before command')
+        return super().call(label,argv,**kwargs)
+
+    def pg(self,label,db,sql,*,cleanup=False,hash_only=False):
+        require(db in ('postgres',self.own_db.name),'unowned PostgreSQL command target')
+        if label=='candidate-drop':
+            require(cleanup and db=='postgres' and sql==f'DROP DATABASE {self.own_db.name};','unexpected PostgreSQL drop')
+            self.custody(label+'-recheck',self.own_db,cleanup=True)
+            oid=self.db_catalog_identity
+            default=self.pg_scope[-1]
+            # Recheck the exact bound database/OID and active sessions in the
+            # drop connection immediately before the ordinary DROP command.
+            sql=("DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_database "
+                 f"WHERE datname='{self.own_db.name}' AND oid={oid} AND dattablespace={default}) "
+                 f"OR EXISTS (SELECT 1 FROM pg_tablespace t WHERE t.spcname<>'pg_global' AND t.oid<>{default} "
+                 f"AND {oid} IN (SELECT pg_tablespace_databases(t.oid))) "
+                 f"OR EXISTS (SELECT 1 FROM pg_stat_activity WHERE datid={oid}) "
+                 "THEN RAISE EXCEPTION 'owned PostgreSQL drop custody changed'; END IF; END $$;\n"+sql)
+        return super().pg(label,db,sql,cleanup=cleanup,hash_only=hash_only)
+
+    def ms_bound_guard(self,db):
+        database_id,date=self.db_catalog_identity
+        paths=[str(self.db_identity[0]/name).replace("'","''") for name in ('data.mdf','log.ldf')]
+        # Recheck the exact file paths and saved creation identity in the
+        # destructive command's own connection, not just a prior query.
+        return ("SET NOCOUNT ON; "
+             f"IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE database_id={database_id} AND name=N'{db.name}' "
+             f"AND CONVERT(varchar(33),create_date,126)='{date}') THROW 50000,'Owned database identity changed',1; "
+             f"IF (SELECT COUNT(*) FROM sys.master_files WHERE database_id={database_id})<>2 OR NOT EXISTS (SELECT 1 FROM sys.master_files "
+             f"WHERE database_id={database_id} AND type=0 AND UPPER(physical_name)=UPPER(N'{paths[0]}')) OR NOT EXISTS (SELECT 1 FROM sys.master_files "
+             f"WHERE database_id={database_id} AND type=1 AND UPPER(physical_name)=UPPER(N'{paths[1]}')) THROW 50000,'Owned files changed',1; "
+             f"IF EXISTS (SELECT 1 FROM sys.dm_exec_sessions WHERE is_user_process=1 AND database_id={database_id}) "
+             "THROW 50000,'Owned database still has sessions',1; ")
+
+    def ms_helper(self,label,db,operation,cleanup=False):
+        if operation!='drop':
+            return super().ms_helper(label,db,operation,cleanup)
+        require(cleanup and db is self.own_db,'unexpected MSSQL drop')
+        self.custody(label+'-recheck',db,cleanup=True)
+        sql=self.ms_bound_guard(db)+f'DROP DATABASE [{db.name}];'
+        return self.ms(label,sql,cleanup=True)
+
+    def ms(self,label,sql,*,cleanup=False):
+        if sql.startswith('RESTORE DATABASE '):
+            require(sql.startswith(f'RESTORE DATABASE [{self.own_db.name}] FROM DISK='),'unowned MSSQL restore target')
+            self.custody(label+'-final-custody',self.own_db,cleanup=cleanup)
+            sql=self.ms_bound_guard(self.own_db)+sql
+        return super().ms(label,sql,cleanup=cleanup)
+
+    def restore_backup(self,backup,*,prefix='restore'):
+        super().restore_backup(backup,prefix=prefix)
+        self.custody(prefix+'-post-custody',self.own_db)
 
     def cleanup_partial(self,persist):
         receipt={'case_path':str(self.run),'database':self.own_db.name,'database_created':False,
@@ -637,7 +911,8 @@ class Case(OWNER.Case):
 
     def require_case_identity(self):
         require(self.case_identity is not None and OWN.path_identity(self.run)==self.case_identity
-                and OWN.path_identity(self.run.parent)==self.root_identity,'saved owned case identity changed')
+                and OWN.path_identity(self.run.parent)==self.root_identity
+                and OWN.path_identity(LAB)==self.lab_identity,'saved owned case identity changed')
 
     def record(self):
         self.require_case_identity()
@@ -705,7 +980,7 @@ class Case(OWNER.Case):
         if self.backend=='mssql' and not absent(self.own_db.directory) and not retain_database:
             targets.extend(entry for entry in self.own_db.directory.iterdir() if entry.is_file()
                            and (entry.suffix.lower() in ('.json','.bak') or entry.name in ('data.mdf','log.ldf')))
-        for index,target in enumerate(sorted(targets)):
+        for index,target in enumerate(sorted(targets,key=lambda path:(path==self.temp,path))):
             resolved=target.resolve(strict=True)
             if any(resolved.is_relative_to(path) or path.is_relative_to(resolved) for path in blocked):
                 _,details=OWN.scratch_inventory(target,OWN.path_identity(target.parent))
@@ -860,6 +1135,7 @@ class Case(OWNER.Case):
         xdto_delta(xdto_xml(before),xdto_xml(after),owner,attr,owner_attributes(source,owner),adding)
         registry_delta(SQL.registry_plain(before),SQL.registry_plain(after),owner,attr,source,target,adding)
         service=service_delta(before,staged,after,owner,source)
+        stored_schema=stored_schema_delta(before,after,main,tables['Catalog'],number,adding)
         # Unchanged companion data and indexes are included in complete
         # unrelated snapshots, also explicitly assert the expected row census.
         for kind in ('LeadingCK','DisplacedCK','Displacement','RoutePoints'):
@@ -867,7 +1143,8 @@ class Case(OWNER.Case):
             require(len(REF.rows(after,table))==2,'companion rows lost')
         self.receipt[label]={'field':str(attr[1]),'number':number,'adding':adding,'touched':touched,
                              'rows':2,'unrelated_data_and_observed_catalog_exact':True,
-                             'registry_xdto_exact_projection':True,'service_delta':service}
+                             'registry_xdto_exact_projection':True,'service_delta':service,
+                             'stored_schema':stored_schema}
         self.record()
         return number
 
