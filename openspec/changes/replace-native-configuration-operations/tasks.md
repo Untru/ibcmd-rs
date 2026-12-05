@@ -734,5 +734,6 @@ operation, fixture pin and candidate; this does not replace the tasks below.
   obtain independent review and audit the full objective against the
   manifests from 8a before closing any parent task or #817.
   Intermediate integrated checkpoints: [39-step CI and fresh SQL cycles](evidence/integrated-verification-1409.md)
-  and [43-step CI / 32 observed candidate cases](evidence/integrated-verification-37ce.md).
+  and [43-step CI / 32 observed candidate cases](evidence/integrated-verification-37ce.md),
+  [3617 affected tests and fresh own-only live proof](evidence/integrated-verification-b958.md).
   This does not complete the full backend/data/family acceptance matrix.

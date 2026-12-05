@@ -674,3 +674,31 @@ All four disposable databases were dropped, absence verified, and
 88,191,886 bytes of disposable scratch removed immediately; compact receipts
 remain. This proves the measured own-only body lifecycle and does not claim
 new independent platform same-stage parity or arbitrary mixed stages.
+
+## Integrated regression replay (2026-12-05)
+
+After integration of the subsequent shared SQL source-deletion changes and
+master `ee3ebbf70`, the clean sealed candidate
+`b958f5af57670f8aa6c01e89a2a8640b858504c5` (SHA-256
+`f954758062e016bdab7eaca3d09ec60f0450a5b68a42f0761041d1b3b9196943`)
+again passed the four actual SQL `--schedule-body` cases. There were 20/20
+successful lifecycle stages, including byte-exact source, actual runtime
+rows, schema/DBNames, rehearsal, recovery and repeat; every malformed
+ActivationCondition control refused without changing the staged preimage.
+The immutable completed manifests were independently read back with
+`complete=true`, one case per manifest and `native_invocations=0`:
+
+| Backend/profile | Receipt directory under the lab | SHA-256 of manifest.json |
+| --- | --- | --- |
+| MSSQL 8.3.27.2214 | `own-scheduled-job-sql-0e10b9080ded4f88a1ba6c5289b5af4f` | `827a669521b773652504632d5bcf9143be8d9d242423ef7a5c5ab74167119f88` |
+| MSSQL 8.5.1.1529 | `own-scheduled-job-sql-6c0d37604d5849e6855e112d353f1a8a` | `c2563d96afc29e6391f8fda68461d01da1f93de818bd2676e3219133131217d1` |
+| PostgreSQL 8.3.27.2214 | `own-scheduled-job-sql-63136973342c4adc9599911afe9f5bef` | `e990b0b07e83f798a32ece29f19f17b135ca43ea521799e9686ffe4499ac1b79` |
+| PostgreSQL 8.5.1.1529 | `own-scheduled-job-sql-09f37ba0fe664bf3b5b1ee451aef9d00` | `220bdfee05d6f6954ee53ca3979f799e4136109fd07d6f9d2b8fc04f7065c582` |
+
+The first MSSQL85 attempt stopped on Windows manifest atomic-renaming access
+failure, after four complete stages. Its disposable DB and scratch were
+removed and verified absent before the fresh successful invocation. All
+five exact owned targets (including that interrupted attempt) were dropped;
+109,658,065 bytes of disposable scratch were removed. Compact evidence only
+was retained. These are regression measurements of the same supported
+scope, not completion of all ScheduledJob/native command variants.
