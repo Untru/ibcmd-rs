@@ -11616,6 +11616,16 @@ fn formats_style_item_native_color_and_font_attrs() {
         Some("style:FieldTextColor")
     );
 
+    assert_eq!(
+        parse_style_font_value_xml(
+            r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,2,1,{-31},"Example Font",1,100},0}"##
+        )
+        .as_deref(),
+        Some(
+            r#"<Value xsi:type="v8ui:Font" ref="style:NormalTextFont" faceName="Example Font" kind="StyleItem"/>"#
+        )
+    );
+
     let font_xml = parse_style_font_value_xml(
         r##"{"#",9cd510c8-abfc-11d4-9434-004095e12fc7,1,{7,2,60,{-31},700,0,0,0,1,100},0}"##,
     )
@@ -22595,6 +22605,46 @@ fn writes_subsystem_command_interface_to_source_layout() {
 }
 
 #[test]
+fn an_empty_subsystem_command_interface_is_a_native_omission() {
+    const SUBSYSTEM: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let descriptor = format!(
+        "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{SUBSYSTEM}}},\"Example\",{{1,\"en\",\"Example\"}},\"\"}},1}}\r\n}}"
+    );
+    let record = |file_name: String, text: &str| {
+        let packed = deflate_for_test(text.as_bytes());
+        ConfigRow {
+            file_name,
+            part_no: 0,
+            data_size: packed.len() as i64,
+            binary_hex: encode_hex_for_test(&packed),
+        }
+    };
+    for (payload, omitted) in [("{7,0,0,0,0,0,0}", true), ("{7,0,0,0,0,0,99}", false)] {
+        let root =
+            std::env::temp_dir().join(format!("ibcmd-empty-interface-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        fs::create_dir(&root).unwrap();
+        let body = format!("{SUBSYSTEM}.1");
+        let rows = vec![
+            record(SUBSYSTEM.to_owned(), &descriptor),
+            record(body.clone(), payload),
+        ];
+        let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
+        assert!(
+            !root
+                .join("Subsystems/Example/Ext/CommandInterface.xml")
+                .exists()
+        );
+        let row = dumped
+            .rows
+            .iter()
+            .find(|row| row.file_name == body)
+            .unwrap();
+        assert_eq!(row.native_source_asset_omitted, omitted, "{payload}");
+    }
+}
+
+#[test]
 fn writes_subsystem_command_interface_order_to_source_layout() {
     let root = std::env::temp_dir().join(format!(
         "ibcmd-rs-mssql-dump-test-{}",
@@ -22886,6 +22936,27 @@ fn writes_exchange_plan_content_without_metadata_xml_indexes() {
 }
 
 #[test]
+fn extension_exchange_plan_resolves_base_metadata_content() {
+    use super::extension::ResolvedIndexes;
+    let id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+    let indexes = ResolvedIndexes {
+        object_refs: BTreeMap::from([(id.to_owned(), "Catalog.BaseItem".to_owned())]),
+        ..Default::default()
+    };
+    let content = deflate_for_test(format!("{{2,1,{id},0}}").as_bytes());
+    let items = parse_exchange_plan_content_blob(
+        &content,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        Some(&indexes),
+    )
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].metadata, "Catalog.BaseItem");
+}
+
+#[test]
 fn exchange_plan_content_drops_unresolved_metadata_id() {
     let missing_id = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
     let content = deflate_for_test(format!("{{2,1,{missing_id},0}}").as_bytes());
@@ -22894,6 +22965,7 @@ fn exchange_plan_content_drops_unresolved_metadata_id() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     )
     .expect("an unresolvable content slot is dropped, not fatal");
 
@@ -22917,6 +22989,7 @@ fn exchange_plan_content_reads_the_older_marker() {
         &object_refs,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     )
     .unwrap();
     assert_eq!(items.len(), 1);
@@ -22941,6 +23014,7 @@ fn exchange_plan_content_resolves_constant_metadata_refs() {
         &object_refs,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        None,
     )
     .unwrap();
 
@@ -51803,6 +51877,7 @@ fn characteristics_standard_attribute_marker_follows_the_source_family() {
         ("Document.Values.TabularSection.Rows", -5, "Ref"),
         ("BusinessProcess.Values.TabularSection.Rows", -5, "Ref"),
         ("Task.Values.TabularSection.Rows", -5, "Ref"),
+        ("ExchangePlan.Values.TabularSection.Rows", -6, "Ref"),
         (
             "ChartOfCharacteristicTypes.Types.TabularSection.Rows",
             -2,
@@ -55552,7 +55627,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         "{{1,{{4,{{14,{{3,{{1,0,{form_uuid}}},\"AdoptedBroken\",{{1,\"en\",\"Adopted broken\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,{{2,{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,2}}}},0}},{{0}},{{0}},0}},0}}"
     ).as_bytes());
     let body = deflate_for_test(format!(
-        "{{4,{{1,{event_id},\"Handler\",1,0,{event_id},3,1}},\"Procedure StillParsed()\r\nEndProcedure\r\n\",{{0}}}}"
+        "{{4,{{1,{event_id},\"Handler\",1,0,{event_id},99,1}},\"Procedure StillParsed()\r\nEndProcedure\r\n\",{{0}}}}"
     ).as_bytes());
     let _extension = extension::activate(extension::ExtensionContext::new([
         extension::AdoptedHeader {
@@ -55786,4 +55861,18 @@ fn eds_guard_compatibility_alias_does_not_pollute_foreign_types() {
             qname: "cfg:AnyRef".to_owned()
         }
     );
+}
+
+#[test]
+fn adopted_cct_can_have_no_local_input_by_string() {
+    assert!(reference_owner_input_by_string_is_valid(&[], true));
+    assert!(!reference_owner_input_by_string_is_valid(&[], false));
+    assert!(reference_owner_input_by_string_is_valid(
+        &["Description", "Code"],
+        true
+    ));
+    assert!(!reference_owner_input_by_string_is_valid(
+        &["Code", "Code"],
+        true
+    ));
 }

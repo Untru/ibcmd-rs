@@ -7408,6 +7408,9 @@ pub fn format_form_value_list_element_type(type_pattern: &str) -> String {
     format!("{{0,1,\"ElementType\",{{\"#\",{FORM_TYPE_DESCRIPTION_TYPE_UUID},{type_pattern}}}}}")
 }
 
+/// The stored call type of a primary `ChangeAndValidate` command action.
+pub const CHANGE_AND_VALIDATE_ACTION_CODE: &str = "3";
+
 /// A form command, as the body stores it.
 ///
 /// Nineteen members, told apart from an attribute by the namespace in its id
@@ -7438,6 +7441,7 @@ pub struct NativeFormCommand<'a> {
     /// `<Action>`: the procedure the command runs.
     pub action: &'a str,
     pub extra_actions: &'a [String],
+    pub primary_action_change_and_validate: bool,
     /// `<Representation>`: `Text`, `Picture`, `TextPicture` or `Auto`.
     pub representation: Option<&'a str>,
     pub modifies_saved_data: bool,
@@ -7461,6 +7465,7 @@ impl Default for NativeFormCommand<'_> {
             picture: "{4,0,{0},\"\",-1,-1,1,0,\"\"}",
             action: "",
             extra_actions: &[],
+            primary_action_change_and_validate: false,
             representation: None,
             modifies_saved_data: false,
             functional_options: "{0,0}",
@@ -7498,9 +7503,17 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         .map(|handler| format!(",{},1", quoted(handler)))
         .collect();
     let bindings = command.extra_actions.len() + 1;
+    let primary_action_call_type = if command.primary_action_change_and_validate {
+        if command.action.is_empty() || !command.extra_actions.is_empty() {
+            return None;
+        }
+        CHANGE_AND_VALIDATE_ACTION_CODE
+    } else {
+        "0"
+    };
     Some(format!(
         "{{9,{{{id},{ns}}},{name},{title},{tooltip},{use_always},{picture_index},{picture},\
-         {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},{bindings},0{extra_actions},0,\
+         {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},{bindings},{primary_action_call_type}{extra_actions},0,\
          {row_use_late}}}",
         id = command.id,
         ns = FORM_COMMAND_NAMESPACE_UUID,
@@ -7528,6 +7541,27 @@ fn writes_the_primary_and_later_form_command_actions() {
     .expect("primary and later action bindings");
     assert!(record.contains(r#""RunHandler",3,0,0,"#));
     assert!(record.ends_with(r#",2,0,"AfterHandler",1,0,2}"#));
+}
+
+#[cfg(test)]
+#[test]
+fn writes_change_and_validate_in_the_primary_call_type_slot() {
+    let command = NativeFormCommand {
+        action: "RunHandler",
+        representation: Some("Text"),
+        primary_action_change_and_validate: true,
+        ..NativeFormCommand::default()
+    };
+    let record = format_form_command(&command).unwrap();
+    assert!(record.contains(r#""RunHandler",0,0,0,"#));
+    assert!(record.ends_with(",{0,0},1,0,1,3,0,2}"));
+    assert!(
+        format_form_command(&NativeFormCommand {
+            action: "",
+            ..command
+        })
+        .is_none()
+    );
 }
 
 /// The `{0,…}` record of a form parameter.

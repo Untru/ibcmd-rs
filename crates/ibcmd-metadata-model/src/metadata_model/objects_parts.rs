@@ -1039,6 +1039,15 @@ fn standard_attribute_bag(obj: &Obj<'_>, attribute: &Element) -> Result<Brace> {
         Ok(brace_list![Brace::str("B"), Brace::flag(text == "true")])
     };
     let code = |name: &str, table: &[(&str, i64)]| -> Result<i64> {
+        if attribute.child(name).is_none()
+            && let Some(value) = ibcmd_schema::legacy_standard_attribute_property_default(
+                obj.kind(),
+                attribute.attr("name"),
+                name,
+            )
+        {
+            return Ok(value);
+        }
         let text = attribute
             .child_text(name)
             .ok_or_else(|| anyhow!("standard attribute has no <{name}>"))?

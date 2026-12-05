@@ -20,8 +20,10 @@
 //! its next step (`crate::cancel`) and a queued one before it starts. stdout
 //! carries the protocol only; the engine's own diagnostics go to stderr.
 
+mod agent;
 mod apply;
 mod sql_stage;
+pub use agent::{AgentArgs, run_agent};
 pub use sql_stage::run_worker as run_sql_stage_worker;
 pub mod infobases;
 pub mod rpc;
@@ -127,6 +129,10 @@ pub fn run_stdio() -> i32 {
 
 /// Serves one client: frames from `input`, answers to `output`.
 pub fn serve(input: &mut dyn BufRead, output: Output) -> i32 {
+    serve_session(input, output, None)
+}
+
+fn serve_session(input: &mut dyn BufRead, output: Output, agent: Option<agent::Bound>) -> i32 {
     let in_flight: InFlight = Arc::default();
     let shutdown = Arc::new(AtomicBool::new(false));
     let (jobs, queue) = mpsc::channel::<Job>();
@@ -137,7 +143,7 @@ pub fn serve(input: &mut dyn BufRead, output: Output) -> i32 {
         std::thread::Builder::new()
             .name("ibcmd-rs-serve".to_string())
             .stack_size(WORKER_STACK_BYTES)
-            .spawn(move || work(queue, output, in_flight, shutdown))
+            .spawn(move || work(queue, output, in_flight, shutdown, agent))
     };
     let worker = match worker {
         Ok(worker) => worker,
@@ -260,6 +266,7 @@ fn work(
     output: Output,
     in_flight: InFlight,
     shutdown: Arc<AtomicBool>,
+    agent: Option<agent::Bound>,
 ) {
     let mut state = State {
         output: output.clone(),
@@ -270,6 +277,7 @@ fn work(
         sessions: HashMap::new(),
         import_plans: HashMap::new(),
         connection_epoch: 0,
+        agent,
     };
     for job in queue {
         let outcome = if job.cancel.load(Ordering::SeqCst) {
@@ -280,6 +288,11 @@ fn work(
                 state.handle(&job.id, &job.method, job.params)
             }))
             .unwrap_or_else(|panic| {
+                if state.agent.is_some() {
+                    state.sessions.clear();
+                    state.import_plans.clear();
+                    state.connection_epoch = state.connection_epoch.wrapping_add(1);
+                }
                 let message = panic
                     .downcast_ref::<String>()
                     .cloned()
@@ -457,6 +470,7 @@ struct State {
     sessions: HashMap<String, Session>,
     import_plans: HashMap<String, (String, u64, crate::file_import::Plan)>,
     connection_epoch: u64,
+    agent: Option<agent::Bound>,
 }
 
 impl State {
@@ -473,6 +487,39 @@ impl State {
                 "initialize first",
             ));
         }
+        if self.agent.is_some() {
+            if method == "initialize" {
+                return self.initialize_agent(params);
+            }
+            let mapped = self
+                .agent
+                .as_ref()
+                .expect("checked above")
+                .map(method, params)?;
+            // Any attempt may have changed an external generation, even on an
+            // error. Drop the cached session before serving another request.
+            let mut result = self.handle_method(id, method, mapped.params);
+            if mapped.publication {
+                self.sessions.clear();
+                self.import_plans.clear();
+                self.connection_epoch = self.connection_epoch.wrapping_add(1);
+            }
+            if let (Ok(value), Some(stage)) = (&mut result, mapped.stage) {
+                if let Some(result) = value.as_object_mut() {
+                    result.insert("stagingDir".into(), json!(stage.keep()));
+                }
+            }
+            return result;
+        }
+        self.handle_method(id, method, params)
+    }
+
+    fn handle_method(
+        &mut self,
+        id: &Value,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, RpcError> {
         match method {
             "initialize" => self.initialize(parse(params)?),
             "shutdown" => {

@@ -1986,6 +1986,7 @@ pub struct FormCommandSchema<'a> {
 impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
+    pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
     pub fn member_count_8_3_27(bindings: usize) -> Option<usize> {
@@ -10674,14 +10675,50 @@ mod form_layout_policy_tests {
     }
 }
 
-/// Recognize the two normalized language settings records used by embedded spreadsheets.
-/// True denotes the standard Russian language, false denotes explicitly empty settings.
-pub fn embedded_spreadsheet_language_settings(body: &str) -> Option<bool> {
+/// Language settings measured on embedded spreadsheets without cells.
+pub enum EmbeddedSpreadsheetLanguage {
+    Empty,
+    English { empty_description: bool },
+    Russian,
+    PlatformDefault,
+}
+
+impl EmbeddedSpreadsheetLanguage {
+    /// Encode the language member of a stored cell-free MOXCEL document.
+    pub fn stored_record(self, has_layout: bool) -> String {
+        let layout_flag = u8::from(has_layout);
+        match self {
+            Self::Empty => "{\"\",\"\",0,0,0}".into(),
+            // Both native platforms store zero flags for English with or without a layout.
+            Self::English { empty_description } => {
+                let description = if empty_description { "" } else { "English" };
+                format!("{{\"en\",\"en\",0,1,\"en\",\"English\",\"{description}\",0}}")
+            }
+            Self::Russian => {
+                format!("{{\"ru\",\"ru\",1,1,\"ru\",\"Русский\",\"Русский\",{layout_flag}}}")
+            }
+            Self::PlatformDefault => format!(
+                "{{\"#\",\"\",1,1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",{layout_flag}}}"
+            ),
+        }
+    }
+}
+
+/// Recognize a normalized language settings record used by a cell-free spreadsheet.
+pub fn embedded_spreadsheet_language_settings(body: &str) -> Option<EmbeddedSpreadsheetLanguage> {
     const RU: &str = "<currentLanguage>ru</currentLanguage><defaultLanguage>ru</defaultLanguage><languageInfo><id>ru</id><code>Русский</code><description>Русский</description></languageInfo>";
+    const EN: &str = "<currentLanguage>en</currentLanguage><defaultLanguage>en</defaultLanguage><languageInfo><id>en</id><code>English</code><description>English</description></languageInfo>";
+    const EN_NO_DESCRIPTION: &str = "<currentLanguage>en</currentLanguage><defaultLanguage>en</defaultLanguage><languageInfo><id>en</id><code>English</code><description/></languageInfo>";
     const EMPTY_LANGUAGES: &str = "<currentLanguage/><defaultLanguage/>";
     match body {
-        RU => Some(true),
-        EMPTY_LANGUAGES => Some(false),
+        RU => Some(EmbeddedSpreadsheetLanguage::Russian),
+        EN => Some(EmbeddedSpreadsheetLanguage::English {
+            empty_description: false,
+        }),
+        EN_NO_DESCRIPTION => Some(EmbeddedSpreadsheetLanguage::English {
+            empty_description: true,
+        }),
+        EMPTY_LANGUAGES => Some(EmbeddedSpreadsheetLanguage::Empty),
         _ => None,
     }
 }

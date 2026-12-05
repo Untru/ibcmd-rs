@@ -235,7 +235,12 @@ pub fn without_adoption(
                         bail!("namespaced callType attributes are unsupported");
                     }
                     let call_type = attribute.decode_and_unescape_value(reader.decoder())?;
-                    if !matches!(call_type.as_ref(), "Before" | "After" | "Override") {
+                    let node_name = node.name().local_name();
+                    let change_and_validate = call_type == "ChangeAndValidate"
+                        && matches!(node_name.as_ref(), b"Event" | b"Action");
+                    if !matches!(call_type.as_ref(), "Before" | "After" | "Override")
+                        && !change_and_validate
+                    {
                         bail!("unsupported form interceptor callType {call_type:?}");
                     }
                     if !has_base
@@ -372,6 +377,18 @@ fn folded_events(
             folded.extend(group.iter().map(|(_, _, line)| line.clone()));
             continue;
         }
+        if group
+            .iter()
+            .any(|(call_type, _, _)| call_type.as_deref() == Some("ChangeAndValidate"))
+            && (group[0].0.as_deref() != Some("ChangeAndValidate")
+                || group[0].1.is_empty()
+                || group.len() > 2
+                || group
+                    .get(1)
+                    .is_some_and(|(call_type, _, _)| call_type.as_deref() != Some("After")))
+        {
+            bail!("unsupported ChangeAndValidate bindings for event {name}");
+        }
         let stand_in = format!("{STAND_IN}{}", stand_ins.len());
         stand_ins.insert(
             stand_in.clone(),
@@ -398,7 +415,7 @@ fn folded_events(
 /// The configuration-style event blocks of `plain`
 /// (`{N,(event,"handler")xN,1,0,(event,0,1)xN}`), each stand-in's event
 /// stored as the platform stores an adopted form's: a `Before`/`Override`
-/// binding with a handler first (code 0/2), else an empty first handler;
+/// binding with a handler first (code 0/2/3), else an empty first handler;
 /// every other binding after it with its code (`Before` 0, `After` 1,
 /// `Override` 2).
 pub fn with_call_type_blocks(
@@ -408,6 +425,7 @@ pub fn with_call_type_blocks(
     let code = |call_type: &str| match call_type {
         "After" => 1,
         "Override" => 2,
+        "ChangeAndValidate" => 3,
         _ => 0,
     };
     let mut out = String::with_capacity(plain.len() + 256);
@@ -450,7 +468,10 @@ pub fn with_call_type_blocks(
             let (first_handler, first_code, extras) = match bindings.first() {
                 Some((handler, call_type))
                     if !handler.is_empty()
-                        && (call_type == "Before" || call_type == "Override") =>
+                        && matches!(
+                            call_type.as_str(),
+                            "Before" | "Override" | "ChangeAndValidate"
+                        ) =>
                 {
                     (handler.as_str(), code(call_type), &bindings[1..])
                 }
