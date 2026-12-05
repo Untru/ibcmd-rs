@@ -367,7 +367,38 @@ fn added_defined_type_members(
         old_members.is_subset(&members),
         "defined type expansion removes an existing member"
     );
+    let (old_generated, _) = defined_type_generated_descriptor(prev)?;
+    let (new_generated, _) = defined_type_generated_descriptor(next)?;
+    anyhow::ensure!(
+        equal(old_generated, new_generated),
+        "defined type expansion changes the generated identity of a retained descriptor"
+    );
     Ok(members.difference(&old_members).cloned().collect())
+}
+
+fn defined_type_generated_descriptor(owner: &Element) -> Result<(&Element, Uuid)> {
+    let info = owner
+        .child("InternalInfo")
+        .context("defined type has no generated identity")?;
+    let generated: Vec<_> = info.children_named("GeneratedType").collect();
+    let [generated] = generated.as_slice() else {
+        bail!("expected a single generated identity for the defined type");
+    };
+    let type_id = Uuid::parse_str(
+        generated
+            .child_text("TypeId")
+            .context("generated defined-type ID is absent")?,
+    )?;
+    let value_id = Uuid::parse_str(
+        generated
+            .child_text("ValueId")
+            .context("generated value ID is absent")?,
+    )?;
+    anyhow::ensure!(
+        !type_id.is_nil() && !value_id.is_nil(),
+        "generated defined-type identity is nil"
+    );
+    Ok((*generated, type_id))
 }
 
 struct DefinedTypeChange {
@@ -463,22 +494,7 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                 .next()
                 .and_then(|member| member.strip_prefix("CatalogRef."))
                 .context("defined type addition is not a catalog reference")?;
-            let info = defined_type
-                .child("InternalInfo")
-                .context("defined type has no generated identity")?;
-            let generated: Vec<_> = info.children_named("GeneratedType").collect();
-            let [generated] = generated.as_slice() else {
-                bail!("expected a single generated identity in {path}");
-            };
-            let adopted_generated_type = Uuid::parse_str(
-                generated
-                    .child_text("TypeId")
-                    .context("generated defined-type ID is absent")?,
-            )?;
-            anyhow::ensure!(
-                !adopted_generated_type.is_nil(),
-                "generated defined-type ID is nil"
-            );
+            let (_, adopted_generated_type) = defined_type_generated_descriptor(defined_type)?;
             changed.defined_type = Some(DefinedTypeChange {
                 adopted: Uuid::parse_str(&id(defined_type)?)?,
                 adopted_generated_type,
@@ -2024,6 +2040,30 @@ mod tests {
             added_defined_type_members(Some(WIDENED_ADOPTED_TYPE), Some(replacement.as_bytes()))
                 .unwrap_err();
         assert!(error.to_string().contains("removes an existing member"));
+    }
+
+    #[test]
+    fn rejects_new_generated_ids_when_widening_an_existing_empty_adoption() {
+        let widened = std::str::from_utf8(WIDENED_ADOPTED_TYPE).unwrap();
+        let open = widened.find("<Type xsi:type=").unwrap();
+        let end = widened[open..].find("</Type>").unwrap() + open + "</Type>".len();
+        let empty = format!("{}<Type/>{}", &widened[..open], &widened[end..]);
+        assert_eq!(
+            added_defined_type_members(Some(empty.as_bytes()), Some(WIDENED_ADOPTED_TYPE))
+                .unwrap()
+                .len(),
+            1
+        );
+        for id in [
+            "d4000002-0000-4000-8000-000000000001",
+            "d4000002-0000-4000-8000-000000000002",
+        ] {
+            let changed = widened.replace(id, "d4000002-0000-4000-8000-000000000003");
+            let error =
+                added_defined_type_members(Some(empty.as_bytes()), Some(changed.as_bytes()))
+                    .unwrap_err();
+            assert!(error.to_string().contains("changes the generated identity"));
+        }
     }
 
     fn enumeration(values: &[&str]) -> Object {
