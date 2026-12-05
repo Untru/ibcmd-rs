@@ -207,24 +207,30 @@ fn a_populated_predefined_heap_guards_its_storage_before_any_ddl() {
     });
 
     let statements = plan.statements();
-    let guard = statements
+    let guard_position = statements
         .iter()
-        .find(|statement| {
+        .position(|statement| {
             statement.phase == Phase::Guard && statement.sql.contains("dbo._RefSInf100")
         })
         .expect("the standalone executor and dumped statements must guard the heap");
+    let guard = &statements[guard_position];
     let first_ddl = statements
         .iter()
         .position(|statement| statement.phase == Phase::Create)
         .unwrap();
-    assert!(statements[..first_ddl].iter().any(|s| std::ptr::eq(s, guard)));
+    assert!(guard_position < first_ddl);
     for predicate in [
+        "is_tracked_by_cdc = 1",
+        "is_sparse = 1",
+        "collation_name <> CONVERT(sysname, DATABASEPROPERTYEX",
         "sys.partitions",
         "data_compression <> 0",
         "partition_number <> 1",
         "sys.filegroups",
         "is_default = 1",
         "lock_escalation <> 1",
+        "large_value_types_out_of_row = 1",
+        "lob_data_space_id <> 0",
     ] {
         assert!(guard.sql.contains(predicate), "missing guard {predicate}");
     }
@@ -232,7 +238,12 @@ fn a_populated_predefined_heap_guards_its_storage_before_any_ddl() {
 
     let phase_sql = plan.phase_sql("@now").unwrap();
     let guard_position = phase_sql.find(&guard.sql).unwrap();
-    assert!(guard_position < phase_sql.find("-- restructure: the new generation").unwrap());
+    assert!(
+        guard_position
+            < phase_sql
+                .find("-- restructure: the new generation")
+                .unwrap()
+    );
 }
 
 #[test]
