@@ -45,6 +45,15 @@ const SYNONYM_PROPERTY: &str = "cf4abea3-37b2-11d4-940f-008048da11f9";
 /// (`Catalog`, `Attribute`, `CommonModule`, ...), if it is known.
 pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
     use Meaning::{Block, ExtendedObject, Group, Multi, Property, PropertyWithState};
+    match (element, guid) {
+        ("Configuration", ibcmd_schema::EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY) => {
+            return Some(Property("DefaultSearchForm"));
+        }
+        ("Configuration", ibcmd_schema::EXTENSION_DEFAULT_STYLE_PROPERTY) => {
+            return Some(Property("DefaultStyle"));
+        }
+        _ => {}
+    }
     match guid {
         "9595ddd6-e72c-47ad-a156-672db811628c" => return Some(ExtendedObject),
         // `Type` of an attribute, resource, dimension, defined type, ...
@@ -444,6 +453,8 @@ pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
     const CONTROLLED_FORM_IDS: &[&str] = &[
         ExtensionControlledFormPropertyIds::CONSTANT_DEFAULT_FORM,
         ExtensionControlledFormPropertyIds::INFORMATION_REGISTER_DEFAULT_LIST_FORM,
+        ibcmd_schema::EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY,
+        ibcmd_schema::EXTENSION_DEFAULT_STYLE_PROPERTY,
     ];
     IDS.iter()
         .chain(CONTROLLED_FORM_IDS)

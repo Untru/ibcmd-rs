@@ -1464,3 +1464,115 @@ fn refusals_are_split_into_the_files_they_name() {
         );
     }
 }
+
+#[test]
+fn legacy_enum_standard_attribute_without_reduction_mode_uses_native_defaults() {
+    let build = "8.3.27.2214";
+    let set = coverage_root()
+        .join(build)
+        .join("extensions/combined-real-world");
+    let native = set.join("native/CovCombined");
+    let base = set.join("input/base");
+    let temp = TempDirectory::new();
+    let source = temp.0.join("source");
+    copy_tree(&native, &source);
+
+    let path = source.join("Enums/Cov_Provider.xml");
+    let contents = fs::read_to_string(&path).unwrap();
+    let default = "\t\t\t\t\t<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>\r\n";
+    assert_eq!(contents.matches(default).count(), 2);
+    fs::write(&path, contents.replace(default, "")).unwrap();
+
+    let artifact = temp.0.join("result.cfe");
+    let result = ibcmd_rs(&[
+        "cf".as_ref(),
+        "bootstrap".as_ref(),
+        source.as_os_str(),
+        artifact.as_os_str(),
+        "--platform".as_ref(),
+        build.as_ref(),
+        "--base-source".as_ref(),
+        base.as_os_str(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result =
+        cf_export_with_base(&artifact, &temp.0.join("export"), "2.20", Some(&base)).unwrap();
+    assert!(result.refusal.is_none(), "{:?}", result.refusal);
+    assert_eq!(
+        result.files.get("Enums/Cov_Provider.xml"),
+        read_tree(&native).get("Enums/Cov_Provider.xml")
+    );
+
+    let invalid = fs::read_to_string(native.join("Enums/Cov_Provider.xml"))
+        .unwrap()
+        .replacen(
+            "<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>",
+            "<xr:TypeReductionMode>Unrecognized</xr:TypeReductionMode>",
+            1,
+        );
+    fs::write(&path, invalid).unwrap();
+    let rejected = temp.0.join("invalid.cfe");
+    let result = ibcmd_rs(&[
+        "cf".as_ref(),
+        "bootstrap".as_ref(),
+        source.as_os_str(),
+        rejected.as_os_str(),
+        "--platform".as_ref(),
+        build.as_ref(),
+        "--base-source".as_ref(),
+        base.as_os_str(),
+    ]);
+    assert!(
+        !result.status.success() && !rejected.exists(),
+        "invalid modes must be rejected before publication"
+    );
+}
+
+#[test]
+fn legacy_catalog_standard_attributes_without_reduction_mode_match_native_defaults() {
+    let build = "8.3.27.2214";
+    let set = coverage_root()
+        .join(build)
+        .join("extensions/combined-real-world");
+    let native = set.join("native/CovCombined");
+    let base = set.join("input/base");
+    let temp = TempDirectory::new();
+    let source = temp.0.join("source");
+    copy_tree(&native, &source);
+    let path = source.join("Catalogs/Cov_Connections.xml");
+    let contents = fs::read_to_string(&path).unwrap();
+    let default = "\t\t\t\t\t<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>\r\n";
+    let owner = "\t\t\t\t\t<xr:TypeReductionMode>Deny</xr:TypeReductionMode>\r\n";
+    assert_eq!(contents.matches(default).count(), 8);
+    assert_eq!(contents.matches(owner).count(), 1);
+    fs::write(&path, contents.replace(default, "").replace(owner, "")).unwrap();
+    let artifact = temp.0.join("result.cfe");
+    let result = ibcmd_rs(&[
+        "cf".as_ref(),
+        "bootstrap".as_ref(),
+        source.as_os_str(),
+        artifact.as_os_str(),
+        "--platform".as_ref(),
+        build.as_ref(),
+        "--base-source".as_ref(),
+        base.as_os_str(),
+    ]);
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let result =
+        cf_export_with_base(&artifact, &temp.0.join("export"), "2.20", Some(&base)).unwrap();
+    assert!(result.refusal.is_none(), "{:?}", result.refusal);
+    assert_eq!(
+        result.files.get("Catalogs/Cov_Connections.xml"),
+        read_tree(&native).get("Catalogs/Cov_Connections.xml")
+    );
+}

@@ -71,11 +71,12 @@ impl ExtensionHeaderLayout {
         matches!(value, Self::STATE_RECORDED | Self::STATE_EXTENDED)
     }
 
-    /// Notify is measured for the ordinary EventSubscription.Source property
-    /// only. Added-value records still use the stricter property_state.
+    /// Notify is measured for EventSubscription.Source and the extended-object
+    /// property. Added-value records still use the stricter property_state.
     pub fn adoption_property_state(guid: &str, value: u8) -> bool {
         Self::property_state(value)
             || (value == Self::STATE_NOTIFY
-                && guid.eq_ignore_ascii_case(Self::EVENT_SUBSCRIPTION_SOURCE))
+                && (guid.eq_ignore_ascii_case(Self::EVENT_SUBSCRIPTION_SOURCE)
+                    || guid.eq_ignore_ascii_case(crate::EXTENSION_EXTENDED_OBJECT_PROPERTY)))
     }
 }

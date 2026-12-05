@@ -593,6 +593,9 @@ fn verify_loaded(
     };
     let dcs_context = std::sync::OnceLock::new();
     let fo_context = std::sync::OnceLock::new();
+    let source_context = main
+        .map(|_| crate::metadata_model::DescriptorContext::new(edited, source_version.as_str()))
+        .transpose()?;
     let mut differ = Vec::new();
     for path in tree.union(&back).filter(|path| in_scope(path)) {
         let same = match (tree.contains(path), back.contains(path)) {
@@ -634,6 +637,15 @@ fn verify_loaded(
                             &theirs,
                             &role_source,
                         )
+                    || (path.ends_with(".xml")
+                        && source_context.as_ref().is_some_and(|context| {
+                            crate::extension::build::source_equivalence::native_normalization(
+                                &mine,
+                                &theirs,
+                                main,
+                                |name| context.index.generated_types.contains_key(name),
+                            )
+                        }))
             }
             _ => false,
         };

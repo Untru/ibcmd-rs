@@ -44,6 +44,8 @@ pub enum Commands {
     /// stdout in Content-Length frames, as a language server; one process per
     /// editor window. Not the platform's `ibcmd server`.
     Serve(ServeArgs),
+    /// Persistent operator-bound configuration session over local stdio.
+    Agent(crate::server::AgentArgs),
     /// Compile one confirmed SQL editor import received on stdin.
     #[command(hide = true)]
     EditorSqlStageWorker,

@@ -239,13 +239,21 @@ impl Projector<'_> {
                 )
             })?;
             if *state == STATE_NOTIFY {
-                if element != "EventSubscription" || meaning != Meaning::Property("Source") {
-                    bail!(
+                match meaning {
+                    Meaning::Property("Source") if element == "EventSubscription" => {
+                        states.push(("Source", "Notify"));
+                    }
+                    Meaning::ExtendedObject
+                        if ibcmd_schema::extension_extended_object_notify_supported(&element) =>
+                    {
+                        extended_object = true;
+                        states.push(("ExtendedConfigurationObject", "Notify"));
+                    }
+                    _ => bail!(
                         "adopted {element} {}: unexpected Notify state for {guid}",
                         header.uuid
-                    );
+                    ),
                 }
-                states.push(("Source", "Notify"));
                 continue;
             }
             match meaning {
@@ -643,6 +651,21 @@ mod tests {
     }
 
     const EXTENDED_OBJECT: (&str, u8) = ("9595ddd6-e72c-47ad-a156-672db811628c", 2);
+
+    #[test]
+    fn notify_adopted_attribute_is_projected_and_other_objects_refuse_it() {
+        let xml = "<MetaDataObject>\r\n\t<Catalog uuid=\"e3000000-0000-4000-8000-000000000001\">\r\n\t\t<Properties>\r\n\t\t\t<Name>C</Name>\r\n\t\t</Properties>\r\n\t\t<ChildObjects>\r\n\t\t\t<Attribute uuid=\"e3000000-0000-4000-8000-000000000002\">\r\n\t\t\t\t<Properties>\r\n\t\t\t\t\t<Name>A</Name>\r\n\t\t\t\t\t<Comment/>\r\n\t\t\t\t</Properties>\r\n\t\t\t</Attribute>\r\n\t\t</ChildObjects>\r\n\t</Catalog>\r\n</MetaDataObject>";
+        let adopted = header(
+            "e3000000-0000-4000-8000-000000000002",
+            &[(EXTENDED_OBJECT.0, STATE_NOTIFY)],
+        );
+        let result = project_object_xml(xml, &context(adopted)).unwrap();
+        assert!(result.contains("<xr:Property>ExtendedConfigurationObject</xr:Property>\r\n\t\t\t\t\t\t<xr:State>Notify</xr:State>"));
+
+        let mut module = module_header();
+        module.properties[0].1 = STATE_NOTIFY;
+        assert!(project_object_xml(MODULE_XML, &context(module)).is_err());
+    }
 
     #[test]
     fn adopted_default_form_properties_preserve_empty_and_named_references() {

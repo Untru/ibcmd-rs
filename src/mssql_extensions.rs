@@ -329,19 +329,24 @@ fn extension_registry_preflight_query(database: &str) -> String {
 }
 
 fn extension_registry_rows_query(database: &str) -> String {
+    let database = quote_identifier(database);
     format!(
-        "SET NOCOUNT ON; SELECT LOWER(CONVERT(varchar(32), _IDRRef, 2)), \
+        "SET NOCOUNT ON; DECLARE @year_offset int, @offset_count bigint; \
+         SELECT @offset_count=COUNT_BIG(*), @year_offset=MIN(CONVERT(int, Offset)) \
+         FROM {database}.dbo._YearOffset; \
+         IF @offset_count <> 1 OR @year_offset IS NULL \
+             THROW 50000, 'Invalid infobase year offset', 1; \
+         SELECT LOWER(CONVERT(varchar(32), _IDRRef, 2)), \
          LOWER(CONVERT(varchar(16), CONVERT(varbinary(8), _Version), 2)), \
          CONVERT(varchar(max), CONVERT(varbinary(max), _ExtName), 2), \
          DATALENGTH(_ExtName), \
          CONVERT(bigint, _ExtensionOrder), CONVERT(bigint, _ExtensionUsePurpose), \
          CONVERT(bigint, _ExtensionScope), \
          CASE WHEN _UsedInDistributedInfoBase=0x00 THEN 0 ELSE 1 END, \
-         CONVERT(varchar(33), DATEADD(year, -2000, _UpdateTime), 126), \
+         CONVERT(varchar(33), DATEADD(year, -@year_offset, _UpdateTime), 126), \
          CONVERT(varchar(max), _ExtensionZippedInfo, 2), \
          DATALENGTH(_ExtensionZippedInfo) \
-         FROM {}.dbo._ExtensionsInfo ORDER BY _ExtensionOrder, _ExtName;",
-        quote_identifier(database)
+         FROM {database}.dbo._ExtensionsInfo ORDER BY _ExtensionOrder, _ExtName;"
     )
 }
 
@@ -893,6 +898,15 @@ mod tests {
         assert!(rows.matches("DATALENGTH(").count() >= 2);
         assert!(rows.contains("varchar(max)"));
         assert!(!rows.contains("FOR JSON"));
+    }
+
+    #[test]
+    fn registry_query_resolves_the_database_year_offset() {
+        let rows = extension_registry_rows_query("db]name");
+        assert!(rows.contains("[db]]name].dbo._YearOffset"));
+        assert!(rows.contains("COUNT_BIG(*)"));
+        assert!(rows.contains("DATEADD(year, -@year_offset, _UpdateTime)"));
+        assert!(!rows.contains("DATEADD(year, -2000, _UpdateTime)"));
     }
 
     #[test]

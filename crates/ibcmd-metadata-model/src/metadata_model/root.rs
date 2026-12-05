@@ -777,9 +777,8 @@ fn resolve(text: &str, kind: &str, context: &DescriptorContext) -> Result<String
     }
     context
         .index
-        .objects
-        .get(text)
-        .map(|entry| entry.uuid.clone())
+        .uuid_of(text)
+        .map(str::to_owned)
         .ok_or_else(|| anyhow!("{text} is not in the tree"))
 }
 
@@ -1442,6 +1441,35 @@ fn share_request_types(p: &Element) -> Result<Brace> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_reference_resolves_main_configuration_objects_without_importing_them() {
+        let root = std::path::PathBuf::from("unused-reference-context");
+        let mut context = DescriptorContext {
+            root: root.clone(),
+            index: super::super::index::ConfigIndex::default(),
+            source: ibcmd_metadata_blob::MetadataSourceContext::new(root),
+            version: "2.20".to_owned(),
+        };
+        let form_id = "10000000-0000-4000-8000-000000000001";
+        let style_id = "10000000-0000-4000-8000-000000000002";
+        context
+            .index
+            .external_objects
+            .insert("CommonForm.Search".into(), form_id.into());
+        context
+            .index
+            .external_objects
+            .insert("Style.Main".into(), style_id.into());
+
+        assert_eq!(
+            resolve("CommonForm.Search", "CommonForm", &context).unwrap(),
+            form_id
+        );
+        assert_eq!(resolve("Style.Main", "Style", &context).unwrap(), style_id);
+        assert!(resolve("Style.Unknown", "Style", &context).is_err());
+        assert!(resolve("CommonForm.Search", "Style", &context).is_err());
+    }
 
     #[test]
     fn configuration_v85_older_projection_never_discards_values_or_changes_76_pairs() {

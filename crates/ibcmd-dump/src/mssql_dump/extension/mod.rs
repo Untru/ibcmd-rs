@@ -44,8 +44,11 @@ use super::{
 use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::sql::SqlExec;
 
+mod defined_types;
 mod form;
 mod project;
+#[doc(hidden)]
+pub use defined_types::{BaseDefinedType, read_base_defined_type};
 #[doc(hidden)]
 pub mod properties;
 pub(super) mod root;
@@ -120,6 +123,9 @@ impl std::fmt::Debug for ExtensionContext {
 pub struct ResolvedIndexes {
     pub type_index: BTreeMap<String, String>,
     pub object_refs: BTreeMap<String, String>,
+    /// Standard fields declared by main-configuration catalogues, keyed by
+    /// the catalogue object UUID (not its mutable name).
+    pub catalog_fields: BTreeMap<String, ibcmd_form_body::MetadataTableStandardAttributes>,
     /// The type patterns of main-configuration constants, by object UUID.
     /// Used only when compiling a constant adopted by an extension without
     /// a controlled Type element.
@@ -177,6 +183,7 @@ impl ExtensionContext {
         let _ = self.indexes.set(ResolvedIndexes {
             type_index: type_index.clone(),
             object_refs: object_refs.clone(),
+            catalog_fields: BTreeMap::new(),
             constant_type_patterns: BTreeMap::new(),
             compatibility_mode: None,
         });
@@ -230,6 +237,119 @@ impl ExtensionContext {
         self.adopted.get(&uuid.to_ascii_lowercase())
     }
 
+    pub(crate) fn inherit_catalog_fields(
+        &self,
+        declarations: &mut ibcmd_form_body::MetadataFieldDeclarationIndex,
+        object_refs: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let Some(base) = self.base_indexes() else {
+            let needs_base = self.adopted.keys().any(|uuid| {
+                object_refs.get(uuid).is_some_and(|name| {
+                    is_catalog_reference(name) && declarations.tables.contains_key(name)
+                })
+            });
+            if self.base_provider.is_some() && needs_base {
+                bail!("cannot read main-configuration catalogue declarations");
+            }
+            return Ok(());
+        };
+        for (uuid, header) in &self.adopted {
+            let Some(name) = object_refs.get(uuid) else {
+                continue;
+            };
+            if !is_catalog_reference(name) {
+                continue;
+            }
+            let Some(extended) = declarations.tables.get_mut(name) else {
+                continue;
+            };
+            let base_uuid = header
+                .extended_object
+                .as_deref()
+                .unwrap_or(uuid)
+                .to_ascii_lowercase();
+            let base_name = base.object_refs.get(&base_uuid).with_context(|| {
+                format!("adopted catalogue {uuid} has no base object {base_uuid}")
+            })?;
+            if !is_catalog_reference(base_name) {
+                bail!("adopted catalogue {uuid} refers to a non-catalogue base object");
+            }
+            let fields = base.catalog_fields.get(&base_uuid).with_context(|| {
+                format!("base catalogue {base_uuid} has no readable field declarations")
+            })?;
+            *extended = effective_catalog_fields(fields, extended, header)?;
+        }
+        Ok(())
+    }
+
+    /// Add base children to the form's reference universe by adopted object
+    /// identity. Keep the extension's own references authoritative and refuse
+    /// a child whose effective name cannot be established unambiguously.
+    pub(crate) fn inherit_form_catalog_children(
+        &self,
+        form_refs: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        let Some(base) = self.base_indexes() else {
+            return Ok(());
+        };
+        let mut inherited = Vec::new();
+        for (uuid, header) in &self.adopted {
+            let Some(name) = form_refs
+                .get(uuid)
+                .filter(|name| is_catalog_reference(name))
+            else {
+                continue;
+            };
+            let base_uuid = header.extended_object.as_deref().unwrap_or(uuid);
+            let base_name = base
+                .object_refs
+                .get(&base_uuid.to_ascii_lowercase())
+                .with_context(|| {
+                    format!("adopted catalogue {uuid} has no base object {base_uuid}")
+                })?;
+            if !is_catalog_reference(base_name) {
+                bail!("adopted catalogue {uuid} refers to a non-catalogue base object");
+            }
+            let prefix = format!("{base_name}.");
+            for (child_id, child_name) in &base.object_refs {
+                let Some(suffix) = child_name.strip_prefix(&prefix) else {
+                    continue;
+                };
+                let Some((kind, child)) = suffix.split_once('.') else {
+                    continue;
+                };
+                if child.is_empty()
+                    || child.contains('.')
+                    || !ibcmd_form_body::form_body::is_dynamic_list_main_table_child_kind(kind)
+                {
+                    continue;
+                }
+                let effective = format!("{name}.{suffix}");
+                if form_refs
+                    .get(child_id)
+                    .is_some_and(|existing| existing != &effective)
+                {
+                    bail!("conflicting effective catalogue child {child_id}");
+                }
+                for adopted_child in self.adopted.values().filter(|item| {
+                    item.extended_object
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(child_id))
+                }) {
+                    if form_refs
+                        .get(&adopted_child.uuid)
+                        .is_none_or(|existing| existing != &effective)
+                    {
+                        bail!("unresolved adopted catalogue child {child_id}");
+                    }
+                }
+                inherited.push((child_id.clone(), effective));
+            }
+        }
+        form_refs.extend(inherited);
+        Ok(())
+    }
+
     pub(super) fn records_dimension_type(&self, uuid: &str) -> bool {
         self.adopted(uuid).is_some_and(|header| {
             header.properties.iter().any(|(guid, state)| {
@@ -246,7 +366,319 @@ impl ExtensionContext {
     }
 }
 
+fn is_catalog_reference(name: &str) -> bool {
+    let Some((family, object)) = name.split_once('.') else {
+        return false;
+    };
+    family == ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog.token()
+        && !object.is_empty()
+        && !object.contains('.')
+}
+
 static ACTIVE: RwLock<Option<Arc<ExtensionContext>>> = RwLock::new(None);
+
+fn effective_catalog_fields(
+    base: &ibcmd_form_body::MetadataTableStandardAttributes,
+    extension: &ibcmd_form_body::MetadataTableStandardAttributes,
+    header: &AdoptedHeader,
+) -> Result<ibcmd_form_body::MetadataTableStandardAttributes> {
+    let controlled = |property: &str| -> Result<bool> {
+        let guid = properties::guid_for("Catalog", property)
+            .with_context(|| format!("unknown adopted catalogue property {property}"))?;
+        Ok(header.properties.iter().any(|(id, state)| {
+            id.eq_ignore_ascii_case(guid) && matches!(*state, STATE_RECORDED | STATE_EXTENDED)
+        }))
+    };
+    Ok(ibcmd_form_body::MetadataTableStandardAttributes {
+        code_length: if controlled("CodeLength")? {
+            extension.code_length
+        } else {
+            base.code_length
+        },
+        description_length: if controlled("DescriptionLength")? {
+            extension.description_length
+        } else {
+            base.description_length
+        },
+        owned: if controlled("Owners")? {
+            extension.owned
+        } else {
+            base.owned
+        },
+        hierarchical: if controlled("Hierarchical")? {
+            extension.hierarchical
+        } else {
+            base.hierarchical
+        },
+        folder_hierarchy: if controlled("HierarchyType")? {
+            extension.folder_hierarchy
+        } else {
+            base.folder_hierarchy
+        },
+        periodical: base.periodical,
+    })
+}
+
+#[cfg(test)]
+mod effective_catalog_fields_regression {
+    use super::*;
+    use ibcmd_form_body::MetadataTableStandardAttributes;
+
+    #[test]
+    fn only_top_level_catalog_references_are_classified_as_catalogues() {
+        assert!(is_catalog_reference("Catalog.Items"));
+        assert!(!is_catalog_reference("Catalog."));
+        assert!(!is_catalog_reference("Catalog.Items.Attribute.Code"));
+        assert!(!is_catalog_reference("Document.Items"));
+        assert!(!is_catalog_reference("Items"));
+    }
+
+    #[test]
+    fn dynamic_list_uses_base_catalog_children_by_adopted_identity() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let base_id = "10000000-0000-4000-8000-000000000002";
+        let child = "10000000-0000-4000-8000-000000000003";
+        let header = AdoptedHeader {
+            uuid: own.to_owned(),
+            properties: Vec::new(),
+            extended_object: Some(base_id.to_owned()),
+            added_values: Vec::new(),
+        };
+        let base = ResolvedIndexes {
+            object_refs: [
+                (base_id.to_owned(), "Catalog.Original".to_owned()),
+                (
+                    child.to_owned(),
+                    "Catalog.Original.Attribute.Field".to_owned(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
+        let mut names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
+
+        context.inherit_form_catalog_children(&mut names).unwrap();
+        assert_eq!(names[child], "Catalog.Renamed.Attribute.Field");
+    }
+
+    #[test]
+    fn dynamic_list_rejects_a_conflicting_adopted_child() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let base_id = "10000000-0000-4000-8000-000000000002";
+        let base_child = "10000000-0000-4000-8000-000000000003";
+        let own_child = "10000000-0000-4000-8000-000000000004";
+        let header = |id: &str, original: &str| AdoptedHeader {
+            uuid: id.to_owned(),
+            properties: Vec::new(),
+            extended_object: Some(original.to_owned()),
+            added_values: Vec::new(),
+        };
+        let base = ResolvedIndexes {
+            object_refs: [
+                (base_id.to_owned(), "Catalog.Original".to_owned()),
+                (
+                    base_child.to_owned(),
+                    "Catalog.Original.Attribute.Field".to_owned(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new([header(own, base_id), header(own_child, base_child)])
+            .with_base_provider(Some(provider));
+        let mut names: BTreeMap<String, String> = [
+            (own.to_owned(), "Catalog.Renamed".to_owned()),
+            (
+                own_child.to_owned(),
+                "Catalog.Renamed.Attribute.Other".to_owned(),
+            ),
+        ]
+        .into();
+        let original = names.clone();
+
+        assert!(context.inherit_form_catalog_children(&mut names).is_err());
+        assert_eq!(names, original);
+    }
+
+    #[test]
+    fn inherited_forms_are_not_dynamic_list_fields() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let base_id = "10000000-0000-4000-8000-000000000002";
+        let base_form = "10000000-0000-4000-8000-000000000003";
+        let own_form = "10000000-0000-4000-8000-000000000004";
+        let base_field = "10000000-0000-4000-8000-000000000005";
+        let header = |id: &str, original: &str| AdoptedHeader {
+            uuid: id.to_owned(),
+            properties: Vec::new(),
+            extended_object: Some(original.to_owned()),
+            added_values: Vec::new(),
+        };
+        let base = ResolvedIndexes {
+            object_refs: [
+                (base_id.to_owned(), "Catalog.Original".to_owned()),
+                (
+                    base_form.to_owned(),
+                    "Catalog.Original.Form.Element".to_owned(),
+                ),
+                (
+                    base_field.to_owned(),
+                    "Catalog.Original.Attribute.Field".to_owned(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new([header(own, base_id), header(own_form, base_form)])
+            .with_base_provider(Some(provider));
+        // Forms live in their separate form-reference index, not object_refs.
+        let mut names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
+
+        context.inherit_form_catalog_children(&mut names).unwrap();
+        assert_eq!(names[base_field], "Catalog.Renamed.Attribute.Field");
+        assert!(!names.contains_key(base_form));
+    }
+
+    #[test]
+    fn uncontrolled_lengths_are_inherited_and_controlled_lengths_override() {
+        let base = MetadataTableStandardAttributes {
+            code_length: Some(36),
+            description_length: Some(150),
+            ..Default::default()
+        };
+        let placeholder = MetadataTableStandardAttributes {
+            code_length: Some(0),
+            description_length: Some(0),
+            ..Default::default()
+        };
+        let mut adopted = AdoptedHeader {
+            uuid: "10000000-0000-4000-8000-000000000001".into(),
+            properties: Vec::new(),
+            extended_object: Some("10000000-0000-4000-8000-000000000002".into()),
+            added_values: Vec::new(),
+        };
+
+        let inherited = effective_catalog_fields(&base, &placeholder, &adopted).unwrap();
+        assert_eq!(inherited.code_length, Some(36));
+        assert_eq!(inherited.description_length, Some(150));
+
+        let code_property = properties::guid_for("Catalog", "CodeLength").unwrap();
+        adopted
+            .properties
+            .push((code_property.to_owned(), STATE_RECORDED));
+        let controlled = effective_catalog_fields(&base, &placeholder, &adopted).unwrap();
+        assert_eq!(controlled.code_length, Some(0));
+        assert_eq!(controlled.description_length, Some(150));
+    }
+
+    #[test]
+    fn base_catalogue_is_selected_by_identity_even_when_names_differ() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let base_id = "10000000-0000-4000-8000-000000000002";
+        let header = AdoptedHeader {
+            uuid: own.to_owned(),
+            properties: Vec::new(),
+            extended_object: Some(base_id.to_owned()),
+            added_values: Vec::new(),
+        };
+        let fields = MetadataTableStandardAttributes {
+            code_length: Some(36),
+            description_length: Some(150),
+            ..Default::default()
+        };
+        let base = ResolvedIndexes {
+            object_refs: [(base_id.to_owned(), "Catalog.Original".to_owned())].into(),
+            catalog_fields: [(base_id.to_owned(), fields)].into(),
+            ..Default::default()
+        };
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
+        let names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
+        let mut declarations = ibcmd_form_body::MetadataFieldDeclarationIndex::default();
+        declarations.tables.insert(
+            "Catalog.Renamed".to_owned(),
+            MetadataTableStandardAttributes {
+                code_length: Some(0),
+                description_length: Some(0),
+                ..Default::default()
+            },
+        );
+
+        context
+            .inherit_catalog_fields(&mut declarations, &names)
+            .unwrap();
+        assert_eq!(declarations.tables["Catalog.Renamed"].code_length, Some(36));
+        assert_eq!(
+            declarations.tables["Catalog.Renamed"].description_length,
+            Some(150)
+        );
+    }
+
+    #[test]
+    fn unresolved_identity_does_not_fall_back_to_the_same_name() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let missing = "10000000-0000-4000-8000-000000000002";
+        let other = "10000000-0000-4000-8000-000000000003";
+        let header = AdoptedHeader {
+            uuid: own.to_owned(),
+            properties: Vec::new(),
+            extended_object: Some(missing.to_owned()),
+            added_values: Vec::new(),
+        };
+        let base = ResolvedIndexes {
+            object_refs: [(other.to_owned(), "Catalog.Renamed".to_owned())].into(),
+            catalog_fields: [(other.to_owned(), MetadataTableStandardAttributes::default())].into(),
+            ..Default::default()
+        };
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
+        let names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
+        let mut declarations = ibcmd_form_body::MetadataFieldDeclarationIndex::default();
+        declarations.tables.insert(
+            "Catalog.Renamed".to_owned(),
+            MetadataTableStandardAttributes::default(),
+        );
+        let original = declarations.clone();
+
+        assert!(
+            context
+                .inherit_catalog_fields(&mut declarations, &names)
+                .is_err()
+        );
+        assert_eq!(declarations, original);
+    }
+
+    #[test]
+    fn failed_base_provider_does_not_fall_back_to_placeholders() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let header = AdoptedHeader {
+            uuid: own.to_owned(),
+            properties: Vec::new(),
+            extended_object: None,
+            added_values: Vec::new(),
+        };
+        let provider: BaseIndexProvider = Arc::new(|| None);
+        let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
+        let names = [(own.to_owned(), "Catalog.Sample".to_owned())].into();
+        let mut declarations = ibcmd_form_body::MetadataFieldDeclarationIndex::default();
+        declarations.tables.insert(
+            "Catalog.Sample".to_owned(),
+            MetadataTableStandardAttributes {
+                code_length: Some(0),
+                ..Default::default()
+            },
+        );
+
+        assert!(
+            context
+                .inherit_catalog_fields(&mut declarations, &names)
+                .is_err()
+        );
+    }
+}
 
 /// Keeps a context active for the process; the export is ordinary again once
 /// it is dropped.
@@ -675,6 +1107,24 @@ fn base_indexes_from_texts(
 ) -> ResolvedIndexes {
     let types = super::build_metadata_type_indexes_from_texts(texts);
     let objects = super::refs::build_metadata_object_reference_indexes_from_texts(texts);
+    let declarations = super::refs::build_metadata_field_declaration_index_from_texts(
+        texts,
+        &objects.references,
+        &types.references,
+    );
+    let catalog_fields = objects
+        .references
+        .iter()
+        .filter_map(|(uuid, name)| {
+            if !is_catalog_reference(name) {
+                return None;
+            }
+            declarations
+                .tables
+                .get(name)
+                .map(|fields| (uuid.to_ascii_lowercase(), fields.clone()))
+        })
+        .collect();
     let constant_type_patterns = texts
         .iter()
         .filter_map(|row| {
@@ -698,6 +1148,7 @@ fn base_indexes_from_texts(
     ResolvedIndexes {
         type_index: types.references,
         object_refs: objects.references,
+        catalog_fields,
         constant_type_patterns,
         compatibility_mode: super::refs::configuration_compatibility_mode_from_texts(
             texts,
@@ -1015,6 +1466,39 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn notify_state_is_accepted_only_for_the_extended_object() {
+        let text = ADOPTED_MODULE.replacen(
+            &format!("{EXTENDED_OBJECT_PROPERTY},{STATE_RECORDED}"),
+            &format!("{EXTENDED_OBJECT_PROPERTY},{STATE_NOTIFY}"),
+            1,
+        );
+        let header = normalize_descriptor(&text).unwrap().adopted.remove(0);
+        assert!(
+            header
+                .properties
+                .contains(&(EXTENDED_OBJECT_PROPERTY.to_owned(), STATE_NOTIFY))
+        );
+
+        let baseline = normalize_descriptor(ADOPTED_MODULE)
+            .unwrap()
+            .adopted
+            .remove(0);
+        let other = baseline
+            .properties
+            .iter()
+            .find(|(id, state)| id != EXTENDED_OBJECT_PROPERTY && *state == STATE_RECORDED)
+            .unwrap()
+            .0
+            .as_str();
+        let invalid = ADOPTED_MODULE.replacen(
+            &format!("{other},{STATE_RECORDED}"),
+            &format!("{other},{STATE_NOTIFY}"),
+            1,
+        );
+        assert!(normalize_descriptor(&invalid).is_err());
     }
 
     #[test]

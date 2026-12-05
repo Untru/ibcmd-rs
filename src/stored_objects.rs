@@ -44,7 +44,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -873,6 +873,10 @@ impl StatusFile<'_> {
 /// The files of `object` in a source folder, by relative path (dot folders
 /// such as `.git` and `.ibcmd` are not the object's).
 fn local_files(dir: &Path, object: &StoredObject) -> Result<BTreeMap<String, PathBuf>> {
+    ensure!(
+        safe_relative_export_path(&object.path) && safe_relative_export_path(&object.folder),
+        "object has a non-canonical source path"
+    );
     let mut files = BTreeMap::new();
     let descriptor = dir.join(&object.path);
     if descriptor.is_file() {
@@ -949,6 +953,36 @@ pub fn normalize_path(path: &str) -> Option<String> {
         return None;
     }
     Some(parts.join("/"))
+}
+
+/// Canonical platform-independent paths used by the agent and actual disk
+/// publication: no rooted paths, ambiguous Windows spellings or separators
+/// embedded in a component.
+pub(crate) fn safe_relative_export_path(path: &str) -> bool {
+    path.split('/').all(safe_source_component)
+}
+
+fn safe_source_component(component: &str) -> bool {
+    !component.is_empty()
+        && component != "."
+        && component != ".."
+        && !component.ends_with(['.', ' '])
+        && !component
+            .chars()
+            .any(|ch| ch.is_control() || "\\/:<>\"|?*".contains(ch))
+        && {
+            let stem = component
+                .split('.')
+                .next()
+                .unwrap_or_default()
+                .to_ascii_uppercase();
+            !matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            ) && !(stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+        }
 }
 
 // ---------------------------------------------------------------------------
@@ -1745,6 +1779,17 @@ impl StoredConfiguration {
     ) -> Result<Vec<ObjectWrite>> {
         let _engine = engine();
         let exported = self.export_checked_unlocked(names, progress, true)?;
+        for files in &exported {
+            ensure!(
+                safe_relative_export_path(&files.object.path)
+                    && safe_relative_export_path(&files.object.folder)
+                    && files
+                        .files
+                        .keys()
+                        .all(|path| safe_relative_export_path(path)),
+                "export contains a non-canonical source path"
+            );
+        }
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
         let mut writes = Vec::new();
         for (index, files) in exported.iter().enumerate() {
@@ -1916,6 +1961,9 @@ fn prune_empty(folder: &Path) {
 /// Needs no database: an object the folder adds has no row yet.
 pub fn source_prefixes(full_name: &str) -> Option<Vec<String>> {
     let parts = full_name.trim().split('.').collect::<Vec<_>>();
+    if parts.iter().any(|part| !safe_source_component(part)) {
+        return None;
+    }
     if parts.first()?.eq_ignore_ascii_case("Configuration") && parts.len() <= 2 {
         return Some(vec!["Configuration".to_string(), "Ext".to_string()]);
     }

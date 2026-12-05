@@ -1,7 +1,7 @@
 //! Reference context of an extension's main configuration. Context names are
 //! lookup-only: no object from the main configuration becomes a CFE row.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -58,6 +58,46 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
         insert(&mut object_refs, id, name.clone())?;
     }
     let mut constant_type_patterns = BTreeMap::new();
+    let mut catalog_fields = BTreeMap::new();
+    for entry in index
+        .objects
+        .values()
+        .filter(|entry| entry.kind == "Catalog")
+    {
+        let declaration = (|| -> Result<_> {
+            let doc = MetadataXml::parse(&std::fs::read(&entry.path)?)?;
+            let properties = doc
+                .object()?
+                .child("Properties")
+                .context("Catalog Properties")?;
+            let boolean = |name: &str| match properties.child_text(name) {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                _ => None,
+            };
+            Ok(ibcmd_form_body::MetadataTableStandardAttributes {
+                code_length: properties
+                    .child_text("CodeLength")
+                    .and_then(|v| v.parse().ok()),
+                description_length: properties
+                    .child_text("DescriptionLength")
+                    .and_then(|v| v.parse().ok()),
+                owned: properties
+                    .child("Owners")
+                    .map(|owners| !owners.children.is_empty()),
+                hierarchical: boolean("Hierarchical"),
+                folder_hierarchy: match properties.child_text("HierarchyType") {
+                    Some("HierarchyFoldersAndItems") => Some(true),
+                    Some("HierarchyItems") => Some(false),
+                    _ => None,
+                },
+                periodical: None,
+            })
+        })();
+        if let Ok(fields) = declaration {
+            catalog_fields.insert(entry.uuid.to_ascii_lowercase(), fields);
+        }
+    }
     for entry in index
         .objects
         .values()
@@ -84,6 +124,7 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
     Ok(ResolvedIndexes {
         type_index,
         object_refs,
+        catalog_fields,
         constant_type_patterns,
         compatibility_mode: index.compatibility_mode.clone(),
     })
@@ -151,16 +192,18 @@ pub(crate) fn install(index: &mut ConfigIndex, base: &ResolvedIndexes) -> Result
             bail!("ambiguous main-configuration type {name}");
         }
     }
+    let mut ambiguous = BTreeSet::new();
     for (id, name) in &base.object_refs {
-        // SQL's export index also has owner-qualified synthetic keys for
-        // predefined values. They are not metadata-object identities.
-        if !is_uuid(id) {
+        // SQL also reports non-unique short names for nested metadata objects.
+        // Exclude those names instead of selecting an arbitrary identifier.
+        if !is_uuid(id) || ambiguous.contains(name) {
             continue;
         }
         if let Some(previous) = index.external_objects.insert(name.clone(), id.clone())
             && previous != *id
         {
-            bail!("ambiguous main-configuration object {name}");
+            index.external_objects.remove(name);
+            ambiguous.insert(name.clone());
         }
     }
     Ok(())
@@ -191,4 +234,57 @@ pub(crate) fn install_descriptor(
 pub(super) fn provider(base: &ResolvedIndexes) -> BaseIndexProvider {
     let base = base.clone();
     Arc::new(move || Some(base.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_catalog_fields_from_the_base_source_by_object_id() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage/8.3.27.2214/extensions/combined-real-world/input/base");
+        let indexes = read(&base, InfobaseConfigSourceVersion::V2_20).unwrap();
+        let (uuid, _) = indexes
+            .object_refs
+            .iter()
+            .find(|(_, name)| name.as_str() == "Catalog.CovBase")
+            .expect("catalogue in native base fixture");
+        let fields = indexes
+            .catalog_fields
+            .get(uuid)
+            .expect("catalogue declaration");
+        assert_eq!(fields.code_length, Some(9));
+        assert_eq!(fields.description_length, Some(25));
+        assert_eq!(fields.owned, Some(false));
+        assert_eq!(fields.hierarchical, Some(false));
+    }
+
+    #[test]
+    fn ambiguous_base_names_do_not_prevent_unambiguous_lookups() {
+        let base = ResolvedIndexes {
+            object_refs: BTreeMap::from([
+                (
+                    "10000000-0000-4000-8000-000000000001".to_owned(),
+                    "Form.Choice".to_owned(),
+                ),
+                (
+                    "10000000-0000-4000-8000-000000000002".to_owned(),
+                    "Form.Choice".to_owned(),
+                ),
+                (
+                    "10000000-0000-4000-8000-000000000003".to_owned(),
+                    "Catalog.Item".to_owned(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let mut index = ConfigIndex::default();
+        install(&mut index, &base).unwrap();
+        assert_eq!(
+            index.uuid_of("Catalog.Item"),
+            Some("10000000-0000-4000-8000-000000000003")
+        );
+        assert_eq!(index.uuid_of("Form.Choice"), None);
+    }
 }

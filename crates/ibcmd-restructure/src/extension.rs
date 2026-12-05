@@ -143,6 +143,7 @@ pub struct TableChange {
 pub struct TablePlan {
     pub before: Option<PhysicalTable>,
     pub after: PhysicalTable,
+    base_relocation: bool,
 }
 
 /// A plan changes only the supplied entries, leaving all others byte-for-byte intact.
@@ -154,6 +155,72 @@ pub struct SchemaPlan {
 }
 
 impl SchemaPlan {
+    /// Plan the first X1 routing of independent base registers. The caller must
+    /// change service routing in the same transaction as this plan's SQL.
+    pub fn build_with_base_relocations(
+        before: &[u8],
+        changes: &[TableChange],
+        base: &[u8],
+        registers: &[&str],
+    ) -> Result<Self> {
+        let mut plan = Self::build(before, changes)?;
+        if registers.is_empty() {
+            return Ok(plan);
+        }
+        let base = DbSchema::parse(base)?;
+        let mut extension = DbSchema::parse(&plan.after)?;
+        for &name in registers {
+            if extension.position(name).is_some() {
+                bail!("base register {name} already has an extension schema entry");
+            }
+            let mut entries = base.tables().iter().filter(|entry| {
+                entry
+                    .as_list()
+                    .and_then(|items| items.first())
+                    .and_then(Brace::as_str)
+                    == Some(name)
+            });
+            let entry = entries
+                .next()
+                .with_context(|| format!("main schema lacks {name}"))?;
+            if entries.next().is_some() {
+                bail!("main schema contains multiple entries for {name}");
+            }
+            let view = TableView::new(entry)?;
+            let is_register = name.strip_prefix("InfoRg").is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            });
+            if !is_register
+                || view.kind() != "N"
+                || !view.owner_name().is_empty()
+                || !view.separators_a()?.is_empty()
+                || !view.separators_b()?.is_empty()
+            {
+                bail!("base table {name} is outside the supported independent register layout");
+            }
+            let physical = physical_tables(&view)?;
+            let [table] = physical.as_slice() else {
+                bail!("base register {name} has subtables");
+            };
+            validate_addition(None, table)?;
+            if !table
+                .indexes
+                .iter()
+                .any(|index| index.unique && !index.columns.is_empty())
+            {
+                bail!("base register {name} has no modeled unique key");
+            }
+            plan.tables.push(TablePlan {
+                before: Some(table.clone()),
+                after: table.clone(),
+                base_relocation: true,
+            });
+            extension.insert_rebuilt(entry.clone());
+        }
+        plan.after = extension.to_text();
+        Ok(plan)
+    }
+
     pub fn build(before: &[u8], changes: &[TableChange]) -> Result<Self> {
         let mut schema = DbSchema::parse(before)?;
         let mut names = BTreeSet::new();
@@ -197,6 +264,7 @@ impl SchemaPlan {
                     tables.push(TablePlan {
                         before: prior,
                         after: new,
+                        base_relocation: false,
                     });
                 }
             }
@@ -212,13 +280,19 @@ impl SchemaPlan {
         })
     }
 
-    /// DDL/data work for the caller's transaction; metadata publication follows.
-    /// Every table uses the measured extension namespace X1.
-    pub fn ddl(&self) -> Result<String> {
+    /// Read-only shape checks, also re-run under the publication transaction.
+    pub fn preflight_sql(&self) -> String {
         let mut sql = String::new();
         for table in &self.tables {
             sql.push_str(&table.preflight());
         }
+        sql
+    }
+
+    /// DDL/data work for the caller's transaction; metadata publication follows.
+    /// Every table uses the measured extension namespace X1.
+    pub fn ddl(&self) -> Result<String> {
+        let mut sql = self.preflight_sql();
         for table in &self.tables {
             sql.push_str(&table.ddl()?);
         }
@@ -309,25 +383,41 @@ fn default_value(column: &Column) -> Result<String> {
 }
 
 impl TablePlan {
+    /// Persistent physical tables modified by this step.
+    pub fn touched_table_names(&self) -> impl Iterator<Item = String> {
+        self.base_relocation
+            .then(|| self.after.name.clone())
+            .into_iter()
+            .chain(std::iter::once(format!("{}X1", self.after.name)))
+    }
+
+    fn source_suffix(&self) -> &str {
+        if self.base_relocation { "" } else { "X1" }
+    }
+
     fn preflight(&self) -> String {
         let mut sql = String::new();
         let target = format!("{}X1", self.after.name);
         let temporary = format!("{}X1NG", self.after.name);
-        if self.before.is_none() {
+        if self.before.is_none() || self.base_relocation {
             sql.push_str(&format!("IF OBJECT_ID(N'dbo.{target}',N'U') IS NOT NULL OR OBJECT_ID(N'dbo.{temporary}',N'U') IS NOT NULL THROW 57501,N'New extension table already exists',1;\n"));
-        } else {
-            sql.push_str(&format!("IF OBJECT_ID(N'dbo.{target}',N'U') IS NULL OR OBJECT_ID(N'dbo.{temporary}',N'U') IS NOT NULL THROW 57501,N'Extension rebuild table state changed',1;\n"));
-            sql.push_str(&format!("IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.foreign_keys WHERE parent_object_id=OBJECT_ID(N'dbo.{target}') OR referenced_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.default_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.database_permissions WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.extended_properties WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (has_filter=1 OR is_hypothetical=1 OR is_disabled=1 OR type NOT IN(0,1,2))) OR EXISTS(SELECT 1 FROM sys.index_columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_included_column=1 OR is_descending_key=1)) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_computed=1 OR is_identity=1 OR is_sparse=1 OR is_column_set=1 OR is_rowguidcol=1 OR is_hidden=1 OR generated_always_type<>0 OR encryption_type IS NOT NULL OR is_masked=1 OR (collation_name IS NOT NULL AND collation_name<>CONVERT(nvarchar(128),DATABASEPROPERTYEX(DB_NAME(),'Collation'))))) OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=OBJECT_ID(N'dbo.{target}') AND temporal_type<>0) OR EXISTS(SELECT 1 FROM sys.partitions WHERE object_id=OBJECT_ID(N'dbo.{target}') AND data_compression<>0) THROW 57507,N'Unmodeled SQL constraints, permissions, triggers or indexes on extension table',1;\n"));
         }
         if let Some(old) = &self.before {
-            assert_structure(&mut sql, old, "X1");
+            let target = format!("{}{}", old.name, self.source_suffix());
+            sql.push_str(&format!("IF OBJECT_ID(N'dbo.{target}',N'U') IS NULL OR OBJECT_ID(N'dbo.{temporary}',N'U') IS NOT NULL THROW 57501,N'Extension rebuild table state changed',1;\n"));
+            sql.push_str(&format!("IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.foreign_keys WHERE parent_object_id=OBJECT_ID(N'dbo.{target}') OR referenced_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.default_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.database_permissions WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.extended_properties WHERE class=1 AND major_id=OBJECT_ID(N'dbo.{target}')) OR EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (has_filter=1 OR is_hypothetical=1 OR is_disabled=1 OR type NOT IN(0,1,2))) OR EXISTS(SELECT 1 FROM sys.index_columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_included_column=1 OR is_descending_key=1)) OR EXISTS(SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID(N'dbo.{target}') AND (is_computed=1 OR is_identity=1 OR is_sparse=1 OR is_column_set=1 OR is_rowguidcol=1 OR is_hidden=1 OR generated_always_type<>0 OR encryption_type IS NOT NULL OR is_masked=1 OR (collation_name IS NOT NULL AND collation_name<>CONVERT(nvarchar(128),DATABASEPROPERTYEX(DB_NAME(),'Collation'))))) OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=OBJECT_ID(N'dbo.{target}') AND temporal_type<>0) OR EXISTS(SELECT 1 FROM sys.partitions WHERE object_id=OBJECT_ID(N'dbo.{target}') AND data_compression<>0) THROW 57507,N'Unmodeled SQL constraints, permissions, triggers or indexes on extension table',1;\n"));
+            assert_structure(&mut sql, old, self.source_suffix());
         }
         sql
     }
 
     fn ddl(&self) -> Result<String> {
         let mut sql = String::new();
-        let suffix = if self.before.is_some() { "X1NG" } else { "X1" };
+        let suffix = if self.before.is_some() && !self.base_relocation {
+            "X1NG"
+        } else {
+            "X1"
+        };
         let target = format!("{}X1", self.after.name);
         let temporary = format!("{}{suffix}", self.after.name);
         sql.push_str(&create_table_sql(&self.after, suffix));
@@ -338,6 +428,7 @@ impl TablePlan {
         }
         assert_structure(&mut sql, &self.after, suffix);
         if let Some(old) = &self.before {
+            let source = format!("{}{}", old.name, self.source_suffix());
             let prior: BTreeSet<_> = old.columns.iter().map(|c| c.name.as_str()).collect();
             let columns: Vec<_> = self
                 .after
@@ -361,7 +452,7 @@ impl TablePlan {
                 })
                 .collect::<Result<Vec<_>>>()?
                 .join(",");
-            sql.push_str(&format!("INSERT dbo.{temporary} ({names}) SELECT {values} FROM dbo.{target} WITH(TABLOCKX,HOLDLOCK);\nIF (SELECT COUNT_BIG(*) FROM dbo.{temporary})<>(SELECT COUNT_BIG(*) FROM dbo.{target}) THROW 57502,N'Extension data copy count differs',1;\n"));
+            sql.push_str(&format!("INSERT dbo.{temporary} ({names}) SELECT {values} FROM dbo.{source} WITH(TABLOCKX,HOLDLOCK);\nIF (SELECT COUNT_BIG(*) FROM dbo.{temporary})<>(SELECT COUNT_BIG(*) FROM dbo.{source}) THROW 57502,N'Extension data copy count differs',1;\n"));
             let retained = old
                 .columns
                 .iter()
@@ -370,7 +461,11 @@ impl TablePlan {
                 .collect::<Vec<_>>()
                 .join(",");
             if !retained.is_empty() {
-                sql.push_str(&format!("IF EXISTS(SELECT {retained} FROM dbo.{target} EXCEPT SELECT {retained} FROM dbo.{temporary}) OR EXISTS(SELECT {retained} FROM dbo.{temporary} EXCEPT SELECT {retained} FROM dbo.{target}) THROW 57503,N'Extension data copy contents differ',1;\n"));
+                sql.push_str(&format!("IF EXISTS(SELECT {retained} FROM dbo.{source} EXCEPT SELECT {retained} FROM dbo.{temporary}) OR EXISTS(SELECT {retained} FROM dbo.{temporary} EXCEPT SELECT {retained} FROM dbo.{source}) THROW 57503,N'Extension data copy contents differ',1;\n"));
+            }
+            if self.base_relocation {
+                sql.push_str(&format!("DELETE FROM dbo.{source};\nIF EXISTS(SELECT 1 FROM dbo.{source}) THROW 57508,N'Base register retained rows after extension relocation',1;\n"));
+                return Ok(sql);
             }
             sql.push_str(&format!("DROP TABLE dbo.{target}; EXEC sys.sp_rename N'dbo.{temporary}',N'{target}',N'OBJECT';\n"));
             for index in &self.after.indexes {
@@ -619,6 +714,56 @@ mod tests {
         assert!(!sql.contains("DROP TABLE"));
         assert!(!sql.contains("INSERT dbo"));
         assert_eq!(plan.before, before);
+    }
+
+    #[test]
+    fn first_base_relocation_keeps_the_schema_entry_and_moves_data_to_x1() {
+        let keep = table("InfoRg2", vec![field("Fld1", 40)]);
+        let relocate = table("InfoRg1", vec![field("Fld1", 40)]);
+        let base = DbSchema::from_tables(vec![relocate.clone()]).to_text();
+        let before = DbSchema::from_tables(vec![keep.clone()]).to_text();
+        let plan =
+            SchemaPlan::build_with_base_relocations(&before, &[], &base, &["InfoRg1"]).unwrap();
+        assert_eq!(
+            DbSchema::parse(&plan.after).unwrap().tables(),
+            &[keep, relocate]
+        );
+
+        let sql = plan.ddl().unwrap();
+        let admission = plan.preflight_sql();
+        assert!(sql.starts_with(&admission));
+        assert!(!admission.contains("DELETE FROM") && !admission.contains("create table"));
+        assert_eq!(
+            plan.tables[0].touched_table_names().collect::<Vec<_>>(),
+            ["_InfoRg1", "_InfoRg1X1"]
+        );
+        assert!(sql.contains("OBJECT_ID(N'dbo._InfoRg1',N'U') IS NULL"));
+        assert!(sql.contains("create table dbo._InfoRg1X1"));
+        assert!(sql.contains("INSERT dbo._InfoRg1X1 ([_Fld1]) SELECT [_Fld1] FROM dbo._InfoRg1 WITH(TABLOCKX,HOLDLOCK)"));
+        assert!(sql.contains("FROM dbo._InfoRg1X1 EXCEPT SELECT [_Fld1] FROM dbo._InfoRg1"));
+        let check = sql.find("Extension data copy contents differ").unwrap();
+        let delete = sql.find("DELETE FROM dbo._InfoRg1;").unwrap();
+        assert!(check < delete);
+        assert!(!sql.contains("DROP TABLE"));
+        assert!(!sql.contains("sp_rename"));
+    }
+
+    #[test]
+    fn first_base_relocation_rejects_conflicting_or_missing_register_entries() {
+        let register = table("InfoRg1", vec![field("Fld1", 40)]);
+        let base = DbSchema::from_tables(vec![register.clone()]).to_text();
+        let duplicate_base = DbSchema::from_tables(vec![register.clone(), register]).to_text();
+        let empty = DbSchema::from_tables(Vec::new()).to_text();
+        assert!(SchemaPlan::build_with_base_relocations(&base, &[], &base, &["InfoRg1"]).is_err());
+        assert!(SchemaPlan::build_with_base_relocations(&empty, &[], &base, &["InfoRg2"]).is_err());
+        assert!(
+            SchemaPlan::build_with_base_relocations(&empty, &[], &base, &["InfoRg1", "InfoRg1"])
+                .is_err()
+        );
+        assert!(
+            SchemaPlan::build_with_base_relocations(&empty, &[], &duplicate_base, &["InfoRg1"])
+                .is_err()
+        );
     }
 
     #[test]
