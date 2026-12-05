@@ -70,6 +70,14 @@ pub struct IdentityMap {
 }
 
 impl IdentityMap {
+    pub fn empty() -> Self {
+        Self {
+            adopted_to_base: Vec::new(),
+            base_to_adopted: Vec::new(),
+            expanded_types: BTreeSet::new(),
+        }
+    }
+
     pub fn parse(data: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(data)?;
         let (prefix, payload) = text
@@ -126,21 +134,41 @@ impl IdentityMap {
         })
     }
 
-    pub fn add_expansion(&mut self, adopted: Uuid, base: Uuid, generated_type: Uuid) -> Result<()> {
-        for id in [adopted, base, generated_type] {
-            checked_id(id)?;
-        }
+    pub fn contains_adoption(&self, adopted: Uuid, base: Uuid) -> bool {
+        self.adopted_to_base.contains(&(adopted, base))
+    }
+
+    pub fn matches_childless_adoptions(&self, expected: &[(Uuid, Uuid)]) -> bool {
+        self.expanded_types.is_empty()
+            && self.adopted_to_base.len() == expected.len()
+            && self
+                .adopted_to_base
+                .iter()
+                .all(|adoption| expected.contains(adoption))
+    }
+
+    pub fn add_adoption(&mut self, adopted: Uuid, base: Uuid) -> Result<()> {
+        checked_id(adopted)?;
+        checked_id(base)?;
         if adopted == base
             || self
                 .adopted_to_base
                 .iter()
                 .any(|&(left, right)| left == adopted || right == base)
-            || self.expanded_types.contains(&generated_type)
         {
-            bail!("adopted defined type already has a service identity");
+            bail!("adopted metadata already has a conflicting service identity");
         }
         self.adopted_to_base.push((adopted, base));
         self.base_to_adopted.push((base, adopted));
+        Ok(())
+    }
+
+    pub fn add_expansion(&mut self, adopted: Uuid, base: Uuid, generated_type: Uuid) -> Result<()> {
+        checked_id(generated_type)?;
+        if self.expanded_types.contains(&generated_type) {
+            bail!("adopted defined type already has a generated service identity");
+        }
+        self.add_adoption(adopted, base)?;
         self.expanded_types.insert(generated_type);
         Ok(())
     }
