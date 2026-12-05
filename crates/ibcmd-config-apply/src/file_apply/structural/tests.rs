@@ -657,7 +657,7 @@ fn verify_retained_reference_families(targets: &[ReferenceTarget]) {
         let scratch = fixture();
         stage(
             &scratch,
-            rows_with_reference_targets(&scratch, profile, 12, "", false, targets),
+            rows_with_reference_targets(&scratch, profile, 12, "", true, targets),
         );
         file_apply::apply(&scratch.0, Some(profile)).unwrap_or_else(|error| {
             panic!("{profile:?} initial reference family fixture: {error:#}")
@@ -685,12 +685,26 @@ fn verify_retained_reference_families(targets: &[ReferenceTarget]) {
             .unwrap()
             .fields
             .clone();
-        let attrs = targets
+        let catalog_targets = [
+            ("Catalog", "Catalogs", "CovTemplate"),
+            ("Catalog", "Catalogs", "CovTarget"),
+        ];
+        let attrs = catalog_targets
             .iter()
+            .chain(targets)
             .enumerate()
             .map(|(index, (kind, _, target))| {
                 let id = uuid::Uuid::from_u128(0x8750_1000 + index as u128).to_string();
-                (id, format!("Ref{kind}"), kind, target)
+                (
+                    id,
+                    if *kind == "Catalog" {
+                        format!("RefCatalog{target}")
+                    } else {
+                        format!("Ref{kind}")
+                    },
+                    kind,
+                    target,
+                )
             })
             .collect::<Vec<_>>();
         let added = attrs
@@ -699,7 +713,7 @@ fn verify_retained_reference_families(targets: &[ReferenceTarget]) {
             .collect::<String>();
         stage(
             &scratch,
-            rows_with_reference_targets(&scratch, profile, 12, &added, false, targets),
+            rows_with_reference_targets(&scratch, profile, 12, &added, true, targets),
         );
         let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
         let report = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)

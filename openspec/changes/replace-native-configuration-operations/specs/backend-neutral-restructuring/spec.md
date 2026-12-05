@@ -65,6 +65,20 @@ new column with the native empty reference representation.
 - **AND** a legitimate multi-table owner SHALL have its main Ref and secondary generated table bindings distinguished and validated; ambiguous aliases, missing secondary identities and wrong categories SHALL refuse before publication
 - **AND** the new field, XDTO property, empty values, preserved records and recovery SHALL be verified on all three backends and both selected profiles
 
+#### Scenario: A sparse stage preserves the reference descriptor graph
+
+- **GIVEN** ConfigSave contains only the changed descriptor rows, while unchanged root and reference-target descriptors remain in Config, including multipart descriptors
+- **WHEN** the structural planner resolves a direct reference addition
+- **THEN** it SHALL bind the staged file census and compose the complete effective descriptor graph from the contiguous stored parts and staged overlay
+- **AND** missing or duplicate parts or an explicitly staged descriptor without its complete bytes SHALL refuse before publication
+
+#### Scenario: Exact 8.5.1.1529 retained reference name allocation
+
+- **GIVEN** a proved retained primary-reference table and direct-field ledger, and the explicit 1529 build's known global reusable-name policy
+- **WHEN** a plain existing Catalog receives a bound direct reference attribute
+- **THEN** the new Fld allocation SHALL use the same global policy as the measured string-field transition, preserving every existing allocation
+- **AND** the known post-Consts chart reservations SHALL be distinguished from arbitrary header slack, which SHALL refuse together with stale or unbound physical allocations
+
 #### Scenario: The reference graph is inconsistent
 
 - **WHEN** a required type, target, table allocation or descriptor binding is

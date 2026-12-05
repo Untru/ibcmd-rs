@@ -148,6 +148,11 @@ and `verify-change` / `review-change` to each integrated increment.
   reference and XDTO lowering; prove zero default, populated preservation,
   repeat and exact recovery on all three backends. See
   [incremental reference design](design-incremental-reference-types.md).
+  [Retained direct-reference family matrix](evidence/retained-direct-reference-families-20261205.md)
+  proves the nine primary target kinds, including sparse multipart SQL
+  stages and exact 1529 allocation, on all three backends and both builds.
+  This covers populated plain Catalog owners; composite, new-target and
+  broader structural owner/table-part transitions remain open.
 - [x] 5a. In `crates/ibcmd-restructure/src/`, render PostgreSQL DDL from the
   existing typed physical table model, without translating T-SQL. Test
   every represented column/index type, quoting, defaults and unsupported
