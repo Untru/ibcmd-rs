@@ -9,6 +9,7 @@ Dry run is the default; real execution needs explicit owned-target confirmation.
 import argparse
 import copy
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -219,6 +220,7 @@ def project_schema(old,binding,number):
 def require_section_rows(before,after,binding,number):
     keys={binding.parent_column,'_keyfield',binding.line_column,binding.stable_column}
     def mapped(rows,added):
+        require_section_key_cohort(rows,(binding.parent_column,'_keyfield'))
         result={}
         for row in rows:
             require(set(row)==keys|({f'_fld{number}'} if added else set()),'section physical column membership differs')
@@ -226,12 +228,58 @@ def require_section_rows(before,after,binding,number):
             require(key not in result,'duplicate section composite row key')
             if added: require(row[f'_fld{number}']=='','added string empty default differs')
             result[key]={name:row[name] for name in keys}
-        require(len(result)==2,'section row census differs')
+        require(len(result)==3,'section row census differs')
         return result
     require(mapped(before,False)==mapped(after,True),'retained section keys/line/values changed')
 
 
+def require_xdto_properties(xml,owner,names):
+    """Resolve QName values against the *actual* in-scope declarations.
+
+    ElementTree resolves element names but deliberately leaves type attribute
+    values untouched; checking the lexical value alone cannot establish its
+    schema namespace. Check both original and projected property scopes.
+    """
+    target=f'{owner.kind}TabularSectionRow.{owner.name}.{owner.section_name}'
+    root_tag=PHYS.XDTO_NS+'model'
+    package_tag=PHYS.XDTO_NS+'package'
+    object_tag=PHYS.XDTO_NS+'objectType'
+    property_tag=PHYS.XDTO_NS+'property'
+    scopes=[{}]
+    path=[]
+    pending={}
+    found=[]
+    selected=0
+    try:
+        for event, item in ET.iterparse(io.BytesIO(xml),events=('start-ns','start','end')):
+            if event=='start-ns':
+                prefix,uri=item
+                require(prefix not in pending,'duplicate XDTO namespace declaration')
+                pending[prefix]=uri
+                continue
+            if event=='start':
+                scopes.append({**scopes[-1],**pending}); pending={}
+                if not path:
+                    require(item.tag==root_tag,'XDTO document has the wrong root namespace')
+                if item.tag==object_tag and item.get('name')==target:
+                    require(len(path)==2 and path[-1].tag==package_tag,'section object type outside XDTO package')
+                    selected+=1
+                if path and path[-1].tag==object_tag and path[-1].get('name')==target:
+                    require(item.tag==property_tag and item.attrib=={'name':item.get('name'),'type':'xs:string'}
+                            and scopes[-1].get('xs')==PHYS.XML_SCHEMA,'section property is not the scoped XML Schema string type')
+                    found.append(item.get('name'))
+                path.append(item)
+            else:
+                if len(path)>=2 and path[-2].tag==object_tag and path[-2].get('name')==target:
+                    require(len(item)==0,'section XDTO property has nested content')
+                path.pop(); scopes.pop()
+    except ET.ParseError as error:
+        raise RuntimeError('invalid complete XDTO XML') from error
+    require(selected==1 and not path and found==names,'section XDTO owner/property census differs')
+
+
 def project_xdto(before,owner):
+    require_xdto_properties(before,owner,[owner.stable_name])
     needle=f'<objectType name="{owner.kind}TabularSectionRow.{owner.name}.{owner.section_name}">'.encode()
     require(before.count(needle)==1,'section XDTO owner is missing or ambiguous')
     start=before.index(needle)
@@ -241,7 +289,9 @@ def project_xdto(before,owner):
     stable=f'\t\t\t<property name="{owner.stable_name}" type="xs:string"/>\r\n'.encode()
     added=f'\t\t\t<property name="{owner.new_name}" type="xs:string"/>\r\n'.encode()
     require(block.count(b'<property ')==1 and block.count(stable)==1,'section XDTO prior property differs')
-    return before[:start]+once(block,stable,stable+added)+before[end:]
+    projected=before[:start]+once(block,stable,stable+added)+before[end:]
+    require_xdto_properties(projected,owner,[owner.stable_name,owner.new_name])
+    return projected
 
 
 def project_registry(old,source,owner):
@@ -323,7 +373,62 @@ def seed_records(owner,binding):
         # that the row copy binds the complete composite key, not key alone.
         part.append({binding.parent_column:identity,'_keyfield':bytes.fromhex('00000001'),
                      binding.line_column:i*2,binding.stable_column:f'Cell{i}'})
+    # Also keep a second line under the first owner, with a distinct local
+    # key. Either parent-only or key-only indexing would collapse one row.
+    part.append({binding.parent_column:main[0]['_idrref'],'_keyfield':bytes.fromhex('00000002'),
+                 binding.line_column:6,binding.stable_column:'Cell3'})
     return {binding.main:main,binding.section:part}
+
+
+def require_section_key_cohort(rows,keys):
+    require(len(keys)==2 and keys[1]=='_keyfield' and keys[0]!='_idrref' and keys[0].endswith('_idrref'),
+            'section census requires both composite key columns')
+    require(all(set(keys)<=set(row) for row in rows),'section composite key column missing')
+    def canonical(value):
+        return ('bytes',value.hex()) if isinstance(value,bytes) else ('sql',SQL.canonical(value))
+    pairs=[tuple(canonical(row[key]) for key in keys) for row in rows]
+    require(len(pairs)==len(set(pairs))==3 and len({pair[0] for pair in pairs})==2
+            and len({pair[1] for pair in pairs})==2,'section seed composite key cohort differs')
+
+
+def seed_wire_value(name,value,backend):
+    if name=='_date_time':
+        require(isinstance(value,str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}',value),'unsupported seed timestamp')
+        # The pinned MSSQL helper emits DateTime as an object containing all
+        # seven fractional digits, while PostgreSQL row_to_json emits text.
+        return {'datetime':value+'.0000000'} if backend=='mssql' else value
+    if isinstance(value,bytes): return PHYS.row_bytes(value,backend)
+    if isinstance(value,bool) and backend=='mssql': return PHYS.row_bytes(bytes([int(value)]),backend)
+    return value
+
+
+def require_seed_value(name,value,observed,backend):
+    if name=='_version' and backend=='mssql':
+        require(len(PHYS.binary_value(observed))==8,'seeded generated rowversion differs')
+        return
+    expected=seed_wire_value(name,value,backend)
+    if type(expected) is int:
+        # The helper serializes numeric/Decimal values directly as JSON
+        # numbers, not an extra wrapper. An integral JSON number is exact.
+        require(type(observed) in (int,float) and observed==expected,'seeded numeric value differs: '+name)
+    else:
+        require(type(observed) is type(expected) and observed==expected,'seeded typed value differs: '+name)
+
+
+def require_seed_readback(actual,expected,keys,backend):
+    if keys==('_idrref',): count=2
+    else:
+        require_section_key_cohort(expected,keys)
+        require_section_key_cohort(actual,keys)
+        count=3
+    require(len(expected)==len(actual)==count,'seeded row census differs')
+    require(all(set(row)==set(expected[0]) for row in [*expected,*actual]),'seeded row column census differs')
+    expected_keys={SQL.canonical([seed_wire_value(k,row[k],backend) for k in keys]) for row in expected}
+    observed={SQL.canonical([row[k] for k in keys]):row for row in actual}
+    require(len(expected_keys)==len(observed)==count and set(observed)==expected_keys,'seeded identity census differs')
+    for record in expected:
+        row=observed[SQL.canonical([seed_wire_value(k,record[k],backend) for k in keys])]
+        for name,value in record.items(): require_seed_value(name,value,row[name],backend)
 
 
 def seed_statement(snapshot,table,records,backend,db):
@@ -333,7 +438,11 @@ def seed_statement(snapshot,table,records,backend,db):
     columns=REF.catalog_for(snapshot['catalog'],table,True)['columns']
     key='column' if backend=='mssql' else 'column_name'
     names=[c[key] for c in columns]
-    require(len(records)==2 and all(set(r)=={n.lower() for n in names} for r in records),'section seed column census differs')
+    if '_vt' in table.lower():
+        parent=table.lower().rsplit('_vt',1)[0]+'_idrref'
+        require_section_key_cohort(records,(parent,'_keyfield'))
+    else: require(len(records)==2,'main seed row census differs')
+    require(all(set(r)=={n.lower() for n in names} for r in records),'section seed column census differs')
     if backend=='mssql' and '_version' in records[0]:
         versions=[c for c in columns if c[key].lower()=='_version']
         require(len(versions)==1 and versions[0]['type'].lower() in ('timestamp','rowversion'),'invalid main rowversion type')
@@ -357,6 +466,18 @@ def require_index(entries,binding,backend):
         require(len(entries)==1 and entries[0]['indexname']==expected and entries[0]['indexdef']==
                 f'CREATE UNIQUE INDEX {expected} ON public.{binding.section} USING btree ({", ".join(keys)})',
                 'subtable PostgreSQL composite index differs')
+
+
+def require_pg_index_facts(entries,binding):
+    require_index(entries,binding,'postgres')
+    key=entries[0]
+    # schema::implicit_indexes for the section emits _SK as unique and
+    # clustered; the production PG physical verifier checks both attributes.
+    require(set(key)=={'indexname','indexdef','unique','clustered','primary','valid','plain','keys','columns'}
+            and key['unique'] is True and key['clustered'] is True and key['primary'] is False
+            and key['valid'] is True and key['plain'] is True
+            and type(key['keys']) is int and key['keys']==2 and type(key['columns']) is int and key['columns']==2,
+            'PostgreSQL section index must be clustered, non-primary, complete and valid')
 
 
 def require_added_column(before,after,number,backend):
@@ -410,20 +531,8 @@ class Case(PHYS.Case):
         seeded=self.capture('section-seeded')
         for table,expected in records.items():
             rows=REF.rows(seeded,table)
-            key='_idrref' if '_idrref' in expected[0] else next(k for k in expected[0] if k.endswith('_idrref'))
-            actual={SQL.canonical(row[key]):row for row in rows}
-            require(len(rows)==len(actual)==2,'seeded main or section row census differs')
-            for record in expected:
-                row=actual.get(SQL.canonical(PHYS.row_bytes(record[key],self.backend)))
-                require(row is not None,'seeded identity differs')
-                for name,value in record.items():
-                    if name=='_version': continue
-                    observed=row[name]
-                    if isinstance(value,bytes): value=PHYS.row_bytes(value,self.backend)
-                    elif isinstance(value,bool) and self.backend=='mssql':
-                        value=PHYS.row_bytes(bytes([int(value)]),self.backend)
-                    if name=='_date_time': observed=str(observed).replace(' ','T')[:19]
-                    require(observed==value,'seeded typed value differs: '+name)
+            keys=('_idrref',) if '_idrref' in expected[0] else (table.lower().rsplit('_vt',1)[0]+'_idrref','_keyfield')
+            require_seed_readback(rows,expected,keys,self.backend)
         return seeded
 
     def main_primary(self,label,binding):
@@ -435,14 +544,18 @@ class Case(PHYS.Case):
         if self.backend!='postgres': return
         self.custody(label+'-custody',self.own_db)
         require(RELATION.fullmatch(binding.section) and binding.section==binding.section.lower() and type(number) is int and number>0,'unbound section check')
-        index=self.pg(label+'-index',self.own_db.name,
-            "SELECT count(*) FROM pg_index i JOIN pg_class k ON k.oid=i.indexrelid "
-            f"WHERE i.indrelid='public.{binding.section}'::regclass AND k.relname='{binding.section}_sk' "
-            'AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indnkeyatts=2 AND i.indnatts=2;')
-        require(index=='1','section physical index is invalid or ambiguous')
+        indexes=json.loads(self.pg(label+'-index',self.own_db.name,
+            "SELECT coalesce(json_agg(json_build_object('indexname',k.relname,'indexdef',pg_get_indexdef(i.indexrelid),"
+            "'unique',i.indisunique,'clustered',i.indisclustered,'primary',i.indisprimary,"
+            "'valid',i.indisvalid AND i.indisready AND i.indislive,'plain',i.indpred IS NULL AND i.indexprs IS NULL,"
+            "'keys',i.indnkeyatts,'columns',i.indnatts)),'[]'::json) FROM pg_index i JOIN pg_class k ON k.oid=i.indexrelid "
+            f"WHERE i.indrelid='public.{binding.section}'::regclass;"))
+        require_pg_index_facts(indexes,binding)
         data=self.pg(label+'-typmod',self.own_db.name,'SELECT format_type(a.atttypid,a.atttypmod) FROM pg_attribute a '
             f"WHERE a.attrelid='public.{binding.section}'::regclass AND a.attname='_fld{number}' AND a.attnum>0 AND NOT a.attisdropped AND a.attnotnull;")
         require(data in ('mvarchar(12)','public.mvarchar(12)'),'section physical string typmod differs')
+        self.receipt[label]={'index':indexes[0],'string_typmod':data}
+        self.record()
 
     def verify_transition(self,label,before,staged,after,source,owner,binding,pk):
         require(SQL.stage_empty(after),'section publication retained ConfigSave')
@@ -470,9 +583,11 @@ class Case(PHYS.Case):
         require_index(a['indexes'],binding,self.backend); require_index(b['indexes'],binding,self.backend)
         self.pg_check_section(label+'-section',binding,number)
         require(PHYS.registry_projection(SQL.registry_plain(after))==project_registry(PHYS.registry_projection(SQL.registry_plain(before)),source,owner),'complete registry projection differs')
-        require(PHYS.xdto_xml(after)==project_xdto(PHYS.xdto_xml(before),owner),'complete XDTO projection differs')
+        actual_xdto=PHYS.xdto_xml(after)
+        require(actual_xdto==project_xdto(PHYS.xdto_xml(before),owner),'complete XDTO projection differs')
+        require_xdto_properties(actual_xdto,owner,[owner.stable_name,owner.new_name])
         service=PHYS.service_delta(before,staged,after,owner,source)
-        self.receipt[label]={'number':number,'main_rows':2,'section_rows':2,'stored_schema_before_sha256':old_sha,'stored_schema_after_sha256':new_sha,
+        self.receipt[label]={'number':number,'main_rows':2,'section_rows':3,'stored_schema_before_sha256':old_sha,'stored_schema_after_sha256':new_sha,
                              'complete_schema_index_registry_xdto_and_nonservice_exact':True,'service':service}
         self.record()
         return number

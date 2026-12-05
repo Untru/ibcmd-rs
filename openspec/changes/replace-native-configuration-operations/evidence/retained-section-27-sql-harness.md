@@ -11,13 +11,16 @@ types, broader composition and 1529 allocation are explicitly out of scope.
 
 `tools/own-retained-section-field-sql.py` builds two minimal synthetic
 owners with one section each from the pinned public Coverage descriptors.
-Each main table and each section gets two deterministic populated records.
-The two section rows share the same local key but have different owner IDs,
-line values and string cells. The added unindexed `String(12)` field must
-be empty. It verifies the exact composite key/index, physical type, all
+Each main table gets two deterministic populated records. Each section gets
+three: two share the same local key but have different owner IDs, and the
+third repeats one owner with a distinct local key. All have independently
+bound line values and string cells. Both components of the composite key
+are required for seed readback and migration comparison. The added
+unindexed `String(12)` field must be empty. It verifies the exact composite
+key/index (including PostgreSQL unique clustered non-primary state), physical type, all
 retained values, complete nested serialized table-entry delta and rebuild
 order, append-only DBNames allocation, full Registry insertion and XDTO
-row property, unchanged unrelated service/nonservice state, source XML and
+row property with its in-scope XML Schema namespace, unchanged unrelated service/nonservice state, source XML and
 all ConfigDumpInfo identities/generations. Subsequent apply must be a no-op;
 the recovered exact staged preimage is independently reapplied.
 
@@ -44,10 +47,20 @@ an uninitialized fixture submodule, point `IBCMD_SECTION_FIXTURES` at an
 existing pinned read-only fixture checkout. No actual SQL or public CLI
 execution is asserted by this document yet.
 
-The test-first import failed before the runner existed. The completed
-offline command passes 9/9 tests; AST and staged diff checks pass. Python
+The test-first import failed before the runner existed. The initial
+offline command passed 9/9 tests; AST and staged diff checks passed. Python
 was run with `-B`, and no `tools/__pycache__`, temporary directories or
 databases were created. Only the authored scripts/evidence remain. The
 final offline run's F free bytes were 259,490,131,968 before and after,
-and E 339,317,776,384 before and after. These are local test receipts, not
+and E 339,317,776,384 before and after. Independent review then identified
+unbound QName acceptance, insufficient composite seed/readback cardinality,
+missing PostgreSQL index clustering/primary checks and a seed timestamp
+wrapper mismatch. The expanded tests failed first (including both the
+unbound QName and insufficient seed cardinality), then passed 12/12.
+MSSQL seed timestamps now match the pinned helper's `{datetime: ...}`
+representation including all seven zero fractional digits; the helper's
+numeric values are ordinary JSON numbers, not an invented wrapper.
+The correction run created no cache/temporary files or databases (Python
+`-B`); free F bytes before/after 264,191,553,536 / 264,237,076,480 and E
+339,316,457,472 / 339,316,457,472. These are local test receipts, not
 evidence of a candidate's live SQL acceptance.
