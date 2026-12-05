@@ -1,10 +1,9 @@
 //! Exact-build existing Catalog numbering, using the stored ledger and schema.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Inputs, Prepared, Running};
+use super::{Inputs, Prepared, Running, references::References};
 use crate::metadata_model::brace::NIL_UUID;
-use crate::restructure::catalog::type_entries;
 use crate::restructure::names::{ATTRIBUTE_FIELD_KIND, DbNames, NameEntry};
 use crate::restructure::object::{ObjectFacts, ObjectKind};
 use crate::restructure::schema::{DbSchema, FieldEntry, SqlType, TableView, field_columns};
@@ -27,6 +26,7 @@ impl ReusableNames {
         names: &DbNames,
         prepared: &[Prepared],
         creates_objects: bool,
+        references: &References<'_>,
     ) -> Result<Self> {
         let catalog_kind = ObjectKind::Catalog.table_kind();
         ensure!(
@@ -43,24 +43,51 @@ impl ReusableNames {
                         && item.change.removed.is_empty()
                         && item.change.retyped.is_empty()
                         && item.change.reindexed.is_empty()
-                        && item.change.added.iter().all(|uuid| {
-                            item.new.attributes().iter().any(|attribute| {
-                                attribute.uuid == *uuid
-                                    && attribute.indexing == Some(0)
-                                    && attribute.usage == Some(0)
-                                    && type_entries(&attribute.pattern_node)
-                                        .and_then(|entries| field_columns(&FieldEntry::new(ATTRIBUTE_FIELD_KIND, false, entries)))
-                                        .is_ok_and(|columns| matches!(columns.as_slice(), [column] if matches!(column.sql_type, SqlType::NVarChar(_))))
-                            })
-                        })
                 }),
-            "1529 reusable-name allocation requires an observed existing plain Catalog own variable-string attribute addition"
+            "1529 reusable-name allocation requires an existing plain Catalog own attribute addition"
         );
+        let mut full_reference_ledger = false;
+        for item in prepared {
+            for uuid in &item.change.added {
+                let attribute = item
+                    .new
+                    .attributes()
+                    .iter()
+                    .find(|attribute| attribute.uuid == *uuid)
+                    .context("1529 additive Catalog attribute identity absent")?;
+                ensure!(
+                    attribute.indexing == Some(0) && attribute.usage == Some(0),
+                    "1529 reusable-name allocation requires an unindexed own Catalog field"
+                );
+                let columns = field_columns(&FieldEntry::new(
+                    ATTRIBUTE_FIELD_KIND,
+                    false,
+                    references.types(attribute)?,
+                ))?;
+                match columns.as_slice() {
+                    [column] if matches!(column.sql_type, SqlType::NVarChar(_)) => {}
+                    [column] if column.sql_type == SqlType::Reference => {
+                        full_reference_ledger = true
+                    }
+                    _ => anyhow::bail!(
+                        "1529 reusable-name allocation requires a bound direct reference or variable-string addition"
+                    ),
+                }
+            }
+        }
+        full_reference_ledger |= names.entries.iter().any(|entry| {
+            entry.uuid != NIL_UUID
+                && entry.kind != catalog_kind
+                && entry.kind != ATTRIBUTE_FIELD_KIND
+        });
+        let reference_ledger = full_reference_ledger
+            .then(|| references.reference_ledger())
+            .transpose()?;
         let mut occupied = BTreeSet::new();
         let mut identities = BTreeSet::new();
         let mut fields = BTreeSet::new();
-        let mut catalog_numbers = BTreeSet::new();
-        let mut first_catalog = names.max;
+        let mut application_tables = BTreeMap::new();
+        let mut first_application = names.max;
         for entry in &names.entries {
             ensure!(
                 entry.number > 0
@@ -70,27 +97,57 @@ impl ReusableNames {
                 "1529 DBNames contains a conflicting allocation"
             );
             if entry.uuid != NIL_UUID {
-                ensure!(
-                    entry.kind == catalog_kind || entry.kind == ATTRIBUTE_FIELD_KIND,
-                    "1529 reusable-name allocation requires the measured Catalog ledger"
-                );
-                if entry.kind == catalog_kind {
-                    first_catalog = first_catalog.min(entry.number);
-                    catalog_numbers.insert(entry.number);
-                } else {
+                if entry.kind == ATTRIBUTE_FIELD_KIND {
+                    ensure!(
+                        reference_ledger
+                            .as_ref()
+                            .is_none_or(|ledger| ledger.fields.contains_key(&entry.number)),
+                        "1529 historical DBNames cleanup requires a measured transition"
+                    );
                     fields.insert(entry.number);
+                } else {
+                    let sql = format!("{}{}", entry.kind, entry.number);
+                    ensure!(
+                        if let Some(ledger) = &reference_ledger {
+                            ledger.tables.get(&entry.number) == Some(&sql)
+                        } else {
+                            entry.kind == catalog_kind
+                        },
+                        "1529 reusable-name allocation has an unbound application allocation"
+                    );
+                    first_application = first_application.min(entry.number);
+                    application_tables.insert(entry.number, sql);
                 }
             }
         }
-        // The measured system prefix is dense, and every observed free slot
-        // is bounded by already assigned names. Do not treat an unobserved
-        // trailing reservation or an incomplete system ledger as free space.
+        if let Some(ledger) = &reference_ledger {
+            ensure!(
+                application_tables == ledger.tables
+                    && fields == ledger.fields.keys().copied().collect(),
+                "1529 retained reference ledger is incomplete"
+            );
+        }
+        let constants = names
+            .number_of(
+                NIL_UUID,
+                ibcmd_restructure::service_cache::CONSTANTS_GROUP_KIND,
+            )
+            .context("1529 DBNames has no constants-group reservation")?;
+        let known_trailing = reference_ledger.as_ref().is_some_and(|ledger| {
+            ledger.post_constants_reservations != 0
+                && constants.checked_add(ledger.post_constants_reservations) == Some(names.max)
+                && occupied.last().is_some_and(|last| *last >= constants)
+                && ledger.tables.keys().all(|number| *number < constants)
+        });
+        // The measured system prefix is dense. Internal holes are bounded by
+        // assigned names; trailing holes must be the exact known native
+        // post-Consts chart reservations, not arbitrary header slack.
         ensure!(
-            first_catalog > 0
-                && occupied.range(..first_catalog).count() as u64 == first_catalog - 1
-                && occupied.last() == Some(&names.max)
+            first_application > 0
+                && occupied.range(..first_application).count() as u64 == first_application - 1
+                && (occupied.last() == Some(&names.max) || known_trailing)
                 && names.entries.iter().all(|entry| {
-                    if entry.number < first_catalog {
+                    if entry.number < first_application {
                         entry.uuid == NIL_UUID
                     } else if entry.uuid == NIL_UUID {
                         entry.kind == ibcmd_restructure::service_cache::CONSTANTS_GROUP_KIND
@@ -98,12 +155,6 @@ impl ReusableNames {
                         true
                     }
                 })
-                && names
-                    .number_of(
-                        NIL_UUID,
-                        ibcmd_restructure::service_cache::CONSTANTS_GROUP_KIND
-                    )
-                    .is_some()
                 && prepared
                     .iter()
                     .try_fold(names.max, |last, item| last
@@ -114,7 +165,7 @@ impl ReusableNames {
         // Every physical application field must already have a ledger entry.
         // A missing name in the ledger cannot alone prove a physical hole.
         let mut physical_fields = BTreeSet::new();
-        let mut physical_catalogs = BTreeSet::new();
+        let mut physical_application = BTreeSet::new();
         for position in 0..schema.len() {
             let view = schema.view(position)?;
             let number = view.number()?;
@@ -122,31 +173,34 @@ impl ReusableNames {
                 number == 0 || occupied.contains(&number),
                 "1529 DBSchema has a table number absent from DBNames"
             );
-            if catalog_numbers.contains(&number) {
+            if let Some(sql) = application_tables.get(&number) {
                 ensure!(
-                    view.name() == format!("{catalog_kind}{number}")
-                        && physical_catalogs.insert(number)
-                        && view.subtables()?.is_empty(),
-                    "1529 reusable-name allocation has an unmeasured Catalog table or subtable"
+                    view.name() == sql
+                        && physical_application.insert(number)
+                        && (reference_ledger.is_some() || view.subtables()?.is_empty()),
+                    "1529 reusable-name allocation has an unbound application table or subtable"
                 );
             }
             Self::validate_fields(
                 view,
-                catalog_numbers.contains(&number),
+                application_tables.contains_key(&number).then_some(number),
                 &fields,
                 &mut physical_fields,
+                reference_ledger.as_ref().map(|ledger| &ledger.fields),
+                &occupied,
             )?;
         }
         // A stale historical entry is not just an unavailable number: native
         // 1529 may remove it in this apply. Until that cleanup is modelled, do
         // not publish a structural plan whose final DBNames can differ.
         ensure!(
-            physical_fields == fields && physical_catalogs == catalog_numbers,
+            physical_fields == fields
+                && physical_application == application_tables.keys().copied().collect(),
             "1529 historical DBNames cleanup requires a measured transition"
         );
         Ok(Self {
             occupied,
-            cursor: first_catalog,
+            cursor: first_application,
             ceiling: names.max,
         })
     }
@@ -156,23 +210,43 @@ impl ReusableNames {
     // Still inspect every field to prove no missing application number.
     fn validate_fields(
         view: TableView<'_>,
-        application: bool,
+        application: Option<u64>,
         fields: &BTreeSet<u64>,
         physical_fields: &mut BTreeSet<u64>,
+        expected_owners: Option<&BTreeMap<u64, u64>>,
+        occupied: &BTreeSet<u64>,
     ) -> Result<()> {
+        if expected_owners.is_some() {
+            let number = view.number()?;
+            ensure!(
+                number == 0 || occupied.contains(&number),
+                "1529 DBSchema has an unallocated subtable number"
+            );
+        }
         for field in view.fields()? {
             if let Some(number) = field.name.strip_prefix(ATTRIBUTE_FIELD_KIND) {
                 let number = number
                     .parse::<u64>()
                     .context("1529 DBSchema field number")?;
                 ensure!(
-                    application && fields.contains(&number) && physical_fields.insert(number),
+                    application.is_some()
+                        && fields.contains(&number)
+                        && physical_fields.insert(number)
+                        && expected_owners
+                            .is_none_or(|owners| owners.get(&number).copied() == application),
                     "1529 DBSchema has an application field absent from DBNames"
                 );
             }
         }
         for subtable in view.subtables()? {
-            Self::validate_fields(subtable, false, fields, physical_fields)?;
+            Self::validate_fields(
+                subtable,
+                None,
+                fields,
+                physical_fields,
+                expected_owners,
+                occupied,
+            )?;
         }
         Ok(())
     }

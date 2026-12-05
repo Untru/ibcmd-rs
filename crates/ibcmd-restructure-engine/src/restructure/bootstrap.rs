@@ -42,6 +42,18 @@ mod owned_forms;
 mod physical;
 mod registry_only;
 
+/// The initial physical traversal reserves one unregistered name after
+/// Consts for each characteristic and account chart. Share the same count
+/// with the exact-build retained allocation proof.
+pub(crate) fn initial_post_constants_reservations(
+    characteristic_charts: usize,
+    account_charts: usize,
+) -> Result<usize> {
+    characteristic_charts
+        .checked_add(account_charts)
+        .context("post-Consts reservation count overflow")
+}
+
 /// Root leaf descriptors whose measured layout has no separate body or
 /// first-publication runtime record. This is a family classifier, not a
 /// permission to apply an existing change.

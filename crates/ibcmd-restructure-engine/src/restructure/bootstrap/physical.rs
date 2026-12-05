@@ -835,10 +835,10 @@ pub(super) fn build(
     // Native characteristic/account chart reservations are later than the
     // constants-singleton entry, unlike the calculation chart reservation
     // before scheduled jobs. The remaining numbers have no DBNames row.
-    for _ in characteristic_charts {
-        running.reserve();
-    }
-    for _ in account_charts {
+    for _ in 0..super::initial_post_constants_reservations(
+        characteristic_charts.len(),
+        account_charts.len(),
+    )? {
         running.reserve();
     }
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;

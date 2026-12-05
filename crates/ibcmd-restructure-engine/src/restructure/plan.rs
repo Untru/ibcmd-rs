@@ -1101,6 +1101,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     // Numbers come from the counter shared with the extensions.
     let mut counter_sources: Vec<&DbNames> = extension_names.iter().collect();
     counter_sources.push(&main_names);
+    let references = references::References::new(inputs, &schema, &main_names);
     let mut reusable = match options.name_allocation {
         NameAllocation::AppendOnly => None,
         NameAllocation::Platform85_1529 => Some(ReusableNames::measured_catalog_scope(
@@ -1109,13 +1110,13 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             &main_names,
             &prepared,
             !created.is_empty(),
+            &references,
         )?),
     };
     let mut running = Running {
         next: next_number(counter_sources.iter().copied()),
         names_after: main_names.clone(),
     };
-    let references = references::References::new(inputs, &schema, &main_names);
     let stored = Stored {
         schema: &schema,
         main_names: &main_names,

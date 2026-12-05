@@ -29,7 +29,10 @@ use crate::restructure::{
     schema::{DbSchema, SqlType, TypeEntry, physical_tables},
     xdto,
 };
-use ibcmd_restructure::schema::business_task_layout as process_layout;
+use ibcmd_restructure::schema::{
+    account_chart_layout, business_task_layout as process_layout, characteristic_chart_layout,
+    document_journal_layout,
+};
 
 fn wire_id(text: &str) -> Result<Uuid> {
     ensure!(
@@ -296,6 +299,15 @@ pub(super) struct References<'a> {
     bindings: RefCell<BTreeMap<Uuid, Entry>>,
 }
 
+/// Exact retained application allocations for the reference-owner subset.
+/// Every direct field is bound to the actual owning main table; subordinate
+/// or unrelated allocations must be accounted for by a further typed proof.
+pub(super) struct ReferenceLedger {
+    pub tables: BTreeMap<u64, String>,
+    pub fields: BTreeMap<u64, u64>,
+    pub post_constants_reservations: u64,
+}
+
 impl<'a> References<'a> {
     pub(super) fn new(inputs: &'a Inputs, schema: &'a DbSchema, names: &'a DbNames) -> Self {
         Self {
@@ -400,6 +412,10 @@ impl<'a> References<'a> {
             "not a direct reference pattern"
         );
         let id = wire_id(id.as_atom().context("reference type is not a plain UUID")?)?;
+        self.binding_id(id)
+    }
+
+    fn binding_id(&self, id: Uuid) -> Result<Entry> {
         if let Some(entry) = self.bindings.borrow().get(&id) {
             return Ok(entry.clone());
         }
@@ -524,6 +540,106 @@ impl<'a> References<'a> {
         self.allocation(entries, entry, table_kind, owner)?;
         self.bindings.borrow_mut().insert(id, entry.clone());
         Ok(entry.clone())
+    }
+
+    /// Prove the complete retained primary-reference ledger, rather than
+    /// inferring vacant global numbers from an absent DBNames entry alone.
+    pub(super) fn reference_ledger(&self) -> Result<ReferenceLedger> {
+        let (declarations, post_constants_reservations) = {
+            let mut context = self.context.borrow_mut();
+            if context.is_none() {
+                *context = Some(ContextualNames::read(self.inputs)?);
+            }
+            let active = &context.as_ref().expect("initialized above").active;
+            let mut declarations = Vec::new();
+            let mut characteristic_charts = 0;
+            let mut accounts = 0;
+            for (kind, objects) in &active.root.children {
+                if kind_names(kind).is_none() || kind == document_journal_layout::KIND {
+                    continue;
+                }
+                if kind == characteristic_chart_layout::KIND {
+                    characteristic_charts = objects.len();
+                } else if kind == account_chart_layout::KIND {
+                    accounts = objects.len();
+                }
+                for owner in objects {
+                    let owner = wire_id(owner)?;
+                    let tree = active.descriptor(owner)?;
+                    let facts = ObjectFacts::parse(kind, &tree)?;
+                    let names = object_names(kind, &tree)?;
+                    let prefix = format!(
+                        "{}.{}.",
+                        names.full_name,
+                        ibcmd_restructure::service_cache::ATTRIBUTE_KIND
+                    );
+                    let direct_fields = names
+                        .children
+                        .into_iter()
+                        .filter_map(|(path, identity)| {
+                            path.strip_prefix(&prefix)
+                                .filter(|name| !name.is_empty() && !name.contains('.'))
+                                .map(|_| identity)
+                        })
+                        .collect::<Vec<_>>();
+                    let id = wire_id(&facts.generated_type("Ref")?.type_id)?;
+                    declarations.push((owner, kind.clone(), id, direct_fields));
+                }
+            }
+            let reserved = crate::restructure::bootstrap::initial_post_constants_reservations(
+                characteristic_charts,
+                accounts,
+            )?;
+            (declarations, u64::try_from(reserved)?)
+        };
+        let mut ledger = ReferenceLedger {
+            tables: BTreeMap::new(),
+            fields: BTreeMap::new(),
+            post_constants_reservations,
+        };
+        let mut field_identities = BTreeSet::new();
+        for (owner, kind, reference, attributes) in declarations {
+            let entry = self.binding_id(reference)?;
+            ensure!(
+                wire_id(&entry.object)? == owner,
+                "reference ledger owner differs"
+            );
+            let table = entry.table.context("reference ledger table absent")?;
+            ensure!(
+                ledger.tables.insert(table.number, table.sql).is_none(),
+                "duplicate reference ledger table"
+            );
+            if kind == process_layout::BUSINESS_PROCESS {
+                let point = self
+                    .names
+                    .number_of(&entry.object, process_layout::POINT_TABLE)
+                    .context("reference ledger point absent")?;
+                ensure!(
+                    ledger
+                        .tables
+                        .insert(point, format!("{}{point}", process_layout::POINT_TABLE))
+                        .is_none(),
+                    "duplicate reference ledger point table"
+                );
+            }
+            for id in attributes {
+                ensure!(
+                    field_identities.insert(wire_id(&id)?),
+                    "duplicate direct field descriptor identity"
+                );
+                let field = unique(
+                    self.names.entries_of(&id).filter(|entry| {
+                        entry.kind == ibcmd_restructure::names::ATTRIBUTE_FIELD_KIND
+                    }),
+                    "reference ledger direct field binding",
+                )?;
+                ensure!(
+                    ledger.fields.insert(field.number, table.number).is_none(),
+                    "duplicate reference ledger field"
+                );
+            }
+        }
+        Ok(ledger)
     }
 
     pub(super) fn types(&self, attribute: &AttributeFacts) -> Result<Vec<TypeEntry>> {

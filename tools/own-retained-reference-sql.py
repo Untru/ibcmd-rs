@@ -112,6 +112,19 @@ def xdto_properties(snapshot):
     return {element.get('name'): element.attrib for element in definitions[0].findall(ns + 'property')}
 
 
+def allocation_rows(snapshot):
+    ledger = SQL.param_plain(snapshot, 'dbnames').decode('utf-8-sig')
+    entries = [(str(uuid.UUID(identity)), kind, int(number)) for identity, kind, number in
+               re.findall(r'\{\s*([0-9a-f-]{36})\s*,\s*"([^"]+)"\s*,\s*([0-9]+)\s*\}', ledger, re.I)]
+    head = re.match(r'\{\s*([0-9]+),\s*\{\s*([0-9]+),', ledger)
+    require(head and int(head[2]) == len(entries), 'DBNames census differs')
+    maximum = int(head[1])
+    occupied = {number for _, _, number in entries}
+    require(len(occupied) == len(entries) and 0 < maximum <= 4096 and all(0 < n <= maximum for n in occupied),
+            'invalid synthetic DBNames census')
+    return maximum, entries, sorted(set(range(1, maximum+1))-occupied)
+
+
 class Case(PG.Case):
     def seed(self, table):
         db = self.own_db
@@ -168,6 +181,16 @@ class Case(PG.Case):
         require(len(old) == len(current) == 2, 'seeded host row census differs')
         additions = {'_fld' + str(PG.allocation(after, identity, 'Fld')) + 'rref' for _, identity in ATTRIBUTES.values()}
         require(len(additions) == len(ATTRIBUTES), 'aliased reference column allocation')
+        old_max, old_entries, old_holes = allocation_rows(before)
+        new_max, new_entries, _ = allocation_rows(after)
+        expected_numbers = ((old_holes if self.profile == '8.5.1.1529' else []) +
+                            list(range(old_max+1, old_max+1+len(ATTRIBUTES))))[:len(ATTRIBUTES)]
+        expected_entries = [(str(identity), 'Fld', number) for (_, identity), number in zip(ATTRIBUTES.values(), expected_numbers, strict=True)]
+        require(set(new_entries) == set(old_entries) | set(expected_entries) and new_max == max(old_max, *expected_numbers),
+                'exact allocation policy or retained ledger differs')
+        self.receipt['reference_allocation'] = {'numbers': expected_numbers, 'before_max': old_max, 'after_max': new_max,
+                                                'retained_entries_exact': True}
+        self.record()
         empty = ({'binary': base64.b64encode(bytes(16)).decode('ascii')} if self.backend == 'mssql' else '\\x' + '00' * 16)
         for previous, next_row in zip(old, current, strict=True):
             require(set(next_row) == set(previous) | additions, 'host physical columns differ')
@@ -245,6 +268,16 @@ class Case(PG.Case):
         table = relation(initial, '_Reference' + str(PG.allocation(initial, metadata_id(original,'Catalog',HOST), 'Reference')))
         self.seed(table)
         before = self.capture('populated-before')
+        max_name, entries, holes = allocation_rows(before)
+        self.receipt['initial_allocation_census'] = {
+            'max': max_name, 'holes': holes,
+            'application': [{ 'kind': kind, 'number': number, 'id': identity }
+                            for identity,kind,number in entries if uuid.UUID(identity).int],
+            'system_tail': [{ 'kind': kind, 'number': number }
+                            for identity,kind,number in entries if not uuid.UUID(identity).int and number>=min(n for i,_,n in entries if uuid.UUID(i).int)],
+            'relations': sorted(before['tables']),
+        }
+        self.record()
         primary_before = self.primary_index('original-primary', table) if self.backend == 'postgres' else None
         edited = edit_source(self.profile, original)
         updated_dir = self.run / 'updated-source'

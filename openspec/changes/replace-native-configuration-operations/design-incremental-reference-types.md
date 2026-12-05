@@ -62,6 +62,19 @@ This preserves retained root/target identity when the stage does not replace
 their rows, including large multi-part metadata, without treating an explicit
 but unreadable staged descriptor as unchanged.
 
+For the explicit 8.5.1.1529 build, keep the independently observed global
+lowest-free-name policy; a direct reference adds the same `Fld` allocation
+kind as an ordinary string. Extend its ledger proof to the retained primary
+reference families and the process-point companion. Bind every retained
+main table and direct field to its active descriptor identity, owner and
+physical schema, checking all occupied table/field numbers. The first-load
+builder's native chart reservations after the Consts entry are known from
+the exact active root census; they are not arbitrary gap/header slack.
+Unclassified, stale or conflicting allocations and an unproved trailing
+gap continue to refuse before publication. The numbering decision does
+not use an 8.3 or 8.5.1.1150 release alias and never erases an occupied
+historical entry to manufacture a free name.
+
 Ordinary non-distributed ExchangePlans may allocate Node relations without
 configuration change-registration relations. Such retained owners must
 not block an otherwise proved structural update merely because DBNames

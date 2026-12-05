@@ -564,8 +564,90 @@ fn populated_reference_additions_preserve_registrationless_exchange_plan() {
     verify_retained_reference_families(EXTRA_REFERENCE_TARGETS);
 }
 
+#[test]
+fn exact_1529_reference_ledger_refuses_unknown_holes_and_unbound_allocations() {
+    use crate::restructure::plan::NameAllocation;
+    let profile = BootstrapProfile::Platform85;
+    for drift in ["unknown-tail", "stale-field", "missing-unrelated-table"] {
+        let scratch = fixture();
+        stage(
+            &scratch,
+            rows_with_reference_targets(&scratch, profile, 12, "", false, EXTRA_REFERENCE_TARGETS),
+        );
+        file_apply::apply(&scratch.0, Some(profile)).unwrap();
+        let attribute =
+            named_reference_attribute("Catalog", "CovTemplate", "RefSelf", REFERENCE_ID);
+        stage(
+            &scratch,
+            rows_with_reference_targets(
+                &scratch,
+                profile,
+                12,
+                &attribute,
+                false,
+                EXTRA_REFERENCE_TARGETS,
+            ),
+        );
+        let mut params = FileDb::open(&scratch.0)
+            .unwrap()
+            .config_rows("PARAMS")
+            .unwrap();
+        let row = params
+            .iter_mut()
+            .find(|row| row.file_name == "DBNames")
+            .unwrap();
+        let mut names = DbNames::parse_row(&row.binary).unwrap();
+        let expected = match drift {
+            "unknown-tail" => {
+                names.max += 1;
+                "trailing allocation gap"
+            }
+            "stale-field" => {
+                names
+                    .entries
+                    .iter_mut()
+                    .find(|entry| entry.kind == "Fld")
+                    .unwrap()
+                    .uuid = uuid::Uuid::from_u128(0x875f00).to_string();
+                "reference ledger direct field binding"
+            }
+            "missing-unrelated-table" => {
+                names.entries.retain(|entry| entry.kind != "Enum");
+                "reference DBNames object binding"
+            }
+            _ => unreachable!(),
+        };
+        row.binary = names.to_row().unwrap();
+        row.data_size = row.binary.len() as u64;
+        open_for_write(&scratch.0)
+            .unwrap()
+            .replace("PARAMS", &params)
+            .unwrap();
+        let path = scratch.0.join("1Cv8.1CD");
+        let before = fs::read(&path).unwrap();
+        let backup = fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap();
+        let error = file_apply::apply_with_name_allocation(
+            &scratch.0,
+            Some(profile),
+            NameAllocation::Platform85_1529,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(expected),
+            "{drift}: {error:#}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            backup
+        );
+    }
+}
+
 fn verify_retained_reference_families(targets: &[ReferenceTarget]) {
-    use crate::restructure::{caches::names_tables::NamesTables, xdto::Model};
+    use crate::restructure::{
+        caches::names_tables::NamesTables, plan::NameAllocation, xdto::Model,
+    };
     use ibcmd_restructure::{
         schema::{DbSchema, TypeEntry},
         service_cache::rows,
@@ -580,6 +662,22 @@ fn verify_retained_reference_families(targets: &[ReferenceTarget]) {
         file_apply::apply(&scratch.0, Some(profile)).unwrap_or_else(|error| {
             panic!("{profile:?} initial reference family fixture: {error:#}")
         });
+        let initial_names = DbNames::parse_row(
+            &FileDb::open(&scratch.0)
+                .unwrap()
+                .config_rows("PARAMS")
+                .unwrap()
+                .into_iter()
+                .find(|row| row.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        let policy = if profile == BootstrapProfile::Platform85 {
+            NameAllocation::Platform85_1529
+        } else {
+            NameAllocation::AppendOnly
+        };
         let (table, record) = seed_catalog_record(&scratch);
         let old_fields = FileDb::open(&scratch.0)
             .unwrap()
@@ -604,9 +702,10 @@ fn verify_retained_reference_families(targets: &[ReferenceTarget]) {
             rows_with_reference_targets(&scratch, profile, 12, &added, false, targets),
         );
         let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
-        let report = file_apply::apply(&scratch.0, Some(profile)).unwrap_or_else(|error| {
-            panic!("{profile:?} retained reference family publication: {error:#}")
-        });
+        let report = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+            .unwrap_or_else(|error| {
+                panic!("{profile:?} retained reference family publication: {error:#}")
+            });
         assert_eq!(report.restructured_tables, 1);
         let mut db = FileDb::open(&scratch.0).unwrap();
         let params = db.config_rows("PARAMS").unwrap();
@@ -618,6 +717,32 @@ fn verify_retained_reference_families(targets: &[ReferenceTarget]) {
                 .binary
         };
         let names = DbNames::parse_row(row("DBNames")).unwrap();
+        let occupied = initial_names
+            .entries
+            .iter()
+            .map(|entry| entry.number)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut expected = if policy == NameAllocation::Platform85_1529 {
+            (1..=initial_names.max)
+                .filter(|number| !occupied.contains(number))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        expected.extend(initial_names.max + 1..=initial_names.max + attrs.len() as u64);
+        assert_eq!(
+            attrs
+                .iter()
+                .map(|(id, _, _, _)| names.number_of(id, "Fld").unwrap())
+                .collect::<Vec<_>>(),
+            expected[..attrs.len()]
+        );
+        assert!(
+            initial_names
+                .entries
+                .iter()
+                .all(|entry| names.entries.contains(entry))
+        );
         let bindings = NamesTables::parse(
             &crate::restructure::names::inflate(row(rows::NAMES_TABLES)).unwrap(),
         )
