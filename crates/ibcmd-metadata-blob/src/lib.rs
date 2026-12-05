@@ -47,21 +47,22 @@ mod source_seam_tests;
 // helpers they share with it by these names.
 use ibcmd_form_writer::{
     ALWAYS_USED_CONSTANTS_CLEAR, ALWAYS_USED_CONSTANTS_SOURCE, MetadataTypePatternElement,
-    NATIVE_ZERO_UUID, StringAllowedLengthCoding, common_command_group_uuid, compact_1c_value,
-    format_1c_synonyms, format_metadata_type_pattern, format_metadata_type_pattern_element,
-    format_schedule_date, format_schedule_time, format_style_body_color_value,
-    one_c_values_equal_ignoring_ws, pack_form_body_blob_from_form_xml_base_free_through,
-    pack_form_body_blob_from_form_xml_through, parse_metadata_type_pattern_elements,
-    parse_optional_xml_bool, parse_xml_bool_text, path_ends_with, style_body_key_for_name,
-    style_body_ref_key, style_body_standard_code_for_name, xml_attrs_map,
+    NATIVE_ZERO_UUID, RAW_TYPE_ID_PREFIX, StringAllowedLengthCoding, StyleBodyReference,
+    common_command_group_uuid, compact_1c_value, format_1c_synonyms, format_metadata_type_pattern,
+    format_metadata_type_pattern_element, format_schedule_date, format_schedule_time,
+    format_style_body_color_value, one_c_values_equal_ignoring_ws,
+    pack_form_body_blob_from_form_xml_base_free_through, pack_form_body_blob_from_form_xml_through,
+    parse_metadata_type_pattern_elements, parse_optional_xml_bool, parse_xml_bool_text,
+    path_ends_with, resolve_style_body_reference, style_body_key_for_name, style_body_ref_key,
+    style_body_standard_code_for_name, xml_attrs_map,
 };
 pub use ibcmd_form_writer::{
     FORM_DYNAMIC_LIST_TYPE_UUID, FormXmlAttribute, FormXmlBodyProperties,
     FormXmlDynamicListSettings, FormXmlListSettings, FormXmlListSettingsOrder, LocalizedString,
-    NATIVE_EMPTY_SETTINGS, STD_PICTURE_VALUES, XML_2_21_TREE_IN_LAYOUT_8_3,
-    compile_native_form_body_8_3, form_base_free_model_blockers, native_item_color,
-    native_picture_from_parts, parse_form_body_blob, parse_form_xml_body_properties,
-    validate_form_xml_document, xml_local_name,
+    NATIVE_EMPTY_SETTINGS, XML_2_21_TREE_IN_LAYOUT_8_3, compile_native_form_body_8_3,
+    form_base_free_model_blockers, native_item_color, native_picture_from_parts,
+    parse_form_body_blob, parse_form_xml_body_properties, validate_form_xml_document,
+    xml_local_name,
 };
 pub use ibcmd_form_writer::{dynamic_list, form_chart, form_planner};
 // What the tests here read of the writer.
@@ -123,11 +124,7 @@ use ibcmd_form_body::record_text::{
 pub use ibcmd_form_body::FormBodyRevision;
 
 // Platform-level 1C standard pictures and form type IDs, not database metadata UUIDs.
-const STD_PICTURE_USER_UUID: &str = "6ff3ddbd-56e3-4ddf-a5bf-048c1e2dfb2f";
 const STD_PICTURE_INFORMATION_REGISTER_UUID: &str = "5b87ad1b-d8cc-43c1-b5c4-dc43613c518c";
-const STD_PICTURE_INFORMATION_UUID: &str = "4b54770b-d069-4c0e-9b17-5cc2a01134d9";
-const STD_PICTURE_SAVE_FILE_UUID: &str = "818ab7d0-4654-4542-bd5e-fd9d1352b5a1";
-const STD_PICTURE_LOAD_REPORT_SETTINGS_UUID: &str = "283ecabd-aaed-41d1-ad46-6cca91c29120";
 
 #[derive(Debug, Serialize)]
 pub struct ModuleBlobPackReport {
@@ -355,6 +352,12 @@ pub trait OriginalSourceTree: std::fmt::Debug + Send + Sync {
 #[derive(Debug, Clone)]
 pub struct MetadataSourceContext {
     source_root: PathBuf,
+    /// Read-only names of the main configuration an extension extends, used
+    /// only when an object file is absent from the extension's tree.
+    external_types: Arc<HashMap<String, String>>,
+    external_objects: Arc<HashMap<String, String>>,
+    external_form_sources: Arc<BTreeMap<String, PathBuf>>,
+    external_metadata_source: Option<Arc<MetadataSourceContext>>,
     /// Every metadata object a `<DataPath>` has asked for, parsed once.
     ///
     /// A field id is the field's own `uuid=`, so placing a dotted data path
@@ -409,6 +412,10 @@ impl MetadataSourceContext {
         Self {
             role_rights_source: Arc::new(SourceTreeRoleRightsSource::new(source_root.clone())),
             source_root,
+            external_types: Arc::default(),
+            external_objects: Arc::default(),
+            external_form_sources: Arc::default(),
+            external_metadata_source: None,
             configuration_objects: Arc::new(Mutex::new(BTreeMap::new())),
             interface_memo: Arc::new(Mutex::new(InterfaceResolutionMemo::default())),
             generated_type_ids: Arc::new(Mutex::new(BTreeMap::new())),
@@ -419,6 +426,49 @@ impl MetadataSourceContext {
             preloaded: PreloadedSourceFiles::default(),
             original_source: None,
         }
+    }
+
+    pub fn set_external_references(
+        &mut self,
+        types: HashMap<String, String>,
+        objects: HashMap<String, String>,
+    ) {
+        self.external_types = Arc::new(types);
+        self.external_objects = Arc::new(objects);
+    }
+
+    pub fn set_external_form_sources(&mut self, forms: BTreeMap<String, PathBuf>) {
+        self.external_form_sources = Arc::new(forms);
+    }
+
+    pub fn has_external_form_sources(&self) -> bool {
+        !self.external_form_sources.is_empty()
+    }
+
+    pub fn external_form_source(&self, uuid: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.external_form_sources
+            .get(uuid)
+            .map(std::fs::read)
+            .transpose()
+    }
+
+    pub fn set_external_metadata_source(&mut self, root: PathBuf) {
+        self.external_metadata_source = Some(Arc::new(Self::new(root)));
+    }
+
+    /// Preload derived compiler inputs without adding them to the source tree.
+    pub fn add_preloaded_inputs(&mut self, files: &BTreeMap<PathBuf, Arc<Vec<u8>>>) {
+        if !files.is_empty() {
+            Arc::make_mut(&mut self.preloaded.0).extend(
+                files
+                    .iter()
+                    .map(|(path, bytes)| (path.clone(), bytes.clone())),
+            );
+        }
+    }
+
+    pub fn has_preloaded_input(&self, path: &Path) -> bool {
+        self.preloaded.0.contains_key(path)
     }
 
     /// A context whose resolvers read the given files from memory: `files`
@@ -539,9 +589,47 @@ impl MetadataSourceContext {
         let (class, name) = key.split_once('.')?;
         let folder = configuration_object_source_folder(class)?;
         let path = self.source_root.join(folder).join(format!("{name}.xml"));
-        let xml = self.read_source(&path).ok()?;
-        let object = parse_configuration_object_xml(&xml).ok().flatten()?;
-        (object.class == class).then(|| Arc::new(object))
+        let xml = match self.read_source(&path) {
+            Ok(xml) => xml,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return self.external_configuration_object(key, self.external_objects.get(key)?);
+            }
+            Err(_) => return None,
+        };
+        let declaration = parse_configuration_object_xml(&xml).ok().flatten()?;
+        let mut local = declaration.object;
+        if local.class != class {
+            return None;
+        }
+        if let Some(base_uuid) = declaration.extended_object_uuid {
+            let mut names = self.external_objects.iter().filter(|(reference, uuid)| {
+                uuid.eq_ignore_ascii_case(&base_uuid)
+                    && reference
+                        .split_once('.')
+                        .is_some_and(|(base_class, _)| base_class == class)
+            });
+            if let Some((reference, _)) = names.next()
+                && names.next().is_none()
+                && let Some(base) = self.external_configuration_object(reference, &base_uuid)
+            {
+                inherit_configuration_sections(&mut local, &base, &declaration.section_bindings);
+                inherit_configuration_fields(&mut local.fields, &base.fields);
+            }
+        }
+        Some(Arc::new(local))
+    }
+
+    fn external_configuration_object(
+        &self,
+        key: &str,
+        expected_uuid: &str,
+    ) -> Option<Arc<ConfigurationObject>> {
+        let source = self.external_metadata_source.as_ref()?;
+        let object = source.configuration_object(key)?;
+        object
+            .uuid
+            .eq_ignore_ascii_case(expected_uuid)
+            .then_some(object)
     }
 
     pub fn moxel_object_refs(&self) -> Result<BTreeMap<String, String>> {
@@ -647,9 +735,17 @@ impl MetadataSourceContext {
             .source_root
             .join("DefinedTypes")
             .join(format!("{name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read DefinedType XML {}", path.display()))?;
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_types.get(&format!("DefinedType.{name}")) {
+                    return Ok(id.clone());
+                }
+                return Err(error)
+                    .with_context(|| format!("failed to read DefinedType XML {}", path.display()));
+            }
+            other => other
+                .with_context(|| format!("failed to read DefinedType XML {}", path.display()))?,
+        };
         parse_defined_type_type_id(&xml, name)
             .with_context(|| format!("failed to resolve TypeId from {}", path.display()))
     }
@@ -712,9 +808,19 @@ impl MetadataSourceContext {
             .strip_prefix(prefix)
             .ok_or_else(|| anyhow!("unsupported {expected_kind} reference: {reference}"))?;
         let path = self.source_root.join(folder).join(format!("{name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read {expected_kind} XML {}", path.display()))?;
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_objects.get(reference.trim()) {
+                    return Ok(id.clone());
+                }
+                return Err(error).with_context(|| {
+                    format!("failed to read {expected_kind} XML {}", path.display())
+                });
+            }
+            other => other.with_context(|| {
+                format!("failed to read {expected_kind} XML {}", path.display())
+            })?,
+        };
         let properties = parse_simple_metadata_xml_properties(&xml)?;
         if properties.kind != expected_kind {
             return Err(anyhow!(
@@ -822,9 +928,18 @@ impl MetadataSourceContext {
             }
         }
         let path = self.source_root.join(folder).join(format!("{name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read metadata XML {}", path.display()))?;
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(id) = self.external_types.get(generated_type_name) {
+                    return Ok(id.clone());
+                }
+                return Err(error)
+                    .with_context(|| format!("failed to read metadata XML {}", path.display()));
+            }
+            other => {
+                other.with_context(|| format!("failed to read metadata XML {}", path.display()))?
+            }
+        };
         parse_generated_type_type_id(&xml, generated_type_name)
             .with_context(|| format!("failed to resolve TypeId from {}", path.display()))
     }
@@ -1167,24 +1282,55 @@ impl MetadataSourceContext {
     }
 }
 
+/// How an MXL picture reference is stored: a negative code for a platform
+/// icon, or a uuid for everything else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MxlPictureReference {
+    /// A platform icon, stored by its negative code.
+    Code(i64),
+    /// A picture stored by identifier.
+    Uuid(String),
+}
+
+/// Resolve an MXL picture name to the form its record stores.
+///
+/// The `v8ui:` space holds two kinds of picture: the identifiers in the
+/// platform table and a configuration's own common pictures. A declared common
+/// picture has priority, the same rule the style-item lookup follows; only an
+/// absent file permits the platform vocabulary. A platform icon is stored by a
+/// negative code, everything else by a uuid.
+pub fn resolve_mxl_picture(
+    name: &str,
+    source: Option<&dyn MetadataSource>,
+) -> Result<MxlPictureReference> {
+    if let Some(source) = source {
+        match source.resolve_common_picture_uuid(&format!("CommonPicture.{name}")) {
+            Ok(uuid) => return Ok(MxlPictureReference::Uuid(uuid)),
+            Err(error) => {
+                if !is_not_found(&error) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    if let Some(code) = ibcmd_1c_vocab::picture_code(name) {
+        return Ok(MxlPictureReference::Code(code));
+    }
+    ibcmd_1c_vocab::standard_picture_uuid(&format!("StdPicture.{name}"))
+        .map(|uuid| MxlPictureReference::Uuid(uuid.to_owned()))
+        .ok_or_else(|| anyhow!("picture ref v8ui:{name} needs the configuration"))
+}
+
 /// Resolve an MXL picture name to a UUID. A declared common picture has
 /// priority over the platform vocabulary. Only an absent file permits the
 /// built-in fallback, so a damaged common picture remains an error.
 pub fn resolve_mxl_picture_uuid(name: &str, source: Option<&dyn MetadataSource>) -> Result<String> {
-    let builtin =
-        || ibcmd_1c_vocab::standard_picture_uuid(&format!("StdPicture.{name}")).map(str::to_owned);
-    let Some(source) = source else {
-        return builtin().ok_or_else(|| anyhow!("picture ref v8ui:{name} needs the configuration"));
-    };
-    source
-        .resolve_common_picture_uuid(&format!("CommonPicture.{name}"))
-        .or_else(|error| {
-            if is_not_found(&error) {
-                builtin().ok_or(error)
-            } else {
-                Err(error)
-            }
-        })
+    match resolve_mxl_picture(name, source)? {
+        MxlPictureReference::Uuid(uuid) => Ok(uuid),
+        MxlPictureReference::Code(_) => Err(anyhow!(
+            "picture ref v8ui:{name} is stored by a code, not by a uuid"
+        )),
+    }
 }
 
 /// Whether reading the tree failed because a file or a folder is not there.
@@ -1537,16 +1683,19 @@ fn style_body_key_node(name: &str, source: Option<&MetadataSourceContext>) -> Re
 
 fn style_body_ref_node(
     reference: &str,
+    expected: Option<ibcmd_1c_vocab::style_item::Kind>,
     source: Option<&MetadataSourceContext>,
 ) -> Result<StyleNode> {
-    let reference = reference.trim();
-    let name = reference
-        .strip_prefix("style:")
-        .ok_or_else(|| anyhow!("unsupported Style reference: {reference}"))?;
-    if style_body_standard_code_for_name(name).is_some() || name.starts_with("StyleItem.") {
-        return style_body_key_node(name, source);
-    }
-    style_body_key_node(&format!("StyleItem.{name}"), source)
+    let reference = resolve_style_body_reference(
+        reference,
+        expected,
+        source.map(|source| source as &dyn MetadataSource),
+    )?;
+    let values = match reference {
+        StyleBodyReference::Standard(code) => vec![StyleNode::token(code.to_string())],
+        StyleBodyReference::Custom(uuid) => vec![StyleNode::token("0"), StyleNode::token(uuid)],
+    };
+    Ok(StyleNode::List(values))
 }
 
 /// One `{<key>,<kind>,<value>}` item: kind 0 a color `{3,<variant>,<code>}`
@@ -1572,7 +1721,7 @@ fn style_body_item_node(
                 StyleNode::List(vec![
                     StyleNode::token("3"),
                     StyleNode::token("1"),
-                    style_body_ref_node(reference, source)?,
+                    style_body_ref_node(reference, None, source)?,
                     StyleNode::token("0"),
                     StyleNode::token("0"),
                     StyleNode::token("0"),
@@ -1641,15 +1790,17 @@ fn style_body_color_node(value: &str, source: Option<&MetadataSourceContext>) ->
             )]),
         )
     } else if value.starts_with("web:") {
-        let code = (-1..=512)
-            .find(|code| ibcmd_1c_vocab::style_web_color_name(*code) == Some(value))
+        let code = ibcmd_1c_vocab::spellings::web_code(value)
             .ok_or_else(|| anyhow!("unsupported Style web color: {value}"))?;
         (
             "2",
             StyleNode::List(vec![StyleNode::token(code.to_string())]),
         )
     } else if value.starts_with("style:") {
-        ("3", style_body_ref_node(value, source)?)
+        (
+            "3",
+            style_body_ref_node(value, Some(ibcmd_1c_vocab::style_item::Kind::Color), source)?,
+        )
     } else {
         return Err(anyhow!("unsupported Style color value: {value}"));
     };
@@ -1709,7 +1860,11 @@ fn style_body_font_node(
         StyleNode::token("7"),
         StyleNode::token("2"),
         StyleNode::token(mask.to_string()),
-        style_body_ref_node(reference, source)?,
+        style_body_ref_node(
+            reference,
+            Some(ibcmd_1c_vocab::style_item::Kind::Font),
+            source,
+        )?,
     ];
     values.extend(members);
     values.push(StyleNode::token("1"));
@@ -2115,7 +2270,13 @@ fn format_style_body_border_value(
 ) -> Result<String> {
     let reference = attrs
         .get("ref")
-        .map(|value| style_body_ref_key(value, source.map(|source| source as &dyn MetadataSource)))
+        .map(|value| {
+            style_body_ref_key(
+                value,
+                None,
+                source.map(|source| source as &dyn MetadataSource),
+            )
+        })
         .transpose()?
         .unwrap_or_else(|| "{-18}".to_string());
     Ok(format!("{{3,1,{reference},0,0,0}}"))
@@ -3201,12 +3362,46 @@ impl MetadataSourceContext {
             .source_root
             .join(folder)
             .join(format!("{owner_name}.xml"));
-        let xml = self
-            .read_source(&path)
-            .with_context(|| format!("failed to read child owner XML {}", path.display()))?;
-        parse_nested_metadata_child_uuid_from_xml(&xml, child_kind, child_name).with_context(|| {
-            format!("failed to resolve child {owner_reference}.{child_kind}.{child_name}")
-        })
+        let child_reference = format!("{owner_reference}.{child_kind}.{child_name}");
+        let main_binding = self
+            .external_objects
+            .get(owner_reference)
+            .zip(self.external_objects.get(&child_reference));
+        let xml = match self.read_source(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some((_, uuid)) = main_binding {
+                    return Ok(uuid.clone());
+                }
+                return Err(error)
+                    .with_context(|| format!("failed to read child owner XML {}", path.display()));
+            }
+            other => other
+                .with_context(|| format!("failed to read child owner XML {}", path.display()))?,
+        };
+        let resolve = || {
+            if let Some(uuid) = find_nested_metadata_child_uuid(&xml, child_kind, child_name)? {
+                return Ok(uuid);
+            }
+            if let Some((main_owner, main_child)) = main_binding {
+                let source_owner = parse_simple_metadata_xml_properties(&xml)?;
+                let declaration = parse_configuration_object_xml(&xml)?;
+                if source_owner.kind == prefix
+                    && source_owner.name == owner_name
+                    && let Some(adopted_uuid) =
+                        declaration.and_then(|owner| owner.extended_object_uuid)
+                {
+                    let adopted_uuid = Uuid::parse_str(adopted_uuid.trim())?;
+                    if !adopted_uuid.is_nil()
+                        && adopted_uuid == Uuid::parse_str(main_owner)?
+                        && adopted_uuid != Uuid::parse_str(&source_owner.uuid)?
+                    {
+                        return normalize_uuid_text(main_child);
+                    }
+                }
+            }
+            Err(anyhow!("{child_kind} {child_name} not found in owner XML"))
+        };
+        resolve().with_context(|| format!("failed to resolve child {child_reference}"))
     }
 
     fn resolve_http_service_method_uuid(
@@ -3316,11 +3511,11 @@ fn parse_http_service_method_uuid_from_xml(
     ))
 }
 
-fn parse_nested_metadata_child_uuid_from_xml(
+fn find_nested_metadata_child_uuid(
     xml: &[u8],
     child_kind: &str,
     child_name: &str,
-) -> Result<String> {
+) -> Result<Option<String>> {
     let mut reader = Reader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut path = Vec::<String>::new();
@@ -3334,9 +3529,9 @@ fn parse_nested_metadata_child_uuid_from_xml(
             Ok(Event::Start(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
                 if local == child_kind {
-                    current_uuid = xml_attr_value(&event, "uuid")
-                        .map(|value| normalize_uuid_text(&value))
-                        .transpose()?;
+                    let uuid = xml_attr_value(&event, "uuid")
+                        .with_context(|| format!("{child_kind} in owner XML has no UUID"))?;
+                    current_uuid = Some(normalize_uuid_text(&uuid)?);
                     current_name = None;
                 } else if current_uuid.is_some()
                     && local == "Name"
@@ -3350,8 +3545,7 @@ fn parse_nested_metadata_child_uuid_from_xml(
             Ok(Event::Empty(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
                 if local == child_kind {
-                    current_uuid = None;
-                    current_name = None;
+                    return Err(anyhow!("{child_kind} in owner XML has no properties"));
                 }
             }
             Ok(Event::Text(text)) if collecting_name => {
@@ -3359,6 +3553,17 @@ fn parse_nested_metadata_child_uuid_from_xml(
             }
             Ok(Event::CData(text)) if collecting_name => {
                 text_value.push_str(text.xml_content()?.as_ref());
+            }
+            Ok(Event::GeneralRef(reference)) if collecting_name => {
+                if let Some(ch) = reference.resolve_char_ref()? {
+                    text_value.push(ch);
+                } else {
+                    let entity = reference.decode()?;
+                    text_value.push_str(
+                        resolve_xml_entity(entity.as_ref())
+                            .with_context(|| format!("unrecognized XML entity: {entity}"))?,
+                    );
+                }
             }
             Ok(Event::End(event)) => {
                 let local = xml_local_name(event.local_name().as_ref());
@@ -3371,7 +3576,7 @@ fn parse_nested_metadata_child_uuid_from_xml(
                     if current_name.as_deref() == Some(child_name)
                         && let Some(uuid) = current_uuid.take()
                     {
-                        return Ok(uuid);
+                        return Ok(Some(uuid));
                     }
                     current_uuid = None;
                     current_name = None;
@@ -3385,7 +3590,10 @@ fn parse_nested_metadata_child_uuid_from_xml(
         buffer.clear();
     }
 
-    Err(anyhow!("{child_kind} {child_name} not found in owner XML"))
+    if !path.is_empty() {
+        return Err(anyhow!("incomplete child owner XML"));
+    }
+    Ok(None)
 }
 
 fn role_restriction_template_value_replacements(
@@ -5722,6 +5930,7 @@ fn parse_defined_type_xml_properties(
                 let value = unescape(value.as_ref())?;
                 append_metadata_type_xml_text(
                     "DefinedType",
+                    true,
                     &path,
                     value.as_ref(),
                     &mut types,
@@ -5736,6 +5945,7 @@ fn parse_defined_type_xml_properties(
             Ok(Event::CData(text)) => {
                 append_metadata_type_xml_text(
                     "DefinedType",
+                    true,
                     &path,
                     text.xml_content()?.as_ref(),
                     &mut types,
@@ -5758,6 +5968,7 @@ fn parse_defined_type_xml_properties(
                 };
                 append_metadata_type_xml_text(
                     "DefinedType",
+                    true,
                     &path,
                     &value,
                     &mut types,
@@ -6990,66 +7201,11 @@ fn parse_common_command_picture(
 }
 
 fn common_command_standard_picture_code(reference: &str) -> Option<i32> {
-    match reference.trim() {
-        "StdPicture.InputFieldClear" => Some(-2),
-        "StdPicture.MoveUp" => Some(-3),
-        "StdPicture.MoveDown" => Some(-4),
-        "StdPicture.InputFieldOpen" => Some(-7),
-        "StdPicture.MoveRight" => Some(-9),
-        "StdPicture.CheckAll" => Some(-10),
-        "StdPicture.UncheckAll" => Some(-11),
-        _ => None,
-    }
+    ibcmd_1c_vocab::command_code(reference.trim())
 }
 
 fn common_command_standard_picture_uuid(reference: &str) -> Option<&'static str> {
-    match reference.trim() {
-        "StdPicture.Information" => Some(STD_PICTURE_INFORMATION_UUID),
-        "StdPicture.SaveFile" => Some(STD_PICTURE_SAVE_FILE_UUID),
-        "StdPicture.User" => Some(STD_PICTURE_USER_UUID),
-        "StdPicture.LoadReportSettings" => Some(STD_PICTURE_LOAD_REPORT_SETTINGS_UUID),
-        "StdPicture.Change" => Some("97b2cc97-d5c6-45fb-9824-9d6d73db21fe"),
-        "StdPicture.Task" => Some("37cf7cc0-abad-4385-b597-6fd2d8dc085a"),
-        "StdPicture.ChooseValue" => Some("2f130057-bb2a-4e22-bba5-e108fac26940"),
-        "StdPicture.DataHistory" => Some("e8a49985-fef7-45a9-b6bb-ddd2b9028172"),
-        "StdPicture.BusinessProcessObject" => Some("a24cff7f-a1a5-4403-af82-a7b31852cde9"),
-        "StdPicture.CloneObject" => Some("f6532868-30b9-44ab-803c-78f0f0b06b02"),
-        "StdPicture.CloneListItem" => Some("448d6f55-d885-496c-870d-d1bd78374745"),
-        "StdPicture.EventLog" => Some("723765ab-0b92-4745-a621-1ba0f77c92c9"),
-        "StdPicture.EventLogByUser" => Some("4fddea39-5129-4b4c-83fe-4e443cd61940"),
-        "StdPicture.Find" => Some("ffab30f1-da11-44b5-b34c-24da22badcf4"),
-        "StdPicture.CreateInitialImage" => Some("4d2570b5-205f-413c-b4cc-b2097f61684f"),
-        "StdPicture.GenerateReport" => Some("0ce78048-0196-4f80-a781-9829cdb7f43e"),
-        "StdPicture.MarkToDelete" => Some("18492a87-2fe4-44af-b218-304897fed020"),
-        "StdPicture.Post" => Some("20ebc47b-f4d9-439c-acd3-fdc624fbac2a"),
-        "StdPicture.Reread" => Some("8f29e0e2-d5e6-41e8-a34d-9a0288156322"),
-        "StdPicture.Report" => Some("db817ee1-fd28-4e7f-bb4a-53686b2b153c"),
-        "StdPicture.ScheduledJob" => Some("1970a480-9b38-405e-9d9e-8209f3fad5f1"),
-        "StdPicture.SetDateInterval" => Some("58174855-39be-462e-8723-cb2d95182146"),
-        "StdPicture.SetTime" => Some("55ef0776-5ee4-4daf-9a9b-70d63643ab8d"),
-        "StdPicture.Refresh" => Some("fc4f29e0-d168-4fe0-8e64-e982fabf2595"),
-        "StdPicture.SortListAsc" => Some("91022b99-b610-48ad-954e-a297848081ce"),
-        "StdPicture.SortListDesc" => Some("1fa32fdb-a180-418f-a6eb-db7516b7a30b"),
-        "StdPicture.UndoPosting" => Some("8ca4ea33-603d-4992-8a41-c7924b5bd40b"),
-        "StdPicture.Write" => Some("894cf65b-4109-4533-a1d7-c87b1fcc80a3"),
-        "StdPicture.WriteAndClose" => Some("e6fc55a0-3d58-4b15-bdd3-717453929598"),
-        "StdPicture.Delete" => Some("08a45a70-c221-4339-b3b1-9f11cb22147d"),
-        other => std_picture_value_uuid(other),
-    }
-}
-
-/// The uuid a `StdPicture.<Name>` is stored under when the form writer's
-/// measured table (`STD_PICTURE_VALUES`) spells it `{0,<uuid>}` -- the same
-/// uuids the exporter names back.
-fn std_picture_value_uuid(reference: &str) -> Option<&'static str> {
-    let name = reference.trim().strip_prefix("StdPicture.")?;
-    let value = STD_PICTURE_VALUES
-        .iter()
-        .find_map(|(candidate, value)| (*candidate == name).then_some(*value))?;
-    value
-        .strip_prefix("{0,")
-        .and_then(|rest| rest.strip_suffix('}'))
-        .filter(|uuid| is_uuid_like_ascii(uuid.as_bytes()))
+    ibcmd_1c_vocab::standard_picture_uuid(reference.trim())
 }
 
 fn parse_command_group_picture(
@@ -7079,7 +7235,7 @@ fn parse_command_group_picture(
             pixel,
         });
     }
-    if let Some(uuid) = std_picture_value_uuid(&reference) {
+    if let Some(uuid) = ibcmd_1c_vocab::standard_picture_uuid(&reference) {
         let load_transparent = parse_required_metadata_bool(
             "CommandGroup",
             "Picture/LoadTransparent",
@@ -7445,6 +7601,7 @@ fn append_constant_xml_text(
 ) {
     append_metadata_type_xml_text(
         "Constant",
+        false,
         path,
         value,
         types,
@@ -7474,6 +7631,7 @@ fn append_constant_xml_text(
 )]
 fn append_metadata_type_xml_text(
     kind: &str,
+    accept_raw_type_ids: bool,
     path: &[String],
     value: &str,
     types: &mut Vec<String>,
@@ -7500,6 +7658,8 @@ fn append_metadata_type_xml_text(
     }
     if path_ends_with(path, &[kind, "Properties", "Type", "Type"]) {
         types.push(value.to_string());
+    } else if accept_raw_type_ids && path_ends_with(path, &[kind, "Properties", "Type", "TypeId"]) {
+        types.push(format!("{RAW_TYPE_ID_PREFIX}{}", value.trim()));
     } else if path_ends_with(
         path,
         &[kind, "Properties", "Type", "StringQualifiers", "Length"],
@@ -7815,6 +7975,8 @@ struct PendingConfigurationField {
     tag: String,
     name: Option<String>,
     types: Vec<String>,
+    adopted: bool,
+    extended_object_uuid: Option<String>,
 }
 
 impl PendingConfigurationField {
@@ -7838,15 +8000,77 @@ impl PendingConfigurationField {
 /// verbatim, never an ordinal. A tabular section's nested `<ChildObjects>` is
 /// read the same way, into a table of its own, because a section's fields and
 /// the object's own share a namespace only by accident.
-fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObject>> {
+struct ConfigurationObjectDeclaration {
+    object: ConfigurationObject,
+    extended_object_uuid: Option<String>,
+    section_bindings: BTreeMap<String, String>,
+}
+
+fn inherit_configuration_sections(
+    own: &mut ConfigurationObject,
+    base: &ConfigurationObject,
+    bindings: &BTreeMap<String, String>,
+) {
+    use ibcmd_schema::metadata_kind::TABULAR_SECTION_KIND;
+
+    for (name, fields) in &base.sections {
+        let mut main = base
+            .fields
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|field| field.tag == TABULAR_SECTION_KIND);
+        let (Some(main), None) = (main.next(), main.next()) else {
+            continue;
+        };
+        let mut local = own
+            .fields
+            .get(name)
+            .into_iter()
+            .flatten()
+            .filter(|field| field.tag == TABULAR_SECTION_KIND);
+        let matches = match (local.next(), local.next()) {
+            (None, None) => true,
+            (Some(local), None) => bindings
+                .get(&local.uuid)
+                .is_some_and(|uuid| uuid.eq_ignore_ascii_case(&main.uuid)),
+            _ => false,
+        };
+        if matches {
+            inherit_configuration_fields(own.sections.entry(name.clone()).or_default(), fields);
+        }
+    }
+}
+
+fn inherit_configuration_fields(
+    own: &mut BTreeMap<String, Vec<ConfigurationField>>,
+    base: &BTreeMap<String, Vec<ConfigurationField>>,
+) {
+    for (name, fields) in base {
+        let own_fields = own.entry(name.clone()).or_default();
+        for field in fields {
+            if !own_fields
+                .iter()
+                .any(|candidate| candidate.tag == field.tag)
+            {
+                own_fields.push(field.clone());
+            }
+        }
+    }
+}
+
+fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObjectDeclaration>> {
     let mut reader = Reader::from_reader(xml);
     let mut buffer = Vec::new();
     let mut path = Vec::<String>::new();
     let mut text_value = String::new();
     let mut object = ConfigurationObject::default();
+    let mut adopted = false;
+    let mut extended_object_uuid = None;
     let mut current = None::<PendingConfigurationField>;
     let mut nested = None::<PendingConfigurationField>;
     let mut section = BTreeMap::<String, Vec<ConfigurationField>>::new();
+    let mut section_bindings = BTreeMap::new();
 
     loop {
         match reader.read_event_into(&mut buffer) {
@@ -7891,6 +8115,29 @@ fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObje
             Ok(Event::End(_)) => {
                 let value = text_value.trim().to_string();
                 let depth = path.len();
+                use ibcmd_schema::metadata_kind::MetadataAdoptionProperty;
+                if let Some(property) = MetadataAdoptionProperty::from_xml_path(&path) {
+                    match property {
+                        MetadataAdoptionProperty::Belonging => {
+                            adopted = MetadataAdoptionProperty::is_adopted(&value)
+                        }
+                        MetadataAdoptionProperty::ExtendedObject => {
+                            extended_object_uuid = Some(value.clone())
+                        }
+                    }
+                }
+                if let Some(property) = MetadataAdoptionProperty::from_section_xml_path(&path)
+                    && let Some(field) = current.as_mut()
+                {
+                    match property {
+                        MetadataAdoptionProperty::Belonging => {
+                            field.adopted = MetadataAdoptionProperty::is_adopted(&value)
+                        }
+                        MetadataAdoptionProperty::ExtendedObject => {
+                            field.extended_object_uuid = Some(value.clone())
+                        }
+                    }
+                }
                 if depth == 5 && path[2] == "Properties" && path[3] == "Owners" {
                     if !value.is_empty() {
                         object.owners.push(value);
@@ -7946,8 +8193,22 @@ fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObje
                     && is_configuration_field_tag(&path[3])
                 {
                     let tabular = path[3] == "TabularSection";
-                    if let Some((name, field)) = current.take().and_then(|field| field.finish()) {
+                    let pending = current.take();
+                    let binding = pending
+                        .as_ref()
+                        .and_then(|field| {
+                            field
+                                .adopted
+                                .then_some(field.extended_object_uuid.as_deref())
+                                .flatten()
+                        })
+                        .map(str::to_owned);
+                    if let Some((name, field)) = pending.and_then(PendingConfigurationField::finish)
+                    {
                         if tabular {
+                            if let Some(binding) = binding {
+                                section_bindings.insert(field.uuid.clone(), binding);
+                            }
                             object
                                 .sections
                                 .insert(name.clone(), std::mem::take(&mut section));
@@ -7977,7 +8238,11 @@ fn parse_configuration_object_xml(xml: &[u8]) -> Result<Option<ConfigurationObje
     if object.class.is_empty() || object.uuid.is_empty() {
         return Ok(None);
     }
-    Ok(Some(object))
+    Ok(Some(ConfigurationObjectDeclaration {
+        object,
+        section_bindings,
+        extended_object_uuid: if adopted { extended_object_uuid } else { None },
+    }))
 }
 
 fn metadata_type_source_folder(generated_type_name: &str) -> Option<&'static str> {
@@ -8216,6 +8481,203 @@ mod tests {
         CommonCommandRepresentation, common_command_representation_code, deflate_raw, inflate_raw,
         parse_common_command_representation,
     };
+
+    #[test]
+    fn adopted_form_object_paths_use_members_of_the_exact_main_metadata_owner() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let base_id = "10000000-0000-4000-8000-000000000001";
+        let base_section_id = "10000000-0000-4000-8000-000000000002";
+        let main_only_id = "10000000-0000-4000-8000-000000000003";
+        let local_id = "20000000-0000-4000-8000-000000000001";
+        let local_section_id = "20000000-0000-4000-8000-000000000002";
+        let base_xml = format!(
+            r#"<MetaDataObject><Document uuid="{base_id}"><Properties><Name>Original</Name></Properties><ChildObjects><TabularSection uuid="{base_section_id}"><Properties><Name>Rows</Name></Properties><ChildObjects><Attribute uuid="{main_only_id}"><Properties><Name>MainOnly</Name></Properties></Attribute></ChildObjects></TabularSection></ChildObjects></Document></MetaDataObject>"#
+        );
+        let local_xml = |adopted, section: &str| {
+            let binding = if adopted {
+                format!(
+                    "<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{base_id}</ExtendedConfigurationObject>"
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                r#"<MetaDataObject><Document uuid="{local_id}"><Properties><Name>Current</Name>{binding}</Properties><ChildObjects>{section}</ChildObjects></Document></MetaDataObject>"#
+            )
+        };
+        let unused_root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let base_root = unused_root.join("base");
+        let source_root = unused_root.join("extension");
+        let base = Arc::new(super::MetadataSourceContext::with_preloaded(
+            base_root.clone(),
+            Arc::new(HashMap::from([(
+                base_root.join("Documents/Original.xml"),
+                Arc::new(base_xml.into_bytes()),
+            )])),
+        ));
+        let source = |adopted, witness_id: &str, section: &str| {
+            let mut source = super::MetadataSourceContext::with_preloaded(
+                source_root.clone(),
+                Arc::new(HashMap::from([(
+                    source_root.join("Documents/Current.xml"),
+                    Arc::new(local_xml(adopted, section).into_bytes()),
+                )])),
+            );
+            source.external_metadata_source = Some(base.clone());
+            source.set_external_references(
+                HashMap::new(),
+                HashMap::from([("Document.Original".to_owned(), witness_id.to_owned())]),
+            );
+            source
+        };
+        let adopted = source(true, base_id, "")
+            .configuration_object("Document.Current")
+            .unwrap();
+        assert_eq!(adopted.fields["Rows"][0].uuid, base_section_id);
+        assert_eq!(adopted.uuid, local_id);
+        assert_eq!(adopted.sections["Rows"]["MainOnly"][0].uuid, main_only_id);
+        let section = |binding: &str| {
+            format!(
+                r#"<TabularSection uuid="{local_section_id}"><Properties><Name>Rows</Name>{binding}</Properties><ChildObjects/></TabularSection>"#
+            )
+        };
+        let owned = source(true, base_id, &section(""))
+            .configuration_object("Document.Current")
+            .unwrap();
+        assert_eq!(owned.fields["Rows"][0].uuid, local_section_id);
+        assert!(owned.sections["Rows"].is_empty());
+        for (binding, expected) in [(base_section_id, true), (local_section_id, false)] {
+            let adopted_binding = format!(
+                "<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{binding}</ExtendedConfigurationObject>"
+            );
+            let adopted_section = source(true, base_id, &section(&adopted_binding))
+                .configuration_object("Document.Current")
+                .unwrap();
+            assert_eq!(adopted_section.fields["Rows"][0].uuid, local_section_id);
+            assert_eq!(
+                adopted_section.sections["Rows"].contains_key("MainOnly"),
+                expected
+            );
+        }
+        assert!(
+            source(false, base_id, "")
+                .configuration_object("Document.Current")
+                .unwrap()
+                .fields
+                .is_empty()
+        );
+        assert!(
+            source(true, local_id, "")
+                .configuration_object("Document.Current")
+                .unwrap()
+                .fields
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn resolves_an_external_enum_value_only_under_its_declared_owner() -> anyhow::Result<()> {
+        let unused_root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let mut source = super::MetadataSourceContext::new(unused_root);
+        let enum_id = "10000000-0000-4000-8000-000000000001";
+        let value_id = "10000000-0000-4000-8000-000000000002";
+        source.set_external_references(
+            Default::default(),
+            [
+                ("Enum.ProbeState".to_owned(), enum_id.to_owned()),
+                (
+                    "Enum.ProbeState.EnumValue.Ready".to_owned(),
+                    value_id.to_owned(),
+                ),
+                (
+                    "Enum.DifferentOwner.EnumValue.Ready".to_owned(),
+                    value_id.to_owned(),
+                ),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            source.resolve_metadata_child_uuid("Enum.ProbeState", "EnumValue", "Ready")?,
+            value_id
+        );
+        assert!(
+            source
+                .resolve_metadata_child_uuid("Enum.ProbeState", "EnumValue", "Unknown")
+                .is_err()
+        );
+        assert!(
+            source
+                .resolve_metadata_child_uuid("Enum.DifferentOwner", "EnumValue", "Ready")
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_local_enum_value_uses_only_its_verified_adopted_owner() -> anyhow::Result<()> {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let main_owner = "10000000-0000-4000-8000-000000000001";
+        let main_value = "10000000-0000-4000-8000-000000000002";
+        let local_owner = "20000000-0000-4000-8000-000000000001";
+        let local_value = "20000000-0000-4000-8000-000000000002";
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let path = root.join("Enums/ProbeState.xml");
+        let local = |name: &str, belonging: &str, binding: &str, children: &str| {
+            format!(
+                r#"<MetaDataObject><Enum uuid="{local_owner}"><Properties><Name>{name}</Name><ObjectBelonging>{belonging}</ObjectBelonging><ExtendedConfigurationObject>{binding}</ExtendedConfigurationObject></Properties><ChildObjects>{children}</ChildObjects></Enum></MetaDataObject>"#
+            )
+        };
+        let source = |xml: String| {
+            let mut source = super::MetadataSourceContext::with_preloaded(
+                root.clone(),
+                Arc::new(HashMap::from([(path.clone(), Arc::new(xml.into_bytes()))])),
+            );
+            source.set_external_references(
+                HashMap::new(),
+                HashMap::from([
+                    ("Enum.ProbeState".to_owned(), main_owner.to_owned()),
+                    (
+                        "Enum.ProbeState.EnumValue.Ready".to_owned(),
+                        main_value.to_owned(),
+                    ),
+                ]),
+            );
+            source
+        };
+        let resolve = |xml: String| {
+            source(xml).resolve_metadata_child_uuid("Enum.ProbeState", "EnumValue", "Ready")
+        };
+        assert_eq!(
+            resolve(local("ProbeState", "Adopted", main_owner, ""))?,
+            main_value
+        );
+        let same_name_child = format!(
+            r#"<EnumValue uuid="{local_value}"><Properties><Name>Re&#97;dy</Name></Properties></EnumValue>"#
+        );
+        assert_eq!(
+            resolve(local("ProbeState", "Adopted", main_owner, &same_name_child))?,
+            local_value
+        );
+        for xml in [
+            local("ProbeState", "Own", main_owner, ""),
+            local("ProbeState", "Adopted", local_owner, ""),
+            local("DifferentOwner", "Adopted", main_owner, ""),
+            local(
+                "ProbeState",
+                "Adopted",
+                main_owner,
+                "<EnumValue><Properties><Name>Ready</Name></Properties></EnumValue>",
+            ),
+            local("ProbeState", "Adopted", main_owner, "").replace("</MetaDataObject>", ""),
+        ] {
+            assert!(resolve(xml).is_err());
+        }
+        Ok(())
+    }
 
     fn decode_base64_for_test(input: &str) -> anyhow::Result<Vec<u8>> {
         fn value(byte: u8) -> anyhow::Result<u8> {
@@ -9267,6 +9729,29 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
     }
 
     #[test]
+    fn defined_type_retains_an_external_type_id_in_source_order() {
+        let xml = r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core">
+  <DefinedType uuid="aaaaaaaa-1111-4000-8000-000000000001">
+    <Properties>
+      <Name>StoredValue</Name>
+      <Type>
+        <v8:Type>xs:boolean</v8:Type>
+        <v8:TypeId>bbbbbbbb-2222-4000-8000-000000000002</v8:TypeId>
+        <v8:Type>xs:dateTime</v8:Type>
+      </Type>
+    </Properties>
+  </DefinedType>
+</MetaDataObject>"#;
+        let props = super::parse_defined_type_xml_properties(xml.as_bytes(), None).unwrap();
+        assert_eq!(
+            super::format_metadata_type_pattern(&props.value_types),
+            r##"{"Pattern",{"B"},{"#",bbbbbbbb-2222-4000-8000-000000000002},{"D"}}"##
+        );
+        let invalid = xml.replace("bbbbbbbb-2222-4000-8000-000000000002", "unknown");
+        assert!(super::parse_defined_type_xml_properties(invalid.as_bytes(), None).is_err());
+    }
+
+    #[test]
     fn patches_common_command_metadata_fields() {
         let mut active = b"\xEF\xBB\xBF".to_vec();
         active.extend_from_slice(
@@ -9651,6 +10136,26 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
                 text.contains(&format!("{{{{{code}}},1,{{7,2,0,{{{code}}},1,100}}}}")),
                 "{text}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_platform_border_as_style_colour_or_font() -> anyhow::Result<()> {
+        let base = super::deflate_raw(b"{2,0,{0}}")?;
+        for item in [
+            r#"<Item name="FormTextColor"><Color>style:ControlBorder</Color></Item>"#,
+            r#"<Item name="NormalTextFont"><Font kind="StyleItem" ref="style:ControlBorder"/></Item>"#,
+        ] {
+            let xml = format!("<Style>{item}</Style>");
+            for base in [&[][..], base.as_slice()] {
+                let result =
+                    super::pack_style_body_blob_from_xml_with_base(base, xml.as_bytes(), None);
+                assert!(
+                    result.is_err(),
+                    "accepted incompatible Style reference: {item}"
+                );
+            }
         }
         Ok(())
     }
@@ -16773,7 +17278,9 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
 
         let packed = super::pack_simple_metadata_blob_from_xml(&base_blob, xml).unwrap();
         let inflated = String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap();
-        assert!(inflated.contains(super::STD_PICTURE_USER_UUID));
+        assert!(
+            inflated.contains(ibcmd_1c_vocab::standard_picture_uuid("StdPicture.User").unwrap())
+        );
         assert!(
             inflated.contains("{4,1,{0,6ff3ddbd-56e3-4ddf-a5bf-048c1e2dfb2f},\"\",-1,-1,0,0,\"\"}")
         );
@@ -16829,7 +17336,9 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
 
         let packed = super::pack_simple_metadata_blob_from_xml(&base_blob, xml).unwrap();
         let inflated = String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap();
-        assert!(inflated.contains(super::STD_PICTURE_LOAD_REPORT_SETTINGS_UUID));
+        assert!(inflated.contains(
+            ibcmd_1c_vocab::standard_picture_uuid("StdPicture.LoadReportSettings").unwrap()
+        ));
         assert!(
             inflated.contains("{4,1,{0,283ecabd-aaed-41d1-ad46-6cca91c29120},\"\",-1,-1,1,0,\"\"}")
         );

@@ -7,6 +7,8 @@ const STYLE_NAMESPACE_DECLARATION: &str = " xmlns:style=\"http://v8.1c.ru/8.1/da
 const PALETTE_NAMESPACE_DECLARATION: &str =
     " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"";
 
+pub const PALETTE_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/palette";
+
 /// Dialect 2.21 declares the palette colour namespace on exactly the elements
 /// that declare the style namespace, and nowhere else.
 ///

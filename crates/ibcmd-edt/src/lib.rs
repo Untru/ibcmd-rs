@@ -7,17 +7,38 @@ use ibcmd_core::model::CanonicalConfiguration;
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
 use std::path::Path;
 
+mod borrowed_children;
+mod borrowed_common_modules;
+mod borrowed_compound;
+mod borrowed_descriptors;
+mod borrowed_enum_values;
+mod borrowed_form;
+mod borrowed_form_calls;
+mod borrowed_languages;
+mod borrowed_nested_forms;
+mod borrowed_predefined;
+mod borrowed_type;
 mod bounded;
 mod codec;
 mod directory;
 mod disk;
 mod extensions;
+mod interfaces;
+mod project_intent;
 mod provenance;
+mod translation_context;
 
 pub use directory::{
     DirectoryConversion, DirectoryFileAccounting, DirectorySource, read_directory_project,
     read_directory_source,
 };
+pub use project_intent::{EdtProjectIntent, edt_project_intent};
+pub use translation_context::{
+    TranslationResource, TranslationResourceKind, TranslationSourceFormat, nested_form_key_prefix,
+    nested_template_key_prefix, translation_resource, translation_resources,
+};
+
+pub const TRANSLATION_STORAGES_PATH: &str = ".settings/translation_storages.yml";
 
 #[derive(Clone, Debug)]
 pub struct ConversionOptions {
@@ -125,6 +146,11 @@ pub fn read_xml_source(
     limits: ReaderLimits,
 ) -> Result<SourceTree, EdtError> {
     bounded::read_tree(path.as_ref(), limits)
+}
+
+/// Apply the bounded XML source checks to a tree already captured by the caller.
+pub fn validate_xml_source_tree(tree: &SourceTree) -> Result<(), EdtError> {
+    bounded::validate_tree(tree)
 }
 
 pub fn edt_to_xml(project: &Project, options: &ConversionOptions) -> Result<Conversion, EdtError> {

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <autoCommandBar>
+    <name>FormCommandBar</name>
+    <id>1</id>
+    <horizontalAlign>Right</horizontalAlign>
+    <autoFill>true</autoFill>
+  </autoCommandBar>
+  <handlers xsi:type="form:EventHandlerExtension"><event>OnCreateAtServer</event><name>ProbeBefore</name></handlers>
+  <handlers xsi:type="form:EventHandlerExtension"><event>OnCreateAtServer</event><name>ProbeAfter</name><callType>After</callType></handlers>
+</form:Form>

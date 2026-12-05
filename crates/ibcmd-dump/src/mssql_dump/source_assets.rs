@@ -1,4 +1,5 @@
 pub(crate) use super::additional_indexes::AdditionalIndexesOwner;
+mod help_html;
 use super::{
     BTreeMap, BTreeSet, BusinessProcessFlowchart, ConfigRow, ConstantValueType, DeclaredFormType,
     DetailedFormBodyExtraction, DumpRowContext, FamilyId, FormParseContext,
@@ -288,7 +289,7 @@ pub(super) fn dynamic_source_asset(
         })
         && matches!(suffix, "0" | "1")
         && parse_command_interface_blob(bytes, context.command_refs, context.metadata_refs)
-            .is_some_and(|interface| !interface.is_empty())
+            .is_some()
     {
         return Some(SourceAsset {
             primary_path: owner.object_path.join(route.relative_path()),
@@ -811,6 +812,8 @@ pub(super) struct SourceAsset {
 }
 
 pub(super) enum WrittenSourceAsset {
+    /// The platform retains the storage row in its inventory and writes no file.
+    NativeOmission,
     Emitted {
         primary_path: PathBuf,
         diagnostics: Vec<FormSourceAssetDiagnostic>,
@@ -2540,6 +2543,29 @@ fn write_source_asset_inner(
             let dcs_target_profile =
                 ProfileId::parse(&format!("xml-{}", context.source_version.as_str()))
                     .expect("legacy source-version profiles are valid");
+            let extension = super::extension::active();
+            let adopted_header = extension.as_ref().and_then(|extension| {
+                file_name
+                    .strip_suffix(".0")
+                    .and_then(|uuid| extension.adopted(uuid))
+            });
+            let binding_source = adopted_header.and_then(|header| {
+                let base = extension.as_ref()?.base_indexes()?;
+                let uuid = header.extended_object.as_ref().unwrap_or(&header.uuid);
+                let path = base.form_sources.get(uuid)?;
+                let source_root = base.main_source_root.as_ref()?;
+                Some((path, source_root, &base.type_index))
+            });
+            let inherited_bindings = binding_source
+                .map(|(path, source_root, _)| {
+                    let bytes = std::fs::read(path).with_context(|| {
+                        format!("failed to read main form declarations {}", path.display())
+                    })?;
+                    let source =
+                        ibcmd_metadata_blob::MetadataSourceContext::new(source_root.clone());
+                    ibcmd_form_writer::inherited_form_binding_records(&bytes, &source)
+                })
+                .transpose()?;
             let form_context = FormParseContext::new(
                 context.type_index,
                 context.type_index_collisions,
@@ -2559,23 +2585,22 @@ fn write_source_asset_inner(
             .with_object_ref_index(context.form_object_ref_index)
             .with_dcs_profiles(adapter.provider_id().clone(), dcs_target_profile)
             .with_dcs_schema_namespace(context.forms_declare_dcs_schema_namespace)
-            .with_form_compatibility(context.form_compatibility);
+            .with_form_compatibility(context.form_compatibility)
+            .with_inherited_bindings(
+                inherited_bindings.as_ref(),
+                binding_source.map(|(_, _, types)| types),
+            );
             // What the writer spells for an adopted form beyond its body: the
             // call types of its handlers and its base form, itself written by
             // the same writer in the same dialect.
             // An extension's form of an adopted object (`<uuid>.0`) is
             // adopted whether or not it keeps a base form record.
-            let adopted = super::extension::active().is_some_and(|extension| {
-                file_name
-                    .strip_suffix(".0")
-                    .is_some_and(|uuid| extension.adopted(uuid).is_some())
-            });
             let adoption = super::form_extension::form_adoption(
                 original_body,
                 &form_context,
                 context.source_version,
                 context.object_refs,
-                adopted,
+                adopted_header.is_some(),
             )
             .with_context(|| {
                 format!(
@@ -2731,12 +2756,19 @@ fn write_source_asset_inner(
             timings.source_asset_form_xml_cpu_ms += elapsed_ms(form_xml_started);
         }
         SourceAssetKind::Help => {
-            let help = parse_help_blob(bytes).with_context(|| {
+            let is_template = !asset.primary_path.ends_with(
+                ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                    .help_relative_path(),
+            );
+            let help = parse_help_blob_inner(bytes, is_template).with_context(|| {
                 format!(
                     "failed to extract help from source asset {}",
                     asset.primary_path.display()
                 )
             })?;
+            if help.pages.is_empty() {
+                return Ok(WrittenSourceAsset::NativeOmission);
+            }
             let mut seen_pages = BTreeSet::new();
             for page in &help.pages {
                 if !seen_pages.insert(page.file_name.to_lowercase()) {
@@ -2770,13 +2802,22 @@ fn write_source_asset_inner(
                 .output
                 .create_dir_all(&help_dir)
                 .with_context(|| format!("failed to create {}", help_dir.display()))?;
+            let normalize_html = asset.primary_path.ends_with(
+                ibcmd_compiler_families::compiler::families::assets::SourceAssetRegistry
+                    .help_relative_path(),
+            );
             for page in &help.pages {
                 let page_path = help_dir.join(&page.file_name);
                 context
                     .output
                     .write(
                         &page_path,
-                        rewrite_help_links(&page.content, context.help_refs),
+                        render_help_page(
+                            &page.content,
+                            context.help_refs,
+                            &help.files,
+                            normalize_html,
+                        ),
                     )
                     .with_context(|| format!("failed to write {}", page_path.display()))?;
             }
@@ -2859,8 +2900,12 @@ fn write_source_asset_inner(
             // of one 8.3.27 corpus, `ExchangePlans/ОбменССайтом/Templates/
             // СхемаВыгрузкиЗаказов` among them). Dropped only while nothing
             // in the document uses the `pal:` prefix.
-            let content = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
-                ibcmd_xml::palette::strip_unused_palette_namespace(content)
+            let (content, picture) = if context.source_version == InfobaseConfigSourceVersion::V2_20
+            {
+                (
+                    ibcmd_xml::palette::strip_unused_palette_namespace(content),
+                    None,
+                )
             } else {
                 // 8.5 names the kind of a settings picture
                 // (`dcs_2_21::with_8_5_picture_values`).
@@ -2870,14 +2915,21 @@ fn write_source_asset_inner(
                         asset.primary_path.display()
                     )
                 })?;
-                super::dcs_2_21::with_8_5_picture_values(&text, context.object_refs)
-                    .with_context(|| {
-                        format!(
-                            "failed to write the 8.5 picture values of source asset {}",
-                            asset.primary_path.display()
-                        )
-                    })?
-                    .into_bytes()
+                let text = super::dcs_2_21::with_8_5_picture_values_for_policy(
+                    &text,
+                    context.object_refs,
+                    context.empty_dcs_picture,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to write the 8.5 picture values of source asset {}",
+                        asset.primary_path.display()
+                    )
+                })?;
+                match super::dcs_2_21::extract_absolute_png_values(&text)? {
+                    Some((xml, png)) => (xml.into_bytes(), Some(png)),
+                    None => (text.into_bytes(), None),
+                }
             };
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {
@@ -2889,6 +2941,13 @@ fn write_source_asset_inner(
             context
                 .output
                 .write_xml(&path, content, context.source_version)?;
+            if let Some(png) = picture {
+                let directory = path.with_extension("");
+                context.output.create_dir_all(&directory)?;
+                context
+                    .output
+                    .write(directory.join(ibcmd_schema::DCS_PICTURE_PNG_FILE), png)?;
+            }
         }
         SourceAssetKind::WsDefinition => {
             let inflated = inflate_raw_deflate(bytes).with_context(|| {
@@ -3221,6 +3280,10 @@ fn write_source_asset_inner(
                     asset.primary_path.display()
                 )
             })?;
+            // The platform keeps the row identity without creating an XML file.
+            if entries.is_empty() {
+                return Ok(WrittenSourceAsset::NativeOmission);
+            }
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {
                 context
@@ -3235,11 +3298,16 @@ fn write_source_asset_inner(
             )?;
         }
         SourceAssetKind::ExchangePlanContent => {
+            let extension_context = super::extension::active();
+            let base = extension_context
+                .as_ref()
+                .and_then(|context| context.base_indexes());
             let items = parse_exchange_plan_content_blob(
                 bytes,
                 context.object_refs,
                 context.type_index,
                 context.metadata_order,
+                base,
             )
             .with_context(|| {
                 format!(
@@ -3409,7 +3477,9 @@ fn write_source_asset_inner(
                 &asset.primary_path,
             )?;
             let xml = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
-                super::moxel_entry::with_v85_style_fonts_by_code(xml, context.object_refs)
+                super::moxel_entry::with_moxel_2_20_color_defaults(
+                    super::moxel_entry::with_v85_style_fonts_by_code(xml, context.object_refs),
+                )
             } else {
                 xml
             };
@@ -3530,6 +3600,7 @@ pub(super) struct HelpPage {
 }
 
 pub(super) struct HelpFile {
+    stored_name: String,
     pub(super) file_name: String,
     pub(super) content: Vec<u8>,
 }
@@ -3804,13 +3875,29 @@ pub(super) fn parse_help_blob_pages(bytes: &[u8]) -> Option<Vec<HelpPage>> {
 }
 
 pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
+    parse_help_blob_inner(bytes, false)
+}
+
+fn parse_help_blob_inner(bytes: &[u8], allow_empty_template: bool) -> Option<HelpContent> {
     let inflated = inflate_raw_deflate(bytes).ok()?;
     let text = String::from_utf8(inflated).ok()?;
-    let fields = split_1c_braced_fields(text.trim_start_matches('\u{feff}'), 0)?;
+    let text = text.trim_start_matches('\u{feff}');
+    let fields = split_1c_braced_fields(text, 0)?;
     if fields.first()?.trim() != "5" {
         return None;
     }
     let page_count = fields.get(1)?.trim().parse::<usize>().ok()?;
+    if page_count == 0 {
+        // Native keeps the empty HTMLDocument body row in ConfigDumpInfo
+        // but emits neither Template.xml nor page or attachment files.
+        return (allow_empty_template
+            && matches!(fields.as_slice(), [_, _, count] if count.trim().parse::<usize>() == Ok(0))
+            && scan_1c_braced_value(text, 0).is_some_and(|end| text[end..].trim().is_empty()))
+        .then(|| HelpContent {
+            pages: Vec::new(),
+            files: Vec::new(),
+        });
+    }
     let mut index = 2usize;
     let mut pages = Vec::with_capacity(page_count);
     for _ in 0..page_count {
@@ -3825,10 +3912,6 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
             page,
             content,
         });
-    }
-
-    if pages.is_empty() {
-        return None;
     }
 
     let mut files = Vec::new();
@@ -3848,13 +3931,30 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
             }
             let payload = extract_base64_payload(fields.get(index)?.trim())?;
             index += 1;
+            let sanitized = sanitize_source_path_segment(&file_name);
+            let trimmed = sanitized.trim_end_matches(['.', ' ']);
+            let output_name = if trimmed.is_empty() {
+                "Unnamed"
+            } else {
+                trimmed
+            }
+            .to_owned();
+            if files
+                .iter()
+                .any(|file: &HelpFile| file.file_name.eq_ignore_ascii_case(&output_name))
+            {
+                return None;
+            }
             files.push(HelpFile {
-                file_name: sanitize_source_path_segment(&file_name),
+                stored_name: file_name,
+                file_name: output_name,
                 content: decode_base64_mime(payload)?,
             });
         }
     }
 
+    // Native normalizes attachment filenames while retaining the HTML's own
+    // URL spelling, including trailing dots. Do not rewrite the stored pages.
     Some(HelpContent { pages, files })
 }
 
@@ -3862,10 +3962,28 @@ pub(super) fn parse_help_blob(bytes: &[u8]) -> Option<HelpContent> {
 /// the template names it after the template's uuid.
 const HTML_TEMPLATE_DOCUMENT_UUID: &str = "8eb4fad1-1fa6-403e-970f-2c12dbb43e23";
 
-/// The file the exporter writes for a stored help or HTML template page.
-///
-/// The loader's `html_page_storage_bytes` is its inverse and checks every page
-/// it stores by running it back through here.
+pub(super) fn render_help_page(
+    content: &[u8],
+    refs: &BTreeMap<String, String>,
+    files: &[HelpFile],
+    normalize_html: bool,
+) -> Vec<u8> {
+    let linked = rewrite_help_links(content, refs);
+    if !normalize_html {
+        return linked;
+    }
+    normalize_help_html(linked, |name| {
+        files.iter().any(|entry| entry.stored_name == name)
+    })
+}
+
+/// Normalizes supported complete Help pages after requalifying references.
+#[doc(hidden)]
+pub fn normalize_help_html(content: Vec<u8>, has_attachment: impl Fn(&str) -> bool) -> Vec<u8> {
+    help_html::canonicalize(content, has_attachment)
+}
+
+/// Requalifies references in stored help and HTML template pages.
 #[doc(hidden)]
 pub fn rewrite_help_links(content: &[u8], refs: &BTreeMap<String, String>) -> Vec<u8> {
     let Ok(text) = std::str::from_utf8(content) else {
@@ -6186,5 +6304,71 @@ pub(super) fn push_job_schedule_list_xml(
             "{indent}<ent:{name}>{}</ent:{name}>\r\n",
             values.join(" ")
         ));
+    }
+}
+
+#[cfg(test)]
+mod help_attachment_tests {
+    use super::*;
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+
+    #[test]
+    fn review_help_attachment_filename_sanitization_preserves_stored_html() {
+        use std::io::Write;
+        let html = r#"<img src="_files/Картинка1."><a href='_files/Картинка1.'>x</a><img src="_files/Картинка1.?v=1"><a href='_files/Картинка1.#anchor'>a</a><img src="_files/img.png">"#;
+        let raw = format!(
+            r#"{{5,1,"ru",{{#base64:{}}},2,"Картинка1.",0,{{#base64:iVBORw0K}},"img.png",0,{{#base64:iVBORw0K}}}}"#,
+            ibcmd_1c_text::encode_base64(html.as_bytes())
+        );
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let help = parse_help_blob(&encoder.finish().unwrap()).unwrap();
+        assert_eq!(
+            help.files
+                .iter()
+                .map(|f| f.file_name.as_str())
+                .collect::<Vec<_>>(),
+            ["Картинка1", "img.png"]
+        );
+        assert_eq!(
+            String::from_utf8(help.pages[0].content.clone()).unwrap(),
+            html
+        );
+    }
+
+    #[test]
+    fn review_help_attachment_names_preserve_native_urls_and_unrelated_text() {
+        let html = concat!(
+            "<img src=\"_files/Pic1.\"><a href='_files/Pic1.?v=1#part'>local</a>",
+            "<a href=\"https://example.test/_files/Pic1.\">external</a>",
+            "<img src=\"other_files/Pic1.\"><img src=\"notauuid_files/Pic1.\">",
+            "<p>_files/Pic1. src=\"_files/Pic1.\"</p>",
+            "<!-- <img src=\"_files/Pic1.\"> -->",
+            "<script>const text='<img src=\"_files/Pic1.\">';</script>",
+        );
+        let raw = format!(
+            r#"{{5,1,"ru",{{#base64:{}}},1,"Pic1.",0,{{#base64:iVBORw0K}}}}"#,
+            ibcmd_1c_text::encode_base64(html.as_bytes())
+        );
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let help = parse_help_blob(&encoder.finish().unwrap()).unwrap();
+        assert_eq!(help.files[0].file_name, "Pic1");
+        assert_eq!(help.pages[0].content, html.as_bytes());
+    }
+
+    #[test]
+    fn parse_help_blob_strips_trailing_dot_from_extensionless_attachment_names() {
+        let raw = r#"{5,1,"ru",{#base64:PGh0bWw+PC9odG1sPg==},2,"Картинка1.",0,{#base64:iVBORw0K},"img.png",0,{#base64:iVBORw0K}}"#;
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(raw.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let help = parse_help_blob(&compressed).expect("help blob parses");
+        assert_eq!(help.files.len(), 2);
+        assert_eq!(help.files[0].file_name, "Картинка1");
+        assert_eq!(help.files[1].file_name, "img.png");
     }
 }

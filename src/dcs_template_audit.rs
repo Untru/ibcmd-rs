@@ -5,7 +5,10 @@
 //! resolving types and style items against the same tree), hands the compiled
 //! body to the exporter's own reader with the type index and object references
 //! of the database the tree was exported from, and compares the result with
-//! the exported file byte for byte. It also compares the compiled body with the
+//! the exported file byte for byte. Its round-trip diagnostic deliberately
+//! renders XML 2.20; that field is not a 2.21 sidecar parity measurement.
+//! Compilation shares production's path-aware companion validation.
+//! It also compares the compiled body with the
 //! body the platform stored, which measures how close the writer comes to the
 //! platform rather than whether the cycle closes.
 
@@ -126,7 +129,7 @@ pub fn audit_dcs_template_writer(
                         stored: None,
                     };
                 };
-                let compiled = crate::mssql::compile_dcs_template_body(&source_xml, Some(&source))
+                let compiled = crate::mssql::compile_dcs_template_file(&body_path, &source_xml, Some(&source))
                     .map_err(|error| error.to_string());
                 let Ok(blob) = compiled.as_ref() else {
                     return Outcome {

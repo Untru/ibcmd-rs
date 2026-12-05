@@ -3,10 +3,9 @@
 //!
 //! The exporter's `rewrite_help_links` turns the stored page into the file:
 //! storage links become readable names, the attachment folder loses its
-//! storage prefix and CRLF becomes LF. This is its inverse, and the page it
-//! returns is checked by running that same reader over it: a page the reader
-//! would not turn back into the very file it came from is refused rather than
-//! stored.
+//! storage prefix and CRLF becomes LF. The Help reader also normalizes
+//! supported complete HTML documents. This is the inverse of the link
+//! rewrite and checks the stored page against its expected export bytes.
 //!
 //! Names resolve against the source tree. A link to an object the tree does
 //! not have is stored as the file spells it, which is what the platform
@@ -47,6 +46,13 @@ impl HtmlPageOwner {
     }
 }
 
+/// Checks the final LF that a complete canonical Help document loses on
+/// native export. All bytes inside the document must still match.
+pub(crate) fn help_html_source_input_equal(source: &[u8], exported: &[u8]) -> bool {
+    source.strip_suffix(b"\n") == Some(exported)
+        && crate::mssql_dump::normalize_help_html(source.to_vec(), |_| false) == exported
+}
+
 /// The bytes the platform stores for a page the export wrote as `page`.
 ///
 /// Only an attribute value is rewritten, and only one spelled exactly the way
@@ -55,6 +61,7 @@ impl HtmlPageOwner {
 /// and `_files/<name>`. Everything else -- a raw `../id…` link the platform left
 /// unresolved, a `_/Help` it stored literally -- is copied through. A page that
 /// is not UTF-8 is stored as it is, which is also how the exporter writes it.
+/// A supported complete Help page reads back in its canonical HTML form.
 ///
 /// Measured with `audit-help-writer`: every help and `HTMLDocument` template
 /// of БСП (642) and ERP УХ (6 446) is written without a refusal and reads back
@@ -63,6 +70,15 @@ pub fn html_page_storage_bytes(
     page: &[u8],
     owner: HtmlPageOwner,
     source: Option<&MetadataSourceContext>,
+) -> Result<Vec<u8>> {
+    html_page_storage_bytes_with_attachments(page, owner, source, |_| false)
+}
+
+pub(crate) fn html_page_storage_bytes_with_attachments(
+    page: &[u8],
+    owner: HtmlPageOwner,
+    source: Option<&MetadataSourceContext>,
+    has_attachment: impl Fn(&str) -> bool,
 ) -> Result<Vec<u8>> {
     let source = source.map(|source| source as &dyn MetadataSource);
     let Ok(text) = std::str::from_utf8(page) else {
@@ -92,7 +108,15 @@ pub fn html_page_storage_bytes(
     }
     stored.push_str(&text[offset..]);
 
-    let read_back = crate::mssql_dump::rewrite_help_links(stored.as_bytes(), &names);
+    let mut read_back = crate::mssql_dump::rewrite_help_links(stored.as_bytes(), &names);
+    let expected;
+    let page = if owner == HtmlPageOwner::Help {
+        read_back = crate::mssql_dump::normalize_help_html(read_back, &has_attachment);
+        expected = crate::mssql_dump::normalize_help_html(page.to_vec(), has_attachment);
+        expected.as_slice()
+    } else {
+        page
+    };
     if read_back != page {
         let at = read_back
             .iter()
@@ -231,6 +255,54 @@ fn is_help_link_reference(reference: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_source_roundtrip_allows_only_native_removal_of_the_last_lf() {
+        // BER710 report help uses the default HTML 4.0 DOCTYPE, a UTF-8
+        // BOM, a help stylesheet link, and one LF behind the final tag.
+        let page = concat!(
+            "\u{feff}<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.0 Transitional//EN\">",
+            "<html><head><link rel=\"stylesheet\" type=\"text/css\" ",
+            "href=\"v8help://service_book/service_style\"></link></head>",
+            "<body>\n<p>Help text.</p>\n</body></html>",
+        );
+        let source = format!("{page}\n");
+        assert!(help_html_source_input_equal(
+            source.as_bytes(),
+            page.as_bytes()
+        ));
+        assert!(!help_html_source_input_equal(source.as_bytes(), b"<html/>"));
+        assert!(!help_html_source_input_equal(
+            format!("{page}\n\n").as_bytes(),
+            page.as_bytes(),
+        ));
+        assert!(!help_html_source_input_equal(
+            b"<html><body>Unclosed fragment\n",
+            b"<html><body>Unclosed fragment",
+        ));
+        assert!(!help_html_source_input_equal(
+            source.as_bytes(),
+            page.replace("Help text.", "Other text.").as_bytes(),
+        ));
+    }
+
+    #[test]
+    fn authored_help_reads_back_as_canonical_html() {
+        let authored = b"<!doctype html><HTML><BODY><IMG src=\"_files/Pic1\"></BODY></HTML>";
+        let has_attachment = |name: &str| name == "Pic1";
+        let stored = html_page_storage_bytes_with_attachments(
+            authored,
+            HtmlPageOwner::Help,
+            None,
+            has_attachment,
+        )
+        .unwrap();
+        let read_back = crate::mssql_dump::rewrite_help_links(&stored, &BTreeMap::new());
+        assert_eq!(
+            crate::mssql_dump::normalize_help_html(read_back, has_attachment),
+            b"\xef\xbb\xbf<!DOCTYPE html><html><body><img src=\"_files/Pic1\"></img></body></html>"
+        );
+    }
 
     #[test]
     fn stores_an_exported_page_the_way_the_platform_does() {

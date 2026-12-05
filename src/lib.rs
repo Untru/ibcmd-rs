@@ -28,6 +28,7 @@ pub mod form_provenance;
 )]
 pub(crate) use ibcmd_form_schema as form_schema;
 pub mod infobase;
+pub mod infobase_create;
 #[cfg(feature = "platform-oracle")]
 pub mod infobase_oracle;
 // The historical XML selector and its version axes, moved to
@@ -101,6 +102,7 @@ pub mod storage_map;
 pub mod stored_objects;
 pub mod templates;
 pub mod trace;
+mod translation_preview;
 pub mod update;
 // The anyhow wrapper over `ibcmd-v8`'s format-15 reader and writer, moved to
 // the module blob codec's crate; callers keep `crate::v8_container::…`.

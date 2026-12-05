@@ -839,6 +839,7 @@ pub enum StyleItemValue {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StyleItem {
     pub header: Header,
+    pub kind: u8,
     pub value: StyleItemValue,
 }
 
@@ -854,7 +855,44 @@ impl StyleItem {
                 .uuid_of(&format!("StyleItem.{name}"))
                 .map(str::to_string)
         };
-        let value = match text(p, "Type").trim() {
+        const STYLE_ITEM_TYPES: [(&str, &str, u8); 3] = [
+            ("Color", "v8ui:Color", 0),
+            ("Font", "v8ui:Font", 1),
+            ("Border", "v8ui:Border", 2),
+        ];
+        let declared_type = text(p, "Type").trim();
+        let kind = STYLE_ITEM_TYPES
+            .iter()
+            .find_map(|(name, _, code)| (*name == declared_type).then_some(*code))
+            .ok_or_else(|| anyhow!("unsupported StyleItem type {declared_type:?}"))?;
+        // Native 1C stores the `<Value>` payload according to its own `xsi:type`
+        // even when `<Type>` disagrees (e.g. `<Type>Font</Type>` carrying
+        // `<Value xsi:type="v8ui:Color">#000000</Value>`).
+        let value_kind = if let Some(xsi) = value.attr("type").map(str::trim) {
+            let (prefix, local) = xsi.split_once(':').unwrap_or(("", xsi));
+            let mut ns = BTreeMap::new();
+            for element in [object.element, p, value] {
+                ns.extend(
+                    element
+                        .namespaces
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str())),
+                );
+            }
+            let namespace = ns
+                .get(prefix)
+                .copied()
+                .or_else(|| standard_namespace(prefix));
+            STYLE_ITEM_TYPES
+                .iter()
+                .find_map(|(name, _, _)| {
+                    (namespace == standard_namespace("v8ui") && *name == local).then_some(*name)
+                })
+                .ok_or_else(|| anyhow!("unsupported StyleItem value type {xsi:?}"))?
+        } else {
+            declared_type
+        };
+        let value = match value_kind {
             "Color" => {
                 let spelled = value.text.trim();
                 let native = format_native_color(Some(spelled), style_item)
@@ -879,10 +917,11 @@ impl StyleItem {
                     .ok_or_else(|| anyhow!("unsupported border {style:?} {width:?}"))?;
                 StyleItemValue::Border(literal(&native)?)
             }
-            other => bail!("unsupported StyleItem type {other:?}"),
+            other => bail!("unsupported StyleItem value type {other:?}"),
         };
         Ok(Self {
             header: Header::of(object)?,
+            kind,
             value,
         })
     }
@@ -891,42 +930,33 @@ impl StyleItem {
     /// font: `{1,{3,1,{"#",<font type>,1,<font>,0},<header>},0}`;
     /// border: `{1,{3,2,{"#",<border type>,1,<border>,0},<header>},0}`.
     pub fn to_brace(&self) -> Brace {
-        let (kind, value) = match &self.value {
-            StyleItemValue::Color(color) => (
-                0,
-                brace_list![
-                    Brace::str("#"),
-                    Brace::atom(COLOR_TYPE),
-                    Brace::num(2),
-                    color.clone()
-                ],
-            ),
-            StyleItemValue::Font(font) => (
-                1,
-                brace_list![
-                    Brace::str("#"),
-                    Brace::atom(FONT_TYPE),
-                    Brace::num(1),
-                    font.clone(),
-                    Brace::num(0)
-                ],
-            ),
-            StyleItemValue::Border(border) => (
-                2,
-                brace_list![
-                    Brace::str("#"),
-                    Brace::atom(BORDER_TYPE),
-                    Brace::num(1),
-                    border.clone(),
-                    Brace::num(0)
-                ],
-            ),
+        let value = match &self.value {
+            StyleItemValue::Color(color) => brace_list![
+                Brace::str("#"),
+                Brace::atom(COLOR_TYPE),
+                Brace::num(2),
+                color.clone()
+            ],
+            StyleItemValue::Font(font) => brace_list![
+                Brace::str("#"),
+                Brace::atom(FONT_TYPE),
+                Brace::num(1),
+                font.clone(),
+                Brace::num(0)
+            ],
+            StyleItemValue::Border(border) => brace_list![
+                Brace::str("#"),
+                Brace::atom(BORDER_TYPE),
+                Brace::num(1),
+                border.clone(),
+                Brace::num(0)
+            ],
         };
         brace_list![
             Brace::num(1),
             brace_list![
                 Brace::num(3),
-                Brace::num(kind),
+                Brace::num(i64::from(self.kind)),
                 value,
                 self.header.to_brace()
             ],
@@ -2144,5 +2174,56 @@ mod tests {
             reference("dddddddd-0000-0000-0000-000000000004"),
         );
         assert_eq!(String::from_utf8(compiled).unwrap(), expected);
+    }
+
+    #[test]
+    fn review_style_item_type_aliases_preserve_the_complete_payload() {
+        let root =
+            std::env::temp_dir().join(format!("ibcmd-review-style-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let canonical = "<MetaDataObject xmlns:ui=\"http://v8.1c.ru/8.1/data/ui\"><StyleItem uuid=\"aaaaaaaa-0000-0000-0000-000000000010\"><Properties><Name>Probe</Name><Synonym/><Comment/><Type>Font</Type><Value xsi:type=\"v8ui:Color\">#000000</Value></Properties></StyleItem></MetaDataObject>";
+        let path = write(&root, "StyleItems/Probe.xml", canonical);
+        let context = DescriptorContext::new(&root, "2.20").unwrap();
+        let expected =
+            compile_descriptor("StyleItem", &path, canonical.as_bytes(), &context).unwrap();
+        let alias = canonical.replace("v8ui:Color", "ui:Color");
+        assert_eq!(
+            compile_descriptor("StyleItem", &path, alias.as_bytes(), &context).unwrap(),
+            expected
+        );
+        let unknown = canonical.replace("v8ui:Color", "ui:Unknown");
+        assert!(compile_descriptor("StyleItem", &path, unknown.as_bytes(), &context).is_err());
+    }
+
+    #[test]
+    fn compiles_style_item_with_font_type_and_color_value_payload() {
+        let root = std::env::temp_dir().join(format!("ibcmd_rs_style_{}", std::process::id()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let _ = fs::remove_dir_all(&root);
+        let path = write(
+            &root,
+            "StyleItems/CovType_Font.xml",
+            "<StyleItem uuid=\"aaaaaaaa-0000-0000-0000-000000000010\">\
+             <Properties><Name>CovType_Font</Name><Synonym/><Comment/>\
+             <Type>Font</Type><Value xsi:type=\"v8ui:Color\">#000000</Value>\
+             </Properties></StyleItem>",
+        );
+        let context = DescriptorContext::new(&root, "2.20").unwrap();
+        let compiled =
+            compile_descriptor("StyleItem", &path, &fs::read(&path).unwrap(), &context).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let text = String::from_utf8(compiled).unwrap();
+        assert!(
+            text.contains("{3,1,\r\n{\"#\","),
+            "kind must stay Font (1): {text}"
+        );
+        assert!(
+            text.contains(COLOR_TYPE),
+            "value must encode Color type: {text}"
+        );
+        assert!(
+            text.replace("\r\n", "").contains("{3,0,{0}}"),
+            "color payload #000000: {text}"
+        );
     }
 }

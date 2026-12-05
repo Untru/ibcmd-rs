@@ -334,10 +334,25 @@ impl<'a> Obj<'a> {
                 Some(attributes) => standard_attribute_body(self, attributes, attribute_markers)?,
                 None => brace_list![num(0)],
             };
+            let synonym = {
+                let pairs = section
+                    .child("Synonym")
+                    .map(Element::localized)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(lang, _)| !lang.is_empty())
+                    .collect::<Vec<_>>();
+                let mut loc = vec![Brace::num(pairs.len() as i64)];
+                for (lang, content) in pairs {
+                    loc.push(Brace::str(lang));
+                    loc.push(Brace::str(crate::metadata_model::native_text(&content)));
+                }
+                Brace::List(loc)
+            };
             items.push(num(*marker));
             items.push(brace_list![
                 num(3),
-                localized(section.child("Synonym")),
+                synonym,
                 Brace::str(section.child_text("Comment").unwrap_or_default()),
                 code_of(section, "FillChecking", FILL_CHECKING)?,
                 num(0),
@@ -1020,6 +1035,15 @@ fn standard_attribute_bag(obj: &Obj<'_>, attribute: &Element) -> Result<Brace> {
         Ok(brace_list![Brace::str("B"), Brace::flag(text == "true")])
     };
     let code = |name: &str, table: &[(&str, i64)]| -> Result<i64> {
+        if attribute.child(name).is_none()
+            && let Some(value) = ibcmd_schema::legacy_standard_attribute_property_default(
+                obj.kind(),
+                attribute.attr("name"),
+                name,
+            )
+        {
+            return Ok(value);
+        }
         let text = attribute
             .child_text(name)
             .ok_or_else(|| anyhow!("standard attribute has no <{name}>"))?
@@ -1309,19 +1333,16 @@ fn enum_value_color(text: &str) -> Result<Brace> {
     if text.is_empty() || text == "auto" {
         return Ok(brace_list![num(4), num(4), brace_list![num(0)], num(4)]);
     }
-    let index = match text {
-        "pal:FirstBrand" => 0,
-        "pal:SecondBrand" => 1,
-        "pal:Red" => 2,
-        "pal:Orange" => 3,
-        "pal:Yellow" => 4,
-        "pal:Green" => 5,
-        "pal:LightBlue" => 6,
-        "pal:Blue" => 7,
-        "pal:Gray" => 15,
-        other => bail!("unsupported enum value colour {other}"),
+    let Some(index) = ibcmd_1c_vocab::palette::index_of(text.strip_prefix("pal:").unwrap_or(text))
+    else {
+        bail!("unsupported enum value colour {text}");
     };
-    Ok(brace_list![num(4), num(4), brace_list![num(index)], num(5)])
+    Ok(brace_list![
+        num(4),
+        num(4),
+        brace_list![num(i64::from(index))],
+        num(5)
+    ])
 }
 
 /// The seam to the simple-objects track (`types.rs`, `attribute.rs`): type
