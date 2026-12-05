@@ -1,7 +1,10 @@
 //! Source-input equivalence for measured Designer form defaults. Only the
 //! expected input is completed; a writer's missing or incorrect value fails.
 use crate::source_comparison::documents_equal;
-use crate::{AttributeKind, QName, XmlElement, XmlNode, XmlReader};
+use crate::{Attribute, AttributeKind, QName, XmlElement, XmlNode, XmlReader};
+
+mod adopted_form_commands;
+pub use adopted_form_commands::project_stale_base_form_commands;
 
 fn elements(e: &XmlElement) -> impl Iterator<Item = &XmlElement> {
     e.children().iter().filter_map(|n| {
@@ -172,8 +175,355 @@ pub fn form_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
 pub fn metadata_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     compare(expected, actual, false)
 }
+
+/// Compare a form after completing the measured anonymous table and label
+/// column services. The native exporter numbers them after existing items.
+/// An explicit service, a nonempty service, or any other source change must
+/// still match the original source exactly.
+pub fn implicit_form_control_services_input_equal(expected: &[u8], actual: &[u8]) -> bool {
+    fn max_item_id(node: &XmlElement) -> Option<u64> {
+        if matches!(
+            node.name().raw(),
+            "Attributes" | "Commands" | "Parameters" | "CommandInterface"
+        ) {
+            return Some(0);
+        }
+        if node.name().raw() == "BaseForm" || attr(node, "xml:space").is_some() {
+            return None;
+        }
+        let own = if attr(node, "name").is_some() {
+            match attr(node, "id") {
+                Some("-1") | None => 0,
+                Some(id) => id.parse::<u64>().ok().filter(|id| *id > 0)?,
+            }
+        } else {
+            0
+        };
+        elements(node).try_fold(own, |max, child| Some(max.max(max_item_id(child)?)))
+    }
+
+    fn service(kind: &str, name: &str, next_id: &mut u64, body: Vec<XmlNode>) -> Option<XmlNode> {
+        *next_id = next_id.checked_add(1)?;
+        identified_service(kind, name, *next_id, body)
+    }
+
+    fn identified_service(kind: &str, name: &str, id: u64, body: Vec<XmlNode>) -> Option<XmlNode> {
+        Some(XmlNode::Element(XmlElement::with_parts(
+            QName::new(kind).ok()?,
+            vec![
+                Attribute::ordinary(QName::new("name").ok()?, name),
+                Attribute::ordinary(QName::new("id").ok()?, id.to_string()),
+            ],
+            body,
+        )))
+    }
+
+    fn plain_element(kind: &str, children: Vec<XmlNode>) -> Option<XmlNode> {
+        Some(XmlNode::Element(XmlElement::with_parts(
+            QName::new(kind).ok()?,
+            Vec::new(),
+            children,
+        )))
+    }
+
+    fn implicit_table_services(
+        node: &XmlElement,
+        dynamic_lists: &std::collections::BTreeSet<&str>,
+        next_id: &mut u64,
+    ) -> Option<Vec<XmlNode>> {
+        use ibcmd_schema::form_source_defaults::IMPLICIT_TABLE_ADDITIONS;
+        if node.name().raw() != "Table"
+            || !scalar(node, "DataPath").is_some_and(|path| dynamic_lists.contains(path))
+            || !elements(node).any(|child| child.name().raw() == "ContextMenu")
+            || !elements(node).any(|child| child.name().raw() == "AutoCommandBar")
+            || elements(node).any(|child| {
+                child.name().raw() == "ExtendedTooltip"
+                    || IMPLICIT_TABLE_ADDITIONS
+                        .iter()
+                        .any(|(tag, _, _)| child.name().raw() == *tag)
+            })
+        {
+            return Some(Vec::new());
+        }
+        let table = attr(node, "name").filter(|name| !name.is_empty())?;
+        attr(node, "id")
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|id| *id > 0)?;
+        let mut services = vec![service(
+            "ExtendedTooltip",
+            &format!("{table}ExtendedTooltip"),
+            next_id,
+            Vec::new(),
+        )?];
+        for (tag, suffix, source_type) in IMPLICIT_TABLE_ADDITIONS {
+            let name = format!("{table}{suffix}");
+            *next_id = next_id.checked_add(1)?;
+            let addition_id = *next_id;
+            let source = plain_element(
+                "AdditionSource",
+                vec![
+                    plain_element("Item", vec![XmlNode::text(table)])?,
+                    plain_element("Type", vec![XmlNode::text(source_type)])?,
+                ],
+            )?;
+            let menu = service(
+                "ContextMenu",
+                &format!("{name}ContextMenu"),
+                next_id,
+                Vec::new(),
+            )?;
+            let tip = service(
+                "ExtendedTooltip",
+                &format!("{name}ExtendedTooltip"),
+                next_id,
+                Vec::new(),
+            )?;
+            services.push(identified_service(
+                tag,
+                &name,
+                addition_id,
+                vec![source, menu, tip],
+            )?);
+        }
+        Some(services)
+    }
+
+    fn complete_services(
+        node: &XmlElement,
+        parent: &str,
+        grandparent: &str,
+        dynamic_lists: &std::collections::BTreeSet<&str>,
+        next_id: &mut u64,
+    ) -> Option<XmlElement> {
+        if matches!(
+            node.name().raw(),
+            "Attributes" | "Commands" | "Parameters" | "CommandInterface"
+        ) {
+            return Some(node.clone());
+        }
+        // Table services are numbered before its own column services, even
+        // though the table's packed column slots precede some service slots.
+        let table_services = implicit_table_services(node, dynamic_lists, next_id)?;
+        let mut children = node
+            .children()
+            .iter()
+            .map(|child| {
+                if let XmlNode::Element(element) = child {
+                    complete_services(element, node.name().raw(), parent, dynamic_lists, next_id)
+                        .map(XmlNode::Element)
+                } else {
+                    Some(child.clone())
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let service_position = children.iter().position(|child| {
+            matches!(child, XmlNode::Element(element) if element.name().raw() == "ChildItems")
+        }).unwrap_or(children.len());
+        children.splice(service_position..service_position, table_services);
+        if parent == "ChildItems"
+            && ibcmd_schema::form_source_defaults::is_implicit_label_column(
+                grandparent,
+                node.name().raw(),
+            )
+            && !elements(node)
+                .any(|child| matches!(child.name().raw(), "ContextMenu" | "ExtendedTooltip"))
+        {
+            let name = attr(node, "name").filter(|name| !name.is_empty())?;
+            attr(node, "id")?;
+            for kind in ["ContextMenu", "ExtendedTooltip"] {
+                children.push(service(
+                    kind,
+                    &format!("{name}{kind}"),
+                    next_id,
+                    Vec::new(),
+                )?);
+            }
+        }
+        Some(node.with_children(children))
+    }
+
+    let (Ok(expected), Ok(actual)) = (
+        XmlReader::from_slice(expected),
+        XmlReader::from_slice(actual),
+    ) else {
+        return false;
+    };
+    let root = expected.root();
+    if root.name().raw() != "Form"
+        || namespace(root) != Some("http://v8.1c.ru/8.3/xcf/logform")
+        || attr(root, "version") != Some("2.20")
+    {
+        return false;
+    }
+    let Some(initial_id) = max_item_id(root) else {
+        return false;
+    };
+    let dynamic_lists = elements(root)
+        .filter(|node| node.name().raw() == "Attributes")
+        .flat_map(elements)
+        .filter(|attribute| {
+            attribute.name().raw() == "Attribute"
+                && elements(attribute).any(|node| {
+                    node.name().raw() == "Type"
+                        && scalar(node, "v8:Type") == Some("cfg:DynamicList")
+                })
+        })
+        .filter_map(|attribute| attr(attribute, "name"))
+        .collect();
+    let mut next_id = initial_id;
+    let Some(completed) = complete_services(root, "", "", &dynamic_lists, &mut next_id) else {
+        return false;
+    };
+    next_id > initial_id && documents_equal(&expected.with_root(completed), &actual)
+}
+/// EDT can omit the zero index of a picture placeholder. All other drawing
+/// fields and the actual picture references remain part of the comparison.
+pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
+    fn without_zero_picture_indexes(root: &XmlElement) -> Option<XmlElement> {
+        if root.name().raw() != "document"
+            || namespace(root) != Some("http://v8.1c.ru/8.2/data/spreadsheet")
+            || attr(root, "xml:space").is_some()
+        {
+            return None;
+        }
+        let children = root.children().iter().map(|child| {
+            if let XmlNode::Element(drawing) = child
+                && drawing.name().raw() == "drawing"
+                && drawing.attributes().is_empty()
+                && scalar(drawing, "drawingType") == Some("Picture")
+                && scalar(drawing, "pictureIndex") == Some("0")
+            {
+                return XmlNode::Element(drawing.with_children(drawing.children().iter()
+                    .filter(|node| !matches!(node, XmlNode::Element(index) if index.name().raw() == "pictureIndex"))
+                    .cloned()
+                    .collect()));
+            }
+            child.clone()
+        }).collect();
+        Some(root.with_children(children))
+    }
+
+    let (Ok(expected), Ok(actual)) = (
+        XmlReader::from_slice(expected),
+        XmlReader::from_slice(actual),
+    ) else {
+        return false;
+    };
+    let (Some(a), Some(b)) = (
+        without_zero_picture_indexes(expected.root()),
+        without_zero_picture_indexes(actual.root()),
+    ) else {
+        return false;
+    };
+    documents_equal(&expected.with_root(a), &actual.with_root(b))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn omitted_table_services_require_the_whole_empty_quartet_and_exact_source() {
+        let wrap = |services: &str, field_services: &str| {
+            format!(
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' xmlns:v8='http://v8.1c.ru/8.1/data/core' version='2.20'><ChildItems><Table name='Rows' id='1'><DataPath>Rows</DataPath><ContextMenu name='RowsMenu' id='2'/><AutoCommandBar name='RowsBar' id='3'/>{services}<ChildItems><LabelField name='Probe' id='4'>{field_services}</LabelField></ChildItems></Table></ChildItems><Attributes><Attribute name='Rows' id='1'><Type><v8:Type>cfg:DynamicList</v8:Type></Type></Attribute></Attributes></Form>"
+            )
+        };
+        let tooltip = "<ExtendedTooltip name='RowsExtendedTooltip' id='5'/>";
+        let services = concat!(
+            "<ExtendedTooltip name='RowsExtendedTooltip' id='5'/>",
+            "<SearchStringAddition name='RowsSearchString' id='6'><AdditionSource><Item>Rows</Item><Type>SearchStringRepresentation</Type></AdditionSource><ContextMenu name='RowsSearchStringContextMenu' id='7'/><ExtendedTooltip name='RowsSearchStringExtendedTooltip' id='8'/></SearchStringAddition>",
+            "<ViewStatusAddition name='RowsViewStatus' id='9'><AdditionSource><Item>Rows</Item><Type>ViewStatusRepresentation</Type></AdditionSource><ContextMenu name='RowsViewStatusContextMenu' id='10'/><ExtendedTooltip name='RowsViewStatusExtendedTooltip' id='11'/></ViewStatusAddition>",
+            "<SearchControlAddition name='RowsSearchControl' id='12'><AdditionSource><Item>Rows</Item><Type>SearchControl</Type></AdditionSource><ContextMenu name='RowsSearchControlContextMenu' id='13'/><ExtendedTooltip name='RowsSearchControlExtendedTooltip' id='14'/></SearchControlAddition>",
+        );
+        let field_services = "<ContextMenu name='ProbeContextMenu' id='15'/><ExtendedTooltip name='ProbeExtendedTooltip' id='16'/>";
+        let source = wrap("", "");
+        let actual = wrap(services, field_services);
+        let eq = super::implicit_form_control_services_input_equal;
+        assert!(eq(source.as_bytes(), actual.as_bytes()));
+        assert!(!eq(wrap(tooltip, "").as_bytes(), actual.as_bytes()));
+        assert!(!eq(
+            source.as_bytes(),
+            wrap(tooltip, field_services).as_bytes()
+        ));
+        for changed in [
+            actual.replace("<Item>Rows</Item>", "<Item>OtherRows</Item>"),
+            actual.replace(
+                "<Type>ViewStatusRepresentation</Type>",
+                "<Type>SearchControl</Type>",
+            ),
+            actual.replace(
+                "id='5'/>",
+                "id='5'><Title>Authored</Title></ExtendedTooltip>",
+            ),
+            actual.replace("id='11'/>", "id='30'/>"),
+        ] {
+            assert!(!eq(source.as_bytes(), changed.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn anonymous_label_column_services_are_the_only_accepted_completion() {
+        let wrap = |table: &str, services: &str| {
+            format!(
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' version='2.20'><ChildItems><{table} id='1' name='List'><ChildItems><LabelField id='2' name='Probe'>{services}</LabelField></ChildItems></{table}></ChildItems></Form>"
+            )
+        };
+        let controls = "<ContextMenu name='ProbeContextMenu' id='3'/><ExtendedTooltip name='ProbeExtendedTooltip' id='4'/>";
+        let source = wrap("Table", "");
+        let actual = wrap("Table", controls);
+        let eq = super::implicit_form_control_services_input_equal;
+        assert!(eq(source.as_bytes(), actual.as_bytes()));
+        assert!(!eq(
+            wrap("UsualGroup", "").as_bytes(),
+            wrap("UsualGroup", controls).as_bytes()
+        ));
+        assert!(!eq(
+            wrap("Table", "<ContextMenu name='ProbeContextMenu' id='3'/>").as_bytes(),
+            actual.as_bytes()
+        ));
+        for changed in [
+            actual.replace("id='4'", "id='5'"),
+            actual.replace("ProbeContextMenu", "OtherMenu"),
+            actual.replace(
+                "id='3'/>",
+                "id='3'><Autofill>false</Autofill></ContextMenu>",
+            ),
+            actual.replace(
+                "id='4'/>",
+                "id='4'><Title>Authored</Title></ExtendedTooltip>",
+            ),
+        ] {
+            assert!(!eq(source.as_bytes(), changed.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn spreadsheet_omits_only_the_zero_default_for_picture_placeholders() {
+        let xml = |kind, indexes: &str| {
+            format!(
+                "<document xmlns='http://v8.1c.ru/8.2/data/spreadsheet'><drawing><drawingType>{kind}</drawingType><id>1</id>{indexes}</drawing></document>"
+            )
+        };
+        let empty = xml("Picture", "");
+        let equivalent = super::spreadsheet_source_input_equal;
+        assert!(equivalent(
+            empty.as_bytes(),
+            xml("Picture", "<pictureIndex>0</pictureIndex>").as_bytes()
+        ));
+        for indexes in [
+            "<pictureIndex>1</pictureIndex>",
+            "<pictureIndex/>",
+            "<pictureIndex>0</pictureIndex><pictureIndex>0</pictureIndex>",
+        ] {
+            assert!(!equivalent(
+                empty.as_bytes(),
+                xml("Picture", indexes).as_bytes()
+            ));
+        }
+        assert!(!equivalent(
+            xml("Chart", "").as_bytes(),
+            xml("Chart", "<pictureIndex>0</pictureIndex>").as_bytes()
+        ));
+    }
     use super::*;
     #[test]
     fn known_source_omissions_require_the_exact_rendered_values() {

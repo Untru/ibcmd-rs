@@ -50,6 +50,8 @@ mod tests {
           <object><name>Catalog.A.StandardAttribute.Code</name>
             <right><name>View</name><value>true</value></right>
             <right><name>Edit</name><value>true</value></right></object>
+          <object><name>Catalog.A.StandardAttribute.Description</name>
+            <right><name>Edit</name><value>false</value></right></object>
           <object><name>Catalog.A.Attribute.B</name>
             <right><name>View</name><value>false</value></right></object></Rights>"#;
         let source = SourceTreeRoleRightsSource::new(temp.as_path());
@@ -66,11 +68,54 @@ mod tests {
         let packed = pack_role_rights_blob_base_free(xml, &context).unwrap();
         let text = String::from_utf8(inflate_raw(&packed.blob).unwrap()).unwrap();
         assert!(text.contains(",3}"), "{text}");
+        let edit_right = ibcmd_1c_vocab::role_right_uuid("Edit").unwrap();
+        assert!(text.contains(&format!(",{edit_right},-1")), "{text}");
         assert!(
             text.contains("{1,bbbbbbbb-0000-4000-8000-000000000002,0,1}"),
             "{text}"
         );
+        let written = write_role_rights(xml, &source).unwrap();
+        let out = crate::mssql_dump::role_rights_xml_from_blob(
+            &packed.blob,
+            &written.object_refs,
+            &written.field_refs,
+        )
+        .unwrap();
+        assert!(!out.contains("Catalog.A.StandardAttribute.Description"));
+        assert!(out.contains("Catalog.A.Attribute.B"));
+        let edited = String::from_utf8_lossy(xml).replace(
+            "<name>Edit</name><value>false</value>",
+            "<name>Edit</name><value>true</value>",
+        );
+        assert!(!source_input_matches(edited.as_bytes(), out.as_bytes(), &source).unwrap());
         assert!(temp.starts_with(std::env::temp_dir()));
+    }
+
+    #[test]
+    fn role_readback_refuses_foreign_markup_and_preserves_owned_object_boundaries() {
+        let native = r#"<Rights xmlns="http://v8.1c.ru/8.2/roles"><object><name>Catalog.A</name><right><name>Read</name><value>true</value><restrictionByCondition><condition>x</condition></restrictionByCondition></right></object></Rights>"#;
+        for source in [
+            native.replace("http://v8.1c.ru/8.2/roles", "urn:foreign"),
+            native.replace(
+                "<condition>x</condition>",
+                r#"<other:condition xmlns:other="urn:foreign">x</other:condition>"#,
+            ),
+            native.replace("<condition>", r#"<condition extension="unknown">"#),
+            format!("<?unhandled data?>{native}"),
+            format!("{native}unclaimed"),
+            format!("{native}<![CDATA[unclaimed]]>"),
+            format!("{native}&amp;"),
+        ] {
+            assert!(source_input_matches(source.as_bytes(), native.as_bytes(), &Fixed).is_err());
+        }
+        let empty_owned = native.replace(
+            "</Rights>",
+            "<object><name>Catalog.B</name></object></Rights>",
+        );
+        assert!(
+            !source_input_matches(empty_owned.as_bytes(), native.as_bytes(), &Fixed)
+                .unwrap_or(false)
+        );
     }
 
     #[test]

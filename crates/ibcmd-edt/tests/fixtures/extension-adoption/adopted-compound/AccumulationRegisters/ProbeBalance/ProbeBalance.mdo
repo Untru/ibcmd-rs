@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:AccumulationRegister xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="d1000000-0000-4000-8000-000000000064" extendedConfigurationObject="b1000000-0000-4000-8000-000000000064">
+  <producedTypes>
+    <selectionType typeId="a1000000-0000-4000-8000-000000000c80" valueTypeId="a1000000-0000-4000-8000-000000000c81"/>
+    <listType typeId="a1000000-0000-4000-8000-000000000c82" valueTypeId="a1000000-0000-4000-8000-000000000c83"/>
+    <managerType typeId="a1000000-0000-4000-8000-000000000c84" valueTypeId="a1000000-0000-4000-8000-000000000c85"/>
+    <recordSetType typeId="a1000000-0000-4000-8000-000000000c86" valueTypeId="a1000000-0000-4000-8000-000000000c87"/>
+    <recordKeyType typeId="a1000000-0000-4000-8000-000000000c88" valueTypeId="a1000000-0000-4000-8000-000000000c89"/>
+    <recordType typeId="a1000000-0000-4000-8000-000000000c8a" valueTypeId="a1000000-0000-4000-8000-000000000c8b"/>
+  </producedTypes>
+  <name>ProbeBalance</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:AccumulationRegisterExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <registerType>Checked</registerType>
+      <recordSetModule>Extended</recordSetModule>
+    </extension>
+  <dimensions uuid="d1000000-0000-4000-8000-000000000065" extendedConfigurationObject="b1000000-0000-4000-8000-000000000065">
+    <name>Slot</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <typeExtension><types><state>Checked</state><type>String</type></types><stringQualifiers><length>20</length></stringQualifiers></typeExtension>
+    </extension>
+  </dimensions>
+  <resources uuid="d1000000-0000-4000-8000-000000000066" extendedConfigurationObject="b1000000-0000-4000-8000-000000000066">
+    <name>Amount</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <typeExtension><types><state>Checked</state><type>Number</type></types><numberQualifiers><precision>10</precision><scale>2</scale></numberQualifiers></typeExtension>
+    </extension>
+  </resources>
+  <attributes uuid="d1000000-0000-4000-8000-000000000067" extendedConfigurationObject="b1000000-0000-4000-8000-000000000067">
+    <name>Enabled</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <typeExtension><types><state>Checked</state><type>Boolean</type></types></typeExtension>
+    </extension>
+  </attributes>
+  <attributes uuid="d1000000-0000-4000-8000-000000000068" extendedConfigurationObject="b1000000-0000-4000-8000-000000000068">
+    <name>Unlimited</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+      <extendedConfigurationObject>Checked</extendedConfigurationObject>
+      <typeExtension><types><state>Checked</state><type>String</type></types><stringQualifiers/></typeExtension>
+    </extension>
+  </attributes>
+</mdclass:AccumulationRegister>

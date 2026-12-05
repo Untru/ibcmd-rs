@@ -1,0 +1,28 @@
+<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.20">
+	<AutoCommandBar name="FormCommandBar" id="-1"/>
+	<ChildItems>
+		<Button name="SplitButton" id="43">
+			<Type>UsualButton</Type>
+			<ExtendedTooltip name="SplitButtonTip" id="45"/>
+		</Button>
+		<Button name="ImportButton" id="48">
+			<Type>UsualButton</Type>
+			<ExtendedTooltip name="ImportButtonTip" id="49"/>
+		</Button>
+	</ChildItems>
+	<BaseForm>
+		<AutoCommandBar name="FormCommandBar" id="-1"/>
+		<ChildItems>
+			<Button name="SplitButton" id="43">
+				<Type>UsualButton</Type>
+				<CommandName>Form.Command.PreviousSplit</CommandName>
+				<ExtendedTooltip name="SplitButtonTip" id="45"/>
+			</Button>
+			<Button name="ImportButton" id="48">
+				<Type>UsualButton</Type>
+				<CommandName>Form.Command.PreviousImport</CommandName>
+				<ExtendedTooltip name="ImportButtonTip" id="49"/>
+			</Button>
+		</ChildItems>
+	</BaseForm>
+</Form>

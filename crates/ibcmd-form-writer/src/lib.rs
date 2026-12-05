@@ -1318,6 +1318,7 @@ const fn native_flag(value: Option<bool>) -> Option<bool> {
 struct NativeDataPaths<'a> {
     form: DataPathForm,
     source: Option<&'a dyn MetadataSource>,
+    implicit_label_columns: BTreeSet<(&'a str, &'a str)>,
 }
 
 impl NativeDataPaths<'_> {
@@ -2269,6 +2270,12 @@ fn format_native_child_item(
             })?,
             None => "{0}".to_string(),
         };
+        let implicit_services = (context_menu.is_none()
+            && extended_tooltip.is_none()
+            && data_paths
+                .implicit_label_columns
+                .contains(&(item.id.as_str(), item.name.as_str())))
+        .then(|| native::format_implicit_label_column_services(&item.name));
         let menu = match context_menu {
             Some(menu) => native_context_menu(
                 menu,
@@ -2279,9 +2286,13 @@ fn format_native_child_item(
                 source,
                 items_root,
             )?,
-            None => return Err(anyhow!("a field with no context menu is not measured")),
+            None => implicit_services
+                .as_ref()
+                .map(|(menu, _)| menu.clone())
+                .context("a field with no context menu is not measured")?,
         };
         let tooltip = extended_tooltip
+            .or_else(|| implicit_services.map(|(_, tooltip)| tooltip))
             .ok_or_else(|| anyhow!("a field with no extended tooltip is not measured"))?;
         let events =
             native_item_events_where(item, main_attribute_class, |name| name == "OnChange")?;
@@ -2795,9 +2806,23 @@ fn format_native_table_record(
 
     let title = format_form_title_value(&item.title);
     let tooltip_title = format_form_title_value(&item.tooltip);
-    let extended_tooltip =
-        native_item_extended_tooltip(item, main_attribute_class, source, items_root)?
-            .ok_or_else(|| anyhow!("a table with no extended tooltip is not measured"))?;
+    let own_tooltip = native_item_extended_tooltip(item, main_attribute_class, source, items_root)?;
+    let implicit_services = if own_tooltip.is_none()
+        && !nested_in_gantt_chart
+        && item.id.parse::<u64>().is_ok_and(|id| id > 0)
+        && item.data_path.is_some()
+        && additions.iter().all(Option::is_none)
+        && items
+            .get(&item.name)
+            .is_some_and(|target| target.dynamic_list)
+    {
+        native_implicit_dynamic_table_services(&item.name, &item.id)
+    } else {
+        None
+    };
+    let extended_tooltip = own_tooltip
+        .or_else(|| implicit_services.as_ref().map(|(tip, _)| tip.clone()))
+        .ok_or_else(|| anyhow!("a table with no extended tooltip is not measured"))?;
     let table_rows_picture = native_extra_picture(item, "RowsPicture", source, items_root)?;
     let table_appearance = [
         native_scalar_color(item, "BackColor", source)?,
@@ -2919,25 +2944,28 @@ fn format_native_table_record(
     })
     .ok_or_else(|| anyhow!("<Table> names a spelling the head writer cannot place"))?;
 
-    let mut addition_records = Vec::new();
-    for (kind, child) in additions.iter().enumerate() {
-        let Some(child) = child else {
-            return Err(anyhow!(
-                "a table without all three additions is not measured"
-            ));
-        };
-        addition_records.push(native_table_addition(
-            child,
-            kind as u8,
-            data_paths,
-            command_ids,
-            items,
-            main_attribute_class,
-            source,
-            items_root,
-            Some(item.id.as_str()),
-        )?);
-    }
+    let addition_records = if let Some((_, implicit_additions)) = implicit_services {
+        implicit_additions
+    } else {
+        additions
+            .iter()
+            .enumerate()
+            .map(|(kind, child)| {
+                let child = child.context("a table without all three additions is not measured")?;
+                native_table_addition(
+                    child,
+                    kind as u8,
+                    data_paths,
+                    command_ids,
+                    items,
+                    main_attribute_class,
+                    source,
+                    items_root,
+                    Some(item.id.as_str()),
+                )
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
 
     let tail = native::format_table_tail(&native::NativeTableTail {
         additions: [
@@ -3077,6 +3105,7 @@ fn format_native_table_record(
 /// of the corpus does and what the export reads back either way.
 fn native_root_property_bag(
     properties: &FormXmlBodyProperties,
+    report_attributes: &[FormXmlAttribute],
     items: &BTreeMap<String, NativeItemTarget>,
     main_attribute_class: &str,
 ) -> Result<Vec<(&'static str, String)>> {
@@ -3182,8 +3211,7 @@ fn native_root_property_bag(
             let attribute_ref = |name: &str| -> Result<String> {
                 // A bare number is the id of an attribute the form no longer
                 // has, as the exporter writes it.
-                let attribute_id = match properties
-                    .attributes
+                let attribute_id = match report_attributes
                     .iter()
                     .find(|attribute| attribute.name == name)
                 {
@@ -3308,6 +3336,47 @@ fn native_root_property_bag(
         }
     }
     Ok(bag)
+}
+
+fn native_implicit_dynamic_table_services(
+    table: &str,
+    table_id: &str,
+) -> Option<(String, Vec<String>)> {
+    use ibcmd_form_native as native;
+
+    let tooltip = native::format_implicit_extended_tooltip(table);
+    let payloads = [
+        native::format_search_string_addition_payload("0", None, true, "0"),
+        native::format_view_status_addition_payload(None, true, None)?,
+        native::format_search_control_addition_payload(true),
+    ];
+    let additions = ibcmd_schema::form_source_defaults::IMPLICIT_TABLE_ADDITIONS
+        .iter()
+        .zip(&payloads)
+        .enumerate()
+        .map(|(kind, ((_, suffix, _), payload))| {
+            let name = format!("{table}{suffix}");
+            let (menu, tip) = native::format_implicit_label_column_services(&name);
+            native::format_implicit_table_addition(&native::NativeTableAddition {
+                id: "0",
+                kind: kind as u8,
+                name: &name,
+                title: "{1,0}",
+                tooltip_title: "{1,0}",
+                visible: true,
+                enabled: true,
+                tooltip_representation: None,
+                payload,
+                context_menu: &menu,
+                extended_tooltip: &tip,
+                source_item: table_id,
+                children: "0",
+                group_horizontal_align: None,
+                display_importance: None,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((tooltip, additions))
 }
 
 /// One of the three `{5,…}` additions a table carries in its tail.
@@ -6462,6 +6531,24 @@ fn format_native_form_body(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    format_native_form_body_with_bindings(
+        form_text,
+        properties,
+        properties,
+        module_text,
+        source,
+        items_root,
+    )
+}
+
+fn format_native_form_body_with_bindings(
+    form_text: Option<&str>,
+    properties: &FormXmlBodyProperties,
+    bindings: &FormXmlBodyProperties,
+    module_text: &str,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+) -> Result<String> {
     let blockers = native_form_body_blockers(properties);
     if !blockers.is_empty() {
         return Err(anyhow!("{}", blockers.join("; ")));
@@ -6539,26 +6626,45 @@ fn format_native_form_body(
     // the item and table sites already pass. With a literal empty class here the
     // lookup fell through to the class-open rows, which hold neither name, and
     // every form naming one was refused.
-    let events = ibcmd_form_native::format_native_events(
-        "Form",
-        &form_main_attribute_class(properties),
-        &events,
-    )
-    .ok_or_else(|| anyhow!("the form names an event the writer cannot place"))?;
+    let declared_class = form_main_attribute_class(bindings);
+    let events = ibcmd_form_native::format_native_events("Form", &declared_class, &events)
+        .ok_or_else(|| anyhow!("the form names an event the writer cannot place"))?;
 
-    let declared_class = form_main_attribute_class(properties);
     let command_class = effective_form_attribute_class(properties, &declared_class);
     let command_set = format_form_command_set(
         &properties.command_set_excluded_commands,
         command_class,
-        form_main_table_kind(properties).as_deref(),
+        form_main_table_kind(bindings).as_deref(),
     )?;
     let dynamic_lists = native_dynamic_list_field_maps(properties)?;
-    let data_paths = NativeDataPaths {
-        form: native_data_path_form(properties, &dynamic_lists),
-        source,
+    let inherited_dynamic_lists;
+    let binding_lists = if std::ptr::eq(properties, bindings) {
+        &dynamic_lists
+    } else {
+        inherited_dynamic_lists = native_dynamic_list_field_maps(bindings)?;
+        &inherited_dynamic_lists
     };
-    let command_ids = properties
+    let data_paths = NativeDataPaths {
+        form: native_data_path_form(bindings, binding_lists),
+        source,
+        implicit_label_columns: properties
+            .child_items
+            .iter()
+            .flat_map(|container| {
+                container
+                    .child_items
+                    .iter()
+                    .filter(|item| {
+                        ibcmd_schema::form_source_defaults::is_implicit_label_column(
+                            &container.tag,
+                            &item.tag,
+                        )
+                    })
+                    .map(|item| (item.id.as_str(), item.name.as_str()))
+            })
+            .collect(),
+    };
+    let command_ids = bindings
         .commands
         .iter()
         .map(|command| (command.name.clone(), command.id.clone()))
@@ -6567,11 +6673,11 @@ fn format_native_form_body(
     // target, and the class of the form's main attribute, which tells two
     // uuids of the same command name apart.
     let mut items = BTreeMap::new();
-    let mut stack = properties
+    let mut stack = bindings
         .child_items
         .iter()
         .chain(
-            properties
+            bindings
                 .auto_command_bar
                 .iter()
                 .flat_map(|bar| bar.child_items.iter()),
@@ -6582,10 +6688,11 @@ fn format_native_form_body(
         // `<list>.SettingsComposer.Settings.Filter` is a plain table (its
         // `Delete` stores the plain `8d772f97-…`), and so is a column.
         let list = item.data_path.as_deref().map(str::trim).and_then(|path| {
-            properties.attributes.iter().find(|attribute| {
+            bindings.attributes.iter().find(|attribute| {
                 attribute.name == path
                     && attribute.types.len() == 1
-                    && attribute.types[0].trim() == "cfg:DynamicList"
+                    && attribute.types[0].trim()
+                        == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE
             })
         });
         let main_table_kind = list
@@ -6604,15 +6711,16 @@ fn format_native_form_body(
         );
         stack.extend(item.child_items.iter());
     }
-    let main_attribute_class = form_main_attribute_class(properties);
+    let main_attribute_class = declared_class;
     // The form's own standard commands ask for its list's main table too.
     items.insert(
         String::new(),
         NativeItemTarget {
             tag: "Form".to_string(),
             id: "0".to_string(),
-            dynamic_list: main_attribute_class == "cfg:DynamicList",
-            main_table_kind: form_main_table_kind(properties),
+            dynamic_list: main_attribute_class
+                == ibcmd_form_schema::DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE,
+            main_table_kind: form_main_table_kind(bindings),
             data_path: None,
         },
     );
@@ -6729,7 +6837,12 @@ fn format_native_form_body(
         .map(|(uuid, record)| (*uuid, record.clone()))
         .collect::<Vec<_>>();
 
-    let root_bag = native_root_property_bag(properties, &items, &main_attribute_class)?;
+    let root_bag = native_root_property_bag(
+        properties,
+        &bindings.attributes,
+        &items,
+        &main_attribute_class,
+    )?;
     let root = ibcmd_form_native::format_root_layout(&ibcmd_form_native::NativeRootLayout {
         head: &root_head,
         properties: &root_bag
@@ -7084,6 +7197,16 @@ pub fn compile_native_form_body_8_3(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
+    compile_native_form_body_8_3_with_bindings(form_xml, module_text, source, items_root, None)
+}
+
+fn compile_native_form_body_8_3_with_bindings(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    inherited_form: Option<&FormXmlBodyProperties>,
+) -> Result<String> {
     validate_form_xml_document(form_xml)?;
     let properties = parse_form_xml_body_properties(form_xml)?;
     let module = match module_text {
@@ -7093,13 +7216,179 @@ pub fn compile_native_form_body_8_3(
             .to_string(),
         None => String::new(),
     };
-    format_native_form_body(
+    let Some(inherited) = inherited_form else {
+        return format_native_form_body(
+            std::str::from_utf8(form_xml).ok(),
+            &properties,
+            &module,
+            source,
+            items_root,
+        );
+    };
+    let bindings = inherited_form_bindings(&properties, inherited);
+    format_native_form_body_with_bindings(
         std::str::from_utf8(form_xml).ok(),
         &properties,
+        &bindings,
         &module,
         source,
         items_root,
     )
+}
+
+/// Add inherited declarations only to the lookup model. The writer emits the
+/// original local declarations, even when an item's reference resolves here.
+fn inherited_form_bindings(
+    own: &FormXmlBodyProperties,
+    inherited: &FormXmlBodyProperties,
+) -> FormXmlBodyProperties {
+    let mut bindings = own.clone();
+    bindings.attributes.extend(
+        inherited
+            .attributes
+            .iter()
+            .filter(|base| {
+                !own.attributes.iter().any(|local| {
+                    local.id == base.id
+                        || local.name == base.name
+                        || (local.main_attribute == Some(true) && base.main_attribute == Some(true))
+                })
+            })
+            .cloned(),
+    );
+    bindings.commands.extend(
+        inherited
+            .commands
+            .iter()
+            .filter(|base| {
+                !own.commands
+                    .iter()
+                    .any(|local| local.id == base.id || local.name == base.name)
+            })
+            .cloned(),
+    );
+    let mut base_items = inherited
+        .child_items
+        .iter()
+        .chain(
+            inherited
+                .auto_command_bar
+                .iter()
+                .flat_map(|bar| bar.child_items.iter()),
+        )
+        .collect::<Vec<_>>();
+    let mut base_paths = BTreeMap::new();
+    while let Some(item) = base_items.pop() {
+        if let Some(path) = &item.data_path {
+            base_paths.insert((&item.id, &item.name, &item.tag), path);
+        }
+        base_items.extend(item.child_items.iter());
+    }
+    let mut local_items = bindings
+        .child_items
+        .iter_mut()
+        .chain(
+            bindings
+                .auto_command_bar
+                .iter_mut()
+                .flat_map(|bar| bar.child_items.iter_mut()),
+        )
+        .collect::<Vec<_>>();
+    while let Some(item) = local_items.pop() {
+        if item.data_path.is_none()
+            && let Some(path) = base_paths.get(&(&item.id, &item.name, &item.tag))
+        {
+            item.data_path = Some((*path).clone());
+        }
+        local_items.extend(item.child_items.iter_mut());
+    }
+    bindings
+}
+
+/// The symbol tables needed to name stored references to inherited form
+/// declarations. Only identity, type and list-layout facts are carried here.
+pub fn inherited_form_binding_records(
+    form_xml: &[u8],
+    source: &dyn MetadataSource,
+) -> Result<ibcmd_form_body::form_body::InheritedFormBindingRecords> {
+    validate_form_xml_document(form_xml)?;
+    let properties = parse_form_xml_body_properties(form_xml)?;
+    let form_text = std::str::from_utf8(form_xml)?;
+    let lists = native_dynamic_list_field_maps(&properties).unwrap_or_default();
+    let declarations = properties
+        .attributes
+        .iter()
+        .filter_map(|attribute| {
+            inherited_attribute_record(attribute, &lists, form_text, source).ok()
+        })
+        .collect::<Vec<_>>();
+    let mut attributes = format!("{{4,{}", declarations.len());
+    for declaration in declarations {
+        attributes.push(',');
+        attributes.push_str(&declaration);
+    }
+    attributes.push_str(",0,0,");
+    attributes.push_str(NATIVE_EMPTY_SETTINGS);
+    attributes.push('}');
+    Ok(ibcmd_form_body::form_body::InheritedFormBindingRecords {
+        attributes,
+        commands: properties
+            .commands
+            .into_iter()
+            .map(|command| (command.id, command.name))
+            .collect(),
+    })
+}
+
+fn inherited_attribute_record(
+    attribute: &FormXmlAttribute,
+    lists: &BTreeMap<String, (crate::dynamic_list::FieldMap, Vec<String>)>,
+    form_text: &str,
+    source: &dyn MetadataSource,
+) -> Result<String> {
+    let pattern = format_form_attribute_type_pattern(attribute, Some(source))?;
+    let columns = attribute
+        .columns
+        .iter()
+        .map(|column| {
+            let pattern =
+                format_form_type_spec_pattern("inherited form column", &column.spec, Some(source))?;
+            Ok(ibcmd_form_native::format_form_attribute_column(
+                &ibcmd_form_native::NativeFormAttributeColumn {
+                    id: &column.id,
+                    name: &column.name,
+                    title: "{0}",
+                    type_pattern: &pattern,
+                    functional_options: "{0,0}",
+                    fill_check: false,
+                    restrictions: ["{0,{0,{\"B\",1},0}}"; 2],
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let settings = lists
+        .get(&attribute.name)
+        .map(|(map, required)| {
+            native_dynamic_list_bag(form_text, &attribute.name, map, required, Some(source))
+        })
+        .transpose()?;
+    Ok(ibcmd_form_native::format_form_attribute(
+        &ibcmd_form_native::NativeFormAttribute {
+            id: &attribute.id,
+            name: &attribute.name,
+            title: "{0}",
+            type_pattern: &pattern,
+            use_always: "{0,0}",
+            save: "{0,0}",
+            view: "{0,{0,{\"B\",1},0}}",
+            edit: "{0,{0,{\"B\",1},0}}",
+            main_attribute: attribute.main_attribute.unwrap_or(false),
+            saved_data: false,
+            fill_check: false,
+            columns: &columns,
+            trailing: [settings.as_deref().unwrap_or("{0,0}"), "{0,0}"],
+        },
+    ))
 }
 
 /// [`pack_form_body_blob_from_form_xml_base_free`], the source read through
@@ -24216,12 +24505,11 @@ pub fn compile_native_form_body_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
-    // BaseForm is a separate inherited document, never ordinary root items.
-    // Keep the usual no-BaseForm path unchanged and decide with the XML parser
-    // after this cheap token prefilter (comments cannot activate the adapter).
-    if form_xml
-        .windows(b"BaseForm".len())
-        .any(|w| w == b"BaseForm")
+    // An adopted form can carry a separate base document, interceptor codes,
+    // or both. The adapter checks the XML after this cheap token prefilter.
+    if [b"BaseForm".as_slice(), b"callType".as_slice()]
+        .into_iter()
+        .any(|token| form_xml.windows(token.len()).any(|window| window == token))
         && let Some(body) = crate::adopted_form::compile_adopted_form_body_base_free(
             form_xml,
             module_text,
@@ -24231,7 +24519,15 @@ pub fn compile_native_form_body_through(
     {
         return Ok(body);
     }
+    compile_native_form_body_ordinary(form_xml, module_text, source, items_root)
+}
 
+fn compile_native_form_body_ordinary(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+) -> Result<String> {
     // A 2.21 Form.xml is a platform 8.5 form: it is compiled through its
     // 8.3.27 reading and stored in the 8.5 layout -- or in the 8.3.27 one,
     // for a configuration kept in an 8.3 compatibility mode.
@@ -24265,8 +24561,40 @@ pub fn pack_native_form_body_blob_through(
     items_root: Option<&Path>,
 ) -> Result<PackedRawDeflatedBlob> {
     let body = compile_native_form_body_through(form_xml, module_text, source, items_root)?;
+    pack_native_compiled_form_body(&body)
+}
+
+/// Compile an adopted form using the declarations of its matching main form.
+/// Source 2.21 continues to use its native writer until that layout supports
+/// separate declaration tables.
+pub fn pack_native_adopted_form_with_bindings(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+    inherited_xml: &[u8],
+) -> Result<PackedRawDeflatedBlob> {
+    if crate::form::load_8_5_1::is_xml_2_21_form(form_xml) {
+        return pack_native_form_body_blob_through(form_xml, module_text, source, items_root);
+    }
+    validate_form_xml_document(inherited_xml)?;
+    let inherited = parse_form_xml_body_properties(inherited_xml)?;
+    let projected =
+        ibcmd_xml::source_defaults::project_stale_base_form_commands(form_xml, inherited_xml);
+    let body = crate::adopted_form::compile_adopted_form_body_with_inherited(
+        projected.as_deref().unwrap_or(form_xml),
+        module_text,
+        source,
+        items_root,
+        Some(&inherited),
+    )?
+    .context("an adopted form with inherited declarations was not compiled")?;
+    pack_native_compiled_form_body(&body)
+}
+
+fn pack_native_compiled_form_body(body: &str) -> Result<PackedRawDeflatedBlob> {
     // What the exporter cannot read back would load as a form nobody can open.
-    parse_form_body_plain(&body).context("the native Form body does not parse back")?;
+    parse_form_body_plain(body).context("the native Form body does not parse back")?;
     let plain = format!("\u{feff}{body}");
     let blob = deflate_raw(plain.as_bytes())?;
     let output_sha256 = hex_sha256(&blob);
@@ -24327,6 +24655,25 @@ pub fn form_body_base_free_blockers_with_resolver(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dynamic_table_implicit_services_use_anonymous_ids_and_the_existing_table() {
+        let (tooltip, additions) =
+            super::native_implicit_dynamic_table_services("Rows", "42").unwrap();
+        assert!(tooltip.starts_with("{12,{0},"));
+        assert!(tooltip.contains("\"RowsExtendedTooltip\""));
+        assert_eq!(additions.len(), 3);
+        for (kind, (record, (_, suffix, _))) in additions
+            .iter()
+            .zip(ibcmd_schema::form_source_defaults::IMPLICIT_TABLE_ADDITIONS)
+            .enumerate()
+        {
+            assert!(record.starts_with(&format!("{{5,{{0}},0,0,0,{kind},\"Rows{suffix}\",")));
+            assert!(record.contains("{22,{0},"));
+            assert!(record.contains("{12,{0},"));
+            assert!(record.contains(&format!("{{42,{kind}}}")));
+        }
+    }
+
     #[test]
     fn patches_retained_primary_action_when_leaving_change_and_validate() -> anyhow::Result<()> {
         let command = |action: &str| -> anyhow::Result<super::FormXmlCommand> {
@@ -24484,11 +24831,55 @@ mod tests {
              <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult></Form>"
         );
         let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
-        let bag = super::native_root_property_bag(&properties, &Default::default(), "")?;
+        let bag = super::native_root_property_bag(
+            &properties,
+            &properties.attributes,
+            &Default::default(),
+            "",
+        )?;
         let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
         for expected in ["7", "21", "27", "29"] {
             assert!(keys.contains(&expected));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn adopted_report_header_resolves_inherited_attribute_ids() -> anyhow::Result<()> {
+        let sparse = format!(
+            "{FORM_XML_HEAD}<ReportResult>ResultSheet</ReportResult><DetailsData>Details</DetailsData>\
+             <VariantAppearance>Appearance</VariantAppearance><Attributes/></Form>"
+        );
+        let base = format!(
+            r#"{FORM_XML_HEAD}<Attributes>
+    <Attribute name="ResultSheet" id="13"/>
+    <Attribute name="Details" id="19"/>
+    <Attribute name="Appearance" id="27"/>
+</Attributes></Form>"#
+        );
+        let properties = super::parse_form_xml_body_properties(sparse.as_bytes())?;
+        let inherited = super::parse_form_xml_body_properties(base.as_bytes())?;
+        let bindings = super::inherited_form_bindings(&properties, &inherited);
+        let bag = super::native_root_property_bag(
+            &properties,
+            &bindings.attributes,
+            &Default::default(),
+            "cfg:ReportObject",
+        )?;
+        for (key, id) in [("5", "13"), ("6", "19"), ("20", "27")] {
+            let uuid = super::FORM_REPORT_ATTRIBUTE_REF_UUID;
+            let expected = format!(r##"{{"#",{uuid},{{1,{{{id}}},""}}}}"##);
+            assert!(bag.contains(&(key, expected)));
+        }
+        assert!(properties.attributes.is_empty());
+        let refusal = super::native_root_property_bag(
+            &properties,
+            &properties.attributes,
+            &Default::default(),
+            "cfg:ReportObject",
+        )
+        .unwrap_err();
+        assert!(refusal.to_string().contains("ResultSheet"));
         Ok(())
     }
 

@@ -22,6 +22,13 @@ pub mod embedded_spreadsheet;
 /// *malformed*.
 pub const FORM_ABSENT_MEMBER: &str = "\u{1}absent";
 
+/// Managed-form XML event element and its extension interceptor attribute.
+pub const FORM_EVENT_ELEMENT: &str = "Event";
+pub const FORM_EVENT_CALL_TYPE_ATTRIBUTE: &str = "callType";
+
+/// The managed-form attribute type that gives a table dynamic-list commands.
+pub const DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE: &str = "cfg:DynamicList";
+
 mod root_v85_trailer;
 pub use root_v85_trailer::{FormRootV85TrailerMember, FormRootV85TrailerSchema};
 

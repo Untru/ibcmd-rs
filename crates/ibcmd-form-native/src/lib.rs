@@ -1573,12 +1573,23 @@ fn native_font_flag(value: &str) -> Option<bool> {
 /// `Catalogs/Запросы/Forms/ФормаАнализа` carries a `VeryHigh` on a tooltip
 /// with nothing else, which the constant used to drop.
 pub fn format_extended_tooltip(id: &str, name: &str, display_importance: &str) -> String {
+    format_extended_tooltip_with_identity(
+        &format!("{{{id},{FORM_ITEM_NAMESPACE_UUID}}}"),
+        name,
+        display_importance,
+    )
+}
+
+fn format_extended_tooltip_with_identity(
+    identity: &str,
+    name: &str,
+    display_importance: &str,
+) -> String {
     format!(
-        "{{12,{{{id},{ns}}},0,0,0,0,{name},{{1,0}},{{1,0}},1,0,0,2,2,{{3,4,{{0}}}},\
+        "{{12,{identity},0,0,0,0,{name},{{1,0}},{{1,0}},1,0,0,2,2,{{3,4,{{0}}}},\
          {{7,3,0,1,100}},{{0,0,0}},1,{{5,0,0,3,0,{{0,1,0}},{{3,4,{{0}}}},{{3,4,{{0}}}},\
          {{3,0,{{0}},0,1,0,{appearance}}}}},0,1,2,{{1,{{1,0}},0}},0,0,1,0,0,1,0,3,3,\
          {display_importance},0}}",
-        ns = FORM_ITEM_NAMESPACE_UUID,
         name = quoted(name),
         appearance = DEFAULT_APPEARANCE_UUID,
     )
@@ -1588,6 +1599,20 @@ pub fn format_extended_tooltip(id: &str, name: &str, display_importance: &str) -
 /// when the menu carries nothing but its own name.
 pub fn format_field_context_menu(
     id: &str,
+    name: &str,
+    autofill: Option<bool>,
+    children: &[(&str, String)],
+) -> String {
+    format_field_context_menu_with_identity(
+        &format!("{{{id},{FORM_ITEM_NAMESPACE_UUID}}}"),
+        name,
+        autofill,
+        children,
+    )
+}
+
+fn format_field_context_menu_with_identity(
+    identity: &str,
     name: &str,
     autofill: Option<bool>,
     children: &[(&str, String)],
@@ -1606,13 +1631,26 @@ pub fn format_field_context_menu(
         records.push_str(record);
     }
     format!(
-        "{{22,{{{id},{ns}}},0,0,0,8,{name},{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},\
+        "{{22,{identity},0,0,0,8,{name},{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},\
          {{7,3,0,1,100}},{{0,0,0}},1,{{1,{autofill}}},{count}{records},1,0,0,0,3,3,0}}",
-        ns = FORM_ITEM_NAMESPACE_UUID,
         name = quoted(name),
         autofill = u8::from(autofill.unwrap_or(true)),
         count = children.len(),
     )
+}
+
+/// The implicit empty service records of a direct LabelField table column.
+/// The physical identity is anonymous; the exporter assigns visible XML IDs.
+pub fn format_implicit_label_column_services(name: &str) -> (String, String) {
+    (
+        format_field_context_menu_with_identity("{0}", &format!("{name}ContextMenu"), None, &[]),
+        format_implicit_extended_tooltip(name),
+    )
+}
+
+/// A context's implicit empty tooltip uses the anonymous item identity.
+pub fn format_implicit_extended_tooltip(name: &str) -> String {
+    format_extended_tooltip_with_identity("{0}", &format!("{name}ExtendedTooltip"), "0")
 }
 
 /// A field, as the body stores it.
@@ -6291,6 +6329,16 @@ pub struct NativeTableAddition<'a> {
 }
 
 pub fn format_table_addition(addition: &NativeTableAddition<'_>) -> Option<String> {
+    format_table_addition_with_identity(
+        &format!("{{{},{FORM_ITEM_NAMESPACE_UUID}}}", addition.id),
+        addition,
+    )
+}
+
+fn format_table_addition_with_identity(
+    identity: &str,
+    addition: &NativeTableAddition<'_>,
+) -> Option<String> {
     let tooltip_representation = root_code(
         addition.tooltip_representation,
         // The whole table the exporter decodes (form_schema.rs
@@ -6325,11 +6373,9 @@ pub fn format_table_addition(addition: &NativeTableAddition<'_>) -> Option<Strin
         "0",
     )?;
     Some(format!(
-        "{{5,{{{id},{ns}}},0,0,0,{kind},{name},{title},{tooltip_title},{visible},{enabled},\
+        "{{5,{identity},0,0,0,{kind},{name},{title},{tooltip_title},{visible},{enabled},\
          {tooltip_representation},1,{payload},1,{context_menu},1,{extended_tooltip},2,\
          {source_member},{children},{align},3,{importance}}}",
-        id = addition.id,
-        ns = FORM_ITEM_NAMESPACE_UUID,
         kind = addition.kind,
         name = quoted(addition.name),
         title = addition.title,
@@ -6348,6 +6394,11 @@ pub fn format_table_addition(addition: &NativeTableAddition<'_>) -> Option<Strin
         },
         children = addition.children,
     ))
+}
+
+/// An implicit search addition has the ordinary payload and an anonymous ID.
+pub fn format_implicit_table_addition(addition: &NativeTableAddition<'_>) -> Option<String> {
+    format_table_addition_with_identity("{0}", addition)
 }
 
 /// Member 13 of a `<SearchStringAddition>` -- eleven slots, four of them read.

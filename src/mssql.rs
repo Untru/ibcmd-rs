@@ -6751,7 +6751,9 @@ fn prepare_form_body_row(
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let form_path = infer_form_body_path(xml_path);
     let module_path = infer_form_module_body_path(xml_path);
-    if !source_listing::exists(&form_path) && !source_listing::exists(&module_path) {
+    let has_form_layout = source_listing::exists(&form_path)
+        || source.is_some_and(|source| source.has_preloaded_input(&form_path));
+    if !has_form_layout && !source_listing::exists(&module_path) {
         // An ordinary form's body is `Ext/Form.bin`, the stored row
         // inflated (ERP УХ: all 9, byte for byte), staged deflated again.
         let ordinary = form_path.with_extension("bin");
@@ -6772,7 +6774,7 @@ fn prepare_form_body_row(
         return Err(anyhow!("unsupported Form body: {reason}"));
     }
     let body_id = format!("{}.0", properties.uuid);
-    let form_xml = if source_listing::exists(&form_path) {
+    let form_xml = if has_form_layout {
         read_stage_source(source, &form_path)
             .with_context(|| format!("failed to read Form XML {}", form_path.display()))?
     } else {
@@ -6821,24 +6823,49 @@ fn prepare_form_body_row(
     // restores the older order, in which a form with item assets first tries
     // to keep the target's own row unchanged.
     let native_items_root = form_path.with_file_name("Form").join("Items");
+    let inherited_form = if let Some(source) =
+        source.filter(|source| source.has_external_form_sources())
+        && !form_xml.is_empty()
+    {
+        let xml = read_stage_source(Some(source), xml_path)?;
+        crate::extension::inherited_form_body::adopted_form_base_uuid(&xml)?
+            .map(|uuid| source.external_form_source(&uuid))
+            .transpose()?
+            .flatten()
+    } else {
+        None
+    };
+    let pack_from_source = || {
+        if let Some(inherited) = inherited_form.as_deref() {
+            ibcmd_form_writer::pack_native_adopted_form_with_bindings(
+                &form_xml,
+                module_text.as_deref(),
+                source.map(|source| source as &dyn MetadataSource),
+                Some(native_items_root.as_path()),
+                inherited,
+            )
+        } else {
+            pack_native_form_body_blob(
+                &form_xml,
+                module_text.as_deref(),
+                source,
+                Some(native_items_root.as_path()),
+            )
+        }
+    };
     let native = || {
         (!form_xml.is_empty())
             .then(|| {
-                pack_native_form_body_blob(
-                    &form_xml,
-                    module_text.as_deref(),
-                    source,
-                    Some(native_items_root.as_path()),
-                )
-                .inspect_err(|error| {
-                    if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
-                        eprintln!(
-                            "native form writer refused {}: {error:#}",
-                            form_path.display()
-                        );
-                    }
-                })
-                .ok()
+                pack_from_source()
+                    .inspect_err(|error| {
+                        if std::env::var_os("IBCMD_RS_NATIVE_FORM_DEBUG").is_some() {
+                            eprintln!(
+                                "native form writer refused {}: {error:#}",
+                                form_path.display()
+                            );
+                        }
+                    })
+                    .ok()
             })
             .flatten()
     };
@@ -6903,12 +6930,7 @@ fn prepare_form_body_row(
         let refusal = if form_xml.is_empty() {
             "the form has a module but no Form.xml".to_string()
         } else {
-            match pack_native_form_body_blob(
-                &form_xml,
-                module_text.as_deref(),
-                source,
-                Some(native_items_root.as_path()),
-            ) {
+            match pack_from_source() {
                 Ok(_) => "the native writer accepted it on a second run".to_string(),
                 Err(error) => format!("{error:#}"),
             }
@@ -6969,12 +6991,7 @@ fn prepare_form_body_row(
         // The patch of the target's layout is the last resort after the native
         // writer; its own refusal (a binding to a removed attribute, ...) is
         // the reason worth naming.
-        let refusal = match pack_native_form_body_blob(
-            &form_xml,
-            module_text.as_deref(),
-            source,
-            Some(native_items_root.as_path()),
-        ) {
+        let refusal = match pack_from_source() {
             Err(error) => format!("{error:#}"),
             Ok(_) => "it accepts the form on a second run".to_string(),
         };
