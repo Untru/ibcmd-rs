@@ -6,6 +6,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import Mock, patch
 import uuid
 import zlib
 
@@ -164,6 +165,86 @@ class Controls(unittest.TestCase):
         with self.assertRaises(RuntimeError): RUN.require_pending_control(initial,pending,selected)
         missing['tables']['configcas'].pop()
         with self.assertRaises(RuntimeError): RUN.require_missing_control(initial,missing,root)
+
+    def test_snapshot_cleanup_even_if_inherited_capture_or_postcheck_fails(self):
+        for phase,filename in (('snapshot','probe.snapshot.json'),('catalog','probe.snapshot.json'),
+                               ('snapshot','probe.snapshot.tmp')):
+            case=object.__new__(RUN.Case)
+            case.run=Path('F:/synthetic-owned-case')
+            case.own_db=Mock(name='owned')
+            case.receipt={'snapshots':{}}
+            case.record=Mock()
+            target=case.run/filename
+            existing=set()
+            def capture(*_):
+                existing.add(target)
+                if phase=='snapshot': raise RuntimeError('inherited capture failed')
+                return fixture()
+            case.snapshot=Mock(side_effect=capture)
+            case.pg=Mock(side_effect=RuntimeError('scope postcheck failed'))
+            def clean(label,path,*,source=False):
+                self.assertTrue(source)
+                existing.remove(path)
+                case.receipt.setdefault('cycle_cleanup',{})[label]={'path':str(path),'status':'removed; verified absence',
+                                                                  'evidence_hashes':{'.':'a'*64}}
+            case.clean_owned=Mock(side_effect=clean)
+            with patch.object(RUN.PHYS,'absent',side_effect=lambda path:path not in existing):
+                with self.assertRaisesRegex(RuntimeError,'capture failed|postcheck failed'):
+                    case.capture('probe')
+            self.assertFalse(existing)
+            self.assertEqual(case.clean_owned.call_count,1)
+            self.assertEqual(case.clean_owned.call_args.args[1],target)
+            self.assertEqual(next(iter(case.receipt['cycle_cleanup'].values()))['evidence_hashes'],{'.':'a'*64})
+
+    def test_snapshot_cleanup_block_is_recorded_without_retry(self):
+        case=object.__new__(RUN.Case)
+        case.run=Path('F:/synthetic-owned-case')
+        case.own_db=Mock()
+        case.receipt={'snapshots':{}}
+        case.record=Mock()
+        target=case.run/'probe.snapshot.json'
+        existing=set()
+        def capture(*_):
+            existing.add(target)
+            raise RuntimeError('capture failed')
+        case.snapshot=Mock(side_effect=capture)
+        case.clean_owned=Mock(side_effect=PermissionError('exact cleanup blocked'))
+        with patch.object(RUN.PHYS,'absent',side_effect=lambda path:path not in existing):
+            with self.assertRaisesRegex(RuntimeError,'snapshot cleanup'):
+                case.capture('probe')
+        entry=case.receipt['cycle_cleanup']['probe-snapshot-cleanup']
+        self.assertEqual(entry['status'],'blocked')
+        self.assertEqual(entry['path'],str(target))
+        self.assertEqual(case.clean_owned.call_count,1)
+
+    def test_preexisting_snapshot_is_not_reclaimed_as_new_capture(self):
+        case=object.__new__(RUN.Case)
+        case.run=Path('F:/synthetic-owned-case')
+        case.receipt={'snapshots':{}}
+        case.record=Mock()
+        case.snapshot=Mock()
+        case.clean_owned=Mock()
+        target=case.run/'probe.snapshot.json'
+        with patch.object(RUN.PHYS,'absent',side_effect=lambda path:path!=target):
+            with self.assertRaisesRegex(RuntimeError,'already exists'): case.capture('probe')
+        self.assertEqual(case.receipt['cycle_cleanup']['probe-snapshot-cleanup']['status'],'blocked')
+        case.snapshot.assert_not_called()
+        case.clean_owned.assert_not_called()
+
+    def test_ordinary_refusal_requires_intended_exact_diagnostic(self):
+        for _,_,expected in RUN.ORDINARY_REFUSALS:
+            RUN.require_refusal(Mock(returncode=2,stderr=(expected+'\r\n').encode('utf-8')),expected)
+            for rc,stderr in ((2,b'unrelated failure'),(0,expected.encode('utf-8')),
+                              (2,('unrelated failure: '+expected).encode('utf-8'))):
+                with self.subTest(expected=expected),self.assertRaises(RuntimeError):
+                    RUN.require_refusal(Mock(returncode=rc,stderr=stderr),expected)
+
+    def test_insert_string_policy_is_bound_in_the_inserting_transaction(self):
+        statement=RUN.insert_rows_sql('_extensionsinfo',fixture()['tables']['_extensionsinfo'])
+        guarded=RUN.insert_transaction(statement)
+        self.assertTrue(guarded.startswith('BEGIN; '))
+        self.assertLess(guarded.index("current_setting('standard_conforming_strings')"),guarded.index('INSERT INTO'))
+        self.assertTrue(guarded.endswith(' COMMIT;'))
 
 
 if __name__ == '__main__':

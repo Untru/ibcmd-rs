@@ -56,6 +56,16 @@ MARKER = {False: 0x81, True: 0x82}
 STEPS = (('unsafe-action-protection', True), ('safe-mode', False), ('active', True),
          ('security-profile-name', 'ТестПрофиль'), ('security-profile-name', QUOTED),
          ('used-in-distributed-infobase', False))
+# The runtime error is the actual acknowledged rollback context from
+# extension_update/sql.rs; parser refusals are printed without that context.
+ROLLED_BACK = '[ERROR] PostgreSQL extension update rolled back: '
+ORDINARY_REFUSALS = (
+    ('refuse-scope',('--name='+SELECTED,'--scope=data-separation'),
+     ROLLED_BACK+'изменение области действия расширения на РазделениеДанных не поддерживается для локального реестра'),
+    ('refuse-unknown-name',('--name=Absent','--active=no'),ROLLED_BACK+'расширение конфигурации не найдено'),
+    ('refuse-duplicate',('--name='+SELECTED,'--active=yes','--active=no'),'Повторный параметр: --active'),
+    ('refuse-flag',('--name='+SELECTED,'--active=unknown'),'Некорректное значение параметра: active'),
+)
 
 
 def digest(value):
@@ -303,6 +313,15 @@ def exact_snapshot(before, after):
     require(delta['catalog_equal'] and not delta['tables_changed'], 'no-op/refusal changed full SQL census')
 
 
+def require_refusal(result, diagnostic):
+    require(result.returncode!=0 and bool(diagnostic),'invalid property request was accepted')
+    try:
+        actual=result.stderr.decode('utf-8').rstrip('\r\n')
+    except UnicodeDecodeError as error:
+        raise RuntimeError('invalid refusal diagnostic encoding') from error
+    require(actual==diagnostic,'refusal not bound to intended exact diagnostic')
+
+
 def seed_difference(before, after, tables):
     delta=SQL.differences(before,after)
     require(delta['catalog_equal'] and set(delta['tables_changed'])==set(SEED_TABLES), 'seed changed outside the two owned graph relations')
@@ -389,9 +408,16 @@ def insert_rows_sql(table, rows):
     fields=CAS_FIELDS if table=='configcas' else REGISTRY_FIELDS
     require(all(set(row)==fields for row in rows),'captured insert row census differs')
     # ASCII-only JSON escapes, fixed relation names, standard-conforming SQL
-    # literals; the connection checks that setting before entering the seed.
+    # literals; insert_transaction binds that setting in the inserting session.
     literal=json.dumps(rows,ensure_ascii=True,separators=(',',':')).replace("'","''")
     return f"INSERT INTO public.{table} SELECT (r).* FROM json_populate_recordset(NULL::public.{table}, '{literal}'::json) AS r;"
+
+
+def insert_transaction(*statements):
+    require(statements and all(statement.endswith(';') for statement in statements),'incomplete owned insert transaction')
+    return ("BEGIN; DO $$ BEGIN IF current_setting('standard_conforming_strings') <> 'on' "
+            "THEN RAISE EXCEPTION 'unexpected SQL literal policy'; END IF; END $$; "
+            +' '.join(statements)+' COMMIT;')
 
 
 class Case(PHYS.Case):
@@ -401,6 +427,53 @@ class Case(PHYS.Case):
         self.receipt['scope']='own-pg-extension-property-update'
 
     def capture(self,label):
+        require(re.fullmatch(r'[a-z0-9-]+',label),'unbound snapshot label')
+        path=self.run/(label+'.snapshot.json')
+        temp=path.with_suffix('.tmp')
+        for target,suffix in ((path,'snapshot-cleanup'),(temp,'snapshot-temp-cleanup')):
+            if not PHYS.absent(target):
+                self.receipt.setdefault('cycle_cleanup',{})[label+'-'+suffix]={
+                    'path':str(target),'status':'blocked','error':'snapshot target existed before capture; retained'}
+                self.record()
+                raise RuntimeError('snapshot target already exists')
+        try:
+            return self.capture_snapshot(label)
+        except BaseException as error:
+            self.receipt.setdefault('capture_errors',{})[label]=str(error) or type(error).__name__
+            raise
+        finally:
+            self.cleanup_snapshot(label,path,temp)
+
+    def cleanup_snapshot(self,label,path,temp):
+        # SQL.save may stop after writing its exact temporary file or after
+        # publishing the snapshot but before recording its hash. Remove only
+        # these two names reserved by this capture, including on postcheck
+        # failure/cancellation. Hash the actual inventoried file first.
+        blocked=[]
+        interrupted=None
+        for target,cleanup_label in ((path,label+'-snapshot-cleanup'),(temp,label+'-snapshot-temp-cleanup')):
+            try:
+                if not PHYS.absent(target):
+                    self.clean_owned(cleanup_label,target,source=True)
+                    require(PHYS.absent(target),'snapshot still exists after cleanup')
+            except (Exception,KeyboardInterrupt) as error:
+                # clean_owned normally records the exact inventory and block.
+                # A refusal before inventory must also prevent a later broad
+                # cleanup attempt, without claiming unproved file custody.
+                entry=self.receipt.setdefault('cycle_cleanup',{}).setdefault(cleanup_label,{'path':str(target)})
+                entry.update(status='blocked',error=str(error))
+                if target==path and label in self.receipt.get('snapshots',{}):
+                    entry['snapshot_sha256']=self.receipt['snapshots'][label]
+                if not entry.get('evidence_hashes'):
+                    entry['evidence_status']='inventory/hash unavailable; exact path retained'
+                self.receipt['success']=False
+                blocked.append(cleanup_label)
+                if isinstance(error,KeyboardInterrupt): interrupted=error
+        self.record()
+        if interrupted is not None: raise interrupted
+        require(not blocked,'owned snapshot cleanup blocked: '+', '.join(blocked))
+
+    def capture_snapshot(self,label):
         # OwnCase.capture enforces an *empty* extension registry for structural
         # main-configuration runs. This separate test explicitly owns a populated
         # registry and keeps its actual complete row census, never relaxes product admission.
@@ -420,7 +493,6 @@ class Case(PHYS.Case):
         self.receipt[label+'_scope_catalog_sha256']=digest(SQL.canonical(facts).encode())
         self.receipt[label+'_security']=SQL.no_assigned_users(result)
         self.record()
-        self.clean_owned(label+'-snapshot-cleanup',self.run/(label+'.snapshot.json'))
         return result
 
     def invoke(self,label,verb,*flags,accepted=(0,)):
@@ -441,13 +513,11 @@ class Case(PHYS.Case):
         self.record()
         return after
 
-    def refuse(self,label,before,*flags,diagnostic=None):
+    def refuse(self,label,before,*flags,diagnostic):
         result=self.invoke(label,'update',*flags,accepted=None)
-        require(result.returncode!=0 and result.stderr,'invalid property request was accepted')
-        if diagnostic:
-            require(diagnostic in result.stderr.decode('utf-8','replace').lower(),'refusal not bound to intended control')
+        require_refusal(result,diagnostic)
         exact_snapshot(before,self.capture(label+'-after'))
-        self.receipt[label+'-proof']={'refused':True,'full_census_exact':True}
+        self.receipt[label+'-proof']={'refused':True,'exact_diagnostic':diagnostic,'full_census_exact':True}
         self.record()
 
     def seed(self,initial):
@@ -465,14 +535,12 @@ class Case(PHYS.Case):
             columns={row['column_name'] for row in initial['catalog']['columns'] if row['table_name']==table}
             require(columns==fields,'unbound owned seed column census')
         self.custody('seed-custody',self.own_db)
-        require(self.pg('seed-string-policy',self.own_db.name,'SHOW standard_conforming_strings;')=='on',
-                'unexpected SQL literal policy')
         # Entire raw graph inserted in one transaction into the fresh owned
         # empty relations. No update to any envelope/epoch or core table.
-        sql=('BEGIN; LOCK TABLE public.configcas,public._extensionsinfo IN ACCESS EXCLUSIVE MODE; '
+        sql=insert_transaction('LOCK TABLE public.configcas,public._extensionsinfo IN ACCESS EXCLUSIVE MODE;',
              "DO $$ BEGIN IF EXISTS(SELECT 1 FROM ONLY public.configcas) OR EXISTS(SELECT 1 FROM ONLY public._extensionsinfo) "
-             "THEN RAISE EXCEPTION 'seed target not empty'; END IF; END $$; "+
-             ' '.join(insert_rows_sql(name,tables[name]) for name in SEED_TABLES)+' COMMIT;')
+             "THEN RAISE EXCEPTION 'seed target not empty'; END IF; END $$;",
+             *(insert_rows_sql(name,tables[name]) for name in SEED_TABLES))
         self.pg('seed-graph',self.own_db.name,sql,hash_only=True)
         seeded=self.capture('seeded')
         seed_difference(initial,seeded,tables)
@@ -485,11 +553,12 @@ class Case(PHYS.Case):
         identity=bytea(row['_idrref']).hex()
         self.custody('next-control-custody',self.own_db)
         require(not current['tables']['_extensionsinfongs'],'pre-existing next registry')
-        self.pg('next-control-insert',self.own_db.name,insert_rows_sql('_extensionsinfongs',[row]),hash_only=True)
+        self.pg('next-control-insert',self.own_db.name,insert_transaction(insert_rows_sql('_extensionsinfongs',[row])),hash_only=True)
         try:
             next_state=self.capture('next-control-before')
             require_pending_control(current,next_state,row)
-            self.refuse('refuse-next',next_state,'--name='+SELECTED,'--active=no',diagnostic='pending extension')
+            self.refuse('refuse-next',next_state,'--name='+SELECTED,'--active=no',
+                        diagnostic=ROLLED_BACK+'unclassified pending extension/main generation or PostgreSQL date offset')
         finally:
             self.custody('next-control-restore-custody',self.own_db)
             count=self.pg('next-control-remove',self.own_db.name,
@@ -506,11 +575,12 @@ class Case(PHYS.Case):
         try:
             missing=self.capture('missing-control-before')
             require_missing_control(current,missing,root)
-            self.refuse('refuse-missing-cas',missing,'--name='+SELECTED,'--active=no',diagnostic='active extension cas')
+            self.refuse('refuse-missing-cas',missing,'--name='+SELECTED,'--active=no',
+                        diagnostic=ROLLED_BACK+'active extension CAS row is missing')
         finally:
             self.custody('missing-control-restore-custody',self.own_db)
             # Exact original captured row, not an encoded/rebuilt CAS payload.
-            self.pg('missing-control-insert',self.own_db.name,insert_rows_sql('configcas',rows),hash_only=True)
+            self.pg('missing-control-insert',self.own_db.name,insert_transaction(insert_rows_sql('configcas',rows)),hash_only=True)
             exact_snapshot(current,self.capture('missing-control-restored'))
         self.receipt['graph_controls_exact_restored']=True
         self.record()
@@ -540,12 +610,8 @@ class Case(PHYS.Case):
             result=self.invoke(label,'update','--name='+SELECTED,option)
             require(result.stdout==self.witness['update'] and not result.stderr,'no-op update receipt differs')
             exact_snapshot(current,self.capture(label+'-after'))
-        for label,flags in (
-                ('refuse-scope',('--name='+SELECTED,'--scope=data-separation')),
-                ('refuse-unknown-name',('--name=Absent','--active=no')),
-                ('refuse-duplicate',('--name='+SELECTED,'--active=yes','--active=no')),
-                ('refuse-flag',('--name='+SELECTED,'--active=unknown'))):
-            self.refuse(label,current,*flags)
+        for label,flags,diagnostic in ORDINARY_REFUSALS:
+            self.refuse(label,current,*flags,diagnostic=diagnostic)
         self.negative_graph_controls(current)
         self.receipt.update(success=True,native_invocations=0,own_mutations=7,own_noops=2,
                             native_sql_same_stage_pair=False)

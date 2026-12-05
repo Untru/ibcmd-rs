@@ -35,7 +35,9 @@ property changed. Native repeat and clear are not measured; they are own
 semantics, not new native parity claims.
 
 Rejected requests cover unknown name, unsupported scope, duplicate flag and
-invalid flag. A separate disposable control inserts exactly one next-registry
+invalid flag; only the exact parser/runtime diagnostics count, including
+acknowledged rollback for runtime refusals. An unrelated error is not a
+successful negative control. A separate disposable control inserts exactly one next-registry
 record; another temporarily omits exactly one selected active CAS root.
 Both prove refusal and full snapshot nonmutation, then restore their original
 raw preimage. Production scope/epoch/CAS/transaction guards are not bypassed
@@ -47,8 +49,12 @@ Both actual profiles use the inherited strict preflight: a unique owned
 database in the known F laboratory, explicit template0/pg_default, checked
 cluster/tablespace paths and OID, `PATH` empty for the sealed executable, and
 20 GiB reserve plus a conservative 3 GiB peak. The seed and negative controls
-are limited to that new database. Complete snapshots are compared in memory;
-only hashes, compact receipts and command logs remain. The `finally` owner
+are limited to that new database. The inserting transaction checks its own
+`standard_conforming_strings` setting. Complete snapshots are compared in
+memory; exact snapshot and partial-save paths are reserved before capture
+and inventoried, hashed and removed in `finally` even on capture failure.
+An unproved or blocked path is recorded and never retried as a broader
+cleanup. Only hashes, compact receipts and command logs remain. The `finally` owner
 cleans scratch/database, verifies absence and records free space before any
 next case. Frozen receipts are revalidated after cleanup. A failure or
 unconfirmed cleanup stops the queue. No live SQL, native executable or Cargo
@@ -67,7 +73,11 @@ read-only F-lab synthetic control; no private data or raw blobs are committed.
 
 `python -B tools/test-own-extension-update-pg.py`: test-first failed with
 `FileNotFoundError` for the absent runner; the expanded pending/missing-CAS
-test also failed before its exact control verifier existed. Final 7/7 pass.
+test also failed before its exact control verifier existed. Initial 7/7 pass.
+Independent static review added failing-first cases for an escaped snapshot
+on capture/postcheck failure and for missing exact refusal and transaction
+setting validators (2 failures, 2 errors before correction). Final 12/12
+pass, also covering a blocked cleanup and a preexisting path refusal.
 Tests cover both profiles, source parser framing, omitted/corrupt CAS,
 wrong format, unsupported scope/epoch, exact selected byte transition,
 unrelated row/catalog drift, Unicode/ASCII/empty encoding, query property
