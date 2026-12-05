@@ -52,6 +52,11 @@ entries and allocate above the maximum.
   publication. An explicit exact-profile deletion retains that policy on
   all backend paths, and the direct Document/Node removal requires typed
   old-field resolution and a complete staged deleted census on both profiles.
+  SQL Server additionally compares the complete retiring owner's physical
+  source-column signatures (including types, nullability, identity and
+  computed state), independently of creation order, in both renderers before
+  any new generation is created. Postimage checks alone would not detect a
+  missing, mistyped or substituted column that is about to be dropped.
 - Independently bind both retained owner descriptors. For a registration-free
   ExchangePlan, compare the exact unchanged owner shape and ordered byte
   representation of every retained member, permitting only the proven

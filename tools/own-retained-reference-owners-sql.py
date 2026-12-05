@@ -200,6 +200,8 @@ class Case(REF.Case):
         self.import_source('retirement-import',authored)
         staged=self.capture('retirement-staged')
         self.stage_change('retirement-only-stage',before,staged)
+        if self.backend=='mssql':
+            self.verify_retiring_owner_shape(staged,tables)
         backup=db.directory/'retirement.bak' if self.backend=='mssql' else None
         previous=set(artifacts.iterdir()) if artifacts.is_dir() else set()
         self.structural_apply('retirement-apply',staged,backup)
@@ -251,6 +253,36 @@ class Case(REF.Case):
         self.receipt.update(retirement=retired,exact_retirement_source=True,exact_retirement_recovery=True)
         self.record()
         return staged
+
+    def verify_retiring_owner_shape(self, staged, tables):
+        """The removed field may not hide an extra same-number source column."""
+        db=self.own_db
+        require(self.backend=='mssql','MSSQL physical preimage control only')
+        table=tables['Document']
+        number=self.receipt['publication']['Document']['allocation']
+        extra='_fld'+str(number)+'RetirementControl'
+        require(re.fullmatch(r'_document[0-9]+',table,re.I) and re.fullmatch(r'_fld[0-9]+RetirementControl',extra),'unbound retirement column control')
+        require(all(extra.lower() not in row for row in REF.rows(staged,table)),'control column already exists')
+        added=False
+        try:
+            self.custody('retirement-shape-corrupt-custody',db)
+            self.ms('retirement-shape-corrupt',f'ALTER TABLE [{db.name}].dbo.[{table}] ADD [{extra}] binary(16) NULL;')
+            added=True
+            corrupt=self.capture('retirement-shape-corrupted')
+            require(all(extra.lower() in row for row in REF.rows(corrupt,table)),'column corruption was not observed')
+            backup=db.directory/'retirement-shape-control.bak'
+            refused=self.config('retirement-shape-refusal',db,'config','apply','--dynamic=disable','--force','--recovery-backup='+str(backup),accepted=None)
+            require(refused.returncode!=0,'retirement of a mismatched physical source owner was accepted')
+            diagnostic=(refused.stdout+refused.stderr).decode('utf-8','replace').lower()
+            require('source columns of retiring owner' in diagnostic or ('column' in diagnostic and 'schema' in diagnostic),'retirement shape refusal was unrelated to physical columns')
+            self.exact('retirement-shape-refused-exact',corrupt,self.capture('retirement-shape-refused'))
+        finally:
+            if added:
+                self.custody('retirement-shape-drop-custody',db)
+                self.ms('retirement-shape-drop',f'ALTER TABLE [{db.name}].dbo.[{table}] DROP COLUMN [{extra}];')
+                self.exact('retirement-shape-control-removed',staged,self.capture('retirement-shape-restored'))
+        self.receipt['retirement_source_shape']={'number':number,'refused':True,'exact_preimage':True,'column_removed':True}
+        self.record()
 
     def verify_vacant_guard(self, staged, before):
         """A vacant logical number must not alias an actual unrelated field."""

@@ -67,6 +67,36 @@ fn column_signature(column: &Column) -> String {
     )
 }
 
+/// A retained source may have a different physical creation order but must
+/// have exactly the model's columns, including the fields that will be lost
+/// during this rebuild. Checking only the new generation cannot prove that.
+pub(super) fn source_columns_drift_condition(table: &str, columns: &[Column]) -> String {
+    let mut columns = columns.iter().collect::<Vec<_>>();
+    columns.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let expected = columns
+        .into_iter()
+        .map(|column| {
+            format!(
+                "{}|{}|0",
+                column_signature(column),
+                u8::from(column.identity)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    format!(
+        "ISNULL((SELECT STRING_AGG(CONVERT(nvarchar(max), CONCAT(c.name, N'|', t.name, N'|', \
+         CASE WHEN t.name IN (N'binary', N'varbinary', N'nvarchar', N'nchar') THEN c.max_length ELSE 0 END, N'|', \
+         CASE WHEN t.name = N'numeric' THEN c.precision ELSE 0 END, N'|', \
+         CASE WHEN t.name IN (N'numeric', N'datetime2') THEN c.scale ELSE 0 END, N'|', c.is_nullable, N'|', c.is_identity, N'|', c.is_computed)), N';') \
+         WITHIN GROUP (ORDER BY c.name COLLATE Latin1_General_100_BIN2) \
+         FROM sys.columns c JOIN sys.types t ON t.user_type_id = c.user_type_id \
+         WHERE c.object_id = OBJECT_ID(N'dbo.{}')), N'') COLLATE Latin1_General_100_BIN2 <> N'{}'",
+        quote(table),
+        quote(&expected)
+    )
+}
+
 /// The assertion that one index of `dbo.<table><suffix>` exists (a primary key has the empty name).
 fn assert_index(
     sql: &mut String,
@@ -261,6 +291,17 @@ impl Plan {
                 ),
                 code::TABLE_STATE,
                 &format!("the table {name} is missing or {name}NG is left over"),
+            );
+        }
+        for table in self.retirement_source_tables() {
+            assert_that(
+                &mut sql,
+                &source_columns_drift_condition(&table.table.name, &table.old_columns),
+                code::SCHEMA_DRIFTED,
+                &format!(
+                    "source columns of retiring owner {} differ from the model",
+                    table.table.name
+                ),
             );
         }
 

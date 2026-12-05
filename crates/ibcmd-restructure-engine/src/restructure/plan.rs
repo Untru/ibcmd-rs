@@ -540,6 +540,14 @@ impl Plan {
         self.objects.iter().flat_map(|object| object.tables.iter())
     }
 
+    pub(super) fn retirement_source_tables(&self) -> impl Iterator<Item = &TablePlan> {
+        self.objects
+            .iter()
+            .filter(|object| !object.removals.is_empty())
+            .flat_map(|object| object.tables.iter())
+            .filter(|table| !table.create)
+    }
+
     /// Every new attribute of every tabular section of every object.
     pub fn section_additions(&self) -> impl Iterator<Item = &Addition> {
         self.objects
@@ -2794,6 +2802,19 @@ impl Plan {
                     .to_owned(),
                 format!(
                     "IF {condition} THROW 51000, 'A proposed vacant field number exists or a retiring field number has an unrelated physical owner', 1;"
+                ),
+                Vec::new(),
+                None,
+            );
+        }
+        for table in self.retirement_source_tables() {
+            let name = &table.table.name;
+            let condition = super::script::source_columns_drift_condition(name, &table.old_columns);
+            push(
+                Phase::Guard,
+                format!("source columns of retiring owner {name}"),
+                format!(
+                    "IF {condition} THROW 51000, 'Source columns of retiring owner differ from the model', 1;"
                 ),
                 Vec::new(),
                 None,

@@ -194,6 +194,41 @@ fn exact_1529_uses_the_reserved_catalog_slots_before_advancing_the_header() {
             .require_vacant_field_columns([("unrelated", "_Fld55")])
             .is_err()
     );
+    let old_table = result
+        .tables()
+        .find(|table| table.table.name == owner)
+        .unwrap();
+    let retired_column = old_table
+        .old_columns
+        .iter()
+        .find(|column| column.name.eq_ignore_ascii_case("_Fld55"))
+        .unwrap();
+    let expected_signature_prefix = format!("{}|", retired_column.name);
+    let phase_sql = result.phase_sql("@now").unwrap();
+    let source_assertion = phase_sql.find("source columns of retiring owner").unwrap();
+    assert!(
+        source_assertion
+            < phase_sql
+                .find("-- restructure: the new generation")
+                .unwrap()
+    );
+    assert!(phase_sql[..source_assertion].contains(&expected_signature_prefix));
+    assert!(phase_sql[..source_assertion].contains("c.is_identity, N'|', c.is_computed"));
+    let statements = result.statements();
+    let guard = statements
+        .iter()
+        .find(|statement| {
+            statement.phase == ibcmd_restructure_engine::restructure::plan::Phase::Guard
+                && statement.label.contains("source columns of retiring owner")
+        })
+        .unwrap();
+    assert!(guard.sql.contains(&expected_signature_prefix));
+    assert!(guard.sql.contains("c.is_identity, N'|', c.is_computed"));
+    assert!(
+        guard
+            .sql
+            .contains("ORDER BY c.name COLLATE Latin1_General_100_BIN2")
+    );
     let second_retirement = stage([vec![1003], vec![]]);
     let mut more = published(&input, &result, &removed, &second_retirement);
     more.staged.deleted = Some(
