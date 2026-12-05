@@ -47,8 +47,8 @@ mod source_seam_tests;
 // helpers they share with it by these names.
 use ibcmd_form_writer::{
     ALWAYS_USED_CONSTANTS_CLEAR, ALWAYS_USED_CONSTANTS_SOURCE, MetadataTypePatternElement,
-    NATIVE_ZERO_UUID, StringAllowedLengthCoding, StyleBodyReference, common_command_group_uuid,
-    compact_1c_value, format_1c_synonyms, format_metadata_type_pattern,
+    NATIVE_ZERO_UUID, RAW_TYPE_ID_PREFIX, StringAllowedLengthCoding, StyleBodyReference,
+    common_command_group_uuid, compact_1c_value, format_1c_synonyms, format_metadata_type_pattern,
     format_metadata_type_pattern_element, format_schedule_date, format_schedule_time,
     format_style_body_color_value, one_c_values_equal_ignoring_ws,
     pack_form_body_blob_from_form_xml_base_free_through, pack_form_body_blob_from_form_xml_through,
@@ -5920,6 +5920,7 @@ fn parse_defined_type_xml_properties(
                 let value = unescape(value.as_ref())?;
                 append_metadata_type_xml_text(
                     "DefinedType",
+                    true,
                     &path,
                     value.as_ref(),
                     &mut types,
@@ -5934,6 +5935,7 @@ fn parse_defined_type_xml_properties(
             Ok(Event::CData(text)) => {
                 append_metadata_type_xml_text(
                     "DefinedType",
+                    true,
                     &path,
                     text.xml_content()?.as_ref(),
                     &mut types,
@@ -5956,6 +5958,7 @@ fn parse_defined_type_xml_properties(
                 };
                 append_metadata_type_xml_text(
                     "DefinedType",
+                    true,
                     &path,
                     &value,
                     &mut types,
@@ -7588,6 +7591,7 @@ fn append_constant_xml_text(
 ) {
     append_metadata_type_xml_text(
         "Constant",
+        false,
         path,
         value,
         types,
@@ -7617,6 +7621,7 @@ fn append_constant_xml_text(
 )]
 fn append_metadata_type_xml_text(
     kind: &str,
+    accept_raw_type_ids: bool,
     path: &[String],
     value: &str,
     types: &mut Vec<String>,
@@ -7643,6 +7648,8 @@ fn append_metadata_type_xml_text(
     }
     if path_ends_with(path, &[kind, "Properties", "Type", "Type"]) {
         types.push(value.to_string());
+    } else if accept_raw_type_ids && path_ends_with(path, &[kind, "Properties", "Type", "TypeId"]) {
+        types.push(format!("{RAW_TYPE_ID_PREFIX}{}", value.trim()));
     } else if path_ends_with(
         path,
         &[kind, "Properties", "Type", "StringQualifiers", "Length"],
@@ -9407,6 +9414,29 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
         assert!(inflated.contains("\"NewType\""), "{inflated}");
         assert!(inflated.contains("{1,\"ru\",\"New synonym\"}"));
         assert!(inflated.contains(r#"{"Pattern",{"B"},{"S",80,1}}"#));
+    }
+
+    #[test]
+    fn defined_type_retains_an_external_type_id_in_source_order() {
+        let xml = r#"<MetaDataObject xmlns:v8="http://v8.1c.ru/8.1/data/core">
+  <DefinedType uuid="aaaaaaaa-1111-4000-8000-000000000001">
+    <Properties>
+      <Name>StoredValue</Name>
+      <Type>
+        <v8:Type>xs:boolean</v8:Type>
+        <v8:TypeId>bbbbbbbb-2222-4000-8000-000000000002</v8:TypeId>
+        <v8:Type>xs:dateTime</v8:Type>
+      </Type>
+    </Properties>
+  </DefinedType>
+</MetaDataObject>"#;
+        let props = super::parse_defined_type_xml_properties(xml.as_bytes(), None).unwrap();
+        assert_eq!(
+            super::format_metadata_type_pattern(&props.value_types),
+            r##"{"Pattern",{"B"},{"#",bbbbbbbb-2222-4000-8000-000000000002},{"D"}}"##
+        );
+        let invalid = xml.replace("bbbbbbbb-2222-4000-8000-000000000002", "unknown");
+        assert!(super::parse_defined_type_xml_properties(invalid.as_bytes(), None).is_err());
     }
 
     #[test]
