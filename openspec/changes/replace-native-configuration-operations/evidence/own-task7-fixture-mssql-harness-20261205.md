@@ -72,12 +72,44 @@ both trees or a new native oracle. Offline readback of both retained actual
 outputs confirms 8/8 complete semantic files, 6/8 exact bytes (one root
 grouping and one line-ending-only catalog difference), and all 9 logical
 CDI members/parents. Raw stored-version binding and subsequent read-only
-commands still require the full corrected live rerun. Both first-run SQL
+commands were confirmed by the corrected live reruns below. Both first-run SQL
 bases were dropped with verified absence (67,108,864 bytes each). The two
 unbound source outputs, 37,610 and 38,752 bytes, intentionally remain as
 diagnostic evidence; do not re-adopt their deletion identities. Initial
 receipts: `1cf908d3e993de6d22c3d63fab236d1aac8597db91f1fca821a42b6c12a1be79`
 and `2d17e8cc6be4044cc7d8d81f6fd2ab7d64ccfbd7ff2816cf9fde8b64ec64003a`.
+
+## Corrected live reruns — both exact profiles
+
+Sealed candidate `5f08e9fb087900da42b22aad004b3e7d1522232f`, SHA-256
+`aa2e84bfc58e3a574a4067960a0751663e1e152691398f6cf7e6142c4abcde76`,
+`dirty=false`; runner SHA-256
+`0a0f15ded0f4b10e49cb4be7b06f5fb62e92d92f8bfca68ab020d3c20be0ca7d`.
+Each independently verified source order witness, all eight semantic
+source files, six raw byte-identical source files, nine logical CDI IDs and
+their exact active stored-version binding. Every read/refusal was followed
+by the complete independent SQL row/catalog census; the repeated main
+apply left that census unchanged. No native source/program or synthetic
+registry seed ran.
+
+| Exact profile | Manifest SHA-256 | Case receipt SHA-256 |
+|---|---|---|
+| 8.3.27.2214 | `2ab5b1ed50126df775425e9f8a155e966c5ff0c0629a63ed7874a6ed89e18026` | `e732b75c71cce245c86ea57cb872ca7af8aacd67bb581d6d42e87c71d712ff27` |
+| 8.5.1.1529 | `25c2ada279bcaee6a0d2365eb28fc33b95d785097247b7918131541f5e21517c` | `546bc946d0d0153e94d4310a1da62392956f794f282ac679fb394f98e981ac69` |
+
+Both cases returned zero and completed all 173 command/custody/census
+steps (346 total). Per profile: main create/import/apply/export succeeded,
+empty separator and extension lists matched exactly on the nonempty main,
+missing named extension returned the exact diagnostic, two empty extension
+bundle publications succeeded (absent/existing empty destination), occupied
+destination was preserved, unsupported extension create and unbound
+import/apply refused with exact output envelopes and unchanged snapshots.
+The final cleanup records both unique SQL databases dropped and verified
+absent (67,108,864 bytes each), all own scratch removed, exported source
+trees (37,610/38,752 bytes), empty bundle directories and both 43-byte
+occupied sentinels removed with verified absence. This verifies reads on
+nonempty main fixtures, not a populated MSSQL extension or separator
+database. The two earlier blocked small outputs remain diagnostic evidence.
 
 Offline regression passes with
 `IBCMD_TASK7_TEST_FIXTURES=<pinned-fixtures> python -B tools/test-own-task7-fixture-mssql.py`:
