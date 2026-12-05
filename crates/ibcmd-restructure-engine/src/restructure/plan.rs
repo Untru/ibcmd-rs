@@ -1261,11 +1261,11 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             number,
         });
     }
+    let has_retained_physical = prepared
+        .iter()
+        .any(|item| matches!(item.old, ObjectFacts::RetainedPhysical(_)));
     anyhow::ensure!(
-        created.is_empty()
-            || !prepared
-                .iter()
-                .any(|item| matches!(item.old, ObjectFacts::RetainedPhysical(_))),
+        created.is_empty() || !has_retained_physical,
         "mixed creation and retained physical-family allocation order has not been established"
     );
     if options.name_allocation == NameAllocation::Platform85_1529
@@ -1304,9 +1304,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         // phases cannot establish the order of a retained mixed-family
         // stage: never publish guesses for the shared field counter.
         anyhow::ensure!(
-            !prepared
-                .iter()
-                .any(|item| matches!(item.old, ObjectFacts::RetainedPhysical(_)))
+            !has_retained_physical
                 || prepared
                     .iter()
                     .all(|item| item.old.kind() == prepared[0].old.kind()),

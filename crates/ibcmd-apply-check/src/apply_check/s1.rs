@@ -32,6 +32,10 @@
 //! code (`src/restructure`): the gate there consumes [`classify`] and
 //! [`Classification`], and adds its own refusals on top.
 
+#[cfg(test)]
+use ibcmd_metadata_model::metadata_model::metadata_kind::EXCHANGE_PLAN_KIND;
+pub use ibcmd_metadata_model::metadata_model::metadata_kind::retained_own_attribute_kind;
+use ibcmd_metadata_model::metadata_model::metadata_kind::{CATALOG_KIND, DOCUMENT_KIND};
 use serde::Serialize;
 
 use super::model::{Reason, ReasonClass, Verdict};
@@ -39,25 +43,8 @@ use super::rule_id::RuleId;
 use super::tree_diff::ChangeOp;
 
 /// The kinds S1 restructures.
-const S1_KINDS: [&str; 2] = ["Catalog", "Document"];
-const EXCHANGE_PLAN_KIND: &str = "ExchangePlan";
+const S1_KINDS: [&str; 2] = [CATALOG_KIND, DOCUMENT_KIND];
 const OWN_ATTRIBUTE_PATH: [&str; 2] = ["ChildObjects", "Attribute"];
-
-/// Families eligible for a direct retained own-attribute membership operation.
-/// Physical admission still requires the engine's exact preimage proof.
-pub fn retained_own_attribute_kind(kind: &str) -> bool {
-    matches!(
-        kind,
-        "Catalog"
-            | "Document"
-            | EXCHANGE_PLAN_KIND
-            | "ChartOfCharacteristicTypes"
-            | "ChartOfAccounts"
-            | "ChartOfCalculationTypes"
-            | "BusinessProcess"
-            | "Task"
-    )
-}
 
 fn retained_owner_attribute(reason: &Reason) -> bool {
     retained_own_attribute_kind(&reason.kind)

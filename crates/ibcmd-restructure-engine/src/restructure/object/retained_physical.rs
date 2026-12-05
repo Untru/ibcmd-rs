@@ -127,8 +127,9 @@ fn retained_attribute(
         AttributeWrapper::Plain(_) => document_attribute(item)?,
         _ => bail!("unsupported retained direct attribute wrapper"),
     };
+    let supported_usage = matches!(attribute.usage, None | Some(0..=2));
     ensure!(
-        attribute.indexing == Some(0) && matches!(attribute.usage, None | Some(0..=2)),
+        attribute.indexing == Some(0) && supported_usage,
         "retained physical owner requires an unindexed direct attribute"
     );
     Ok(attribute)
@@ -227,7 +228,11 @@ impl RetainedPhysicalOwner {
         let mut names = BTreeSet::new();
         for (actual, collection, values) in owner_collections(metadata_kind, row)? {
             if actual == class {
-                let Coll::Children("Attribute", wrappers) = collection else {
+                let Coll::Children(
+                    ibcmd_metadata_model::metadata_model::metadata_kind::ATTRIBUTE_KIND,
+                    wrappers,
+                ) = collection
+                else {
                     bail!("retained physical owner attribute collection has the wrong layout");
                 };
                 for item in values {

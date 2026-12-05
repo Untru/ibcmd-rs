@@ -36,6 +36,24 @@ pub const COMMON_MODULE_KIND: &str = "CommonModule";
 pub const SUBSYSTEM_KIND: &str = "Subsystem";
 pub const SUBSYSTEM_OWNER_SEPARATOR: &str = ".Subsystem.";
 
+/// Root families with the ordinary own reference-field storage model used
+/// by retained metadata membership projections. The apply engine must
+/// independently prove the descriptor and physical preimage before writing.
+#[must_use]
+pub fn retained_own_attribute_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        CATALOG_KIND
+            | DOCUMENT_KIND
+            | EXCHANGE_PLAN_KIND
+            | crate::characteristic_chart::KIND
+            | crate::account_chart::KIND
+            | crate::calculation_families::CHART_KIND
+            | crate::business_task::BUSINESS_PROCESS
+            | crate::business_task::TASK
+    )
+}
+
 /// Whether a row's kind is the configuration's own common-template family.
 #[must_use]
 pub const fn is_common_template_kind(kind: &str) -> bool {

@@ -15,6 +15,7 @@ pub mod index;
 // The metadata XML element tree is `ibcmd-metadata-blob`'s, beside the
 // packers that read the same XML.
 pub use ibcmd_metadata_blob::xml;
+pub use ibcmd_schema::metadata_kind;
 pub use ibcmd_xml::names as xml_names;
 
 // Shared encoders owned by the simple-objects track: type descriptions,

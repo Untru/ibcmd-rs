@@ -261,7 +261,10 @@ impl ObjectKind {
                 .find_map(|(class, collection)| {
                     matches!(
                         collection,
-                        ibcmd_restructure::descriptor::Coll::Children("Attribute", _)
+                        ibcmd_restructure::descriptor::Coll::Children(
+                            ibcmd_metadata_model::metadata_model::metadata_kind::ATTRIBUTE_KIND,
+                            _
+                        )
                     )
                     .then_some(*class)
                 })
