@@ -289,11 +289,11 @@ mod tests {
     use crate::borrowed_languages::serialize;
 
     const FIXTURE: &[u8] =
-        include_bytes!("../../../tests/fixtures/extension-adoption/adopted-enum/ProbeEnum.mdo");
+        include_bytes!("../tests/fixtures/extension-adoption/adopted-enum/ProbeEnum.mdo");
     const ORDINARY: &[u8] =
-        include_bytes!("../../../tests/fixtures/extension-adoption/adopted-enum/ordinary.xml");
+        include_bytes!("../tests/fixtures/extension-adoption/adopted-enum/ordinary.xml");
     const ADOPTED: &[u8] =
-        include_bytes!("../../../tests/fixtures/extension-adoption/adopted-enum/expected.xml");
+        include_bytes!("../tests/fixtures/extension-adoption/adopted-enum/expected.xml");
 
     #[test]
     fn restores_sparse_adopted_enum_values_and_preserves_owned_value() {

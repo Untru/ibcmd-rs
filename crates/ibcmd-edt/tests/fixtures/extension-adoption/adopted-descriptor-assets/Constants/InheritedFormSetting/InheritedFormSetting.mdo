@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Constant xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-000000000020"
+  extendedConfigurationObject="bb000000-0000-4000-8000-000000000020">
+  <name>InheritedFormSetting</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:ConstantExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension><types><state>Checked</state><type>ValueStorage</type></types></typeExtension>
+    <defaultForm>Extended</defaultForm>
+    <managerModule>Extended</managerModule>
+  </extension>
+  <producedTypes>
+    <managerType typeId="dd000001-0000-4000-8000-000000000020" valueTypeId="dd000011-0000-4000-8000-000000000020"/>
+    <valueManagerType typeId="dd000002-0000-4000-8000-000000000020" valueTypeId="dd000012-0000-4000-8000-000000000020"/>
+    <valueKeyType typeId="dd000003-0000-4000-8000-000000000020" valueTypeId="dd000013-0000-4000-8000-000000000020"/>
+  </producedTypes>
+  <defaultForm>CommonForm.InheritedPanel</defaultForm>
+</mdclass:Constant>

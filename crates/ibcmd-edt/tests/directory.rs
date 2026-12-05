@@ -393,6 +393,12 @@ fn edt_extension_adoption_retains_descriptor_assets() {
         .replace(
             "</mdclass:Configuration>",
             concat!(
+                "<chartsOfCharacteristicTypes>ChartOfCharacteristicTypes.InheritedChart</chartsOfCharacteristicTypes>",
+                "<commonAttributes>CommonAttribute.InheritedAttribute</commonAttributes>",
+                "<commonCommands>CommonCommand.InheritedAction</commonCommands>",
+                "<commonCommands>CommonCommand.InheritedBuiltinAction</commonCommands>",
+                "<constants>Constant.InheritedSwitch</constants>",
+                "<constants>Constant.InheritedFormSetting</constants>",
                 "<enums>Enum.ProbeEnum</enums>",
                 "<eventSubscriptions>EventSubscription.NotifySubscription</eventSubscriptions>",
                 "<reports>Report.InheritedBareReport</reports>",
@@ -417,15 +423,11 @@ fn edt_extension_adoption_retains_descriptor_assets() {
     for (descriptor_path, contents) in [
         (
             "ProbeEnum.mdo",
-            &include_bytes!(
-                "../../../tests/fixtures/extension-adoption/adopted-enum/ProbeEnum.mdo"
-            )[..],
+            &include_bytes!("fixtures/extension-adoption/adopted-enum/ProbeEnum.mdo")[..],
         ),
         (
             "ManagerModule.bsl",
-            &include_bytes!(
-                "../../../tests/fixtures/extension-adoption/adopted-enum/ManagerModule.bsl"
-            )[..],
+            &include_bytes!("fixtures/extension-adoption/adopted-enum/ManagerModule.bsl")[..],
         ),
     ] {
         let path = SourcePath::new(format!("src/Enums/ProbeEnum/{descriptor_path}")).unwrap();
@@ -452,6 +454,43 @@ fn edt_extension_adoption_retains_descriptor_assets() {
         std::str::from_utf8(entry.bytes()).unwrap()
     };
 
+    let chart = xml("ChartsOfCharacteristicTypes/InheritedChart.xml");
+    assert!(chart.contains(r#"name="Characteristic.InheritedChart""#));
+    assert!(chart.contains("<Type/>"));
+    assert!(!chart.contains("<StandardAttributes>"));
+    let attribute = xml("CommonAttributes/InheritedAttribute.xml");
+    assert!(attribute.contains("<v8:Type>xs:string</v8:Type>"));
+    assert!(attribute.contains("<v8:Length>25</v8:Length>"));
+    assert!(!attribute.contains("<DataSeparation>"));
+    let command = xml("CommonCommands/InheritedAction.xml");
+    assert!(command.contains("<Group>CommandGroup.AdoptedGroup</Group>"));
+    assert!(command.contains("<CommandParameterType/>"));
+    assert!(command.contains("<xr:Property>CommandModule</xr:Property>"));
+    let builtin = xml("CommonCommands/InheritedBuiltinAction.xml");
+    assert!(builtin.contains("<Group>FormCommandBarImportant</Group>"));
+    assert!(!builtin.contains("<xr:PropertyState>"));
+    let constant = xml("Constants/InheritedSwitch.xml");
+    assert!(constant.contains("<v8:Type>xs:boolean</v8:Type>"));
+    assert!(
+        constant
+            .find("<xr:Property>ValueManagerModule</xr:Property>")
+            .unwrap()
+            < constant
+                .find("<xr:Property>ManagerModule</xr:Property>")
+                .unwrap()
+    );
+    assert!(!constant.contains("<UseStandardCommands>"));
+    let setting = xml("Constants/InheritedFormSetting.xml");
+    assert!(setting.contains("<v8:Type>v8:ValueStorage</v8:Type>"));
+    assert!(setting.contains("<DefaultForm>CommonForm.InheritedPanel</DefaultForm>"));
+    assert!(
+        setting
+            .find("<xr:Property>DefaultForm</xr:Property>")
+            .unwrap()
+            < setting
+                .find("<xr:Property>ManagerModule</xr:Property>")
+                .unwrap()
+    );
     assert!(xml("Roles/InheritedRole.xml").contains("<xr:Property>Rights</xr:Property>"));
     assert!(xml("Roles/InheritedRole/Ext/Rights.xml").contains("<name>Administration</name>"));
     assert!(!xml("Reports/InheritedBareReport.xml").contains("<xr:PropertyState>"));
@@ -491,6 +530,61 @@ fn edt_extension_adoption_retains_descriptor_assets() {
             .iter()
             .any(|entry| entry.path().as_str() == "Enums/ProbeEnum/Ext/ManagerModule.bsl")
     );
+
+    for (relative, before, after, diagnostic) in [
+        (
+            "Constants/InheritedFormSetting/InheritedFormSetting.mdo",
+            "CommonForm.InheritedPanel",
+            "CommonForm.",
+            "adopted constant default form and extension state disagree",
+        ),
+        (
+            "Constants/InheritedFormSetting/InheritedFormSetting.mdo",
+            "CommonForm.InheritedPanel",
+            "CommonForm.A.B",
+            "adopted constant default form and extension state disagree",
+        ),
+        (
+            "CommonCommands/InheritedAction/InheritedAction.mdo",
+            "CommandGroup.AdoptedGroup",
+            "MissingGroup",
+            "unsupported adopted common command group",
+        ),
+        (
+            "CommonCommands/InheritedAction/InheritedAction.mdo",
+            "CommandGroup.AdoptedGroup",
+            "CommandGroup.A.B",
+            "unsupported adopted common command group",
+        ),
+        (
+            "Constants/InheritedFormSetting/InheritedFormSetting.mdo",
+            "<defaultForm>Extended</defaultForm>",
+            "",
+            "adopted constant default form and extension state disagree",
+        ),
+        (
+            "CommonCommands/InheritedAction/InheritedAction.mdo",
+            "<commandParameterTypeExtension/>",
+            "<commandParameterTypeExtension><types/></commandParameterTypeExtension>",
+            "expected a plain language scalar",
+        ),
+        (
+            "CommonAttributes/InheritedAttribute/InheritedAttribute.mdo",
+            "<autoUse>DontUse</autoUse>",
+            "<autoUse>Use</autoUse>",
+            "unsupported adopted common attribute usage setting",
+        ),
+    ] {
+        let bytes =
+            std::fs::read_to_string(fixture.join("adopted-descriptor-assets").join(relative))
+                .unwrap();
+        assert!(bytes.contains(before));
+        let changed = bytes.replace(before, after);
+        let invalid =
+            replace_fixture_source(input.tree(), &format!("src/{relative}"), changed.as_bytes());
+        let error = edt_to_xml(&invalid, &options()).err().unwrap();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+    }
 
     let without_rights = SourceTree::new(
         input

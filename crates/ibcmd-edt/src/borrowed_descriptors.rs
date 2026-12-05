@@ -30,7 +30,27 @@ struct Shape {
     checked: Option<(&'static str, &'static str)>,
 }
 
-const SHAPES: [Shape; 10] = [
+const SHAPES: [Shape; 14] = [
+    Shape {
+        kind: "ChartOfCharacteristicTypes",
+        directory: "ChartsOfCharacteristicTypes",
+        checked: None,
+    },
+    Shape {
+        kind: "CommonAttribute",
+        directory: "CommonAttributes",
+        checked: None,
+    },
+    Shape {
+        kind: "CommonCommand",
+        directory: "CommonCommands",
+        checked: Some(("group", "Group")),
+    },
+    Shape {
+        kind: "Constant",
+        directory: "Constants",
+        checked: None,
+    },
     Shape {
         kind: "CommandGroup",
         directory: "CommandGroups",
@@ -112,11 +132,28 @@ const REPORT_BLOCKS: &[ExtensionBlock] = &[
     MANAGER_MODULE,
 ];
 const ENUM_BLOCKS: &[ExtensionBlock] = &[MANAGER_MODULE];
+const CONSTANT_BLOCKS: &[ExtensionBlock] = &[
+    ExtensionBlock {
+        edt: "valueManagerModule",
+        designer: "ValueManagerModule",
+        input: "ValueManagerModule.bsl",
+        output: "ValueManagerModule.bsl",
+    },
+    MANAGER_MODULE,
+];
+const COMMON_COMMAND_BLOCKS: &[ExtensionBlock] = &[ExtensionBlock {
+    edt: "commandModule",
+    designer: "CommandModule",
+    input: "CommandModule.bsl",
+    output: "CommandModule.bsl",
+}];
 
 fn known_blocks(kind: &str) -> &'static [ExtensionBlock] {
     match kind {
         "Role" => ROLE_BLOCKS,
         "Enum" => ENUM_BLOCKS,
+        "CommonCommand" => COMMON_COMMAND_BLOCKS,
+        "Constant" => CONSTANT_BLOCKS,
         "Report" => REPORT_BLOCKS,
         _ => &[],
     }
@@ -134,10 +171,31 @@ struct Descriptor {
     own: ObjectUuid,
     base: ObjectUuid,
     input: Vec<u8>,
-    extended_content: bool,
+    controls: Controls,
     enum_values: Option<EnumValues>,
+}
+
+#[derive(Default)]
+struct Controls {
+    extended_content: bool,
     extended_synonym: bool,
+    extended_default_form: bool,
     extended_blocks: BTreeSet<&'static str>,
+}
+
+fn has_type_extension(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ChartOfCharacteristicTypes" | "CommonAttribute" | "Constant" | "DefinedType"
+    )
+}
+
+fn simple_reference(reference: &str, prefix: &str) -> bool {
+    reference.strip_prefix(prefix).is_some_and(|name| {
+        !name.is_empty()
+            && !name.chars().any(|ch| ch == '.' || ch.is_whitespace())
+            && bounded::component(name).is_ok()
+    })
 }
 
 impl BorrowedDescriptors {
@@ -190,7 +248,7 @@ impl BorrowedDescriptors {
                 for block in known_blocks(shape.kind) {
                     let sidecar = format!("{directory}/{folder}/{}", block.input);
                     if paths.contains(sidecar.as_str())
-                        != descriptor.extended_blocks.contains(block.designer)
+                        != descriptor.controls.extended_blocks.contains(block.designer)
                     {
                         return Err(EdtError::new(format!(
                             "{path}: adopted {} state and sidecar disagree ({sidecar})",
@@ -249,7 +307,7 @@ impl BorrowedDescriptors {
                     .join(&entry.name)
                     .join("Ext")
                     .join(block.output);
-                if file.is_file() != entry.extended_blocks.contains(block.designer) {
+                if file.is_file() != entry.controls.extended_blocks.contains(block.designer) {
                     return Err(EdtError::new(format!(
                         "generated adopted {} sidecar disagrees with the declared state",
                         block.designer
@@ -306,12 +364,14 @@ impl Descriptor {
         }
         let controls = controls
             .ok_or_else(|| EdtError::new("adopted descriptor is missing extension controls"))?;
-        let (extended_content, extended_synonym, extended_blocks) =
-            Self::validate_controls(shape, root, controls)?;
-        // In the witnessed adopted forms and enumerations EDT can spell the true
+        let states = Self::validate_controls(shape, root, controls)?;
+        let extended_content = states.extended_content;
+        let extended_synonym = states.extended_synonym;
+        let extended_default_form = states.extended_default_form;
+        // In the witnessed adopted forms, constants and enumerations EDT can spell the true
         // default explicitly, while Designer omits it. A local override
         // needs a different property-state projection.
-        if matches!(shape.kind, "CommonForm" | "Enum")
+        if matches!(shape.kind, "CommonForm" | "Constant" | "Enum")
             && let Some(commands) = child(root, "useStandardCommands")?
             && leaf_text(commands)? != "true"
         {
@@ -319,9 +379,9 @@ impl Descriptor {
                 "unsupported adopted standard command override",
             ));
         }
-        let checked_type = if shape.kind == "DefinedType" {
+        let checked_type = if has_type_extension(shape.kind) {
             let extension = child(controls, "typeExtension")?
-                .ok_or_else(|| EdtError::new("adopted DefinedType lacks typeExtension"))?;
+                .ok_or_else(|| EdtError::new("adopted descriptor lacks typeExtension"))?;
             Some(borrowed_type::checked_type(root, controls, extension)?)
         } else {
             None
@@ -338,6 +398,35 @@ impl Descriptor {
                     )));
                 }
                 _ => return Err(EdtError::new("adopted command group has no category value")),
+            }
+        }
+        if shape.kind == "CommonCommand" {
+            let group = required_text(root, "group")?;
+            if group != "FormCommandBarImportant" && !simple_reference(&group, "CommandGroup.") {
+                return Err(EdtError::new("unsupported adopted common command group"));
+            }
+        }
+        if shape.kind == "CommonAttribute" {
+            for tag in ["autoUse", "dataSeparation"] {
+                if let Some(element) = child(root, tag)?
+                    && leaf_text(element)? != "DontUse"
+                {
+                    return Err(EdtError::new(
+                        "unsupported adopted common attribute usage setting",
+                    ));
+                }
+            }
+        }
+        if shape.kind == "Constant" {
+            let form = child(root, "defaultForm")?.map(leaf_text).transpose()?;
+            if extended_default_form != form.is_some()
+                || form
+                    .as_deref()
+                    .is_some_and(|form| !simple_reference(form, "CommonForm."))
+            {
+                return Err(EdtError::new(
+                    "adopted constant default form and extension state disagree",
+                ));
             }
         }
         let prepared_enum = (shape.kind == "Enum")
@@ -372,11 +461,19 @@ impl Descriptor {
                 let documented = matches!(name, "name" | "comment")
                     || matches!(
                         (shape.kind, name),
-                        ("DefinedType" | "Report" | "Enum", "producedTypes")
-                            | ("CommonForm" | "Enum", "useStandardCommands")
+                        (
+                            "ChartOfCharacteristicTypes"
+                                | "Constant"
+                                | "DefinedType"
+                                | "Report"
+                                | "Enum",
+                            "producedTypes"
+                        ) | ("CommonForm" | "Constant" | "Enum", "useStandardCommands")
+                            | ("CommonAttribute", "autoUse" | "dataSeparation")
                             | ("Enum", "enumValues")
                     )
                     || extended_synonym && name == "synonym"
+                    || extended_default_form && name == "defaultForm"
                     || Some(name) == retained;
                 if !documented {
                     return Err(EdtError::new(format!(
@@ -447,6 +544,18 @@ impl Descriptor {
                 ));
             }
         }
+        if matches!(shape.kind, "CommonAttribute" | "Constant") {
+            // The ordinary codec requires these slots. In the adopted
+            // descriptor they are inherited and are omitted after encoding.
+            let mut source = String::new();
+            for tag in ["minValue", "maxValue"]
+                .into_iter()
+                .chain((shape.kind == "CommonAttribute").then_some("fillValue"))
+            {
+                source.push_str(&format!(r#"<{tag} xsi:type="core:UndefinedValue"/>"#));
+            }
+            append_staged_properties(&mut attrs, &mut nodes, &source)?;
+        }
         if shape.kind == "StyleItem" {
             // The ordinary codec requires a value even when an adopted style
             // controls only its type. Value is removed from the Designer projection.
@@ -460,13 +569,7 @@ impl Descriptor {
                 }
                 _ => return Err(EdtError::new("unsupported adopted style type")),
             };
-            let typed =
-                format!(r#"<stage xmlns:core="{CORE}" xmlns:xsi="{XSI}">{placeholder}</stage>"#);
-            let typed = XmlReader::from_slice(typed.as_bytes()).map_err(EdtError::source)?;
-            let typed = typed.root();
-            attrs.retain(|attr| !matches!(attr.kind(), AttributeKind::Namespace(Some(prefix)) if prefix == "core" || prefix == "xsi"));
-            attrs.extend(typed.attributes().iter().cloned());
-            nodes.extend_from_slice(typed.children());
+            append_staged_properties(&mut attrs, &mut nodes, placeholder)?;
         }
         let sparse = XmlElement::with_parts(sparse.name().clone(), attrs, nodes);
         let input = serialize(&document.with_root(sparse))?;
@@ -476,10 +579,8 @@ impl Descriptor {
             own,
             base,
             input,
-            extended_content,
+            controls: states,
             enum_values: prepared_enum.map(|(_, values)| values),
-            extended_synonym,
-            extended_blocks,
         }))
     }
 
@@ -487,7 +588,7 @@ impl Descriptor {
         shape: &Shape,
         root: &XmlElement,
         controls: &XmlElement,
-    ) -> Result<(bool, bool, BTreeSet<&'static str>), EdtError> {
+    ) -> Result<Controls, EdtError> {
         require_unqualified_element(&[root], controls)?;
         let frames = [root, controls];
         let mut attrs = controls
@@ -499,7 +600,12 @@ impl Descriptor {
                 && name.prefix().is_some()
                 && namespace(&frames, name.prefix()) == Some(XSI))
                 && attr.value().split_once(':').is_some_and(|(prefix, name)| {
-                    name.strip_suffix("Extension") == Some(shape.kind)
+                    name.strip_suffix("Extension")
+                        == Some(if shape.kind == "CommonCommand" {
+                            "BasicCommand"
+                        } else {
+                            shape.kind
+                        })
                         && namespace(&frames, Some(prefix)) == Some(EXTENSION)
                 })
         });
@@ -508,11 +614,10 @@ impl Descriptor {
         }
         let mut binding_checked = false;
         let mut property_checked = false;
-        let mut extended_content = false;
+        let mut states = Controls::default();
         let mut extended_form = false;
         let mut source_notify = false;
-        let mut extended_synonym = false;
-        let mut extended_blocks = BTreeSet::new();
+        let mut parameter_control = false;
         for node in controls.children() {
             let field = match node {
                 XmlNode::Element(field) => field,
@@ -525,15 +630,32 @@ impl Descriptor {
             };
             require_unqualified_element(&frames, field)?;
             let name = field.name().raw();
-            if shape.kind == "DefinedType" && name == "typeExtension" {
+            if has_type_extension(shape.kind) && name == "typeExtension" {
                 // The typed control is validated separately, including duplicates.
+                continue;
+            }
+            if shape.kind == "CommonCommand" && name == "commandParameterTypeExtension" {
+                if parameter_control || !leaf_text(field)?.is_empty() {
+                    return Err(EdtError::new(
+                        "unsupported adopted common command parameter type",
+                    ));
+                }
+                parameter_control = true;
+                continue;
+            }
+            if shape.kind == "Constant" && name == "defaultForm" {
+                if states.extended_default_form || leaf_text(field)? != "Extended" {
+                    return Err(EdtError::new("invalid adopted constant default form state"));
+                }
+                states.extended_default_form = true;
                 continue;
             }
             if let Some(block) = known_blocks(shape.kind)
                 .iter()
                 .find(|block| block.edt == name)
             {
-                if leaf_text(field)? != "Extended" || !extended_blocks.insert(block.designer) {
+                if leaf_text(field)? != "Extended" || !states.extended_blocks.insert(block.designer)
+                {
                     return Err(EdtError::new(format!(
                         "invalid adopted descriptor state for {name}"
                     )));
@@ -541,10 +663,10 @@ impl Descriptor {
                 continue;
             }
             if shape.kind == "Enum" && name == "synonym" {
-                if extended_synonym || leaf_text(field)? != "Extended" {
+                if states.extended_synonym || leaf_text(field)? != "Extended" {
                     return Err(EdtError::new("invalid adopted enum synonym state"));
                 }
-                extended_synonym = true;
+                states.extended_synonym = true;
                 continue;
             }
             if shape.kind == "EventSubscription" && name == "source" {
@@ -564,12 +686,12 @@ impl Descriptor {
                 continue;
             }
             if shape.kind == "FunctionalOption" && name == "content" {
-                if extended_content || leaf_text(field)? != "Extended" {
+                if states.extended_content || leaf_text(field)? != "Extended" {
                     return Err(EdtError::new(
                         "invalid adopted functional option content state",
                     ));
                 }
-                extended_content = true;
+                states.extended_content = true;
                 continue;
             }
             let checked = if name == "extendedConfigurationObject" {
@@ -589,16 +711,17 @@ impl Descriptor {
             *checked = true;
         }
         if !binding_checked
-            || property_checked != (shape.checked.is_some() && !extended_content)
+            || property_checked != (shape.checked.is_some() && !states.extended_content)
             || shape.kind == "CommonForm" && !extended_form
-            || shape.kind == "Role" && !extended_blocks.contains("Rights")
+            || shape.kind == "Role" && !states.extended_blocks.contains("Rights")
             || shape.kind == "EventSubscription" && !source_notify
+            || shape.kind == "CommonCommand" && !parameter_control
         {
             return Err(EdtError::new(
                 "adopted descriptor is missing a checked property",
             ));
         }
-        Ok((extended_content, extended_synonym, extended_blocks))
+        Ok(states)
     }
 
     fn designer(&self, bytes: &[u8]) -> Result<Vec<u8>, EdtError> {
@@ -618,9 +741,9 @@ impl Descriptor {
             ));
         }
         let mut sparse = properties.clone();
-        let retained = if self.extended_content {
+        let retained = if self.controls.extended_content {
             Some("Content")
-        } else if self.shape.kind == "DefinedType" {
+        } else if has_type_extension(self.shape.kind) {
             Some("Type")
         } else if self.shape.kind == "CommonForm" {
             Some("FormType")
@@ -628,12 +751,16 @@ impl Descriptor {
             self.shape.checked.map(|(_, xml)| xml)
         };
         for node in properties.children() {
-            if let XmlNode::Element(field) = node
-                && !matches!(field.name().raw(), "Name" | "Comment")
-                && !(self.extended_synonym && field.name().raw() == "Synonym")
-                && Some(field.name().raw()) != retained
-            {
-                sparse = remove_child(&sparse, field.name().raw());
+            if let XmlNode::Element(field) = node {
+                let name = field.name().raw();
+                let preserve = matches!(name, "Name" | "Comment")
+                    || Some(name) == retained
+                    || self.controls.extended_synonym && name == "Synonym"
+                    || self.controls.extended_default_form && name == "DefaultForm"
+                    || self.shape.kind == "CommonCommand" && name == "CommandParameterType";
+                if !preserve {
+                    sparse = remove_child(&sparse, name);
+                }
             }
         }
         sparse = insert_before(&sparse, "Name", value("ObjectBelonging", "Adopted")?)?;
@@ -655,10 +782,13 @@ impl Descriptor {
         }
         let mut states: Vec<_> = known_blocks(self.shape.kind)
             .iter()
-            .filter(|block| self.extended_blocks.contains(block.designer))
+            .filter(|block| self.controls.extended_blocks.contains(block.designer))
             .map(|block| (block.designer, "Extended"))
             .collect();
-        if self.extended_content {
+        if self.controls.extended_default_form {
+            states.insert(0, ("DefaultForm", "Extended"));
+        }
+        if self.controls.extended_content {
             states.push(("Content", "Extended"));
         } else if self.shape.kind == "CommonForm" {
             states.push(("Form", "Extended"));
@@ -668,6 +798,20 @@ impl Descriptor {
         let object = attach_states(root, object, &states)?;
         serialize(&document.with_root(replace_child(root, object)))
     }
+}
+
+fn append_staged_properties(
+    attrs: &mut Vec<ibcmd_xml::Attribute>,
+    nodes: &mut Vec<XmlNode>,
+    source: &str,
+) -> Result<(), EdtError> {
+    let typed = format!(r#"<stage xmlns:core="{CORE}" xmlns:xsi="{XSI}">{source}</stage>"#);
+    let typed = XmlReader::from_slice(typed.as_bytes()).map_err(EdtError::source)?;
+    let typed = typed.root();
+    attrs.retain(|attr| !matches!(attr.kind(), AttributeKind::Namespace(Some(prefix)) if prefix == "core" || prefix == "xsi"));
+    attrs.extend(typed.attributes().iter().cloned());
+    nodes.extend_from_slice(typed.children());
+    Ok(())
 }
 
 fn attach_states(
