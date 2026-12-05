@@ -242,8 +242,9 @@ pub(super) fn guard(table: &str, filter: &str, rows: &[RowMeta]) -> String {
         rows.len()
     );
     for row in rows {
-        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.{table} WITH (UPDLOCK, HOLDLOCK) WHERE FileName = N'{}' AND PartNo = {} AND CONVERT(bigint, DataSize) = {} AND DATALENGTH(BinaryData) = {} AND Attributes = {} AND CONVERT(varchar(27), Creation, 121) = '{}' AND CONVERT(varchar(27), Modified, 121) = '{}' AND HASHBYTES('SHA2_256', BinaryData) = 0x{}) <> 1 THROW 57209, 'Pending {table} row drifted', 1;",
-            quote_string(&row.name), row.part, row.data_size, row.byte_len, row.attributes,
+        let name = quote_string(&row.name);
+        writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.{table} WITH (UPDLOCK, HOLDLOCK) WHERE FileName = N'{name}' AND PartNo = {} AND CONVERT(varbinary(max), CONVERT(nvarchar(max), FileName)) = CONVERT(varbinary(max), N'{name}') AND DATALENGTH(CONVERT(nvarchar(max), FileName)) = DATALENGTH(N'{name}') AND CONVERT(bigint, DataSize) = {} AND DATALENGTH(BinaryData) = {} AND Attributes = {} AND CONVERT(varchar(27), Creation, 121) = '{}' AND CONVERT(varchar(27), Modified, 121) = '{}' AND HASHBYTES('SHA2_256', BinaryData) = 0x{}) <> 1 THROW 57209, 'Pending {table} row drifted', 1;",
+            row.part, row.data_size, row.byte_len, row.attributes,
             quote_string(&row.creation), quote_string(&row.modified), row.sha256).unwrap();
     }
     sql

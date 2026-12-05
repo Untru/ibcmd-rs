@@ -1126,7 +1126,8 @@ fn require_judged_image(table: &str, judged: &[RowMeta], image: &[MainStorageRow
     for row in image {
         let key = (row.file_name.to_lowercase(), row.part_no);
         let same = expected.get(&key).is_some_and(|meta| {
-            u64::try_from(meta.data_size).ok() == Some(row.data_size)
+            meta.name == row.file_name
+                && u64::try_from(meta.data_size).ok() == Some(row.data_size)
                 && i32::from(meta.attributes) == row.attributes
                 && meta.creation == row.creation
                 && meta.modified == row.modified
@@ -1589,10 +1590,16 @@ fn bind_judged_stage(
 
 fn dynamic_metadata_preconditions(
     staged: &[RowMeta],
+    replaced: &[RowMeta],
     overlay: &[RowMeta],
     kind_metas: &[RowMeta],
 ) -> String {
     let mut precondition = dynamic_overlay::guard("ConfigSave", "1=1", staged);
+    precondition.push_str(&dynamic_overlay::guard(
+        "Config",
+        "FileName IN (SELECT FileName FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK))",
+        replaced,
+    ));
     precondition.push_str(&dynamic_overlay::guard(
         "Config",
         dynamic_overlay::CONFIG_FILTER,
@@ -1664,7 +1671,7 @@ pub fn prove_staged_metadata(
                 .ok_or_else(|| anyhow!("effective Config.{name} vanished"))
         })?;
     }
-    let mut proof = dynamic_metadata_preconditions(&staged, &overlay, &kind_metas);
+    let mut proof = dynamic_metadata_preconditions(&staged, &replaced, &overlay, &kind_metas);
     proof.push_str("IF EXISTS (SELECT 1 FROM dbo.Params WITH (UPDLOCK, HOLDLOCK) WHERE FileName LIKE N'%[_]dynupdate[_]%') THROW 57316, 'Unmeasured Params overlay appeared', 1;\n");
     Ok(proof)
 }
@@ -1886,7 +1893,8 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     // the parity writes touch.
     // Core activation binds stage names and bytes; dynamic publication also copies row
     // headers, so bind the entire judged stage before either publication or no-op cleanup.
-    let mut precondition = dynamic_metadata_preconditions(&staged, &overlay, &kind_metas);
+    let mut precondition =
+        dynamic_metadata_preconditions(&staged, &replaced, &overlay, &kind_metas);
     if initial_85 {
         precondition.push_str("IF EXISTS (SELECT 1 FROM dbo.Params WITH (UPDLOCK, HOLDLOCK) WHERE FileName LIKE N'%[_]dynupdate[_]%') THROW 57316, 'Unmeasured 8.5 Params overlay appeared', 1;\n");
     }
@@ -3689,7 +3697,12 @@ mod tests {
         )
         .unwrap()
         .with_consumed_stage_rows(vec![consumed])
-        .with_precondition_sql(dynamic_overlay::guard("ConfigSave", "1=1", &stage));
+        .with_precondition_sql(dynamic_metadata_preconditions(
+            &stage,
+            &stage[..4],
+            &[],
+            &[],
+        ));
         assert!(plan.is_no_op());
         let sql = render_main_activation_sql("lab", &plan, None).unwrap().sql;
         let guard = sql.find("Pending ConfigSave row drifted").unwrap();
@@ -3697,6 +3710,13 @@ mod tests {
         assert!(sql.find("THROW 57204").unwrap() < guard);
         assert!(guard < sql.find("DELETE FROM dbo.ConfigSave;").unwrap());
         assert_eq!(sql.matches("Pending ConfigSave row drifted").count(), 5);
+        let ordinary = sql
+            .find("WHERE FileName IN (SELECT FileName FROM dbo.ConfigSave WITH (UPDLOCK, HOLDLOCK))) <> 4")
+            .unwrap();
+        assert!(guard < ordinary && ordinary < sql.find("DELETE FROM dbo.ConfigSave;").unwrap());
+        assert!(sql.contains(&format!(
+            "FileName = N'{MODULE}' AND PartNo = 0 AND CONVERT(varbinary(max), CONVERT(nvarchar(max), FileName)) = CONVERT(varbinary(max), N'{MODULE}')"
+        )));
         assert!(sql.contains("FileName = N'deleted' AND PartNo = 0"));
         assert!(!sql.contains("INSERT dbo.Config"));
     }
@@ -4008,12 +4028,13 @@ mod tests {
                     std::slice::from_ref(&row),
                 )
                 .unwrap();
-                for header in 0..3 {
+                for header in 0..4 {
                     let mut changed = row.clone();
                     match header {
                         0 => changed.attributes = 1,
                         1 => changed.creation = "2026-01-01 00:00:00.006".to_owned(),
                         2 => changed.modified = "2026-01-01 00:00:00.009".to_owned(),
+                        3 => changed.file_name.make_ascii_uppercase(),
                         _ => unreachable!(),
                     }
                     let error =

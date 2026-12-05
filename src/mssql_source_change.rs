@@ -1002,7 +1002,8 @@ fn classify_supported_body(
         }
         let body = format!("{template_dir}/Ext/{}", kind.source_file());
         require_existing(inventory, &body, "template body")?;
-        let mut source_paths = vec![inventory.file(&body)?.unwrap().path.clone()];
+        let body_file = inventory.file(&body)?.expect("required body exists");
+        let mut source_paths = vec![body_file.path.clone()];
         if kind == TemplateKind::HtmlDocument {
             let prefix = windows_path_key(&format!("{template_dir}/Ext/Template/"));
             source_paths.extend(
@@ -1011,6 +1012,30 @@ fn classify_supported_body(
                     .filter(|file| windows_path_key(file.path()).starts_with(&prefix))
                     .map(|file| file.path.clone()),
             );
+        }
+        if kind == TemplateKind::DataCompositionSchema {
+            let bytes = body_file
+                .verified_bytes()
+                .ok_or_else(|| SourceChangeError::UnverifiedSourceBytes(body.clone()))?;
+            let xml = std::str::from_utf8(bytes)
+                .map_err(|error| SourceChangeError::Io(format!("{body}: {error}")))?;
+            let has_companion =
+                ibcmd_compiler::compiler::bodies::dcs_2_21::has_absolute_png_companion(xml)
+                    .map_err(|error| SourceChangeError::Io(format!("{body}: {error:#}")))?;
+            if has_companion {
+                let picture = format!(
+                    "{template_dir}/Ext/Template/{}",
+                    ibcmd_schema::DCS_PICTURE_PNG_FILE
+                );
+                require_existing(inventory, &picture, "DCS picture companion")?;
+                source_paths.push(
+                    inventory
+                        .file(&picture)?
+                        .expect("required companion exists")
+                        .path
+                        .clone(),
+                );
+            }
         }
         if !source_paths
             .iter()
@@ -2223,6 +2248,56 @@ mod tests {
                 Err(SourceChangeError::UnsupportedSourcePath(_))
             ));
         }
+    }
+
+    #[test]
+    fn dcs_png_is_an_existing_member_of_the_template_source_closure() {
+        let body = "Catalogs/Owner/Templates/Main/Ext/Template.xml";
+        let picture = format!(
+            "Catalogs/Owner/Templates/Main/Ext/Template/{}",
+            ibcmd_schema::DCS_PICTURE_PNG_FILE
+        );
+        let absolute = ibcmd_schema::dcs_absolute_picture_xml(
+            "dcscor:value",
+            "d2p1",
+            ibcmd_schema::dcs_picture_values::READABLE_NAMESPACE,
+        );
+        let xml = format!(
+            "<document xmlns:dcscor=\"http://v8.1c.ru/8.1/data-composition-system/core\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n{absolute}</document>"
+        );
+        let tree = |xml: &str, png: Option<&str>| {
+            let inventory =
+                template_inventory("Catalogs", "DataCompositionSchema", xml, "", "owner");
+            let mut files: Vec<_> = inventory.files().cloned().collect();
+            files.extend(png.map(|contents| file(&picture, contents)));
+            SourceInventory::from_files(files).unwrap()
+        };
+        let active = tree(&xml, Some("old picture"));
+        let proposed = tree(&xml, Some("new picture"));
+        for selected in [body, picture.as_str()] {
+            assert_eq!(
+                source_body_closure_paths(&active, selected).unwrap(),
+                [body, &picture]
+            );
+            let plan = classify_source_change(
+                &active,
+                &proposed,
+                selected,
+                ActivationTarget::Main,
+                ActivationMode::Online,
+            )
+            .unwrap();
+            assert_eq!(plan.changed_paths(), &[picture.clone()]);
+            assert_eq!(plan.verified_sources().len(), 2);
+        }
+        let missing = tree(&xml, None);
+        assert!(matches!(
+            source_body_closure_paths(&missing, body),
+            Err(SourceChangeError::MissingRequiredPeer { path, .. }) if path == picture
+        ));
+        let unrelated = tree("<document>value.png</document>", Some("unrelated"));
+        assert_eq!(source_body_closure_paths(&unrelated, body).unwrap(), [body]);
+        assert!(source_body_closure_paths(&unrelated, &picture).is_err());
     }
 
     #[test]
