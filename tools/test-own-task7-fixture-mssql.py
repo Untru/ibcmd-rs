@@ -5,6 +5,8 @@ import os
 import pathlib
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location('fixture_runner', pathlib.Path(__file__).with_name('own-task7-fixture-mssql.py'))
@@ -14,6 +16,20 @@ FIXTURES = pathlib.Path(os.environ.get('IBCMD_TASK7_TEST_FIXTURES', str(RUN.REPO
 
 
 class FixtureTests(unittest.TestCase):
+    def test_unvalidated_output_never_becomes_a_deletion_identity(self):
+        case=SimpleNamespace(run=pathlib.Path('owned-case'),case_identity=('case',1,2),
+                            witness={'base':{'files':{}}},receipt={},export=mock.Mock(),
+                            clean_output=mock.Mock(),check_new_stage_paths=mock.Mock(),record=mock.Mock())
+        observed=('output',3,4)
+        with mock.patch.object(RUN.PHYS,'absent',return_value=True), \
+             mock.patch.object(pathlib.Path,'iterdir',return_value=iter(())), \
+             mock.patch.object(RUN.OWN,'path_identity',return_value=observed), \
+             mock.patch.object(RUN.PG,'read_output',return_value=({'ConfigDumpInfo.xml':b'bad'},observed)), \
+             mock.patch.object(RUN,'compare_source',side_effect=RuntimeError('unvalidated source')):
+            with self.assertRaisesRegex(RuntimeError,'unvalidated source'):
+                RUN.Case.compare_export(case,'export',{})
+        self.assertIsNone(case.clean_output.call_args.args[2])
+
     def test_both_exact_pinned_base_sources_have_complete_identities(self):
         for profile in RUN.PROFILES:
             with self.subTest(profile=profile):
