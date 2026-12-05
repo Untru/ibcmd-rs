@@ -522,7 +522,7 @@ mod tests {
             corrupted.packed.push(0);
             assert!(resolve_sql_cas_dependency_image(root.hash, [root, corrupted]).is_err());
         }
-        let unknown = manifest_with_format(&[("dependency", content.hash)], 80_314);
+        let unknown = manifest_with_format(&[("dependency", content.hash)], 80_315);
         assert!(resolve_sql_cas_dependency_image(unknown.hash, [unknown, content]).is_err());
     }
 
