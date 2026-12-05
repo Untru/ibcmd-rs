@@ -46,6 +46,11 @@
 - [ ] 7-extension-bundle-import. Implement complete preflight and atomic
   batch import on all three backends and both profiles, repeat and recovery;
   not independent named commits. [Design](design-extension-bundle.md).
+- [ ] 7-extension-save. Save the complete admitted settled local extension
+  graph as a standalone verified CFE on File/PostgreSQL/MSSQL and both
+  profiles. Preserve the original packed manifest and all logical payloads;
+  compare complete graph, refusal and nonmutation; wider prepared and
+  exact native container semantics remain separate. [Design](design-extension-save.md).
 - [ ] 7-data-separation-list. Implement the documented declarative separator
   name inventory on all three backends and both profiles, with protected
   read-only admission, exact metadata identity and refusal tests. Native

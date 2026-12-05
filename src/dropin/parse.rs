@@ -3522,15 +3522,17 @@ mod tests {
         for option in [vec!["--extension=E"], vec!["-e", "E"]] {
             let mut list = vec!["config", "save", "--db-name=b"];
             list.extend(option.iter().copied());
-            list.push("out.cf");
-            assert_eq!(
-                parse(&list),
-                Err(Refusal::UnsupportedOption {
-                    option: option[0].split('=').next().unwrap().to_string(),
-                    command: "infobase config save".to_string(),
-                }),
-                "{option:?}"
-            );
+            list.push("out.cfe");
+            match parse(&list) {
+                Ok(Invocation::Save(request)) => {
+                    assert_eq!(request.common.extension.as_deref(), Some("E"));
+                    assert_eq!(request.path, OsString::from("out.cfe"));
+                }
+                other => panic!("{option:?}: {other:?}"),
+            }
+        }
+        for option in ["--user=admin", "--remote=localhost", "--sqlcmd=unused"] {
+            assert!(parse(&["config", "save", "--db-name=b", "--extension=E", option, "out.cfe"]).is_err());
         }
         assert_eq!(
             parse(&["config", "save", "--db-name=b"]),
