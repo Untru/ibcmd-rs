@@ -309,6 +309,25 @@ pub(super) struct ReferenceLedger {
 }
 
 impl<'a> References<'a> {
+    pub(super) fn require_owner(
+        &self,
+        owner: &str,
+        reference: &str,
+        number: u64,
+        kind: &str,
+    ) -> Result<()> {
+        let entry = self.binding_id(wire_id(reference)?)?;
+        let table = entry
+            .table
+            .context("retained owner has no reference table")?;
+        ensure!(
+            wire_id(&entry.object)? == wire_id(owner)?
+                && table.number == number
+                && table.sql == format!("{kind}{number}"),
+            "retained owner reference allocation differs"
+        );
+        Ok(())
+    }
     pub(super) fn new(inputs: &'a Inputs, schema: &'a DbSchema, names: &'a DbNames) -> Self {
         Self {
             inputs,

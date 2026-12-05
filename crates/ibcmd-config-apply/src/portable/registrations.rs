@@ -71,6 +71,25 @@ pub(crate) fn registrationless_descriptor_scope(
     node_namespace(source, &owners.into_keys().collect(), relations, false)
 }
 
+pub(crate) fn registrationless_structural_scope(
+    source: &ConfigurationSnapshot,
+    profile: BootstrapProfile,
+    relations: Option<&NodeRelationCensus>,
+) -> Result<bool> {
+    let old = Rows::new(&source.active);
+    let stage = Rows::new(&source.staged);
+    let effective = old.overlay(&stage, &BTreeSet::new());
+    let owners = crate::restructure::bootstrap::retained_structural_registration_owners(
+        &old.packed_descriptor_inventory()?,
+        &effective.packed_descriptor_inventory()?,
+        profile,
+    )?;
+    if owners.values().any(|owner| owner.distributed) {
+        return Ok(false);
+    }
+    node_namespace(source, &owners.into_keys().collect(), relations, false)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Node {
     pub definition: PhysicalTable,

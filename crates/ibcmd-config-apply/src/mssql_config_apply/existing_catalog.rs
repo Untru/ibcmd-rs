@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};
-use ibcmd_restructure::service_cache::CATALOG_KIND;
+use ibcmd_restructure::service_cache::{CATALOG_KIND, DOCUMENT_KIND, EXCHANGE_PLAN_KIND};
 
 use crate::apply_check::{ChangeOp, NoteEvidence, ObjectOp, Verdict, s1};
 
@@ -40,17 +40,20 @@ pub(super) fn admit(
     );
     ensure!(
         check.objects.iter().all(|object| {
-            object.kind == CATALOG_KIND && object.op == ObjectOp::Changed && object.changes != 0
+            [CATALOG_KIND, DOCUMENT_KIND, EXCHANGE_PLAN_KIND].contains(&object.kind.as_str())
+                && object.op == ObjectOp::Changed
+                && object.changes != 0
         }),
-        "exact 1529 existing apply is evidenced only for changed Catalog descriptors"
+        "exact 1529 existing apply requires represented retained reference-owner descriptors"
     );
     let classification = s1::classify(check);
     ensure!(
         classification.refusals.is_empty()
             && classification.operations.iter().all(|operation| {
-                matches!(operation, s1::S1Operation::AddAttribute { object, .. } if object.kind == CATALOG_KIND)
+                matches!(operation, s1::S1Operation::AddAttribute { object, .. } if [CATALOG_KIND,DOCUMENT_KIND,EXCHANGE_PLAN_KIND].contains(&object.kind.as_str())
+                    && check.objects.iter().any(|descriptor| descriptor.kind==object.kind && descriptor.file_name.eq_ignore_ascii_case(&object.row)))
             }),
-        "exact 1529 structural apply is evidenced only for additive own Catalog attributes"
+        "exact 1529 structural apply requires additive own reference-owner attributes"
     );
     let mut comment_rows = HashSet::new();
     for note in &check.notes {
@@ -58,6 +61,10 @@ pub(super) fn admit(
             NoteEvidence::RootRestamped => {}
             NoteEvidence::Descriptor { kind, path, op }
                 if kind == CATALOG_KIND
+                    && check.objects.iter().any(|object| {
+                        object.kind == CATALOG_KIND
+                            && object.file_name.eq_ignore_ascii_case(&note.file_name)
+                    })
                     && path.iter().all(|segment| segment.label.is_none())
                     && path
                         .iter()

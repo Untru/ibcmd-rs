@@ -27,7 +27,7 @@ def sha_bytes(value):
     return hashlib.sha256(value).hexdigest()
 
 
-def run_case(args, root, root_identity, profile, manifest):
+def run_case(args, root, root_identity, profile, manifest, editor, declarations):
     work = root / ('file-' + profile)
     require(not work.exists(), 'disposable File case already exists')
     work.mkdir()
@@ -72,7 +72,7 @@ def run_case(args, root, root_identity, profile, manifest):
         original = work / 'original'
         invoke('baseline-export', database, 'config', 'export', original)
         baseline = REF.source_tree(original)
-        edited = REF.edit_source(profile, baseline)
+        edited = editor(profile, baseline)
         edit = work / 'edit'
         REF.write_tree(edit, edited)
         invoke('edit-import', database, 'config', 'import', edit)
@@ -87,10 +87,9 @@ def run_case(args, root, root_identity, profile, manifest):
         before_ids, _ = OWN.dump_info((original/'ConfigDumpInfo.xml').read_bytes(), profile)
         after_ids, _ = OWN.dump_info((out/'ConfigDumpInfo.xml').read_bytes(), profile)
         require(all(after_ids.get(name)==value for name,value in before_ids.items()), 'retained File identity differs')
-        expected = {'Catalog.CovTemplate.Attribute.'+name for name,_ in REF.ATTRIBUTES.values()}
-        require(set(after_ids)-set(before_ids) == expected, 'File metadata census differs')
-        for name, attr in REF.ATTRIBUTES.values():
-            require(after_ids['Catalog.CovTemplate.Attribute.'+name][0] == str(attr), 'new File attribute UUID differs')
+        require(set(after_ids)-set(before_ids) == set(declarations), 'File metadata census differs')
+        for name, attr in declarations.items():
+            require(after_ids[name][0] == str(attr), 'new File attribute UUID differs')
         settled = HELPER.sha(file)
         invoke('repeat', database, 'config', 'apply', '--dynamic=disable', '--force')
         require(HELPER.sha(file) == settled, 'File repeat changed database')
@@ -105,8 +104,10 @@ def run_case(args, root, root_identity, profile, manifest):
         invoke('restored-export', restored, 'config', 'export', recovery_out)
         require(REF.source_tree(recovery_out) == edited, 'restored File reapply differs')
         case.update(success=True, exact_export=True, exact_backup=True, byte_exact_repeat=True,
-                    exact_restored_reapply=True, reference_families=len(REF.TARGETS),
+                    exact_restored_reapply=True, new_reference_attributes=len(declarations),
                     staged_sha256=staged, settled_sha256=settled)
+        if not args.owner_fields:
+            case['reference_families']=len(REF.TARGETS)
     except Exception as error:
         case['error'] = str(error)
     finally:
@@ -137,6 +138,7 @@ def main():
     parser.add_argument('--commit', required=True)
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
+    parser.add_argument('--owner-fields', action='store_true', help='composed retained Document and ExchangePlan own field cohort')
     args = parser.parse_args()
     require(__debug__ and os.name=='nt' and LAB.resolve(strict=True).drive.upper()=='F:', 'owned F lab required')
     args.binary = args.binary.resolve(strict=True)
@@ -152,15 +154,23 @@ def main():
     if not args.execute:
         return 0
     require(args.confirm_owned_targets and eligible, 'confirmed owned targets and lab reserve required')
+    editor=REF.edit_source
+    declarations={'Catalog.CovTemplate.Attribute.'+name:identity for name,identity in REF.ATTRIBUTES.values()}
+    if args.owner_fields:
+        spec=importlib.util.spec_from_file_location('reference_owners',Path(__file__).with_name('own-retained-reference-owners-sql.py'))
+        owners=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(owners)
+        editor=owners.edit_source
+        declarations={kind+'.CovTemplate.Attribute.'+name:identity for kind,_,_,name,identity,_ in owners.OWNERS}
     root = LAB / ('own-retained-reference-file-' + uuid.uuid4().hex)
     root.mkdir()
     identity = OWN.path_identity(root)
     require(identity[0].parent == LAB.resolve(strict=True), 'File run escaped lab')
     manifest = {'build_info': build, 'binary_sha256': args.binary_sha256.lower(), 'fixture_commit': fixture[2],
                 'runner_sha256': HELPER.sha(Path(__file__)), 'source_runner_sha256': HELPER.sha(Path(REF.__file__)),
-                'cases': [], 'native_invocations': 0, 'complete': False}
+                'cases': [], 'scope': 'owner-fields' if args.owner_fields else 'catalog-target-families', 'native_invocations': 0, 'complete': False}
     for profile in REF.PROFILES:
-        if not run_case(args, root, identity, profile, manifest):
+        if not run_case(args, root, identity, profile, manifest,editor,declarations):
             print('case refused or cleanup incomplete', root/'manifest.json', flush=True)
             return 1
     manifest['complete'] = True

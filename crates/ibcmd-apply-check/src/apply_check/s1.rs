@@ -40,6 +40,15 @@ use super::tree_diff::ChangeOp;
 
 /// The kinds S1 restructures.
 const S1_KINDS: [&str; 2] = ["Catalog", "Document"];
+const EXCHANGE_PLAN_KIND: &str = "ExchangePlan";
+const OWN_ATTRIBUTE_PATH: [&str; 2] = ["ChildObjects", "Attribute"];
+
+fn retained_exchange_attribute(reason: &Reason) -> bool {
+    reason.kind == EXCHANGE_PLAN_KIND
+        && reason.rule == RuleId::ColumnAddedOrDropped
+        && matches!(reason.op, Some(ChangeOp::Added))
+        && labelled_path(reason, &OWN_ATTRIBUTE_PATH, 1).is_some()
+}
 
 /// A top-level object: `Catalog` and `_ДемоПартнеры`, and the Config row (or
 /// the file of a tree) that holds its descriptor.
@@ -399,7 +408,7 @@ fn refuse(code: RefusalCode, reason: &Reason, detail: &str) -> Refusal {
 /// The object a reason is on, when it is a top-level catalog or document:
 /// `Catalog._ДемоПартнеры` of kind `Catalog`.
 fn top_level_object(reason: &Reason) -> Option<ObjectId> {
-    if !S1_KINDS.contains(&reason.kind.as_str()) {
+    if !S1_KINDS.contains(&reason.kind.as_str()) && !retained_exchange_attribute(reason) {
         return None;
     }
     let name = reason.object.strip_prefix(&format!("{}.", reason.kind))?;
@@ -456,7 +465,7 @@ fn one(reason: &Reason) -> Taken {
     if reason.kind == "Configuration" {
         return configuration(reason);
     }
-    if !S1_KINDS.contains(&reason.kind.as_str()) {
+    if !S1_KINDS.contains(&reason.kind.as_str()) && !retained_exchange_attribute(reason) {
         return Taken::Refused(refuse(
             RefusalCode::KindOutsideS1,
             reason,
@@ -472,7 +481,7 @@ fn one(reason: &Reason) -> Taken {
             _ => Taken::Refused(refuse(RefusalCode::ObjectRemoved, reason, "")),
         },
         RuleId::ColumnAddedOrDropped => {
-            let Some(attribute) = labelled_path(reason, &["ChildObjects", "Attribute"], 1) else {
+            let Some(attribute) = labelled_path(reason, &OWN_ATTRIBUTE_PATH, 1) else {
                 return Taken::Refused(refuse(
                     RefusalCode::ChildOutsideS1,
                     reason,
@@ -773,6 +782,41 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn ordinary_exchange_plan_admission_is_only_top_level_own_attribute_additions() {
+        let build = |op| {
+            reason(
+                RuleId::ColumnAddedOrDropped,
+                "ExchangePlan",
+                "ExchangePlan.X",
+                vec![seg("ChildObjects", None), seg("Attribute", Some("A"))],
+                Some(op),
+            )
+        };
+        let accepted = classify(&verdict(vec![build(ChangeOp::Added)]));
+        assert!(accepted.accepted());
+        assert!(
+            matches!(&accepted.operations[..],[S1Operation::AddAttribute{object,..}] if object.kind==EXCHANGE_PLAN_KIND)
+        );
+        let mut nested = build(ChangeOp::Added);
+        nested.object = "ExchangePlan.X.Form.F".into();
+        let section = reason(
+            RuleId::TabularSectionColumnAddedDroppedMoved,
+            "ExchangePlan",
+            "ExchangePlan.X",
+            vec![
+                seg("ChildObjects", None),
+                seg("TabularSection", Some("T")),
+                seg("ChildObjects", None),
+                seg("Attribute", Some("A")),
+            ],
+            Some(ChangeOp::Added),
+        );
+        for rejected in [build(ChangeOp::Removed), nested, section] {
+            assert!(!classify(&verdict(vec![rejected])).accepted());
+        }
     }
 
     #[test]

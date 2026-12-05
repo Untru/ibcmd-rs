@@ -355,7 +355,7 @@ pub fn plan_change(
             || (needs_structural
                 && lifecycle.is_none()
                 && context.configuration_registration_absent == Some(true)
-                && super::registrations::registrationless_descriptor_scope(
+                && super::registrations::registrationless_structural_scope(
                     source,
                     context.profile,
                     context.node_relations.as_ref(),

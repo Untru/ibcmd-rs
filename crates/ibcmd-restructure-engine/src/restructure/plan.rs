@@ -945,7 +945,9 @@ fn collect_order(node: &Brace, out: &mut HashMap<String, usize>) {
     if let (Some(class), Some(count)) = (
         members.first().and_then(Brace::as_atom),
         members.get(1).and_then(Brace::as_atom),
-    ) && (class == ROOT_CATALOGS || class == ROOT_DOCUMENTS)
+    ) && (class == ROOT_CATALOGS
+        || class == ROOT_DOCUMENTS
+        || class == ibcmd_restructure::service_cache::EXCHANGE_PLAN_CLASS)
         && let Ok(count) = count.parse::<usize>()
         && members.len() == count + 2
         && members[2..].iter().all(|member| member.as_atom().is_some())
@@ -1041,12 +1043,42 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             let row = rows
                 .get(&change.owner)
                 .with_context(|| format!("the {which} image has no descriptor {}", change.owner))?;
-            ObjectFacts::parse(&parse_row(&row_bytes(row))?).with_context(|| {
-                format!(
-                    "the {which} descriptor {} is not a catalog or a document this prototype reads",
-                    change.owner
-                )
-            })
+            let parsed = parse_row(&row_bytes(row))?;
+            match ObjectFacts::parse(&parsed) {
+                Ok(facts) => Ok(facts),
+                Err(original) => {
+                    // The record tag alone does not identify an arbitrary
+                    // owner family. Only a declared root ExchangePlan can
+                    // enter the retained own-attribute path.
+                    let root = configuration_uuid(&inputs.root_row)?;
+                    let descriptor = inputs
+                        .staged
+                        .old_descriptors
+                        .get(&root)
+                        .context("configuration descriptor missing")?;
+                    let root=ibcmd_metadata_model::metadata_model::root::export::configuration_service_facts(&parse_row(&row_bytes(descriptor))?)?;
+                    let owner = root
+                        .children
+                        .iter()
+                        .flat_map(|(kind, ids)| {
+                            ids.iter()
+                                .filter(|id| id.eq_ignore_ascii_case(&change.owner))
+                                .map(move |_| kind.as_str())
+                        })
+                        .collect::<Vec<_>>();
+                    if owner.as_slice() == [ibcmd_restructure::service_cache::EXCHANGE_PLAN_KIND] {
+                        crate::restructure::object::RetainedExchangePlan::parse(&parsed)
+                            .map(ObjectFacts::ExchangePlan)
+                    } else {
+                        Err(original).with_context(|| {
+                            format!(
+                                "the {which} descriptor {} is not a represented structural owner",
+                                change.owner
+                            )
+                        })
+                    }
+                }
+            }
         };
         let old = read(&inputs.staged.old_descriptors, "stored")?;
         let new = read(&inputs.staged.new_descriptors, "staged")?;
@@ -1365,6 +1397,37 @@ fn plan_object(
         .with_context(|| format!("the stored DBSchema has no table {object}"))?;
     let old_view = stored.schema.view(old_position)?;
     let old_fields = old_view.fields()?;
+    if let ObjectFacts::ExchangePlan(node) = &item.old {
+        stored.references.require_owner(
+            &node.uuid,
+            &node.ref_type,
+            item.number,
+            kind.table_kind(),
+        )?;
+        let mut expected = node.base_entry(item.number)?;
+        let at = crate::restructure::schema::TableView::new(&expected)?
+            .fields()?
+            .len();
+        for (at, attribute) in (at..).zip(&node.attributes) {
+            let number = stored
+                .main_names
+                .number_of(
+                    &attribute.uuid,
+                    ibcmd_restructure::names::ATTRIBUTE_FIELD_KIND,
+                )
+                .context("retained node attribute has no allocation")?;
+            let field = FieldEntry::new(
+                &format!("Fld{number}"),
+                false,
+                stored.references.types(attribute)?,
+            );
+            insert_field(&mut expected, at, &field)?;
+        }
+        anyhow::ensure!(
+            expected == stored.schema.tables()[old_position],
+            "retained ExchangePlan main schema differs from initial typed owner projection"
+        );
+    }
     check_stored_fields(&item.old, &old_view, &old_fields, stored.main_names)?;
     check_stored_sections(&item.old, &old_view, stored.main_names)?;
     let has_folder = old_fields.iter().any(|field| field.name == "Folder");
@@ -1966,10 +2029,7 @@ fn section_cache_rows(inputs: &Inputs, prepared: &[&Prepared]) -> Result<Vec<Row
     let changed: Vec<ChangedForCaches> = prepared
         .iter()
         .map(|item| ChangedForCaches {
-            kind: match item.new.kind() {
-                ObjectKind::Catalog => "Catalog",
-                ObjectKind::Document => "Document",
-            },
+            kind: item.new.kind().metadata_kind(),
             uuid: item.new.uuid().to_owned(),
             table_number: None,
             has_help: false,
@@ -2201,6 +2261,16 @@ fn versions_update(inputs: &Inputs, rows: &[&str]) -> Result<CacheUpdate> {
 fn check_object(old: &ObjectFacts, new: &ObjectFacts, change: &Change) -> Result<()> {
     if old.kind() != new.kind() || old.uuid() != new.uuid() || old.uuid() != change.owner {
         bail!("the changed descriptor is not the object the attributes sit in");
+    }
+    if let (ObjectFacts::ExchangePlan(before), ObjectFacts::ExchangePlan(after)) = (old, new) {
+        before.check_additions(after)?;
+        anyhow::ensure!(
+            change.removed.is_empty()
+                && change.retyped.is_empty()
+                && change.reindexed.is_empty()
+                && change.added.len() == after.attributes.len() - before.attributes.len(),
+            "retained ExchangePlan requires only own direct attribute additions"
+        );
     }
     let (before, after) = (old.shape(), new.shape());
     if before != after {

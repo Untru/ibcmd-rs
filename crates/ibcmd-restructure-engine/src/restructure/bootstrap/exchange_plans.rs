@@ -104,6 +104,26 @@ pub fn retained_registration_owners(
     effective: &BTreeMap<String, Vec<u8>>,
     profile: super::BootstrapProfile,
 ) -> Result<BTreeMap<String, RegistrationOwner>> {
+    retained_registration_owners_checked(active, effective, profile, false)
+}
+
+/// The structural consumer may add own fields to an ordinary node; the
+/// complete owner/registration identity and all other descriptor collections
+/// still have to be exact. Other publication paths keep the strict proof.
+pub fn retained_structural_registration_owners(
+    active: &BTreeMap<String, Vec<u8>>,
+    effective: &BTreeMap<String, Vec<u8>>,
+    profile: super::BootstrapProfile,
+) -> Result<BTreeMap<String, RegistrationOwner>> {
+    retained_registration_owners_checked(active, effective, profile, true)
+}
+
+fn retained_registration_owners_checked(
+    active: &BTreeMap<String, Vec<u8>>,
+    effective: &BTreeMap<String, Vec<u8>>,
+    profile: super::BootstrapProfile,
+    own_attributes: bool,
+) -> Result<BTreeMap<String, RegistrationOwner>> {
     let read = |packed: &BTreeMap<String, Vec<u8>>| {
         let graph = super::closed_descriptors::Graph::bind(packed, profile)?;
         let rows = super::normalized("exchange registration descriptor census", packed)?;
@@ -140,9 +160,24 @@ pub fn retained_registration_owners(
     let (old, old_raw) = read(active)?;
     let (new, new_raw) = read(effective)?;
     ensure!(
-        old == new && old_raw == new_raw,
+        old == new,
         "retained ExchangePlan registration owners changed"
     );
+    if own_attributes {
+        for (id, prior) in &old_raw {
+            let after = new_raw
+                .get(id)
+                .context("retained ExchangePlan owner absent")?;
+            if prior != after {
+                crate::restructure::object::retained_exchange_attribute_additions(prior, after)?;
+            }
+        }
+    } else {
+        ensure!(
+            old_raw == new_raw,
+            "retained ExchangePlan registration owners changed"
+        );
+    }
     Ok(old)
 }
 

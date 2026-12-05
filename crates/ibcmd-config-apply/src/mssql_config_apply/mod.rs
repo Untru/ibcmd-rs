@@ -1785,6 +1785,18 @@ pub fn plan_with_gate(
     // A gate that lets a restructuring through hands over the structure work: T-SQL for this
     // transaction and the cache rows it makes stale (docs/apply/own-apply.md, "Restructuring").
     let structure = structural_gate.take_structure();
+    let node_prefix = format!("_{}", ibcmd_restructure::names::EXCHANGE_NODE_KIND);
+    let changes_node = structure.as_ref().is_some_and(|phase| {
+        phase.tables.iter().any(|table| {
+            table.strip_prefix(&node_prefix).is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+    });
+    anyhow::ensure!(
+        !changes_node || !has_change_registrations,
+        "retained ExchangePlan own fields require actual configuration-registration table absence"
+    );
     anyhow::ensure!(
         registry_leaf.is_none() || structure.is_none(),
         "retained root leaf scope cannot mix structural work"

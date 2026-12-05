@@ -153,6 +153,11 @@ and `verify-change` / `review-change` to each integrated increment.
   stages and exact 1529 allocation, on all three backends and both builds.
   This covers populated plain Catalog owners; composite, new-target and
   broader structural owner/table-part transitions remain open.
+- [ ] 3b2b3. Retained reference-owner own attribute changes: use the
+  shared typed physical/schema and cache model, first qualifying a composed
+  Document and registration-free ExchangePlan owner stage on all six
+  backend/profile combinations with actual records, source and recovery.
+  See [retained owner design](design-retained-reference-owners.md).
 - [x] 5a. In `crates/ibcmd-restructure/src/`, render PostgreSQL DDL from the
   existing typed physical table model, without translating T-SQL. Test
   every represented column/index type, quoting, defaults and unsupported

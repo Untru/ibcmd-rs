@@ -133,6 +133,26 @@ fn rows_with_reference_targets(
     include_target: bool,
     targets: &[ReferenceTarget],
 ) -> BTreeMap<String, Vec<u8>> {
+    rows_with_owner_attributes(
+        scratch,
+        profile,
+        width,
+        extra_attribute,
+        include_target,
+        targets,
+        &[],
+    )
+}
+
+fn rows_with_owner_attributes(
+    scratch: &Scratch,
+    profile: BootstrapProfile,
+    width: u32,
+    extra_attribute: &str,
+    include_target: bool,
+    targets: &[ReferenceTarget],
+    owner_attributes: &[(&str, &str)],
+) -> BTreeMap<String, Vec<u8>> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let (folder, version, catalog) = match profile {
         BootstrapProfile::Platform83 => (
@@ -178,12 +198,17 @@ fn rows_with_reference_targets(
         BootstrapProfile::Platform85 => "8.5.1.1529",
     };
     let public = fixtures.join(format!("1c-fixtures/coverage/{runtime}/combined/native"));
-    for (_, folder, name) in targets {
+    for (kind, folder, name) in targets {
         let path = PathBuf::from(folder).join(format!("{name}.xml"));
-        files.push((
-            source.join(&path),
-            Arc::new(fs::read(public.join(path)).unwrap()),
-        ));
+        let mut descriptor = fs::read_to_string(public.join(&path)).unwrap();
+        if let Some((_, attributes)) = owner_attributes.iter().find(|(owner, _)| owner == kind) {
+            assert_eq!(descriptor.matches("<ChildObjects/>").count(), 1);
+            descriptor = descriptor.replace(
+                "<ChildObjects/>",
+                &format!("<ChildObjects>{attributes}</ChildObjects>"),
+            );
+        }
+        files.push((source.join(&path), Arc::new(descriptor.into_bytes())));
     }
     if include_target {
         let doc = ibcmd_metadata_model::metadata_model::xml::MetadataXml::parse(catalog.as_bytes())
@@ -562,6 +587,310 @@ fn populated_reference_additions_bind_every_retained_reference_family() {
 #[test]
 fn populated_reference_additions_preserve_registrationless_exchange_plan() {
     verify_retained_reference_families(EXTRA_REFERENCE_TARGETS);
+}
+
+#[test]
+fn populated_document_and_exchange_plan_own_reference_attributes() {
+    use crate::restructure::plan::NameAllocation;
+    let targets = EXTRA_REFERENCE_TARGETS
+        .iter()
+        .copied()
+        .filter(|(kind, _, _)| *kind == "Document" || *kind == "ExchangePlan")
+        .collect::<Vec<_>>();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let scratch = fixture();
+        let policy = if profile == BootstrapProfile::Platform85 {
+            NameAllocation::Platform85_1529
+        } else {
+            NameAllocation::AppendOnly
+        };
+        stage(
+            &scratch,
+            rows_with_owner_attributes(&scratch, profile, 12, "", false, &targets, &[]),
+        );
+        file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let names = DbNames::parse_row(
+            &db.config_rows("PARAMS")
+                .unwrap()
+                .into_iter()
+                .find(|row| row.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        let doc = format!(
+            "_Document{}",
+            names
+                .entries
+                .iter()
+                .find(|e| e.kind == "Document")
+                .unwrap()
+                .number
+        );
+        let node = format!(
+            "_Node{}",
+            names
+                .entries
+                .iter()
+                .find(|e| e.kind == "Node")
+                .unwrap()
+                .number
+        );
+        let definition = db.table(&doc).unwrap().clone();
+        let row = definition
+            .fields
+            .iter()
+            .map(|field| match field.kind {
+                FieldKind::Binary => Cell::Binary(vec![
+                    if field.name == "_IDRREF" { 7 } else { 0 };
+                    field.length as usize
+                ]),
+                FieldKind::RowVersion => Cell::RowVersion([0; 16]),
+                FieldKind::Bool => Cell::Bool(false),
+                FieldKind::Numeric => Cell::Number("0".into()),
+                FieldKind::VarString | FieldKind::FixedString => Cell::String("123".into()),
+                FieldKind::DateTime => Cell::DateTime(Timestamp([0; 7])),
+                FieldKind::Image => Cell::Binary(Vec::new()),
+                FieldKind::Text => Cell::String(String::new()),
+            })
+            .collect::<Vec<_>>();
+        drop(db);
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Rows {
+                table: &doc,
+                rows: &[row],
+            }])
+            .unwrap();
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let old = [&doc, &node]
+            .iter()
+            .map(|name| (db.table(name).unwrap().clone(), db.rows(name).unwrap()))
+            .collect::<Vec<_>>();
+        assert!(old.iter().all(|(_, rows)| !rows.is_empty()));
+        drop(db);
+        let ids = [
+            uuid::Uuid::from_u128(0x8750_2101).to_string(),
+            uuid::Uuid::from_u128(0x8750_2102).to_string(),
+        ];
+        let attributes = ids
+            .iter()
+            .zip(["DocumentRefField", "NodeRefField"])
+            .map(|(id, name)| {
+                named_reference_attribute("Catalog", "CovTemplate", name, id)
+                    .replace("<Use>ForItem</Use>", "")
+            })
+            .collect::<Vec<_>>();
+        stage(
+            &scratch,
+            rows_with_owner_attributes(
+                &scratch,
+                profile,
+                12,
+                "",
+                false,
+                &targets,
+                &[
+                    ("Document", &attributes[0]),
+                    ("ExchangePlan", &attributes[1]),
+                ],
+            ),
+        );
+        let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let report = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+            .unwrap_or_else(|error| panic!("{profile:?}: {error:#}"));
+        assert_eq!(report.restructured_tables, 2);
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let names_after = DbNames::parse_row(
+            &db.config_rows("PARAMS")
+                .unwrap()
+                .into_iter()
+                .find(|row| row.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        assert!(
+            names
+                .entries
+                .iter()
+                .all(|entry| names_after.entries.contains(entry))
+        );
+        let occupied = names
+            .entries
+            .iter()
+            .map(|e| e.number)
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut expected = if policy == NameAllocation::Platform85_1529 {
+            (1..=names.max)
+                .filter(|n| !occupied.contains(n))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        expected.extend(names.max + 1..=names.max + 2);
+        assert_eq!(names_after.number_of(&ids[1], "Fld"), Some(expected[0]));
+        assert_eq!(names_after.number_of(&ids[0], "Fld"), Some(expected[1]));
+        let params = db.config_rows("PARAMS").unwrap();
+        let plain = |name: &str| {
+            crate::restructure::names::inflate(
+                &params.iter().find(|r| r.file_name == name).unwrap().binary,
+            )
+            .unwrap()
+        };
+        let registry = crate::mssql_config_apply::si::parse(&plain(
+            crate::restructure::registry::REGISTRY_ROW,
+        ))
+        .unwrap();
+        let model = crate::restructure::xdto::Model::open(&plain(
+            ibcmd_restructure::service_cache::rows::XDTO,
+        ))
+        .unwrap();
+        let xml = std::str::from_utf8(model.xml()).unwrap();
+        for (id, owner, name) in [
+            (&ids[0], "Document", "DocumentRefField"),
+            (&ids[1], "Node", "NodeRefField"),
+        ] {
+            let record = &registry.records[registry.index_of(id).unwrap()];
+            assert_eq!(
+                record.parent,
+                names
+                    .entries
+                    .iter()
+                    .find(|entry| entry.kind == owner)
+                    .unwrap()
+                    .uuid
+            );
+            assert_eq!(record.name, name);
+            assert!(
+                xml.contains(&crate::restructure::caches::xdto_types::reference_property(
+                    name,
+                    "CatalogRef.CovTemplate",
+                    false
+                ))
+            );
+        }
+        for ((prior, rows), id) in old.iter().zip(&ids) {
+            let actual = db.table(&prior.name).unwrap().clone();
+            let current = db.rows(&prior.name).unwrap();
+            assert_eq!(current.len(), rows.len());
+            let field = format!("_FLD{}RREF", names_after.number_of(id, "Fld").unwrap());
+            let pos = actual.fields.iter().position(|f| f.name == field).unwrap();
+            assert_eq!(actual.fields[pos].length, 16);
+            for (before, after) in rows.iter().zip(&current) {
+                for (f, cell) in prior.fields.iter().zip(before) {
+                    if f.kind != FieldKind::RowVersion {
+                        let p = actual
+                            .fields
+                            .iter()
+                            .position(|next| next.name == f.name)
+                            .unwrap();
+                        assert_eq!(&after[p], cell, "{} {}", prior.name, f.name);
+                    }
+                }
+                assert_eq!(after[pos], Cell::Binary(vec![0; 16]));
+            }
+            db.verify_table_indexes(&prior.name).unwrap();
+        }
+        drop(db);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            before
+        );
+        let applied = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        assert!(
+            file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap()
+                .nothing_to_apply
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), applied);
+    }
+}
+
+#[test]
+fn retained_exchange_owner_attributes_reject_mixed_identity_or_shape_changes() {
+    use crate::restructure::{
+        caches::slots::{RecordMap, owner_record},
+        plan::NameAllocation,
+    };
+    use ibcmd_restructure::service_cache::EXCHANGE_PLAN_KIND;
+    let targets = &EXTRA_REFERENCE_TARGETS[EXTRA_REFERENCE_TARGETS.len() - 1..];
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for property in ["ThisNode", "CodeLength", "DistributedInfoBase"] {
+            let scratch = fixture();
+            let policy = if profile == BootstrapProfile::Platform85 {
+                NameAllocation::Platform85_1529
+            } else {
+                NameAllocation::AppendOnly
+            };
+            stage(
+                &scratch,
+                rows_with_owner_attributes(&scratch, profile, 12, "", false, targets, &[]),
+            );
+            file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+            let mut db = FileDb::open(&scratch.0).unwrap();
+            let names = DbNames::parse_row(
+                &db.config_rows("PARAMS")
+                    .unwrap()
+                    .into_iter()
+                    .find(|r| r.file_name == "DBNames")
+                    .unwrap()
+                    .binary,
+            )
+            .unwrap();
+            drop(db);
+            let owner = names
+                .entries
+                .iter()
+                .find(|e| e.kind == "Node")
+                .unwrap()
+                .uuid
+                .clone();
+            let attr = named_reference_attribute("Catalog", "CovTemplate", "RefNode", REFERENCE_ID)
+                .replace("<Use>ForItem</Use>", "");
+            let mut rows = rows_with_owner_attributes(
+                &scratch,
+                profile,
+                12,
+                "",
+                false,
+                targets,
+                &[("ExchangePlan", &attr)],
+            );
+            let mut tree = crate::restructure::plan::row_bytes(rows.get(&owner).unwrap());
+            let mut raw = ibcmd_restructure::brace::parse_row(&tree).unwrap();
+            let (_, tag) = owner_record(&raw).unwrap();
+            let map = RecordMap::new(EXCHANGE_PLAN_KIND, tag).unwrap();
+            let position = map.names[property];
+            let slot = &mut raw.as_list_mut().unwrap()[1].as_list_mut().unwrap()[position];
+            *slot = match property {
+                "ThisNode" => ibcmd_restructure::brace::Brace::atom(
+                    uuid::Uuid::from_u128(0x8750_2600).to_string(),
+                ),
+                "CodeLength" => ibcmd_restructure::brace::Brace::num(11),
+                "DistributedInfoBase" => ibcmd_restructure::brace::Brace::num(1),
+                _ => unreachable!(),
+            };
+            tree = ibcmd_restructure::brace::serialize_row(&raw);
+            rows.insert(owner, deflate(&tree).unwrap());
+            stage(&scratch, rows);
+            let path = scratch.0.join("1Cv8.1CD");
+            let before = fs::read(&path).unwrap();
+            let backup = fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap();
+            let error = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap_err();
+            assert!(
+                format!("{error:#}").contains("ExchangePlan"),
+                "{profile:?} {property}: {error:#}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+                backup
+            );
+        }
+    }
 }
 
 #[test]

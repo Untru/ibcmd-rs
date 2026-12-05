@@ -80,11 +80,14 @@ fn kind_name(kind: ObjectKind) -> &'static str {
     kind.metadata_kind()
 }
 
-fn entry_kind(kind: ObjectKind) -> Kind {
-    match kind {
+fn entry_kind(kind: ObjectKind) -> Result<Kind> {
+    Ok(match kind {
         ObjectKind::Catalog => Kind::Catalog,
         ObjectKind::Document => Kind::Document,
-    }
+        ObjectKind::ExchangePlan => anyhow::bail!(
+            "new ExchangePlan requires its shared initial and retained registration transition"
+        ),
+    })
 }
 
 fn row_text(stored: &[u8]) -> Vec<u8> {
@@ -254,6 +257,9 @@ pub fn in_platform_order(created: Vec<Created>, context: &Context) -> Result<Vec
         let class = match item.kind {
             ObjectKind::Catalog => CONTEXT_CLASSES[0],
             ObjectKind::Document => CONTEXT_CLASSES[1],
+            ObjectKind::ExchangePlan => {
+                anyhow::bail!("new ExchangePlan is not a Catalog/Document creation")
+            }
         };
         let position = collection_of(&all, class)?
             .objects
@@ -277,7 +283,7 @@ pub fn in_platform_order(created: Vec<Created>, context: &Context) -> Result<Vec
 /// sections of each with their line number and attributes.
 pub fn allocate(running: &mut Running, created: &[Created]) -> Result<()> {
     for item in created {
-        running.allocate(&item.uuid, entry_kind(item.kind).table_kind())?;
+        running.allocate(&item.uuid, entry_kind(item.kind)?.table_kind())?;
     }
     for item in created {
         for attribute in &item.members.attributes {
@@ -427,7 +433,7 @@ fn plan_created_with_filter_indexes(
 
     let entry = main_entry_with_filter_indexes(
         &EntryInput {
-            kind: entry_kind(item.kind),
+            kind: entry_kind(item.kind)?,
             facts: &item.facts,
             members: &item.members,
             names: &running.names_after,
@@ -487,7 +493,7 @@ pub fn extend_caches(
                 uuid: item.uuid.clone(),
                 table_number: Some(
                     names_after
-                        .number_of(&item.uuid, entry_kind(item.kind).table_kind())
+                        .number_of(&item.uuid, entry_kind(item.kind)?.table_kind())
                         .with_context(|| format!("{} has no table number", item.facts.name))?,
                 ),
                 has_help: item

@@ -7,7 +7,8 @@
 //! sections, and a *shape* -- the values of the object's own properties that decide the standard fields
 //! and indexes of its table, which must not change in the same stage.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use ibcmd_restructure::service_cache::EXCHANGE_PLAN_KIND;
 
 use crate::metadata_model::brace::Brace;
 use crate::restructure::catalog::{
@@ -18,6 +19,7 @@ use crate::restructure::catalog::{
 /// The kinds the plan handles, in the order the platform walks the kinds of a configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObjectKind {
+    ExchangePlan,
     Catalog,
     Document,
 }
@@ -26,6 +28,7 @@ impl ObjectKind {
     /// The shared metadata-family identity, for typed descriptor/cache routing.
     pub fn metadata_kind(self) -> &'static str {
         match self {
+            Self::ExchangePlan => EXCHANGE_PLAN_KIND,
             Self::Catalog => ibcmd_restructure::service_cache::CATALOG_KIND,
             Self::Document => ibcmd_restructure::service_cache::DOCUMENT_KIND,
         }
@@ -34,6 +37,7 @@ impl ObjectKind {
     /// The kind in `DBNames` that names the main table (`Reference20`, `Document39`).
     pub fn table_kind(self) -> &'static str {
         match self {
+            Self::ExchangePlan => ibcmd_restructure::names::EXCHANGE_NODE_KIND,
             Self::Catalog => "Reference",
             Self::Document => "Document",
         }
@@ -42,6 +46,7 @@ impl ObjectKind {
     /// The XDTO type of the object (`CatalogObject.X`).
     pub fn xdto_object(self) -> &'static str {
         match self {
+            Self::ExchangePlan => "ExchangePlanObject",
             Self::Catalog => "CatalogObject",
             Self::Document => "DocumentObject",
         }
@@ -50,6 +55,15 @@ impl ObjectKind {
     /// The properties an object of this kind has before its attributes, in the XDTO model.
     pub fn xdto_standard(self) -> &'static [&'static str] {
         match self {
+            Self::ExchangePlan => &[
+                "Ref",
+                "DeletionMark",
+                "Code",
+                "Description",
+                "SentNo",
+                "ReceivedNo",
+                "ThisNode",
+            ],
             Self::Catalog => &[
                 "IsFolder",
                 "Ref",
@@ -67,6 +81,17 @@ impl ObjectKind {
     /// The fields an object of this kind has before its attributes, in `DBSchema`.
     pub fn standard_fields(self) -> &'static [&'static str] {
         match self {
+            Self::ExchangePlan => &[
+                "ID",
+                "Version",
+                "Marked",
+                "Code",
+                "Description",
+                "SentNo",
+                "ReceivedNo",
+                "PredefinedID",
+                "LastUpdate",
+            ],
             Self::Catalog => &[
                 "ID",
                 "Version",
@@ -94,6 +119,10 @@ impl ObjectKind {
     /// information (`cf4abea7-...` for a catalog, `45e46cbc-...` for a document).
     pub fn attribute_class(self) -> &'static str {
         match self {
+            Self::ExchangePlan => {
+                crate::restructure::caches::members::attribute_class(EXCHANGE_PLAN_KIND)
+                    .expect("schema-declared exchange plan attributes")
+            }
             Self::Catalog => ATTRIBUTES,
             Self::Document => DOCUMENT_ATTRIBUTES,
         }
@@ -101,10 +130,145 @@ impl ObjectKind {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::ExchangePlan => "exchange plan",
             Self::Catalog => "catalog",
             Self::Document => "document",
         }
     }
+}
+
+/// Retained direct fields of an ordinary ExchangePlan. All bytes of the
+/// owner record and the other member collections are part of its shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetainedExchangePlan {
+    pub uuid: String,
+    pub name: String,
+    pub ref_type: String,
+    pub attributes: Vec<AttributeFacts>,
+    shape: Brace,
+    members: Vec<Brace>,
+    code_length: u32,
+    description_length: u32,
+    code_variable: bool,
+}
+
+impl RetainedExchangePlan {
+    pub fn parse(row: &Brace) -> Result<Self> {
+        use crate::restructure::caches::facts::ObjectFacts as CacheFacts;
+        use ibcmd_restructure::descriptor::{
+            Coll, owner_collections, validate_complete_member_collections,
+        };
+        validate_complete_member_collections(EXCHANGE_PLAN_KIND, row)?;
+        let facts = CacheFacts::parse(EXCHANGE_PLAN_KIND, row)?;
+        ensure!(
+            facts.number("DistributedInfoBase")? == 0
+                && facts.number("DataHistory")? == 0
+                && facts.number("IncludeConfigurationExtensions")? == 0,
+            "retained own ExchangePlan attributes require ordinary registration-free storage without history or extensions"
+        );
+        ensure!(
+            facts.slot("BasedOn")? == &Brace::List(vec![Brace::num(0), Brace::num(0)]),
+            "retained ExchangePlan has an unproved BasedOn relation"
+        );
+        let ref_type = facts.generated_type("Ref")?.type_id.clone();
+        let class = ObjectKind::ExchangePlan.attribute_class();
+        let mut attributes = Vec::new();
+        let mut members = Vec::new();
+        let mut identities = std::collections::BTreeSet::new();
+        for (actual, collection, values) in owner_collections(EXCHANGE_PLAN_KIND, row)? {
+            if actual == class {
+                for item in values {
+                    let attr = document_attribute(item)?;
+                    ensure!(
+                        attr.indexing == Some(0) && identities.insert(attr.uuid.clone()),
+                        "retained ExchangePlan own attribute index or identity is unproved"
+                    );
+                    attributes.push(attr);
+                    members.push(item.clone());
+                }
+            } else if matches!(collection, Coll::TabularSections { .. }) {
+                ensure!(
+                    values.is_empty(),
+                    "retained ExchangePlan tabular-section storage requires its own typed transition"
+                );
+            }
+        }
+        let mut shape = row.clone();
+        let collections = shape
+            .as_list_mut()
+            .context("retained owner shape is not a list")?;
+        let collection = collections
+            .iter_mut()
+            .find_map(|member| {
+                let list = member.as_list_mut()?;
+                (list.first().and_then(Brace::as_atom) == Some(class)).then_some(list)
+            })
+            .context("retained ExchangePlan own attribute collection absent")?;
+        collection.truncate(2);
+        collection[1] = Brace::num(0);
+        let code_length = u32::try_from(facts.number("CodeLength")?)?;
+        let description_length = u32::try_from(facts.number("DescriptionLength")?)?;
+        let code_variable = match facts.number("CodeAllowedLength")? {
+            0 => false,
+            1 => true,
+            _ => bail!("invalid retained ExchangePlan code length mode"),
+        };
+        Ok(Self {
+            uuid: facts.uuid,
+            name: facts.name,
+            ref_type,
+            attributes,
+            shape,
+            members,
+            code_length,
+            description_length,
+            code_variable,
+        })
+    }
+
+    pub fn check_additions(&self, after: &Self) -> Result<()> {
+        ensure!(
+            self.uuid == after.uuid && self.shape == after.shape,
+            "retained ExchangePlan non-attribute descriptor shape changed"
+        );
+        let old_ids = self
+            .attributes
+            .iter()
+            .map(|a| &a.uuid)
+            .collect::<std::collections::BTreeSet<_>>();
+        let retained = after
+            .attributes
+            .iter()
+            .zip(&after.members)
+            .filter(|(attr, _)| old_ids.contains(&attr.uuid))
+            .map(|(_, member)| member)
+            .collect::<Vec<_>>();
+        ensure!(
+            retained.len() == self.members.len() && retained.into_iter().eq(&self.members),
+            "retained ExchangePlan attributes were removed, reordered or changed"
+        );
+        ensure!(
+            after.attributes.len() > self.attributes.len(),
+            "retained ExchangePlan transition has no own attribute addition"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn base_entry(&self, number: u64) -> Result<Brace> {
+        ibcmd_restructure::schema::node_main_entry_with_shape(
+            number,
+            self.code_length,
+            self.description_length,
+            self.code_variable,
+        )
+    }
+}
+
+/// The same exact narrow descriptor transition is consumed by the Node
+/// registration namespace proof. It does not admit a changed registration
+/// identity or arbitrary descriptor modification.
+pub fn retained_exchange_attribute_additions(old: &Brace, new: &Brace) -> Result<()> {
+    RetainedExchangePlan::parse(old)?.check_additions(&RetainedExchangePlan::parse(new)?)
 }
 
 /// A document's descriptor as the table structure needs it.
@@ -211,6 +375,7 @@ impl DocumentFacts {
 /// A catalog or a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObjectFacts {
+    ExchangePlan(RetainedExchangePlan),
     Catalog(CatalogFacts),
     Document(DocumentFacts),
 }
@@ -234,6 +399,7 @@ impl ObjectFacts {
 
     pub fn kind(&self) -> ObjectKind {
         match self {
+            Self::ExchangePlan(_) => ObjectKind::ExchangePlan,
             Self::Catalog(_) => ObjectKind::Catalog,
             Self::Document(_) => ObjectKind::Document,
         }
@@ -241,6 +407,7 @@ impl ObjectFacts {
 
     pub fn uuid(&self) -> &str {
         match self {
+            Self::ExchangePlan(facts) => &facts.uuid,
             Self::Catalog(facts) => &facts.uuid,
             Self::Document(facts) => &facts.uuid,
         }
@@ -248,6 +415,7 @@ impl ObjectFacts {
 
     pub fn name(&self) -> &str {
         match self {
+            Self::ExchangePlan(facts) => &facts.name,
             Self::Catalog(facts) => &facts.name,
             Self::Document(facts) => &facts.name,
         }
@@ -255,6 +423,7 @@ impl ObjectFacts {
 
     pub fn attributes(&self) -> &[AttributeFacts] {
         match self {
+            Self::ExchangePlan(facts) => &facts.attributes,
             Self::Catalog(facts) => &facts.attributes,
             Self::Document(facts) => &facts.attributes,
         }
@@ -262,6 +431,7 @@ impl ObjectFacts {
 
     pub fn sections(&self) -> &[SectionFacts] {
         match self {
+            Self::ExchangePlan(_) => &[],
             Self::Catalog(facts) => &facts.sections,
             Self::Document(facts) => &facts.sections,
         }
@@ -271,6 +441,7 @@ impl ObjectFacts {
     /// name. Two rows of one object must agree on all of them for the plan to be a plain attribute add.
     pub fn shape(&self) -> Vec<(&'static str, i64)> {
         match self {
+            Self::ExchangePlan(_) => Vec::new(),
             Self::Catalog(facts) => vec![
                 ("Hierarchical", i64::from(facts.hierarchical)),
                 ("HierarchyType", facts.hierarchy_type),
@@ -298,6 +469,7 @@ impl ObjectFacts {
     /// only its tabular sections; the owner field of a subordinate catalog is not covered for those.
     pub fn check_supported(&self, own_attributes: bool) -> Result<()> {
         match self {
+            Self::ExchangePlan(_) => {}
             Self::Catalog(facts) => {
                 if facts.owners != 0 && own_attributes {
                     bail!(
@@ -324,6 +496,7 @@ impl ObjectFacts {
     /// `ForItem` attributes of the БСП, and the types case for `ForFolder`).
     pub fn nullable(&self, attribute: &AttributeFacts, has_folder: bool) -> bool {
         match self {
+            Self::ExchangePlan(_) => false,
             Self::Catalog(_) => has_folder && matches!(attribute.usage, Some(0) | Some(1)),
             Self::Document(_) => false,
         }

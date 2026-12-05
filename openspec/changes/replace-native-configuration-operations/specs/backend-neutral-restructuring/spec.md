@@ -93,6 +93,25 @@ new column with the native empty reference representation.
 - **THEN** the planner SHALL preserve every Node relation and its records while publishing the typed addition
 - **AND** an unproved Node owner, changed ExchangePlan, distributed plan or present configuration-registration relation SHALL require its own transition rather than treating registration as absent
 
+### Requirement: Retained reference owners publish their own new direct fields
+
+The structural planner SHALL bind each changed owner to its actual declared
+metadata family, stored field layout and complete retained descriptor graph.
+It SHALL reuse the typed data copy, derived caches and exact-build name
+allocation independently of the storage backend.
+
+#### Scenario: A Document and ordinary ExchangePlan gain own reference fields
+
+- **GIVEN** both owners have actual application records and the retained ExchangePlan is non-distributed with an exact registration-free Node namespace
+- **WHEN** one own-only stage adds unindexed direct reference attributes to their main tables without changing the other descriptor properties or member collections
+- **THEN** the plan SHALL publish the new fields and their typed empty values, preserving every existing non-version value, unrelated relation and retained allocation
+- **AND** the XDTO properties and registry member identities SHALL agree with the staged source; the source, repeat and recovery SHALL be verified on all three backends and both exact profiles
+
+#### Scenario: A reference-owner structural preimage does not agree
+
+- **WHEN** the owner has a changed registration identity, distributed registration, an unproved field allocation, an inconsistent descriptor or another unrepresented structural change
+- **THEN** the backend SHALL refuse before publication without replacing the staged preimage or the previous recovery state
+
 ### Requirement: Defined type expansion has no invented nesting ceiling
 
 The common typed pattern lowerer SHALL traverse declared defined-type

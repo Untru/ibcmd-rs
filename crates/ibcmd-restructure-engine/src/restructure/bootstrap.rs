@@ -18,7 +18,9 @@ mod constants;
 mod document_journals;
 mod enumerations;
 mod exchange_plans;
-pub use exchange_plans::{RegistrationOwner, retained_registration_owners};
+pub use exchange_plans::{
+    RegistrationOwner, retained_registration_owners, retained_structural_registration_owners,
+};
 mod existing_enum_order;
 mod existing_owned_forms;
 mod existing_owned_templates;

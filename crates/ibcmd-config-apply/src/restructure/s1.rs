@@ -129,11 +129,7 @@ fn phase_of(plan: &Plan, inputs: &Inputs) -> Result<StructurePhase> {
                 let prefix = format!("{}.", object.object_uuid.to_ascii_lowercase());
                 CreatedObject {
                     uuid: object.object_uuid.clone(),
-                    kind: match object.kind {
-                        crate::restructure::object::ObjectKind::Catalog => "Catalog",
-                        crate::restructure::object::ObjectKind::Document => "Document",
-                    }
-                    .to_owned(),
+                    kind: object.kind.metadata_kind().to_owned(),
                     files: inputs
                         .staged
                         .new_files
@@ -256,6 +252,21 @@ pub fn decide_plan(
         Ok(plan) => plan,
         Err(error) => return refuse(verdict, "", format!("{error:#}")),
     };
+    for operation in &classification.operations {
+        let checked = operation.object();
+        if !plan.objects.iter().any(|object| {
+            object.object_uuid.eq_ignore_ascii_case(&checked.row)
+                && object.kind.metadata_kind() == checked.kind
+                && object.object_name == checked.name
+        }) {
+            return refuse(
+                verdict,
+                &checked.row,
+                "the planned structural owner identity/family differs from the semantic check"
+                    .to_owned(),
+            );
+        }
+    }
 
     // The two decoders agree: the same objects, the same new, removed, widened and re-indexed attributes, the
     // same new tabular sections and new attributes of the sections there were (`Section.Attribute`).

@@ -36,15 +36,20 @@ impl ReusableNames {
                 && inputs.extensions.tables.is_empty()
                 && !prepared.is_empty()
                 && prepared.iter().all(|item| {
-                    matches!(&item.new, ObjectFacts::Catalog(facts) if !facts.hierarchical && facts.owners == 0 && facts.data_history == 0)
-                        && item.old.sections().is_empty()
+                    (match &item.new {
+                        ObjectFacts::Catalog(facts) => {
+                            !facts.hierarchical && facts.owners == 0 && facts.data_history == 0
+                        }
+                        ObjectFacts::Document(facts) => facts.data_history == 0,
+                        ObjectFacts::ExchangePlan(_) => true,
+                    }) && item.old.sections().is_empty()
                         && item.new.sections().is_empty()
                         && !item.change.added.is_empty()
                         && item.change.removed.is_empty()
                         && item.change.retyped.is_empty()
                         && item.change.reindexed.is_empty()
                 }),
-            "1529 reusable-name allocation requires an existing plain Catalog own attribute addition"
+            "1529 reusable-name allocation requires an existing ordinary reference-owner own attribute addition"
         );
         let mut full_reference_ledger = false;
         for item in prepared {
@@ -55,9 +60,14 @@ impl ReusableNames {
                     .iter()
                     .find(|attribute| attribute.uuid == *uuid)
                     .context("1529 additive Catalog attribute identity absent")?;
+                let usage = if item.new.kind() == ObjectKind::Catalog {
+                    Some(0)
+                } else {
+                    None
+                };
                 ensure!(
-                    attribute.indexing == Some(0) && attribute.usage == Some(0),
-                    "1529 reusable-name allocation requires an unindexed own Catalog field"
+                    attribute.indexing == Some(0) && attribute.usage == usage,
+                    "1529 reusable-name allocation requires an unindexed own reference-owner field"
                 );
                 let columns = field_columns(&FieldEntry::new(
                     ATTRIBUTE_FIELD_KIND,
