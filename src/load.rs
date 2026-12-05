@@ -837,7 +837,7 @@ pub(crate) fn load_cfe_source_with_reference_index(
     main: &crate::mssql_dump::extension::ResolvedIndexes,
     verify_context: impl FnOnce() -> Result<()>,
 ) -> std::result::Result<LoadReport, LoadError> {
-    cfe_worker::load_with_index(edited, base, output, version, main, verify_context)
+    cfe_worker::load_with_index(edited, base, output, version, main, false, verify_context)
 }
 
 /// The normal database adapter already bound the main configuration identity

@@ -253,6 +253,11 @@ pub fn infobase_help(program: &str) -> String {
                     путь к каталогу с файлами конфигурации
 
                 Дополнительные команды:
+                    all-extensions <path>
+                        Импорт полного каталога существующих локальных
+                        расширений: отдельный собственный компилятор для
+                        каждого дерева, одна подготовка ConfigCASSave.
+                        Примененную конфигурацию и реестр не меняет.
                     files
                         Импорт выбранных файлов конфигурации из XML: в
                         ConfigSave записываются только строки, которые
@@ -389,9 +394,15 @@ pub fn infobase_help(program: &str) -> String {
             load
                 Загрузка конфигурации из файла .cf: элементы файла
                 записываются как есть в подготовку загрузки (ConfigSave) вместе
-                со списком строк базы, которых в файле нет; применяет загрузку
-                штатный config apply. Файловая база (--db-path), PostgreSQL и
+                со списком строк базы, которых в файле нет; подготовка
+                применяется отдельной командой config apply. Файловая база (--db-path), PostgreSQL и
                 SQL Server
+
+                --extension=<name> | -e <name>
+                    Загрузить проверенный совместимый .cfe существующего
+                    локального расширения в ConfigCASSave без изменения
+                    активной конфигурации. Измеренные профили 27/85, пустая
+                    подготовка; структурные переходы отдельно.
 
                 <path>
                     путь к файлу конфигурации
@@ -528,7 +539,6 @@ mod tests {
         assert!(!help.contains("по-прежнему отправляются на штатный config apply"));
         for command in [
             "ibcmd infobase dump",
-            "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
             "ibcmd infobase config extension create",
             "ibcmd infobase config extension delete",
@@ -556,6 +566,8 @@ mod tests {
         assert!(help.contains("info [--out=<directory>]"));
         assert!(help.contains("status --base=<ConfigDumpInfo.xml>"));
         assert!(help.contains("objects --out=<directory>"));
+        assert!(help.contains("all-extensions <path>"));
+        assert!(!help.contains("ibcmd infobase config import all-extensions"));
         // import files is served (#363): described, not listed as refused
         assert!(!help.contains("ibcmd infobase config import files"));
         for word in ["--base-dir=<path>", "--partial", "--no-check", "<file> ..."] {

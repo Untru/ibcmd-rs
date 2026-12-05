@@ -135,6 +135,32 @@ class Case(NAMED.Case):
         self.receipt['scope']='own-pg-extension-bundle'
         self.handoff=None
 
+    def empty_import_control(self,current):
+        """Actual connected staging admission without seeding any registry."""
+        label='import-empty-noop'
+        self.require_case_identity()
+        path=self.run/(label+'-input'); identity=None
+        require(PHYS.absent(path),'owned empty import input already exists')
+        baseline={entry.name for entry in self.run.iterdir()}
+        try:
+            result=self.config(label+'-export',self.own_db,'config','export','all-extensions',path,accepted=None)
+            require(result.returncode==0 and not result.stderr,'cannot prepare empty own bundle')
+            before,identity=read_bundle(path,self.case_identity,{})
+            require(not before,'empty bundle contains children')
+            UPDATE.exact_snapshot(current,self.capture(label+'-before'))
+            result=self.config(label,self.own_db,'config','import','all-extensions',path,accepted=None)
+            stdout=result.stdout.decode('utf-8').replace('\r\n','\n')
+            require(result.returncode==0 and not result.stderr
+                and stdout=='[INFO] Импорт конфигурации из XML...\n[INFO] Импорт конфигурации из XML успешно завершен\n',
+                'empty bundle import did not succeed exactly')
+            UPDATE.exact_snapshot(current,self.capture(label+'-after'))
+            require(read_bundle(path,self.case_identity,{})==(before,identity),'empty bundle source changed')
+            self.receipt[label+'-proof']={'exit':result.returncode,'source_exact':True,'full_sql_census_exact':True,'empty_stage':True}
+            self.record()
+        finally:
+            try: self.clean_output(label+'-cleanup',path,identity)
+            finally: self.check_new_stage_paths(label,baseline,path)
+
     def publish_handoff(self,build):
         """Publish one sized synthetic graph after successful DB/scratch cleanup."""
         require(self.handoff is not None and self.receipt['success'] and OWN.cleanup_complete(self.receipt),
@@ -294,6 +320,12 @@ class Case(NAMED.Case):
         self.receipt['empty_data_separation_proof']={'exit':query.returncode,'stdout_bytes':0,'full_sql_census_exact':True}
         self.record()
         self.bundle_cycle('export-no-extensions',initial,expected={})
+        if getattr(self.args,'empty_stage_only',False):
+            self.empty_import_control(initial)
+            self.receipt.update(success=True,positive_bundles=1,positive_children=0,refusals=0,
+                                native_invocations=0,extension_registry_seeded=False)
+            self.record()
+            return
         current=self.seed(initial)
         self.bundle_cycle('refuse-distributed',current,reason=DISTRIBUTED)
         # Only the supported own public property operation changes the local
@@ -335,7 +367,10 @@ def main():
     parser.add_argument('--confirm-owned-targets',action='store_true')
     parser.add_argument('--retain-cross-backend-graph',action='store_true',
                         help='retain only the approved synthetic post-update graph until MSSQL consumes it')
+    parser.add_argument('--empty-stage-only',action='store_true',
+                        help='test actual connected empty import without any registry seed')
     args=parser.parse_args()
+    require(not (args.empty_stage_only and args.retain_cross_backend_graph),'incompatible empty staging and graph retention')
     require(__debug__ and os.name=='nt' and LAB.resolve(strict=True).drive.upper()=='F:','owned F lab required')
     require(re.fullmatch(r'[0-9a-f]{40}',args.commit) and re.fullmatch(r'[0-9a-fA-F]{64}',args.binary_sha256),
             'complete commit and binary digests required')

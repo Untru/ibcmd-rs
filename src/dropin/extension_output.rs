@@ -128,9 +128,21 @@ impl Drop for Stage {
 
 /// A private temporary payload using the same custody as atomic exports but
 /// never published as a user destination. The callback owns only its payload.
-pub(super) fn with_private_payload<T>(render: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-    let parent = std::env::temp_dir().canonicalize()?;
+pub(super) fn with_private_payload<T>(
+    requested: Option<&Path>,
+    render: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
+    let requested = requested
+        .map(Path::to_owned)
+        .unwrap_or_else(std::env::temp_dir);
+    let requested = std::path::absolute(requested)?;
+    validate_unlinked_path(&requested)?;
+    let parent = requested.canonicalize()?;
     validate_unlinked_path(&parent)?;
+    ensure!(
+        parent.is_dir(),
+        "extension worker temporary parent is not a directory"
+    );
     let parent_guard = open_parent_guard(&parent)?;
     let path = crate::mssql_extension_export::prepare_atomic_staging_root(
         &parent.join("extension-transition"),
@@ -147,6 +159,17 @@ pub(super) fn with_private_payload<T>(render: impl FnOnce(&Path) -> Result<T>) -
     let stage_guard = open_parent_guard(&stage.path)?;
     let payload_guard = open_parent_guard(&payload)?;
     let result = render(&payload);
+    if result.as_ref().err().is_some_and(|error| {
+        error
+            .downcast_ref::<super::extension_bundle::UnboundBundleTree>()
+            .is_some()
+    }) {
+        stage.preserve = true;
+        return result.context(format!(
+            "private worker scratch preserved at {}",
+            stage.path.display()
+        ));
+    }
     // Do not follow or delete an unexpected link in a failed renderer's tree.
     fn verify_tree(path: &Path) -> Result<()> {
         validate_unlinked_path(path)?;
@@ -175,7 +198,24 @@ pub(super) fn with_private_payload<T>(render: impl FnOnce(&Path) -> Result<T>) -
     drop(payload_guard);
     drop(stage_guard);
     drop(parent_guard);
-    result
+    let cleanup = stage.cleanup_owned().and_then(|()| {
+        fs::remove_dir_all(&stage.path)?;
+        ensure!(matches!(fs::symlink_metadata(&stage.path), Err(error) if error.kind() == std::io::ErrorKind::NotFound), "private transition stage still exists");
+        Ok(())
+    });
+    // Never let Drop retry an unbound or partially removed stage.
+    stage.preserve = true;
+    match (result, cleanup) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error.context(format!(
+            "transition scratch cleanup blocked at {}",
+            stage.path.display()
+        ))),
+        (Err(error), Err(cleanup)) => Err(anyhow::anyhow!(
+            "{error:#}; transition scratch cleanup blocked at {}: {cleanup:#}",
+            stage.path.display()
+        )),
+    }
 }
 
 /// Bind the actual directory moved to the backup path, or revalidate that

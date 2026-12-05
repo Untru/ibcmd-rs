@@ -405,6 +405,7 @@ pub(super) fn load_with_index(
     output: &Path,
     version: InfobaseConfigSourceVersion,
     main: &crate::mssql_dump::extension::ResolvedIndexes,
+    allow_noop: bool,
     verify_context: impl FnOnce() -> Result<()>,
 ) -> std::result::Result<LoadReport, LoadError> {
     use crate::extension::base_context;
@@ -438,6 +439,22 @@ pub(super) fn load_with_index(
             return Err(anyhow::anyhow!("CFE worker input changed during compilation").into());
         }
         verify_context()?;
+        if allow_noop && matches!(&result, Err(LoadError::NoChanges)) {
+            // The private worker reports an exact no-op only after both
+            // input stamps and the context are rechecked. It does not create
+            // or link a second CFE; the parent retains its locked original.
+            stage.guard()?;
+            absent(&stage.candidate)?;
+            return Ok(LoadReport {
+                base_export: "unchanged",
+                modules: 0,
+                forms: 0,
+                applied: Vec::new(),
+                compiled_objects: Vec::new(),
+                removed_objects: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
         let report = result?;
         stage.publish(output)?;
         Ok(report)

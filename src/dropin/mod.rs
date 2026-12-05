@@ -149,6 +149,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Repair(request)) => repair::run(request),
         Ok(Invocation::Reset(common)) => reset::run(common),
         Ok(Invocation::Import(request)) => run_import(request),
+        Ok(Invocation::ImportAllExtensions(request)) => run_bundle_import(request),
         // Whole-file apply uses its own descriptor-bound publication executor.
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {
             file_apply::run(request)
@@ -810,6 +811,17 @@ fn run_import(mut request: ImportRequest) -> i32 {
     match crate::infobase::import_config(&args) {
         Ok(value) => operation.succeed(report.as_deref(), &value),
         Err(error) => operation.fail_with(&format!("{error:#}"), report.as_deref()),
+    }
+}
+
+fn run_bundle_import(mut request: parse::ImportAllExtensionsRequest) -> i32 {
+    IMPORT.start();
+    if let Err(message) = read_requested_password(&mut request.common) {
+        return IMPORT.fail_with(&message, None);
+    }
+    match extension_bundle_import::batch::import(&request) {
+        Ok(report) => IMPORT.succeed(None, &report),
+        Err(error) => IMPORT.fail_with(&format!("{error:#}"), None),
     }
 }
 

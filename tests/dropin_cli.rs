@@ -221,6 +221,7 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
             NodeKind::Export
             | NodeKind::ExportAllExtensions
             | NodeKind::Import
+            | NodeKind::ImportAllExtensions
             | NodeKind::Save
             | NodeKind::Load => {
                 assert_malformed(&args, "Не указано значение параметра");
@@ -524,6 +525,134 @@ fn an_extension_export_is_served_and_refuses_a_non_empty_directory_as_well() {
         );
         assert!(out.path().join("x.txt").is_file());
     }
+}
+
+#[test]
+fn file_extension_bundle_import_stages_two_compiled_peers_without_activation() {
+    use ibcmd_filedb::FileDb;
+    let scratch = TempDir::new("atomic-extension-import");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/file-infobase/extensions-8327/applied.1CD.gz");
+    let mut original = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(fixture).unwrap())
+        .read_to_end(&mut original)
+        .unwrap();
+    let dbpath = scratch.path().join("1Cv8.1CD");
+    fs::write(&dbpath, &original).unwrap();
+    let db_arg = format!("--db-path={}", scratch.arg());
+    let profile = "--platform=8.3.27.2214";
+    let bundle = scratch.path().join("bundle");
+    let bundle_arg = bundle.to_str().unwrap();
+    let temporary = scratch.path().join("temporary");
+    fs::create_dir(&temporary).unwrap();
+    let temp_arg = format!("--temp={}", temporary.display());
+    let unused_platform_data = scratch.path().join("platform-data");
+    let data_arg = format!("--data={}", unused_platform_data.display());
+    let cfe = scratch.path().join("active.cfe");
+    let cfe_arg = cfe.to_str().unwrap();
+    let assert_ok = |args: &[&str]| {
+        let result = run(args);
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            text(&result.stderr)
+        );
+    };
+    assert_ok(&[
+        "infobase",
+        "config",
+        "save",
+        &db_arg,
+        profile,
+        "--extension=ТестРасширение",
+        cfe_arg,
+    ]);
+    assert_ok(&[
+        "infobase",
+        "config",
+        "load",
+        &db_arg,
+        profile,
+        "--extension=ТестРасширение",
+        cfe_arg,
+    ]);
+    assert_eq!(fs::read(&dbpath).unwrap(), original);
+    assert_ok(&[
+        "infobase",
+        "config",
+        "export",
+        "all-extensions",
+        &db_arg,
+        profile,
+        bundle_arg,
+    ]);
+    let import = [
+        "infobase",
+        "config",
+        "import",
+        "all-extensions",
+        &db_arg,
+        profile,
+        &temp_arg,
+        &data_arg,
+        bundle_arg,
+    ];
+    assert_ok(&import);
+    assert_eq!(fs::read(&dbpath).unwrap(), original);
+    assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
+    assert!(!unused_platform_data.exists());
+    let unexpected = bundle.join("unexpected");
+    fs::create_dir(&unexpected).unwrap();
+    assert!(!run(&import).status.success());
+    assert_eq!(fs::read(&dbpath).unwrap(), original);
+    fs::remove_dir(&unexpected).unwrap();
+    let tables = ["CONFIG", "CONFIGSAVE", "CONFIGCAS", "PARAMS"];
+    let mut db = FileDb::open(&dbpath).unwrap();
+    let expected = tables
+        .iter()
+        .map(|name| db.config_rows(name).unwrap())
+        .collect::<Vec<_>>();
+    let registry = db.extension_registry_inventory().unwrap();
+    assert_eq!(registry.len(), 2);
+    drop(db);
+    for (name, module) in [
+        ("ТестРасширение", "ТестРасширение_Модуль"),
+        ("ДругоеРасширение", "ДругоеРасширение_Модуль"),
+    ] {
+        let path = bundle
+            .join(name)
+            .join("CommonModules")
+            .join(module)
+            .join("Ext/Module.bsl");
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"\r\n// issue817 atomic peer stage\r\n")
+            .unwrap();
+    }
+    assert_ok(&import);
+    let mut db = FileDb::open(&dbpath).unwrap();
+    for (name, prior) in tables.into_iter().zip(expected) {
+        assert_eq!(db.config_rows(name).unwrap(), prior);
+    }
+    assert_eq!(db.extension_registry_inventory().unwrap(), registry);
+    let staged = db.config_rows("CONFIGCASSAVE").unwrap();
+    assert!(!staged.is_empty());
+    let roots: std::collections::BTreeSet<_> = staged
+        .iter()
+        .filter_map(|row| row.file_name.strip_suffix("__configinfo"))
+        .collect();
+    assert_eq!(
+        roots.len(),
+        2,
+        "both edited namespaces must publish together"
+    );
+    assert_eq!(db.verify_index("CONFIGCASSAVE").unwrap(), staged.len());
+    drop(db);
+    let prepared = fs::read(&dbpath).unwrap();
+    assert_ne!(prepared, original);
+    assert!(!run(&import).status.success());
+    assert_eq!(fs::read(&dbpath).unwrap(), prepared);
+    assert_eq!(fs::read_dir(&temporary).unwrap().count(), 0);
+    assert!(!unused_platform_data.exists());
 }
 
 #[test]

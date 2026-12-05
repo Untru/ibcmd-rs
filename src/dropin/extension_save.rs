@@ -142,6 +142,28 @@ struct SaveCustody {
     temporary_identity: Option<FileIdentity>,
 }
 
+/// Serialize a complete captured peer into the private worker directory using
+/// the same verified CFE publication protocol as the public save command.
+pub(super) fn write_worker_base(archive: ActiveArchive, path: &Path) -> Result<()> {
+    let parent = path.parent().context("CFE worker base has no parent")?;
+    let mut custody = SaveCustody::new(parent)?;
+    let destination = custody
+        .canonical_parent
+        .join(path.file_name().context("CFE worker base name missing")?);
+    custody.verify_parent()?;
+    absent(&destination)?;
+    write_rows_cfe_with_policy(
+        archive.rows,
+        &destination,
+        &mut || {
+            crate::cancel::check()
+                .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+        },
+        &mut custody,
+    )?;
+    Ok(())
+}
+
 fn custody_error(error: anyhow::Error) -> StorageBuildError {
     StorageBuildError::Interrupted(format!("extension save output custody: {error:#}"))
 }

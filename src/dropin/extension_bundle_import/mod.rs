@@ -1,4 +1,5 @@
 //! Staging of complete existing extension content, never activation.
+pub(super) mod batch;
 mod file;
 mod sql;
 
@@ -338,6 +339,7 @@ fn plan_named(
     captured: CapturedBundle,
     name: &str,
     candidate: Candidate,
+    temporary: Option<&Path>,
 ) -> Result<BundleStagePlan> {
     let CapturedBundle { capture, base } = captured;
     ensure!(
@@ -389,6 +391,15 @@ fn plan_named(
         });
     }
     let plan = preflight.finish(children)?;
+    prove_nonstructural(&plan, base, temporary)?;
+    Ok(plan)
+}
+
+fn prove_nonstructural(
+    plan: &BundleStagePlan,
+    base: BaseIndexProvider,
+    temporary: Option<&Path>,
+) -> Result<()> {
     for stage in plan.stages() {
         let member = plan
             .preimage()
@@ -417,7 +428,7 @@ fn plan_named(
         let (root, rows) = stage_graph(stage.plan().rows())?;
         let proposed = materialize(plan.preimage().backend, root, rows)?;
         let version = source_version(plan.preimage().profile);
-        with_private_payload(|scratch| {
+        with_private_payload(temporary, |scratch| {
             let old = scratch.join("active");
             let next = scratch.join("proposed");
             fs::create_dir(&old)?;
@@ -427,7 +438,7 @@ fn plan_named(
             crate::mssql_extension_tree_load::require_nonstructural_source_transition(&old, &next)
         })?;
     }
-    Ok(plan)
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -439,15 +450,11 @@ pub(super) struct LoadReport {
     backup: Option<PathBuf>,
 }
 
-pub(super) fn load(request: &LoadRequest) -> Result<LoadReport> {
-    let common = &request.common;
-    let name = common
-        .extension
-        .as_deref()
-        .context("missing extension name")?;
-    let mut source = SourceFile::open(Path::new(&request.path))?;
-    let candidate = source.decode()?;
-    let profile = candidate.profile;
+fn check_profile(
+    common: &super::parse::Common,
+    config: &crate::infobase::ConnectionConfig,
+    profile: Profile,
+) -> Result<()> {
     if let Some(platform) = common.platform {
         if platform.is_exact_build() {
             ensure!(
@@ -456,9 +463,17 @@ pub(super) fn load(request: &LoadRequest) -> Result<LoadReport> {
             );
         }
     }
+    ensure!(
+        !config.xml_version_given || config.legacy_source_version()? == source_version(profile),
+        "requested XML dialect differs from the admitted extension profile"
+    );
+    Ok(())
+}
+
+fn resolve(common: &super::parse::Common) -> Result<crate::infobase::ConnectionConfig> {
     let server = common.db_server.as_deref().map(super::sql_server_name);
     let password_env = common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW");
-    let config = resolve_connection(ConnectionRequest {
+    resolve_connection(ConnectionRequest {
         settings: common.settings.as_deref(),
         native_config: common.native_config.as_deref(),
         format: None,
@@ -472,21 +487,26 @@ pub(super) fn load(request: &LoadRequest) -> Result<LoadReport> {
         db_pwd: common.db_pwd.as_deref(),
         db_pwd_env: password_env,
         need: PlatformNeed::Given,
-    })?;
-    let version = source_version(profile);
-    ensure!(
-        !config.xml_version_given || config.legacy_source_version()? == version,
-        "requested dialect differs from the admitted CFE profile"
-    );
-    let (plan, backup) = if let Some(path) = &config.file_infobase {
-        let plan = plan_named(file::capture(path, profile)?, name, candidate)?;
-        let report = file::publish(path, &plan, &mut || source.verify())?;
-        (plan, report.map(|report| report.backup))
-    } else if let Some(target) = config.postgres()? {
-        let plan = plan_named(sql::capture_postgres(&target, profile)?, name, candidate)?;
-        sql::publish_postgres(&target, &plan, &mut || source.verify())?;
-        (plan, None)
-    } else {
+    })
+}
+
+enum Target {
+    File(PathBuf),
+    Postgres(crate::sql::postgres::PgTarget),
+    Mssql(SqlExec, String),
+}
+
+impl Target {
+    fn open(
+        common: &super::parse::Common,
+        config: crate::infobase::ConnectionConfig,
+    ) -> Result<Self> {
+        if let Some(path) = config.file_infobase.as_ref() {
+            return Ok(Self::File(path.clone()));
+        }
+        if let Some(target) = config.postgres()? {
+            return Ok(Self::Postgres(target));
+        }
         crate::infobase::ensure_mssql(&config.dbms)?;
         let sql = SqlExec::from_options(SqlOptions {
             sqlcmd: None,
@@ -494,20 +514,61 @@ pub(super) fn load(request: &LoadRequest) -> Result<LoadReport> {
             server: &config.db_server,
             user: config.db_user.as_deref(),
             password: config.db_pwd.as_deref(),
-            password_env,
+            password_env: common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW"),
             trust_server_certificate: common.trust_server_certificate,
         })?;
-        let plan = plan_named(
-            sql::capture_mssql(&sql, &config.db_name, profile)?,
-            name,
-            candidate,
-        )?;
-        sql::publish_mssql(&sql, &config.db_name, &plan, &mut || source.verify())?;
-        (plan, None)
-    };
+        Ok(Self::Mssql(sql, config.db_name))
+    }
+
+    fn capture(&self, profile: Profile) -> Result<CapturedBundle> {
+        match self {
+            Self::File(path) => file::capture(path, profile),
+            Self::Postgres(target) => sql::capture_postgres(target, profile),
+            Self::Mssql(sql, database) => sql::capture_mssql(sql, database, profile),
+        }
+    }
+
+    fn publish(
+        &self,
+        plan: &BundleStagePlan,
+        verify: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<PathBuf>> {
+        match self {
+            Self::File(path) => Ok(file::publish(path, plan, verify)?.map(|report| report.backup)),
+            Self::Postgres(target) => {
+                sql::publish_postgres(target, plan, verify)?;
+                Ok(None)
+            }
+            Self::Mssql(sql, database) => {
+                sql::publish_mssql(sql, database, plan, verify)?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+pub(super) fn load(request: &LoadRequest) -> Result<LoadReport> {
+    let common = &request.common;
+    let name = common
+        .extension
+        .as_deref()
+        .context("missing extension name")?;
+    let mut source = SourceFile::open(Path::new(&request.path))?;
+    let candidate = source.decode()?;
+    let profile = candidate.profile;
+    let config = resolve(common)?;
+    check_profile(common, &config, profile)?;
+    let target = Target::open(common, config)?;
+    let plan = plan_named(
+        target.capture(profile)?,
+        name,
+        candidate,
+        common.temp.as_deref(),
+    )?;
+    let backup = target.publish(&plan, &mut || source.verify())?;
     Ok(LoadReport {
         extension: name.to_owned(),
-        source_version: version.as_str().to_owned(),
+        source_version: source_version(profile).as_str().to_owned(),
         changed: !plan.stages().is_empty(),
         staged_rows: plan.physical_rows().len(),
         backup,

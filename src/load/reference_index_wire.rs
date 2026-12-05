@@ -260,12 +260,13 @@ pub(crate) fn load(
     expected_sha256: &str,
 ) -> std::result::Result<LoadReport, LoadError> {
     let context = ContextFile::open(path, expected_sha256)?;
-    super::load_cfe_source_with_reference_index(
+    super::cfe_worker::load_with_index(
         edited,
         base,
         output,
         version,
         &context.indexes,
+        true,
         || context.verify(),
     )
 }

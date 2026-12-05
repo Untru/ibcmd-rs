@@ -344,6 +344,8 @@ pub enum NodeKind {
     ExportAllExtensions,
     /// `infobase config import`.
     Import,
+    /// Import all existing local extension directories as one proposal.
+    ImportAllExtensions,
     /// `infobase config import files`.
     ImportFiles,
     /// `infobase config apply`.
@@ -506,10 +508,13 @@ pub static INFOBASE: Node = Node {
                             options: IMPORT_FILES_OPTIONS,
                             children: &[],
                         },
-                        unsupported(
-                            "all-extensions",
-                            "Импорт всех расширений конфигурации из XML",
-                        ),
+                        Node {
+                            name: "all-extensions",
+                            summary: "Импорт всех расширений конфигурации из XML",
+                            kind: NodeKind::ImportAllExtensions,
+                            options: &[],
+                            children: &[],
+                        },
                     ],
                 },
                 Node {
@@ -698,6 +703,12 @@ pub struct ExportRequest {
 pub struct ExportAllExtensionsRequest {
     pub common: Common,
     pub threads: Option<usize>,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportAllExtensionsRequest {
+    pub common: Common,
     pub path: PathBuf,
 }
 
@@ -894,6 +905,7 @@ pub enum Invocation {
     ExportAllExtensions(ExportAllExtensionsRequest),
     ExportQuery(ExportQueryRequest),
     Import(ImportRequest),
+    ImportAllExtensions(ImportAllExtensionsRequest),
     ImportFiles(ImportFilesRequest),
     Apply(ApplyRequest),
     Save(SaveRequest),
@@ -1185,6 +1197,7 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::ExportObjects
         | NodeKind::ExportAllExtensions
         | NodeKind::Import
+        | NodeKind::ImportAllExtensions
         | NodeKind::ImportFiles
         | NodeKind::Apply
         | NodeKind::Save
@@ -1209,6 +1222,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::ExportAllExtensions {
         return parse_all_extension_export(&scan);
+    }
+    if node.kind == NodeKind::ImportAllExtensions {
+        return parse_all_extension_import(&scan);
     }
     if node.kind == NodeKind::Apply {
         return parse_apply(&scan);
@@ -1729,6 +1745,38 @@ fn parse_all_extension_export(scan: &Scan) -> Result<Invocation, Refusal> {
             threads,
             path,
         },
+    ))
+}
+
+fn parse_all_extension_import(scan: &Scan) -> Result<Invocation, Refusal> {
+    let common = local_read(scan, true, false)?;
+    // Reject parent import options rather than silently losing their meaning.
+    for opt in [
+        Opt::Threads,
+        Opt::Out,
+        Opt::Base,
+        Opt::Force,
+        Opt::Verify,
+        Opt::NoVerify,
+        Opt::SourceFormat,
+        Opt::SourceProfile,
+        Opt::IgnoreUnresolvedRefs,
+        Opt::BaseFree,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    let path = match scan.arguments.as_slice() {
+        [path] if !path.is_empty() => PathBuf::from(path),
+        [] | [_] => return Err(Refusal::MissingValue("каталог расширений".into())),
+        [_, extra, ..] => return Err(Refusal::Parse(extra.to_string_lossy().into_owned())),
+    };
+    Ok(Invocation::ImportAllExtensions(
+        ImportAllExtensionsRequest { common, path },
     ))
 }
 
@@ -2811,6 +2859,7 @@ mod tests {
                 NodeKind::Export
                 | NodeKind::ExportAllExtensions
                 | NodeKind::Import
+                | NodeKind::ImportAllExtensions
                 | NodeKind::ImportFiles
                 | NodeKind::Save
                 | NodeKind::Load => {
@@ -3476,6 +3525,37 @@ mod tests {
                 assert!(message.contains("встроенный клиент"), "{message}");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn import_all_extensions_admits_only_the_complete_local_directory() {
+        for target in ["--db-path=local", "--dbms=PostgreSQL", "--dbms=MSSQLServer"] {
+            assert!(matches!(
+                parse(&["config", "import", "all-extensions", target, "bundle"]),
+                Ok(Invocation::ImportAllExtensions(_))
+            ));
+        }
+        for option in [
+            "--extension=E",
+            "--user=U",
+            "--remote=http://localhost",
+            "--sqlcmd=x",
+            "--no-verify",
+            "--out=other",
+        ] {
+            assert!(
+                parse(&[
+                    "config",
+                    "import",
+                    "all-extensions",
+                    "--db-path=local",
+                    option,
+                    "bundle"
+                ])
+                .is_err(),
+                "{option}"
+            );
         }
     }
 

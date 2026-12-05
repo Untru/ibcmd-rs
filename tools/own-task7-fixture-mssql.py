@@ -290,6 +290,25 @@ class Case(BUNDLE.Case):
         if diagnostic is not None: self.receipt[label+'_diagnostic']=message
         self.receipt[label+'_full_sql_census_exact']=True; self.record()
 
+    def empty_bundle_import(self,before):
+        label='import-empty-noop'
+        path=self.run/(label+'-input'); identity=None
+        require(PHYS.absent(path),'owned empty bundle input already exists')
+        baseline={entry.name for entry in self.run.iterdir()}
+        try:
+            proc=self.config(label+'-export',self.own_db,'config','export','all-extensions',path,accepted=None)
+            require(proc.returncode==0 and not proc.stderr,'cannot export empty own extension bundle')
+            children,identity=BUNDLE.validate_bundle(path,self.case_identity,{})
+            require(not children,'empty bundle contains children')
+            self.unchanged_command(label,before,'config','import','all-extensions',path,
+                                   stdout=IMPORT_START+'[INFO] Импорт конфигурации из XML успешно завершен\n')
+            require(BUNDLE.validate_bundle(path,self.case_identity,{})==(children,identity),'empty input bundle changed')
+            self.receipt[label+'-proof']={'empty_stage':True,'full_sql_census_exact':True,'source_exact':True}
+            self.record()
+        finally:
+            try: self.clean_output(label+'-cleanup',path,identity)
+            finally: self.check_new_stage_paths(label,baseline,path)
+
     def run_case(self):
         require(HELPER.sha(self.args.binary)==self.args.binary_sha256,'sealed executable changed before case')
         verify_witness(self.witness)
@@ -310,6 +329,7 @@ class Case(BUNDLE.Case):
         self.unchanged_command('extension-info-missing',applied,'config','extension','info','--name='+EXTENSION,exit_code=1,diagnostic=MISSING_INFO)
         self.bundle('bundle-absent',applied,mode='absent')
         self.bundle('bundle-existing',applied,mode='empty')
+        self.empty_bundle_import(applied)
         self.bundle('bundle-occupied',applied,mode='occupied',refusal='[ERROR] output directory is not empty: {path}'+BUNDLE.SUFFIX)
         self.unchanged_command('extension-create-refused',applied,'config','extension','create','--name='+EXTENSION,exit_code=1,diagnostic=CREATE_REFUSAL)
         # A local disposable base has no cluster/infobase binding. This is
