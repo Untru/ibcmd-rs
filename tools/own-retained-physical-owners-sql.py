@@ -66,14 +66,31 @@ XDTO_NS = '{http://v8.1c.ru/8.1/xdto}'
 CACHE_ORDER = (
     '0b698dcd-501d-42d9-892d-5a9157bc996a.si','c4629235-4823-4320-b8b5-1d08f4c6d612.si',
     SQL.REGISTRY,'215d232c-9c9e-4f7c-8a87-142cd3797264.si',
-    '2203278d-ef4f-4f68-98f1-feb257d53ecc.si','c40aafd6-c889-4225-807a-851d0bc5bc97.si',
-    '42ed49cc-765d-4314-bc2d-af425af7bf13.si','59274b8d-4447-4bf4-9d29-bfa099a1de37f.si',
+    '2203278d-ef4f-4f68-98f1-feb257d53ecc.si','c40aafd6-c889-4229-807a-851d0bc5bc97.si',
+    '42ed49cc-765d-4314-bc2d-af425af7bf13.si','59274b8d-4447-4bf4-9d29-bfa099a1de37.si',
     NAMES_TABLES,'c77bc206-5935-48ea-b32e-508a572d94f4.si',
     'cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si','e05c0074-0404-4b7a-835e-9cacd405960e.si',
     PG.XDTO,'facbfffe-feb2-4d30-8930-a557b185e5c4.si',
     'fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si','fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si',
 )
 CACHE_NAMES = frozenset(CACHE_ORDER)
+
+
+def verify_cache_schema():
+    """Fail preflight for a hand-copied expectation that differs from the
+    reviewed, typed native service schema. Never derive the expected value
+    from a live database or silently relax a mismatching assertion."""
+    schema=(Path(__file__).resolve().parents[1]/'crates/ibcmd-restructure/src/service_cache.rs').read_text(encoding='utf-8')
+    declarations=dict(re.findall(r'pub const (\w+): &str = "([0-9a-f-]+\.si)";',schema))
+    body=re.search(r'pub const CACHE_ORDER: &\[&str\] = &\[(.*?)\];',schema,re.S)
+    require(body is not None,'typed service CACHE_ORDER declaration absent')
+    keys=[part.strip().split('::')[-1] for part in body.group(1).split(',') if part.strip()]
+    require(len(keys)==16 and len(set(keys))==16 and all(key in declarations for key in keys),
+            'typed service CACHE_ORDER declaration differs')
+    require(tuple(declarations[key] for key in keys)==CACHE_ORDER,
+            'verifier cache names differ from the reviewed service schema')
+    require(all(str(uuid.UUID(name[:-3]))==name[:-3] for name in CACHE_ORDER),
+            'verifier cache identity is not a canonical UUID')
 
 
 def path_for(owner):
@@ -1182,7 +1199,8 @@ class Case(OWNER.Case):
         return next_cdi
 
     def artifact_paths(self):
-        root=self.run/'candidate-data/config-apply-recovery'
+        root=(self.run/'candidate-data/config-apply-recovery' if self.backend=='postgres'
+              else self.run/'tmp/ibcmd-rs/config-apply-recovery')
         return root,set(root.iterdir()) if root.is_dir() else set()
 
     def transition(self,label,source,target,ids,owner,attr,tables,before,adding):
@@ -1368,6 +1386,7 @@ def main():
     p.add_argument('--confirm-owned-targets',action='store_true')
     args=p.parse_args()
     require(__debug__ and os.name=='nt' and LAB.resolve(strict=True).drive.upper()=='F:','owned F lab required')
+    verify_cache_schema()
     args.binary=args.binary.resolve(strict=True)
     require(args.binary.name=='ibcmd-rs.exe' and HELPER.sha(args.binary)==args.binary_sha256.lower(),'sealed binary differs')
     env={k:v for k,v in os.environ.items() if not k.upper().startswith(('IBCMD_','V8','ONEC','JAVA_','JDK_','EDT_'))}

@@ -3,6 +3,7 @@ import importlib.util
 import base64
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 import uuid
 import zlib
@@ -331,6 +332,21 @@ class Controls(unittest.TestCase):
         self.assertEqual(facts['unexpected'],[typo])
         with self.assertRaises(RuntimeError):
             RUNNER.epoch_map(wire(tuple(reversed(RUNNER.CACHE_ORDER))))
+
+    def test_epoch_fixture_is_bound_to_all_sixteen_typed_schema_constants(self):
+        RUNNER.verify_cache_schema()
+        for name in RUNNER.CACHE_ORDER:
+            self.assertEqual(str(uuid.UUID(name[:-3])),name[:-3])
+
+    def test_recovery_artifact_location_is_backend_specific(self):
+        case=object.__new__(RUNNER.Case)
+        with tempfile.TemporaryDirectory() as folder:
+            case.run=Path(folder)
+            for backend,location in [('postgres','candidate-data/config-apply-recovery'),('mssql','tmp/ibcmd-rs/config-apply-recovery')]:
+                case.backend=backend
+                root,artifacts=case.artifact_paths()
+                self.assertEqual(root,case.run/location)
+                self.assertEqual(artifacts,set())
 
 
 if __name__=='__main__':
