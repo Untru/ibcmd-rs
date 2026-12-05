@@ -729,6 +729,25 @@ pub fn export_extension_image_to_source(
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<BaseIndexProvider>,
 ) -> Result<StorageImageSourceExportReport> {
+    export_extension_image_to_source_with_policy(
+        image,
+        output_dir,
+        source_version,
+        base_provider,
+        ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
+    )
+}
+
+/// The caller has admitted a full database CAS graph and owns the source
+/// operation; explicit diagnostic/CFE consumers retain their bounded policy.
+#[doc(hidden)]
+pub fn export_extension_image_to_source_with_policy(
+    image: &StorageImage,
+    output_dir: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    base_provider: Option<BaseIndexProvider>,
+    source_policy: ibcmd_core::source_policy::SourceOperationPolicy,
+) -> Result<StorageImageSourceExportReport> {
     let plan = StorageExportPlan::from_image(image);
     let records = plan
         .records()
@@ -755,6 +774,7 @@ pub fn export_extension_image_to_source(
         source_version,
         base_provider,
         true,
+        source_policy,
     )
 }
 
@@ -856,6 +876,7 @@ pub fn export_extension_entries_with_base_to_source(
         source_version,
         base_provider,
         false,
+        ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
     )?;
     report
         .storage
@@ -890,6 +911,7 @@ fn export_extension_records_to_source(
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<BaseIndexProvider>,
     write_dump_info: bool,
+    source_policy: ibcmd_core::source_policy::SourceOperationPolicy,
 ) -> Result<StorageImageSourceExportReport> {
     let mut rows = Vec::with_capacity(source_records.len());
     let mut records = Vec::with_capacity(source_records.len());
@@ -989,7 +1011,7 @@ fn export_extension_records_to_source(
         // foreign references.
         None,
         write_dump_info,
-        ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
+        source_policy,
     );
     let context = active();
     drop(guard);

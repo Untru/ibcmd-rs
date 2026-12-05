@@ -8,9 +8,11 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use ibcmd_core::storage::StorageImage;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -73,11 +75,12 @@ pub(crate) fn render_image(
     version: Version,
     base: BaseIndexProvider,
 ) -> Result<StorageImageSourceExportReport> {
-    let report = crate::mssql_dump::extension::export_extension_image_to_source(
+    let report = crate::mssql_dump::extension::export_extension_image_to_source_with_policy(
         image,
         output,
         version,
         Some(base),
+        ibcmd_core::source_policy::SourceOperationPolicy::Source,
     )?;
     ensure!(
         report.storage.failed == 0
@@ -104,9 +107,157 @@ pub(crate) fn render_image(
 pub(crate) struct BundleWriter {
     root: PathBuf,
     expected: Option<BTreeSet<String>>,
-    created: BTreeMap<String, FileIdentity>,
+    created: BTreeMap<String, ChildWitness>,
     completed: BTreeSet<String>,
     entries: Vec<ExtensionBundleEntry>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FileWitness {
+    identity: FileIdentity,
+    len: u64,
+    digest: [u8; 32],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TreeWitness {
+    directories: BTreeMap<PathBuf, FileIdentity>,
+    files: BTreeMap<PathBuf, FileWitness>,
+}
+
+struct ChildWitness {
+    identity: FileIdentity,
+    complete: Option<TreeWitness>,
+}
+
+fn report_paths(report: &StorageImageSourceExportReport) -> Result<BTreeSet<PathBuf>> {
+    let mut files = BTreeSet::from([PathBuf::from("ConfigDumpInfo.xml")]);
+    for output in report
+        .storage
+        .entries
+        .iter()
+        .flat_map(|entry| &entry.outputs)
+    {
+        let path = PathBuf::from(output);
+        ensure!(
+            !path.as_os_str().is_empty()
+                && path
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_))),
+            "unclassified extension output path {output:?}"
+        );
+        files.insert(path);
+    }
+    ensure!(
+        files.contains(Path::new("Configuration.xml")),
+        "missing root output report"
+    );
+    Ok(files)
+}
+
+fn read_file_witness(path: &Path, cooperative: bool) -> Result<FileWitness> {
+    crate::infobase::export_commands::validate_unlinked_path(path)?;
+    let mut held = open_parent_guard(path)?;
+    let identity = file_identity(&held)?;
+    let before = held.metadata()?;
+    ensure!(before.is_file(), "unclassified extension output file");
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut len = 0_u64;
+    loop {
+        if cooperative {
+            crate::cancel::check()?;
+        }
+        let count = held.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        len = len
+            .checked_add(u64::try_from(count)?)
+            .context("source length overflow")?;
+        hasher.update(&buffer[..count]);
+    }
+    crate::infobase::export_commands::validate_unlinked_path(path)?;
+    ensure!(
+        len == before.len()
+            && held.metadata()?.len() == len
+            && file_identity(&open_parent_guard(path)?)? == identity,
+        "extension output file identity or length changed"
+    );
+    Ok(FileWitness {
+        identity,
+        len,
+        digest: hasher.finalize().into(),
+    })
+}
+
+fn seal_tree(
+    root: &Path,
+    expected: Option<&BTreeSet<PathBuf>>,
+    cooperative: bool,
+) -> Result<TreeWitness> {
+    let mut witness = TreeWitness {
+        directories: BTreeMap::new(),
+        files: BTreeMap::new(),
+    };
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        if cooperative {
+            crate::cancel::check()?;
+        }
+        crate::infobase::export_commands::validate_unlinked_path(&directory)?;
+        let guard = open_parent_guard(&directory)?;
+        let identity = file_identity(&guard)?;
+        ensure!(
+            guard.metadata()?.is_dir(),
+            "unclassified extension output directory"
+        );
+        let relative = directory.strip_prefix(root)?.to_owned();
+        ensure!(
+            witness
+                .directories
+                .insert(relative, identity.clone())
+                .is_none(),
+            "duplicate extension output directory"
+        );
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            crate::infobase::export_commands::validate_unlinked_path(&path)?;
+            if kind.is_dir() {
+                pending.try_reserve(1)?;
+                pending.push(path);
+            } else if kind.is_file() {
+                let relative = path.strip_prefix(root)?.to_owned();
+                ensure!(
+                    witness
+                        .files
+                        .insert(relative, read_file_witness(&path, cooperative)?)
+                        .is_none(),
+                    "duplicate extension output file"
+                );
+            } else {
+                anyhow::bail!("unclassified extension output entry");
+            }
+        }
+        ensure!(
+            file_identity(&open_parent_guard(&directory)?)? == identity,
+            "extension output directory identity changed"
+        );
+    }
+    if let Some(files) = expected {
+        let mut directories = BTreeSet::from([PathBuf::new()]);
+        for file in files {
+            directories.extend(file.ancestors().skip(1).map(Path::to_owned));
+        }
+        ensure!(
+            witness.files.keys().eq(files.iter())
+                && witness.directories.keys().eq(directories.iter()),
+            "extension output tree differs from the complete writer report"
+        );
+    }
+    Ok(witness)
 }
 
 /// A replaced or unclassified stage entry is not owned scratch. The atomic
@@ -166,23 +317,36 @@ impl BundleWriter {
         fs::create_dir(&child)?;
         let guard = open_parent_guard(&child)?;
         let identity = file_identity(&guard)?;
-        self.created.insert(name.to_owned(), identity.clone());
+        self.created.insert(
+            name.to_owned(),
+            ChildWitness {
+                identity: identity.clone(),
+                complete: None,
+            },
+        );
         let report = render_image(image, &child, version, base)?;
         ensure!(
             file_identity(&open_parent_guard(&child)?)? == identity,
             "extension bundle child identity changed"
         );
+        let expected_paths = report_paths(&report).context(UnboundBundleTree)?;
+        let witness = seal_tree(&child, Some(&expected_paths), true).context(UnboundBundleTree)?;
+        let files_written = witness.files.len();
+        self.created
+            .get_mut(name)
+            .context("extension bundle child disappeared")?
+            .complete = Some(witness);
         self.completed.insert(name.to_owned());
         self.entries.push(ExtensionBundleEntry {
             name: name.to_owned(),
             source_version: report.source_version,
-            files_written: report.files_written,
+            files_written,
             logical_entries: report.storage.logical_entries,
         });
         Ok(())
     }
 
-    fn check_custody(&self) -> Result<()> {
+    fn check_custody(&self, cooperative: bool) -> Result<()> {
         let mut seen = BTreeSet::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -190,16 +354,23 @@ impl BundleWriter {
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("non-UTF8 bundle child"))?;
-            let identity = self
+            let child = self
                 .created
                 .get(&name)
                 .context("unexpected extension bundle child")?;
             ensure!(
                 entry.file_type()?.is_dir()
                     && seen.insert(name)
-                    && &file_identity(&open_parent_guard(&entry.path())?)? == identity,
+                    && file_identity(&open_parent_guard(&entry.path())?)? == child.identity,
                 "extension bundle child changed before publication"
             );
+            if let Some(expected) = &child.complete {
+                ensure!(
+                    &seal_tree(&entry.path(), None, cooperative)? == expected,
+                    "completed extension source tree changed before publication"
+                );
+                continue;
+            }
             // A renderer's own partial files may be cleaned after an error,
             // but a link or special file is never an admitted source asset.
             let mut directories = vec![entry.path()];
@@ -250,7 +421,9 @@ pub(crate) fn write_bundle(
                 entries: Vec::new(),
             };
             let produced = producer(&mut writer);
-            writer.check_custody().context(UnboundBundleTree)?;
+            writer
+                .check_custody(produced.is_ok())
+                .context(UnboundBundleTree)?;
             produced?;
             writer.finish()
         },
@@ -417,5 +590,28 @@ mod tests {
         assert!(error.downcast_ref::<UnboundBundleTree>().is_some());
         assert!(!output.exists());
         assert_eq!(fs::read(unexpected.unwrap()).unwrap(), b"keep unknown data");
+    }
+
+    #[test]
+    fn bundle_seal_detects_extra_missing_and_changed_nested_source() {
+        let scratch = crate::test_scratch::TestScratch::new("extension-bundle-tree-seal");
+        let root = scratch.join("source");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("Roles")).unwrap();
+        fs::write(root.join("Configuration.xml"), b"root").unwrap();
+        fs::write(root.join("Roles").join("Role.xml"), b"role").unwrap();
+        let expected = BTreeSet::from([
+            PathBuf::from("Configuration.xml"),
+            PathBuf::from("Roles").join("Role.xml"),
+        ]);
+        let seal = seal_tree(&root, Some(&expected), true).unwrap();
+        assert_eq!(seal_tree(&root, Some(&expected), true).unwrap(), seal);
+        fs::write(root.join("Roles").join("Role.xml"), b"edit").unwrap();
+        assert_ne!(seal_tree(&root, Some(&expected), true).unwrap(), seal);
+        fs::write(root.join("unexpected"), b"unknown").unwrap();
+        assert!(seal_tree(&root, Some(&expected), true).is_err());
+        fs::remove_file(root.join("unexpected")).unwrap();
+        fs::remove_file(root.join("Roles").join("Role.xml")).unwrap();
+        assert!(seal_tree(&root, Some(&expected), true).is_err());
     }
 }

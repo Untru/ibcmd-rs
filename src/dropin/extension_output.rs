@@ -79,10 +79,11 @@ impl Stage {
         let identity = match directory_identity(&payload) {
             Ok(identity) => identity,
             Err(error) => {
-                if self.require_owned().is_ok() {
-                    let _ = fs::remove_dir(&payload);
-                }
-                return Err(error);
+                self.preserve = true;
+                return Err(error.context(format!(
+                    "unbound extension export payload preserved at {}",
+                    payload.display()
+                )));
             }
         };
         self.payload_identity = Some(identity.clone());
@@ -111,8 +112,16 @@ impl Stage {
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        if !self.preserve && self.cleanup_owned().is_ok() {
-            let _ = fs::remove_dir_all(&self.path);
+        if !self.preserve {
+            if let Err(error) = self
+                .cleanup_owned()
+                .and_then(|()| Ok(fs::remove_dir_all(&self.path)?))
+            {
+                eprintln!(
+                    "[WARNING] Extension export stage cleanup blocked at {}: {error:#}",
+                    self.path.display()
+                );
+            }
         }
     }
 }
@@ -255,7 +264,12 @@ impl NewParents {
             created.paths.try_reserve(1)?;
             path.push(component);
             fs::create_dir(&path)?;
-            let identity = directory_identity(&path)?;
+            let identity = directory_identity(&path).with_context(|| {
+                format!(
+                    "unbound extension output parent preserved at {}",
+                    path.display()
+                )
+            })?;
             created.paths.push((path.clone(), identity));
         }
         Ok(created)
@@ -318,10 +332,11 @@ pub(crate) fn atomic_output<P, T>(
     let identity = match open_parent_guard(&stage_path).and_then(|file| file_identity(&file)) {
         Ok(identity) => identity,
         Err(error) => {
-            // The newly created directory is still empty. Do not recursively
-            // remove an unknown identity if acquiring the witness failed.
-            let _ = fs::remove_dir(&stage_path);
-            return Err(error);
+            // Even an empty directory is not owned until its identity is bound.
+            return Err(error.context(format!(
+                "unbound extension output stage preserved at {}",
+                stage_path.display()
+            )));
         }
     };
     let mut stage = Stage {
