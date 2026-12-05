@@ -10,11 +10,11 @@ use crate::sql::{
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_metadata_model::metadata_model::{
     brace::{Brace, parse_row_strict},
-    root::export as root,
+    root::{ConfigurationShape, export as root, validate_service_version_plain},
     simple::export::common_attribute_separator_identity,
 };
 use ibcmd_restructure::{
-    configuration_service::{parse_root_plain, parse_version_plain, parse_versions_plain},
+    configuration_service::{parse_root_plain, parse_versions_plain},
     service_cache::configuration_rows as service,
 };
 use ibcmd_schema::extension_registry::SqlExtensionStorageLayout as Layout;
@@ -170,9 +170,7 @@ fn collect_names(
         .context("missing versions row")?;
     config_dump_info::validate_effective_inventory(versions, &names)?;
     parse_versions_plain(&inflate(versions)?)?;
-    parse_version_plain(&inflate(
-        rows.get(service::VERSION).context("missing version row")?,
-    )?)?;
+    let version = inflate(rows.get(service::VERSION).context("missing version row")?)?;
     let id = canonical_uuid(
         &parse_root_plain(&inflate(
             rows.get(service::ROOT).context("missing root row")?,
@@ -186,6 +184,12 @@ fn collect_names(
         facts.uuid == id,
         "configuration descriptor differs from its root identity"
     );
+    let profile = if root::stored_shape(&configuration)? == ConfigurationShape::V76 {
+        "2.21"
+    } else {
+        "2.20"
+    };
+    validate_service_version_plain(&version, facts.compatibility, profile)?;
     let mut seen = BTreeSet::from([id]);
     let mut members = Vec::new();
     for (kind, ids) in facts.children {

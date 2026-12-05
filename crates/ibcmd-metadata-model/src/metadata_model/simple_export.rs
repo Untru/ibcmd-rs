@@ -375,7 +375,23 @@ pub fn common_attribute_separator_identity(row: &Brace) -> Result<(String, Strin
     if fields.len() != 15 {
         bail!("invalid CommonAttribute descriptor width");
     }
-    let head = crate::metadata_model::export::values::attribute_header(item(fields, 1)?)?;
+    let body = item(fields, 1)?;
+    let slots = list(body)?;
+    // The same measured attribute body and typed header layouts used by
+    // the complete XML exporter, with the ordinary identity variant.
+    if slots.len() != 23 || atom(item(slots, 0)?)? != "27" {
+        bail!("invalid ordinary CommonAttribute body");
+    }
+    let typed = list(item(slots, 1)?)?;
+    if typed.len() != 3 || atom(item(typed, 0)?)? != "2" {
+        bail!("invalid ordinary CommonAttribute typed header");
+    }
+    list(item(typed, 2)?)?;
+    let identity = list(item(list(item(typed, 1)?)?, 1)?)?;
+    if identity.len() != 3 || atom(item(identity, 0)?)? != "1" || atom(item(identity, 1)?)? != "0" {
+        bail!("invalid ordinary CommonAttribute header identity");
+    }
+    let head = crate::metadata_model::export::values::attribute_header(body)?;
     Ok((
         head.uuid,
         head.name,

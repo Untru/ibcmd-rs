@@ -244,7 +244,10 @@ fn data_separation_list_rejects_a_valid_but_stale_configuration_version() {
     .unwrap();
     assert_eq!(root_facts.compatibility, 80501);
     let stale = old[service::VERSION].clone();
-    assert!(parse_version_plain(&inflate(&stale).unwrap()).is_ok());
+    assert!(
+        ibcmd_restructure::configuration_service::parse_version_plain(&inflate(&stale).unwrap())
+            .is_ok()
+    );
     current.insert(service::VERSION.into(), stale);
     assert!(collect_names(headers(&current), 0, |names| Ok(fetch(&current, names))).is_err());
     current.insert(service::VERSION.into(), current_version);
