@@ -222,10 +222,25 @@ fn named_local_active_root_validates_whole_registry_and_exact_name() {
     );
     for other in [
         entry(2, "PATCH", 2, 1, false),
-        entry(2, "Other", 2, 0, false),
-        entry(2, "Other", 2, 1, true),
         entry(1, "Other", 2, 1, false),
     ] {
         assert!(named_local_active_root(&[selected.clone(), other], "Patch").is_err());
+    }
+    for flagged in [
+        entry(2, "Other", 2, 0, false),
+        entry(2, "Other", 2, 1, true),
+    ] {
+        let inventory = [selected.clone(), flagged];
+        assert!(
+            named_local_active_root(&inventory, "Patch")
+                .unwrap()
+                .is_some()
+        );
+        assert!(named_local_active_root(&inventory, "Other").is_err());
+        assert!(
+            named_local_active_root(&inventory, "Absent")
+                .unwrap()
+                .is_none()
+        );
     }
 }

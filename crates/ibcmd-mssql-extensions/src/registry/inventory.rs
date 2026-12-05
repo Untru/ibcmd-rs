@@ -135,11 +135,6 @@ pub fn named_local_active_root(
     validate_native_registry_inventory(entries)?;
     let mut folded = BTreeSet::new();
     for entry in entries {
-        if entry.scope != 1 || entry.distributed {
-            return Err(RegistryInventoryError::Invalid(
-                "unclassified nonlocal extension registry",
-            ));
-        }
         if !folded.insert(entry.name.trim_end_matches(' ').to_lowercase()) {
             return Err(RegistryInventoryError::Invalid(
                 "ambiguous extension registry name",
@@ -149,6 +144,11 @@ pub fn named_local_active_root(
     let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
         return Ok(None);
     };
+    if entry.scope != 1 || entry.distributed {
+        return Err(RegistryInventoryError::Invalid(
+            "unclassified nonlocal selected extension",
+        ));
+    }
     let root = CasHash::parse_hex(&entry.info.active_cas_root)
         .map_err(|_| RegistryInventoryError::Invalid("invalid active digest"))?;
     if root.as_bytes() == &[0; 20] {
