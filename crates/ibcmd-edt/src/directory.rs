@@ -482,7 +482,7 @@ fn edt_to_xml(
     cleanup_stage(&rebuilt.root)?;
     files.extend(
         descriptors
-            .base_form_paths()
+            .consumed_asset_paths()
             .map(|path| DirectoryFileAccounting {
                 path: format!("src/{path}"),
                 disposition: Disposition::Converted,

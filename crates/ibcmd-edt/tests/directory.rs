@@ -405,6 +405,8 @@ fn edt_extension_adoption_retains_descriptor_assets() {
                 "<reports>Report.InheritedObjectReport</reports>",
                 "<reports>Report.InheritedBothReport</reports>",
                 "<roles>Role.InheritedRole</roles>",
+                "<subsystems>Subsystem.InheritedArea</subsystems>",
+                "<subsystems>Subsystem.UnboundArea</subsystems>",
                 "</mdclass:Configuration>",
             ),
         );
@@ -454,6 +456,24 @@ fn edt_extension_adoption_retains_descriptor_assets() {
         std::str::from_utf8(entry.bytes()).unwrap()
     };
 
+    let area = xml("Subsystems/InheritedArea.xml");
+    assert!(area.contains("<Subsystem>InheritedMenu</Subsystem>"));
+    assert!(area.contains("<xr:Property>CommandInterface</xr:Property>"));
+    assert!(area.contains("<Content/>"));
+    let menu = xml("Subsystems/InheritedArea/Subsystems/InheritedMenu.xml");
+    assert!(menu.contains("CommonCommand.InheritedAction"));
+    assert!(!menu.contains("<IncludeInCommandInterface>"));
+    assert!(!menu.contains("<xr:Property>Content</xr:Property>"));
+    let unbound = xml("Subsystems/UnboundArea.xml");
+    assert!(unbound.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+    assert!(!unbound.contains("<ExtendedConfigurationObject>"));
+    assert!(memory.accounting.iter().any(|entry| {
+        entry.path.as_str() == "src/Subsystems/InheritedArea/CommandInterface.cmi"
+            && matches!(entry.disposition, ibcmd_edt::Disposition::Converted)
+    }));
+    assert!(!memory.tree.entries().iter().any(|entry| {
+        entry.path().as_str() == "Subsystems/InheritedArea/Ext/CommandInterface.xml"
+    }));
     let chart = xml("ChartsOfCharacteristicTypes/InheritedChart.xml");
     assert!(chart.contains(r#"name="Characteristic.InheritedChart""#));
     assert!(chart.contains("<Type/>"));
@@ -533,6 +553,18 @@ fn edt_extension_adoption_retains_descriptor_assets() {
 
     for (relative, before, after, diagnostic) in [
         (
+            "Subsystems/InheritedArea/Subsystems/InheritedMenu/InheritedMenu.mdo",
+            "CommonCommand.InheritedAction",
+            "Report.",
+            "invalid adopted subsystem content reference",
+        ),
+        (
+            "Subsystems/InheritedArea/Subsystems/InheritedMenu/InheritedMenu.mdo",
+            "CommonCommand.InheritedAction",
+            "InvalidReference",
+            "invalid adopted subsystem content reference",
+        ),
+        (
             "Constants/InheritedFormSetting/InheritedFormSetting.mdo",
             "CommonForm.InheritedPanel",
             "CommonForm.",
@@ -585,6 +617,16 @@ fn edt_extension_adoption_retains_descriptor_assets() {
         let error = edt_to_xml(&invalid, &options()).err().unwrap();
         assert!(error.to_string().contains(diagnostic), "{error}");
     }
+
+    let cmi = "src/Subsystems/InheritedArea/CommandInterface.cmi";
+    let invalid = replace_fixture_source(input.tree(), cmi,
+        br#"<cmi:CommandInterface xmlns:cmi="http://g5.1c.ru/v8/dt/cmi"><groups/></cmi:CommandInterface>"#);
+    let error = edt_to_xml(&invalid, &options()).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported nonempty adopted subsystem command interface")
+    );
 
     let without_rights = SourceTree::new(
         input

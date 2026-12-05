@@ -881,7 +881,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             .entries()
             .iter()
             .filter_map(|e| e.path().as_str().strip_prefix("src/").map(|p| (p, e)))
-            .filter(|(path, _)| !descriptors.consumed_base_form(path))
+            .filter(|(path, _)| !descriptors.consumed_asset(path))
             .map(|(p, e)| {
                 let path = SourcePath::new(p).map_err(EdtError::source)?;
                 if p == borrowed_languages::CONFIGURATION
@@ -932,7 +932,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             disposition: Disposition::Converted,
         });
     }
-    for path in descriptors.base_form_paths() {
+    for path in descriptors.consumed_asset_paths() {
         accounting.push(FileAccounting {
             path: SourcePath::new(format!("src/{path}")).map_err(EdtError::source)?,
             disposition: Disposition::Converted,

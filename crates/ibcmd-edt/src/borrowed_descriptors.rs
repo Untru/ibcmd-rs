@@ -30,7 +30,7 @@ struct Shape {
     checked: Option<(&'static str, &'static str)>,
 }
 
-const SHAPES: [Shape; 14] = [
+const SHAPES: [Shape; 15] = [
     Shape {
         kind: "ChartOfCharacteristicTypes",
         directory: "ChartsOfCharacteristicTypes",
@@ -101,6 +101,11 @@ const SHAPES: [Shape; 14] = [
         directory: "StyleItems",
         checked: Some(("type", "Type")),
     },
+    Shape {
+        kind: "Subsystem",
+        directory: "Subsystems",
+        checked: None,
+    },
 ];
 
 struct ExtensionBlock {
@@ -163,13 +168,14 @@ fn known_blocks(kind: &str) -> &'static [ExtensionBlock] {
 pub(crate) struct BorrowedDescriptors {
     descriptors: BTreeMap<String, Descriptor>,
     base_forms: BTreeMap<String, FormBody>,
+    empty_command_interfaces: BTreeSet<String>,
 }
 
 struct Descriptor {
     shape: &'static Shape,
     name: String,
     own: ObjectUuid,
-    base: ObjectUuid,
+    base: Option<ObjectUuid>,
     input: Vec<u8>,
     controls: Controls,
     enum_values: Option<EnumValues>,
@@ -180,6 +186,7 @@ struct Controls {
     extended_content: bool,
     extended_synonym: bool,
     extended_default_form: bool,
+    extended_command_interface: bool,
     extended_blocks: BTreeSet<&'static str>,
 }
 
@@ -213,15 +220,26 @@ impl BorrowedDescriptors {
             let Some(shape) = SHAPES.iter().find(|shape| shape.directory == directory) else {
                 continue;
             };
-            let Some((folder, file)) = entry.split_once('/') else {
+            let Some((owner_path, file)) = path.rsplit_once('/') else {
                 continue;
             };
-            if file.strip_suffix(".mdo") != Some(folder) {
+            let Some((collection, folder)) = owner_path.rsplit_once('/') else {
+                continue;
+            };
+            if file.strip_suffix(".mdo") != Some(folder)
+                || (collection != directory && shape.kind != "Subsystem")
+            {
                 continue;
             }
+            let subsystem_parent = if shape.kind == "Subsystem" {
+                subsystem_parent(entry)?
+            } else {
+                None
+            };
             let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
-            if let Some(descriptor) = Descriptor::read(shape, folder, &bytes)
-                .map_err(|error| EdtError::new(format!("{path}: {error}")))?
+            if let Some(descriptor) =
+                Descriptor::read(shape, folder, subsystem_parent.as_deref(), &bytes)
+                    .map_err(|error| EdtError::new(format!("{path}: {error}")))?
             {
                 if shape.kind == "CommonPicture"
                     && fs::read_dir(root.join(directory).join(folder))
@@ -244,6 +262,15 @@ impl BorrowedDescriptors {
                     let bytes = borrowed_form::read(&root.join(&relative), version)
                         .map_err(|error| EdtError::new(format!("{relative}: {error}")))?;
                     result.base_forms.insert(relative, bytes);
+                }
+                if shape.kind == "Subsystem" {
+                    let sidecar = format!("{owner_path}/CommandInterface.cmi");
+                    if paths.contains(sidecar.as_str()) {
+                        let bytes = fs::read(root.join(&sidecar)).map_err(EdtError::source)?;
+                        validate_empty_command_interface(&bytes)
+                            .map_err(|error| EdtError::new(format!("{sidecar}: {error}")))?;
+                        result.empty_command_interfaces.insert(sidecar);
+                    }
                 }
                 for block in known_blocks(shape.kind) {
                     let sidecar = format!("{directory}/{folder}/{}", block.input);
@@ -272,19 +299,22 @@ impl BorrowedDescriptors {
             .map(|entry| entry.input.as_slice())
     }
 
-    pub(crate) fn base_form_paths(&self) -> impl Iterator<Item = &str> {
-        self.base_forms.keys().map(String::as_str)
+    pub(crate) fn consumed_asset_paths(&self) -> impl Iterator<Item = &str> {
+        self.base_forms
+            .keys()
+            .chain(&self.empty_command_interfaces)
+            .map(String::as_str)
     }
 
-    pub(crate) fn consumed_base_form(&self, path: &str) -> bool {
-        self.base_forms.contains_key(path)
+    pub(crate) fn consumed_asset(&self, path: &str) -> bool {
+        self.base_forms.contains_key(path) || self.empty_command_interfaces.contains(path)
     }
 
     pub(crate) fn write_codec_input(&self, root: &Path) -> Result<(), EdtError> {
         for (path, entry) in &self.descriptors {
             fs::write(root.join(path), &entry.input).map_err(EdtError::source)?;
         }
-        for path in self.base_form_paths() {
+        for path in self.consumed_asset_paths() {
             fs::remove_file(root.join(path)).map_err(EdtError::source)?;
         }
         Ok(())
@@ -295,10 +325,12 @@ impl BorrowedDescriptors {
         root: &Path,
         version: FormatVersion,
     ) -> Result<(), EdtError> {
-        for entry in self.descriptors.values() {
-            let path = root
-                .join(entry.shape.directory)
-                .join(format!("{}.xml", entry.name));
+        for (source, entry) in &self.descriptors {
+            let owner = Path::new(source)
+                .parent()
+                .and_then(Path::parent)
+                .ok_or_else(|| EdtError::new("missing generated descriptor collection"))?;
+            let path = root.join(owner).join(format!("{}.xml", entry.name));
             let bytes = fs::read(&path).map_err(EdtError::source)?;
             fs::write(path, entry.designer(&bytes)?).map_err(EdtError::source)?;
             for block in known_blocks(entry.shape.kind) {
@@ -329,7 +361,12 @@ impl BorrowedDescriptors {
 }
 
 impl Descriptor {
-    fn read(shape: &'static Shape, folder: &str, bytes: &[u8]) -> Result<Option<Self>, EdtError> {
+    fn read(
+        shape: &'static Shape,
+        folder: &str,
+        subsystem_parent: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<Option<Self>, EdtError> {
         let document = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
         let root = document.root();
         let base = attribute(root, "extendedConfigurationObject");
@@ -358,13 +395,17 @@ impl Descriptor {
             .map_err(EdtError::source)
         };
         let own = uuid(attribute(root, "uuid"))?;
-        let base = uuid(base)?;
-        if own == base {
+        let base = if shape.kind == "Subsystem" && base.is_none() {
+            None
+        } else {
+            Some(uuid(base)?)
+        };
+        if Some(own) == base {
             return Err(EdtError::new("self-referential adopted descriptor UUID"));
         }
         let controls = controls
             .ok_or_else(|| EdtError::new("adopted descriptor is missing extension controls"))?;
-        let states = Self::validate_controls(shape, root, controls)?;
+        let states = Self::validate_controls(shape, root, controls, base.is_some())?;
         let extended_content = states.extended_content;
         let extended_synonym = states.extended_synonym;
         let extended_default_form = states.extended_default_form;
@@ -429,6 +470,9 @@ impl Descriptor {
                 ));
             }
         }
+        if shape.kind == "Subsystem" {
+            validate_subsystem_properties(root, subsystem_parent, extended_content)?;
+        }
         let prepared_enum = (shape.kind == "Enum")
             .then(|| EnumValues::prepare(root))
             .transpose()?;
@@ -471,6 +515,10 @@ impl Descriptor {
                         ) | ("CommonForm" | "Constant" | "Enum", "useStandardCommands")
                             | ("CommonAttribute", "autoUse" | "dataSeparation")
                             | ("Enum", "enumValues")
+                            | (
+                                "Subsystem",
+                                "includeInCommandInterface" | "parentSubsystem" | "subsystems"
+                            )
                     )
                     || extended_synonym && name == "synonym"
                     || extended_default_form && name == "defaultForm"
@@ -519,23 +567,37 @@ impl Descriptor {
                     && field.name().raw() == "content"
                 {
                     let reference = leaf_text(field)?;
-                    if reference.trim().is_empty()
-                        || reference.trim() != reference
-                        || !content.insert(reference)
-                    {
-                        return Err(EdtError::new(
-                            "invalid adopted functional option content reference",
-                        ));
+                    let valid = if shape.kind == "Subsystem" {
+                        [
+                            "CommonCommand.",
+                            "DataProcessor.",
+                            "Document.",
+                            "ExchangePlan.",
+                            "InformationRegister.",
+                            "Report.",
+                        ]
+                        .into_iter()
+                        .any(|prefix| simple_reference(&reference, prefix))
+                    } else {
+                        !reference.trim().is_empty() && reference.trim() == reference
+                    };
+                    if !valid || !content.insert(reference) {
+                        return Err(EdtError::new(if shape.kind == "Subsystem" {
+                            "invalid adopted subsystem content reference"
+                        } else {
+                            "invalid adopted functional option content reference"
+                        }));
                     }
                 }
             }
-            if content.is_empty() {
-                return Err(EdtError::new("extended functional option has no content"));
+            if shape.kind == "FunctionalOption" {
+                if content.is_empty() {
+                    return Err(EdtError::new("extended functional option has no content"));
+                }
+                // The ordinary codec requires a location, which can be
+                // inherited in an adopted functional option.
+                nodes.push(XmlNode::Element(value("location", "")?));
             }
-            // The inherited location is absent in EDT for this shape. The
-            // ordinary codec requires a location; this empty slot is projected
-            // away again when writing the adopted descriptor.
-            nodes.push(XmlNode::Element(value("location", "")?));
         } else if shape.kind == "FunctionalOption" {
             let location = required_text(root, "location")?;
             if location.trim().is_empty() || location.trim() != location {
@@ -588,6 +650,7 @@ impl Descriptor {
         shape: &Shape,
         root: &XmlElement,
         controls: &XmlElement,
+        has_base: bool,
     ) -> Result<Controls, EdtError> {
         require_unqualified_element(&[root], controls)?;
         let frames = [root, controls];
@@ -685,7 +748,16 @@ impl Descriptor {
                 extended_form = true;
                 continue;
             }
-            if shape.kind == "FunctionalOption" && name == "content" {
+            if shape.kind == "Subsystem" && name == "commandInterface" {
+                if states.extended_command_interface || leaf_text(field)? != "Extended" {
+                    return Err(EdtError::new(
+                        "invalid adopted subsystem command interface state",
+                    ));
+                }
+                states.extended_command_interface = true;
+                continue;
+            }
+            if matches!(shape.kind, "FunctionalOption" | "Subsystem") && name == "content" {
                 if states.extended_content || leaf_text(field)? != "Extended" {
                     return Err(EdtError::new(
                         "invalid adopted functional option content state",
@@ -710,7 +782,9 @@ impl Descriptor {
             }
             *checked = true;
         }
-        if !binding_checked
+        if binding_checked != has_base
+            || shape.kind == "Subsystem"
+                && (!states.extended_command_interface || (!has_base && !states.extended_content))
             || property_checked != (shape.checked.is_some() && !states.extended_content)
             || shape.kind == "CommonForm" && !extended_form
             || shape.kind == "Role" && !states.extended_blocks.contains("Rights")
@@ -741,7 +815,7 @@ impl Descriptor {
             ));
         }
         let mut sparse = properties.clone();
-        let retained = if self.controls.extended_content {
+        let retained = if self.controls.extended_content || self.shape.kind == "Subsystem" {
             Some("Content")
         } else if has_type_extension(self.shape.kind) {
             Some("Type")
@@ -764,17 +838,19 @@ impl Descriptor {
             }
         }
         sparse = insert_before(&sparse, "Name", value("ObjectBelonging", "Adopted")?)?;
-        let binding = value("ExtendedConfigurationObject", &self.base.to_string())?;
-        if let Some(following) = retained {
-            sparse = insert_before(&sparse, following, binding)?;
-        } else {
-            let mut nodes = sparse.children().to_vec();
-            let indent = nodes.len().checked_sub(1)
-                .filter(|index| matches!(&nodes[*index], XmlNode::Text(text) if text.value().trim().is_empty()))
-                .ok_or_else(|| EdtError::new("missing generated descriptor indentation"))?;
-            nodes.insert(indent, XmlNode::Element(binding));
-            nodes.insert(indent, XmlNode::Text(ibcmd_xml::XmlText::new("\r\n\t\t\t")));
-            sparse = sparse.with_children(nodes);
+        if let Some(base) = self.base {
+            let binding = value("ExtendedConfigurationObject", &base.to_string())?;
+            if let Some(following) = retained {
+                sparse = insert_before(&sparse, following, binding)?;
+            } else {
+                let mut nodes = sparse.children().to_vec();
+                let indent = nodes.len().checked_sub(1)
+                    .filter(|index| matches!(&nodes[*index], XmlNode::Text(text) if text.value().trim().is_empty()))
+                    .ok_or_else(|| EdtError::new("missing generated descriptor indentation"))?;
+                nodes.insert(indent, XmlNode::Element(binding));
+                nodes.insert(indent, XmlNode::Text(ibcmd_xml::XmlText::new("\r\n\t\t\t")));
+                sparse = sparse.with_children(nodes);
+            }
         }
         let mut object = replace_child(object, sparse);
         if let Some(values) = &self.enum_values {
@@ -788,7 +864,9 @@ impl Descriptor {
         if self.controls.extended_default_form {
             states.insert(0, ("DefaultForm", "Extended"));
         }
-        if self.controls.extended_content {
+        if self.shape.kind == "Subsystem" {
+            states.push(("CommandInterface", "Extended"));
+        } else if self.controls.extended_content {
             states.push(("Content", "Extended"));
         } else if self.shape.kind == "CommonForm" {
             states.push(("Form", "Extended"));
@@ -798,6 +876,78 @@ impl Descriptor {
         let object = attach_states(root, object, &states)?;
         serialize(&document.with_root(replace_child(root, object)))
     }
+}
+
+fn subsystem_parent(path: &str) -> Result<Option<String>, EdtError> {
+    let parts: Vec<_> = path.split('/').collect();
+    let owners = &parts[..parts.len() - 1];
+    let mut levels = owners.chunks_exact(2);
+    let names = levels
+        .by_ref()
+        .map(|level| {
+            bounded::component(level[0])?;
+            if level[1] != "Subsystems" {
+                return Err(EdtError::new("invalid adopted subsystem owner path"));
+            }
+            Ok(level[0])
+        })
+        .collect::<Result<Vec<_>, EdtError>>()?;
+    if levels.remainder().len() != 1 {
+        return Err(EdtError::new("invalid adopted subsystem path"));
+    }
+    Ok((!names.is_empty()).then(|| format!("Subsystem.{}", names.join(".Subsystem."))))
+}
+
+fn validate_subsystem_properties(
+    root: &XmlElement,
+    parent: Option<&str>,
+    extended_content: bool,
+) -> Result<(), EdtError> {
+    let local_parent = child(root, "parentSubsystem")?.map(leaf_text).transpose()?;
+    if local_parent.as_deref() != parent {
+        return Err(EdtError::new(
+            "adopted subsystem parent differs from its source path",
+        ));
+    }
+    if !extended_content
+        && root.children().iter().any(|node| {
+            matches!(node,
+        XmlNode::Element(element) if element.name().local() == "content")
+        })
+    {
+        return Err(EdtError::new(
+            "adopted subsystem has content without an Extended control",
+        ));
+    }
+    if let Some(element) = child(root, "includeInCommandInterface")?
+        && leaf_text(element)? != "true"
+    {
+        return Err(EdtError::new(
+            "unsupported adopted subsystem command inclusion setting",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_empty_command_interface(bytes: &[u8]) -> Result<(), EdtError> {
+    let doc = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
+    let root = doc.root();
+    if root.name().local() != "CommandInterface"
+        || namespace(&[root], root.name().prefix()) != Some("http://g5.1c.ru/v8/dt/cmi")
+        || root
+            .attributes()
+            .iter()
+            .any(|attr| matches!(attr.kind(), AttributeKind::Ordinary(_)))
+        || root
+            .children()
+            .iter()
+            .any(|node| !matches!(node, XmlNode::Text(text) if text.value().trim().is_empty()))
+    {
+        return Err(EdtError::new(
+            "unsupported nonempty adopted subsystem command interface",
+        ));
+    }
+    Ok(())
 }
 
 fn append_staged_properties(
