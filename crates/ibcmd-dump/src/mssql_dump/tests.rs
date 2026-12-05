@@ -22605,6 +22605,46 @@ fn writes_subsystem_command_interface_to_source_layout() {
 }
 
 #[test]
+fn an_empty_subsystem_command_interface_is_a_native_omission() {
+    const SUBSYSTEM: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let descriptor = format!(
+        "{{1,\r\n{{22,\r\n{{3,\r\n{{1,0,{SUBSYSTEM}}},\"Example\",{{1,\"en\",\"Example\"}},\"\"}},1}}\r\n}}"
+    );
+    let record = |file_name: String, text: &str| {
+        let packed = deflate_for_test(text.as_bytes());
+        ConfigRow {
+            file_name,
+            part_no: 0,
+            data_size: packed.len() as i64,
+            binary_hex: encode_hex_for_test(&packed),
+        }
+    };
+    for (payload, omitted) in [("{7,0,0,0,0,0,0}", true), ("{7,0,0,0,0,0,99}", false)] {
+        let root =
+            std::env::temp_dir().join(format!("ibcmd-empty-interface-{}", uuid::Uuid::new_v4()));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        fs::create_dir(&root).unwrap();
+        let body = format!("{SUBSYSTEM}.1");
+        let rows = vec![
+            record(SUBSYSTEM.to_owned(), &descriptor),
+            record(body.clone(), payload),
+        ];
+        let dumped = dump_table_rows(&root, "Config", rows, false, false, true).unwrap();
+        assert!(
+            !root
+                .join("Subsystems/Example/Ext/CommandInterface.xml")
+                .exists()
+        );
+        let row = dumped
+            .rows
+            .iter()
+            .find(|row| row.file_name == body)
+            .unwrap();
+        assert_eq!(row.native_source_asset_omitted, omitted, "{payload}");
+    }
+}
+
+#[test]
 fn writes_subsystem_command_interface_order_to_source_layout() {
     let root = std::env::temp_dir().join(format!(
         "ibcmd-rs-mssql-dump-test-{}",
@@ -55587,7 +55627,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         "{{1,{{4,{{14,{{3,{{1,0,{form_uuid}}},\"AdoptedBroken\",{{1,\"en\",\"Adopted broken\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,{{2,{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,2}}}},0}},{{0}},{{0}},0}},0}}"
     ).as_bytes());
     let body = deflate_for_test(format!(
-        "{{4,{{1,{event_id},\"Handler\",1,0,{event_id},3,1}},\"Procedure StillParsed()\r\nEndProcedure\r\n\",{{0}}}}"
+        "{{4,{{1,{event_id},\"Handler\",1,0,{event_id},99,1}},\"Procedure StillParsed()\r\nEndProcedure\r\n\",{{0}}}}"
     ).as_bytes());
     let _extension = extension::activate(extension::ExtensionContext::new([
         extension::AdoptedHeader {

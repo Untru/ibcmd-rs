@@ -18774,6 +18774,9 @@ fn parse_register_properties_from_text(
             let (value_types, properties, register_properties, emit_empty_type) = if kind
                 == "InformationRegister"
             {
+                let checked_dimension_type = tag == "Dimension"
+                    && extension::active()
+                        .is_some_and(|context| context.records_dimension_type(&header.uuid));
                 match parse_information_register_child_payload(
                     text,
                     marker_start,
@@ -18787,8 +18790,23 @@ fn parse_register_properties_from_text(
                         && source_version == InfobaseConfigSourceVersion::V2_21,
                 ) {
                     Some((value_types, properties)) => {
-                        let emit_empty_type = tag == "Attribute" && value_types.is_empty();
+                        let emit_empty_type = (tag == "Attribute" || checked_dimension_type)
+                            && value_types.is_empty();
                         (value_types, Some(properties), None, emit_empty_type)
+                    }
+                    // A borrowed dimension can record an empty type while the
+                    // remaining ordinary properties are unavailable. Require
+                    // the type parser to have read an actual empty Pattern.
+                    None if checked_dimension_type => {
+                        let empty_pattern = parse_information_register_child_value_types(
+                            text,
+                            marker_start,
+                            &header,
+                            tag,
+                            type_index,
+                        )
+                        .is_some_and(|types| types.is_empty());
+                        (Vec::new(), None, None, empty_pattern)
                     }
                     None => (Vec::new(), None, None, false),
                 }

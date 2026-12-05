@@ -320,6 +320,7 @@ fn collect_headers(
                     let id = state_guid(&e.name, name)?;
                     let code = match state {
                         "Extended" => 3,
+                        "Notify" if e.name == "EventSubscription" && name == "Source" => 4,
                         "MultiState" => {
                             if p.child(name).and_then(|p| p.child("CheckValue")).is_some() {
                                 2
@@ -427,6 +428,16 @@ fn fill_uncontrolled(e: &mut Element) {
         if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
             let defaults: &[(&str, &str)] = match e.name.as_str() {
                 "CommonModule" => &[("ReturnValuesReuse", "DontUse")],
+                "CommandGroup" => &[("Representation", "Auto")],
+                "CommonAttribute" => &[
+                    ("FullTextSearch", "Use"),
+                    ("DataSeparation", "DontUse"),
+                    ("AutoUse", "DontUse"),
+                    ("UsersSeparation", "DontUse"),
+                    ("AuthenticationSeparation", "DontUse"),
+                    ("SeparatedDataUse", "Independently"),
+                    ("ConfigurationExtensionsSeparation", "DontUse"),
+                ],
                 "CommonCommand" | "Command" => &[
                     ("Group", "0:00000000-0000-0000-0000-000000000000"),
                     ("Representation", "Auto"),
@@ -454,9 +465,24 @@ fn fill_uncontrolled(e: &mut Element) {
                     text: "Color".into(),
                     ..Default::default()
                 });
+            }
+            if matches!(
+                e.name.as_str(),
+                "ExchangePlan" | "ChartOfCharacteristicTypes"
+            ) && p.child("InputByString").is_none()
+                && let Some(name) = p.child_text("Name")
+            {
+                let input_fields = ["Description", "Code"]
+                    .into_iter()
+                    .map(|field| Element {
+                        name: "Field".into(),
+                        text: format!("{}.{name}.StandardAttribute.{field}", e.name),
+                        ..Default::default()
+                    })
+                    .collect();
                 p.children.push(Element {
-                    name: "Value".into(),
-                    text: "#000000".into(),
+                    name: "InputByString".into(),
+                    children: input_fields,
                     ..Default::default()
                 });
             }
@@ -675,6 +701,62 @@ mod tests {
             assert!(!names.contains(forbidden));
         }
     }
+    #[test]
+    fn adopted_metadata_fills_uncontrolled_encoder_values() {
+        let input = r#"<MetaDataObject version="2.20">
+          <CommonAttribute><Properties><ObjectBelonging>Adopted</ObjectBelonging>
+          <FullTextSearch>DontUse</FullTextSearch></Properties></CommonAttribute>
+        </MetaDataObject>"#;
+        let doc = MetadataXml::parse(input.as_bytes()).unwrap();
+        let mut element = doc.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        let properties = element.child("Properties").unwrap();
+        assert_eq!(properties.child_text("FullTextSearch"), Some("DontUse"));
+        assert_eq!(properties.child_text("DataSeparation"), Some("DontUse"));
+        assert_eq!(
+            properties.child_text("SeparatedDataUse"),
+            Some("Independently")
+        );
+        let group = input.replace("CommonAttribute", "CommandGroup");
+        let doc = MetadataXml::parse(group.as_bytes()).unwrap();
+        let mut element = doc.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        assert_eq!(
+            element
+                .child("Properties")
+                .unwrap()
+                .child_text("Representation"),
+            Some("Auto")
+        );
+    }
+
+    #[test]
+    fn adopted_reference_metadata_fills_the_native_search_order() {
+        for kind in ["ExchangePlan", "ChartOfCharacteristicTypes"] {
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind}><Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging><Name>Sample</Name>
+                </Properties></{kind}></MetaDataObject>"#,
+            );
+            let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
+            let mut element = doc.object().unwrap().clone();
+            fill_uncontrolled(&mut element);
+            let fields = element
+                .path(&["Properties", "InputByString"])
+                .unwrap()
+                .children_named("Field")
+                .map(|field| field.text.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                fields,
+                [
+                    format!("{kind}.Sample.StandardAttribute.Description"),
+                    format!("{kind}.Sample.StandardAttribute.Code"),
+                ]
+            );
+        }
+    }
+
     #[test]
     fn unknown_controlled_property_is_refused_instead_of_dropped() {
         let root = source_fixture();

@@ -219,6 +219,11 @@ impl Projector<'_> {
             index = child_end + 1;
         }
 
+        let properties = children
+            .iter()
+            .find(|(tag, _, _)| tag == "Properties")
+            .ok_or_else(|| anyhow!("adopted {element} {} has no Properties", header.uuid))?;
+
         // What the header lists.
         let mut printed = BTreeSet::<&'static str>::new();
         let mut states = Vec::<(&'static str, &'static str)>::new();
@@ -233,20 +238,49 @@ impl Projector<'_> {
                     header.uuid
                 )
             })?;
-            match meaning {
-                Meaning::ExtendedObject => {
-                    extended_object = true;
-                    if *state == STATE_NOTIFY {
-                        if !ibcmd_schema::extension_extended_object_notify_supported(&element) {
-                            bail!(
-                                "Notify on an extended object is only supported for adopted attributes"
-                            );
-                        }
+            if *state == STATE_NOTIFY {
+                match meaning {
+                    Meaning::Property("Source") if element == "EventSubscription" => {
+                        states.push(("Source", "Notify"));
+                    }
+                    Meaning::ExtendedObject
+                        if ibcmd_schema::extension_extended_object_notify_supported(&element) =>
+                    {
+                        extended_object = true;
                         states.push(("ExtendedConfigurationObject", "Notify"));
                     }
+                    _ => bail!(
+                        "adopted {element} {}: unexpected Notify state for {guid}",
+                        header.uuid
+                    ),
                 }
-                Meaning::Property(name) => {
+                continue;
+            }
+            match meaning {
+                Meaning::ExtendedObject => extended_object = true,
+                Meaning::Property(name) | Meaning::PropertyWithState(name) => {
                     printed.insert(name);
+                    if matches!(meaning, Meaning::PropertyWithState(_)) && *state == STATE_EXTENDED
+                    {
+                        // An empty controlled default form is written without
+                        // an Extended state by the platform, even when its
+                        // stored adoption header has state 3.
+                        let empty_controlled_default = matches!(
+                            (element.as_str(), name),
+                            ("Constant", "DefaultForm")
+                                | ("InformationRegister", "DefaultListForm")
+                        ) && self.lines
+                            [properties.1 + 1..properties.2]
+                            .iter()
+                            .any(|line| {
+                                indent_of(line) == indent + 2
+                                    && classify(line) == LineKind::SelfClosing
+                                    && tag_name(line) == name
+                            });
+                        if !empty_controlled_default {
+                            states.push((name, "Extended"));
+                        }
+                    }
                 }
                 Meaning::Block(name) => {
                     if *state == STATE_EXTENDED {
@@ -305,10 +339,6 @@ impl Projector<'_> {
 
         output.push(open.to_owned());
         let internal = children.iter().find(|(tag, _, _)| tag == "InternalInfo");
-        let properties = children
-            .iter()
-            .find(|(tag, _, _)| tag == "Properties")
-            .ok_or_else(|| anyhow!("adopted {element} {} has no Properties", header.uuid))?;
 
         // InternalInfo comes first; states follow whatever it already holds.
         match internal {
@@ -523,12 +553,19 @@ fn always_printed(element: &str) -> &'static [&'static str] {
 /// and forms in, whatever the order of the header list (upstream PR 387,
 /// `src/extension/adopted.rs`; `RecordSetModule` sits before the manager module
 /// as it does in the two registers of the БСП 8.3.27 extension).
-const BLOCK_STATE_ORDER: [&str; 11] = [
+const BLOCK_STATE_ORDER: [&str; 18] = [
+    "Synonym",
     "Predefined",
     "Module",
     "ObjectModule",
     "RecordSetModule",
+    "DefaultForm",
+    "ValueManagerModule",
     "ManagerModule",
+    "DefaultObjectForm",
+    "DefaultRecordForm",
+    "DefaultListForm",
+    "DefaultChoiceForm",
     "Form",
     "CommandInterface",
     "CommandModule",
@@ -580,6 +617,25 @@ mod tests {
             projected,
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<MetaDataObject version=\"2.20\">\r\n\t<CommonModule uuid=\"eb50ccde-ac43-46b8-a693-56b559ca323a\">\r\n\t\t<InternalInfo>\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>Module</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>\r\n\t\t\t</xr:PropertyState>\r\n\t\t</InternalInfo>\r\n\t\t<Properties>\r\n\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n\t\t\t<Name>M</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<ExtendedConfigurationObject>640d7486-8abd-40aa-a244-2ed899b7225a</ExtendedConfigurationObject>\r\n\t\t\t<Server>true</Server>\r\n\t\t</Properties>\r\n\t</CommonModule>\r\n</MetaDataObject>"
         );
+    }
+
+    #[test]
+    fn extended_module_synonym_state_precedes_module_state() {
+        let mut header = module_header();
+        header.properties.push((
+            "cf4abea3-37b2-11d4-940f-008048da11f9".to_owned(),
+            STATE_EXTENDED,
+        ));
+        let projected = project_object_xml(MODULE_XML, &context(header)).unwrap();
+        let expected = concat!(
+            "<xr:Property>Synonym</xr:Property>\r\n",
+            "\t\t\t\t<xr:State>Extended</xr:State>\r\n",
+            "\t\t\t</xr:PropertyState>\r\n",
+            "\t\t\t<xr:PropertyState>\r\n",
+            "\t\t\t\t<xr:Property>Module</xr:Property>",
+        );
+        assert!(projected.contains(expected));
+        assert!(projected.contains("<Synonym/>"));
     }
 
     fn header(uuid: &str, properties: &[(&str, u8)]) -> AdoptedHeader {
@@ -648,6 +704,19 @@ mod tests {
                         "<MetaDataObject>\r\n\t<{kind} uuid=\"{ID}\">\r\n\t\t<InternalInfo/>\r\n\t\t<Properties>\r\n\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n\t\t\t<Name>{name}</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<ExtendedConfigurationObject>640d7486-8abd-40aa-a244-2ed899b7225a</ExtendedConfigurationObject>\r\n\t\t\t{controlled}\r\n\t\t</Properties>{child_objects}\r\n\t</{kind}>\r\n</MetaDataObject>"
                     )
                 );
+                let extended = project_object_xml(
+                    &xml,
+                    &context(header(ID, &[EXTENDED_OBJECT, (guid, STATE_EXTENDED)])),
+                )
+                .unwrap();
+                let empty = controlled.ends_with("/>");
+                if empty {
+                    assert_eq!(extended, projected);
+                } else {
+                    assert!(extended.contains(&format!("<xr:Property>{property}</xr:Property>")));
+                    assert!(extended.contains("<xr:State>Extended</xr:State>"));
+                    assert!(extended.contains(&controlled));
+                }
             }
         }
     }
@@ -767,6 +836,150 @@ mod tests {
                     assert!(!projected.contains("<v8:Type>xs:string</v8:Type>\r\n\t\t\t</Type>"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn adopted_functional_option_keeps_its_location_and_extended_content() {
+        const ID: &str = "81390000-0000-4000-8000-000000000001";
+        let xml = format!(
+            "<MetaDataObject>\r\n\t<FunctionalOption uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Feature</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Location>Constant.Enabled</Location>\r\n\t\t\t<Content/>\r\n\t\t</Properties>\r\n\t</FunctionalOption>\r\n</MetaDataObject>"
+        );
+        let base = header(
+            ID,
+            &[
+                EXTENDED_OBJECT,
+                ("98eafc16-765b-49e5-95c7-1f2a20625a01", 2),
+                ("93a0e223-71ec-4c9d-8020-a62842ce0560", 3),
+            ],
+        );
+        let projected = project_object_xml(&xml, &context(base)).unwrap();
+        assert!(projected.contains("<Location>Constant.Enabled</Location>"));
+        assert!(projected.contains("<Content/>"));
+        assert!(projected.contains("<xr:Property>Content</xr:Property>"));
+        assert!(!projected.contains("<xr:Property>Location</xr:Property>"));
+    }
+
+    #[test]
+    fn adopted_subscription_reports_notify_without_copying_the_source_list() {
+        const ID: &str = "81390000-0000-4000-8000-000000000003";
+        const SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
+        let fields = ["1", "1", SOURCE, "4", super::super::NIL_UUID, "0"];
+        let header = super::super::parse_adopted_tail(ID, &fields, false).unwrap();
+        let xml = |kind| {
+            format!(
+                "<MetaDataObject>\r\n\t<{kind} uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>OnWrite</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<Source/>\r\n\t\t</Properties>\r\n\t</{kind}>\r\n</MetaDataObject>"
+            )
+        };
+        let projected =
+            project_object_xml(&xml("EventSubscription"), &context(header.clone())).unwrap();
+        assert!(projected.contains("<xr:Property>Source</xr:Property>"));
+        assert!(projected.contains("<xr:State>Notify</xr:State>"));
+        assert!(!projected.contains("<Source"));
+        assert!(project_object_xml(&xml("Catalog"), &context(header)).is_err());
+    }
+
+    #[test]
+    fn adopted_register_exports_selected_forms_after_manager_module() {
+        const ID: &str = "81390000-0000-4000-8000-000000000002";
+        let xml = format!(
+            "<MetaDataObject>\r\n\t<InformationRegister uuid=\"{ID}\">\r\n\t\t<Properties>\r\n\t\t\t<Name>Example</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<DefaultRecordForm>InformationRegister.Example.Form.Record</DefaultRecordForm>\r\n\t\t\t<DefaultListForm>InformationRegister.Example.Form.Rows</DefaultListForm>\r\n\t\t</Properties>\r\n\t</InformationRegister>\r\n</MetaDataObject>"
+        );
+        let adopted = header(
+            ID,
+            &[
+                EXTENDED_OBJECT,
+                ("b69601f5-4cf6-11d4-9415-008048da11f9", 3),
+                ("d1b64a2c-8078-4982-8190-8f81aefda192", 3),
+                ("353c5ce0-0b3c-11d6-a3c7-0050bae0a776", 3),
+            ],
+        );
+        let projected = project_object_xml(&xml, &context(adopted)).unwrap();
+        let manager = projected
+            .find("<xr:Property>ManagerModule</xr:Property>")
+            .unwrap();
+        let record = projected
+            .find("<xr:Property>DefaultRecordForm</xr:Property>")
+            .unwrap();
+        let list = projected
+            .find("<xr:Property>DefaultListForm</xr:Property>")
+            .unwrap();
+        assert!(manager < record && record < list);
+        assert!(projected.contains(
+            "<DefaultRecordForm>InformationRegister.Example.Form.Record</DefaultRecordForm>"
+        ));
+        assert!(
+            projected.contains(
+                "<DefaultListForm>InformationRegister.Example.Form.Rows</DefaultListForm>"
+            )
+        );
+    }
+
+    #[test]
+    fn adopted_module_blocks_are_scoped_to_their_metadata_classes() {
+        use crate::mssql_dump::extension::properties::{Meaning, meaning};
+        let manager = "d1b64a2c-8078-4982-8190-8f81aefda192";
+        for kind in [
+            "Document",
+            "Report",
+            "DataProcessor",
+            "Enum",
+            "Constant",
+            "AccumulationRegister",
+            "ExchangePlan",
+        ] {
+            assert_eq!(
+                meaning(kind, manager),
+                Some(Meaning::Block("ManagerModule")),
+                "{kind}"
+            );
+        }
+        assert_eq!(meaning("FunctionalOption", manager), None);
+        let object = "a637f77f-3840-441d-a1c3-699c8c5cb7e0";
+        for kind in ["Report", "DataProcessor", "ExchangePlan"] {
+            assert_eq!(
+                meaning(kind, object),
+                Some(Meaning::Block("ObjectModule")),
+                "{kind}"
+            );
+        }
+        let command = "078a6af8-d22c-4248-9c33-7e90075a3d2c";
+        for kind in ["CommonCommand", "Command"] {
+            assert_eq!(
+                meaning(kind, command),
+                Some(Meaning::Block("CommandModule")),
+                "{kind}"
+            );
+        }
+        use crate::mssql_dump::extension::properties::guid_for;
+        for (kind, property, guid, name) in [
+            (
+                "AccumulationRegister",
+                Meaning::Block("RecordSetModule"),
+                "9f36fd70-4bf4-47f6-b235-935f73aab43f",
+                "RecordSetModule",
+            ),
+            (
+                "Constant",
+                Meaning::Block("ValueManagerModule"),
+                "3e58c91f-9aaa-4f42-8999-4baf33907b75",
+                "ValueManagerModule",
+            ),
+            (
+                "ExchangePlan",
+                Meaning::PropertyWithState("DefaultObjectForm"),
+                "b69601f3-4cf6-11d4-9415-008048da11f9",
+                "DefaultObjectForm",
+            ),
+            (
+                "ExchangePlan",
+                Meaning::PropertyWithState("DefaultListForm"),
+                "b69601f5-4cf6-11d4-9415-008048da11f9",
+                "DefaultListForm",
+            ),
+        ] {
+            assert_eq!(meaning(kind, guid), Some(property), "{kind}.{name}");
+            assert_eq!(guid_for(kind, name), Some(guid));
         }
     }
 
