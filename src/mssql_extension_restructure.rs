@@ -1040,6 +1040,8 @@ fn reject_unmodeled_type_uses<'a>(
     references: &[String],
     exempt_descriptors: &[Uuid],
 ) -> Result<()> {
+    use ibcmd_dump::mssql_dump::{DeclaredFormType, declared_form_type_for_dependency_scan};
+
     let entries: BTreeMap<_, _> = entries.into_iter().collect();
     for (&name, &payload) in &entries {
         let Ok(id) = Uuid::parse_str(name) else {
@@ -1056,12 +1058,18 @@ fn reject_unmodeled_type_uses<'a>(
 
         let body_name = format!("{name}.0");
         if let Some(body) = entries.get(body_name.as_str())
-            && ibcmd_dump::mssql_dump::is_managed_form_descriptor(&descriptor, name)
+            && let Some(kind) = declared_form_type_for_dependency_scan(&descriptor, name)
                 .with_context(|| format!("{label} cannot classify form body {body_name}"))?
         {
-            let plain = String::from_utf8(inflate(body)?)?;
-            let uses_type = ibcmd_form_body::managed_form_uses_type(&plain, references)
-                .with_context(|| format!("{label} cannot scan form body {body_name}"))?;
+            let plain = inflate(body)?;
+            let uses_type = match kind {
+                DeclaredFormType::Managed => ibcmd_form_body::managed_form_uses_type(
+                    std::str::from_utf8(&plain)?,
+                    references,
+                ),
+                DeclaredFormType::Ordinary => ordinary_form_uses_type(&plain, references),
+            }
+            .with_context(|| format!("{label} cannot scan form body {body_name}"))?;
             anyhow::ensure!(
                 !uses_type,
                 "{label} uses the defined type in unmodeled form body {body_name}"
@@ -1069,6 +1077,24 @@ fn reject_unmodeled_type_uses<'a>(
         }
     }
     Ok(())
+}
+
+fn ordinary_form_uses_type(bytes: &[u8], references: &[String]) -> Result<bool> {
+    let form = ibcmd_v8::format15::parse(bytes).context("invalid ordinary form container")?;
+    anyhow::ensure!(
+        form.file_header.storage_version == 2 && form.elements.len() == 2,
+        "unmodeled ordinary form container layout"
+    );
+    let module = form
+        .element("module")
+        .and_then(|entry| entry.data.as_deref())
+        .context("ordinary form container has no module element")?;
+    std::str::from_utf8(module).context("ordinary form module is not UTF-8")?;
+    let layout = form
+        .element("form")
+        .and_then(|entry| entry.data.as_deref())
+        .context("ordinary form container has no layout")?;
+    ibcmd_form_body::ordinary_form_records_use_type(std::str::from_utf8(layout)?, references)
 }
 
 fn extension_descriptor_payloads(image: &StorageImage) -> impl Iterator<Item = (&str, &[u8])> {
@@ -2590,6 +2616,54 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains(&body));
+    }
+
+    #[test]
+    fn reads_type_dependencies_in_an_ordinary_form_alongside_a_planned_change() {
+        use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15};
+
+        let type_id = Uuid::from_u128(1);
+        let references = [type_id.to_string()];
+        let form_id = Uuid::from_u128(4);
+        let form = form_id.to_string();
+        let body_name = format!("{form}.0");
+        let descriptor = format!(
+            r##"{{1,{{12,{{3,{{1,0,{form_id}}},"ExampleForm",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}},0,0,{{2,{{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},{{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,2}}}}}},0}}"##
+        );
+        let packed = crate::restructure::names::deflate(descriptor.as_bytes()).unwrap();
+        let make_body = |text: &str| {
+            let source = Format15Document::new(
+                2,
+                vec![
+                    Format15Element::named("form", Some(text.as_bytes().to_vec())),
+                    Format15Element::named("module", Some(b"// Module".to_vec())),
+                ],
+            );
+            let mut body = Vec::new();
+            write_format15(&mut body, &source).unwrap();
+            crate::restructure::names::deflate(&body).unwrap()
+        };
+        let safe = make_body("{27,{0}}");
+        let dependency = make_body(&format!(r##"{{27,{{"Pattern",{{"#",{type_id}}}}}}}"##));
+        let check = |body: &[u8]| {
+            reject_unmodeled_type_uses(
+                "active extension",
+                [
+                    (form.as_str(), packed.as_slice()),
+                    (body_name.as_str(), body),
+                ],
+                &references,
+                &[],
+            )
+        };
+
+        check(&safe).unwrap();
+        assert!(
+            check(&dependency)
+                .unwrap_err()
+                .to_string()
+                .contains("uses the defined type")
+        );
     }
 
     #[test]

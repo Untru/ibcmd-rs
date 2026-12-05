@@ -206,6 +206,18 @@ pub fn managed_form_uses_type(plain: &str, references: &[String]) -> Result<bool
     Ok(false)
 }
 
+/// Inspect the declarative value of an ordinary form's stored form element.
+pub fn ordinary_form_records_use_type(plain: &str, references: &[String]) -> Result<bool> {
+    let record = plain.trim_start_matches('\u{feff}').trim();
+    ensure!(
+        ibcmd_1c_text::scan_1c_braced_value(record, 0) == Some(record.len()),
+        "ordinary form layout is not a complete brace record"
+    );
+    let server_state = ibcmd_schema::bundled_dcs_form_server_state_policy()?;
+    Ok(contains_reference(record, references)
+        || embedded_type_reference(record, references, server_state.property_bag_key())?)
+}
+
 fn contains_reference(text: &str, references: &[String]) -> bool {
     let text = text.to_ascii_lowercase();
     references.iter().any(|reference| text.contains(reference))
