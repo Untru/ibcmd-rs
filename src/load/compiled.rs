@@ -1401,7 +1401,7 @@ mod source_configinfo_tests {
     #[test]
     fn source_configinfo_preserves_opaque_spelling_and_exact_mapping_on_both_profiles() {
         use sha1::{Digest, Sha1};
-        for format in [80_321, 80_501] {
+        for format in [80_327, 80_501, 80_321] {
             let (text, base) = fixture(format, ROOT);
             let empty = BTreeSet::new();
             assert_eq!(
@@ -1465,7 +1465,7 @@ mod source_configinfo_tests {
             .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
             .chain(std::iter::once((ROOT, base[ROOT].as_slice())));
         assert!(rewrite_source_configinfo(repeated, &no_edits, &empty).is_err());
-        for key in ["configinfo", "root", "versions"] {
+        for key in ["configinfo", "root", "version", "versions"] {
             let edits = BTreeMap::from([(key.to_owned(), packed(b"forged service row"))]);
             assert!(rewrite(&base, &edits, &empty).is_err());
         }
@@ -1478,5 +1478,44 @@ mod source_configinfo_tests {
         assert!(rewrite(&base, &invalid, &empty).is_err());
         let (_, nil_root) = fixture(80_501, "00000000-0000-0000-0000-000000000000");
         assert!(rewrite(&nil_root, &no_edits, &empty).is_err());
+    }
+
+    #[test]
+    fn source_manifest_dispatch_rejects_mixed_and_aliased_service_inventory() {
+        assert!(source_cfe_inventory(["configinfo", ROOT, OBJECT]).unwrap());
+        assert!(!source_cfe_inventory(["root", "version", "versions", ROOT]).unwrap());
+        for service in ["root", "version", "versions"] {
+            assert!(source_cfe_inventory(["configinfo", service, ROOT]).is_err());
+            assert!(source_cfe_inventory(["configinfo", service, ROOT, "versions"]).is_err());
+        }
+        for alias in ["CONFIGINFO", "version ", "ROOT", "versions "] {
+            assert!(source_cfe_inventory([alias, ROOT]).is_err());
+        }
+    }
+
+    #[test]
+    fn source_manifest_span_can_cancel_inside_large_identity_and_suffix() {
+        use std::cell::Cell;
+        let (text, _) = fixture(80_327, ROOT);
+        let start = text.rfind("{4,").unwrap();
+        let span = source_manifest_mapping_span(text.as_bytes(), &mut || Ok(())).unwrap();
+        assert_eq!(span, start..text.len() - 2);
+        for input in [text.clone(), text + &" ".repeat(128 * 1024)] {
+            let polls = Cell::new(0usize);
+            let error = source_manifest_mapping_span(input.as_bytes(), &mut || {
+                let count = polls.get() + 1;
+                polls.set(count);
+                if count == 4 {
+                    Err(StorageBuildError::Interrupted(
+                        "test scanner cancellation".into(),
+                    ))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+            assert_eq!(polls.get(), 4);
+            assert!(error.to_string().contains("test scanner cancellation"));
+        }
     }
 }
