@@ -189,6 +189,17 @@ fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
     )
     .unwrap();
     std::fs::write(project.join("docs/guide.md"), "# Guide\n").unwrap();
+    let owned_dir = project.join("src/CommonModules/SparseModule");
+    std::fs::create_dir_all(&owned_dir).unwrap();
+    std::fs::write(
+        owned_dir.join("SparseModule.mdo"),
+        r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="33333333-3333-4333-8333-333333333333">
+  <name>SparseModule</name>
+  <server>true</server>
+  <externalConnection>false</externalConnection>
+  <clientOrdinaryApplication>false</clientOrdinaryApplication>
+</mdclass:CommonModule>"#,
+    ).unwrap();
     let module_dir = project.join("src/CommonModules/ProbeModule");
     std::fs::create_dir_all(&module_dir).unwrap();
     let descriptor = module_dir.join("ProbeModule.mdo");
@@ -253,6 +264,9 @@ fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
     assert!(!text.contains("<Synonym"));
     assert!(text.contains("<xr:Property>Module</xr:Property>"));
     assert!(text.contains("<xr:State>Extended</xr:State>"));
+    assert!(text.contains(
+        "<InternalInfo>\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>Module</xr:Property>"
+    ));
     assert!(!text.contains("<ReturnValuesReuse>"));
     let module_bsl = memory
         .entries()
@@ -330,6 +344,15 @@ fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
             .contains("<xr:Property>Module</xr:Property>")
     );
     std::fs::write(module_dir.join("Module.bsl"), body).unwrap();
+
+    let owned = memory
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "CommonModules/SparseModule.xml")
+        .unwrap();
+    let owned_xml = std::str::from_utf8(owned.bytes()).unwrap();
+    assert!(owned_xml.contains("<ExternalConnection>false</ExternalConnection>"));
+    assert!(owned_xml.contains("<ClientOrdinaryApplication>false</ClientOrdinaryApplication>"));
 
     let Err(memory_reverse) = xml_to_edt(&memory, &options()) else {
         panic!("in-memory reverse conversion accepted an extension");

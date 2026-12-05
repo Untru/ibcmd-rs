@@ -27,13 +27,15 @@ const CHECKED_FIELDS: [(&str, &str); 7] = [
 ];
 
 #[derive(Default)]
-pub(crate) struct BorrowedCommonModules(BTreeMap<String, AdoptedModule>);
+pub(crate) struct BorrowedCommonModules {
+    adopted: Vec<AdoptedModule>,
+    codec_inputs: BTreeMap<String, Vec<u8>>,
+}
 
 struct AdoptedModule {
     name: String,
     own: ObjectUuid,
     base: ObjectUuid,
-    codec_input: Vec<u8>,
     controls: ModuleControls,
 }
 
@@ -49,7 +51,7 @@ impl BorrowedCommonModules {
         paths: impl Iterator<Item = &'a str>,
         root: &Path,
     ) -> Result<Self, EdtError> {
-        let mut modules = BTreeMap::new();
+        let mut modules = Self::default();
         for path in paths {
             let Some((folder, file)) = path
                 .strip_prefix("CommonModules/")
@@ -61,38 +63,42 @@ impl BorrowedCommonModules {
                 continue;
             }
             let input = fs::read(root.join(path)).map_err(EdtError::source)?;
-            if let Some(mut module) = AdoptedModule::read(&input, folder)
-                .map_err(|error| EdtError::new(format!("{path}: {error}")))?
-            {
+            let document = XmlReader::from_slice(&input).map_err(EdtError::source)?;
+            let adopted = AdoptedModule::read(&document, folder)
+                .map_err(|error| EdtError::new(format!("{path}: {error}")))?;
+            if let Some(bytes) = codec_input(&document, adopted.is_some())? {
+                modules.codec_inputs.insert(path.to_owned(), bytes);
+            }
+            if let Some(mut module) = adopted {
                 // A physical module body also records an extension when EDT omits the flag.
                 module.controls.module |= root
                     .join("CommonModules")
                     .join(folder)
                     .join("Module.bsl")
                     .is_file();
-                modules.insert(path.to_owned(), module);
+                modules.adopted.push(module);
             }
         }
-        Ok(Self(modules))
+        Ok(modules)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.codec_inputs.is_empty()
     }
 
     pub(crate) fn codec_input(&self, path: &str) -> Option<&[u8]> {
-        self.0.get(path).map(|module| module.codec_input.as_slice())
+        self.codec_inputs.get(path).map(Vec::as_slice)
     }
 
     pub(crate) fn write_codec_input(&self, root: &Path) -> Result<(), EdtError> {
-        for (path, module) in &self.0 {
-            fs::write(root.join(path), &module.codec_input).map_err(EdtError::source)?;
+        for (path, bytes) in &self.codec_inputs {
+            fs::write(root.join(path), bytes).map_err(EdtError::source)?;
         }
         Ok(())
     }
 
     pub(crate) fn write_designer(&self, root: &Path) -> Result<(), EdtError> {
-        for module in self.0.values() {
+        for module in &self.adopted {
             let path = root
                 .join("CommonModules")
                 .join(format!("{}.xml", module.name));
@@ -104,8 +110,7 @@ impl BorrowedCommonModules {
 }
 
 impl AdoptedModule {
-    fn read(bytes: &[u8], folder: &str) -> Result<Option<Self>, EdtError> {
-        let document = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
+    fn read(document: &XmlDocument, folder: &str) -> Result<Option<Self>, EdtError> {
         let root = document.root();
         let base = attribute(root, "extendedConfigurationObject");
         let belonging = child(root, "objectBelonging")?;
@@ -152,12 +157,10 @@ impl AdoptedModule {
         if child(root, "privileged")?.is_some() {
             return Err(EdtError::new("unsupported CommonModule extension field"));
         }
-        let codec_input = codec_input(&document)?;
         Ok(Some(Self {
             name,
             own,
             base,
-            codec_input,
             controls,
         }))
     }
@@ -228,9 +231,12 @@ impl AdoptedModule {
         for (property, enabled) in states {
             if enabled {
                 header.push_str(&format!(
-                    "<xr:PropertyState><xr:Property>{property}</xr:Property><xr:State>Extended</xr:State></xr:PropertyState>"
+                    "\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>{property}</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>\r\n\t\t\t</xr:PropertyState>"
                 ));
             }
+        }
+        if has_states {
+            header.push_str("\r\n\t\t");
         }
         header.push_str("</InternalInfo>");
         let document = XmlReader::from_slice(header.as_bytes()).map_err(EdtError::source)?;
@@ -317,26 +323,57 @@ fn common_module_fields(root: &XmlElement, flags: &XmlElement) -> Result<ModuleC
     Ok(result)
 }
 
-fn codec_input(document: &XmlDocument) -> Result<Vec<u8>, EdtError> {
+fn codec_input(document: &XmlDocument, adopted: bool) -> Result<Option<Vec<u8>>, EdtError> {
     let root = document.root();
+    if root.name().local() != "CommonModule"
+        || namespace(&[root], root.name().prefix()) != Some(EDT_NS)
+    {
+        return Ok(None);
+    }
     let attrs = root
         .attributes()
         .iter()
-        .filter(|attr| match attr.kind() {
-            AttributeKind::Ordinary(name) => name.raw() != "extendedConfigurationObject",
-            AttributeKind::Namespace(prefix) => {
-                !matches!(attr.value(), XSI_NS | EXT_NS)
-                    || prefix.as_deref() == root.name().prefix()
-            }
+        .filter(|attr| {
+            !adopted
+                || match attr.kind() {
+                    AttributeKind::Ordinary(name) => name.raw() != "extendedConfigurationObject",
+                    AttributeKind::Namespace(prefix) => {
+                        !matches!(attr.value(), XSI_NS | EXT_NS)
+                            || prefix.as_deref() == root.name().prefix()
+                    }
+                }
         })
         .cloned()
         .collect();
-    let nodes = root
-        .children()
-        .iter()
-        .filter(|node| !matches!(node, XmlNode::Element(element) if matches!(element.name().raw(), "objectBelonging" | "extension")))
-        .cloned()
-        .collect();
+    let bool_field = |tag| {
+        tag == "privileged"
+            || CHECKED_FIELDS
+                .iter()
+                .any(|(edt, _)| *edt == tag && tag != "returnValuesReuse")
+    };
+    let mut changed = adopted;
+    let mut nodes = Vec::new();
+    for node in root.children() {
+        if let XmlNode::Element(element) = node {
+            let name = element.name().raw();
+            if adopted && matches!(name, "objectBelonging" | "extension") {
+                continue;
+            }
+            if bool_field(name) {
+                require_unqualified_element(&[root], element)?;
+                child(root, name)?;
+                if leaf_text(element)? == "false" {
+                    // The EDT codec uses presence-only booleans. An explicit false is the same typed value as absence.
+                    changed = true;
+                    continue;
+                }
+            }
+        }
+        nodes.push(node.clone());
+    }
+    if !changed {
+        return Ok(None);
+    }
     let codec_root = XmlElement::with_parts(root.name().clone(), attrs, nodes);
-    serialize(&document.with_root(codec_root))
+    serialize(&document.with_root(codec_root)).map(Some)
 }
