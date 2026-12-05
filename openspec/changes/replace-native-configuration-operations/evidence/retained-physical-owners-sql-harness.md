@@ -224,3 +224,19 @@ case `c6bb7ff7ac2d29e87c25f0d7a58bf4affc8a0b6978701fe351d587eb0cbc87f5`.
 artifacts totaling 44,678,864 bytes), plus 62,702,144 discarded snapshot
 bytes; zero final scratch/residue. PostgreSQL 1529 and register-only
 cases require their own manifests.
+
+The same unchanged sealed executable and reviewed runner passed the
+entire PostgreSQL 8.5.1.1529 case as well: 12/12 transitions, 12 exact
+finalizations, companion refusal and full recovery/replay/source. Thus
+this specific five-family cohort is now 48/48 across both SQL engines
+and both profiles; no additional family or automatic successor chain
+is inferred. Manifest
+`own-retained-physical-sql-66fc7d6bd042419a878be7260f709458/manifest.json`,
+SHA-256 `e958153295502150938d00c5705015a4fb1be4b92d15ef39e52eee91ddde160e`,
+case `c91dcdca2be926318d287b8bb3531408b287c57ea12a21920d781b2975cfc2e1`.
+628.28 seconds, 1,669 subprocess steps; zero native invocations. The
+13,104,831-byte owned PG base and directory were verified absent;
+63 cycle cleanups removed 46,415,849 bytes (25 recovery artifacts
+44,679,765 bytes), plus 62,704,758 discarded snapshots, final scratch
+zero and no retained disposable directory. PostgreSQL register-only
+and wider historical transitions remain independent acceptance.
