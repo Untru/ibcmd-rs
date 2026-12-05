@@ -124,8 +124,9 @@ mod characteristics {
     use super::{
         BUSINESS_PROCESS_STANDARD_ATTRIBUTES, CATALOG_STANDARD_ATTRIBUTES, CCT_STANDARD_ATTRIBUTES,
         CHART_OF_CALCULATION_TYPES_STANDARD_ATTRIBUTES, DOCUMENT_CHARACTERISTIC_TYPE_UUID,
-        DOCUMENT_STANDARD_ATTRIBUTES, TASK_STANDARD_ATTRIBUTES, dangling_value_design_time_ref,
-        information_register_uuid_is_zero, information_register_uuid_matches, parse_1c_bool_field,
+        DOCUMENT_STANDARD_ATTRIBUTES, EXCHANGE_PLAN_STANDARD_ATTRIBUTES, TASK_STANDARD_ATTRIBUTES,
+        dangling_value_design_time_ref, information_register_uuid_is_zero,
+        information_register_uuid_matches, parse_1c_bool_field,
         parse_information_register_design_time_ref, parse_information_register_design_time_ref_ids,
         parse_information_register_non_zero_uuid, parse_information_register_quoted_string,
         parse_information_register_usize, resolve_exchange_plan_index_reference,
@@ -828,6 +829,9 @@ mod characteristics {
     /// ДополнительныеРеквизиты` with marker `-8` and its values out of its own
     /// tabular section with marker `-5`, and the platform spells both `Ref`.
     fn source_standard_attributes(source: &str) -> Option<&'static [(&'static str, &'static str)]> {
+        if ibcmd_schema::characteristic_source_is_exchange_plan(source) {
+            return Some(EXCHANGE_PLAN_STANDARD_ATTRIBUTES.as_slice());
+        }
         match source.split('.').next()? {
             "Catalog" => Some(CATALOG_STANDARD_ATTRIBUTES.as_slice()),
             "ChartOfCharacteristicTypes" => Some(CCT_STANDARD_ATTRIBUTES.as_slice()),
@@ -4467,6 +4471,10 @@ fn dump_table_rows_with_options_mode(
             },
         )
     })?;
+    let mut metadata_field_declarations = metadata_field_declarations;
+    if let Some(extension) = extension::active() {
+        extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
+    }
     let information_register_field_refs = if extract_metadata_xml {
         build_information_register_field_reference_index_from_texts(
             metadata_texts,
@@ -4584,6 +4592,9 @@ fn dump_table_rows_with_options_mode(
         &type_index,
         &object_refs,
     ));
+    if let Some(extension) = extension::active() {
+        extension.inherit_form_catalog_children(&mut form_object_refs)?;
+    }
     let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs);
     let mut metadata_object_refs = object_refs.clone();
     extend_metadata_owner_value_references(&mut metadata_object_refs, &predefined_item_refs)?;
@@ -5905,7 +5916,7 @@ fn dump_table_rows_streamed(
     );
     let field_part_started = Instant::now();
     let field_part_cpu = process_cpu_ms();
-    let metadata_field_declarations = if build_field_conversion_indexes {
+    let mut metadata_field_declarations = if build_field_conversion_indexes {
         build_metadata_field_declaration_index_from_texts(
             &index_metadata_texts,
             &object_refs,
@@ -5919,6 +5930,9 @@ fn dump_table_rows_streamed(
     } else {
         MetadataFieldDeclarationIndex::default()
     };
+    if let Some(extension) = extension::active() {
+        extension.inherit_catalog_fields(&mut metadata_field_declarations, &object_refs)?;
+    }
     timings.prepare_field_declarations_ms += elapsed_ms(field_part_started);
     cpu_add(
         &mut timings,
@@ -6335,6 +6349,9 @@ fn dump_table_rows_streamed(
         &type_index,
         &object_refs,
     ));
+    if let Some(extension) = extension::active() {
+        extension.inherit_form_catalog_children(&mut form_object_refs)?;
+    }
     let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs);
     let mut metadata_object_refs = object_refs.clone();
     extend_metadata_owner_value_references(&mut metadata_object_refs, &predefined_item_refs)?;
@@ -8270,6 +8287,7 @@ fn parse_exchange_plan_content_blob(
     object_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
     _metadata_order: &BTreeMap<String, usize>,
+    base: Option<&extension::ResolvedIndexes>,
 ) -> Result<Vec<ExchangePlanContentItem>> {
     let inflated = inflate_raw_deflate(bytes).context("failed to inflate ExchangePlanContent")?;
     let text = String::from_utf8(inflated).context("ExchangePlanContent is not valid UTF-8")?;
@@ -8317,6 +8335,8 @@ fn parse_exchange_plan_content_blob(
         let Some(metadata) = object_refs
             .get(&object_id)
             .or_else(|| type_index.get(&object_id))
+            .or_else(|| base.and_then(|index| index.object_refs.get(&object_id)))
+            .or_else(|| base.and_then(|index| index.type_index.get(&object_id)))
             .cloned()
         else {
             index += 2;
@@ -15596,8 +15616,9 @@ fn parse_exchange_plan_properties_from_text_with_refs(
         .iter()
         .filter_map(|reference| reference.rsplit('.').next())
         .collect::<Vec<_>>();
-    if !ibcmd_schema::metadata_storage_facts::chart_of_characteristic_types_input_by_string_order_is_valid(
+    if !reference_owner_input_by_string_is_valid(
         &input_by_string_names,
+        extension::active().is_some_and(|context| context.adopted(&header.uuid).is_some()),
     ) {
         return None;
     }
@@ -27360,6 +27381,11 @@ fn parse_standard_tabular_section_entries(
         .collect()
 }
 
+fn reference_owner_input_by_string_is_valid(names: &[&str], adopted: bool) -> bool {
+    (adopted && names.is_empty())
+        || ibcmd_schema::metadata_storage_facts::chart_of_characteristic_types_input_by_string_order_is_valid(names)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "moved verbatim in #559; cleanup later"
@@ -27654,8 +27680,9 @@ fn parse_chart_of_characteristic_types_properties_from_text(
         .iter()
         .filter_map(|reference| reference.rsplit('.').next())
         .collect::<Vec<_>>();
-    if !ibcmd_schema::metadata_storage_facts::chart_of_characteristic_types_input_by_string_order_is_valid(
+    if !reference_owner_input_by_string_is_valid(
         &input_by_string_names,
+        extension::active().is_some_and(|context| context.adopted(&header.uuid).is_some()),
     ) {
         return None;
     }
@@ -37658,6 +37685,7 @@ fn parse_style_border_value_xml(value: &str) -> Option<String> {
 /// ones, reading a strikeout member as `underline` (mask 32), an italic
 /// member as `underline` (mask 8), and dropping height and weight outright
 /// (mask 6).
+const STYLE_FONT_MEMBER_FACE: u32 = 1;
 const STYLE_FONT_MEMBER_HEIGHT: u32 = 2;
 const STYLE_FONT_MEMBER_WEIGHT: u32 = 4;
 const STYLE_FONT_MEMBER_ITALIC: u32 = 8;
@@ -37783,6 +37811,15 @@ fn parse_style_font_value_xml(value: &str) -> Option<String> {
                 let flag = parse_1c_bool_flag(raw).unwrap_or(false);
                 attrs.push((name, xml_bool(flag).to_string()));
             }
+        }
+        if let Some(face) =
+            style_font_member(&font_fields, mask, STYLE_FONT_MEMBER_FACE, &mut cursor)
+        {
+            let face_name = parse_1c_quoted_string(face)?;
+            let position = usize::from(!ibcmd_schema::metadata_storage_facts::font_kind_is_auto(
+                kind,
+            ));
+            attrs.insert(position, ("faceName", face_name));
         }
         scale = font_fields
             .get(cursor.saturating_add(1))

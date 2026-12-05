@@ -5876,6 +5876,44 @@ pub const CONFIGURATION_PROPERTIES_EVIDENCED_DEFAULT_BLOCK_SOURCE_SHA256: &str =
 /// that must fail closed instead of calling into this policy.
 pub struct ConfigurationPropertiesEvidencedDefaultBlockPolicy;
 
+/// Adopted configuration property identifiers used in extension headers.
+pub const EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY: &str = "5e3c8a23-7453-4785-a338-2c0d78700e74";
+pub const EXTENSION_DEFAULT_STYLE_PROPERTY: &str = "ac8f7099-e6c4-4a11-aa97-26105d03cfbc";
+pub const EXTENSION_EXTENDED_OBJECT_PROPERTY: &str = "9595ddd6-e72c-47ad-a156-672db811628c";
+
+/// The measured extension-header Notify state belongs to adopted attributes.
+pub fn extension_extended_object_notify_supported(kind: &str) -> bool {
+    kind == "Attribute"
+}
+
+/// An exchange plan's standard attributes may also be characteristic sources.
+pub fn characteristic_source_is_exchange_plan(source: &str) -> bool {
+    source.split('.').next() == Some("ExchangePlan")
+}
+
+/// Defaults evidenced for standard attributes in older source dialects.
+pub fn legacy_standard_attribute_property_default(
+    kind: &str,
+    attribute: Option<&str>,
+    property: &str,
+) -> Option<i64> {
+    if property != "TypeReductionMode" {
+        return None;
+    }
+    match (kind, attribute) {
+        ("Enum", Some("Ref" | "Order")) => Some(0),
+        ("Catalog", Some("Owner")) => Some(2),
+        (
+            "Catalog",
+            Some(
+                "PredefinedDataName" | "Predefined" | "Ref" | "DeletionMark" | "IsFolder"
+                | "Parent" | "Description" | "Code",
+            ),
+        ) => Some(0),
+        _ => None,
+    }
+}
+
 impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// `ScriptVariant`, verbatim from the sha-bound evidence.
     ///
@@ -6163,6 +6201,11 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// fixture `search_form` (8.3.27.2214) pins it again.
     pub fn default_search_form_tuple_field(&self) -> usize {
         37
+    }
+
+    /// Tuple field used by the configuration encoder for `<DefaultStyle>`.
+    pub fn default_style_tuple_field(&self) -> usize {
+        9
     }
 
     /// Tuple fields of the 61-field Configuration `<Properties>` tuple that

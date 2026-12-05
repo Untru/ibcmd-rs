@@ -3276,11 +3276,16 @@ fn write_source_asset_inner(
             )?;
         }
         SourceAssetKind::ExchangePlanContent => {
+            let extension_context = super::extension::active();
+            let base = extension_context
+                .as_ref()
+                .and_then(|context| context.base_indexes());
             let items = parse_exchange_plan_content_blob(
                 bytes,
                 context.object_refs,
                 context.type_index,
                 context.metadata_order,
+                base,
             )
             .with_context(|| {
                 format!(

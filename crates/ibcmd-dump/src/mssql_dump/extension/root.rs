@@ -199,6 +199,37 @@ pub(crate) fn extension_root_xml(
         push_localized_property(&mut insert, "\t\t\t", "Caption", &caption);
         push_localized_property(&mut insert, "\t\t\t", "ShortCaption", &short_caption);
     }
+    let configuration_layout =
+        ibcmd_schema::configuration_properties_evidenced_default_block_policy();
+    for (name, index, expected) in [
+        (
+            "DefaultSearchForm",
+            configuration_layout.default_search_form_tuple_field(),
+            "CommonForm.",
+        ),
+        (
+            "DefaultStyle",
+            configuration_layout.default_style_tuple_field(),
+            "Style.",
+        ),
+    ] {
+        if !controlled(name) {
+            continue;
+        }
+        let id = field(index)?;
+        let reference = if id == super::NIL_UUID {
+            ""
+        } else {
+            let base = context.base_indexes();
+            object_refs
+                .get(id)
+                .or_else(|| base.and_then(|index| index.object_refs.get(id)))?
+        };
+        if !reference.is_empty() && !reference.starts_with(expected) {
+            return None;
+        }
+        push_optional_simple_property_xml(&mut insert, name, Some(reference));
+    }
     if controlled("DefaultLanguage") {
         let language = object_refs.get(field(10)?)?;
         if !language.starts_with("Language.") {
