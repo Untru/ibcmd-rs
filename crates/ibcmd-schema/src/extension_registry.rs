@@ -17,10 +17,16 @@ impl ExtensionCreationProfile {
     /// The storage format identifies the measured XML dialect, not the
     /// exact executable build which wrote or later opened the extension.
     pub fn from_storage_format(format: u32) -> Option<Self> {
-        match format {
-            80_327 => Some(Self::V8327),
-            80_501 => Some(Self::V851529),
-            _ => None,
+        Self::ALL
+            .into_iter()
+            .find(|profile| profile.storage_format() == format)
+    }
+
+    /// Storage format of the complete measured default extension graph.
+    pub const fn storage_format(self) -> u32 {
+        match self {
+            Self::V8327 => 80_327,
+            Self::V851529 => 80_501,
         }
     }
 
