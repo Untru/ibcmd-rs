@@ -240,3 +240,21 @@ case `c91dcdca2be926318d287b8bb3531408b287c57ea12a21920d781b2975cfc2e1`.
 44,679,765 bytes), plus 62,704,758 discarded snapshots, final scratch
 zero and no retained disposable directory. PostgreSQL register-only
 and wider historical transitions remain independent acceptance.
+
+Both live PostgreSQL register-only cases also completed on the same
+reviewed runner and seal (each add/retire with populated data, identical
+retained dimension/resource/anchor/key, extra-index refusal, recovery,
+replay and two exact finalizations). Four SQL register cases are now
+green across both engines and profiles. PostgreSQL receipts:
+
+| Profile | Directory / manifest.json | Manifest SHA-256 | Case SHA-256 |
+| --- | --- | --- | --- |
+| 8.3.27.2214 | `own-retained-physical-sql-5576ef6af9e449099171106f52942e60` | `b52ea25826996161ea0414ce3d2210e304941e683ad38cad2bf291b01565d91b` | `37ad8404ebcec560cd7d4c0d74edf23de85c1504ec577b255a53aee2e86e1b28` |
+| 8.5.1.1529 | `own-retained-physical-sql-77426c71b0a64b198feaddfc4a761c12` | `b93c40cd599fb297b674e5da31e6d52d9a9eb0e722d9140fdf79c7182c5def6b` | `e8a5ce252069b7605b9007bd7ded91d3c760236afbbc395e6f58f0fc2c5a0b77` |
+
+Each ran 361 subprocess steps with zero native invocations. Owned 11,114,175
+and 11,212,479-byte databases were dropped and verified absent, respectively;
+6,904,133 and 6,911,840 bytes cycle artifacts plus 11,834,893 and
+11,835,873 bytes discarded snapshots removed; final scratch zero. The
+historical 1529 post-retirement allocation and mixed register families
+still require distinct evidence; no widening inferred.

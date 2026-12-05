@@ -90,3 +90,26 @@ including both complete manifest graphs; immutable run-index SHA-256
 Actual own live SQL acceptance remains open until the completed per-profile
 manifests, exact row/census transitions and cleanup readback exist. Neither
 live native equivalence nor live SQL execution is asserted by this document.
+## Actual own-only PostgreSQL replay (2026-12-05)
+
+Clean sealed `b958f5af57670f8aa6c01e89a2a8640b858504c5`, SHA-256
+`f954758062e016bdab7eaca3d09ec60f0450a5b68a42f0761041d1b3b9196943`,
+and independently reviewed runner `d21fef7c3bd0d8738a371f2fadeb9dc0555b7291ea8c492f5446092e5c9dafb1`
+passed both full settled local PostgreSQL cases. Each verified seven actual
+property changes, two exact noops, all six diagnostic-bound refusals and
+restoration of the two physical controls; the other registry/CAS rows,
+catalog and scope remained exact. Both full manifests have success=true,
+native_invocations=0; this is own replay against immutable native preimages,
+not an independently measured same-stage native SQL mutation pair.
+
+| Profile | Directory / manifest.json | Manifest SHA-256 | Case SHA-256 |
+| --- | --- | --- | --- |
+| 8.3.27.2214 | `own-extension-update-pg-0de4f4eb5d8a488e983f036058ce6f44` | `57c9fe0b78dd4366739493257df8e85f5a10e28cf299b23c76936a73bde05224` | `07bedbd693a8ea0520dbafadf22ab9afc30a5e9abbd2d2b7eca15796baf80be3` |
+| 8.5.1.1529 | `own-extension-update-pg-7f2fcfa67a084b42bb01f9da0a75dd11` | `21039c06816d809487ecef8c19855e5e7e525d34d8b9a7f04b1cf8f7107a3001` | `484b52e23a96f63d6b7a83dfb868bdd00538894063e9c2289f73bffff6fe732e` |
+
+65.19s and 73.78s; the owned 10,753,727 and 10,745,535-byte databases
+were dropped, physical paths and temporary dirs verified absent, all 29
+cycle cleanups in each case removed 17,327,031 and 17,332,015 bytes,
+final scratch complete and zero disposable residue. MSSQL's missing
+restorable measured physical rowversion preimage (without rewriting stamps)
+and independent native repeat/profile-clear differences remain open.

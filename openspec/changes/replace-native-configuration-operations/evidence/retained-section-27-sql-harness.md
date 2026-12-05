@@ -91,3 +91,16 @@ proof before the following section. This keeps automatic successor-chain
 support distinct. Test-first mocked section transition failed on the
 previous unbound recovery path, then the complete offline suite passed
 13/13. No MSSQL algorithm changed; the live PostgreSQL run is pending.
+
+The corrected PostgreSQL 8.3.27.2214 run now passed both Catalog and
+Document cases (three populated part rows each, preserved composite keys,
+typed new column, full source/schema/registry, exact recovery/replay and
+two explicit finalizations). Manifest
+`own-retained-section-sql-b7be64c133174d2a867794a2cc65307b/manifest.json`,
+SHA-256 `8b1aa0c16111d47b1e9a05c09440020d7b94aa7e6766edbf8eebcae135155193`,
+case `aad629db9ff4097d2e976f6a9f68e5b17a96d07e341b4081c437af3412090c27`.
+98.55 seconds, zero native calls; the 11,482,815-byte owned DB and its
+directory were verified absent, 13 cleanups 7,597,281 bytes plus 9,581,659
+discarded snapshots, final scratch complete, no retained disposable
+directories. This covers the measured 27 S1-E subset on both SQL engines;
+removal, other field types and 1529 remain separate.

@@ -126,3 +126,17 @@ the 27 fixture; both authored generators now use the correct profile.
 The verifier also requires actual active CONFIG and drained ConfigSave
 instead of treating an effective export alone as proof of apply. No
 expectation was regenerated from a candidate export.
+
+The integrated corrected regression at `3d650f7df` is now green:
+
+`cargo test --locked -p ibcmd-rs --test integration file_infobase::public_file_spreadsheet_import_and_export_accept_complete_large_source --no-default-features -- --nocapture`
+
+1/1 test passed (17.16 s) covering both exact platform profiles and both
+independently generated XML states. Verified initial and retained import,
+complete staged and applied source readback, actual body and versions
+parts in active CONFIG, drained ConfigSave, prior active rows unchanged
+during staging and explicit bounded diagnostic refusal. The test's two
+disposable File directories were removed by their Drop guard, and the
+remaining empty owned temporary parent removed/absence verified separately.
+No native invocation. The fresh sealed full File harness, SQL high-expansion
+cycles and affected regression checks are still required.
