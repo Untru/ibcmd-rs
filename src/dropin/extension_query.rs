@@ -195,26 +195,61 @@ pub(super) fn mssql_layout(session: &mut dyn SqlSession) -> Result<()> {
 
 fn postgres(target: &PgTarget) -> Result<Vec<NativeRegistryEntry>> {
     PgClient::new(target.clone()).with_session(|connection| {
-        connection.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", &mut |_| Ok(()))?;
+        connection.query(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            &mut |_| Ok(()),
+        )?;
         let result = (|| -> Result<Vec<NativeRegistryEntry>> {
             connection.query("SET LOCAL search_path=pg_catalog,public", &mut |_| Ok(()))?;
             connection.query("SET LOCAL row_security=off", &mut |_| Ok(()))?;
-            connection.query("LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE", &mut |_| Ok(()))?;
-            postgres_layout(connection)?;
-            let mut next = None;
-            connection.query("SELECT count(*) FROM ONLY public._extensionsinfongs", &mut |row| {
-                ensure!(next.is_none() && row.len()==1, "invalid next-generation registry census");
-                next=Some(pg_number(&row,0)?);Ok(())
-            })?;
-            ensure!(next==Some(0), "prepared next-generation extension registry is not supported");
-            let mut census=None;
-            connection.query("SELECT count(*),coalesce(max(octet_length(_extname::text)),0),coalesce(max(octet_length(_extensionzippedinfo)),0),coalesce(max(octet_length(_masternode::text)),0) FROM ONLY public._extensionsinfo", &mut |row| {
+            connection.query(
+                "LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE",
+                &mut |_| Ok(()),
+            )?;
+            postgres_inventory(connection)
+        })();
+        match result {
+            Ok(rows) => {
+                connection.query("COMMIT", &mut |_| Ok(()))?;
+                Ok(rows)
+            }
+            Err(error) => {
+                let _ = connection.query("ROLLBACK", &mut |_| Ok(()));
+                Err(error)
+            }
+        }
+    })
+}
+
+/// Read registry under the caller's already-held ordinary-table snapshot.
+pub(super) fn postgres_inventory(
+    connection: &mut PgConnection,
+) -> Result<Vec<NativeRegistryEntry>> {
+    postgres_layout(connection)?;
+    let mut next = None;
+    connection.query(
+        "SELECT count(*) FROM ONLY public._extensionsinfongs",
+        &mut |row| {
+            ensure!(
+                next.is_none() && row.len() == 1,
+                "invalid next-generation registry census"
+            );
+            next = Some(pg_number(&row, 0)?);
+            Ok(())
+        },
+    )?;
+    ensure!(
+        next == Some(0),
+        "prepared next-generation extension registry is not supported"
+    );
+    let mut census = None;
+    connection.query("SELECT count(*),coalesce(max(octet_length(_extname::text)),0),coalesce(max(octet_length(_extensionzippedinfo)),0),coalesce(max(octet_length(_masternode::text)),0) FROM ONLY public._extensionsinfo", &mut |row| {
                 ensure!(census.is_none() && row.len()==4, "invalid extension registry census");
                 census=Some((pg_number(&row,0)?,pg_number(&row,1)?,pg_number(&row,2)?,pg_number(&row,3)?));Ok(())
             })?;
-            let (count,a,b,c)=census.context("missing extension registry census")?;
-            let (count,mut entries)=reserve_entries(count,a,b,c,false)?;
-            connection.query("SELECT encode(_idrref,'hex'),_extname::text,_extensionorder::bigint,_extensionusepurpose::bigint,_extensionscope::bigint,_usedindistributedinfobase,encode(_extensionzippedinfo,'hex'),_masternode::text FROM ONLY public._extensionsinfo", &mut |row| {
+    let (count, a, b, c) = census.context("missing extension registry census")?;
+    let (count, mut entries) = reserve_entries(count, a, b, c, false)?;
+    connection.query("SELECT encode(_idrref,'hex'),_extname::text,_extensionorder::bigint,_extensionusepurpose::bigint,_extensionscope::bigint,_usedindistributedinfobase,encode(_extensionzippedinfo,'hex'),_masternode::text FROM ONLY public._extensionsinfo", &mut |row| {
                 crate::cancel::check()?;
                 ensure!(row.len()==8 && entries.len()<count, "extension registry census differs");
                 ensure!(pg_text(&row,7)?==L::EMPTY_FILE_MASTER_NODE, "unclassified extension master-node state");
@@ -223,14 +258,9 @@ fn postgres(target: &PgTarget) -> Result<Vec<NativeRegistryEntry>> {
                 entries.push(NativeRegistryEntry::from_fields(id,pg_text(&row,1)?.to_owned(),pg_number(&row,2)?,pg_number(&row,3)?,pg_number(&row,4)?,distributed,&pg_binary(&row,6)?)?);
                 Ok(())
             })?;
-            ensure!(entries.len()==count, "extension registry census differs");
-            crate::cancel::check()?;Ok(entries)
-        })();
-        match result {
-            Ok(rows)=>{connection.query("COMMIT",&mut |_|Ok(()))?;Ok(rows)},
-            Err(error)=>{let _=connection.query("ROLLBACK",&mut |_|Ok(()));Err(error)}
-        }
-    })
+    ensure!(entries.len() == count, "extension registry census differs");
+    crate::cancel::check()?;
+    Ok(entries)
 }
 
 pub(super) fn postgres_layout(connection: &mut PgConnection) -> Result<()> {

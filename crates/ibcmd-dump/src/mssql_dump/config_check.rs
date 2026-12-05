@@ -22,11 +22,11 @@ use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::sql::postgres::{PgClient, PgConnection, PgTarget, decode_bytea};
 use crate::sql::{ScriptVariables, SqlExec, SqlSession, SqlValue};
 
-struct Part {
-    name: String,
-    number: u32,
-    total: u64,
-    bytes: Vec<u8>,
+pub(super) struct Part {
+    pub(super) name: String,
+    pub(super) number: u32,
+    pub(super) total: u64,
+    pub(super) bytes: Vec<u8>,
 }
 
 impl From<ibcmd_filedb::ConfigRow> for Part {
@@ -41,7 +41,7 @@ impl From<ibcmd_filedb::ConfigRow> for Part {
 }
 
 /// No physical row is silently discarded because its parts are malformed.
-fn assemble(parts: Vec<Part>) -> Result<BTreeMap<String, Vec<u8>>> {
+pub(super) fn assemble(parts: Vec<Part>) -> Result<BTreeMap<String, Vec<u8>>> {
     let mut by_name = BTreeMap::<String, BTreeMap<u32, Part>>::new();
     let mut spellings = BTreeMap::new();
     for part in parts {
@@ -298,8 +298,14 @@ fn descriptor(rows: &BTreeMap<String, Vec<u8>>, uuid: &str) -> Result<Brace> {
 /// descriptor rows, must be closed. Typed names validate the measured layouts;
 /// every recognized child group must have valid counts and UUIDs.
 fn graph(rows: &BTreeMap<String, Vec<u8>>) -> Result<InfobaseConfigSourceVersion> {
+    Ok(descriptor_graph(rows)?.0)
+}
+
+pub(super) fn descriptor_graph(
+    rows: &BTreeMap<String, Vec<u8>>,
+) -> Result<(InfobaseConfigSourceVersion, BTreeSet<String>)> {
     if rows.is_empty() {
-        return Ok(InfobaseConfigSourceVersion::V2_20);
+        return Ok((InfobaseConfigSourceVersion::V2_20, BTreeSet::new()));
     }
     // The root service has a legitimate empty signature field on both native
     // builds. Its own schema reader handles that exact envelope; descriptor
@@ -347,13 +353,14 @@ fn graph(rows: &BTreeMap<String, Vec<u8>>) -> Result<InfobaseConfigSourceVersion
             pending.push((child_kind.to_owned(), child_id, Some(full_name.clone())));
         }
     }
-    Ok(
+    Ok((
         if root::stored_shape(&configuration)? == ConfigurationShape::V76 {
             InfobaseConfigSourceVersion::V2_21
         } else {
             InfobaseConfigSourceVersion::V2_20
         },
-    )
+        seen,
+    ))
 }
 
 /// The captured effective configuration and its validated descriptor graph.

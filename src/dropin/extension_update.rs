@@ -22,7 +22,7 @@ use std::{
     io::Write,
     path::Path,
 };
-mod sql;
+pub(super) mod sql;
 
 pub(super) fn run(mut request: ExtensionUpdateRequest) -> i32 {
     if request.name.chars().any(char::is_control)
@@ -135,12 +135,12 @@ fn plan(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct CasPart {
-    name: String,
-    part: u32,
-    size: u64,
-    attributes: u32,
-    bytes: Vec<u8>,
+pub(super) struct CasPart {
+    pub(super) name: String,
+    pub(super) part: u32,
+    pub(super) size: u64,
+    pub(super) attributes: u32,
+    pub(super) bytes: Vec<u8>,
 }
 
 fn assemble_cas(hash: CasHash, mut parts: Vec<CasPart>) -> Result<Vec<u8>> {
@@ -173,12 +173,22 @@ fn assemble_cas(hash: CasHash, mut parts: Vec<CasPart>) -> Result<Vec<u8>> {
     Ok(packed)
 }
 
-fn verify_cas_graph(
-    blob: &[u8],
-    mut fetch: impl FnMut(CasHash) -> Result<Vec<CasPart>>,
-) -> Result<()> {
+fn verify_cas_graph(blob: &[u8], fetch: impl FnMut(CasHash) -> Result<Vec<CasPart>>) -> Result<()> {
     let decoded = decode_extension_zipped_info(blob)?;
     let root = CasHash::parse_hex(&decoded.active_cas_root)?;
+    let (_, rows) = read_active_cas_graph(root, fetch)?;
+    // The existing content-addressed graph decoder independently verifies
+    // every reachable compressed body. No manifest or content is emitted.
+    resolve_cas_storage_image(root, rows)?;
+    Ok(())
+}
+
+/// Fetch just the selected reachable graph; each physical multipart row is
+/// admitted independently before the logical CAS graph decoder consumes it.
+pub(super) fn read_active_cas_graph(
+    root: CasHash,
+    mut fetch: impl FnMut(CasHash) -> Result<Vec<CasPart>>,
+) -> Result<(u32, Vec<CasStorageRow>)> {
     ensure!(
         root.as_bytes() != &[0; 20],
         "extension has no active configuration image"
@@ -189,7 +199,15 @@ fn verify_cas_graph(
         ibcmd_schema::extension_registry::ExtensionRegistryLayout::supports_property_update_manifest(manifest.identity().storage_format),
         "unclassified active extension creation profile"
     );
-    let mut rows = vec![CasStorageRow::new(root, root_bytes)];
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(
+        manifest
+            .entries()
+            .len()
+            .checked_add(1)
+            .context("CAS manifest row count overflow")?,
+    )?;
+    rows.push(CasStorageRow::new(root, root_bytes));
     for hash in manifest.referenced_hashes() {
         crate::cancel::check()?;
         ensure!(
@@ -198,10 +216,7 @@ fn verify_cas_graph(
         );
         rows.push(CasStorageRow::new(hash, assemble_cas(hash, fetch(hash)?)?));
     }
-    // The existing content-addressed graph decoder independently verifies
-    // every reachable compressed body. No manifest or content is emitted.
-    resolve_cas_storage_image(root, rows)?;
-    Ok(())
+    Ok((manifest.identity().storage_format, rows))
 }
 
 fn file(path: &Path, request: &ExtensionUpdateRequest) -> Result<()> {

@@ -1,0 +1,444 @@
+//! Named export of one settled local extension from a protected PG snapshot.
+use super::{
+    extension_query::{pg_number, pg_text, postgres_inventory},
+    extension_update::{
+        read_active_cas_graph,
+        sql::{pg_cas, pg_settled, protect_pg},
+    },
+};
+use crate::{
+    file_extension_export::MissingExtension,
+    infobase::{OutputDirectoryNotEmpty, export_commands::validate_unlinked_path},
+    legacy_version::InfobaseConfigSourceVersion as Version,
+    mssql_dump::{StorageImageSourceExportReport, extension::BaseIndexProvider},
+    source_oracle::{FileIdentity, file_identity, open_parent_guard},
+    sql::postgres::{PgClient, PgConnection, PgTarget, TransactionStatus},
+};
+use anyhow::{Context, Result, ensure};
+use ibcmd_core::{
+    artifact::StorageProfileId,
+    storage::{StorageImage, StorageOrigin, StorageProvenance},
+};
+use ibcmd_mssql_extensions::{
+    cas::resolve_cas_storage_image_with_origin, registry::named_local_active_root,
+};
+use ibcmd_xml::source_tree::rename_directory_new;
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+fn dialect(format: u32, requested: Option<Version>) -> Result<Version> {
+    use ibcmd_schema::extension_registry::ExtensionCreationProfile as Profile;
+    let observed = match Profile::from_storage_format(format)
+        .context("unclassified PostgreSQL extension CAS storage profile")?
+    {
+        Profile::V8327 => Version::V2_20,
+        Profile::V851529 => Version::V2_21,
+    };
+    ensure!(
+        requested.is_none_or(|version| version == observed),
+        "requested source dialect does not match the admitted extension CAS storage profile"
+    );
+    Ok(observed)
+}
+
+struct Captured {
+    image: StorageImage,
+    base: BaseIndexProvider,
+    version: Version,
+}
+
+fn storage_layout(connection: &mut PgConnection) -> Result<()> {
+    use ibcmd_schema::extension_registry::SqlExtensionStorageLayout as S;
+    let mut seen = BTreeSet::new();
+    connection.query("SELECT c.relname::text,a.attnum,a.attname::text,n.nspname::text,t.typname::text,a.atttypmod,CASE WHEN a.attnotnull AND NOT a.attisdropped AND a.attgenerated='' AND a.attidentity='' THEN 1 ELSE 0 END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace WHERE c.oid IN ('public.config'::regclass,'public.configsave'::regclass,'public.configcas'::regclass,'public.configcassave'::regclass,'public.params'::regclass) AND a.attnum>0", &mut |row| {
+        ensure!(row.len() == 7, "invalid PostgreSQL extension multipart catalog");
+        let table = pg_text(&row, 0)?;
+        let ordinal = usize::try_from(pg_number(&row, 1)?)?;
+        ensure!(matches!(table, "config"|"configsave"|"configcas"|"configcassave"|"params") && seen.insert((table.to_owned(), ordinal)), "unclassified PostgreSQL extension multipart catalog");
+        let expected = ordinal.checked_sub(1).and_then(|index| S::POSTGRES_STORAGE_COLUMNS.get(index));
+        ensure!(expected == Some(&(pg_text(&row, 2)?, pg_text(&row, 3)?, pg_text(&row, 4)?, pg_number(&row, 5)?)) && pg_number(&row, 6)? == 1, "unclassified PostgreSQL extension multipart column {table}/{ordinal}");
+        Ok(())
+    })?;
+    ensure!(
+        seen.len() == 5 * S::POSTGRES_STORAGE_COLUMNS.len(),
+        "incomplete PostgreSQL extension multipart catalog"
+    );
+    Ok(())
+}
+
+fn capture(
+    connection: &mut PgConnection,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<Captured> {
+    protect_pg(connection, false)?;
+    storage_layout(connection)?;
+    pg_settled(connection)?;
+    let inventory = postgres_inventory(connection)?;
+    let root =
+        named_local_active_root(&inventory, name)?.ok_or_else(|| MissingExtension(name.into()))?;
+    let (format, rows) = read_active_cas_graph(root, |hash| pg_cas(connection, hash))?;
+    let version = dialect(format, requested)?;
+    let origin = StorageOrigin::new(
+        StorageProfileId::parse("storage:postgres-configcas")?,
+        StorageProvenance::new(&format!("postgres:configcas-root:{root}"))?,
+    );
+    let image = resolve_cas_storage_image_with_origin(root, rows, origin)?;
+    let base = crate::mssql_dump::postgres_extension_base_provider(connection, version)?;
+    crate::cancel::check()?;
+    Ok(Captured {
+        image,
+        base,
+        version,
+    })
+}
+
+fn snapshot(target: &PgTarget, name: &str, requested: Option<Version>) -> Result<Captured> {
+    PgClient::new(target.clone()).with_session(|connection| {
+        let tags = connection.query_with_tags(
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+            &mut |_| Ok(()),
+        )?;
+        ensure!(
+            tags == ["BEGIN"]
+                && connection.transaction_status() == Some(TransactionStatus::InTransaction),
+            "PostgreSQL did not enter the named extension snapshot"
+        );
+        let result = capture(connection, name, requested);
+        match result {
+            Ok(captured) => {
+                ensure!(
+                    connection.transaction_status() == Some(TransactionStatus::InTransaction),
+                    "PostgreSQL lost its named extension snapshot"
+                );
+                let tags = connection.query_with_tags("COMMIT", &mut |_| Ok(()))?;
+                ensure!(
+                    tags == ["COMMIT"]
+                        && connection.transaction_status() == Some(TransactionStatus::Idle),
+                    "PostgreSQL did not confirm the extension read transaction"
+                );
+                Ok(captured)
+            }
+            Err(error) => {
+                let rolled_back = connection.query_with_tags("ROLLBACK", &mut |_| Ok(()));
+                if rolled_back.is_ok_and(|tags| tags == ["ROLLBACK"])
+                    && connection.transaction_status() == Some(TransactionStatus::Idle)
+                {
+                    Err(error)
+                } else {
+                    Err(error
+                        .context("PostgreSQL extension snapshot rollback could not be confirmed"))
+                }
+            }
+        }
+    })
+}
+
+/// Only an absent destination or an identified empty ordinary directory may
+/// be replaced. A later path collision is handled by the exclusive rename.
+fn destination(path: &Path) -> Result<Option<FileIdentity>> {
+    validate_unlinked_path(path)?;
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(metadata) => {
+            ensure!(
+                metadata.is_dir(),
+                "extension export destination is not a directory: {}",
+                path.display()
+            );
+            if fs::read_dir(path)?.next().transpose()?.is_some() {
+                return Err(OutputDirectoryNotEmpty(path.to_owned()).into());
+            }
+            Ok(Some(file_identity(&open_parent_guard(path)?)?))
+        }
+    }
+}
+
+struct Stage {
+    path: PathBuf,
+    identity: FileIdentity,
+    // If a changed destination was moved into the stage and restoring it
+    // is blocked by another writer, preserve it instead of recursive cleanup.
+    preserve: bool,
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.preserve
+            && validate_unlinked_path(&self.path).is_ok()
+            && open_parent_guard(&self.path)
+                .and_then(|file| file_identity(&file))
+                .is_ok_and(|identity| identity == self.identity)
+        {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn publish(
+    stage: &mut Stage,
+    payload: &Path,
+    output: &Path,
+    expected: Option<FileIdentity>,
+) -> Result<()> {
+    ensure!(
+        destination(output)? == expected,
+        "extension export destination changed during export"
+    );
+    let backup = stage.path.join("previous-empty-output");
+    if expected.is_some() {
+        // Move exactly the old directory, then verify its identity and
+        // emptiness. Never recursively delete a replaced destination.
+        rename_directory_new(output, &backup)?;
+        stage.preserve = true;
+        let verified = destination(&backup).and_then(|actual| {
+            ensure!(
+                actual == expected,
+                "extension export destination changed before publication"
+            );
+            Ok(())
+        });
+        if let Err(error) = verified {
+            rename_directory_new(&backup, output).with_context(|| {
+                format!("changed destination preserved at {}", backup.display())
+            })?;
+            stage.preserve = false;
+            return Err(error);
+        }
+    }
+    if let Err(error) = rename_directory_new(payload, output) {
+        if expected.is_some() {
+            rename_directory_new(&backup, output).with_context(|| {
+                format!("original destination preserved at {}", backup.display())
+            })?;
+            stage.preserve = false;
+        }
+        return Err(error.into());
+    }
+    if expected.is_some() {
+        // A concurrent open handle might have added contents while it was
+        // moved. Preserve that directory if it cannot be removed empty.
+        fs::remove_dir(&backup)
+            .with_context(|| format!("original destination preserved at {}", backup.display()))?;
+        stage.preserve = false;
+    }
+    Ok(())
+}
+
+pub(crate) fn export(
+    target: &PgTarget,
+    name: &str,
+    output: &Path,
+    requested: Option<Version>,
+) -> Result<(StorageImageSourceExportReport, Version)> {
+    let expected = destination(output)?;
+    let parent = output
+        .parent()
+        .context("extension export destination has no parent")?;
+    let nearest = parent
+        .ancestors()
+        .find(|path| path.exists())
+        .context("extension output has no existing ancestor")?;
+    let nearest_guard = open_parent_guard(nearest)?;
+    let nearest_identity = file_identity(&nearest_guard)?;
+    let captured = snapshot(target, name, requested)?;
+    ensure!(
+        destination(output)? == expected,
+        "extension export destination changed while reading database"
+    );
+    ensure!(
+        file_identity(&open_parent_guard(nearest)?)? == nearest_identity,
+        "extension export output ancestor identity changed"
+    );
+    fs::create_dir_all(parent)?;
+    validate_unlinked_path(output)?;
+    let parent_guard = open_parent_guard(parent)?;
+    let parent_identity = file_identity(&parent_guard)?;
+    let stage_path = crate::mssql_extension_export::prepare_atomic_staging_root(output)?;
+    let identity = match open_parent_guard(&stage_path).and_then(|file| file_identity(&file)) {
+        Ok(identity) => identity,
+        Err(error) => {
+            // The newly created directory is still empty. Do not recursively
+            // remove an unknown identity if acquiring the witness failed.
+            let _ = fs::remove_dir(&stage_path);
+            return Err(error);
+        }
+    };
+    let mut stage = Stage {
+        identity,
+        path: stage_path,
+        preserve: false,
+    };
+    let payload = stage.path.join("payload");
+    let mut report = crate::mssql_dump::extension::export_extension_image_to_source(
+        &captured.image,
+        &payload,
+        captured.version,
+        Some(captured.base),
+    )?;
+    ensure!(
+        report.storage.failed == 0 && report.storage.opaque == 0,
+        "extension writer is incomplete: {} failed and {} opaque storage rows",
+        report.storage.failed,
+        report.storage.opaque
+    );
+    crate::cancel::check()?;
+    validate_unlinked_path(output)?;
+    ensure!(
+        file_identity(&open_parent_guard(parent)?)? == parent_identity,
+        "extension export output parent identity changed"
+    );
+    publish(&mut stage, &payload, output, expected)?;
+    report.output_dir = output.to_owned();
+    Ok((report, captured.version))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dropin::extension_update::CasPart;
+    use ibcmd_mssql_extensions::cas::CasHash;
+    use std::collections::BTreeMap;
+
+    fn graph(format: u32) -> (CasHash, BTreeMap<CasHash, Vec<CasPart>>) {
+        let body = crate::module_blob::deflate_raw(b"clean-room payload").unwrap();
+        let hash = CasHash::for_packed_bytes(&body);
+        let id = "00000000-0000-0000-0000-000000000001";
+        let manifest = format!(
+            "{{0,{{216,0,{{{format},0}}}}}},\r\n{{2,{id},}},\r\n{{1,\"{id}\",{}}}",
+            crate::module_blob::encode_base64(hash.as_bytes())
+        );
+        let packed = crate::module_blob::deflate_raw(manifest.as_bytes()).unwrap();
+        let root = CasHash::for_packed_bytes(&packed);
+        let parts = |hash: CasHash, bytes: Vec<u8>| {
+            let size = bytes.len() as u64;
+            bytes
+                .chunks(bytes.len().div_ceil(2))
+                .enumerate()
+                .map(|(part, bytes)| CasPart {
+                    name: hash.to_hex(),
+                    part: part as u32,
+                    size,
+                    attributes: 0,
+                    bytes: bytes.to_vec(),
+                })
+                .collect::<Vec<_>>()
+        };
+        (
+            root,
+            BTreeMap::from([(root, parts(root, packed)), (hash, parts(hash, body))]),
+        )
+    }
+
+    #[test]
+    fn postgres_named_extension_reads_only_complete_reachable_parts_and_observed_dialect() {
+        for (format, version) in [(80_327, Version::V2_20), (80_501, Version::V2_21)] {
+            let (root, mut parts) = graph(format);
+            let (actual, rows) =
+                read_active_cas_graph(root, |hash| Ok(parts.remove(&hash).unwrap())).unwrap();
+            assert_eq!(actual, format);
+            assert_eq!(dialect(actual, None).unwrap(), version);
+            assert_eq!(dialect(actual, Some(version)).unwrap(), version);
+            assert!(parts.is_empty());
+            let origin = StorageOrigin::new(
+                StorageProfileId::parse("storage:postgres-configcas").unwrap(),
+                StorageProvenance::new("fixture:pg-named-extension").unwrap(),
+            );
+            assert!(resolve_cas_storage_image_with_origin(root, rows, origin).is_ok());
+        }
+        assert!(dialect(80_327, Some(Version::V2_21)).is_err());
+        assert!(dialect(80_324, None).is_err());
+        let (root, parts) = graph(80_327);
+        for case in 0..5 {
+            let mut altered = parts.clone();
+            let content = *altered.keys().find(|hash| **hash != root).unwrap();
+            let body = altered.get_mut(&content).unwrap();
+            match case {
+                0 => {
+                    body.pop();
+                }
+                1 => body[0].attributes = 1,
+                2 => body[1].part = 0,
+                3 => body[0].size += 1,
+                _ => body[0].bytes[0] ^= 1,
+            }
+            assert!(
+                read_active_cas_graph(root, |hash| Ok(altered.remove(&hash).unwrap())).is_err(),
+                "corrupt part case {case}"
+            );
+        }
+        let (root, mut parts) = graph(80_327);
+        assert!(
+            read_active_cas_graph(root, |hash| Ok(if hash == root {
+                parts.remove(&hash).unwrap()
+            } else {
+                Vec::new()
+            }))
+            .is_err()
+        );
+        // A valid digest and exact multipart framing alone cannot admit an
+        // invalid manifest or corrupt compressed body.
+        let packed = b"not a deflate manifest".to_vec();
+        let invalid = CasHash::for_packed_bytes(&packed);
+        assert!(
+            read_active_cas_graph(invalid, |_| Ok(vec![CasPart {
+                name: invalid.to_hex(),
+                part: 0,
+                size: packed.len() as u64,
+                attributes: 0,
+                bytes: packed.clone()
+            }]))
+            .is_err()
+        );
+    }
+
+    fn stage(root: &Path) -> Stage {
+        let path = root.join("stage");
+        fs::create_dir(&path).unwrap();
+        Stage {
+            identity: file_identity(&open_parent_guard(&path).unwrap()).unwrap(),
+            path,
+            preserve: false,
+        }
+    }
+
+    #[test]
+    fn postgres_named_extension_publishes_complete_tree_and_preserves_destination_conflicts() {
+        for existing in [false, true] {
+            let scratch = crate::test_scratch::TestScratch::new("pg-named-extension-publish");
+            let output = scratch.join("out");
+            if existing {
+                fs::create_dir(&output).unwrap();
+            }
+            let expected = destination(&output).unwrap();
+            let mut stage = stage(scratch.as_ref());
+            let payload = stage.path.join("payload");
+            fs::create_dir(&payload).unwrap();
+            fs::write(payload.join("complete"), b"tree").unwrap();
+            publish(&mut stage, &payload, &output, expected).unwrap();
+            assert_eq!(fs::read(output.join("complete")).unwrap(), b"tree");
+        }
+        for existing in [false, true] {
+            let scratch = crate::test_scratch::TestScratch::new("pg-named-extension-collision");
+            let output = scratch.join("out");
+            if existing {
+                fs::create_dir(&output).unwrap();
+            }
+            let expected = destination(&output).unwrap();
+            if !existing {
+                fs::create_dir(&output).unwrap();
+            }
+            fs::write(output.join("sentinel"), b"untouched").unwrap();
+            let mut stage = stage(scratch.as_ref());
+            let payload = stage.path.join("payload");
+            fs::create_dir(&payload).unwrap();
+            fs::write(payload.join("complete"), b"tree").unwrap();
+            assert!(publish(&mut stage, &payload, &output, expected).is_err());
+            assert_eq!(fs::read(output.join("sentinel")).unwrap(), b"untouched");
+            assert!(!output.join("complete").exists());
+        }
+    }
+}

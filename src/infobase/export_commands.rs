@@ -22,6 +22,7 @@ pub fn info(args: &InfobaseConfigExportArgs) -> Result<Vec<u8>> {
         output_dir: &args.output_dir,
         overwrite: false,
         incremental: true,
+        named_extension: false,
     };
     let config =
         super::resolve_export_query_connection(request, "infobase config export info/status")?;
@@ -86,7 +87,7 @@ fn guarded_write_with(
     result
 }
 
-fn validate_unlinked_path(path: &Path) -> Result<()> {
+pub(crate) fn validate_unlinked_path(path: &Path) -> Result<()> {
     use std::fs;
     for component in path.ancestors() {
         match fs::symlink_metadata(component) {
@@ -233,6 +234,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
         output_dir: &args.output_dir,
         overwrite: false,
         incremental: true,
+        named_extension: false,
     };
     let config = super::resolve_export_query_connection(request, "infobase config export objects")?;
     require_empty_object_output(&root)?;

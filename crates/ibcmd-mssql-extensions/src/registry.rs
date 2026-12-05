@@ -5,7 +5,7 @@ mod update;
 use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
 pub use ibcmd_schema::extension_registry::{ExtensionServiceIndexProfile, ExtensionServiceRole};
 pub use inventory::{
-    NativeRegistryEntry, RegistryInventoryError, render_native_registry,
+    NativeRegistryEntry, RegistryInventoryError, named_local_active_root, render_native_registry,
     validate_native_registry_inventory,
 };
 pub use update::{

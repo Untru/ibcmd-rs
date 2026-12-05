@@ -37,6 +37,7 @@ mod export_queries;
 mod extension;
 mod extension_query;
 mod extension_update;
+pub(crate) mod postgres_extension_export;
 mod file_apply;
 mod generation_id;
 pub mod help;

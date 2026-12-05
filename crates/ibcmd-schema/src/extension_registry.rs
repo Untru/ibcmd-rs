@@ -14,6 +14,16 @@ pub enum ExtensionCreationProfile {
 impl ExtensionCreationProfile {
     pub const ALL: [Self; 2] = [Self::V8327, Self::V851529];
 
+    /// The storage format identifies the measured XML dialect, not the
+    /// exact executable build which wrote or later opened the extension.
+    pub fn from_storage_format(format: u32) -> Option<Self> {
+        match format {
+            80_327 => Some(Self::V8327),
+            80_501 => Some(Self::V851529),
+            _ => None,
+        }
+    }
+
     pub fn from_build(build: &str) -> Option<Self> {
         match build {
             "8.3.27.2214" => Some(Self::V8327),
@@ -121,6 +131,22 @@ impl SqlExtensionStorageLayout {
         ("_masternode", "public", "mvarchar", -1),
         ("_usedindistributedinfobase", "pg_catalog", "bool", -1),
         ("_version", "pg_catalog", "int4", -1),
+    ];
+
+    /// Retained native PostgreSQL Config/CAS/Save/Params multipart layout.
+    pub const POSTGRES_STORAGE_COLUMNS: &'static [(
+        &'static str,
+        &'static str,
+        &'static str,
+        i64,
+    )] = &[
+        ("filename", "public", "mvarchar", 128),
+        ("creation", "pg_catalog", "timestamp", -1),
+        ("modified", "pg_catalog", "timestamp", -1),
+        ("attributes", "pg_catalog", "int4", -1),
+        ("datasize", "pg_catalog", "int8", -1),
+        ("binarydata", "pg_catalog", "bytea", -1),
+        ("partno", "pg_catalog", "int4", -1),
     ];
 }
 
@@ -236,7 +262,7 @@ impl ExtensionServiceIndexProfile {
 impl ExtensionRegistryLayout {
     /// Storage formats admitted by the two measured local update profiles.
     pub fn supports_property_update_manifest(format: u32) -> bool {
-        matches!(format, 80_327 | 80_501)
+        ExtensionCreationProfile::from_storage_format(format).is_some()
     }
     pub const EMPTY_FILE_MASTER_NODE: &'static str = "0:00000000000000000000000000000000";
     pub fn file_number(name: &str, value: u32) -> bool {

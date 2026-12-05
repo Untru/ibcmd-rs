@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_cf::export::{
     StorageExportDisposition, StorageExportEntryReport, StorageExportPlan, StorageExportReport,
 };
@@ -654,8 +654,27 @@ pub(crate) fn base_indexes_from_rows(
     source_version: InfobaseConfigSourceVersion,
 ) -> ResolvedIndexes {
     let texts = super::build_metadata_text_rows(rows);
-    let types = super::build_metadata_type_indexes_from_texts(&texts);
-    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
+    base_indexes_from_texts(&texts, source_version)
+}
+
+pub(super) fn base_indexes_from_rows_checked(
+    rows: &[super::ConfigRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> Result<ResolvedIndexes> {
+    let audit = super::build_metadata_text_rows_audited(rows);
+    ensure!(
+        audit.rows.len() == rows.len() && audit.misses.is_empty(),
+        "incomplete extension base metadata index"
+    );
+    Ok(base_indexes_from_texts(&audit.rows, source_version))
+}
+
+fn base_indexes_from_texts(
+    texts: &[super::MetadataTextRow],
+    source_version: InfobaseConfigSourceVersion,
+) -> ResolvedIndexes {
+    let types = super::build_metadata_type_indexes_from_texts(texts);
+    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(texts);
     let constant_type_patterns = texts
         .iter()
         .filter_map(|row| {
@@ -681,7 +700,7 @@ pub(crate) fn base_indexes_from_rows(
         object_refs: objects.references,
         constant_type_patterns,
         compatibility_mode: super::refs::configuration_compatibility_mode_from_texts(
-            &texts,
+            texts,
             source_version,
         ),
     }

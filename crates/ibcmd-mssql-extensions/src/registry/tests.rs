@@ -191,3 +191,41 @@ fn inventory_native_order_quoting_and_exact_selection_are_total() {
             .is_err()
     );
 }
+
+#[test]
+fn named_local_active_root_validates_whole_registry_and_exact_name() {
+    let packed = envelope(L::UNSAFE_ENABLED_HEADER, false);
+    let entry = |id: u8, name: &str, order: i64, scope: i64, distributed: bool| {
+        NativeRegistryEntry::from_fields(
+            [id; 16],
+            name.into(),
+            order,
+            0,
+            scope,
+            distributed,
+            &packed,
+        )
+        .unwrap()
+    };
+    let selected = entry(1, "Patch", 1, 1, false);
+    assert_eq!(
+        named_local_active_root(&[selected.clone()], "Patch")
+            .unwrap()
+            .unwrap()
+            .to_hex(),
+        "07".repeat(20)
+    );
+    assert!(
+        named_local_active_root(&[selected.clone()], "patch")
+            .unwrap()
+            .is_none()
+    );
+    for other in [
+        entry(2, "PATCH", 2, 1, false),
+        entry(2, "Other", 2, 0, false),
+        entry(2, "Other", 2, 1, true),
+        entry(1, "Other", 2, 1, false),
+    ] {
+        assert!(named_local_active_root(&[selected.clone(), other], "Patch").is_err());
+    }
+}
