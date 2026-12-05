@@ -263,6 +263,31 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
 }
 
 #[test]
+fn apply_rehearsal_refuses_unsupported_routes_before_connection() {
+    for extra in [
+        vec!["--db-path=nonexistent-rehearsal"],
+        vec!["--dbms=MSSQLServer"],
+    ] {
+        let mut args = vec!["infobase", "config", "apply", "--rehearse", "--dynamic=disable"];
+        args.extend(extra);
+        assert_refused(&args, "--rehearse поддерживается только для основной конфигурации PostgreSQL");
+    }
+    for extra in [
+        vec!["--dynamic=force"],
+        vec!["--dynamic=prompt"],
+        vec!["--dynamic=auto"],
+        vec!["--dynamic=disable", "--extension=Coverage"],
+        vec!["--dynamic=disable", "--session-terminate=force"],
+        vec!["--dynamic=disable", "--exclusivity=assumed"],
+        vec!["--dynamic=disable", "--i-have-a-backup"],
+    ] {
+        let mut args = vec!["infobase", "config", "apply", "--rehearse", "--dbms=PostgreSQL"];
+        args.extend(extra);
+        assert_refused(&args, "--rehearse требует --dynamic=disable");
+    }
+}
+
+#[test]
 fn unsupported_options_and_malformed_lines_are_refused() {
     let out = TempDir::new("options");
     for (option, code, needle) in [

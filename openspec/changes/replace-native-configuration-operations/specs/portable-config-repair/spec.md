@@ -37,3 +37,12 @@ operation is distinct from recovery of this tool's own atomic publication.
 - **WHEN** repair is requested
 - **THEN** a proven native-equivalent recovery path is selected, or the operation refuses before changing the database if the state cannot yet be proved
 - **AND** a refusal is not treated as a completed recovery route
+
+#### Scenario: Rehearse own PostgreSQL continuation without publication
+
+- **GIVEN** an admitted settled PostgreSQL main configuration preparation after repair
+- **WHEN** `config apply --dynamic=disable --rehearse` is requested explicitly
+- **THEN** the existing checked own publication transaction verifies the same physical postconditions and acknowledges ROLLBACK
+- **AND** the original database state remains unchanged; the report distinguishes rehearsal from execution and retains the own recovery receipt
+- **AND** unsupported backend, extension, dynamic mode or session-management combinations refuse before mutation
+- **AND** missing rollback acknowledgement is a failure, not publication or successful rehearsal

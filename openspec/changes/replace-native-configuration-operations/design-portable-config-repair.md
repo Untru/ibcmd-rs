@@ -1,5 +1,24 @@
 # Native-free configuration repair — #817
 
+## Own PostgreSQL continuation rehearsal
+
+The repaired first-publication states use the existing PostgreSQL planner and
+transaction executor. The eight frozen mixed-EDS and enumeration continuation
+replays exercised the library's rehearsal before publication and recovery,
+but the drop-in CLI previously exposed only its publishing entry point.
+Expose an explicit own `config apply --dynamic=disable --rehearse` option for
+PostgreSQL main configuration only. This is not a native option, a repair mode,
+a dry-run, or a publication: the real checked transaction executes, verifies
+its postconditions and obtains the server's ROLLBACK acknowledgement and idle
+state. No success message may imply an applied configuration. A failure to
+prove rollback is reported as failure, with the existing transaction guard
+retaining ownership of abort/disconnect. Unknown states keep the same
+admission and recovery policy. File, MSSQL, extension, dynamic force/prompt,
+and session termination options are refused before mutation. An ordinary
+apply without this opt-in retains its existing execution and reporting. The
+replay compares raw preimages within the same owned database after rehearsal
+and recovery, and separately compares the measured native applied postimage.
+
 ## Distinct operation
 
 `config repair` is not `config check`, `reset` or `apply`. The native File
