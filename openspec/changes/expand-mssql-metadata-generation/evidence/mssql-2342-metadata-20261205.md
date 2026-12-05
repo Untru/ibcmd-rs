@@ -376,3 +376,23 @@ in `master`. The login could read backup history and add an extended
 property inside a transaction that was rolled back. The next candidate
 opens its guarded ONLINE pool explicitly in `master`. The target database
 checks and no-foreign-session guard still run in the actual undo transaction.
+
+On release `ec0f66933`, the public ONLINE command published the same
+16-row stage on a fresh isolated database and confirmed generation
+`d9623b97-c8d2-4fb6-9d42-2c1e29d60486`. Four connections were idle in
+`master` after publication, despite the login defaulting to the target
+database. The CLI retried the invalid choice prompt, then completed the
+requested undo with exit 0 and `guarded_online_undo=undone`.
+
+Independent SQL readback matched the complete original Config, Params,
+ConfigCAS and ConfigCASSave maps, including physical row headers and
+SHA-256 digests. Both multipart objects retained their original parts.
+The consumed stage was empty, exactly one rollback witness existed, and
+the managed lifetime ended with zero private listening sockets.
+
+The CLI binary SHA-256 is
+`6fc127ea723fa1191bc6fe47c68f5f83dab32063bf9c1921762b460c5c5033bb`.
+The receipt SHA-256 is
+`10b445b88b5fc05f1760d0a1785566cdeec64baec7c90f7bc3370b7d47d22ed0`.
+The pool inventory SHA-256 is
+`c27a8e8fe732d5cf11c12928463695a5e83dcf975d299fffa42da110d8b167bb`.
