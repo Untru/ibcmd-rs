@@ -248,11 +248,10 @@ fn embedded_type_reference(
             .map(|range| value[range.clone()].trim())
             .collect::<Vec<_>>();
         for pair in fields.windows(2) {
-            if pair[1].starts_with('{')
-                && parse_1c_quoted_string(pair[0]).as_deref() == Some(server_state_key)
+            if parse_1c_quoted_string(pair[0]).ok().as_deref() == Some(server_state_key)
+                && let Some(encoded) = parse_form_setting_string(pair[1])
             {
-                let decoded = parse_form_setting_string(pair[1])
-                    .and_then(|encoded| decode_base64_mime(&encoded))
+                let decoded = decode_base64_mime(&encoded)
                     .and_then(|bytes| decode_form_server_state_chunks(&bytes))
                     .context("unreadable managed-form ServerState")?;
                 let text = std::str::from_utf8(&decoded)
@@ -300,6 +299,12 @@ mod tests {
         assert!(managed_form_uses_type(&server_state, &references).unwrap());
         assert!(managed_form_uses_type(&embedded, &references).unwrap());
         assert!(!managed_form_uses_type(&unrelated, &references).unwrap());
+    }
+
+    #[test]
+    fn accepts_an_unrelated_attribute_named_like_the_server_state_property() {
+        let attribute = r#"{4,{49},"",{9,{42},0,"ServerState",{1,0},"Description"}}"#;
+        assert!(!managed_form_uses_type(attribute, &[]).unwrap());
     }
 
     #[test]
