@@ -216,3 +216,33 @@ source, not by guessing the omitted report fields. The corrected in-memory
 verifier checks both entries rather than discarding an unexpected row;
 both complete own lifecycle runs still remain due. No live commands were
 run while preparing this correction.
+
+## Complete live File result — 2026-12-05
+
+The reviewed final harness SHA-256 is
+`c9b2ba07673bd4545a15b47d0fd9c83ca8390b57854175102749b5e14072b65b`;
+the authored raw descriptor and artifact census tests pass (18/18), and the
+product binary remains the clean `b6d7672a6dafe93e3dc9044085105aa591de945d`
+seal above. Both exact platform profiles passed every cycle step, including
+initial import/apply, retained edit, complete staged and active source and
+raw rows/versions, active CF unchanged during staging, repeated application,
+backup recovery and reapplication. No native executable or SQL backend was
+used. Four canonical public XML outputs per profile were byte-exact against
+the independent authored expectations (not regenerated from a product export).
+
+| Profile | Result | Text bytes before / edited | Packed body bytes before / edited | Inflated body bytes before / edited | Complete run manifest SHA-256 |
+|---|---|---|---|---|---|
+| 8.3.27.2214 | 26/26 | 9,213,965 / 9,216,000 | 29,296 / 29,270 | 9,411,417 / 9,413,452 | `fb16e92009a0a52245c7cd48d8ee0fa151facc4791e40198bfe583a150be47f4` |
+| 8.5.1.1529 | 26/26 | 9,213,965 / 9,216,000 | 29,297 / 29,271 | 9,411,417 / 9,413,452 | `2b431e167af2110b11e1d3c7223d0d7d95e8d95d26820eda6a1d3557ae5ff287` |
+
+The exact compact manifests are in lab runs
+`own-spreadsheet-source-file-4a57f456a93b40d388251f58ac5a9fe9` and
+`own-spreadsheet-source-file-9defd89b56f74017b0840b3751a33a83`. Their
+`complete`, case `success`, zero native invocation and cleanup flags and
+absence of the exact owned scratch directories were independently verified.
+Cleanup removed 61 files and 76,380,043 bytes on 27, then 61 files and
+76,385,585 bytes on 85; F free before/after was 264,555,675,648 /
+264,632,164,352 and 264,555,622,400 / 264,632,111,104 bytes. Only compact
+manifest evidence remains. This proves the ordinary File route on both
+profiles; SQL high-expansion cycles and broader representation frontiers
+remain separate acceptance work.

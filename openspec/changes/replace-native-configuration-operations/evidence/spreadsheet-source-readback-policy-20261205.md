@@ -138,5 +138,9 @@ parts in active CONFIG, drained ConfigSave, prior active rows unchanged
 during staging and explicit bounded diagnostic refusal. The test's two
 disposable File directories were removed by their Drop guard, and the
 remaining empty owned temporary parent removed/absence verified separately.
-No native invocation. The fresh sealed full File harness, SQL high-expansion
-cycles and affected regression checks are still required.
+No native invocation. The [fresh sealed full File harness](spreadsheet-source-file-harness-20261205.md)
+subsequently passed both exact profiles, 52/52 public and raw steps, with
+complete backup recovery and immediate cleanup. The merged root regression
+suite also passed (17/17 including this test), targeted crate tests and
+Clippy passed. SQL high-expansion cycles and the remaining broader source
+resource acceptance stay open.

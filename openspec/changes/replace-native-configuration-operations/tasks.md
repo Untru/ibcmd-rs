@@ -683,8 +683,11 @@ operation, fixture pin and candidate; this does not replace the tasks below.
   quotas only from this Source route. Validate exact old flag retention,
   changed settings, complete malformed-stream and cancellation refusals;
   keep explicit bounded template APIs and the separate MOXCEL grammar
-  resource/representation frontiers. Actual public File/PG/MSSQL cycles
-  remain part of acceptance. [Local source/stage evidence](evidence/spreadsheet-source-policy-b28-20261204.md).
+  resource/representation frontiers. Both public File profiles now pass
+  52/52 CLI steps, large source/readback, raw active proof and backup replay
+  in [sealed live evidence](evidence/spreadsheet-source-file-harness-20261205.md).
+  Actual public PG/MSSQL high-expansion cycles remain part of acceptance.
+  [Local source/stage evidence](evidence/spreadsheet-source-policy-b28-20261204.md).
 - [x] 6e. Implement an efficient fallible ordered V8 interval index preserving
   existing claim/overlap diagnostics and fragmented-container performance.
   The verified fallible AVL arena preserves stable overlap diagnostics and
