@@ -289,6 +289,18 @@ fn edt_extension_adoption_retains_compound_register_children() {
             .contains("<HierarchyType>HierarchyFoldersAndItems</HierarchyType>")
     );
     assert!(output("Documents/ProbeDocument.xml").contains("<RegisterRecords/>"));
+    assert!(
+        !memory
+            .tree
+            .entries()
+            .iter()
+            .any(|entry| entry.path().as_str().ends_with(".suppress"))
+    );
+    assert!(
+        memory.accounting.iter().any(
+            |entry| entry.path.as_str() == "src/Documents/ProbeDocument/ProbeDocument.suppress"
+        )
+    );
     assert!(output("DataProcessors/ProbeProcessor.xml").contains("<Attribute uuid="));
     assert!(output("DocumentJournals/ProbeJournal.xml").contains("<Column uuid="));
 
@@ -398,6 +410,18 @@ fn edt_extension_adoption_rejects_inconsistent_compound_controls() {
             "<name>ProbeAfter</name>",
             "<name/>",
             "adopted event handler name is empty",
+        ),
+        (
+            "Documents/ProbeDocument/ProbeDocument.suppress",
+            "fqn=\"Document.ProbeDocument\"",
+            "fqn=\"Document.WrongDocument\"",
+            "invalid EDT document check suppression",
+        ),
+        (
+            "Documents/ProbeDocument/ProbeDocument.suppress",
+            "<suppress:SuppressGenericObject ",
+            "<?unexpected value?>\n<suppress:SuppressGenericObject ",
+            "invalid EDT document check suppression",
         ),
     ] {
         let path = format!("src/{path}");

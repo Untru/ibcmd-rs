@@ -172,6 +172,7 @@ pub(crate) struct BorrowedDescriptors {
     compounds: BTreeMap<String, (String, Compound)>,
     staged_inputs: BTreeMap<String, Vec<u8>>,
     adopted_compound_assets: BTreeSet<String>,
+    ide_suppressions: BTreeSet<String>,
     base_forms: BTreeMap<String, FormBody>,
     common_form_calls: BTreeMap<String, Calls>,
     empty_command_interfaces: BTreeSet<String>,
@@ -224,6 +225,17 @@ impl BorrowedDescriptors {
             let Some((directory, entry)) = path.split_once('/') else {
                 continue;
             };
+            if directory == "Documents"
+                && let Some((name, file)) = entry.split_once('/')
+                && file.strip_suffix(".suppress") == Some(name)
+                && paths.contains(format!("{directory}/{name}/{name}.mdo").as_str())
+            {
+                let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
+                validate_ide_document_suppression(name, &bytes)
+                    .map_err(|error| EdtError::new(format!("{path}: {error}")))?;
+                result.ide_suppressions.insert(path.to_owned());
+                continue;
+            }
             if let Some(family) = borrowed_compound::family(directory) {
                 if let Some((name, file)) = entry.split_once('/')
                     && file.strip_suffix(".mdo") == Some(name)
@@ -375,7 +387,10 @@ impl BorrowedDescriptors {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.descriptors.is_empty() && self.compounds.is_empty() && self.staged_inputs.is_empty()
+        self.descriptors.is_empty()
+            && self.compounds.is_empty()
+            && self.staged_inputs.is_empty()
+            && self.ide_suppressions.is_empty()
     }
 
     pub(crate) fn codec_input(&self, path: &str) -> Option<&[u8]> {
@@ -395,6 +410,7 @@ impl BorrowedDescriptors {
             .keys()
             .chain(&self.empty_command_interfaces)
             .chain(&self.adopted_compound_assets)
+            .chain(&self.ide_suppressions)
             .map(String::as_str)
     }
 
@@ -402,6 +418,7 @@ impl BorrowedDescriptors {
         self.base_forms.contains_key(path)
             || self.empty_command_interfaces.contains(path)
             || self.adopted_compound_assets.contains(path)
+            || self.ide_suppressions.contains(path)
     }
 
     pub(crate) fn write_codec_input(&self, root: &Path) -> Result<(), EdtError> {
@@ -467,6 +484,40 @@ impl BorrowedDescriptors {
         }
         Ok(())
     }
+}
+
+fn validate_ide_document_suppression(name: &str, bytes: &[u8]) -> Result<(), EdtError> {
+    let document = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
+    let root = document.root();
+    if root.name().local() != "SuppressGenericObject"
+        || namespace(&[root], root.name().prefix())
+            != Some("http://g5.1c.ru/v8/dt/check/suppress/model")
+        || attribute(root, "fqn") != Some(format!("Document.{name}").as_str())
+        || root.attributes().len() != 2
+        || document
+            .before_root()
+            .iter()
+            .chain(document.after_root())
+            .any(|node| !matches!(node, XmlNode::Text(text) if text.value().trim().is_empty()))
+    {
+        return Err(EdtError::new("invalid EDT document check suppression"));
+    }
+    let entry = child(root, "suppressions")?
+        .ok_or_else(|| EdtError::new("EDT check suppression is missing its entry"))?;
+    require_unqualified_element(&[root], entry)?;
+    if entry.attributes().len() != 2
+        || attribute(entry, "key") != Some("com.e1c.v8codestyle.md:extension-md-object-prefix")
+        || attribute(entry, "value") != Some("true")
+        || !entry.children().is_empty()
+        || root.children().iter().any(|node| match node {
+            XmlNode::Text(text) => !text.value().trim().is_empty(),
+            XmlNode::Element(child) => child.name() != entry.name(),
+            _ => true,
+        })
+    {
+        return Err(EdtError::new("unsupported EDT document check suppression"));
+    }
+    Ok(())
 }
 
 fn normalize_role_rights(bytes: &[u8]) -> Option<Vec<u8>> {

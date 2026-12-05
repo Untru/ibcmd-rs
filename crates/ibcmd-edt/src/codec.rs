@@ -1586,6 +1586,36 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                     == Some("form:ColumnGroupExtInfo")
                 && !mixed
                 && !preserve_space;
+            let edt_form = path.first().copied() == Some("{http://g5.1c.ru/v8/dt/form}Form");
+            let edt_control = attrs
+                .get("{http://www.w3.org/2001/XMLSchema-instance}type")
+                .and_then(|value| value.split_once(':'))
+                .filter(|(prefix, _)| {
+                    namespaces.get(*prefix).map(String::as_str)
+                        == Some("http://g5.1c.ru/v8/dt/form")
+                })
+                .map(|(_, class)| class);
+            let sparse_edt_default = if !edt_form || mixed || preserve_space {
+                None
+            } else if path.len() == 1 {
+                Some(("{}autoTitle", "false"))
+            } else if name == "{}items" && matches!(edt_control, Some("FormField" | "FormGroup")) {
+                Some(("{}visible", "false"))
+            } else if name == "{}items" && edt_control == Some("Button") {
+                Some(("{}representation", "Text"))
+            } else if path.len() == 4
+                && path[1..] == ["{}parameters", "{}valueType", "{}stringQualifiers"]
+                && attrs.is_empty()
+                && e.children()
+                    .iter()
+                    .filter(|node| matches!(node, XmlNode::Element(_)))
+                    .count()
+                    == 1
+            {
+                Some(("{}length", "0"))
+            } else {
+                None
+            };
             // Original SDK empty Picture import leaves this exact containment
             // null; its 8.5.1 writer materializes the empty node. No other slot
             // or nonempty picture shares this equivalence.
@@ -1639,6 +1669,14 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                         // known typed true default emitted by the EDT codec.
                         if sparse_column_card_true
                             && value == serde_json::json!(["{}showInCard", {}, [["text", "true"]]])
+                        {
+                            continue;
+                        }
+                        if let Some((property, default)) = sparse_edt_default
+                            && value == serde_json::json!([property, {}, [["text", default]]])
+                            && e.children().iter().filter(|node| matches!(node,
+                                XmlNode::Element(child) if expanded(child.name(), false).is_ok_and(|name| name == property)
+                            )).count() == 1
                         {
                             continue;
                         }
@@ -1741,6 +1779,34 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_the_observed_explicit_edt_form_defaults() {
+        let explicit =
+            include_str!("../tests/fixtures/extension-adoption/sparse-form-defaults.form");
+        let omitted = explicit
+            .replace("<visible>false</visible>", "")
+            .replace("<representation>Text</representation>", "")
+            .replace("<autoTitle>false</autoTitle>", "")
+            .replace("<length>0</length>", "");
+        let path = "Documents/Probe/Forms/Probe/Form.form";
+        assert!(same_body_bytes(path, explicit.as_bytes(), omitted.as_bytes()).unwrap());
+        for (old, new) in [
+            ("<visible>false", "<visible>true"),
+            ("<autoTitle>false", "<autoTitle>true"),
+            ("<representation>Text", "<representation>Picture"),
+            ("<length>0", "<length>8"),
+        ] {
+            assert!(
+                !same_body_bytes(
+                    path,
+                    explicit.replace(old, new).as_bytes(),
+                    omitted.as_bytes(),
+                )
+                .unwrap()
+            );
+        }
+    }
 
     #[test]
     fn current_data_path_body_closure_checks_complete_body_and_declared_identity() {
