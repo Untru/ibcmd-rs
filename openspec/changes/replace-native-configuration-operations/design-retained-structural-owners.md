@@ -38,6 +38,24 @@ before planning rather than allocating numbers in guessed order. The
 individual family path still uses metadata order both within its attribute
 collection and across owners of the same kind.
 
+The creation allocator is also separate; incremental object creation cannot
+be mixed with these retained owner operations until its shared ordering is
+proved. The registry's class table follows the first-use traversal: retiring
+the last member of a class removes its binding and remaps surviving record
+kind indices. A stale unrelated class preimage is refused, not silently
+compacted, and a subsequent first member of another class remains admissible.
+
+Retained independent companions (displacement and route-point relations,
+including all inverse point relations for a changed Task) carry typed
+read-only relation witnesses in the structural plan. They are compared with
+their complete original and unchanged target logical schemas. File checks
+their actual columns, indexes and index contents in the exclusive write
+session; PostgreSQL checks the canonical physical definitions under the
+existing full-inventory locks before and after publication; SQL Server
+locks and verifies the actual companion shape in the same transaction guard
+as the ordinary rebuild. These witnesses never add a table copy or a DDL
+operation for the companions.
+
 ## Remaining physical member models
 
 - User-defined tabular sections use schema-owned section wrappers and line

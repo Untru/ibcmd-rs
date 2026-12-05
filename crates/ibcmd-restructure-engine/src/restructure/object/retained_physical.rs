@@ -69,6 +69,9 @@ pub struct RetainedPhysicalOwner {
 pub(crate) struct WorkflowShape {
     pub singleton_task: Option<u64>,
     pub processes: Vec<(u64, u64)>,
+    /// Exact route-point models for retained inverse process links. They
+    /// are real companion relations to be witnessed, not rebuilt.
+    pub read_only_relations: Vec<schema::PhysicalTable>,
 }
 
 fn length(facts: &DescriptorFacts, property: &str) -> Result<u32> {

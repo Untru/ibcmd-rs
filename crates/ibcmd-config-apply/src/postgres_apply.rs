@@ -264,6 +264,7 @@ fn attempt(
     }
     let bound = physical::identifier_bound(transaction.connection())?;
     let renderer = Renderer::new(bound)?;
+    verify_read_only_relations(transaction.connection(), &plan, &renderer)?;
     {
         let (raw, connection) = transaction.snapshot_connection();
         enum_order::prepare(
@@ -628,6 +629,7 @@ fn verify(
     if let Some(structure) = populated {
         structure.verify(connection, renderer)?;
     }
+    verify_read_only_relations(connection, plan, renderer)?;
 
     for table in plan.created_tables() {
         if let Some(group) = plan.initial_rows_for(&table.name) {
@@ -637,6 +639,35 @@ fn verify(
         } else {
             physical::verify_created(connection, table, renderer)?;
         }
+    }
+    Ok(())
+}
+
+/// The lock-set covers every existing public table, including relations
+/// that the structural plan merely witnesses rather than rebuilds.
+fn verify_read_only_relations(
+    connection: &mut PgConnection,
+    plan: &portable::PublicationPlan,
+    renderer: &Renderer,
+) -> Result<()> {
+    let Some(structure) = plan.structural_plan() else {
+        return Ok(());
+    };
+    if structure.read_only_relations().next().is_none() {
+        return Ok(());
+    }
+    let inventory = physical::relations(connection)?;
+    let canonical = empty::models(&plan.output().published_schema)?;
+    for relation in structure.read_only_relations() {
+        let name = relation.name.to_ascii_lowercase();
+        anyhow::ensure!(
+            inventory.contains(&name) && !inventory.contains(&format!("{name}ng")),
+            "PostgreSQL retained companion is missing or has an unfinished generation"
+        );
+        let model = canonical
+            .get(&name)
+            .context("retained companion schema model absent")?;
+        physical::verify_created_definition(connection, model, renderer)?;
     }
     Ok(())
 }

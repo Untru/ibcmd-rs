@@ -115,6 +115,25 @@ pub(super) fn prepare(
     }
     let before = DbSchema::parse(&source.configuration.published_schema)?;
     let after = DbSchema::parse(&plan.new_schema)?;
+    plan.require_read_only_relation_models(&before)?;
+    for relation in plan.read_only_relations() {
+        let expected = super::tables::definition(&before, relation)?;
+        let actual = session
+            .table(&relation.name)
+            .with_context(|| format!("missing retained File companion {}", relation.name))?;
+        ensure!(
+            actual.fields == expected.fields && actual.indexes == expected.indexes,
+            "retained File companion definition {} differs from the typed model",
+            relation.name
+        );
+        ensure!(
+            !session.tables().any(|table| table
+                .name
+                .eq_ignore_ascii_case(&format!("{}NG", relation.name))),
+            "retained File companion has an unfinished generation"
+        );
+        session.verify_table_indexes(&relation.name)?;
+    }
     let old = entries(&before)?;
     let new = entries(&after)?;
     let owners = plan

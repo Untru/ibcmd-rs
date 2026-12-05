@@ -37,6 +37,7 @@ pub use classes::{
 };
 pub(crate) use classes::{
     append_classes, canonical_classes, reorder_owned_leaf_family, reorder_root_leaf_family,
+    retire_leaf_classes,
 };
 pub(crate) use classes::{edit_owned_leaf_headers_with_flags, edit_root_leaf_headers_with_flags};
 

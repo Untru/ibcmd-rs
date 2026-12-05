@@ -306,6 +306,10 @@ pub struct ObjectPlan {
     /// The tabular sections that are new or got new attributes, in the order of the descriptor.
     pub sections: Vec<SectionPlan>,
     pub tables: Vec<TablePlan>,
+    /// Standard companions and inverse workflow relations that are bound
+    /// to the typed logical schema but never rebuilt. Each backend must
+    /// verify their actual original physical definition under its lock.
+    pub read_only_relations: Vec<PhysicalTable>,
     /// The columns of `Method::AlterAdd`.
     pub alter: Vec<AlterColumn>,
     /// The object is new (S1-F): all its tables are created, nothing is copied or dropped, and the
@@ -546,6 +550,49 @@ impl Plan {
             .filter(|object| !object.removals.is_empty())
             .flat_map(|object| object.tables.iter())
             .filter(|table| !table.create)
+    }
+
+    /// Non-mutating application relation witnesses for retained owners.
+    pub fn read_only_relations(&self) -> impl Iterator<Item = &PhysicalTable> {
+        self.objects
+            .iter()
+            .flat_map(|object| object.read_only_relations.iter())
+    }
+
+    /// The companion witness cannot name a changed table or describe a
+    /// different relation in the old and new logical schema.
+    pub fn require_read_only_relation_models(&self, before: &DbSchema) -> Result<()> {
+        if self.read_only_relations().next().is_none() {
+            return Ok(());
+        }
+        let after = DbSchema::parse(&self.new_schema)?;
+        let changes = self
+            .tables()
+            .map(|operation| operation.table.name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        let mut seen = BTreeSet::new();
+        for relation in self.read_only_relations() {
+            let name = relation
+                .name
+                .strip_prefix('_')
+                .context("companion relation has no physical name")?;
+            let location = |schema: &DbSchema| {
+                schema
+                    .position(name)
+                    .context("read-only companion logical relation absent")
+            };
+            let old = location(before)?;
+            let new = location(&after)?;
+            anyhow::ensure!(
+                seen.insert(relation.name.to_ascii_lowercase())
+                    && !changes.contains(&relation.name.to_ascii_lowercase())
+                    && before.tables()[old] == after.tables()[new]
+                    && physical_tables(&before.view(old)?)?.as_slice()
+                        == std::slice::from_ref(relation),
+                "read-only companion changes or differs from its logical schema"
+            );
+        }
+        Ok(())
     }
 
     /// Every new attribute of every tabular section of every object.
@@ -1214,6 +1261,13 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             number,
         });
     }
+    anyhow::ensure!(
+        created.is_empty()
+            || !prepared
+                .iter()
+                .any(|item| matches!(item.old, ObjectFacts::RetainedPhysical(_))),
+        "mixed creation and retained physical-family allocation order has not been established"
+    );
     if options.name_allocation == NameAllocation::Platform85_1529
         || prepared.iter().any(|item| {
             matches!(
@@ -1501,7 +1555,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         let names: Vec<&str> = caches.iter().map(|cache| cache.row_name.as_str()).collect();
         caches.push(versions_update(inputs, &names)?);
     }
-    Ok(Plan {
+    let result = Plan {
         objects,
         new_schema: new_schema.to_text(),
         new_names_text,
@@ -1515,7 +1569,9 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         vacant_field_numbers,
         retiring_field_owners,
         caches,
-    })
+    };
+    result.require_read_only_relation_models(&schema)?;
+    Ok(result)
 }
 
 /// Plans one object: the fields, the tables and the copy.
@@ -1532,6 +1588,7 @@ fn plan_object(
     // Construct the full own-field preimage, including the standard
     // companion relations, from the same projection as initial publication.
     let mut typed_companions = BTreeSet::new();
+    let mut read_only_relations = BTreeMap::new();
     if let ObjectFacts::RetainedPhysical(owner) = &item.old {
         stored.references.require_owner(
             &owner.uuid,
@@ -1544,6 +1601,14 @@ fn plan_object(
         } else {
             Default::default()
         };
+        for relation in &workflow.read_only_relations {
+            anyhow::ensure!(
+                read_only_relations
+                    .insert(relation.name.clone(), relation.clone())
+                    .is_none(),
+                "duplicate inverse route-point relation"
+            );
+        }
         let fields = owner
             .attributes
             .iter()
@@ -1579,6 +1644,14 @@ fn plan_object(
             );
             if index != 0 {
                 typed_companions.insert(view.name().to_owned());
+                for relation in physical_tables(&view)? {
+                    anyhow::ensure!(
+                        read_only_relations
+                            .insert(relation.name.clone(), relation)
+                            .is_none(),
+                        "duplicate retained physical companion relation"
+                    );
+                }
             }
         }
     }
@@ -2056,6 +2129,7 @@ fn plan_object(
             switches,
             sections,
             tables,
+            read_only_relations: read_only_relations.into_values().collect(),
             alter,
             created: false,
         },
@@ -2902,6 +2976,15 @@ impl Plan {
                 format!(
                     "IF {condition} THROW 51000, 'Source columns of retiring owner differ from the model', 1;"
                 ),
+                Vec::new(),
+                None,
+            );
+        }
+        for relation in self.read_only_relations() {
+            push(
+                Phase::Guard,
+                format!("verify the retained companion {}", relation.name),
+                crate::restructure::script::read_only_relation_guard(relation),
                 Vec::new(),
                 None,
             );

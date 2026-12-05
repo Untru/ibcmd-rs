@@ -66,6 +66,21 @@ fn reference_start(kind: &str, number: u64) -> Vec<FieldEntry> {
         flag("Marked"),
     ]
 }
+/// The independent route-point relation carries the same physical shape
+/// whether it is reached from its BusinessProcess or from a Task inverse.
+pub fn business_process_point_entry(points: u64) -> Result<Brace> {
+    ensure!(points > 0, "invalid business process point relation");
+    let point_fields = [
+        reference("ID", &format!("{}{points}", l::POINT_TABLE), 2),
+        field("RoutePointOrder", "N", 10),
+    ];
+    Ok(relation(
+        l::POINT_TABLE,
+        points,
+        &point_fields,
+        vec![index("ByOrder", true, false, &["RoutePointOrder", "ID"])],
+    ))
+}
 pub fn business_process_entries(
     main: u64,
     points: u64,
@@ -105,18 +120,9 @@ pub fn business_process_entries(
         index("ByHeadTask", true, false, &["HeadTask", "ID"]),
         index("ByStarted", true, false, &["Started", "Date_Time", "ID"]),
     ];
-    let point_fields = [
-        reference("ID", &format!("{}{points}", l::POINT_TABLE), 2),
-        field("RoutePointOrder", "N", 10),
-    ];
     Ok([
         relation(l::PROCESS_TABLE, main, &fields, keys),
-        relation(
-            l::POINT_TABLE,
-            points,
-            &point_fields,
-            vec![index("ByOrder", true, false, &["RoutePointOrder", "ID"])],
-        ),
+        business_process_point_entry(points)?,
     ])
 }
 pub struct TaskShape<'a> {

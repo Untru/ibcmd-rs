@@ -435,6 +435,17 @@ impl<'a> References<'a> {
                 .number_of(&binding.object, process_layout::POINT_TABLE)
                 .context("retained process has no route-point allocation")?;
             if target == owner {
+                let expected = ibcmd_restructure::schema::business_process_point_entry(points)?;
+                let view = ibcmd_restructure::schema::TableView::new(&expected)?;
+                let position = self
+                    .schema
+                    .position(view.name())
+                    .context("inverse route-point relation is absent")?;
+                ensure!(
+                    self.schema.tables()[position] == expected,
+                    "inverse route-point schema differs from the initial typed projection"
+                );
+                result.read_only_relations.extend(physical_tables(&view)?);
                 result.processes.push((number, points));
             }
         }

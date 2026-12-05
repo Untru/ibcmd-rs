@@ -195,6 +195,7 @@ fn objects(old: &DbSchema, new: &DbSchema) -> Vec<ObjectPlan> {
         switches: vec![],
         sections: vec![],
         tables,
+        read_only_relations: vec![],
         alter: vec![],
         created: false,
     }]

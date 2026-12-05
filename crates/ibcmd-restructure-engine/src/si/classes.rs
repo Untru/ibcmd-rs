@@ -100,6 +100,50 @@ pub(crate) fn canonical_classes(text: &[u8]) -> Result<Vec<u8>> {
     remap_classes(text, &main, &order)
 }
 
+/// Retire already-bound leaf records. Only the classes made unused by
+/// exactly these removals disappear; stale input bindings remain a refusal.
+/// The complete class list and surviving kind indices are remapped together.
+pub(crate) fn retire_leaf_classes(text: &[u8], removed: &BTreeSet<String>) -> Result<Vec<u8>> {
+    if removed.is_empty() {
+        return Ok(text.to_vec());
+    }
+    let original = parse(text)?;
+    ensure!(
+        order_from_output(&original)?,
+        "retired registry class order is not its measured first-use traversal"
+    );
+    let mut removals = BTreeSet::new();
+    for uuid in removed {
+        let index = original
+            .index_of(uuid)
+            .context("retired registry member absent")?;
+        ensure!(
+            index != 0 && original.subtree_end(index) == index + 1 && removals.insert(index),
+            "registry retirement is not a unique non-root leaf"
+        );
+    }
+    let indices = removals.iter().copied().collect::<Vec<_>>();
+    let edited = edit_records(text, &original, &[], &indices)?;
+    let parsed = parse(&edited)?;
+    ensure!(
+        original.classes == parsed.classes
+            && original.records.len() - removals.len() == parsed.records.len()
+            && original
+                .records
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| !removals.contains(index))
+                .map(|(_, record)| &text[record.start..record.end])
+                .eq(parsed
+                    .records
+                    .iter()
+                    .map(|record| &edited[record.start..record.end])),
+        "registry retirement changed an unrelated record"
+    );
+    let used = used_class_order(&parsed)?;
+    remap_classes(&edited, &parsed, &used)
+}
+
 fn remap_classes(text: &[u8], main: &SiMain, order: &[usize]) -> Result<Vec<u8>> {
     if order == (0..main.classes.len()).collect::<Vec<_>>() {
         return Ok(text.to_vec());
@@ -936,6 +980,11 @@ mod tests {
         }
         let before = row(&[class(0)], &[0]);
         assert!(append_classes(&before, &["invalid"]).is_err());
+        // Retiring a known leaf is not authorization to discard an already
+        // unreferenced class elsewhere in the input.
+        let stale = row(&[class(0), class(1), class(2)], &[0, 1]);
+        let leaf = parse(&stale).unwrap().records[1].uuid.clone();
+        assert!(retire_leaf_classes(&stale, &BTreeSet::from([leaf])).is_err());
     }
 
     #[test]

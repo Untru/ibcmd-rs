@@ -175,6 +175,30 @@ fn assert_structure(sql: &mut String, table: &PhysicalTable, suffix: &str) {
     );
 }
 
+/// Lock and attest one typed companion without issuing DDL or modifying
+/// its records. Use the same structure verifier as rebuilt relations.
+pub(crate) fn read_only_relation_guard(table: &PhysicalTable) -> String {
+    let mut sql = String::new();
+    let name = &table.name;
+    assert_that(
+        &mut sql,
+        &format!(
+            "OBJECT_ID(N'dbo.{name}', N'U') IS NULL OR OBJECT_ID(N'dbo.{name}NG', N'U') IS NOT NULL"
+        ),
+        code::TABLE_STATE,
+        "retained companion is missing or has an unfinished generation",
+    );
+    // A separate batch scope avoids emitting result sets or declaring the
+    // same variable twice when several companions are witnessed.
+    writeln!(
+        sql,
+        "EXEC sp_executesql N'DECLARE @touch int; SELECT TOP (1) @touch = 1 FROM dbo.[{}] WITH(TABLOCKX,HOLDLOCK);';",
+        quote(&name.replace(']', "]]"))
+    ).unwrap();
+    assert_structure(&mut sql, table, "");
+    sql
+}
+
 /// T-SQL that assigns to `@ext_<which>` the fingerprint of everything the extensions keep (S1-I,
 /// `restructure::extensions::fingerprint` in T-SQL): the `SchemaStorage` rows but the main one, the
 /// `Params` rows `DBNames*-Ext-*`, count and checksum of `_ExtensionsInfo`, `_ExtensionsRestruct` and
@@ -303,6 +327,9 @@ impl Plan {
                     table.table.name
                 ),
             );
+        }
+        for relation in self.read_only_relations() {
+            sql.push_str(&read_only_relation_guard(relation));
         }
 
         writeln!(sql, "-- restructure: the new generation").unwrap();

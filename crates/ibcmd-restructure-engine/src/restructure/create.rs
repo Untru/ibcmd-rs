@@ -463,6 +463,7 @@ fn plan_created_with_filter_indexes(
             switches: Vec::new(),
             sections: Vec::new(),
             tables,
+            read_only_relations: Vec::new(),
             alter: Vec::new(),
             created: true,
         },

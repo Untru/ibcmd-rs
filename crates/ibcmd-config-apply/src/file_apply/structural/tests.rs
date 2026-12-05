@@ -1127,6 +1127,63 @@ fn retained_chart_process_task_own_fields_preserve_populated_tables() {
                 }
             })
             .collect::<Vec<_>>();
+        if profile == BootstrapProfile::Platform83 {
+            // The independent incremental creation allocator has not been
+            // measured together with a retained physical-family member edit.
+            stage(
+                &scratch,
+                rows_with_owner_attributes_and_action_period(
+                    &scratch,
+                    profile,
+                    12,
+                    "",
+                    true,
+                    targets,
+                    &[(owners[0].0, attributes[0].as_str())],
+                    true,
+                ),
+            );
+            let unchanged = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+            assert!(
+                file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err()
+            );
+            assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), unchanged);
+        }
+        // The task's inverse route-point allocation may refer to a real,
+        // unchanged companion. An altered actual definition must be rejected
+        // even if the untouched logical DBSchema still looks canonical.
+        let (point_name, point, point_rows) = tables
+            .iter()
+            .find(|(name, _, _)| name.to_ascii_lowercase().starts_with("_bprpoints"))
+            .unwrap();
+        let original_point = ibcmd_filedb::TableDefinition {
+            name: point_name.clone(),
+            fields: point.fields.clone(),
+            indexes: point.indexes.clone(),
+        };
+        let mut drifted_point = original_point.clone();
+        assert!(drifted_point.indexes.pop().is_some());
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &drifted_point,
+                rows: point_rows,
+            }])
+            .unwrap();
+        stage(
+            &scratch,
+            make_rows(&[(owners[4].0, attributes[4].as_str())]),
+        );
+        let unchanged = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), unchanged);
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &original_point,
+                rows: point_rows,
+            }])
+            .unwrap();
         // One retained owner per cycle: every physical family must work
         // independently, including preservation of the untouched four.
         let verify = |count: usize, retired: bool| {
