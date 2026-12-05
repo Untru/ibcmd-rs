@@ -357,12 +357,18 @@ impl MainActivationPlan {
         self
     }
 
-    /// Internal, validated assertions executed under the same serializable transaction and row
+    /// Append validated assertions executed under the same serializable transaction and row
     /// locks as publication, after the exact stage/markers and before even no-op consumption.
     /// This hook is for CAS assertions, not writes or user-supplied SQL.
     #[doc(hidden)]
     pub fn with_precondition_sql(mut self, sql: String) -> Self {
-        self.precondition_sql = Some(sql).filter(|sql| !sql.trim().is_empty());
+        if !sql.trim().is_empty() {
+            let preconditions = self.precondition_sql.get_or_insert_with(String::new);
+            if !preconditions.is_empty() && !preconditions.ends_with('\n') {
+                preconditions.push('\n');
+            }
+            preconditions.push_str(&sql);
+        }
         self
     }
 
@@ -2034,6 +2040,7 @@ mod tests {
         .unwrap()
         .with_consumed_stage_rows(vec![row("deleted", b"0".to_vec())])
         .with_precondition_sql("IF EXISTS (SELECT 1 FROM dbo.Params WITH (UPDLOCK, HOLDLOCK) WHERE FileName=N'stale-si') THROW 57305, 'pending service drifted', 1;".to_owned())
+        .with_precondition_sql("-- additional undo precondition".to_owned())
         .with_parity_sql("UPDATE dbo.Files SET BinaryData=0x01; -- must not run".to_owned())
         .with_platform_timestamps("DECLARE @now datetime2(6) = SYSDATETIME();".to_owned());
         assert!(plan.is_no_op());
@@ -2042,9 +2049,11 @@ mod tests {
         assert!(sql.contains("DELETE FROM dbo.ConfigSave;"));
         assert!(sql.contains("IF @@ROWCOUNT <> 6 THROW 57205"));
         let guard = sql.find("pending service drifted").unwrap();
+        let next_guard = sql.find("-- additional undo precondition").unwrap();
         assert!(sql.find("BEGIN TRANSACTION").unwrap() < guard);
         assert!(sql.find("THROW 57204").unwrap() < guard);
-        assert!(guard < sql.find("DELETE FROM dbo.ConfigSave;").unwrap());
+        assert!(guard < next_guard);
+        assert!(next_guard < sql.find("DELETE FROM dbo.ConfigSave;").unwrap());
         assert!(!sql.contains("must not run"));
         assert!(!sql.contains("DECLARE @now"));
         assert!(!sql.contains("INSERT dbo.Config"));

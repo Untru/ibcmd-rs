@@ -97,6 +97,10 @@ fn apply_source_change_inner(
         args.platform_profile.require_main_write_supported()?;
     }
     if args.extension.is_none() {
+        crate::mssql::require_main_activation_transport(
+            args.mode,
+            args.sqlcmd.is_some() || args.bcp_executable.is_some(),
+        )?;
         require_supported_main_source_cohort(args)?;
         preflight_tail_log(args)?;
         crate::mssql_main_activation::preflight_interrupt_sessions(
@@ -1824,6 +1828,54 @@ mod certificate_policy_tests;
 mod tests {
     use super::*;
     use crate::mssql_platform_profile::MssqlNativePlatformProfile;
+
+    #[test]
+    fn both_main_commands_refuse_external_sql_before_ras_or_staging() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        let binding = Uuid::nil().to_string();
+        for mode in ["online", "live", "worker"] {
+            for command in ["mssql-apply-source-change", "mssql-activate-staged-main"] {
+                let mut argv = vec![
+                    "ibcmd-rs",
+                    command,
+                    "--platform-profile=platform-8.3.27.2214",
+                    "--database=transport-control",
+                    "--sqlcmd=unavailable-sqlcmd.exe",
+                    "--rac=unavailable-rac.exe",
+                    "--cluster-id",
+                    &binding,
+                    "--infobase-id",
+                    &binding,
+                    "--mode",
+                    mode,
+                    "--dry-run",
+                    "--allow-non-lab",
+                ];
+                if command == "mssql-apply-source-change" {
+                    argv.extend([
+                        "--source-root=unavailable-source-root",
+                        "--path=CommonModules/Example/Ext/Module.bsl",
+                    ]);
+                }
+                let error = match Cli::try_parse_from(argv).unwrap().command {
+                    Commands::MssqlApplySourceChange(args) => apply_source_change(&args).err(),
+                    Commands::MssqlActivateStagedMain(args) => {
+                        crate::mssql::activate_staged_main(&args).err()
+                    }
+                    _ => unreachable!(),
+                }
+                .expect("external tools are refused");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("require the built-in SQL client"),
+                    "{error:#}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn measured_owner_routes_require_full_reference_export_and_keep_85_gate() {

@@ -1023,6 +1023,10 @@ fn require_staged_main_capability(
     args: &MssqlActivateStagedMainArgs,
     managed: Option<&crate::mssql_managed_worker::NativeManagedWorker>,
 ) -> Result<()> {
+    require_main_activation_transport(
+        args.mode,
+        args.sqlcmd.is_some() || args.bcp_executable.is_some(),
+    )?;
     if args.retain_for_undo {
         if args.managed_observe_thin_client {
             bail!("guarded ONLINE undo cannot observe a WORKER handoff");
@@ -1065,6 +1069,18 @@ fn require_staged_main_capability(
     } else {
         args.platform_profile.require_main_write_supported()
     }
+}
+
+pub(crate) fn require_main_activation_transport(
+    mode: MssqlMainActivationModeArg,
+    external_tools: bool,
+) -> Result<()> {
+    if mode != MssqlMainActivationModeArg::Exclusive && external_tools {
+        bail!(
+            "main ONLINE, LIVE and WORKER activation require the built-in SQL client; omit --sqlcmd and --bcp-executable"
+        );
+    }
+    Ok(())
 }
 
 /// [`activate_staged_main`] for a caller that has verified the platform

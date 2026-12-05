@@ -2184,8 +2184,7 @@ pub struct MssqlActivateStagedMainArgs {
     /// native database (sqlcmd -C).
     #[arg(long)]
     pub sqlcmd_trust_cert: bool,
-    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
-    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    /// External SQL Server runner for exclusive activation.
     #[arg(long)]
     pub sqlcmd: Option<PathBuf>,
     /// The bcp.exe of the --sqlcmd path (default: the one beside sqlcmd).
@@ -2386,8 +2385,7 @@ pub struct MssqlApplySourceChangeArgs {
     /// this build or its release) the XML format is this build's.
     #[arg(long)]
     pub platform_profile: MssqlNativePlatformProfile,
-    /// Run this sqlcmd.exe (and bcp.exe) instead of the built-in SQL Server
-    /// client, as ibcmd-rs 0.2 did; for scripts that still pass it.
+    /// External SQL Server runner for main exclusive or extension activation.
     #[arg(long)]
     pub sqlcmd: Option<PathBuf>,
     /// The bcp.exe of the --sqlcmd path (default: the one beside sqlcmd).
