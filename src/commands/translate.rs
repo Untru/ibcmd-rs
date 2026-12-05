@@ -455,6 +455,7 @@ fn run_workflow(args: &TranslateArgs, report: &mut TranslationReport) -> Result<
             platform: Some(platform),
             source_version: profile.xml,
             base_source: None,
+            extension_source: None,
             target_profile: String::new(),
             profile_dir: None,
             revision: CfRevision::Format16,

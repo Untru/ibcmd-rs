@@ -2543,6 +2543,29 @@ fn write_source_asset_inner(
             let dcs_target_profile =
                 ProfileId::parse(&format!("xml-{}", context.source_version.as_str()))
                     .expect("legacy source-version profiles are valid");
+            let extension = super::extension::active();
+            let adopted_header = extension.as_ref().and_then(|extension| {
+                file_name
+                    .strip_suffix(".0")
+                    .and_then(|uuid| extension.adopted(uuid))
+            });
+            let binding_source = adopted_header.and_then(|header| {
+                let base = extension.as_ref()?.base_indexes()?;
+                let uuid = header.extended_object.as_ref().unwrap_or(&header.uuid);
+                let path = base.form_sources.get(uuid)?;
+                let source_root = base.main_source_root.as_ref()?;
+                Some((path, source_root, &base.type_index))
+            });
+            let inherited_bindings = binding_source
+                .map(|(path, source_root, _)| {
+                    let bytes = std::fs::read(path).with_context(|| {
+                        format!("failed to read main form declarations {}", path.display())
+                    })?;
+                    let source =
+                        ibcmd_metadata_blob::MetadataSourceContext::new(source_root.clone());
+                    ibcmd_form_writer::inherited_form_binding_records(&bytes, &source)
+                })
+                .transpose()?;
             let form_context = FormParseContext::new(
                 context.type_index,
                 context.type_index_collisions,
@@ -2562,23 +2585,22 @@ fn write_source_asset_inner(
             .with_object_ref_index(context.form_object_ref_index)
             .with_dcs_profiles(adapter.provider_id().clone(), dcs_target_profile)
             .with_dcs_schema_namespace(context.forms_declare_dcs_schema_namespace)
-            .with_form_compatibility(context.form_compatibility);
+            .with_form_compatibility(context.form_compatibility)
+            .with_inherited_bindings(
+                inherited_bindings.as_ref(),
+                binding_source.map(|(_, _, types)| types),
+            );
             // What the writer spells for an adopted form beyond its body: the
             // call types of its handlers and its base form, itself written by
             // the same writer in the same dialect.
             // An extension's form of an adopted object (`<uuid>.0`) is
             // adopted whether or not it keeps a base form record.
-            let adopted = super::extension::active().is_some_and(|extension| {
-                file_name
-                    .strip_suffix(".0")
-                    .is_some_and(|uuid| extension.adopted(uuid).is_some())
-            });
             let adoption = super::form_extension::form_adoption(
                 original_body,
                 &form_context,
                 context.source_version,
                 context.object_refs,
-                adopted,
+                adopted_header.is_some(),
             )
             .with_context(|| {
                 format!(

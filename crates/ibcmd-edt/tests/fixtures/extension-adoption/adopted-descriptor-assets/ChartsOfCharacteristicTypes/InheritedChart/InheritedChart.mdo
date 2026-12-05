@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:ChartOfCharacteristicTypes xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"
+  xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension"
+  uuid="ee000000-0000-4000-8000-000000000101"
+  extendedConfigurationObject="bb000000-0000-4000-8000-000000000101">
+  <producedTypes>
+    <objectType typeId="dd000101-0000-4000-8000-000000000101" valueTypeId="dd000111-0000-4000-8000-000000000101"/>
+    <refType typeId="dd000102-0000-4000-8000-000000000101" valueTypeId="dd000112-0000-4000-8000-000000000101"/>
+    <selectionType typeId="dd000103-0000-4000-8000-000000000101" valueTypeId="dd000113-0000-4000-8000-000000000101"/>
+    <listType typeId="dd000104-0000-4000-8000-000000000101" valueTypeId="dd000114-0000-4000-8000-000000000101"/>
+    <managerType typeId="dd000105-0000-4000-8000-000000000101" valueTypeId="dd000115-0000-4000-8000-000000000101"/>
+    <containerType typeId="dd000106-0000-4000-8000-000000000101" valueTypeId="dd000116-0000-4000-8000-000000000101"/>
+  </producedTypes>
+  <name>InheritedChart</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:ChartOfCharacteristicTypesExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension/>
+  </extension>
+  <type/>
+</mdclass:ChartOfCharacteristicTypes>

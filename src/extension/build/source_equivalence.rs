@@ -135,6 +135,61 @@ impl<'a> Document<'a> {
         })
     }
 
+    fn event_sources(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.iter().filter(|node| {
+            node.is(MD, b"Source")
+                && self
+                    .parent(node)
+                    .filter(|parent| parent.is(MD, b"Properties"))
+                    .and_then(|properties| self.parent(properties))
+                    .is_some_and(|owner| {
+                        owner.parent == Some(0) && owner.is(MD, b"EventSubscription")
+                    })
+        })
+    }
+
+    fn is_permutable_member_type(&self, node: &Node) -> bool {
+        let Some((field, owner)) = self
+            .parent(node)
+            .filter(|parent| parent.is(MD, b"Properties"))
+            .and_then(|properties| self.parent(properties))
+            .and_then(|field| {
+                self.parent(field)
+                    .filter(|parent| parent.is(MD, b"ChildObjects"))
+                    .and_then(|children| self.parent(children))
+                    .map(|owner| (field, owner))
+            })
+        else {
+            return false;
+        };
+        owner.parent == Some(0)
+            && ((owner.is(MD, b"Catalog") && field.is(MD, b"Attribute"))
+                || (owner.is(MD, b"InformationRegister") && field.is(MD, b"Dimension")))
+    }
+
+    /// The separators are exact lexical whitespace. No qualifiers, members
+    /// with attributes, comments or mixed text may be hidden by reordering.
+    fn list_separators(&self, node: &Node) -> Option<Vec<&'a [u8]>> {
+        if node.children.len() < 2 || !node.attrs.is_empty() {
+            return None;
+        }
+        let mut separators = Vec::with_capacity(node.children.len() + 1);
+        let mut start = node.open_end;
+        for id in &node.children {
+            let child = &self.nodes[*id];
+            if !child.children.is_empty() {
+                return None;
+            }
+            separators.push(self.bytes.get(start..child.start)?);
+            start = child.end;
+        }
+        separators.push(self.bytes.get(start..node.close_start)?);
+        separators
+            .iter()
+            .all(|bytes| bytes.iter().all(u8::is_ascii_whitespace))
+            .then_some(separators)
+    }
+
     fn dimensions(&self) -> impl Iterator<Item = &Node> {
         self.nodes.iter().filter(|node| {
             if !node.is(MD, b"Properties") {
@@ -296,6 +351,57 @@ impl<'a> Document<'a> {
     }
 }
 
+/// A TypeDescription writes these symbolic members in UUID order. Its
+/// descriptor presentation can differ in order, but only the exact
+/// same members are interchangeable at these evidenced source sites.
+fn symbolic_type_permutation(
+    input: &Document<'_>,
+    left: &Node,
+    output: &Document<'_>,
+    right: &Node,
+    base: Option<&ResolvedIndexes>,
+    has_own_type: &impl Fn(&str) -> bool,
+) -> bool {
+    if left.name != right.name
+        || input.bytes.get(left.start..left.open_end)
+            != output.bytes.get(right.start..right.open_end)
+        || input.bytes.get(left.close_start..left.end)
+            != output.bytes.get(right.close_start..right.end)
+        || !input
+            .list_separators(left)
+            .zip(output.list_separators(right))
+            .is_some_and(|(left, right)| left == right)
+    {
+        return false;
+    }
+    let source_names = left
+        .children
+        .iter()
+        .map(|id| input.current_qname(&input.nodes[*id]).map(|(_, name)| name))
+        .collect::<Option<Vec<_>>>();
+    let output_names = right
+        .children
+        .iter()
+        .map(|id| {
+            let member = &output.nodes[*id];
+            output
+                .current_qname(member)
+                .map(|(_, name)| name)
+                .or_else(|| {
+                    let id = output.type_id(member)?;
+                    let name = base?.type_index.get(id)?.strip_prefix("cfg:")?;
+                    (!has_own_type(name)).then_some(name)
+                })
+        })
+        .collect::<Option<Vec<_>>>();
+    let (Some(mut source_names), Some(mut output_names)) = (source_names, output_names) else {
+        return false;
+    };
+    source_names.sort_unstable();
+    output_names.sort_unstable();
+    source_names == output_names
+}
+
 fn apply_replacements(bytes: &[u8], mut edits: Vec<(Range<usize>, &[u8])>) -> Option<Vec<u8>> {
     edits.sort_by_key(|(range, _)| range.start);
     let mut result = Vec::with_capacity(bytes.len());
@@ -332,8 +438,27 @@ fn compare(
         return Some(false);
     }
     let mut source_edits = Vec::new();
+    let source_events = input.event_sources().collect::<Vec<_>>();
+    let output_events = output.event_sources().collect::<Vec<_>>();
+    if source_events.len() != output_events.len() {
+        return Some(false);
+    }
+    for (left, right) in source_events.into_iter().zip(output_events) {
+        if source[left.span()] != exported[right.span()]
+            && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type)
+        {
+            source_edits.push((left.span(), &exported[right.span()]));
+        }
+    }
     for (left, right) in source_types.into_iter().zip(output_types) {
         if source[left.span()] == exported[right.span()] {
+            continue;
+        }
+        if input.is_permutable_member_type(left)
+            && output.is_permutable_member_type(right)
+            && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type)
+        {
+            source_edits.push((left.span(), &exported[right.span()]));
             continue;
         }
         if left.children.len() > 1 && left.children.len() == right.children.len() {
@@ -473,6 +598,55 @@ mod tests {
 
     fn doc(body: &str) -> Vec<u8> {
         format!("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<MetaDataObject xmlns=\"{}\" xmlns:v8=\"{}\" xmlns:cfg=\"{}\" version=\"2.20\">{body}</MetaDataObject>", std::str::from_utf8(MD).unwrap(), std::str::from_utf8(CORE).unwrap(), std::str::from_utf8(CURRENT).unwrap()).into_bytes()
+    }
+
+    #[test]
+    fn accepts_only_exact_symbolic_permutations_in_measured_metadata_fields() {
+        let a = "<v8:Type>cfg:CatalogObject.First</v8:Type>";
+        let b = "<v8:Type>cfg:CatalogObject.Second</v8:Type>";
+        let subscription = |first, second| {
+            doc(&format!(
+                "<EventSubscription><Properties><Source>{first}{second}</Source><Event>OnWrite</Event></Properties></EventSubscription>"
+            ))
+        };
+        let attribute = |first, second| {
+            doc(&format!(
+                "<Catalog><ChildObjects><Attribute><Properties><Type>{first}{second}</Type></Properties></Attribute></ChildObjects></Catalog>"
+            ))
+        };
+        for (source, exported) in [
+            (subscription(a, b), subscription(b, a)),
+            (attribute(a, b), attribute(b, a)),
+        ] {
+            assert!(native_normalization(&source, &exported, None));
+        }
+        assert!(!native_normalization(
+            &subscription(a, b),
+            &subscription(b, b),
+            None,
+        ));
+        let qualifier = "<v8:StringQualifiers/><v8:Type>cfg:CatalogObject.First</v8:Type>";
+        assert!(!native_normalization(
+            &attribute(a, b),
+            &attribute(b, qualifier),
+            None,
+        ));
+        let comment = "<!-- retained --><v8:Type>cfg:CatalogObject.First</v8:Type>";
+        assert!(!native_normalization(
+            &subscription(a, b),
+            &subscription(b, comment),
+            None,
+        ));
+        let unrelated = |first, second| {
+            doc(&format!(
+                "<Constant><Properties><Type>{first}{second}</Type></Properties></Constant>"
+            ))
+        };
+        assert!(!native_normalization(
+            &unrelated(a, b),
+            &unrelated(b, a),
+            None,
+        ));
     }
 
     const ALIAS: &str = "<Type><v8:Type xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d5p1:CatalogRef.Sample</v8:Type></Type>";

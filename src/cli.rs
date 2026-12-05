@@ -673,6 +673,10 @@ pub struct CfBootstrapArgs {
     /// extends. Gives names and TypeIds without adding base objects to CFE.
     #[arg(long, value_name = "DIR")]
     pub base_source: Option<PathBuf>,
+    /// Read-only XML export of the same extension. Supplies generated register
+    /// type UUIDs omitted by EDT; no reference objects or properties are copied.
+    #[arg(long, value_name = "DIR")]
+    pub extension_source: Option<PathBuf>,
     /// Exact target platform profile selecting native family layouts. When
     /// omitted, CFE uses the source dialect's platform; --platform selects
     /// the base-free CF target, otherwise CF defaults to 8.3.27.1989.
