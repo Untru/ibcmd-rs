@@ -148,6 +148,32 @@ def verify_raw(packed, edited):
             'plain_sha256': digest(plain), 'language_tuple_sha256': digest(LANGUAGE_WIRE)}
 
 
+def verify_owner_descriptor(packed):
+    # Independent authored descriptor: CommonResourceDescriptor + Header
+    # to_common_brace, and schema TEMPLATE_TYPES (SpreadsheetDocument=0).
+    # Both exact-profile pinned XML descriptors have empty synonym/comment.
+    plain = inflate_complete(packed, 64 * 1024)
+    try:
+        text = plain.decode('utf-8-sig')
+    except UnicodeDecodeError as error:
+        raise RuntimeError('raw owner descriptor is not UTF-8') from error
+    nil = '00000000-0000-0000-0000-000000000000'
+    header = f'{{3,{{1,0,{IDENTITY}}},"{NAME}",{{0}},"",0,0,{nil},0}}'
+    expected = f'{{1,{{4,{header},0}},0}}'
+    tokens = re.findall(r'"[^"]*"|[{},]|[^"{},]+', expected)
+    ws = r'[ \t\r\n]*'
+    grammar = ws + ws.join(re.escape(token) for token in tokens) + ws
+    require(re.fullmatch(grammar, text) is not None, 'raw CommonTemplate descriptor identity or shape differs')
+    return {'identity': IDENTITY, 'name': NAME, 'template_type': 'SpreadsheetDocument',
+            'compressed_bytes': len(packed), 'plain_bytes': len(plain),
+            'compressed_sha256': digest(packed), 'plain_sha256': digest(plain)}
+
+
+def expected_raw_names(filename):
+    require(filename in ('versions', IDENTITY + '.0'), 'unexpected selected raw request')
+    return {'versions'} if filename == 'versions' else {IDENTITY, IDENTITY + '.0'}
+
+
 def verify_raw_manifest(data, filename, read_payload):
     """Check the exact selected File reader's logical-row closure.
 
@@ -156,8 +182,7 @@ def verify_raw_manifest(data, filename, read_payload):
     BinaryConfigRow, with part_no 0 and the complete payload's length.
     No other metadata is in this compact fixture's selected closure.
     """
-    expected = {'versions'} if filename == 'versions' else {IDENTITY, IDENTITY + '.0'}
-    require(filename in ('versions', IDENTITY + '.0'), 'unexpected selected raw request')
+    expected = expected_raw_names(filename)
     require(isinstance(data, dict) and data.get('subprocess_journal') == [], 'unexpected subprocess in File row read')
     tables = data.get('tables')
     require(isinstance(tables, list) and len(tables) == 1 and isinstance(tables[0], dict) and tables[0].get('table') == 'Config',
@@ -268,6 +293,21 @@ def bind_direct(path, parent, directory=False, saved=None):
     require(identity[0].parent == parent[0] and (path.is_dir() if directory else path.is_file()), 'unowned or wrong-kind direct child')
     require(saved is None or saved == identity, 'saved child identity changed')
     return identity
+
+
+def bind_raw_artifacts(output, output_identity, filename, manifest_identity):
+    """Bind the actual root and Config directory, not only manifest claims."""
+    require(OWN.path_identity(output) == output_identity, 'raw output identity changed')
+    manifest, table = output / 'manifest.json', output / 'Config'
+    require(set(output.iterdir()) == {manifest, table}, 'unexpected actual raw output root artifacts')
+    bind_direct(manifest, output_identity, saved=manifest_identity)
+    table_identity = bind_direct(table, output_identity, directory=True)
+    paths = {table / f'{name}__part0.bin' for name in expected_raw_names(filename)}
+    require(set(table.iterdir()) == paths, 'actual selected Config file census differs')
+    files = {f'Config/{path.name}': bind_direct(path, table_identity) for path in paths}
+    bind_direct(table, output_identity, directory=True, saved=table_identity)
+    require(OWN.path_identity(output) == output_identity, 'raw output identity changed during census')
+    return table_identity, files
 
 
 def verify_registered(work, work_identity, dirs, files, pending):
@@ -466,7 +506,7 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         remember_dir(output)
         output_identity = dirs[output]
         data_path = output / 'manifest.json'
-        bind_direct(data_path, output_identity)
+        manifest_identity = bind_direct(data_path, output_identity)
         report = data_path.read_bytes()
         ledger = {'requested': filename, 'manifest_sha256': digest(report)}
         case.setdefault('raw_reports', {})[label] = ledger
@@ -484,14 +524,20 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
                                              'rows': [{key: row.get(key) for key in ('file_name', 'part_no', 'data_size', 'binary_bytes', 'binary_path')}
                                                       for row in table['rows'][:4] if isinstance(row, dict)]})
             save()
-        table_identity = bind_direct(output / 'Config', output_identity, directory=True)
+        table_identity, actual_files = bind_raw_artifacts(output, output_identity, filename, manifest_identity)
 
         def read(relative):
             path = output / relative
-            bind_direct(path, table_identity)
-            return path.read_bytes()
+            require(relative in actual_files, 'advertised raw file is not in actual artifact census')
+            bind_direct(path, table_identity, saved=actual_files[relative])
+            payload = path.read_bytes()
+            bind_direct(path, table_identity, saved=actual_files[relative])
+            return payload
 
         payloads = verify_raw_manifest(data, filename, read)
+        require(bind_raw_artifacts(output, output_identity, filename, manifest_identity) == (table_identity, actual_files),
+                'raw artifact identity drift during read')
+        require(data_path.read_bytes() == report, 'raw manifest changed during read')
         require(image(database) == unchanged, 'raw read modified target image')
         ledger['payload_sha256'] = {name: digest(packed) for name, packed in payloads.items()}
         save()
@@ -529,11 +575,7 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         # This selected closure also contains the exact owner descriptor.
         # Its independent source XML/version has already been checked; require
         # the complete physical stream too and retain both exact hashes.
-        descriptor = payloads[IDENTITY]
-        plain = inflate_complete(descriptor, 64 * 1024)
-        require(bool(plain.decode('utf-8-sig').strip()), 'empty raw descriptor')
-        result['descriptor'] = {'compressed_bytes': len(descriptor), 'plain_bytes': len(plain),
-                                'compressed_sha256': digest(descriptor), 'plain_sha256': digest(plain)}
+        result['descriptor'] = verify_owner_descriptor(payloads[IDENTITY])
         case['proofs'][label] = result
         save()
         return result

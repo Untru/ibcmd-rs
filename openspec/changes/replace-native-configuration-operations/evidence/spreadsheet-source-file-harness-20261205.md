@@ -89,8 +89,16 @@ proof requires both known identities, each exactly once with part number 0,
 the exact `Config/<name>__part0.bin` path, and positive complete matching
 lengths. `versions` has just one actual row in this fixture. Unknown,
 missing, duplicate or malformed rows are errors. The descriptor is also
-completely inflated and its packed/plain hashes must remain exact through
-the body edit and recovery; only the selected `.0` is decoded as MOXCEL.
+completely inflated and its entire authored CommonTemplate brace record
+must match `{1,{4,<header>,0},0}` (`CommonResourceDescriptor`,
+`Header::to_brace`, `TEMPLATE_TYPES`), with the exact declared UUID/name,
+SpreadsheetDocument type 0, empty synonym/comment and reserved fields.
+Its packed/plain hashes must remain exact through the body edit and
+recovery; only the selected `.0` is decoded as MOXCEL. The actual dump root
+must contain exactly `manifest.json` and `Config`, and `Config` must contain
+exactly the expected part-0 files. Every expected path must have the right
+type, no link/reparse point, and a bound identity before and after reading;
+an unreported file or directory also refuses the proof.
 The compact receipt retains selected report header facts and hashes before
 validation so a failing row's identity remains auditable after cleanup.
 
@@ -147,7 +155,7 @@ are recorded. No raw body, database, or generated XML tree enters Git.
 
 - RED: `python -B tools/test-own-spreadsheet-source-file.py` before the
   verifier existed (missing harness module).
-- GREEN: the same command, **16 tests passed**. Rejection checks cover
+- GREEN: the same command, **18 tests passed**. Rejection checks cover
   missing/wrong rows, duplicate index, changed text, language/format/group
   settings, unknown attributes/elements, malformed XML, unrelated source
   drift, missing/extra files, truncated/concatenated/trailing DEFLATE,
@@ -171,6 +179,11 @@ are recorded. No raw body, database, or generated XML tree enters Git.
   before the manifest verifier existed. GREEN: both expected rows and the
   singleton versions row are accepted; missing/extra/duplicate row, wrong
   identity/path/part/length and subprocess census are refused.
+- Follow-up RED: the two exact raw owner/artifact tests failed before the
+  new verifier functions. GREEN: complete authored descriptor, and mocked
+  actual root/Config census are accepted; incorrect UUID/name/type/header,
+  changed comment, trailing body/DEFLATE, missing/extra actual files and
+  linked root, manifest, table or data file are rejected.
 - Full generated source and independent expected-source verification for
   both profiles and both states completed in memory, without an infobase.
 - `git diff --check` passed. No claim of native parity or of a successful
