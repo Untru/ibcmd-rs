@@ -64,3 +64,20 @@ The correction run created no cache/temporary files or databases (Python
 `-B`); free F bytes before/after 264,191,553,536 / 264,237,076,480 and E
 339,316,457,472 / 339,316,457,472. These are local test receipts, not
 evidence of a candidate's live SQL acceptance.
+
+## Live MSSQL 8.3.27.2214 (2026-12-05)
+
+The original sealed build `b958f5af57670f8aa6c01e89a2a8640b858504c5`,
+SHA-256 `f954758062e016bdab7eaca3d09ec60f0450a5b68a42f0761041d1b3b9196943`,
+and runner `7f9835ee522094b0cd57b5b9992399ddb9a4e318f6499d0adc4bc01086c8ba3e`
+completed both measured Catalog and Document retained-section additions,
+with all three populated rows per section, complete composite identities,
+types, schema and metadata/source readback, no-op repeat and exact
+staged restore/reapplication. 181 subprocess steps; no native process.
+Immutable manifest `own-retained-section-sql-0439aa8958c04fb7b8807e813e724b60/manifest.json`
+SHA-256 `44797a99d5ed43ae5d4e03621750a8da8a4d2ed8f11f1d022db433fde17202d9`,
+case `d873da8f62cbbd4f8ac347ab27b6ab5ae988701e7a55c64016e8d9052c9afeb7`.
+The 64 MiB DB was dropped and its absence verified; 43 cycle cleanups
+removed 10,893,304 bytes, plus 3,106,351 bytes discarded snapshots and
+11,301 bytes final scratch. Only 100,167 bytes compact case logs remain,
+no directories. PostgreSQL, broader variants and 1529 are not inferred.

@@ -153,3 +153,15 @@ The 64 MiB database was dropped and independently verified absent;
 53 cycle cleanups removed 14,010,372 bytes, plus 3,937,106 bytes of
 discarded snapshots and 11,397 bytes final scratch. 131,463 bytes case
 evidence only, no remaining directories. No native tool invocation.
+
+The same exact register-only test then passed on MSSQL 8.5.1.1529 as well,
+with 219 actions and both directed transitions including recovery and the
+key-drift refusal. Manifest
+`own-retained-physical-sql-e61e80646f3f4bceb14ceed330a95d2c/manifest.json`,
+SHA-256 `c035f7f74b7627cdbf833314c10cacdb6e9346579de53beb49612401cdc5d5b0`,
+case `2068f1f4bc330bb3afc880527ba306317e92ae7d7351faff99f54f505b637e98`.
+64 MiB owned DB dropped and verified absent; 53 cleanups removed 14,550,464
+bytes, plus 3,937,106 discarded snapshot bytes and 11,383 final scratch
+bytes. 131,441 bytes case logs and zero directories remain. Both SQL Server
+runtime profiles now have this measured independent-register evidence;
+PostgreSQL and wider historical retirement/reuse remain separate.
