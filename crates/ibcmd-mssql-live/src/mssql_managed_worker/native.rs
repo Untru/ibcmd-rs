@@ -73,6 +73,8 @@ const STARTUP_IMAGES: [&str; 5] = [
     "rphost.exe",
     "dbda.exe",
 ];
+#[cfg(windows)]
+const THIN_OBSERVER_IMAGE: &str = "1cv8c.exe";
 
 fn require_measured_2342_image(name: &str, digest: &str) -> Result<()> {
     let expected = match name {
@@ -84,7 +86,7 @@ fn require_measured_2342_image(name: &str, digest: &str) -> Result<()> {
         "dbda.exe" => "5DF875593829B6F674CDB0B6042C537FA3588F78F7B6DAC695560ED025D9E267",
         "comcntr.dll" => "5CA7D51DABA0F250F27CA3623527DB3555FD23D86C5C50EA9AEF260255E487D9",
         #[cfg(windows)]
-        "1cv8c.exe" => "0261917E24B8C3C0E53CF075356E27D2192125F72E4275BFCDFB3D75DEC6CA21",
+        THIN_OBSERVER_IMAGE => "0261917E24B8C3C0E53CF075356E27D2192125F72E4275BFCDFB3D75DEC6CA21",
         _ => bail!("unrecognized managed 2342 executable"),
     };
     if expected != digest {
@@ -988,13 +990,13 @@ pub fn create_with_startup_budget(
         let connector = Tool::pin(options.platform_bin.join("comcntr.dll"))?;
         require_measured_2342_image("comcntr.dll", &connector.digest)?;
         let caller = Tool::pin(std::env::current_exe()?)?;
-        let thin_client_path = options.platform_bin.join("1cv8c.exe");
+        let thin_client_path = options.platform_bin.join(THIN_OBSERVER_IMAGE);
         let thin_client = thin_client_path
             .try_exists()?
             .then(|| Tool::pin(thin_client_path))
             .transpose()?;
         if let Some(client) = &thin_client {
-            require_measured_2342_image("1cv8c.exe", &client.digest)?;
+            require_measured_2342_image(THIN_OBSERVER_IMAGE, &client.digest)?;
         }
         let images = std::iter::once(rac.path.as_path())
             .chain(anchor_tools.iter().map(|tool| tool.path.as_path()))
