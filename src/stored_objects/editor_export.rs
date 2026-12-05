@@ -164,20 +164,20 @@ impl StoredConfiguration {
             }
         }
         for name in old_names.difference(&names) {
-            if let Some(prefixes) = source_prefixes(name) {
-                for prefix in prefixes {
-                    let descriptor = format!("{prefix}.xml");
-                    if source.join(&descriptor).is_file() {
-                        original.insert(
-                            descriptor.clone(),
-                            sha256_hex(&fs::read(source.join(descriptor))?),
-                        );
-                    }
-                    let directory = source.join(&prefix);
-                    if directory.is_dir() {
-                        for (name, file) in collect_editor_files(source, &directory)? {
-                            original.insert(name, sha256_hex(&fs::read(file)?));
-                        }
+            let prefixes =
+                source_prefixes(name).context("old object has no canonical source path")?;
+            for prefix in prefixes {
+                let descriptor = format!("{prefix}.xml");
+                if source.join(&descriptor).is_file() {
+                    original.insert(
+                        descriptor.clone(),
+                        sha256_hex(&fs::read(source.join(descriptor))?),
+                    );
+                }
+                let directory = source.join(&prefix);
+                if directory.is_dir() {
+                    for (name, file) in collect_editor_files(source, &directory)? {
+                        original.insert(name, sha256_hex(&fs::read(file)?));
                     }
                 }
             }
@@ -194,6 +194,17 @@ impl StoredConfiguration {
                 true,
             )?
         };
+        for object in &exported {
+            ensure!(
+                safe_relative_export_path(&object.object.path)
+                    && safe_relative_export_path(&object.object.folder)
+                    && object
+                        .files
+                        .keys()
+                        .all(|path| safe_relative_export_path(path)),
+                "export plan contains a non-canonical source path"
+            );
+        }
         for exported in exported {
             for name in local_files(source, &exported.object)?.keys() {
                 if !exported.files.contains_key(name) {
@@ -209,19 +220,19 @@ impl StoredConfiguration {
         }
         for name in old_names.difference(&names) {
             // Resolve old canonical paths without requiring a deleted DB object.
-            if let Some(prefixes) = source_prefixes(name) {
-                for prefix in prefixes {
-                    let descriptor = format!("{prefix}.xml");
-                    if source.join(&descriptor).is_file() {
-                        removed.insert(descriptor);
-                    }
-                    let p = source.join(&prefix);
-                    if p.is_file() {
-                        removed.insert(prefix);
-                    } else if p.is_dir() {
-                        for (relative, _) in collect_editor_files(source, &p)? {
-                            removed.insert(relative);
-                        }
+            let prefixes =
+                source_prefixes(name).context("old object has no canonical source path")?;
+            for prefix in prefixes {
+                let descriptor = format!("{prefix}.xml");
+                if source.join(&descriptor).is_file() {
+                    removed.insert(descriptor);
+                }
+                let p = source.join(&prefix);
+                if p.is_file() {
+                    removed.insert(prefix);
+                } else if p.is_dir() {
+                    for (relative, _) in collect_editor_files(source, &p)? {
+                        removed.insert(relative);
                     }
                 }
             }
