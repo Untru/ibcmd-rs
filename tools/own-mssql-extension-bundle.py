@@ -177,6 +177,11 @@ def read_transfer(path,sha,profile,commit,binary_sha):
     return result
 
 
+def require_same_transfer(original,reopened):
+    require(all(original[key]==reopened[key] for key in ('identity','parent','sha','proof','frozen')),
+            'transfer or frozen witness changed')
+
+
 def validate_bundle(path,parent,expected):
     require(OWN.path_identity(path.parent)==parent,'bundle output parent changed')
     identity=OWN.path_identity(path)
@@ -383,7 +388,7 @@ def main():
                 case.cleanup()
                 entry.update(success=case.receipt.get('success',False),cleanup=case.receipt['cleanup'],receipt_sha256=HELPER.sha(case.run/'manifest.json'))
                 cleanup_ok=OWN.cleanup_complete(case.receipt)
-            require(read_transfer(args.graph,args.graph_sha256,args.profile,args.commit,args.binary_sha256)['proof']==transfer['proof'],'transfer or frozen witness changed')
+            require_same_transfer(transfer,read_transfer(args.graph,args.graph_sha256,args.profile,args.commit,args.binary_sha256))
         except Exception as error: entry.update(success=False,cleanup_error=str(error))
         entry['free_after_case']=shutil.disk_usage(LAB).free
         manifest['complete']=bool(entry['success'] and cleanup_ok); SQL.save(root/'manifest.json',manifest)

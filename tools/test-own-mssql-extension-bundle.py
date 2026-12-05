@@ -33,6 +33,15 @@ def sample(profile):
 
 
 class TestProjection(unittest.TestCase):
+    def test_reopened_transfer_requires_same_file_and_parent_even_with_same_bytes(self):
+        original={'identity':('file',1),'parent':('directory',2),'sha':'a'*64,
+                  'proof':{'name':'same'},'frozen':{'descriptor':'same'}}
+        RUN.require_same_transfer(original,copy.deepcopy(original))
+        for key,value in (('identity',('file',3)),('parent',('directory',4)),
+                          ('sha','b'*64),('proof',{'name':'changed'}),('frozen',{'descriptor':'changed'})):
+            with self.subTest(key=key),self.assertRaises(RuntimeError):
+                RUN.require_same_transfer(original,dict(original,**{key:value}))
+
     def test_exact_post_update_projection(self):
         for profile in RUN.UPDATE.PROFILES:
             original,transfer=sample(profile)
