@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location('section_runner', Path(__file__).with_name('own-retained-section-field-sql.py'))
@@ -206,6 +206,39 @@ class SectionTests(unittest.TestCase):
             section.project_dbnames(ledger,owner.new_id,13)
         with self.assertRaises(RuntimeError):
             section.project_dbnames(ledger,owner.stable_id,15)
+
+    def test_pg_section_finalizes_current_replay_before_next_transition(self):
+        # No filesystem/SQL work: this is the inherited custody-call contract.
+        case=Mock()
+        case.backend='postgres'
+        case.run=section.LAB/'synthetic-section-flow-not-created'
+        recovery=case.run/'candidate-data/config-apply-recovery'
+        previous=recovery/'postgres-publication-'/'previous'
+        replay=recovery/'postgres-publication-'/'replay'
+        old_bound={'artifact':previous}
+        new_bound={'artifact':replay}
+        case.artifact_paths.return_value=(recovery,set())
+        case.checked_pg_artifact_paths.side_effect=[
+            (recovery,set()),(recovery,{previous}),(recovery,set()),
+            (recovery,{replay}),(recovery,{replay})]
+        case.bind_pg_artifact.side_effect=[old_bound,new_bound]
+        case.require_pg_artifact_census.side_effect=lambda root,expected,actual: self.assertEqual(expected,actual)
+        case.verify_transition.return_value=65
+        case.export_check.return_value=({'source':'id'},{'source':'version'})
+        case.capture.return_value={'public':'same'}
+        case.receipt={}
+        owner=section.OWNERS[0]
+        binding=section.Binding('_Reference10','_Reference10_VT12',12,13,14)
+        with patch.object(section,'add_field',return_value={'new':b'xml'}),patch.object(section.REF,'write_tree'):
+            section.Case.transition(case,{},({},{}),{},owner,binding)
+        case.recover.assert_called_once_with('catalog-section-add-restore',previous)
+        case.clean_pg_artifact.assert_called_once_with('catalog-section-add-recovered-artifact-cleanup',old_bound)
+        case.finalize_pg_generation.assert_called_once_with('catalog-section-add-finalize',new_bound,{'public':'same'})
+        self.assertEqual(case.bind_pg_artifact.call_count,2)
+        # Never bind a new artifact after reading/verifying replay postimage.
+        names=[(call[0],call.args[0] if call.args else None) for call in case.method_calls]
+        self.assertLess(names.index(('bind_pg_artifact','catalog-section-add-replay-artifact')),
+                        names.index(('capture','catalog-section-add-replayed')))
 
 
 if __name__ == '__main__':

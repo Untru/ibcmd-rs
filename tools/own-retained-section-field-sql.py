@@ -615,31 +615,60 @@ class Case(PHYS.Case):
         self.stage_change(label+'-stage-only',before,staged)
         self.clean_owned(label+'-source-cleanup',authored,source=True)
         backup=self.own_db.directory/(label+'.bak') if self.backend=='mssql' else None
-        root,prior=self.artifact_paths()
+        if self.backend=='postgres':
+            root,prior=self.checked_pg_artifact_paths()
+            self.require_pg_artifact_census(root,set(),prior)
+        else:
+            root,prior=self.artifact_paths()
         self.structural_apply(label+'-apply',staged,backup)
-        artifacts=set(root.iterdir())-prior if root.is_dir() else set()
-        if self.backend=='postgres': require(len(artifacts)==1,'missing exact resident recovery artifact')
+        if self.backend=='postgres':
+            _,artifacts=self.checked_pg_artifact_paths()
+            current_pg=self.bind_pg_artifact(label+'-initial-artifact',artifacts)
+        else:
+            artifacts=set(root.iterdir())-prior if root.is_dir() else set()
         applied=self.capture(label+'-applied')
         number=self.verify_transition(label+'-verified',before,staged,applied,source,owner,binding,pk)
         after_ids=self.export_check(label,target,ids,owner,applied)
         self.apply(label+'-repeat',applied)
         self.exact(label+'-repeat-exact',applied,self.capture(label+'-repeated'))
-        if backup: self.restore_backup(backup,prefix=label+'-restore')
-        else: self.recover(label+'-restore',next(iter(artifacts)))
+        if backup:
+            self.restore_backup(backup,prefix=label+'-restore')
+        else:
+            self.verify_pg_artifact(current_pg)
+            self.require_pg_namespace(label+'-restore-present',current_pg,True)
+            self.recover(label+'-restore',current_pg['artifact'])
         self.exact(label+'-recovered-stage',staged,self.capture(label+'-recovered'))
+        if self.backend=='postgres':
+            self.require_pg_namespace(label+'-recovered-namespace',current_pg,False)
+            self.clean_pg_artifact(label+'-recovered-artifact-cleanup',current_pg)
+            artifacts.remove(current_pg['artifact'])
         replay_backup=self.own_db.directory/(label+'-replay.bak') if backup else None
-        root,earlier=self.artifact_paths()
+        if self.backend=='postgres':
+            root,earlier=self.checked_pg_artifact_paths()
+            self.require_pg_artifact_census(root,set(),earlier)
+        else:
+            root,earlier=self.artifact_paths()
         self.structural_apply(label+'-replay',staged,replay_backup)
+        if self.backend=='postgres':
+            _,replay_artifacts=self.checked_pg_artifact_paths()
+            current_pg=self.bind_pg_artifact(label+'-replay-artifact',replay_artifacts)
+            artifacts|=replay_artifacts
         replay=self.capture(label+'-replayed')
         require(self.verify_transition(label+'-replay-verified',before,staged,replay,source,owner,binding,pk)==number,'recovery replay allocation differs')
         replay_ids=self.export_check(label+'-replay',target,ids,owner,replay)
         require(replay_ids[0]==after_ids[0],'recovery replay changed source identities')
-        artifacts|=set(root.iterdir())-earlier if root.is_dir() else set()
-        if backup:
+        if self.backend=='postgres':
+            expected={current_pg['artifact']}
+            self.require_pg_artifact_census(root,expected,artifacts)
+            _,observed=self.checked_pg_artifact_paths()
+            self.require_pg_artifact_census(root,expected,observed)
+            self.finalize_pg_generation(label+'-finalize',current_pg,replay)
+        else:
+            artifacts|=set(root.iterdir())-earlier if root.is_dir() else set()
             self.clean_owned(label+'-backup-cleanup',backup)
             self.clean_owned(label+'-replay-backup-cleanup',replay_backup)
-        for index,artifact in enumerate(sorted(artifacts)):
-            self.clean_owned(label+f'-artifact-{index}-cleanup',artifact)
+            for index,artifact in enumerate(sorted(artifacts)):
+                self.clean_owned(label+f'-artifact-{index}-cleanup',artifact)
         self.receipt[label+'-recovery']={'exact_recovery_repeat_and_replay':True}
         self.record()
         return target,replay_ids,replay

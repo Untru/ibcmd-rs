@@ -81,3 +81,13 @@ The 64 MiB DB was dropped and its absence verified; 43 cycle cleanups
 removed 10,893,304 bytes, plus 3,106,351 bytes discarded snapshots and
 11,301 bytes final scratch. Only 100,167 bytes compact case logs remain,
 no directories. PostgreSQL, broader variants and 1529 are not inferred.
+
+The PostgreSQL route now shares the reviewed retained-generation lifecycle
+from the physical-owner harness: bind the exact original artifact before
+readback, recover it and verify namespace absence before removing it,
+bind the distinct replay artifact immediately after apply, then perform
+own `postgres-config-finalize` with exact public-state and namespace-absence
+proof before the following section. This keeps automatic successor-chain
+support distinct. Test-first mocked section transition failed on the
+previous unbound recovery path, then the complete offline suite passed
+13/13. No MSSQL algorithm changed; the live PostgreSQL run is pending.
