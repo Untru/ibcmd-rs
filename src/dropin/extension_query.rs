@@ -13,7 +13,7 @@ use crate::{
     infobase::{ConnectionRequest, PlatformNeed, resolve_connection},
     sql::{
         ScriptVariables, SqlExec, SqlOptions, SqlSession,
-        postgres::{PgClient, PgConnection, PgTarget, decode_bytea},
+        postgres::{PgClient, PgConnection, PgTarget, TransactionStatus, decode_bytea},
     },
 };
 
@@ -195,30 +195,103 @@ pub(super) fn mssql_layout(session: &mut dyn SqlSession) -> Result<()> {
 
 fn postgres(target: &PgTarget) -> Result<Vec<NativeRegistryEntry>> {
     PgClient::new(target.clone()).with_session(|connection| {
-        connection.query(
-            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
-            &mut |_| Ok(()),
-        )?;
         let result = (|| -> Result<Vec<NativeRegistryEntry>> {
-            connection.query("SET LOCAL search_path=pg_catalog,public", &mut |_| Ok(()))?;
-            connection.query("SET LOCAL row_security=off", &mut |_| Ok(()))?;
-            connection.query(
+            ensure!(
+                connection.transaction_status() == Some(TransactionStatus::Idle),
+                "PostgreSQL registry session is not initially idle"
+            );
+            pg_transaction_command(
+                connection,
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+                "BEGIN",
+                TransactionStatus::InTransaction,
+            )?;
+            pg_snapshot_query(
+                connection,
+                "SET LOCAL search_path=pg_catalog,public",
+                &mut |_| Ok(()),
+            )?;
+            pg_snapshot_query(connection, "SET LOCAL row_security=off", &mut |_| Ok(()))?;
+            pg_snapshot_query(
+                connection,
                 "LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE",
                 &mut |_| Ok(()),
             )?;
-            postgres_inventory(connection)
+            let rows = postgres_inventory(connection)?;
+            require_pg_snapshot(connection)?;
+            pg_transaction_command(connection, "COMMIT", "COMMIT", TransactionStatus::Idle)?;
+            Ok(rows)
         })();
-        match result {
-            Ok(rows) => {
-                connection.query("COMMIT", &mut |_| Ok(()))?;
-                Ok(rows)
-            }
-            Err(error) => {
-                let _ = connection.query("ROLLBACK", &mut |_| Ok(()));
-                Err(error)
+        result.map_err(|error| abort_pg_snapshot(connection, error))
+    })
+}
+
+fn abort_pg_snapshot(connection: &mut PgConnection, error: anyhow::Error) -> anyhow::Error {
+    match connection.transaction_status() {
+        Some(TransactionStatus::Idle) => error,
+        Some(TransactionStatus::InTransaction | TransactionStatus::FailedTransaction) => {
+            match pg_transaction_command(
+                connection,
+                "ROLLBACK",
+                "ROLLBACK",
+                TransactionStatus::Idle,
+            ) {
+                Ok(()) => error,
+                Err(rollback) => {
+                    connection.disconnect();
+                    error.context(format!(
+                        "PostgreSQL registry snapshot rollback could not be confirmed; session closed: {rollback:#}"
+                    ))
+                }
             }
         }
-    })
+        None => {
+            // An undrained or failed connection has no proved transaction
+            // state. Do not send another query on it.
+            connection.disconnect();
+            error.context("PostgreSQL registry snapshot transaction state could not be confirmed; session closed")
+        }
+    }
+}
+
+/// The completion tag and the final ReadyForQuery state are independent
+/// witnesses. In particular COMMIT can return ROLLBACK when the transaction
+/// was aborted, even without an ErrorResponse. Never publish that inventory.
+fn pg_transaction_command(
+    connection: &mut PgConnection,
+    sql: &str,
+    expected_tag: &str,
+    expected_status: TransactionStatus,
+) -> Result<()> {
+    let tags = connection.query_with_tags(sql, &mut |_| {
+        bail!("unexpected PostgreSQL registry transaction command row")
+    })?;
+    ensure!(
+        tags == [expected_tag] && connection.transaction_status() == Some(expected_status),
+        "PostgreSQL did not confirm registry snapshot {expected_tag}"
+    );
+    Ok(())
+}
+
+fn require_pg_snapshot(connection: &PgConnection) -> Result<()> {
+    ensure!(
+        connection.transaction_status() == Some(TransactionStatus::InTransaction),
+        "PostgreSQL lost its extension registry snapshot"
+    );
+    Ok(())
+}
+
+/// Every statement of the held reader must still belong to its transaction.
+/// The shared catalog and inventory helpers already require their caller to
+/// own this transaction (including the named export and update protections).
+fn pg_snapshot_query(
+    connection: &mut PgConnection,
+    sql: &str,
+    each: &mut dyn FnMut(Vec<Option<Vec<u8>>>) -> Result<()>,
+) -> Result<()> {
+    require_pg_snapshot(connection)?;
+    connection.query(sql, each)?;
+    require_pg_snapshot(connection)
 }
 
 /// Read registry under the caller's already-held ordinary-table snapshot.
@@ -227,7 +300,8 @@ pub(super) fn postgres_inventory(
 ) -> Result<Vec<NativeRegistryEntry>> {
     postgres_layout(connection)?;
     let mut next = None;
-    connection.query(
+    pg_snapshot_query(
+        connection,
         "SELECT count(*) FROM ONLY public._extensionsinfongs",
         &mut |row| {
             ensure!(
@@ -243,21 +317,58 @@ pub(super) fn postgres_inventory(
         "prepared next-generation extension registry is not supported"
     );
     let mut census = None;
-    connection.query("SELECT count(*),coalesce(max(octet_length(_extname::text)),0),coalesce(max(octet_length(_extensionzippedinfo)),0),coalesce(max(octet_length(_masternode::text)),0) FROM ONLY public._extensionsinfo", &mut |row| {
-                ensure!(census.is_none() && row.len()==4, "invalid extension registry census");
-                census=Some((pg_number(&row,0)?,pg_number(&row,1)?,pg_number(&row,2)?,pg_number(&row,3)?));Ok(())
-            })?;
+    pg_snapshot_query(
+        connection,
+        "SELECT count(*),coalesce(max(octet_length(_extname::text)),0),coalesce(max(octet_length(_extensionzippedinfo)),0),coalesce(max(octet_length(_masternode::text)),0) FROM ONLY public._extensionsinfo",
+        &mut |row| {
+            ensure!(
+                census.is_none() && row.len() == 4,
+                "invalid extension registry census"
+            );
+            census = Some((
+                pg_number(&row, 0)?,
+                pg_number(&row, 1)?,
+                pg_number(&row, 2)?,
+                pg_number(&row, 3)?,
+            ));
+            Ok(())
+        },
+    )?;
     let (count, a, b, c) = census.context("missing extension registry census")?;
     let (count, mut entries) = reserve_entries(count, a, b, c, false)?;
-    connection.query("SELECT encode(_idrref,'hex'),_extname::text,_extensionorder::bigint,_extensionusepurpose::bigint,_extensionscope::bigint,_usedindistributedinfobase,encode(_extensionzippedinfo,'hex'),_masternode::text FROM ONLY public._extensionsinfo", &mut |row| {
-                crate::cancel::check()?;
-                ensure!(row.len()==8 && entries.len()<count, "extension registry census differs");
-                ensure!(pg_text(&row,7)?==L::EMPTY_FILE_MASTER_NODE, "unclassified extension master-node state");
-                let id: [u8;16] = pg_binary(&row,0)?.try_into().map_err(|_| anyhow::anyhow!("invalid extension registry identity width"))?;
-                let distributed=match pg_text(&row,5)? {"t"=>true,"f"=>false,_=>bail!("invalid extension distributed-use flag")};
-                entries.push(NativeRegistryEntry::from_fields(id,pg_text(&row,1)?.to_owned(),pg_number(&row,2)?,pg_number(&row,3)?,pg_number(&row,4)?,distributed,&pg_binary(&row,6)?)?);
-                Ok(())
-            })?;
+    pg_snapshot_query(
+        connection,
+        "SELECT encode(_idrref,'hex'),_extname::text,_extensionorder::bigint,_extensionusepurpose::bigint,_extensionscope::bigint,_usedindistributedinfobase,encode(_extensionzippedinfo,'hex'),_masternode::text FROM ONLY public._extensionsinfo",
+        &mut |row| {
+            crate::cancel::check()?;
+            ensure!(
+                row.len() == 8 && entries.len() < count,
+                "extension registry census differs"
+            );
+            ensure!(
+                pg_text(&row, 7)? == L::EMPTY_FILE_MASTER_NODE,
+                "unclassified extension master-node state"
+            );
+            let id: [u8; 16] = pg_binary(&row, 0)?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("invalid extension registry identity width"))?;
+            let distributed = match pg_text(&row, 5)? {
+                "t" => true,
+                "f" => false,
+                _ => bail!("invalid extension distributed-use flag"),
+            };
+            entries.push(NativeRegistryEntry::from_fields(
+                id,
+                pg_text(&row, 1)?.to_owned(),
+                pg_number(&row, 2)?,
+                pg_number(&row, 3)?,
+                pg_number(&row, 4)?,
+                distributed,
+                &pg_binary(&row, 6)?,
+            )?);
+            Ok(())
+        },
+    )?;
     ensure!(entries.len() == count, "extension registry census differs");
     crate::cancel::check()?;
     Ok(entries)
@@ -265,23 +376,52 @@ pub(super) fn postgres_inventory(
 
 pub(super) fn postgres_layout(connection: &mut PgConnection) -> Result<()> {
     let mut admitted = None;
-    connection.query("SELECT count(*)=2 AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass) OR inhrelid IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass)) FROM pg_catalog.pg_class WHERE oid IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass) AND relkind='r' AND NOT relrowsecurity AND NOT relforcerowsecurity", &mut |row| {
-        ensure!(row.len()==1 && admitted.is_none(), "invalid extension registry admission result");
-        admitted=Some(pg_text(&row,0)?=="t");Ok(())
-    })?;
+    pg_snapshot_query(
+        connection,
+        "SELECT count(*)=2 AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass) OR inhrelid IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass)) FROM pg_catalog.pg_class WHERE oid IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass) AND relkind='r' AND NOT relrowsecurity AND NOT relforcerowsecurity",
+        &mut |row| {
+            ensure!(
+                row.len() == 1 && admitted.is_none(),
+                "invalid extension registry admission result"
+            );
+            admitted = Some(pg_text(&row, 0)? == "t");
+            Ok(())
+        },
+    )?;
     ensure!(
         admitted == Some(true),
         "extension inventory requires ordinary, unfiltered registry tables"
     );
     let mut seen = BTreeSet::new();
-    connection.query("SELECT c.relname::text,a.attnum,a.attname::text,n.nspname::text,t.typname::text,a.atttypmod,CASE WHEN a.attnotnull AND NOT a.attisdropped AND a.attgenerated='' AND a.attidentity='' THEN 1 ELSE 0 END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace WHERE c.oid IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass) AND a.attnum>0", &mut |row| {
-        ensure!(row.len()==7, "invalid extension registry catalog result");
-        let table=pg_text(&row,0)?;let ordinal=usize::try_from(pg_number(&row,1)?)?;
-        let expected=ordinal.checked_sub(1).and_then(|ordinal| S::POSTGRES_REGISTRY_COLUMNS.get(ordinal));
-        ensure!(matches!(table,"_extensionsinfo"|"_extensionsinfongs") && seen.insert((table.to_owned(),ordinal)),"unclassified extension registry catalog");
-        ensure!(expected==Some(&(pg_text(&row,2)?,pg_text(&row,3)?,pg_text(&row,4)?,pg_number(&row,5)?)) && pg_number(&row,6)?==1,"unclassified PostgreSQL extension registry column {table}/{ordinal}");
-        Ok(())
-    })?;
+    pg_snapshot_query(
+        connection,
+        "SELECT c.relname::text,a.attnum,a.attname::text,n.nspname::text,t.typname::text,a.atttypmod,CASE WHEN a.attnotnull AND NOT a.attisdropped AND a.attgenerated='' AND a.attidentity='' THEN 1 ELSE 0 END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace WHERE c.oid IN ('public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass) AND a.attnum>0",
+        &mut |row| {
+            ensure!(row.len() == 7, "invalid extension registry catalog result");
+            let table = pg_text(&row, 0)?;
+            let ordinal = usize::try_from(pg_number(&row, 1)?)?;
+            let expected = ordinal
+                .checked_sub(1)
+                .and_then(|ordinal| S::POSTGRES_REGISTRY_COLUMNS.get(ordinal));
+            ensure!(
+                matches!(table, "_extensionsinfo" | "_extensionsinfongs")
+                    && seen.insert((table.to_owned(), ordinal)),
+                "unclassified extension registry catalog"
+            );
+            ensure!(
+                expected
+                    == Some(&(
+                        pg_text(&row, 2)?,
+                        pg_text(&row, 3)?,
+                        pg_text(&row, 4)?,
+                        pg_number(&row, 5)?
+                    ))
+                    && pg_number(&row, 6)? == 1,
+                "unclassified PostgreSQL extension registry column {table}/{ordinal}"
+            );
+            Ok(())
+        },
+    )?;
     ensure!(
         seen.len() == 2 * S::POSTGRES_REGISTRY_COLUMNS.len(),
         "incomplete extension registry catalog"
