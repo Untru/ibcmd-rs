@@ -4547,6 +4547,16 @@ fn is_stage_metadata_xml(path: &str) -> bool {
         || is_nested_subsystem_xml(path)
         || is_template_metadata_xml(path)
         || is_form_metadata_xml(path)
+        || is_recalculation_metadata_xml(path)
+}
+
+fn is_recalculation_metadata_xml(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    let parts: Vec<_> = path.split('/').collect();
+    matches!(parts.as_slice(), [registers, _, recalculations, file]
+        if registers.eq_ignore_ascii_case("CalculationRegisters")
+            && recalculations.eq_ignore_ascii_case("Recalculations")
+            && Path::new(file).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("xml")))
 }
 
 /// The folder of subsystems, at the root and inside a subsystem.
@@ -5358,11 +5368,7 @@ fn prepare_measured_selected_module_rows_with_source(
                 .route_by_relative_path(&properties.kind, &asset)
                 .ok_or_else(|| anyhow!("selected module has no exact owner storage route"))?;
             anyhow::ensure!(
-                matches!(
-                    route.role(),
-                    crate::compiler::families::assets::SourceAssetRole::ObjectModule
-                        | crate::compiler::families::assets::SourceAssetRole::ManagerModule
-                ),
+                route.codec() == crate::compiler::families::assets::SourceAssetCodec::Module,
                 "selected metadata body is not an independently measured module"
             );
             let path = root.join(file.split('/').collect::<PathBuf>());
@@ -12098,6 +12104,15 @@ mod tests {
             "Catalogs/Products/Forms/ItemForm/Ext/Form.xml"
         ));
         assert!(is_stage_metadata_xml("Configuration.xml"));
+        assert!(is_stage_metadata_xml(
+            "CalculationRegisters/Payroll/Recalculations/Result.xml"
+        ));
+        assert!(!is_stage_metadata_xml(
+            "CalculationRegisters/Payroll/Recalculations/Result/Ext/Help.xml"
+        ));
+        assert!(!is_stage_metadata_xml(
+            "AccountingRegisters/Payroll/Recalculations/Result.xml"
+        ));
         assert_eq!(modules, vec!["CommonModules/Foo.xml"]);
     }
 

@@ -9,6 +9,13 @@ pub const COMMON_TEMPLATE_KIND: &str = "CommonTemplate";
 pub const TEMPLATE_KIND: &str = "Template";
 pub const FORM_KIND: &str = "Form";
 pub const COMMON_COMMAND_KIND: &str = "CommonCommand";
+pub const COMMAND_KIND: &str = "Command";
+pub const CATALOG_KIND: &str = "Catalog";
+pub const RECALCULATION_KIND: &str = "Recalculation";
+pub const HTTP_SERVICE_KIND: &str = "HTTPService";
+pub const WEB_SERVICE_KIND: &str = "WebService";
+pub const ACCOUNTING_REGISTER_KIND: &str = "AccountingRegister";
+pub const CALCULATION_REGISTER_KIND: &str = "CalculationRegister";
 pub const CONSTANT_KIND: &str = "Constant";
 pub const TEMPLATE_BODY_SUFFIX: &str = "0";
 

@@ -1107,8 +1107,8 @@ pub(crate) fn is_template_source_path(path: &str) -> bool {
     measured_template_dir(&path.split('/').collect::<Vec<_>>()).is_some()
 }
 
-/// Source paths whose owner/body layouts have native lifetime evidence on
-/// 8.3.27.2214. This is an early route check, not ownership or codec admission.
+/// Source paths whose owner/body layouts have native publication evidence.
+/// This is an early route check, not ownership or codec admission.
 pub(crate) fn measured_main_source_path(path: &str) -> bool {
     let parts = path.split('/').collect::<Vec<_>>();
     if measured_template_dir(&parts).is_some() {
@@ -1120,11 +1120,17 @@ pub(crate) fn measured_main_source_path(path: &str) -> bool {
     let Some((owner, file)) = generic_module_owner(&parts) else {
         return false;
     };
+    if matches!(owner, ["CalculationRegisters", _, "Recalculations", _]) {
+        return file == "RecordSetModule.bsl";
+    }
     let [collection, _] = owner else {
         return false;
     };
     match file {
-        "Module.bsl" => *collection == "CommonModules",
+        "Module.bsl" => matches!(
+            *collection,
+            "CommonModules" | "HTTPServices" | "WebServices"
+        ),
         "ValueManagerModule.bsl" => *collection == "Constants",
         "RecordSetModule.bsl" => matches!(
             *collection,
@@ -1165,6 +1171,8 @@ pub(crate) fn measured_main_source_path(path: &str) -> bool {
                 | "DocumentJournals"
                 | "InformationRegisters"
                 | "AccumulationRegisters"
+                | "AccountingRegisters"
+                | "CalculationRegisters"
         ),
         _ => false,
     }
@@ -1267,6 +1275,9 @@ fn module_owner_is_supported(owner: &[&str], file_name: &str) -> bool {
                 | "ManagedApplicationModule.bsl"
                 | "SessionModule.bsl"
         );
+    }
+    if matches!(owner, ["CalculationRegisters", _, "Recalculations", _]) {
+        return file_name == "RecordSetModule.bsl";
     }
     let (collection, is_top_level_owner, is_owned_command) = match owner {
         [collection, _name] => (Some(*collection), true, false),
@@ -2091,6 +2102,11 @@ mod tests {
             "Constants/Owner/Ext/ValueManagerModule.bsl",
             "InformationRegisters/Owner/Ext/RecordSetModule.bsl",
             "AccountingRegisters/Owner/Ext/RecordSetModule.bsl",
+            "AccountingRegisters/Owner/Ext/ManagerModule.bsl",
+            "CalculationRegisters/Owner/Ext/ManagerModule.bsl",
+            "CalculationRegisters/Owner/Recalculations/Result/Ext/RecordSetModule.bsl",
+            "HTTPServices/Owner/Ext/Module.bsl",
+            "WebServices/Owner/Ext/Module.bsl",
             "CommonCommands/Run/Ext/CommandModule.bsl",
             "Catalogs/Owner/Forms/Card/Ext/Form.xml",
         ] {
@@ -2099,8 +2115,8 @@ mod tests {
         for selected in [
             "Constants/Owner/Ext/ObjectModule.bsl",
             "FilterCriteria/Owner/Ext/ManagerModule.bsl",
-            "AccountingRegisters/Owner/Ext/ManagerModule.bsl",
             "Sequences/Owner/Ext/RecordSetModule.bsl",
+            "CalculationRegisters/Owner/Recalculations/Result/Ext/ManagerModule.bsl",
             "FilterCriteria/Owner/Forms/Card/Ext/Form.xml",
             "CommonModules/X/Extra/Ext/Module.bsl",
         ] {

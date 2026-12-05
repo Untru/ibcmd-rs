@@ -126,7 +126,14 @@ pub(crate) fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'stat
         "DocumentJournal" => JOURNAL_FORMS,
         _ => return None,
     };
-    Some(vec![(form, "Form"), (TEMPLATES, "Template")])
+    let mut classes = vec![(form, "Form"), (TEMPLATES, "Template")];
+    if kind == ibcmd_schema::metadata_kind::CALCULATION_REGISTER_KIND {
+        classes.push((
+            CALC_RECALCULATIONS,
+            ibcmd_schema::metadata_kind::RECALCULATION_KIND,
+        ));
+    }
+    Some(classes)
 }
 
 // ---------------------------------------------------------------------------

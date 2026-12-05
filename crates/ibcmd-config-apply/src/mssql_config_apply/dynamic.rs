@@ -782,6 +782,7 @@ fn object_kinds(
                     kind_name::COMMON_TEMPLATE_KIND
                         | kind_name::TEMPLATE_KIND
                         | kind_name::FORM_KIND
+                        | kind_name::RECALCULATION_KIND
                 )
             )
         })
@@ -2078,6 +2079,15 @@ mod tests {
         ) -> Result<()> {
             use crate::sql::{SqlRow, SqlValue};
             let blob = query.starts_with("SELECT TOP (2) BinaryData");
+            let blob_name = blob.then(|| {
+                query
+                    .split_once("FileName = N'")
+                    .unwrap()
+                    .1
+                    .split_once('\'')
+                    .unwrap()
+                    .0
+            });
             let table = if query.contains("dbo.Params") {
                 "Params"
             } else {
@@ -2089,11 +2099,18 @@ mod tests {
             } else if query.contains("LIKE N'%!_dynupdate!_%'") {
                 self.pending.lock().unwrap().clone()
             } else {
-                let mut ordinary = self.rows.lock().unwrap().clone();
-                if blob {
-                    ordinary.extend(self.pending.lock().unwrap().clone());
+                let ordinary = self.rows.lock().unwrap();
+                if let Some(name) = blob_name {
+                    let pending = self.pending.lock().unwrap();
+                    ordinary
+                        .iter()
+                        .chain(pending.iter())
+                        .filter(|(row, _)| row.name == name)
+                        .cloned()
+                        .collect()
+                } else {
+                    ordinary.clone()
                 }
-                ordinary
             };
             candidates.sort_by(|(a, _), (b, _)| (&a.name, a.part).cmp(&(&b.name, b.part)));
             for (row, bytes) in candidates {
@@ -3487,12 +3504,12 @@ mod tests {
         ];
         assert!(judged(&catalog, true).is_empty());
         let mut unsupported = kinds();
-        unsupported.kinds.insert(CATALOG.to_owned(), "HTTPService");
+        unsupported.kinds.insert(CATALOG.to_owned(), "Bot");
         let reasons = judge_rows(&catalog, &all_active(), &unsupported, &mut |_| Ok(true)).unwrap();
         // one reason for the object, though its descriptor and its body are staged
         assert_eq!(reasons.len(), 1, "{reasons:?}");
         assert!(
-            reasons[0].starts_with(&format!("{CATALOG}: the object is a HTTPService")),
+            reasons[0].starts_with(&format!("{CATALOG}: the object is a Bot")),
             "{reasons:?}"
         );
         // a new object: no row in Config

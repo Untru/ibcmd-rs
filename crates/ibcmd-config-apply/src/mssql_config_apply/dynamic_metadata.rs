@@ -37,6 +37,8 @@ const MODULE_KINDS: &[&str] = &[
     "DocumentJournal",
     "InformationRegister",
     "AccumulationRegister",
+    kind_name::ACCOUNTING_REGISTER_KIND,
+    kind_name::CALCULATION_REGISTER_KIND,
 ];
 
 const RECORD_SET_MODULE_KINDS: &[&str] = &[
@@ -45,6 +47,8 @@ const RECORD_SET_MODULE_KINDS: &[&str] = &[
     "AccountingRegister",
     "CalculationRegister",
 ];
+
+const SERVICE_MODULE_KINDS: &[&str] = &[kind_name::HTTP_SERVICE_KIND, kind_name::WEB_SERVICE_KIND];
 
 const FORM_PARENTS: &[&str] = &[
     "Catalog",
@@ -120,7 +124,14 @@ impl Owners {
         let expected: HashMap<_, _> = classes.into_iter().collect();
         let mut groups = std::collections::HashSet::new();
         let mut children = Vec::new();
-        collect_children(row, &expected, &all_classes, &mut groups, &mut children)?;
+        collect_children(
+            row,
+            kind,
+            &expected,
+            &all_classes,
+            &mut groups,
+            &mut children,
+        )?;
         ensure!(
             groups.len() == expected.len(),
             "missing owned-body collection"
@@ -153,7 +164,7 @@ impl Owners {
                     parent: parent.to_owned(),
                     kind: child_kind,
                     template: None,
-                    validated: false,
+                    validated: child_kind == kind_name::COMMAND_KIND,
                 },
             );
             self.kinds.insert(uuid, child_kind);
@@ -166,6 +177,25 @@ impl Owners {
             own_header(row).is_some_and(|(id, _)| id == uuid),
             "owned descriptor identity mismatch"
         );
+        if let Some(owned) = self.owned.get_mut(uuid)
+            && owned.kind == kind_name::RECALCULATION_KIND
+        {
+            ensure!(
+                self.kinds.get(&owned.parent).copied()
+                    == Some(kind_name::CALCULATION_REGISTER_KIND),
+                "unmeasured recalculation parent"
+            );
+            let outer = exact_list(row, 4)?;
+            let record = exact_list(&outer[1], 9)?;
+            ensure!(
+                outer[0].as_atom() == Some("1")
+                    && outer[2].as_atom() == Some("1")
+                    && record[0].as_atom() == Some("4"),
+                "unknown recalculation descriptor shape"
+            );
+            owned.validated = true;
+            return Ok(());
+        }
         let outer = exact_list(row, 3)?;
         ensure!(
             outer[0].as_atom() == Some("1") && outer[2].as_atom() == Some("0"),
@@ -241,14 +271,16 @@ impl Owners {
         match self.kinds.get(uuid).copied() {
             Some("CommonForm") => true,
             Some(kind_name::COMMON_TEMPLATE_KIND) => self.common_templates.contains_key(uuid),
-            Some("Form") => self.owned.get(uuid).is_some_and(|o| o.validated),
+            Some(
+                kind_name::FORM_KIND | kind_name::COMMAND_KIND | kind_name::RECALCULATION_KIND,
+            ) => self.owned.get(uuid).is_some_and(|o| o.validated),
             Some("Template") => self
                 .owned
                 .get(uuid)
                 .is_some_and(|o| o.validated && o.template.is_some()),
             Some(kind) => {
                 MODULE_KINDS.contains(&kind)
-                    || RECORD_SET_MODULE_KINDS.contains(&kind)
+                    || SERVICE_MODULE_KINDS.contains(&kind)
                     || kind == kind_name::COMMON_COMMAND_KIND
             }
             None => false,
@@ -282,12 +314,18 @@ impl Owners {
         let route = SourceAssetRegistry.route_by_suffix(kind, suffix)?;
         match route.role() {
             SourceAssetRole::Module if kind == "CommonModule" => Some(BodyRole::CommonModule),
+            SourceAssetRole::Module if SERVICE_MODULE_KINDS.contains(&kind) => {
+                Some(BodyRole::Module)
+            }
             SourceAssetRole::ObjectModule | SourceAssetRole::ManagerModule
                 if MODULE_KINDS.contains(&kind) =>
             {
                 Some(BodyRole::Module)
             }
-            SourceAssetRole::RecordSetModule if RECORD_SET_MODULE_KINDS.contains(&kind) => {
+            SourceAssetRole::RecordSetModule
+                if RECORD_SET_MODULE_KINDS.contains(&kind)
+                    || (kind == kind_name::RECALCULATION_KIND && self.admits(uuid)) =>
+            {
                 Some(BodyRole::Module)
             }
             SourceAssetRole::Help if RECORD_SET_MODULE_KINDS.contains(&kind) => {
@@ -296,7 +334,10 @@ impl Owners {
             SourceAssetRole::ValueManagerModule if kind == kind_name::CONSTANT_KIND => {
                 Some(BodyRole::Module)
             }
-            SourceAssetRole::CommandModule if kind == kind_name::COMMON_COMMAND_KIND => {
+            SourceAssetRole::CommandModule
+                if kind == kind_name::COMMON_COMMAND_KIND
+                    || (kind == kind_name::COMMAND_KIND && self.admits(uuid)) =>
+            {
                 Some(BodyRole::Module)
             }
             _ => None,
@@ -373,6 +414,7 @@ pub(super) fn root_owners(row: &Brace) -> Result<Owners> {
 
 fn collect_children(
     row: &Brace,
+    parent_kind: &str,
     expected: &HashMap<&str, &'static str>,
     known: &HashMap<&str, &'static str>,
     groups: &mut std::collections::HashSet<String>,
@@ -401,18 +443,20 @@ fn collect_children(
             "inconsistent owned-body collection count"
         );
         for child in &items[2..] {
-            children.push((
-                kind,
+            let uuid = if kind == kind_name::COMMAND_KIND {
+                crate::metadata_model::objects::owned_command_id(parent_kind, class, child)
+                    .ok_or_else(|| anyhow!("unmeasured embedded command identity"))?
+            } else {
                 child
                     .as_atom()
                     .ok_or_else(|| anyhow!("owned UUID is not an atom"))?
-                    .to_owned(),
-            ));
+            };
+            children.push((kind, uuid.to_owned()));
         }
         return Ok(());
     }
     for item in items {
-        collect_children(item, expected, known, groups, children)?;
+        collect_children(item, parent_kind, expected, known, groups, children)?;
     }
     Ok(())
 }
@@ -755,14 +799,71 @@ mod tests {
     }
 
     #[test]
+    fn an_embedded_catalog_command_requires_matching_record_and_header_identities() {
+        use crate::brace_list;
+
+        let mut groups = catalog_groups();
+        let classes = crate::metadata_model::objects::owned_body_classes("Catalog").unwrap();
+        let index = classes
+            .iter()
+            .position(|(_, kind)| *kind == "Command")
+            .unwrap();
+        let class = classes[index].0;
+        let command = |header_id| {
+            let mut record = vec![Brace::num(0); 13];
+            record[0] = Brace::num(9);
+            record[9] = header(header_id);
+            let body = brace_list![
+                Brace::num(1),
+                brace_list![
+                    Brace::num(2),
+                    Brace::atom(OTHER),
+                    Brace::atom("078a6af8-d22c-4248-9c33-7e90075a3d2c")
+                ],
+                Brace::List(record)
+            ];
+            brace_list![
+                Brace::atom(class),
+                Brace::num(1),
+                brace_list![
+                    brace_list![
+                        Brace::num(0),
+                        brace_list![Brace::num(0), Brace::num(0), Brace::num(0), body]
+                    ],
+                    Brace::num(0)
+                ]
+            ]
+        };
+        let mut owners: Owners = HashMap::from([(PARENT.to_owned(), "Catalog")]).into();
+        groups[index] = command(CHILD);
+        assert!(
+            owners
+                .bind_children(PARENT, "Catalog", &parent(groups.clone()))
+                .is_err()
+        );
+        assert!(!owners.admits(OTHER));
+        groups[index] = command(OTHER);
+        owners
+            .bind_children(PARENT, "Catalog", &parent(groups))
+            .unwrap();
+        assert!(owners.admits(OTHER));
+        assert_eq!(owners.role(OTHER, "2"), Some(BodyRole::Module));
+        assert_eq!(owners.role(OTHER, "0"), None);
+    }
+
+    #[test]
     fn new_module_roles_require_the_measured_owner_and_exact_suffix() {
         for (kind, body, rejected) in [
             ("Constant", "0", "2"),
             ("InformationRegister", "1", "99"),
             ("AccumulationRegister", "1", "99"),
             ("AccountingRegister", "6", "99"),
+            ("AccountingRegister", "7", "99"),
             ("CalculationRegister", "1", "99"),
+            ("CalculationRegister", "2", "99"),
             ("CommonCommand", "2", "0"),
+            ("HTTPService", "0", "1"),
+            ("WebService", "0", "1"),
         ] {
             let owners: Owners = HashMap::from([(PARENT.to_owned(), kind)]).into();
             assert!(owners.admits(PARENT), "{kind}");
