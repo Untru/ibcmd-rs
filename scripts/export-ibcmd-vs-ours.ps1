@@ -625,24 +625,15 @@ function Get-ResolvedIbcmdPath {
     param([string]$ExplicitPath)
     if ($ExplicitPath) { return [IO.Path]::GetFullPath($ExplicitPath) }
     if ($env:IBCMD_PATH -and (Test-Path -LiteralPath $env:IBCMD_PATH -PathType Leaf)) { return [IO.Path]::GetFullPath($env:IBCMD_PATH) }
-    $preferred = 'C:\Program Files\1cv8\8.3.27.1989\bin\ibcmd.exe'
-    if (Test-Path -LiteralPath $preferred -PathType Leaf) { return $preferred }
-    $candidates = @()
+    . "$PSScriptRoot/platform-lab/profile-formats.ps1"
+    $formats = Get-PlatformXmlFormats
     $programFilesRoots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
-    foreach ($base in $programFilesRoots) {
-        $root = Join-Path $base '1cv8'
-        if (Test-Path -LiteralPath $root -PathType Container) {
-            $candidates += Get-ChildItem -LiteralPath $root -Directory | ForEach-Object {
-                $candidate = Join-Path $_.FullName 'bin\ibcmd.exe'
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate }
-            }
+    foreach ($build in ($formats.Keys | Sort-Object { [version]$_ } -Descending)) {
+        if ($formats[$build] -ne $SourceVersion) { continue }
+        foreach ($base in $programFilesRoots) {
+            $candidate = Join-Path $base "1cv8\$build\bin\ibcmd.exe"
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
         }
-    }
-    if ($candidates.Count -gt 0) {
-        return ($candidates | Sort-Object -Descending @{ Expression = {
-            $versionName = Split-Path (Split-Path $_ -Parent) -Parent | Split-Path -Leaf
-            try { [version]$versionName } catch { [version]'0.0' }
-        } })[0]
     }
     return 'ibcmd'
 }
