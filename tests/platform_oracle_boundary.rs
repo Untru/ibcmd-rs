@@ -3,15 +3,17 @@ use std::{fs, path::PathBuf, process::Command};
 #[path = "support/elf_debug.rs"]
 mod elf_debug;
 
-/// Commands that locate or run an installed platform: never in a release.
-/// `infobase` is released: its `config export|import` read and write SQL
-/// Server directly and every other native command is refused, never run.
+/// Research commands that locate or run an installed platform. The released
+/// `infobase config export|import` commands access supported databases directly.
 const ORACLE_COMMANDS: &[&str] = &["probe", "profile-run", "dump-sources"];
 /// `infobase config` research commands that run the platform's own ibcmd.
 const ORACLE_INFOBASE_COMMANDS: &[&str] = &["roundtrip", "sweep"];
 const FORBIDDEN_BINARY_MARKERS: &[&[u8]] = &[
     b"ibcmd.exe",
     b"1cv8.exe",
+    // Managed WORKER refers to the installed, digest-pinned Windows observer
+    // executable by this basename. The probe commands still remain forbidden.
+    #[cfg(not(windows))]
     b"1cv8c.exe",
     b"\\1cv8\\",
     b"/1cv8/",

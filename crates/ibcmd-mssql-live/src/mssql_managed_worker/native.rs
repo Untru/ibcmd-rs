@@ -83,6 +83,7 @@ fn require_measured_2342_image(name: &str, digest: &str) -> Result<()> {
         "rphost.exe" => "2261FFC9E2D46EB35D903E596B8077A504CE494FD84F1EEB4F1BCB3A00660546",
         "dbda.exe" => "5DF875593829B6F674CDB0B6042C537FA3588F78F7B6DAC695560ED025D9E267",
         "comcntr.dll" => "5CA7D51DABA0F250F27CA3623527DB3555FD23D86C5C50EA9AEF260255E487D9",
+        #[cfg(windows)]
         "1cv8c.exe" => "0261917E24B8C3C0E53CF075356E27D2192125F72E4275BFCDFB3D75DEC6CA21",
         _ => bail!("unrecognized managed 2342 executable"),
     };
