@@ -35,12 +35,13 @@ blocked-by-ls  : 0
 "#;
 const WORKER: Uuid = uuid::uuid!("c3d134ed-2583-4253-823c-1969f9f8b154");
 const TARGET: Uuid = uuid::uuid!("f6247db4-df67-4f17-a7c0-a4cdae0a3ee9");
+const PROFILE: MssqlNativePlatformProfile = MssqlNativePlatformProfile::Platform8_3_27_2342;
 
 #[test]
 fn measured_management_rows_do_not_hide_nonnil_loads() -> Result<()> {
     let mut connections = blocks(CONNECTIONS_2342)?;
     let mut loaded = BTreeSet::new();
-    record_loaded(&mut loaded, &[], &connections, |id| id == WORKER)?;
+    record_loaded(&mut loaded, &[], &connections, PROFILE, |id| id == WORKER)?;
     assert_eq!(loaded, BTreeSet::from([TARGET]));
 
     let replacement = Uuid::from_u128(42);
@@ -53,7 +54,7 @@ fn measured_management_rows_do_not_hide_nonnil_loads() -> Result<()> {
         "infobase : f6247db4-df67-4f17-a7c0-a4cdae0a3ee9\nprocess : 00000000-0000-0000-0000-000000000000",
     )?;
     loaded.clear();
-    record_loaded(&mut loaded, &sessions, &connections, |id| {
+    record_loaded(&mut loaded, &sessions, &connections, PROFILE, |id| {
         id == WORKER || id == replacement
     })?;
     assert_eq!(loaded, BTreeSet::from([TARGET, foreign]));
@@ -85,11 +86,50 @@ fn nil_without_exact_management_attribution_refuses() -> Result<()> {
             row.remove(field);
         }
         assert!(
-            record_loaded(&mut BTreeSet::new(), &[], &[row], owns).is_err(),
+            record_loaded(&mut BTreeSet::new(), &[], &[row], PROFILE, owns).is_err(),
             "{field}={value:?}"
         );
     }
-    assert!(record_loaded(&mut BTreeSet::new(), &rows[0..1], &[], owns).is_err());
-    assert!(record_loaded(&mut BTreeSet::new(), &[], &rows, |_| false).is_err());
+    assert!(record_loaded(&mut BTreeSet::new(), &rows[0..1], &[], PROFILE, owns).is_err());
+    assert!(record_loaded(&mut BTreeSet::new(), &[], &rows, PROFILE, |_| false).is_err());
+    Ok(())
+}
+
+#[test]
+fn scheduler_has_an_exact_profile_and_owned_worker() -> Result<()> {
+    // Recorded while a 2342 thin client polled an isolated BSP infobase.
+    let rows = blocks(
+        r#"connection     : c996f18f-cba0-4b09-979a-53f64c4f8226
+conn-id        : 0
+process        : 5bae8e09-247e-4b78-a461-c36313a71784
+infobase       : 00000000-0000-0000-0000-000000000000
+application    : "JobScheduler"
+session-number : 0"#,
+    )?;
+    let owns = |id| id == uuid::uuid!("5bae8e09-247e-4b78-a461-c36313a71784");
+    let mut loaded = BTreeSet::new();
+    record_loaded(&mut loaded, &[], &rows, PROFILE, owns)?;
+    assert!(loaded.is_empty());
+    assert!(record_loaded(&mut loaded, &[], &rows, PROFILE, |_| false).is_err());
+    assert!(
+        record_loaded(
+            &mut loaded,
+            &[],
+            &rows,
+            MssqlNativePlatformProfile::Platform8_3_27_2214,
+            owns,
+        )
+        .is_err()
+    );
+
+    for (field, invalid) in [
+        ("conn-id", "1"),
+        ("session-number", "1"),
+        ("application", "\"jobscheduler\""),
+    ] {
+        let mut row = rows[0].clone();
+        row.insert(field.into(), invalid.into());
+        assert!(record_loaded(&mut loaded, &[], &[row], PROFILE, owns).is_err());
+    }
     Ok(())
 }

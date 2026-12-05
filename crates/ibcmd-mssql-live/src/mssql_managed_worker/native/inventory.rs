@@ -3,6 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 use uuid::Uuid;
 
+use crate::mssql_platform_profile::MssqlNativePlatformProfile;
+
 #[derive(Debug)]
 pub(super) struct UnclassifiedNilConnection;
 
@@ -18,6 +20,7 @@ pub(super) fn record_loaded(
     loaded: &mut BTreeSet<Uuid>,
     sessions: &[BTreeMap<String, String>],
     connections: &[BTreeMap<String, String>],
+    profile: MssqlNativePlatformProfile,
     owns_worker: impl Fn(Uuid) -> bool,
 ) -> Result<()> {
     for row in sessions {
@@ -34,13 +37,17 @@ pub(super) fn record_loaded(
             continue;
         }
 
-        // 8.3.27.2342 reports these RAC and agent control connections with
-        // no infobase, session number, or connection number. Their process
-        // must already have been bound to this lifetime by RAC and OS census.
+        // RAC and agent control connections have no infobase, session number,
+        // or connection number. 8.3.27.2342 also reports this shape for the
+        // scheduler after an ordinary thin client loads BSP. Require an
+        // already-bound worker in every case.
         let application = field(row, "application");
+        let is_control = matches!(application, Some("\"AgentStandardCall\"" | "\"RAS\""))
+            || (profile == MssqlNativePlatformProfile::Platform8_3_27_2342
+                && application == Some("\"JobScheduler\""));
         let connection_number = field(row, "conn-id");
         let session_number = field(row, "session-number");
-        if !matches!(application, Some("\"AgentStandardCall\"" | "\"RAS\""))
+        if !is_control
             || !is_canonical_zero(connection_number)
             || !is_canonical_zero(session_number)
         {

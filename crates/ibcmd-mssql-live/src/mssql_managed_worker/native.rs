@@ -1497,7 +1497,7 @@ impl NativeRuntime {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut loaded = self.admitted_load.clone();
-        inventory::record_loaded(&mut loaded, &sessions, &connections, |id| {
+        inventory::record_loaded(&mut loaded, &sessions, &connections, self.profile, |id| {
             workers.iter().any(|(worker_id, _)| *worker_id == id)
         })?;
         Ok(WorkerObservation {

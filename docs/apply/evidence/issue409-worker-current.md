@@ -631,3 +631,20 @@ read/write sharing for four seconds. The log stays unchanged while this handle
 is open. The first new record after release has its original timestamp from
 inside that interval, appears exactly once, and is followed by a fresh poll.
 The same client then closes with exit code 0.
+
+## BSP scheduler census on 8.3.27.2342
+
+On 5 December 2026 a managed WORKER run against an isolated BSP
+3.1.11.309 database on SQL Server 16.0.1220.3 reached `load_confirmed`.
+The original thin client read the old marker. The authenticated connection
+census then encountered an unclassified nil infobase before publication.
+The independent SQL snapshot still matched all 16 staged rows and showed
+zero generation overlay rows in `Config`.
+
+A separate native cluster on the same pair observed a `JobScheduler`
+connection consistently while the thin client polled using HASP. It had a
+nonnil connection UUID, the original RAC worker UUID, a nil infobase UUID,
+and `conn-id` and `session-number` both equal to `0`. The classifier admits
+this exact scheduler shape on 8.3.27.2342 with an already verified worker.
+The regression rejects an unowned worker, another profile, nonzero numbers
+and a different spelling of the application token.
