@@ -105,6 +105,43 @@ class WitnessTests(unittest.TestCase):
             b'<xr:Item xsi:type="xr:MDObjectRef"',b'<xr:Item xmlns:f="urn:wrong" xsi:type="f:MDObjectRef"')
         with self.assertRaises(RuntimeError): RUN.validate_source(tree,expectation)
 
+    def test_xml_containers_and_empty_rows_reject_unclassified_content(self):
+        expectation,tree=sample()
+        mutations=(
+            ('Configuration.xml',b'<InternalInfo>',b'<InternalInfo unknown="yes">'),
+            ('Configuration.xml',b'<xr:ContainedObject>',b'<xr:ContainedObject>stray'),
+            ('Configuration.xml',b'<xr:ClassId>',b'<xr:ClassId unknown="yes">'),
+            ('Configuration.xml',b'</xr:ObjectId>',b'</xr:ObjectId>unexpected-tail'),
+            ('Configuration.xml',b'<Properties>',b'<Properties>stray'),
+            ('Configuration.xml',b'<DefaultRoles>',b'<DefaultRoles unknown="yes">'),
+            ('Configuration.xml',b'<ChildObjects>',b'<ChildObjects>stray'),
+            ('Configuration.xml',b'</MetaDataObject>',b'unknown-text</MetaDataObject>'),
+            ('Roles/SampleRole.xml',b'<Properties>',b'<Properties unknown="yes">'),
+            ('Roles/SampleRole.xml',b'</Properties>',b'</Properties>stray'),
+            ('ConfigDumpInfo.xml',b'<ConfigVersions>',b'<ConfigVersions unknown="yes">'),
+            ('ConfigDumpInfo.xml',b'<ConfigVersions>',b'<ConfigVersions>stray'),
+            ('ConfigDumpInfo.xml',b'configVersion="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"/>',
+             b'configVersion="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">stray</Metadata>'),
+            ('ConfigDumpInfo.xml',b'</ConfigVersions>',b'</ConfigVersions>stray'),
+        )
+        for path,before,after in mutations:
+            changed=dict(tree); changed[path]=changed[path].replace(before,after)
+            self.assertNotEqual(changed[path],tree[path])
+            with self.subTest(path=path,before=before),self.assertRaises(RuntimeError):
+                RUN.validate_source(changed,expectation)
+
+    def test_xml_comments_and_processing_instructions_rejected_declaration_accepted(self):
+        expectation,tree=sample()
+        tree['Configuration.xml']=b'<?xml version="1.0" encoding="UTF-8"?>\n'+tree['Configuration.xml']
+        self.assertEqual(RUN.validate_source(tree,expectation)['file_count'],3)
+        for junk in (b'<!-- opaque -->',b'<?unknown instruction?>'):
+            for changed in (tree['Configuration.xml'].replace(b'<Properties>',b'<Properties>'+junk),
+                            tree['Configuration.xml']+junk):
+                self.assertNotEqual(changed,tree['Configuration.xml'])
+                with self.assertRaises(RuntimeError): RUN.validate_source(dict(tree,**{'Configuration.xml':changed}),expectation)
+        utf16=tree['Configuration.xml'].decode('utf-8').replace('UTF-8','UTF-16').encode('utf-16-le')
+        with self.assertRaises(RuntimeError): RUN.validate_source(dict(tree,**{'Configuration.xml':utf16}),expectation)
+
     def test_refusal_exact_not_any_failure(self):
         good=SimpleNamespace(returncode=0xffffffff,stderr=(RUN.MISSING_CAS+'\r\n').encode())
         self.assertEqual(RUN.refusal(good,RUN.MISSING_CAS),RUN.MISSING_CAS)
@@ -115,27 +152,95 @@ class WitnessTests(unittest.TestCase):
 
     def test_cleanup_block_before_inventory_is_accounted(self):
         case=object.__new__(RUN.Case); case.receipt={}
-        case.clean_owned=Mock(side_effect=PermissionError('blocked'))
+        case.cleanup_root=Mock(side_effect=PermissionError('blocked'))
         case.record=Mock()
-        path=Path('owned-output')
-        with self.assertRaises(PermissionError): case.clean_output('cycle',path)
+        path=Path('F:/owned/owned-output'); case.case_identity=(path.parent,1,1)
+        with patch.object(RUN,'blocked_size',return_value={'bytes':17,'size_status':'measured'}),\
+             patch.object(RUN.OWN,'remove_verified_scratch') as remove:
+            with self.assertRaises(PermissionError): case.clean_output('cycle',path,(path,1,2))
+        remove.assert_not_called()
         self.assertEqual(case.receipt['cycle_cleanup']['cycle']['status'],'blocked')
         self.assertEqual(case.receipt['cycle_cleanup']['cycle']['path'],str(path))
-        case.clean_owned.assert_called_once_with('cycle',path,source=True)
+        self.assertEqual(case.receipt['cycle_cleanup']['cycle']['bytes'],17)
         self.assertFalse(case.receipt['success'])
 
     def test_cleanup_success_needs_verified_absence(self):
-        case=object.__new__(RUN.Case); case.receipt={}; case.record=Mock(); case.clean_owned=Mock()
-        with patch.object(RUN.PHYS,'absent',return_value=False):
-            with self.assertRaises(RuntimeError): case.clean_output('cycle',Path('output'))
+        case=object.__new__(RUN.Case); case.receipt={}; case.record=Mock(); case.cleanup_root=Mock(); case.call=Mock()
+        path=Path('F:/owned/output'); identity=(path,1,2); case.case_identity=(path.parent,1,1)
+        with patch.object(RUN.PHYS,'absent',return_value=False),patch.object(RUN.OWN,'path_identity',return_value=identity),\
+             patch.object(RUN.OWN,'scratch_inventory',return_value=(identity,{'bytes':7,'evidence_hashes':{}})),\
+             patch.object(RUN.OWN,'remove_verified_scratch') as remove:
+            with self.assertRaises(RuntimeError): case.clean_output('cycle',path,identity)
+        remove.assert_called_once_with(path,case.case_identity,identity)
         self.assertEqual(case.receipt['cycle_cleanup']['cycle']['status'],'blocked')
 
-    def test_stage_name_is_exact_generated_v4_only(self):
-        self.assertTrue(RUN.is_owned_stage('.ibcmd-rs-extension-export-01234567-0123-4123-8123-0123456789ab'))
-        for name in ('.ibcmd-rs-extension-export-01234567-0123-5123-8123-0123456789ab',
-                     '.ibcmd-rs-extension-export-user', 'prefix.ibcmd-rs-extension-export-01234567-0123-4123-8123-0123456789ab',
-                     '.ibcmd-rs-extension-backup-01234567-0123-4123-8123-0123456789ab'):
-            self.assertFalse(RUN.is_owned_stage(name))
+    def test_cleanup_unknown_or_changed_identity_does_not_adopt(self):
+        path=Path('F:/owned/cycle-export'); identity=(path,1,2)
+        for original,now in ((None,identity),(identity,(path,1,3))):
+            case=object.__new__(RUN.Case); case.receipt={}; case.record=Mock()
+            case.clean_owned=Mock(); case.cleanup_root=Mock(); case.case_identity=(path.parent,1,1)
+            with patch.object(RUN.PHYS,'absent',return_value=False),patch.object(RUN.OWN,'path_identity',return_value=now),\
+                 patch.object(RUN,'blocked_size',return_value={'bytes':17,'size_status':'measured'}),\
+                 patch.object(RUN.OWN,'remove_verified_scratch') as remove:
+                with self.assertRaises(RuntimeError): case.clean_output('cycle',path,original)
+            remove.assert_not_called()
+            self.assertEqual(case.receipt['cycle_cleanup']['cycle']['status'],'blocked')
+            case.clean_owned.assert_not_called()
+
+    def test_leftover_stage_never_readopted_even_valid_generated_name(self):
+        path=Path('F:/owned'); name='.ibcmd-rs-extension-export-01234567-0123-4123-8123-0123456789ab'
+        case=object.__new__(RUN.Case); case.receipt={}; case.record=Mock(); case.require_case_identity=Mock()
+        case.run=Mock(); case.run.iterdir.return_value=[path/name]; case.clean_output=Mock(); case.block_output=Mock()
+        with patch.object(RUN,'ordinary_file',return_value=False):
+            with self.assertRaises(RuntimeError): case.check_new_stage_paths('cycle',set(),path/'cycle-export')
+        case.clean_output.assert_not_called()
+        self.assertEqual(case.block_output.call_args.args[1],path/name)
+
+    def test_cleanup_inventory_cannot_replace_saved_identity(self):
+        path=Path('F:/owned/output'); identity=(path,1,2)
+        case=object.__new__(RUN.Case); case.receipt={}; case.record=Mock(); case.cleanup_root=Mock(); case.call=Mock()
+        case.case_identity=(path.parent,1,1)
+        with patch.object(RUN.PHYS,'absent',return_value=False),patch.object(RUN.OWN,'path_identity',return_value=identity),\
+             patch.object(RUN.OWN,'scratch_inventory',return_value=((path,1,3),{'bytes':7,'evidence_hashes':{}})),\
+             patch.object(RUN,'blocked_size',return_value={'bytes':7,'size_status':'measured'}),\
+             patch.object(RUN.OWN,'remove_verified_scratch') as remove:
+            with self.assertRaises(RuntimeError): case.clean_output('cycle',path,identity)
+        remove.assert_not_called(); case.call.assert_not_called()
+        self.assertEqual(case.receipt['cycle_cleanup']['cycle']['status'],'blocked')
+
+    def test_known_output_cleanup_uses_original_identity_and_verifies_absence(self):
+        path=Path('F:/owned/output'); identity=(path,1,2)
+        case=object.__new__(RUN.Case); case.receipt={}; case.record=Mock(); case.cleanup_root=Mock(); case.call=Mock()
+        case.case_identity=(path.parent,1,1)
+        with patch.object(RUN.PHYS,'absent',side_effect=[False,True]),patch.object(RUN.OWN,'path_identity',return_value=identity),\
+             patch.object(RUN.OWN,'scratch_inventory',return_value=(identity,{'bytes':7,'evidence_hashes':{}})),\
+             patch.object(RUN.OWN,'remove_verified_scratch') as remove:
+            case.clean_output('cycle',path,identity)
+        remove.assert_called_once_with(path,case.case_identity,identity)
+        self.assertEqual(case.receipt['cycle_cleanup']['cycle']['status'],'removed; verified absence')
+
+    def test_unbound_size_never_traverses_link(self):
+        parent=Path('F:/owned'); parent_id=(parent,1,2)
+        target=Mock(); target.parent=parent
+        target.lstat.return_value=SimpleNamespace(st_mode=RUN.stat.S_IFLNK,st_file_attributes=0,st_size=1024)
+        with patch.object(RUN.OWN,'path_identity',return_value=parent_id):
+            receipt=RUN.blocked_size(target,parent_id)
+        self.assertIsNone(receipt['bytes'])
+        self.assertIn('partial',receipt['size_status'])
+        target.iterdir.assert_not_called()
+
+    def test_final_prune_does_not_retry_blocked_path_or_parent(self):
+        path=Path('F:/owned'); blocked=path/'cycle-export'; child=blocked/'foreign'; normal=path/'candidate-data'
+        case=object.__new__(RUN.Case); case.receipt={'cycle_cleanup':{'blocked':{
+            'path':str(child),'status':'blocked','bytes':19,'error':'unknown identity'}},'cleanup':{}}
+        case.require_case_identity=Mock(); case.clean_owned=Mock(); case.record=Mock(); case.temp=path/'tmp'
+        case.run=Mock(); case.run.iterdir.return_value=[blocked,normal]
+        with patch.object(Path,'resolve',side_effect=AssertionError('must not resolve blocked target')):
+            case.prune_scratch()
+        self.assertEqual(case.clean_owned.call_count,1)
+        self.assertEqual(case.clean_owned.call_args.args[1],normal)
+        self.assertIn(str(child),case.receipt['cleanup']['scratch']['retained'])
+        self.assertFalse(case.receipt['cleanup']['scratch']['complete'])
 
 
 if __name__=='__main__': unittest.main()

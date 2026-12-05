@@ -87,12 +87,16 @@ The live runner creates a unique F-lab case root and checks reserve plus
 peak space and exact owned PG database/catalog/physical identities; only
 ordinary authorized PG transport; `PATH` and native discovery environment
 removed for candidate invocations. It records each output path, hash,
-result and full snapshot digest, cleans the exact owned output in `finally`
-even for failed or interrupted export, and verifies absence. A unique new
-production staging sibling must not survive a cycle; if one exactly
-identified new v4 staging path survives, custody-checked cleanup is attempted
-and the cycle still fails. Ambiguous or blocked paths are retained/accounted,
-not deleted via a broad parent sweep. The inherited scratch and SQL cleanup
+result and full snapshot digest, and cleans the exact owned output in
+`finally` even for failed or interrupted export when its original deletion
+identity is bound (the previously created destination or the successfully
+validated publication). It checks that identity through inventory, process
+guard and the actual deletion, and verifies absence. Unknown/replaced
+outputs and all unexpected production staging siblings are blocked and
+accounted by exact path, size where safely measurable, and reason; a new
+UUID-shaped stage name is not an ownership witness. No stage is re-adopted,
+and final prune skips exact blocked lexical paths and containing parents
+before resolution. The inherited SQL and disjoint scratch cleanup
 checks drop custody, active connections, physical identity, reparse points,
 lost cleanup and free space; no next profile runs after a failure or
 unconfirmed cleanup. Immutable witness hashes are rechecked after each case.
@@ -103,15 +107,23 @@ Offline verification command (no databases or output trees, `-B`):
 python -B tools/test-own-pg-named-extension-export.py
 ```
 
-The first run was red because the new runner module did not yet exist. The
-eleven offline checks pass after implementation (both profile witnesses,
-three purpose roots, graph corruption, complete source sample, missing/extra
-membership, incorrect property/identity/CAS version, incorrect/unbound
-typed-reference namespaces, exact refusal, cleanup refusal/absence and stage
-name ownership). No bytecode cache, temporary tree, database or raw witness
+The first run was red because the new runner module did not yet exist.
+Independent review added failing-first controls: fifteen invalid XML
+subcases were previously accepted (`RuntimeError not raised`); unknown
+staging/changed output identity cleanup was not bound. Eighteen offline
+checks now pass: both profile witnesses, all purpose roots, graph corruption,
+complete source sample, missing/extra membership, incorrect properties,
+identity, CAS version and QName namespaces, exact refusals, non-whitespace
+mixed content/tails, arbitrary attributes, comments, processing instructions
+and non-UTF-8 source (a genuine XML declaration is accepted). Cleanup
+controls bind the original publication identity, refuse identity changes
+before or during inventory, require verified absence, block new stages
+even with a valid generated UUID name, refuse traversal of links for size
+accounting, and prevent final prune from re-adopting a blocked path or
+its parent. No bytecode cache, temporary tree, database or raw witness
 copy was created. Final offline test cycle free-space samples (bytes):
-C 40,043,438,080 → 40,043,524,096; E 337,431,822,336 → 337,431,822,336;
-F 253,410,308,096 → 253,313,740,800. Other tasks concurrently use these
+C 40,030,674,944 → 40,030,740,480; E 339,062,132,736 → 339,062,132,736;
+F 266,766,508,032 → 266,766,508,032. Other tasks concurrently use these
 shared disks; the offline runner created no disposable resources. The clean
 source-only worktree remains for integration, not as a build/cache scratch.
 The actual live matrix remains

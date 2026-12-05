@@ -137,16 +137,22 @@ def expectations(tables,profile):
 
 def xml_document(data):
     """Return parsed tree and actual in-scope QName namespaces per element."""
+    try: text=data.decode('utf-8-sig')
+    except UnicodeDecodeError as error: raise RuntimeError('source is not UTF-8 XML') from error
+    require('\0' not in text,'source is not UTF-8 XML')
     require(b'<!DOCTYPE' not in data.upper() and b'<!ENTITY' not in data.upper(),'DTD/entity not admitted')
     stack=[]; pending={}; scopes={}
     try:
-        parser=ET.iterparse(io.BytesIO(data),events=('start','end','start-ns'))
+        parser=ET.iterparse(io.BytesIO(data),events=('start','end','start-ns','comment','pi'))
         for event,value in parser:
+            if event in ('comment','pi'):
+                raise RuntimeError('unclassified XML comment/processing instruction')
             if event=='start-ns': pending[value[0]]=value[1]
             elif event=='start':
                 scope={**(stack[-1] if stack else {}),**pending}
                 scopes[value]=scope; stack.append(scope); pending={}
             else: stack.pop()
+        require(all(whitespace(node.tail) for node in parser.root.iter()),'unexpected XML mixed tail text')
         return parser.root,scopes
     except ET.ParseError as error: raise RuntimeError('invalid source XML') from error
 
@@ -162,10 +168,19 @@ def scalar(node,tag,value):
     require(not child.attrib and len(child)==0 and (child.text or '')==value,'wrong scalar property '+tag)
 
 
+def whitespace(text):
+    return not (text or '').strip(' \t\r\n')
+
+
+def container(node,attrs=None):
+    require(node.attrib==(attrs or {}) and whitespace(node.text),'unexpected XML container attributes or text: '+node.tag)
+
+
 def metadata(tree,path,kind,uid,version):
     root,scopes=xml_document(tree[path]); node=one(root,MD+kind)
     require(root.tag==MD+'MetaDataObject' and root.attrib=={'version':version}
             and len(root)==1 and node.attrib=={'uuid':uid},'metadata identity/dialect differs')
+    container(root,{'version':version}); container(node,{'uuid':uid})
     return node,scopes
 
 
@@ -181,13 +196,19 @@ def validate_source(tree,expected):
     require([v.tag for v in root]==[MD+'InternalInfo',MD+'Properties',MD+'ChildObjects'],
             'unexpected Configuration blocks')
     internal=one(root,MD+'InternalInfo')
+    container(internal)
     contained=[]
     for item in internal:
         require(item.tag==XR+'ContainedObject' and [v.tag for v in item]==[XR+'ClassId',XR+'ObjectId'],
                 'unknown root internal record')
-        contained.append((one(item,XR+'ClassId').text,one(item,XR+'ObjectId').text))
+        container(item)
+        class_id,object_id=one(item,XR+'ClassId'),one(item,XR+'ObjectId')
+        require(not class_id.attrib and not object_id.attrib and len(class_id)==0 and len(object_id)==0,
+                'wrong contained identity shape')
+        contained.append((class_id.text,object_id.text))
     require(contained==e['contained'],'root contained identities differ')
     props=one(root,MD+'Properties')
+    container(props)
     values={'ObjectBelonging':'Adopted','Name':name,'Synonym':'','Comment':'',
             'ConfigurationExtensionPurpose':e['purpose'],'KeepMappingToExtendedConfigurationObjectsByIDs':'true',
             'NamePrefix':'','ConfigurationExtensionCompatibilityMode':e['compatibility'],
@@ -198,24 +219,30 @@ def validate_source(tree,expected):
             'unexpected configuration properties')
     for prop,value in values.items(): scalar(props,MD+prop,value)
     default=one(props,MD+'DefaultRoles'); item=one(default,XR+'Item')
+    container(default)
     ref_type=item.attrib.get(XSI+'type','')
     prefix,separator,local=ref_type.partition(':')
     require(len(default)==1 and len(item)==0 and set(item.attrib)=={XSI+'type'}
             and separator and local=='MDObjectRef' and scopes[item].get(prefix)==XR_URI
             and item.text=='Role.'+role_name,'wrong typed default role reference')
     children=one(root,MD+'ChildObjects')
+    container(children)
     require(len(children)==1,'wrong ChildObjects membership'); scalar(children,MD+'Role',role_name)
     role,_=metadata(tree,'Roles/'+role_name+'.xml','Role',e['role_uuid'],version)
     require(len(role)==1,'unexpected role blocks')
     role_props=one(role,MD+'Properties')
+    container(role_props)
     require(len(role_props)==3 and {v.tag for v in role_props}=={MD+'Name',MD+'Synonym',MD+'Comment'},
             'not a simple own role source')
     for p,v in (('Name',role_name),('Synonym',''),('Comment','')): scalar(role_props,MD+p,v)
     info,_=xml_document(tree['ConfigDumpInfo.xml'])
     require(info.tag==DI+'ConfigDumpInfo' and info.attrib=={'format':'Hierarchical','version':version}
             and len(info)==1,'wrong ConfigDumpInfo dialect')
+    container(info,{'format':'Hierarchical','version':version})
     versions=one(info,DI+'ConfigVersions')
-    require(all(v.tag==DI+'Metadata' and len(v)==0 and set(v.attrib)=={'name','id','configVersion'} for v in versions),
+    container(versions)
+    require(all(v.tag==DI+'Metadata' and len(v)==0 and whitespace(v.text)
+                and set(v.attrib)=={'name','id','configVersion'} for v in versions),
             'unexpected ConfigDumpInfo row shape')
     actual={v.attrib['name']:(v.attrib['id'],v.attrib['configVersion']) for v in versions}
     require(len(versions)==2 and actual=={'Configuration.'+name:(e['root_uuid'],e['root_sha1']),
@@ -248,7 +275,7 @@ def read_output(path,parent_identity,expected_paths):
                 actual[relative]=child.read_bytes()
     require(set(actual)==expected_paths and directories==expected_dirs,'output directory census differs')
     require(OWN.path_identity(path)==root_identity,'output identity changed while reading')
-    return actual
+    return actual,root_identity
 
 
 def refusal(result,diagnostic):
@@ -261,16 +288,49 @@ def refusal(result,diagnostic):
     return message
 
 
-def is_owned_stage(name):
-    # Production prepare_atomic_staging_root creates exactly this fresh v4
-    # direct child of the unique output parent. The pre-command name census
-    # is mandatory in addition to this grammar, not a prefix-based sweep.
-    return bool(re.fullmatch(r'\.ibcmd-rs-extension-export-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',name))
-
-
 def ordinary_file(path):
-    info=path.lstat()
+    try: info=path.lstat()
+    except OSError: return False  # unbound new entry; account, do not assume ordinary
     return stat.S_ISREG(info.st_mode) and not (getattr(info,'st_file_attributes',0)&getattr(stat,'FILE_ATTRIBUTE_REPARSE_POINT',0))
+
+
+def blocked_size(path,parent_identity):
+    """Account for an unbound path without adopting it or following links.
+
+    A byte count can be incomplete if the path contains reparse points or a
+    concurrent change. Never claim zero, follow a link or open file content
+    to turn that uncertainty into an apparently successful inventory.
+    """
+    count=0; partial=False
+    try:
+        require(path.parent==parent_identity[0] and OWN.path_identity(path.parent)==parent_identity,
+                'unbound retained path parent')
+        pending=[(path,(parent_identity,))]
+        while pending:
+            entry,lineage=pending.pop()
+            if any(OWN.path_identity(ancestor[0])!=ancestor for ancestor in lineage):
+                partial=True
+                continue
+            info=entry.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info,'st_file_attributes',0)&getattr(stat,'FILE_ATTRIBUTE_REPARSE_POINT',0):
+                partial=True
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                # The identity is observed only to check a read, never as a
+                # deletion witness. Refuse to recurse if directory changed.
+                listed=list(entry.iterdir())
+                after=entry.lstat()
+                if ((info.st_dev,info.st_ino)!=(after.st_dev,after.st_ino)
+                    or getattr(after,'st_file_attributes',0)&getattr(stat,'FILE_ATTRIBUTE_REPARSE_POINT',0)
+                    or not stat.S_ISDIR(after.st_mode)):
+                    partial=True
+                    continue
+                pending.extend((child,(*lineage,(entry,info.st_dev,info.st_ino))) for child in listed)
+            elif stat.S_ISREG(info.st_mode): count+=info.st_size
+            else: partial=True
+    except (OSError,RuntimeError): partial=True
+    return {'bytes':count if not partial or count else None,
+            'size_status':'partial/unavailable; no links followed' if partial else 'measured regular-file bytes'}
 
 
 class Case(UPDATE.Case):
@@ -279,18 +339,83 @@ class Case(UPDATE.Case):
         self.receipt['scope']='own-pg-named-extension-export'
         self.expected=expectations(witness['tables'],profile)
 
-    def clean_output(self,label,path):
+    def block_output(self,label,path,reason):
+        entry=self.receipt.setdefault('cycle_cleanup',{}).setdefault(label,{'path':str(path)})
+        if 'bytes' not in entry:
+            entry.update(blocked_size(path,self.case_identity))
+        entry.update(status='blocked',error=reason,
+                     free_after=shutil.disk_usage(LAB).free)
+        if not entry.get('evidence_hashes'):
+            entry['evidence_status']='no deletion identity; retained exact path'
+        self.receipt['success']=False
+        self.record()
+
+    def clean_output(self,label,path,owned_identity):
+        # Never take a new deletion identity from an unexpected output, even
+        # in a uniquely named case. The producer may preserve an unbound
+        # replacement instead of overwriting it. Keep the original identity
+        # through inventory, process guard and the actual deletion helper.
         try:
-            self.clean_owned(label,path,source=True)
-            require(PHYS.absent(path),'named export cleanup did not remove output')
-        except (Exception,KeyboardInterrupt) as error:
-            entry=self.receipt.setdefault('cycle_cleanup',{}).setdefault(label,{'path':str(path)})
-            entry.update(status='blocked',error=str(error))
-            if not entry.get('evidence_hashes'):
-                entry['evidence_status']='inventory/hash unavailable; exact path retained'
-            self.receipt['success']=False
+            self.cleanup_root(path)
+            if PHYS.absent(path):
+                self.receipt.setdefault('cycle_cleanup',{})[label]={
+                    'path':str(path),'bytes':0,'status':'already absent; verified absence',
+                    'free_after':shutil.disk_usage(LAB).free}
+                self.record()
+                return
+            require(owned_identity is not None and OWN.path_identity(path)==owned_identity,
+                    'unknown/changed output identity; retained exact path')
+            observed,details=OWN.scratch_inventory(path,self.case_identity,source=True)
+            require(observed==owned_identity,'output identity changed during inventory')
+            entry={'path':str(path),'bytes':details['bytes'],'free_before':shutil.disk_usage(LAB).free,
+                   'evidence_hashes':details['evidence_hashes'],'status':'planned'}
+            self.receipt.setdefault('cycle_cleanup',{})[label]=entry
             self.record()
+            self.call(label+'-idle',[SQL.PS,'-NoProfile','-NonInteractive','-Command',
+                      OWN.scratch_process_guard_script([owned_identity[0]])],cleanup=True)
+            OWN.remove_verified_scratch(path,self.case_identity,owned_identity)
+            require(PHYS.absent(path),'named export cleanup did not remove output')
+            entry.update(status='removed; verified absence',free_after=shutil.disk_usage(LAB).free)
+            self.record()
+        except (Exception,KeyboardInterrupt) as error:
+            self.block_output(label,path,str(error) or type(error).__name__)
             raise
+
+    def check_new_stage_paths(self,label,baseline_entries,path):
+        self.require_case_identity()
+        leftovers=[entry for entry in self.run.iterdir() if entry.name not in baseline_entries
+                   and entry.name not in (path.name,'candidate-data')
+                   and (entry.name.startswith('.ibcmd-rs-extension-') or not ordinary_file(entry))]
+        for entry in sorted(leftovers):
+            self.block_output(label+'-unclassified-'+entry.name,entry,
+                              'unexpected producer path; original deletion identity unavailable')
+        require(not leftovers,'exporter retained unknown staging; exact paths blocked')
+
+    def prune_scratch(self,*,retain_database=False):
+        # The inherited blocked cleanup compares resolved paths; a replaced
+        # output may now be a link. Skip lexical blocked paths and their
+        # ancestors *before* any resolution/inventory, including stages not
+        # in the inherited disposable suffix list. Never re-adopt them.
+        blocked={Path(entry['path']).absolute():entry for entry in self.receipt.get('cycle_cleanup',{}).values()
+                 if entry.get('status')=='blocked'}
+        if not blocked: return super().prune_scratch(retain_database=retain_database)
+        self.require_case_identity()
+        receipt={'complete':False,'retained':{str(path):dict(entry) for path,entry in blocked.items()},
+                 'free_before':shutil.disk_usage(LAB).free}
+        self.receipt['cleanup']['scratch']=receipt
+        for index,target in enumerate(sorted(self.run.iterdir(),key=lambda p:(p==self.temp,p))):
+            absolute=target.absolute()
+            if any(absolute.is_relative_to(path) or path.is_relative_to(absolute) for path in blocked):
+                continue
+            if OWN.disposable_case_entry(target):
+                try: self.clean_owned('final-disjoint-'+str(index),target)
+                except (Exception,KeyboardInterrupt) as error:
+                    self.block_output('final-disjoint-'+str(index),target,str(error) or type(error).__name__)
+                    receipt['retained'][str(target)]=self.receipt['cycle_cleanup']['final-disjoint-'+str(index)]
+                    if isinstance(error,KeyboardInterrupt): raise
+        receipt['free_after']=shutil.disk_usage(LAB).free
+        self.receipt['success']=False
+        self.record()
 
     def export_cycle(self,label,current,name,*,expected=None,mode='absent',diagnostic=None):
         require(re.fullmatch(r'[a-z0-9-]+',label) and mode in ('absent','empty','occupied'),
@@ -300,21 +425,20 @@ class Case(UPDATE.Case):
         path=self.run/(label+'-export')
         cleanup_label=label+'-output-cleanup'
         if not PHYS.absent(path):
-            self.receipt.setdefault('cycle_cleanup',{})[cleanup_label]={
-                'path':str(path),'status':'blocked','error':'output existed before cycle; retained'}
-            self.record()
+            self.block_output(cleanup_label,path,'output existed before cycle; retained')
             raise RuntimeError('owned export output already exists')
         # Directory identities are checked before/after the command. Do not
         # recursively remove an unknown staging directory: it indicates a
         # product cleanup defect and needs a separately bound cleanup review.
         baseline_entries={entry.name for entry in self.run.iterdir()}
-        initial=None; sentinel={}
+        initial=None; owned_identity=None; sentinel={}
         self.receipt[label+'-owned-output']={'path':str(path),'initial_mode':mode,
                                             'free_before':shutil.disk_usage(LAB).free}
         self.record()
         try:
             if mode!='absent':
                 path.mkdir(); initial=OWN.path_identity(path)
+                owned_identity=initial
                 if mode=='occupied':
                     sentinel={'occupied.txt':b'existing own sentinel; must not be overwritten\n'}
                     (path/'occupied.txt').write_bytes(sentinel['occupied.txt'])
@@ -325,42 +449,28 @@ class Case(UPDATE.Case):
             UPDATE.exact_snapshot(exact,after)
             if expected is not None:
                 require(result.returncode==0 and not result.stderr,'named export failed; inspect receipt')
-                proof=validate_source(read_output(path,self.case_identity,source_members(expected)),expected)
+                tree,output_identity=read_output(path,self.case_identity,source_members(expected))
+                proof=validate_source(tree,expected)
+                # Only a successfully validated published tree binds the new
+                # identity. A failed/replaced/unrecognized output is retained.
+                owned_identity=output_identity
             else:
                 proof={'diagnostic':refusal(result,diagnostic),'no_publication':True}
                 if initial is None:
                     require(PHYS.absent(path),'refused export published an absent output')
                 else:
-                    require(OWN.path_identity(path)==initial and read_output(path,self.case_identity,set(sentinel))==sentinel,
-                            'refused export modified existing destination')
+                    tree,actual_identity=read_output(path,self.case_identity,set(sentinel))
+                    require(actual_identity==initial and tree==sentinel,'refused export modified existing destination')
+            if owned_identity is not None:
+                self.receipt[label+'-owned-output']['deletion_identity']=list(map(str,owned_identity))
             proof.update(full_sql_census_exact=True,mode=mode,name=name)
             self.receipt[label+'-proof']=proof
             self.record()
         finally:
             try:
-                self.clean_output(cleanup_label,path)
+                self.clean_output(cleanup_label,path,owned_identity)
             finally:
-                # Do not follow links or retry blocked deletions via parents.
-                # The exact one fresh production stage may be owned only if
-                # absent in the before-invocation census, with a valid v4
-                # name, strict path/identity and no live process.
-                self.require_case_identity()
-                leftover={entry.name for entry in self.run.iterdir()
-                          if not ordinary_file(entry) or is_owned_stage(entry.name)}-baseline_entries-{path.name}
-                leftover.discard('candidate-data') # shared case cache; inherited cleanup owns it
-                if leftover:
-                    self.receipt['success']=False
-                    known={member for member in leftover if is_owned_stage(member)}
-                    if len(known)==1:
-                        member=next(iter(known))
-                        self.clean_output(label+'-unexpected-stage-cleanup',self.run/member)
-                        leftover.remove(member)
-                    for member in sorted(leftover):
-                        target=self.run/member
-                        self.receipt.setdefault('cycle_cleanup',{})[label+'-unclassified-'+member]={
-                            'path':str(target),'status':'blocked','error':'unexpected exporter staging; not yet bound'}
-                    self.record()
-                    raise RuntimeError('exporter did not clean its staging directory')
+                self.check_new_stage_paths(label,baseline_entries,path)
 
     def corrupt_control(self,current):
         row=UPDATE.registry_rows(current['tables']['_extensionsinfo'])[UPDATE.SELECTED]
