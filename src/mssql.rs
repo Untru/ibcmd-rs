@@ -5439,6 +5439,7 @@ fn prepare_metadata_object_stage_for_files(
                 root,
                 &files,
                 &properties,
+                &xml,
                 &axes,
                 source,
             )?
@@ -5474,17 +5475,24 @@ fn prepare_measured_selected_module_rows(
     properties: &SimpleMetadataXmlProperties,
     axes: &CompileAxes,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
-    prepare_measured_selected_module_rows_with_source(root, files, properties, axes, None)
+    prepare_measured_selected_module_rows_with_source(root, files, properties, &[], axes, None)
 }
 
 fn prepare_measured_selected_module_rows_with_source(
     root: &Path,
     files: &[String],
     properties: &SimpleMetadataXmlProperties,
+    descriptor: &[u8],
     axes: &CompileAxes,
     source: Option<&MetadataSourceContext>,
 ) -> Result<Vec<PreparedMetadataBodyStage>> {
     let registry = crate::compiler::families::assets::SourceAssetRegistry;
+    let owner = if properties.kind == "Configuration" {
+        configuration_asset_owner_uuid_in_xml(std::str::from_utf8(descriptor)?)
+            .context("configuration module group is missing or ambiguous")?
+    } else {
+        properties.uuid.clone()
+    };
     files
         .iter()
         .map(|file| {
@@ -5492,9 +5500,12 @@ fn prepare_measured_selected_module_rows_with_source(
                 crate::mssql_source_change::measured_main_source_path(file),
                 "selected module path has no measured lifetime cohort"
             );
-            let (_, relative) = file
-                .split_once("/Ext/")
-                .ok_or_else(|| anyhow!("selected module has no Ext boundary"))?;
+            let relative = if properties.kind == "Configuration" {
+                file.strip_prefix("Ext/")
+            } else {
+                file.split_once("/Ext/").map(|(_, relative)| relative)
+            }
+            .context("selected module has no Ext boundary for its owner")?;
             let asset = format!("Ext/{relative}");
             let route = registry
                 .route_by_relative_path(&properties.kind, &asset)
@@ -5504,7 +5515,7 @@ fn prepare_measured_selected_module_rows_with_source(
                 "selected metadata body is not an independently measured module"
             );
             let path = root.join(file.split('/').collect::<PathBuf>());
-            let body_id = format!("{}{}", properties.uuid, route.suffix());
+            let body_id = format!("{owner}{}", route.suffix());
             let packed = pack_module_body_source_with_source(&path, &body_id, axes, source)?;
             Ok(PreparedMetadataBodyStage {
                 body_id,
@@ -14421,6 +14432,51 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn measured_configuration_modules_compile_only_the_selected_physical_body() {
+        let root = std::env::temp_dir().join(format!(
+            "ibcmd-rs-config-module-body-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _scratch = crate::test_scratch::TestScratch::adopt(&root);
+        let ext = root.join("Ext");
+        fs::create_dir_all(&ext).unwrap();
+        fs::create_dir(ext.join("SessionModule.bsl")).unwrap();
+        let properties = test_simple_metadata_properties(
+            "Configuration",
+            "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa",
+            "Test",
+        );
+        let group = "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb";
+        let descriptor = format!(
+            "<xr:ContainedObject><xr:ClassId>{}</xr:ClassId><xr:ObjectId>{group}</xr:ObjectId></xr:ContainedObject>",
+            ibcmd_schema::metadata_record_upgrades::ConfigurationRecordLayout::PROPERTIES_CLASS_ID
+        );
+        for (file, suffix) in [
+            ("ManagedApplicationModule.bsl", ".6"),
+            ("ExternalConnectionModule.bsl", ".5"),
+        ] {
+            let content = "Procedure Selected()\nEndProcedure";
+            fs::write(ext.join(file), content).unwrap();
+            let selected = [format!("Ext/{file}")];
+            let rows = super::prepare_measured_selected_module_rows_with_source(
+                &root,
+                &selected,
+                &properties,
+                descriptor.as_bytes(),
+                &test_compile_axes(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].body_id, format!("{group}{suffix}"));
+            assert_eq!(
+                module_blob_text_sha256(&rows[0].blob).unwrap(),
+                hex_sha256(content.as_bytes())
+            );
+        }
     }
 
     #[test]
