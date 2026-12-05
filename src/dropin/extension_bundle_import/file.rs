@@ -45,8 +45,10 @@ fn owned_bytes(value: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// One ordinary complete active state under the existing writer descriptor.
-/// The whole-file hash binds all physical bytes (including unreferenced CAS,
-/// base and application tables), not just logical member identities.
+/// WriteSession::snapshot hashes the locked filesystem identity (NTFS volume
+/// and file ID or Unix device/inode) AND all physical bytes (including
+/// unreferenced CAS, base and application tables). Hence an identical copy
+/// of the file is a different target, just as a different byte generation is.
 fn capture_locked(
     db: &mut WriteSession,
     profile: ExtensionCreationProfile,

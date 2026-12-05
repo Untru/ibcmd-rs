@@ -132,11 +132,17 @@ pub(super) fn with_private_payload<T>(render: impl FnOnce(&Path) -> Result<T>) -
     let parent = std::env::temp_dir().canonicalize()?;
     validate_unlinked_path(&parent)?;
     let parent_guard = open_parent_guard(&parent)?;
-    let path = crate::mssql_extension_export::prepare_atomic_staging_root(&parent.join("extension-transition"))?;
-    let identity = directory_identity(&path).with_context(|| {
-        format!("unbound transition stage preserved at {}", path.display())
-    })?;
-    let mut stage = Stage { path, identity, payload_identity: None, preserve: false };
+    let path = crate::mssql_extension_export::prepare_atomic_staging_root(
+        &parent.join("extension-transition"),
+    )?;
+    let identity = directory_identity(&path)
+        .with_context(|| format!("unbound transition stage preserved at {}", path.display()))?;
+    let mut stage = Stage {
+        path,
+        identity,
+        payload_identity: None,
+        preserve: false,
+    };
     let (payload, payload_identity) = stage.create_payload()?;
     let stage_guard = open_parent_guard(&stage.path)?;
     let payload_guard = open_parent_guard(&payload)?;
@@ -156,9 +162,15 @@ pub(super) fn with_private_payload<T>(render: impl FnOnce(&Path) -> Result<T>) -
         }
         Ok(())
     }
-    if let Err(error) = stage.require_payload(&payload, &payload_identity).and_then(|()| verify_tree(&payload)) {
+    if let Err(error) = stage
+        .require_payload(&payload, &payload_identity)
+        .and_then(|()| verify_tree(&payload))
+    {
         stage.preserve = true;
-        return Err(error.context(format!("transition stage preserved at {}", stage.path.display())));
+        return Err(error.context(format!(
+            "transition stage preserved at {}",
+            stage.path.display()
+        )));
     }
     drop(payload_guard);
     drop(stage_guard);

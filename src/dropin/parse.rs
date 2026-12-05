@@ -3481,7 +3481,11 @@ mod tests {
 
     #[test]
     fn load_accepts_local_named_cfe_only() {
-        for dbms in ["--db-path=fixture", "--dbms=PostgreSQL", "--dbms=MSSQLServer"] {
+        for dbms in [
+            "--db-path=fixture",
+            "--dbms=PostgreSQL",
+            "--dbms=MSSQLServer",
+        ] {
             match parse(&["config", "load", dbms, "--extension=E", "in.cfe"]) {
                 Ok(Invocation::Load(request)) => {
                     assert_eq!(request.common.extension.as_deref(), Some("E"));
@@ -3491,7 +3495,17 @@ mod tests {
             }
         }
         for option in ["--user=U", "--sqlcmd=x", "--ras-endpoint=x"] {
-            assert!(parse(&["config", "load", "--db-name=b", "--extension=E", option, "in.cfe"]).is_err());
+            assert!(
+                parse(&[
+                    "config",
+                    "load",
+                    "--db-name=b",
+                    "--extension=E",
+                    option,
+                    "in.cfe"
+                ])
+                .is_err()
+            );
         }
     }
 

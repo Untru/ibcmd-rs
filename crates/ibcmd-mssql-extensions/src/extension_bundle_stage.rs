@@ -323,8 +323,14 @@ fn active_graph(
 impl BundlePreflight {
     /// Borrow only the validated members and their admitted active graph
     /// identities; callers do not need an additional copy of the capture.
-    pub fn members(&self) -> impl ExactSizeIterator<Item = (&BundleMemberCapture, CasHash, &CasManifest)> {
-        self.capture.members.iter().zip(&self.graphs).map(|(member, graph)| (member, graph.root, &graph.manifest))
+    pub fn members(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&BundleMemberCapture, CasHash, &CasManifest)> {
+        self.capture
+            .members
+            .iter()
+            .zip(&self.graphs)
+            .map(|(member, graph)| (member, graph.root, &graph.manifest))
     }
 
     pub fn new(

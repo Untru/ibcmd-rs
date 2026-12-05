@@ -320,7 +320,7 @@ fn stage_only_write_lock_preserves_existing_read_lock_coverage() {
     assert!(
         locks
             .iter()
-            .any(|q| q == "LOCK TABLE ONLY public.configcassave IN ACCESS EXCLUSIVE MODE NOWAIT")
+            .any(|q| *q == "LOCK TABLE ONLY public.configcassave IN ACCESS EXCLUSIVE MODE NOWAIT")
     );
     assert!(
         locks
