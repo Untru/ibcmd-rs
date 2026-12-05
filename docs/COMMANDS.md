@@ -74,7 +74,9 @@ Release workflow передаёт эти сведения после прове�
 | Штатная команда | File | SQL Server | PostgreSQL | Границы |
 |---|---|---|---|---|
 | `infobase create` | Да | Да | Да | Собственное создание, `--import` XML/EDT или `--load` CF, измеренные `--apply`; `--restore` не поддержан |
-| `infobase config export` | Да | Да | Да | Основная конфигурация; именованная выгрузка расширения в измеренной области File/SQL, включая активное локальное расширение PostgreSQL на 27/85; `--file`, `--archive`, `all-extensions` отклоняются |
+| `infobase config export` | Да | Да | Да | Основная конфигурация; именованная выгрузка локального расширения в измеренной области File/SQL на 27/85; `--file` и `--archive` отклоняются |
+| `infobase config export all-extensions` | Частично | Частично | Частично | Собственный полный каталог локальных расширений из одного защищённого поколения; штатный архив/пакетный формат и неподтверждённые состояния открыты |
+| `infobase config data-separation list` | Частично | Частично | Частично | Имена разделяющих общих реквизитов из локальной основной конфигурации, без чтения значений разделителей; точный штатный формат вывода ещё не доказан |
 | `infobase config export info/status/objects` | Да | Да | Частично | Основная конфигурация, [штатные запросы](#native-export-queries-362), без расширений; PostgreSQL 107/108 измеренных сравнений, пустая база требует явного профиля для точного 85-диалекта, синтетические выборки и остальные опции открыты |
 | `infobase config import` | Да | Да | Да | Основная конфигурация XML/EDT; запись SQL-расширения отдельно по точным профилям |
 | `infobase config import files` | Частично | Частично | Частично | Измеренные файлы и владельцы основной конфигурации; не редакторный API File |
@@ -91,7 +93,7 @@ Release workflow передаёт эти сведения после прове�
 Остальные штатные возможности: `server` (в том числе конфигурация сервера),
 `eventlog`, самостоятельные режимы `config`, `extension`, `mobile-app`,
 `mobile-client`, `session`, `lock`, `binary-data-storage`; `infobase dump`,
-`restore`, `clear`, `replicate`; поддержка, разделение данных, администрирование
+`restore`, `clear`, `replicate`; поддержка, остальные операции разделения данных, администрирование
 расширений и подпись конфигурации. Эти режимы не реализованы в совместимом интерфейсе; не путайте
 их с собственными диагностическими командами. OracleDatabase и IBMDB2 также
 не поддерживаются. Неподдержанная операция возвращает явный отказ, а не
@@ -722,12 +724,12 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
 - команды `infobase dump`, `restore`, `clear`, `replicate` и параметры
   `infobase create --restore`;
 - `infobase config repair` для расширений и неподтверждённых фаз;
-  `support`, `data-separation`, `extension create/delete`, `sign`;
+  `support`, операции разделения данных кроме `data-separation list`,
+  `extension create/delete`, `sign`;
 - `config generation-id` для расширений, удалённого соединения или
   аутентификации внутреннего пользователя 1С; для локальной основной
   конфигурации команда читает поколение на File/PostgreSQL/MSSQL без платформы;
-- `infobase config export all-extensions` и
-  `infobase config import all-extensions`;
+- `infobase config import all-extensions` и штатный архивный формат пакета;
 - параметры выгрузки `--file`, `--archive`, а также `--base` и `--sync`
   вместе с `--extension`; загрузки `--out`; `--extension` у
   `import files` и `config load`; применения основной конфигурации
