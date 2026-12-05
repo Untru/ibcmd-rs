@@ -223,28 +223,39 @@ impl ObjectDeltaContext {
                 continue;
             };
             let body = parse_row(body)?;
-            let Some([version, fields, _]) = body.as_list() else {
+            let Some([count, contributors @ .., _tail]) = body.as_list() else {
                 bail!("incomplete object service record");
             };
-            let Some([owner, correlation, collections, ..]) = fields.as_list() else {
-                bail!("incomplete object service identity");
-            };
-            if parse_id(owner)? != registry_id {
-                continue;
+            let expected = count
+                .as_atom()
+                .and_then(|count| count.parse::<usize>().ok());
+            if contributors.is_empty() || expected != Some(contributors.len()) {
+                bail!("invalid object service contributor count");
             }
-            let Some((_, collections)) = collections.as_list().and_then(|list| list.split_first())
-            else {
-                continue;
-            };
-            if collections
-                .iter()
-                .map(|entry| entry.at(&[0]).and_then(Brace::as_atom))
-                .eq(Layout::REGISTER_COLLECTIONS.iter().copied().map(Some))
-            {
-                if version.as_atom() != Some("1") {
-                    bail!("unsupported register service version");
+            let mut owners = BTreeSet::new();
+            for contributor in contributors {
+                let Some([owner, correlation, collections, ..]) = contributor.as_list() else {
+                    bail!("incomplete object service identity");
+                };
+                let owner = parse_id(owner)?;
+                if !owners.insert(owner) {
+                    bail!("duplicate object service contributor {owner}");
                 }
-                ids.insert(parse_id(correlation)?);
+                if owner != registry_id {
+                    continue;
+                }
+                let Some((_, collections)) =
+                    collections.as_list().and_then(|list| list.split_first())
+                else {
+                    continue;
+                };
+                if collections
+                    .iter()
+                    .map(|entry| entry.at(&[0]).and_then(Brace::as_atom))
+                    .eq(Layout::REGISTER_COLLECTIONS.iter().copied().map(Some))
+                {
+                    ids.insert(parse_id(correlation)?);
+                }
             }
         }
         if ids.len() != 1 {
@@ -527,6 +538,55 @@ mod tests {
         let c = Uuid::from_u128(3);
         assert!(IdentityMap::parse(&mapping(&[(a, b)], &[(b, c)])).is_err());
         assert!(IdentityMap::parse(&mapping(&[(a, b), (a, c)], &[(b, a), (c, a)])).is_err());
+    }
+
+    #[test]
+    fn register_correlation_can_be_read_from_a_shared_object_service() {
+        let selected = ObjectDeltaContext {
+            registry_id: Uuid::from_u128(1),
+            correlation_id: Uuid::from_u128(2),
+        };
+        let peer = ObjectDeltaContext {
+            registry_id: Uuid::from_u128(3),
+            correlation_id: Uuid::from_u128(4),
+        };
+        let register = |context: &ObjectDeltaContext| {
+            let data = context
+                .register(Uuid::from_u128(5), Uuid::from_u128(6))
+                .unwrap();
+            let text = std::str::from_utf8(&data).unwrap();
+            parse_row(text.split_once(",\r\n").unwrap().1.as_bytes()).unwrap()
+        };
+        let own = register(&selected);
+        let other = register(&peer);
+        let contributors = [
+            own.at(&[1]).unwrap().clone(),
+            other.at(&[1]).unwrap().clone(),
+        ];
+        let row = |count, right: Brace| {
+            encode(
+                Layout::OBJECT_DELTA,
+                &brace_list![Brace::num(count), contributors[1].clone(), right, empty()],
+            )
+        };
+        let data = row(2, contributors[0].clone());
+        let context =
+            ObjectDeltaContext::from_register_services(selected.registry_id, [data.as_slice()])
+                .unwrap();
+        assert_eq!(context.correlation_id, selected.correlation_id);
+        let wrong_count = row(1, contributors[0].clone());
+        assert!(
+            ObjectDeltaContext::from_register_services(
+                selected.registry_id,
+                [wrong_count.as_slice()]
+            )
+            .is_err()
+        );
+        let duplicate = row(2, contributors[1].clone());
+        assert!(
+            ObjectDeltaContext::from_register_services(peer.registry_id, [duplicate.as_slice()])
+                .is_err()
+        );
     }
 
     #[test]
