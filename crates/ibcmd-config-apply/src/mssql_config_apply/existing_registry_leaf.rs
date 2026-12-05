@@ -3351,7 +3351,55 @@ mod tests {
                 if preserves_assignments {
                     let assigned = assigned.expect("identity-stable optional Rights lifecycle");
                     assert!(assigned.created_tables().is_empty());
-                    assert_eq!(assigned.output(), plan.output());
+                    // Each independently planned publication generates a
+                    // fresh native service epoch. Prove all versions are
+                    // fresh, then canonicalize only these GUID tokens; every
+                    // other stored row, metadata field and schema stays exact.
+                    use ibcmd_restructure::{
+                        brace::parse_row_strict,
+                        service_cache::{CACHE_ORDER, SI_VERSIONS},
+                    };
+                    let epoch_ids = |snapshot: &ConfigurationSnapshot| {
+                        let bytes = logical_stored_row("Params", &snapshot.params, SI_VERSIONS)
+                            .unwrap()
+                            .unwrap();
+                        crate::mssql_config_apply::si::validate_cache_versions(&bytes).unwrap();
+                        let root = parse_row_strict(&bytes).unwrap();
+                        root.as_list().unwrap()[2..]
+                            .chunks_exact(2)
+                            .map(|pair| uuid::Uuid::parse_str(pair[1].as_atom().unwrap()).unwrap())
+                            .collect::<BTreeSet<_>>()
+                    };
+                    let old = epoch_ids(&source);
+                    let canonical = |snapshot: &ConfigurationSnapshot| {
+                        let fresh = epoch_ids(snapshot);
+                        assert_eq!(fresh.len(), CACHE_ORDER.len());
+                        assert!(
+                            fresh.is_disjoint(&old),
+                            "publication reused an old cache version"
+                        );
+                        let mut output = snapshot.clone();
+                        let mut parts = output
+                            .params
+                            .iter_mut()
+                            .filter(|row| row.name.eq_ignore_ascii_case(SI_VERSIONS));
+                        let row = parts.next().unwrap();
+                        assert!(parts.next().is_none() && row.part == 0);
+                        for (index, name) in CACHE_ORDER.iter().enumerate() {
+                            row.bytes = crate::mssql_config_apply::si::set_si_version(
+                                &row.bytes,
+                                name,
+                                uuid::Uuid::from_u128(index as u128 + 1),
+                            )
+                            .unwrap();
+                        }
+                        assert_eq!(row.data_size, row.bytes.len() as u64);
+                        output
+                    };
+                    assert!(
+                        canonical(assigned.output()) == canonical(plan.output()),
+                        "occupied and empty security census differ outside the fresh epoch GUIDs"
+                    );
                 } else {
                     let error = assigned
                         .err()
