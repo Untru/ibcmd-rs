@@ -34,6 +34,16 @@ initialize ancillary Params/locale or DB-copy state; retain the project's
 explicit ownership boundary for licensing `.ui` records, never create or
 alter those, and do not silently omit other required side effects.
 
+The next pure checkpoint binds the generated root and Role bytes to a
+closed unsigned `configinfo` and three distinct packed SHA-1 addresses.
+The graph must reopen under its own (not database) provenance, with the
+exact two expected logical descriptors, empty manifest descriptor, and no
+unaddressed objects. The existing own exporter must be able to read that
+graph on both profiles for all three explicit purposes. This authoring and
+readback evidence alone does not establish native activation, initial
+registry/epoch allocation or ancillary service mutations; no publication
+route is admitted by this checkpoint.
+
 An eventual publication must atomically bind the generated complete CAS
 graph, registry identity/order, generation and existing target preimage in
 one File replacement or SQL transaction, read back the result and preserve
