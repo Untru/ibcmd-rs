@@ -596,3 +596,9 @@ string fingerprints in the endpoint parse (three hosts and its error
 message) and the PowerShell listener inspection, which the scanner detects
 as XML policy because of its regex named capture. These literals describe
 network and process identity.
+
+The guarded undo capture compares `DataSize<DATALENGTH(BinaryData)` in
+SQL because each native multipart row can carry the total object size.
+The scanner classifies the SQL operator as XML-like text. The added
+`xml-policy` fingerprint in `mssql_managed_worker/undo.rs` is
+`7369086b38a0f86817e9ca8e4b60f2f395829289d501997fadaa07534357b5d7`.
