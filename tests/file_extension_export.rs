@@ -80,6 +80,49 @@ fn named_extensions_match_native_in_active_and_prepared_states() {
     }
 }
 
+fn export_all(root: &Path, output: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .env("PATH", "")
+        .args(["infobase", "config", "export", "all-extensions", "--platform=8.3.27.2214"])
+        .arg(format!("--db-path={}", root.display()))
+        .arg(output)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn all_file_extensions_match_independent_native_active_trees() {
+    let expected: serde_json::Value = serde_json::from_slice(&fs::read(fixture().join("native-hashes.json")).unwrap()).unwrap();
+    let root = setup("bundle-active", "applied");
+    let before = fs::read(root.0.join("1Cv8.1CD")).unwrap();
+    let output = root.0.join("bundle");
+    let result = export_all(&root.0, &output);
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    let names = fs::read_dir(&output).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(names, ["ДругоеРасширение".to_owned(), "ТестРасширение".to_owned()].into_iter().collect());
+    for name in names {
+        let actual = serde_json::to_value(hashes(&output.join(&name))).unwrap();
+        assert_eq!(actual, expected["cases"]["applied"][&name], "bundle/{name}");
+    }
+    assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
+    let before_output = hashes(&output);
+    assert!(!export_all(&root.0, &output).status.success());
+    assert_eq!(hashes(&output), before_output);
+    assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
+}
+
+#[test]
+fn all_file_extensions_refuse_any_prepared_generation_without_publication() {
+    for state in ["staged", "mixed"] {
+        let root = setup("bundle-prepared", state);
+        let before = fs::read(root.0.join("1Cv8.1CD")).unwrap();
+        let output = root.0.join("bundle");
+        assert!(!export_all(&root.0, &output).status.success());
+        assert!(!output.exists());
+        assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
+    }
+}
+
 #[test]
 fn extension_property_update_is_atomic_and_preserves_every_other_file_row() {
     use ibcmd_filedb::{Cell, FileDb, Row};
