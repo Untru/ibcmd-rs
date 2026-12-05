@@ -84,7 +84,7 @@ fn entry_kind(kind: ObjectKind) -> Result<Kind> {
     Ok(match kind {
         ObjectKind::Catalog => Kind::Catalog,
         ObjectKind::Document => Kind::Document,
-        ObjectKind::ExchangePlan => anyhow::bail!(
+        _ => anyhow::bail!(
             "new ExchangePlan requires its shared initial and retained registration transition"
         ),
     })
@@ -257,7 +257,7 @@ pub fn in_platform_order(created: Vec<Created>, context: &Context) -> Result<Vec
         let class = match item.kind {
             ObjectKind::Catalog => CONTEXT_CLASSES[0],
             ObjectKind::Document => CONTEXT_CLASSES[1],
-            ObjectKind::ExchangePlan => {
+            _ => {
                 anyhow::bail!("new ExchangePlan is not a Catalog/Document creation")
             }
         };

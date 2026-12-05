@@ -307,7 +307,7 @@ impl CatalogFacts {
 }
 
 /// `{<record>,0}` with `record = {v,<body>,<Indexing>,<Use>,<FullTextSearch>,<DataHistory>[,0,{1,nil}]}`.
-fn catalog_attribute(item: &Brace) -> Result<AttributeFacts> {
+pub(super) fn catalog_attribute(item: &Brace) -> Result<AttributeFacts> {
     let record = item
         .as_list()
         .and_then(|item| item.first())

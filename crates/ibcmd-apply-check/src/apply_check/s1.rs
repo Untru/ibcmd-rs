@@ -43,8 +43,24 @@ const S1_KINDS: [&str; 2] = ["Catalog", "Document"];
 const EXCHANGE_PLAN_KIND: &str = "ExchangePlan";
 const OWN_ATTRIBUTE_PATH: [&str; 2] = ["ChildObjects", "Attribute"];
 
-fn retained_exchange_attribute(reason: &Reason) -> bool {
-    reason.kind == EXCHANGE_PLAN_KIND
+/// Families eligible for a direct retained own-attribute membership operation.
+/// Physical admission still requires the engine's exact preimage proof.
+pub fn retained_own_attribute_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Catalog"
+            | "Document"
+            | EXCHANGE_PLAN_KIND
+            | "ChartOfCharacteristicTypes"
+            | "ChartOfAccounts"
+            | "ChartOfCalculationTypes"
+            | "BusinessProcess"
+            | "Task"
+    )
+}
+
+fn retained_owner_attribute(reason: &Reason) -> bool {
+    retained_own_attribute_kind(&reason.kind)
         && reason.rule == RuleId::ColumnAddedOrDropped
         && matches!(reason.op, Some(ChangeOp::Added | ChangeOp::Removed))
         && labelled_path(reason, &OWN_ATTRIBUTE_PATH, 1).is_some()
@@ -408,7 +424,7 @@ fn refuse(code: RefusalCode, reason: &Reason, detail: &str) -> Refusal {
 /// The object a reason is on, when it is a top-level catalog or document:
 /// `Catalog._ДемоПартнеры` of kind `Catalog`.
 fn top_level_object(reason: &Reason) -> Option<ObjectId> {
-    if !S1_KINDS.contains(&reason.kind.as_str()) && !retained_exchange_attribute(reason) {
+    if !S1_KINDS.contains(&reason.kind.as_str()) && !retained_owner_attribute(reason) {
         return None;
     }
     let name = reason.object.strip_prefix(&format!("{}.", reason.kind))?;
@@ -465,7 +481,7 @@ fn one(reason: &Reason) -> Taken {
     if reason.kind == "Configuration" {
         return configuration(reason);
     }
-    if !S1_KINDS.contains(&reason.kind.as_str()) && !retained_exchange_attribute(reason) {
+    if !S1_KINDS.contains(&reason.kind.as_str()) && !retained_owner_attribute(reason) {
         return Taken::Refused(refuse(
             RefusalCode::KindOutsideS1,
             reason,
@@ -825,6 +841,58 @@ mod tests {
     }
 
     #[test]
+    fn retained_reference_owner_admission_only_allows_own_attribute_membership() {
+        for kind in [
+            "ChartOfCharacteristicTypes",
+            "ChartOfAccounts",
+            "ChartOfCalculationTypes",
+            "BusinessProcess",
+            "Task",
+        ] {
+            let object = format!("{kind}.X");
+            for op in [ChangeOp::Added, ChangeOp::Removed] {
+                let own = reason(
+                    RuleId::ColumnAddedOrDropped,
+                    kind,
+                    &object,
+                    vec![seg("ChildObjects", None), seg("Attribute", Some("A"))],
+                    Some(op),
+                );
+                assert!(classify(&verdict(vec![own])).accepted(), "{kind}");
+            }
+            for child in ["AccountingFlag", "AddressingAttribute", "TabularSection"] {
+                let outside = reason(
+                    RuleId::ColumnAddedOrDropped,
+                    kind,
+                    &object,
+                    vec![seg("ChildObjects", None), seg(child, Some("A"))],
+                    Some(ChangeOp::Added),
+                );
+                assert!(
+                    !classify(&verdict(vec![outside])).accepted(),
+                    "{kind}/{child}"
+                );
+            }
+            let retype = reason(
+                RuleId::AttributePropertyNotCovered,
+                kind,
+                &object,
+                vec![
+                    seg("ChildObjects", None),
+                    seg("Attribute", Some("A")),
+                    seg("Properties", None),
+                    seg("Type", None),
+                ],
+                None,
+            );
+            assert!(
+                !classify(&verdict(vec![retype])).accepted(),
+                "{kind}/retype"
+            );
+        }
+    }
+
+    #[test]
     fn a_string_that_grew_is_widened_and_one_that_shrank_is_refused() {
         let path = |leaf: &[&str]| {
             let mut path = vec![
@@ -1148,6 +1216,21 @@ mod tests {
     ) -> bool {
         let names = path.iter().map(|seg| seg.name.as_str()).collect::<Vec<_>>();
         let named = path.get(1).is_some_and(|seg| seg.label.is_some());
+        let retained_member = matches!(
+            kind,
+            "ExchangePlan"
+                | "ChartOfCharacteristicTypes"
+                | "ChartOfAccounts"
+                | "ChartOfCalculationTypes"
+                | "BusinessProcess"
+                | "Task"
+        ) && rule == RuleId::ColumnAddedOrDropped
+            && names.as_slice() == ["ChildObjects", "Attribute"]
+            && matches!(op, Some(ChangeOp::Added | ChangeOp::Removed))
+            && named;
+        if retained_member {
+            return class == ReasonClass::Structure;
+        }
         class == ReasonClass::Structure
             && ["Catalog", "Document"].contains(&kind)
             && match (rule, names.as_slice(), op) {
@@ -1261,7 +1344,12 @@ mod tests {
             "Enum",
             "InformationRegister",
             "AccumulationRegister",
+            "ExchangePlan",
+            "ChartOfCharacteristicTypes",
             "ChartOfAccounts",
+            "ChartOfCalculationTypes",
+            "BusinessProcess",
+            "Task",
             "Configuration",
             "Report",
             "Form",
@@ -1304,10 +1392,9 @@ mod tests {
             }
         }
         assert!(checked > 10_000, "{checked} combinations");
-        // Two kinds x (add and delete an attribute, widen, switch the index
-        // both ways, add a section, add an attribute to a section): the table
-        // above and nothing else.
-        assert_eq!(passed, 14, "of {checked} combinations");
+        // The established 14 Catalog/Document combinations plus two
+        // direct membership operations for each of six retained families.
+        assert_eq!(passed, 26, "of {checked} combinations");
     }
 
     #[test]

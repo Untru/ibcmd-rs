@@ -153,6 +153,29 @@ fn rows_with_owner_attributes(
     targets: &[ReferenceTarget],
     owner_attributes: &[(&str, &str)],
 ) -> BTreeMap<String, Vec<u8>> {
+    rows_with_owner_attributes_and_action_period(
+        scratch,
+        profile,
+        width,
+        extra_attribute,
+        include_target,
+        targets,
+        owner_attributes,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rows_with_owner_attributes_and_action_period(
+    scratch: &Scratch,
+    profile: BootstrapProfile,
+    width: u32,
+    extra_attribute: &str,
+    include_target: bool,
+    targets: &[ReferenceTarget],
+    owner_attributes: &[(&str, &str)],
+    action_period: bool,
+) -> BTreeMap<String, Vec<u8>> {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let (folder, version, catalog) = match profile {
         BootstrapProfile::Platform83 => (
@@ -201,6 +224,18 @@ fn rows_with_owner_attributes(
     for (kind, folder, name) in targets {
         let path = PathBuf::from(folder).join(format!("{name}.xml"));
         let mut descriptor = fs::read_to_string(public.join(&path)).unwrap();
+        if action_period && *kind == "ChartOfCalculationTypes" {
+            assert_eq!(
+                descriptor
+                    .matches("<ActionPeriodUse>false</ActionPeriodUse>")
+                    .count(),
+                1
+            );
+            descriptor = descriptor.replace(
+                "<ActionPeriodUse>false</ActionPeriodUse>",
+                "<ActionPeriodUse>true</ActionPeriodUse>",
+            );
+        }
         if let Some((_, attributes)) = owner_attributes.iter().find(|(owner, _)| owner == kind) {
             assert_eq!(descriptor.matches("<ChildObjects/>").count(), 1);
             descriptor = descriptor.replace(
@@ -960,6 +995,295 @@ fn retained_document_retirement_requires_exact_deleted_census_on_both_profiles()
         let result = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
             .unwrap_or_else(|error| panic!("{profile:?} complete Document retirement: {error:#}"));
         assert_eq!(result.restructured_tables, 1);
+    }
+}
+
+#[test]
+fn retained_chart_process_task_own_fields_preserve_populated_tables() {
+    use crate::restructure::plan::NameAllocation;
+    let owners = [
+        ("ChartOfCharacteristicTypes", "Chrc"),
+        ("ChartOfAccounts", "Acc"),
+        ("ChartOfCalculationTypes", "CKinds"),
+        ("BusinessProcess", "BPr"),
+        ("Task", "Task"),
+    ];
+    let targets = &EXTRA_REFERENCE_TARGETS[2..7];
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let scratch = fixture();
+        let make_rows = |attributes: &[(&str, &str)]| {
+            rows_with_owner_attributes_and_action_period(
+                &scratch, profile, 12, "", false, targets, attributes, true,
+            )
+        };
+        let policy = if profile == BootstrapProfile::Platform85 {
+            NameAllocation::Platform85_1529
+        } else {
+            NameAllocation::AppendOnly
+        };
+        stage(&scratch, make_rows(&[]));
+        file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let names = DbNames::parse_row(
+            &db.config_rows("PARAMS")
+                .unwrap()
+                .into_iter()
+                .find(|row| row.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        let mut table_names = Vec::new();
+        for (_, kind) in owners {
+            table_names.push(format!(
+                "_{kind}{}",
+                names
+                    .entries
+                    .iter()
+                    .find(|entry| entry.kind == kind)
+                    .unwrap()
+                    .number
+            ));
+        }
+        // Also preserve populated standard sub-relations and the independent
+        // route-point relation during the main-table membership transition.
+        let calc_prefix = format!("{}_", table_names[2]).to_ascii_lowercase();
+        let points = format!(
+            "_BPrPoints{}",
+            names
+                .entries
+                .iter()
+                .find(|entry| entry.kind == "BPrPoints")
+                .unwrap()
+                .number
+        );
+        let displacement = format!(
+            "_CKindsDN{}",
+            names
+                .entries
+                .iter()
+                .find(|entry| entry.kind == "CKindsDN")
+                .unwrap()
+                .number
+        );
+        table_names.extend(
+            db.tables()
+                .filter(|table| table.name.to_ascii_lowercase().starts_with(&calc_prefix))
+                .map(|table| table.name.clone()),
+        );
+        assert!(
+            table_names.len() > owners.len(),
+            "missing calculation standard subtable"
+        );
+        table_names.push(points);
+        table_names.push(displacement);
+        let mut tables = Vec::new();
+        for table in table_names {
+            let def = db.table(&table).unwrap().clone();
+            let row = def
+                .fields
+                .iter()
+                .map(|field| match field.kind {
+                    FieldKind::Binary => {
+                        Cell::Binary(vec![
+                            if field.name.ends_with("IDRREF") { 7 } else { 0 };
+                            field.length as usize
+                        ])
+                    }
+                    FieldKind::RowVersion => Cell::RowVersion([0; 16]),
+                    FieldKind::Bool => Cell::Bool(false),
+                    FieldKind::Numeric => Cell::Number("0".into()),
+                    FieldKind::VarString | FieldKind::FixedString => Cell::String("123".into()),
+                    FieldKind::DateTime => Cell::DateTime(Timestamp([0; 7])),
+                    FieldKind::Image => Cell::Binary(Vec::new()),
+                    FieldKind::Text => Cell::String(String::new()),
+                })
+                .collect::<Vec<_>>();
+            tables.push((table, def, vec![row]));
+        }
+        drop(db);
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(
+                &tables
+                    .iter()
+                    .map(|(table, _, rows)| Mutation::Rows { table, rows })
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let ids = (0..owners.len())
+            .map(|n| uuid::Uuid::from_u128(0x8750_3101 + n as u128).to_string())
+            .collect::<Vec<_>>();
+        let attributes = owners
+            .iter()
+            .zip(&ids)
+            .map(|((kind, _), id)| {
+                let attr =
+                    named_reference_attribute("Catalog", "CovTemplate", "OwnerReference", id);
+                if *kind == "ChartOfCharacteristicTypes" {
+                    attr
+                } else {
+                    attr.replace("<Use>ForItem</Use>", "")
+                }
+            })
+            .collect::<Vec<_>>();
+        // One retained owner per cycle: every physical family must work
+        // independently, including preservation of the untouched four.
+        let verify = |count: usize, retired: bool| {
+            let mut db = FileDb::open(&scratch.0).unwrap();
+            let params = db.config_rows("PARAMS").unwrap();
+            let row = |name| &params.iter().find(|r| r.file_name == name).unwrap().binary;
+            let names = DbNames::parse_row(row("DBNames")).unwrap();
+            let registry = crate::mssql_config_apply::si::parse(
+                &crate::restructure::names::inflate(row(
+                    crate::restructure::registry::REGISTRY_ROW,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let xdto = crate::restructure::xdto::Model::open(
+                &crate::restructure::names::inflate(row(
+                    ibcmd_restructure::service_cache::rows::XDTO,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let xml = std::str::from_utf8(xdto.xml()).unwrap();
+            assert_eq!(xml.matches("name=\"OwnerReference\"").count(), count);
+            for (index, (table, original, rows)) in tables.iter().enumerate() {
+                let actual = db.table(table).unwrap().clone();
+                let stored = db.rows(table).unwrap();
+                assert_eq!(stored.len(), rows.len());
+                for (before, after) in rows.iter().zip(&stored) {
+                    for (field, cell) in original.fields.iter().zip(before) {
+                        if field.kind != FieldKind::RowVersion {
+                            let at = actual
+                                .fields
+                                .iter()
+                                .position(|next| next.name == field.name)
+                                .unwrap();
+                            assert_eq!(&after[at], cell, "{table}/{}", field.name);
+                        }
+                    }
+                }
+                db.verify_table_indexes(table).unwrap();
+                assert_eq!(actual.indexes, original.indexes, "{table}");
+                let Some(id) = ids.get(index) else {
+                    assert_eq!(actual.fields, original.fields, "unchanged relation {table}");
+                    continue;
+                };
+                if index < count {
+                    let number = names.number_of(id, "Fld").unwrap();
+                    let field = format!("_FLD{number}RREF");
+                    let at = actual.fields.iter().position(|f| f.name == field).unwrap();
+                    assert_eq!(stored[0][at], Cell::Binary(vec![0; 16]));
+                    let record = &registry.records[registry.index_of(id).unwrap()];
+                    assert_eq!(
+                        record.parent,
+                        names
+                            .entries
+                            .iter()
+                            .find(|entry| entry.kind == owners[index].1)
+                            .unwrap()
+                            .uuid
+                    );
+                } else {
+                    assert_eq!(retired, names.number_of(id, "Fld").is_some());
+                    assert!(registry.index_of(id).is_none());
+                    assert_eq!(actual.fields, original.fields);
+                }
+            }
+            names
+        };
+        let mut ledger = names;
+        for count in 1..=owners.len() {
+            let members = owners
+                .iter()
+                .zip(&attributes)
+                .take(count)
+                .map(|((kind, _), attr)| (*kind, attr.as_str()))
+                .collect::<Vec<_>>();
+            stage(&scratch, make_rows(&members));
+            let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+            file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap_or_else(|err| {
+                    panic!("{profile:?}, owner {}: {err:#}", owners[count - 1].0)
+                });
+            assert_eq!(
+                fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+                before
+            );
+            let names = verify(count, false);
+            let occupied = ledger
+                .entries
+                .iter()
+                .map(|entry| entry.number)
+                .collect::<std::collections::BTreeSet<_>>();
+            let expected = if policy == NameAllocation::Platform85_1529 {
+                (1..=ledger.max)
+                    .find(|n| !occupied.contains(n))
+                    .unwrap_or(ledger.max + 1)
+            } else {
+                ledger.max + 1
+            };
+            assert_eq!(names.number_of(&ids[count - 1], "Fld"), Some(expected));
+            assert!(
+                ledger
+                    .entries
+                    .iter()
+                    .all(|entry| names.entries.contains(entry))
+            );
+            ledger = names;
+        }
+        // An indexed field is not part of this measured direct transition.
+        let invalid = attributes[0].replace(
+            "<Indexing>DontIndex</Indexing>",
+            "<Indexing>Index</Indexing>",
+        );
+        let members = owners
+            .iter()
+            .zip(&attributes)
+            .map(|((kind, _), attr)| (*kind, attr.as_str()))
+            .collect::<Vec<_>>();
+        let mut invalid_members = members.clone();
+        invalid_members[0].1 = &invalid;
+        stage(&scratch, make_rows(&invalid_members));
+        let unchanged = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), unchanged);
+
+        for count in (0..owners.len()).rev() {
+            let mut db = FileDb::open(&scratch.0).unwrap();
+            let table = &tables[count].0;
+            let field = format!("_FLD{}RREF", ledger.number_of(&ids[count], "Fld").unwrap());
+            let at = db
+                .table(table)
+                .unwrap()
+                .fields
+                .iter()
+                .position(|f| f.name == field)
+                .unwrap();
+            let mut rows = db.rows(table).unwrap();
+            rows[0][at] = Cell::Binary(vec![9; 16]);
+            drop(db);
+            open_for_write(&scratch.0)
+                .unwrap()
+                .mutate(&[Mutation::Rows { table, rows: &rows }])
+                .unwrap();
+            stage_with_deleted(
+                &scratch,
+                make_rows(&members[..count]),
+                &[ids[count].as_str()],
+            );
+            file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap_or_else(|err| panic!("{profile:?}, retiring {}: {err:#}", owners[count].0));
+            assert_eq!(verify(count, true), ledger);
+            assert!(
+                file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                    .unwrap()
+                    .nothing_to_apply
+            );
+        }
     }
 }
 

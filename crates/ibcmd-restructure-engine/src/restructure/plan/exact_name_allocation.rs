@@ -55,6 +55,7 @@ impl ReusableNames {
                         }
                         ObjectFacts::Document(facts) => facts.data_history == 0,
                         ObjectFacts::ExchangePlan(_) => true,
+                        ObjectFacts::RetainedPhysical(facts) => !facts.has_folder(),
                     }) && item.old.sections().is_empty()
                         && item.new.sections().is_empty()
                         && (!item.change.added.is_empty() || !item.change.removed.is_empty())
@@ -76,7 +77,10 @@ impl ReusableNames {
                     .iter()
                     .find(|attribute| attribute.uuid == *uuid)
                     .context("1529 own attribute identity absent")?;
-                let usage = if owner.kind() == ObjectKind::Catalog {
+                let usage = if matches!(
+                    owner.kind(),
+                    ObjectKind::Catalog | ObjectKind::CharacteristicChart
+                ) {
                     Some(0)
                 } else {
                     None

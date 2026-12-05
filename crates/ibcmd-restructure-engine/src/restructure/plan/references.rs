@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use super::Inputs;
 use crate::metadata_model::brace::{Brace, parse_row_strict};
+use crate::restructure::object::WorkflowShape;
 use crate::restructure::{
     caches::{
         facts::ObjectFacts,
@@ -30,8 +31,8 @@ use crate::restructure::{
     xdto,
 };
 use ibcmd_restructure::schema::{
-    account_chart_layout, business_task_layout as process_layout, characteristic_chart_layout,
-    document_journal_layout,
+    account_chart_layout, business_task_layout as process_layout, calculation_layout,
+    characteristic_chart_layout, document_journal_layout,
 };
 
 fn wire_id(text: &str) -> Result<Uuid> {
@@ -342,6 +343,104 @@ impl<'a> References<'a> {
         }
     }
 
+    /// Bind the complete task domain and process-to-task inverse graph, not
+    /// merely the one Task property on the changed process. A HeadTask is
+    /// monomorphic only when the whole configuration has exactly one Task.
+    pub(super) fn workflow_shape(&self, owner: &str) -> Result<WorkflowShape> {
+        type TaskDomain = BTreeMap<Uuid, Uuid>;
+        type ProcessDomain = BTreeMap<Uuid, (Uuid, Uuid)>;
+        fn graph(image: &DescriptorGraph<'_>) -> Result<(TaskDomain, ProcessDomain)> {
+            let mut tasks = BTreeMap::new();
+            let mut processes = BTreeMap::new();
+            for kind in [process_layout::TASK, process_layout::BUSINESS_PROCESS] {
+                if let Some((_, objects)) = image
+                    .root
+                    .children
+                    .iter()
+                    .find(|(family, _)| family == kind)
+                {
+                    for id in objects {
+                        let id = wire_id(id)?;
+                        let facts = ObjectFacts::parse(kind, &image.descriptor(id)?)?;
+                        let reference = wire_id(&facts.generated_type("Ref")?.type_id)?;
+                        ensure!(
+                            wire_id(&facts.uuid)? == id,
+                            "workflow descriptor identity differs"
+                        );
+                        if kind == process_layout::TASK {
+                            ensure!(
+                                tasks.insert(id, reference).is_none(),
+                                "duplicate workflow task"
+                            );
+                        } else {
+                            let target = wire_id(
+                                facts
+                                    .slot("Task")?
+                                    .as_atom()
+                                    .context("process Task must be a metadata UUID")?,
+                            )?;
+                            ensure!(
+                                tasks.contains_key(&target),
+                                "retained process has an unbound Task"
+                            );
+                            ensure!(
+                                processes.insert(id, (reference, target)).is_none(),
+                                "duplicate workflow process"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok((tasks, processes))
+        }
+        let (tasks, processes) = {
+            let mut context = self.context.borrow_mut();
+            if context.is_none() {
+                *context = Some(ContextualNames::read(self.inputs)?);
+            }
+            let context = context.as_ref().expect("initialized above");
+            let active = graph(&context.active)?;
+            ensure!(
+                active == graph(&context.staged)?,
+                "retained workflow reference domain or inverse graph changed"
+            );
+            active
+        };
+        let owner = wire_id(owner)?;
+        let mut result = WorkflowShape::default();
+        let mut task_numbers = Vec::new();
+        for (task, reference) in tasks {
+            let binding = self.binding_id(reference)?;
+            ensure!(
+                wire_id(&binding.object)? == task,
+                "retained workflow task table owner differs"
+            );
+            task_numbers.push(binding.table.context("retained task has no table")?.number);
+        }
+        if let [number] = task_numbers.as_slice() {
+            result.singleton_task = Some(*number);
+        }
+        for (process, (reference, target)) in processes {
+            let binding = self.binding_id(reference)?;
+            ensure!(
+                wire_id(&binding.object)? == process,
+                "retained workflow process table owner differs"
+            );
+            let number = binding
+                .table
+                .context("retained process has no table")?
+                .number;
+            let points = self
+                .names
+                .number_of(&binding.object, process_layout::POINT_TABLE)
+                .context("retained process has no route-point allocation")?;
+            if target == owner {
+                result.processes.push((number, points));
+            }
+        }
+        Ok(result)
+    }
+
     fn allocation(
         &self,
         entries: &[Entry],
@@ -607,7 +706,17 @@ impl<'a> References<'a> {
                         })
                         .collect::<Vec<_>>();
                     let id = wire_id(&facts.generated_type("Ref")?.type_id)?;
-                    declarations.push((owner, kind.clone(), id, direct_fields));
+                    let displacement = if kind == calculation_layout::CHART_KIND
+                        && facts.number("ActionPeriodUse")? == 1
+                    {
+                        Some((
+                            u32::try_from(facts.number("CodeLength")?)?,
+                            u32::try_from(facts.number("DescriptionLength")?)?,
+                        ))
+                    } else {
+                        None
+                    };
+                    declarations.push((owner, kind.clone(), id, direct_fields, displacement));
                 }
             }
             let reserved = crate::restructure::bootstrap::initial_post_constants_reservations(
@@ -631,7 +740,7 @@ impl<'a> References<'a> {
             active_or_staged_identities,
         };
         let mut field_identities = BTreeSet::new();
-        for (owner, kind, reference, attributes) in declarations {
+        for (owner, kind, reference, attributes, displacement) in declarations {
             let entry = self.binding_id(reference)?;
             ensure!(
                 wire_id(&entry.object)? == owner,
@@ -653,6 +762,33 @@ impl<'a> References<'a> {
                         .insert(point, format!("{}{point}", process_layout::POINT_TABLE))
                         .is_none(),
                     "duplicate reference ledger point table"
+                );
+            }
+            if let Some((code_length, description_length)) = displacement {
+                let number = self
+                    .names
+                    .number_of(&entry.object, calculation_layout::DISPLACEMENT_TABLE)
+                    .context("reference ledger calculation displacement absent")?;
+                let relation = format!("{}{number}", calculation_layout::DISPLACEMENT_TABLE);
+                let position = self
+                    .schema
+                    .position(&relation)
+                    .context("reference ledger displacement relation absent")?;
+                let view = self.schema.view(position)?;
+                let expected = ibcmd_restructure::schema::calculation_chart_entries(
+                    table.number,
+                    Some(number),
+                    code_length,
+                    description_length,
+                    true,
+                    &[],
+                )?;
+                ensure!(
+                    view.number()? == number
+                        && view.owner_name().is_empty()
+                        && expected.last() == self.schema.tables().get(position)
+                        && ledger.tables.insert(number, relation).is_none(),
+                    "duplicate or inconsistent reference ledger displacement table"
                 );
             }
             for id in attributes {

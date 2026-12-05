@@ -15,6 +15,14 @@ use crate::restructure::catalog::{
     ATTRIBUTES, AttributeFacts, CatalogFacts, DOCUMENT_ATTRIBUTES, DOCUMENT_TABULAR_SECTIONS,
     OwnerRecord, SectionFacts, attribute_body, md_base, number_at, record_positions, section,
 };
+use ibcmd_restructure::schema::{
+    account_chart_layout as accounts, business_task_layout as workflow,
+    calculation_layout as calculation, characteristic_chart_layout as characteristics,
+};
+
+mod retained_physical;
+pub use retained_physical::RetainedPhysicalOwner;
+pub(crate) use retained_physical::WorkflowShape;
 
 /// The kinds the plan handles, in the order the platform walks the kinds of a configuration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -22,6 +30,11 @@ pub enum ObjectKind {
     ExchangePlan,
     Catalog,
     Document,
+    CharacteristicChart,
+    AccountChart,
+    CalculationChart,
+    BusinessProcess,
+    Task,
 }
 
 impl ObjectKind {
@@ -31,6 +44,11 @@ impl ObjectKind {
             Self::ExchangePlan => EXCHANGE_PLAN_KIND,
             Self::Catalog => ibcmd_restructure::service_cache::CATALOG_KIND,
             Self::Document => ibcmd_restructure::service_cache::DOCUMENT_KIND,
+            Self::CharacteristicChart => characteristics::KIND,
+            Self::AccountChart => accounts::KIND,
+            Self::CalculationChart => calculation::CHART_KIND,
+            Self::BusinessProcess => workflow::BUSINESS_PROCESS,
+            Self::Task => workflow::TASK,
         }
     }
 
@@ -40,6 +58,11 @@ impl ObjectKind {
             Self::ExchangePlan => ibcmd_restructure::names::EXCHANGE_NODE_KIND,
             Self::Catalog => "Reference",
             Self::Document => "Document",
+            Self::CharacteristicChart => characteristics::TABLE_KIND,
+            Self::AccountChart => accounts::TABLE_KIND,
+            Self::CalculationChart => calculation::CHART_TABLE,
+            Self::BusinessProcess => workflow::PROCESS_TABLE,
+            Self::Task => workflow::TASK_TABLE,
         }
     }
 
@@ -49,6 +72,11 @@ impl ObjectKind {
             Self::ExchangePlan => "ExchangePlanObject",
             Self::Catalog => "CatalogObject",
             Self::Document => "DocumentObject",
+            Self::CharacteristicChart => characteristics::OBJECT_XDTO,
+            Self::AccountChart => accounts::OBJECT_XDTO,
+            Self::CalculationChart => "ChartOfCalculationTypesObject",
+            Self::BusinessProcess => "BusinessProcessObject",
+            Self::Task => "TaskObject",
         }
     }
 
@@ -75,6 +103,54 @@ impl ObjectKind {
                 "PredefinedDataName",
             ],
             Self::Document => &["Ref", "DeletionMark", "Date", "Number", "Posted"],
+            Self::CharacteristicChart => &[
+                "IsFolder",
+                "Ref",
+                "DeletionMark",
+                "Parent",
+                "Code",
+                "Description",
+                "ValueType",
+                "PredefinedDataName",
+            ],
+            Self::AccountChart => &[
+                "Ref",
+                "DeletionMark",
+                "Parent",
+                "Code",
+                "Description",
+                "Order",
+                "Type",
+                "OffBalance",
+                "PredefinedDataName",
+            ],
+            Self::CalculationChart => &[
+                "Ref",
+                "DeletionMark",
+                "Code",
+                "Description",
+                "ActionPeriodIsBasic",
+                "PredefinedDataName",
+            ],
+            Self::BusinessProcess => &[
+                "Ref",
+                "DeletionMark",
+                "Date",
+                "Number",
+                "Completed",
+                "HeadTask",
+                "Started",
+            ],
+            Self::Task => &[
+                "Ref",
+                "DeletionMark",
+                "Date",
+                "Number",
+                "Description",
+                "BusinessProcess",
+                "RoutePoint",
+                "Executed",
+            ],
         }
     }
 
@@ -112,6 +188,59 @@ impl ObjectKind {
                 "Number",
                 "Posted",
             ],
+            Self::CharacteristicChart => &[
+                "ID",
+                "Version",
+                "Marked",
+                "PredefinedID",
+                "ParentID",
+                "Folder",
+                "Code",
+                "Description",
+                "Type",
+            ],
+            Self::AccountChart => &[
+                "ID",
+                "Version",
+                "Marked",
+                "PredefinedID",
+                "ParentID",
+                "Code",
+                "Description",
+                "OrderField",
+                "Kind",
+                "OffBalance",
+            ],
+            Self::CalculationChart => &[
+                "ID",
+                "Version",
+                "Marked",
+                "PredefinedID",
+                "Code",
+                "Description",
+                "BaseAsAct",
+            ],
+            Self::BusinessProcess => &[
+                "ID",
+                "Version",
+                "Marked",
+                "Date_Time",
+                "Completed",
+                "Number",
+                "HeadTask",
+                "Started",
+            ],
+            Self::Task => &[
+                "ID",
+                "Version",
+                "Marked",
+                "BusinessProcess",
+                "Point",
+                "Date_Time",
+                "Number",
+                "Name",
+                "Executed",
+            ],
         }
     }
 
@@ -125,6 +254,18 @@ impl ObjectKind {
             }
             Self::Catalog => ATTRIBUTES,
             Self::Document => DOCUMENT_ATTRIBUTES,
+            _ => ibcmd_restructure::descriptor::layout(self.metadata_kind())
+                .expect("retained physical owner layout")
+                .collections
+                .iter()
+                .find_map(|(class, collection)| {
+                    matches!(
+                        collection,
+                        ibcmd_restructure::descriptor::Coll::Children("Attribute", _)
+                    )
+                    .then_some(*class)
+                })
+                .expect("schema-declared direct attribute collection"),
         }
     }
 
@@ -133,7 +274,21 @@ impl ObjectKind {
             Self::ExchangePlan => "exchange plan",
             Self::Catalog => "catalog",
             Self::Document => "document",
+            _ => self.metadata_kind(),
         }
+    }
+
+    /// The additional retained families have exact physical projections,
+    /// independent of the Catalog and Document initial-creation paths.
+    pub fn retained_physical(kind: &str) -> Option<Self> {
+        Some(match kind {
+            characteristics::KIND => Self::CharacteristicChart,
+            accounts::KIND => Self::AccountChart,
+            calculation::CHART_KIND => Self::CalculationChart,
+            workflow::BUSINESS_PROCESS => Self::BusinessProcess,
+            workflow::TASK => Self::Task,
+            _ => return None,
+        })
     }
 }
 
@@ -388,6 +543,7 @@ pub enum ObjectFacts {
     ExchangePlan(RetainedExchangePlan),
     Catalog(CatalogFacts),
     Document(DocumentFacts),
+    RetainedPhysical(RetainedPhysicalOwner),
 }
 
 impl ObjectFacts {
@@ -412,6 +568,7 @@ impl ObjectFacts {
             Self::ExchangePlan(_) => ObjectKind::ExchangePlan,
             Self::Catalog(_) => ObjectKind::Catalog,
             Self::Document(_) => ObjectKind::Document,
+            Self::RetainedPhysical(facts) => facts.kind,
         }
     }
 
@@ -420,6 +577,7 @@ impl ObjectFacts {
             Self::ExchangePlan(facts) => &facts.uuid,
             Self::Catalog(facts) => &facts.uuid,
             Self::Document(facts) => &facts.uuid,
+            Self::RetainedPhysical(facts) => &facts.uuid,
         }
     }
 
@@ -428,6 +586,7 @@ impl ObjectFacts {
             Self::ExchangePlan(facts) => &facts.name,
             Self::Catalog(facts) => &facts.name,
             Self::Document(facts) => &facts.name,
+            Self::RetainedPhysical(facts) => &facts.name,
         }
     }
 
@@ -436,6 +595,7 @@ impl ObjectFacts {
             Self::ExchangePlan(facts) => &facts.attributes,
             Self::Catalog(facts) => &facts.attributes,
             Self::Document(facts) => &facts.attributes,
+            Self::RetainedPhysical(facts) => &facts.attributes,
         }
     }
 
@@ -444,6 +604,7 @@ impl ObjectFacts {
             Self::ExchangePlan(_) => &[],
             Self::Catalog(facts) => &facts.sections,
             Self::Document(facts) => &facts.sections,
+            Self::RetainedPhysical(_) => &[],
         }
     }
 
@@ -452,6 +613,7 @@ impl ObjectFacts {
     pub fn shape(&self) -> Vec<(&'static str, i64)> {
         match self {
             Self::ExchangePlan(_) => Vec::new(),
+            Self::RetainedPhysical(_) => Vec::new(),
             Self::Catalog(facts) => vec![
                 ("Hierarchical", i64::from(facts.hierarchical)),
                 ("HierarchyType", facts.hierarchy_type),
@@ -480,6 +642,7 @@ impl ObjectFacts {
     pub fn check_supported(&self, own_attributes: bool) -> Result<()> {
         match self {
             Self::ExchangePlan(_) => {}
+            Self::RetainedPhysical(_) => {}
             Self::Catalog(facts) => {
                 if facts.owners != 0 && own_attributes {
                     bail!(
@@ -509,6 +672,7 @@ impl ObjectFacts {
             Self::ExchangePlan(_) => false,
             Self::Catalog(_) => has_folder && matches!(attribute.usage, Some(0) | Some(1)),
             Self::Document(_) => false,
+            Self::RetainedPhysical(facts) => facts.nullable(attribute, has_folder),
         }
     }
 }

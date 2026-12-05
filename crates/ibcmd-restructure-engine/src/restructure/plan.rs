@@ -1058,7 +1058,10 @@ fn collect_order(node: &Brace, out: &mut HashMap<String, usize>) {
         members.get(1).and_then(Brace::as_atom),
     ) && (class == ROOT_CATALOGS
         || class == ROOT_DOCUMENTS
-        || class == ibcmd_restructure::service_cache::EXCHANGE_PLAN_CLASS)
+        || class == ibcmd_restructure::service_cache::EXCHANGE_PLAN_CLASS
+        || crate::restructure::caches::root::kind_of_class(class)
+            .and_then(ObjectKind::retained_physical)
+            .is_some())
         && let Ok(count) = count.parse::<usize>()
         && members.len() == count + 2
         && members[2..].iter().all(|member| member.as_atom().is_some())
@@ -1180,6 +1183,11 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
                     if owner.as_slice() == [ibcmd_restructure::service_cache::EXCHANGE_PLAN_KIND] {
                         crate::restructure::object::RetainedExchangePlan::parse(&parsed)
                             .map(ObjectFacts::ExchangePlan)
+                    } else if let [family] = owner.as_slice()
+                        && let Some(kind) = ObjectKind::retained_physical(family)
+                    {
+                        crate::restructure::object::RetainedPhysicalOwner::parse(kind, &parsed)
+                            .map(ObjectFacts::RetainedPhysical)
                     } else {
                         Err(original).with_context(|| {
                             format!(
@@ -1209,8 +1217,8 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     if options.name_allocation == NameAllocation::Platform85_1529
         || prepared.iter().any(|item| {
             matches!(
-                item.old.kind(),
-                ObjectKind::Document | ObjectKind::ExchangePlan
+                item.old,
+                ObjectFacts::Document(_) | ObjectFacts::ExchangePlan(_) | ObjectFacts::RetainedPhysical(_)
             ) && !item.change.removed.is_empty()
         })
     {
@@ -1235,6 +1243,19 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     // The platform walks the kinds in the configuration's order and the objects of a kind in the order
     // the configuration's descriptor lists them (traced: the types case; not by table number, not by name).
     if prepared.len() > 1 {
+        // The measured cross-family incremental walk is established for
+        // Catalog/Document/ExchangePlan only. Initial physical allocation
+        // phases cannot establish the order of a retained mixed-family
+        // stage: never publish guesses for the shared field counter.
+        anyhow::ensure!(
+            !prepared
+                .iter()
+                .any(|item| matches!(item.old, ObjectFacts::RetainedPhysical(_)))
+                || prepared
+                    .iter()
+                    .all(|item| item.old.kind() == prepared[0].old.kind()),
+            "mixed retained physical-family allocation order has not been established"
+        );
         let order = configuration_order(inputs)?;
         let mut keyed = Vec::new();
         for item in prepared {
@@ -1508,6 +1529,59 @@ fn plan_object(
     let new_facts = &item.new;
     let kind = new_facts.kind();
     let object = format!("{}{}", kind.table_kind(), item.number);
+    // Construct the full own-field preimage, including the standard
+    // companion relations, from the same projection as initial publication.
+    let mut typed_companions = BTreeSet::new();
+    if let ObjectFacts::RetainedPhysical(owner) = &item.old {
+        stored.references.require_owner(
+            &owner.uuid,
+            &owner.ref_type,
+            item.number,
+            kind.table_kind(),
+        )?;
+        let workflow = if matches!(kind, ObjectKind::BusinessProcess | ObjectKind::Task) {
+            stored.references.workflow_shape(&owner.uuid)?
+        } else {
+            Default::default()
+        };
+        let fields = owner
+            .attributes
+            .iter()
+            .map(|attribute| {
+                let number = stored
+                    .main_names
+                    .number_of(
+                        &attribute.uuid,
+                        ibcmd_restructure::names::ATTRIBUTE_FIELD_KIND,
+                    )
+                    .context("retained physical attribute allocation absent")?;
+                Ok(FieldEntry::new(
+                    &format!("Fld{number}"),
+                    owner.nullable(attribute, owner.has_folder()),
+                    stored.references.types(attribute)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (index, expected) in owner
+            .entries(item.number, stored.main_names, &workflow, fields)?
+            .into_iter()
+            .enumerate()
+        {
+            let view = TableView::new(&expected)?;
+            let position = stored
+                .schema
+                .position(view.name())
+                .context("retained typed owner relation is absent")?;
+            anyhow::ensure!(
+                expected == stored.schema.tables()[position],
+                "retained physical owner schema differs from initial typed projection: {}",
+                view.name()
+            );
+            if index != 0 {
+                typed_companions.insert(view.name().to_owned());
+            }
+        }
+    }
     // The tables the object's other names stand for. The change-registration table of an exchange
     // plan (`ReferenceChngR`, `DocumentChngR`) is not rebuilt with the object (cases a2, b); the
     // predefined-data table (`RefSInf`) is empty for a catalog without predefined items and was not
@@ -1522,7 +1596,7 @@ fn plan_object(
         if stored.schema.position(&table).is_none() {
             continue;
         }
-        let harmless = if entry.kind == change_registration {
+        let harmless = if typed_companions.contains(&table) || entry.kind == change_registration {
             true
         } else if entry.kind == "RefSInf" {
             !stored.predefined.contains(&table)
@@ -1601,8 +1675,10 @@ fn plan_object(
         // by the stored metadata, not merely a field with the same number.
         let typed = stored.references.types(attribute);
         let types = if reusable.is_some()
-            || matches!(kind, ObjectKind::Document | ObjectKind::ExchangePlan)
-        {
+            || matches!(
+                item.old,
+                ObjectFacts::Document(_) | ObjectFacts::ExchangePlan(_) | ObjectFacts::RetainedPhysical(_)
+            ) {
             Some(typed?)
         } else {
             typed.ok()
@@ -2452,15 +2528,25 @@ fn check_object(old: &ObjectFacts, new: &ObjectFacts, change: &Change) -> Result
     if old.kind() != new.kind() || old.uuid() != new.uuid() || old.uuid() != change.owner {
         bail!("the changed descriptor is not the object the attributes sit in");
     }
-    if let (ObjectFacts::ExchangePlan(before), ObjectFacts::ExchangePlan(after)) = (old, new) {
-        before.check_attribute_membership(after)?;
-        let old_ids = before
-            .attributes
+    let exact_membership = match (old, new) {
+        (ObjectFacts::ExchangePlan(before), ObjectFacts::ExchangePlan(after)) => {
+            before.check_attribute_membership(after)?;
+            true
+        }
+        (ObjectFacts::RetainedPhysical(before), ObjectFacts::RetainedPhysical(after)) => {
+            before.check_attribute_membership(after)?;
+            true
+        }
+        _ => false,
+    };
+    if exact_membership {
+        let old_ids = old
+            .attributes()
             .iter()
             .map(|attribute| attribute.uuid.clone())
             .collect::<BTreeSet<_>>();
-        let new_ids = after
-            .attributes
+        let new_ids = new
+            .attributes()
             .iter()
             .map(|attribute| attribute.uuid.clone())
             .collect::<BTreeSet<_>>();
@@ -2469,7 +2555,7 @@ fn check_object(old: &ObjectFacts, new: &ObjectFacts, change: &Change) -> Result
                 && change.reindexed.is_empty()
                 && change.added.iter().eq(new_ids.difference(&old_ids))
                 && change.removed.iter().eq(old_ids.difference(&new_ids)),
-            "retained ExchangePlan requires only own direct attribute membership changes"
+            "retained physical owner requires only own direct attribute membership changes"
         );
     }
     let (before, after) = (old.shape(), new.shape());

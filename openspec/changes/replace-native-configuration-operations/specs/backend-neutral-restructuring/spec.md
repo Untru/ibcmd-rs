@@ -112,6 +112,26 @@ allocation independently of the storage backend.
 - **WHEN** the owner has a changed registration identity, distributed registration, an unproved field allocation, an inconsistent descriptor or another unrepresented structural change
 - **THEN** the backend SHALL refuse before publication without replacing the staged preimage or the previous recovery state
 
+### Requirement: Retained physical reference-owner membership shares the structural model
+
+The engine SHALL use the retained own-field membership plan for represented characteristic,
+account and calculation charts, business processes and tasks. It SHALL bind the original
+physical schema, standard companion relations, member identities and process/task dependency
+graph before accepting a change. The generic copy/recovery plan SHALL preserve all unrelated
+fields, rows and indexes.
+
+#### Scenario: Retained physical reference-owner adds or removes a direct field
+
+- **WHEN** a represented retained owner changes only its unindexed own Attribute membership
+- **THEN** the planner derives its original table from the shared typed family projection and
+  publishes the exact changed field, registry and XDTO with the common data-preserving plan
+
+#### Scenario: The declared owner shape or companion graph is inconsistent
+
+- **WHEN** retained member order, unrelated descriptor state, standard relation, generated type
+  or process/task inverse graph differs, or an unsupported physical member is present
+- **THEN** the planner refuses before publication and leaves the base unchanged
+
 ### Requirement: Retire retained own fields without prematurely recycling names
 
 The typed structural planner SHALL distinguish removal of a live field from

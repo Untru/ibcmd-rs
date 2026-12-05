@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};
-use ibcmd_restructure::service_cache::{CATALOG_KIND, DOCUMENT_KIND, EXCHANGE_PLAN_KIND};
+use ibcmd_restructure::service_cache::CATALOG_KIND;
 
 use crate::apply_check::{ChangeOp, NoteEvidence, ObjectOp, RuleId, Verdict, s1};
 
@@ -40,7 +40,7 @@ pub(super) fn admit(
     );
     ensure!(
         check.objects.iter().all(|object| {
-            [CATALOG_KIND, DOCUMENT_KIND, EXCHANGE_PLAN_KIND].contains(&object.kind.as_str())
+            s1::retained_own_attribute_kind(&object.kind)
                 && object.op == ObjectOp::Changed
                 && object.changes != 0
         }),
@@ -54,7 +54,7 @@ pub(super) fn admit(
     ensure!(
         classification.refusals.iter().all(|refusal| removes && refusal.rule == RuleId::DeletedRowNotEmpty)
             && classification.operations.iter().all(|operation| {
-                matches!(operation, s1::S1Operation::AddAttribute { object, .. } | s1::S1Operation::DeleteAttribute { object, .. } if [CATALOG_KIND,DOCUMENT_KIND,EXCHANGE_PLAN_KIND].contains(&object.kind.as_str())
+                matches!(operation, s1::S1Operation::AddAttribute { object, .. } | s1::S1Operation::DeleteAttribute { object, .. } if s1::retained_own_attribute_kind(&object.kind)
                     && check.objects.iter().any(|descriptor| descriptor.kind==object.kind && descriptor.file_name.eq_ignore_ascii_case(&object.row)))
             }),
         "exact 1529 structural apply requires own reference-owner field membership operations"
