@@ -3343,17 +3343,15 @@ mod tests {
                     .with_structural_facts(&source, facts.clone().with_role_security(occupied))
                     .unwrap();
                 let assigned = plan_change(&source, &occupied, &stamp);
+                let empty = RoleSecurityCensus::read(|_, _| Ok(0)).unwrap();
+                let context = context
+                    .with_structural_facts(&source, facts.with_role_security(empty))
+                    .unwrap();
+                let plan = plan_change(&source, &context, &stamp).unwrap();
                 if preserves_assignments {
-                    let plan = assigned.expect("identity-stable optional Rights lifecycle");
-                    assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
-                    assert_eq!(plan.output().published_schema, source.published_schema);
-                    assert_eq!(plan.output().schema_storage, source.schema_storage);
-                    for name in &added {
-                        assert!(plan.output().active.iter().any(|row| &row.name == name));
-                    }
-                    for name in &removed {
-                        assert!(!plan.output().active.iter().any(|row| &row.name == name));
-                    }
+                    let assigned = assigned.expect("identity-stable optional Rights lifecycle");
+                    assert!(assigned.created_tables().is_empty());
+                    assert_eq!(assigned.output(), plan.output());
                 } else {
                     let error = assigned
                         .err()
@@ -3363,11 +3361,6 @@ mod tests {
                             .contains("requires the separate assigned-user security transition")
                     );
                 }
-                let empty = RoleSecurityCensus::read(|_, _| Ok(0)).unwrap();
-                let context = context
-                    .with_structural_facts(&source, facts.with_role_security(empty))
-                    .unwrap();
-                let plan = plan_change(&source, &context, &stamp).unwrap();
                 assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
                 assert_eq!(plan.output().published_schema, source.published_schema);
                 assert_eq!(plan.output().schema_storage, source.schema_storage);
