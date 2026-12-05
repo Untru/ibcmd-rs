@@ -7,7 +7,17 @@ use ibcmd_core::model::CanonicalConfiguration;
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree};
 use std::path::Path;
 
+mod borrowed_children;
+mod borrowed_common_modules;
+mod borrowed_compound;
+mod borrowed_descriptors;
+mod borrowed_enum_values;
+mod borrowed_form;
+mod borrowed_form_calls;
 mod borrowed_languages;
+mod borrowed_nested_forms;
+mod borrowed_predefined;
+mod borrowed_type;
 mod bounded;
 mod codec;
 mod directory;

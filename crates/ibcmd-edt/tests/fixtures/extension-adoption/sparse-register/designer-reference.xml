@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+	<InformationRegister uuid="d1000000-0000-4000-8000-0000000000e1">
+		<InternalInfo>
+			<xr:GeneratedType name="InformationRegisterRecord.ProbeSparseHistory" category="Record">
+				<xr:TypeId>a1000000-0000-4000-8000-00000000e001</xr:TypeId>
+				<xr:ValueId>a1000000-0000-4000-8000-00000000e002</xr:ValueId>
+			</xr:GeneratedType>
+			<xr:GeneratedType name="InformationRegisterManager.ProbeSparseHistory" category="Manager">
+				<xr:TypeId>a1000000-0000-4000-8000-00000000e003</xr:TypeId>
+				<xr:ValueId>a1000000-0000-4000-8000-00000000e004</xr:ValueId>
+			</xr:GeneratedType>
+			<xr:GeneratedType name="InformationRegisterSelection.ProbeSparseHistory" category="Selection">
+				<xr:TypeId>a1000000-0000-4000-8000-00000000e005</xr:TypeId>
+				<xr:ValueId>a1000000-0000-4000-8000-00000000e006</xr:ValueId>
+			</xr:GeneratedType>
+			<xr:GeneratedType name="InformationRegisterList.ProbeSparseHistory" category="List">
+				<xr:TypeId>a1000000-0000-4000-8000-00000000e007</xr:TypeId>
+				<xr:ValueId>a1000000-0000-4000-8000-00000000e008</xr:ValueId>
+			</xr:GeneratedType>
+			<xr:GeneratedType name="InformationRegisterRecordSet.ProbeSparseHistory" category="RecordSet">
+				<xr:TypeId>a1000000-0000-4000-8000-00000000e009</xr:TypeId>
+				<xr:ValueId>a1000000-0000-4000-8000-00000000e00a</xr:ValueId>
+			</xr:GeneratedType>
+			<xr:GeneratedType name="InformationRegisterRecordKey.ProbeSparseHistory" category="RecordKey">
+				<xr:TypeId>a1000000-0000-4000-8000-00000000e00b</xr:TypeId>
+				<xr:ValueId>a1000000-0000-4000-8000-00000000e00c</xr:ValueId>
+			</xr:GeneratedType>
+			<xr:GeneratedType name="InformationRegisterRecordManager.ProbeSparseHistory" category="RecordManager">
+				<xr:TypeId>a1000000-0000-4000-8000-00000000e00d</xr:TypeId>
+				<xr:ValueId>a1000000-0000-4000-8000-00000000e00e</xr:ValueId>
+			</xr:GeneratedType>
+		</InternalInfo>
+		<Properties>
+			<ObjectBelonging>Adopted</ObjectBelonging>
+			<Name>ProbeSparseHistory</Name>
+			<Comment>older reference</Comment>
+			<ExtendedConfigurationObject>b1000000-0000-4000-8000-0000000000e1</ExtendedConfigurationObject>
+		</Properties>
+	</InformationRegister>
+</MetaDataObject>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:CommonModule xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:ext="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="55555555-5555-4555-8555-555555555555" extendedConfigurationObject="66666666-6666-4666-8666-666666666666">
+  <name>ImplicitModule</name>
+  <synonym>
+    <key>en</key>
+    <value>Implicit module</value>
+  </synonym>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="ext:CommonModuleExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <synonym>Extended</synonym>
+    <server>Checked</server>
+    <externalConnection>Checked</externalConnection>
+    <returnValuesReuse>Checked</returnValuesReuse>
+  </extension>
+  <server>true</server>
+  <externalConnection>false</externalConnection>
+  <returnValuesReuse>DontUse</returnValuesReuse>
+</mdclass:CommonModule>

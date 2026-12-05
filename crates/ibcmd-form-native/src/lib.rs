@@ -1573,12 +1573,23 @@ fn native_font_flag(value: &str) -> Option<bool> {
 /// `Catalogs/Запросы/Forms/ФормаАнализа` carries a `VeryHigh` on a tooltip
 /// with nothing else, which the constant used to drop.
 pub fn format_extended_tooltip(id: &str, name: &str, display_importance: &str) -> String {
+    format_extended_tooltip_with_identity(
+        &format!("{{{id},{FORM_ITEM_NAMESPACE_UUID}}}"),
+        name,
+        display_importance,
+    )
+}
+
+fn format_extended_tooltip_with_identity(
+    identity: &str,
+    name: &str,
+    display_importance: &str,
+) -> String {
     format!(
-        "{{12,{{{id},{ns}}},0,0,0,0,{name},{{1,0}},{{1,0}},1,0,0,2,2,{{3,4,{{0}}}},\
+        "{{12,{identity},0,0,0,0,{name},{{1,0}},{{1,0}},1,0,0,2,2,{{3,4,{{0}}}},\
          {{7,3,0,1,100}},{{0,0,0}},1,{{5,0,0,3,0,{{0,1,0}},{{3,4,{{0}}}},{{3,4,{{0}}}},\
          {{3,0,{{0}},0,1,0,{appearance}}}}},0,1,2,{{1,{{1,0}},0}},0,0,1,0,0,1,0,3,3,\
          {display_importance},0}}",
-        ns = FORM_ITEM_NAMESPACE_UUID,
         name = quoted(name),
         appearance = DEFAULT_APPEARANCE_UUID,
     )
@@ -1588,6 +1599,20 @@ pub fn format_extended_tooltip(id: &str, name: &str, display_importance: &str) -
 /// when the menu carries nothing but its own name.
 pub fn format_field_context_menu(
     id: &str,
+    name: &str,
+    autofill: Option<bool>,
+    children: &[(&str, String)],
+) -> String {
+    format_field_context_menu_with_identity(
+        &format!("{{{id},{FORM_ITEM_NAMESPACE_UUID}}}"),
+        name,
+        autofill,
+        children,
+    )
+}
+
+fn format_field_context_menu_with_identity(
+    identity: &str,
     name: &str,
     autofill: Option<bool>,
     children: &[(&str, String)],
@@ -1606,13 +1631,26 @@ pub fn format_field_context_menu(
         records.push_str(record);
     }
     format!(
-        "{{22,{{{id},{ns}}},0,0,0,8,{name},{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},\
+        "{{22,{identity},0,0,0,8,{name},{{1,0}},{{1,0}},0,1,0,0,0,2,2,{{3,4,{{0}}}},\
          {{7,3,0,1,100}},{{0,0,0}},1,{{1,{autofill}}},{count}{records},1,0,0,0,3,3,0}}",
-        ns = FORM_ITEM_NAMESPACE_UUID,
         name = quoted(name),
         autofill = u8::from(autofill.unwrap_or(true)),
         count = children.len(),
     )
+}
+
+/// The implicit empty service records of a direct LabelField table column.
+/// The physical identity is anonymous; the exporter assigns visible XML IDs.
+pub fn format_implicit_label_column_services(name: &str) -> (String, String) {
+    (
+        format_field_context_menu_with_identity("{0}", &format!("{name}ContextMenu"), None, &[]),
+        format_implicit_extended_tooltip(name),
+    )
+}
+
+/// A context's implicit empty tooltip uses the anonymous item identity.
+pub fn format_implicit_extended_tooltip(name: &str) -> String {
+    format_extended_tooltip_with_identity("{0}", &format!("{name}ExtendedTooltip"), "0")
 }
 
 /// A field, as the body stores it.
@@ -6291,6 +6329,16 @@ pub struct NativeTableAddition<'a> {
 }
 
 pub fn format_table_addition(addition: &NativeTableAddition<'_>) -> Option<String> {
+    format_table_addition_with_identity(
+        &format!("{{{},{FORM_ITEM_NAMESPACE_UUID}}}", addition.id),
+        addition,
+    )
+}
+
+fn format_table_addition_with_identity(
+    identity: &str,
+    addition: &NativeTableAddition<'_>,
+) -> Option<String> {
     let tooltip_representation = root_code(
         addition.tooltip_representation,
         // The whole table the exporter decodes (form_schema.rs
@@ -6325,11 +6373,9 @@ pub fn format_table_addition(addition: &NativeTableAddition<'_>) -> Option<Strin
         "0",
     )?;
     Some(format!(
-        "{{5,{{{id},{ns}}},0,0,0,{kind},{name},{title},{tooltip_title},{visible},{enabled},\
+        "{{5,{identity},0,0,0,{kind},{name},{title},{tooltip_title},{visible},{enabled},\
          {tooltip_representation},1,{payload},1,{context_menu},1,{extended_tooltip},2,\
          {source_member},{children},{align},3,{importance}}}",
-        id = addition.id,
-        ns = FORM_ITEM_NAMESPACE_UUID,
         kind = addition.kind,
         name = quoted(addition.name),
         title = addition.title,
@@ -6348,6 +6394,11 @@ pub fn format_table_addition(addition: &NativeTableAddition<'_>) -> Option<Strin
         },
         children = addition.children,
     ))
+}
+
+/// An implicit search addition has the ordinary payload and an anonymous ID.
+pub fn format_implicit_table_addition(addition: &NativeTableAddition<'_>) -> Option<String> {
+    format_table_addition_with_identity("{0}", addition)
 }
 
 /// Member 13 of a `<SearchStringAddition>` -- eleven slots, four of them read.
@@ -7411,6 +7462,36 @@ pub fn format_form_value_list_element_type(type_pattern: &str) -> String {
 /// The stored call type of a primary `ChangeAndValidate` command action.
 pub const CHANGE_AND_VALIDATE_ACTION_CODE: &str = "3";
 
+/// The adopted callback of a command with one explicit action.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum FormCommandActionCallType {
+    #[default]
+    Before,
+    After,
+    Override,
+    ChangeAndValidate,
+}
+
+impl FormCommandActionCallType {
+    pub fn from_xml(value: &str) -> Option<Self> {
+        Some(match value {
+            "Before" => Self::Before,
+            "After" => Self::After,
+            "Override" => Self::Override,
+            "ChangeAndValidate" => Self::ChangeAndValidate,
+            _ => return None,
+        })
+    }
+
+    pub const fn primary_code(self) -> &'static str {
+        match self {
+            Self::Before | Self::After => "0",
+            Self::Override => "2",
+            Self::ChangeAndValidate => CHANGE_AND_VALIDATE_ACTION_CODE,
+        }
+    }
+}
+
 /// A form command, as the body stores it.
 ///
 /// Nineteen members, told apart from an attribute by the namespace in its id
@@ -7441,7 +7522,7 @@ pub struct NativeFormCommand<'a> {
     /// `<Action>`: the procedure the command runs.
     pub action: &'a str,
     pub extra_actions: &'a [String],
-    pub primary_action_change_and_validate: bool,
+    pub action_call_type: FormCommandActionCallType,
     /// `<Representation>`: `Text`, `Picture`, `TextPicture` or `Auto`.
     pub representation: Option<&'a str>,
     pub modifies_saved_data: bool,
@@ -7465,7 +7546,7 @@ impl Default for NativeFormCommand<'_> {
             picture: "{4,0,{0},\"\",-1,-1,1,0,\"\"}",
             action: "",
             extra_actions: &[],
-            primary_action_change_and_validate: false,
+            action_call_type: FormCommandActionCallType::Before,
             representation: None,
             modifies_saved_data: false,
             functional_options: "{0,0}",
@@ -7497,20 +7578,29 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         &[("Use", "0"), ("DontUse", "1"), ("Auto", "2")],
         "2",
     )?;
-    let extra_actions: String = command
-        .extra_actions
-        .iter()
-        .map(|handler| format!(",{},1", quoted(handler)))
-        .collect();
-    let bindings = command.extra_actions.len() + 1;
-    let primary_action_call_type = if command.primary_action_change_and_validate {
-        if command.action.is_empty() || !command.extra_actions.is_empty() {
-            return None;
-        }
-        CHANGE_AND_VALIDATE_ACTION_CODE
+    let call_type = command.action_call_type;
+    if call_type != FormCommandActionCallType::Before
+        && (command.action.is_empty() || !command.extra_actions.is_empty())
+    {
+        return None;
+    }
+    // Native 8.3.27 BER710 places an After-only command in the second
+    // binding, leaving the ordinary primary slot empty. Override uses the
+    // primary slot with code 2.
+    let (action, bindings, extra_actions) = if call_type == FormCommandActionCallType::After {
+        ("", 2, format!(",{},1", quoted(command.action)))
     } else {
-        "0"
+        (
+            command.action,
+            command.extra_actions.len() + 1,
+            command
+                .extra_actions
+                .iter()
+                .map(|handler| format!(",{},1", quoted(handler)))
+                .collect(),
+        )
     };
+    let primary_action_call_type = call_type.primary_code();
     Some(format!(
         "{{9,{{{id},{ns}}},{name},{title},{tooltip},{use_always},{picture_index},{picture},\
          {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},{bindings},{primary_action_call_type}{extra_actions},0,\
@@ -7523,7 +7613,7 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         use_always = command.use_always,
         picture_index = command.picture_index,
         picture = command.picture,
-        action = quoted(command.action),
+        action = quoted(action),
         modifies = u8::from(command.modifies_saved_data),
         options = command.functional_options,
         fourteenth = command.fourteenth,
@@ -7549,7 +7639,7 @@ fn writes_change_and_validate_in_the_primary_call_type_slot() {
     let command = NativeFormCommand {
         action: "RunHandler",
         representation: Some("Text"),
-        primary_action_change_and_validate: true,
+        action_call_type: FormCommandActionCallType::ChangeAndValidate,
         ..NativeFormCommand::default()
     };
     let record = format_form_command(&command).unwrap();
