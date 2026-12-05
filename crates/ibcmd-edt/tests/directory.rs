@@ -472,6 +472,33 @@ fn edt_extension_adoption_retains_base_form_and_checked_types() {
     let disk_tree = read_xml_source(disk.stage_root(), ReaderLimits::default()).unwrap();
     assert_adoption_fixture(&disk_tree, &memory.tree);
 
+    let typed = std::fs::read(fixture.join("typed-common-event.form")).unwrap();
+    let typed = replace_fixture_source(
+        input.tree(),
+        "src/CommonForms/InheritedPanel/Form.form",
+        &typed,
+    );
+    let typed_memory = edt_to_xml(&typed, &options()).unwrap();
+    assert_adoption_fixture(&typed_memory.tree, &memory.tree);
+
+    let path = "CommonForms/InheritedPanel/Form.form";
+    let legacy = std::fs::read_to_string(fixture.join("adopted-common-form").join(path)).unwrap();
+    let marker_in_comment = legacy
+        .replace("<form:Form ", "<!-- EventHandlerExtension -->\n<form:Form ")
+        .replace("<event>OnCreateAtServer</event>", "<event>OnOpen</event>");
+    let changed = replace_fixture_source(
+        input.tree(),
+        &format!("src/{path}"),
+        marker_in_comment.as_bytes(),
+    );
+    let error = edt_to_xml(&changed, &options()).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported event binding in adopted common form"),
+        "{error}"
+    );
+
     for (path, expected) in [
         (
             "Configuration.xml",

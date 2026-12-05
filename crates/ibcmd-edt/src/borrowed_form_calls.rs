@@ -16,6 +16,7 @@ const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 pub(crate) struct Calls {
     bindings: BTreeMap<(String, String), CallBinding>,
     additional_root_events: BTreeMap<(String, String), Vec<String>>,
+    typed: bool,
 }
 
 struct CallBinding {
@@ -30,6 +31,10 @@ impl Calls {
 
     pub(crate) fn prepare_base(bytes: &[u8]) -> Result<Vec<u8>, EdtError> {
         Self::prepare_form(bytes, true).map(|(bytes, _)| bytes)
+    }
+
+    pub(crate) fn is_typed(&self) -> bool {
+        self.typed
     }
 
     fn prepare_form(bytes: &[u8], base: bool) -> Result<(Vec<u8>, Self), EdtError> {
@@ -134,6 +139,7 @@ impl Calls {
                     let event = required_text(element, "event")?;
                     let name = required_text(element, "name")?;
                     self.insert(event, name, mode)?;
+                    self.typed = true;
                     let handlers = remove_child(element, "callType");
                     return Ok(without_type(&handlers, &namespaces));
                 }
@@ -178,6 +184,7 @@ impl Calls {
                         return Err(EdtError::new("unsupported extension call type in BaseForm"));
                     }
                     self.insert(String::new(), name.clone(), mode)?;
+                    self.typed = true;
                     let mut normalized = without_type(element, &namespaces);
                     let reference = XmlReader::from_slice(br#"<action xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="form:FormCommandHandlerContainer"/>"#)
                         .map_err(EdtError::source)?;

@@ -4,6 +4,7 @@ use crate::{
     borrowed_compound::{self, Compound},
     borrowed_enum_values::EnumValues,
     borrowed_form,
+    borrowed_form_calls::Calls,
     borrowed_languages::{
         attribute, child, insert_before, leaf_text, namespace, remove_child, replace_child,
         require_unqualified_element, required_text, serialize, value,
@@ -172,6 +173,7 @@ pub(crate) struct BorrowedDescriptors {
     form_inputs: BTreeMap<String, Vec<u8>>,
     adopted_compound_assets: BTreeSet<String>,
     base_forms: BTreeMap<String, FormBody>,
+    common_form_calls: BTreeMap<String, Calls>,
     empty_command_interfaces: BTreeSet<String>,
 }
 
@@ -295,6 +297,22 @@ impl BorrowedDescriptors {
                     let bytes = borrowed_form::read(&root.join(&relative), version)
                         .map_err(|error| EdtError::new(format!("{relative}: {error}")))?;
                     result.base_forms.insert(relative, bytes);
+                    let form = format!("{directory}/{folder}/Form.form");
+                    let bytes = fs::read(root.join(&form)).map_err(EdtError::source)?;
+                    if [
+                        b"EventHandlerExtension".as_slice(),
+                        b"FormExtensionCommandHandlerContainer".as_slice(),
+                    ]
+                    .into_iter()
+                    .any(|token| bytes.windows(token.len()).any(|word| word == token))
+                    {
+                        let (body, calls) = Calls::prepare(&bytes)
+                            .map_err(|error| EdtError::new(format!("{form}: {error}")))?;
+                        if calls.is_typed() {
+                            result.common_form_calls.insert(form.clone(), calls);
+                            result.form_inputs.insert(form, body);
+                        }
+                    }
                 }
                 if shape.kind == "Subsystem" {
                     let sidecar = format!("{owner_path}/CommandInterface.cmi");
@@ -425,8 +443,14 @@ impl BorrowedDescriptors {
                     .join("CommonForms")
                     .join(&entry.name)
                     .join("Ext/Form.xml");
-                borrowed_form::attach(&output, &self.base_forms[&base], entry.own, version)
-                    .map_err(|error| EdtError::new(format!("{base}: {error}")))?;
+                let snapshot = &self.base_forms[&base];
+                let current = format!("CommonForms/{}/Form.form", entry.name);
+                if let Some(calls) = self.common_form_calls.get(&current) {
+                    borrowed_form::attach_nested(&output, Some(snapshot), entry.own, version, calls)
+                } else {
+                    borrowed_form::attach(&output, snapshot, entry.own, version)
+                }
+                .map_err(|error| EdtError::new(format!("{base}: {error}")))?;
             }
         }
         Ok(())
