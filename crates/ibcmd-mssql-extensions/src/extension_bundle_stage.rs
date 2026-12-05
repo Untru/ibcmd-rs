@@ -16,46 +16,14 @@ use crate::{
     },
     resources,
 };
-use ibcmd_schema::extension_registry::ExtensionCreationProfile;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Component, Path},
-};
+use ibcmd_core::path_policy::is_portable_path_component;
+use ibcmd_schema::extension_registry::{CONFIGINFO_STORAGE_NAME, ExtensionCreationProfile};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The same portable child-name rule used by directory bundle export. Never
 /// rename an extension to make a filesystem accept it.
 pub fn validate_bundle_name(name: &str) -> Result<(), Error> {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let device = matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        stem.strip_prefix(*prefix).is_some_and(|suffix| {
-            matches!(
-                suffix,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    });
-    if !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name.trim_end_matches([' ', '.']) == name
-        && !name
-            .chars()
-            .any(|ch| ch.is_control() || "<>:\"/\\|?*".contains(ch))
-        && !device
-        && matches!(
-            Path::new(name).components().next(),
-            Some(Component::Normal(_))
-        )
-        && Path::new(name).components().count() == 1
-    {
+    if is_portable_path_component(name) {
         Ok(())
     } else {
         Err(gate(format!(
@@ -336,7 +304,7 @@ fn active_graph(
     for entry in manifest.entries() {
         resources::check()?;
         let folded = folded_storage_name(&entry.logical_name);
-        if folded.is_empty() || folded == "configinfo" || !logical_names.insert(folded) {
+        if folded.is_empty() || folded == CONFIGINFO_STORAGE_NAME || !logical_names.insert(folded) {
             return Err(gate("ambiguous active extension logical names"));
         }
     }
@@ -454,7 +422,7 @@ impl BundlePreflight {
                 if row.attributes != 0
                     || row.part_no != 0
                     || folded.is_empty()
-                    || folded == "configinfo"
+                    || folded == CONFIGINFO_STORAGE_NAME
                     || !logical_names.insert(folded)
                 {
                     return Err(gate(
@@ -561,7 +529,7 @@ fn require_complete_stage(stage: &ExtensionStagePlan, graph: &MemberGraph) -> Re
     let configinfo = stage
         .rows()
         .iter()
-        .find(|row| row.logical_name == "configinfo")
+        .find(|row| row.logical_name == CONFIGINFO_STORAGE_NAME)
         .ok_or_else(|| gate("stage configinfo absent"))?;
     let root = CasHash::for_packed_bytes_checked(&configinfo.binary_data, &mut cancellation)
         .map_err(cas_error)?;

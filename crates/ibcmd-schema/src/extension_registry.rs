@@ -3,6 +3,9 @@
 
 pub struct ExtensionRegistryLayout;
 
+/// Logical CFE/CAS manifest row, not a metadata object or extension name.
+pub const CONFIGINFO_STORAGE_NAME: &str = "configinfo";
+
 /// Exact profiles with native empty-extension creation witnesses. The XML
 /// and storage versions are independent of the registry envelope version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
