@@ -21341,8 +21341,10 @@ fn strict_wrapper55_table_with_bag_records_for_test(pairs: usize, extra: &str) -
 fn settings_table_view_mode_and_named_item_detailed_representation_come_from_the_counted_bag() {
     for (ordinal, expected) in [("0", "All"), ("1", "QuickAccess")] {
         let item = strict_wrapper55_table_with_bag_records_for_test(
-            2,
-            &format!(r##"3,{{"#",c04ead79-749a-4981-915e-6fcb144f44e4,{ordinal}}},4,{{"B",0}},"##),
+            3,
+            &format!(
+                r##"3,{{"#",c04ead79-749a-4981-915e-6fcb144f44e4,{ordinal}}},4,{{"B",0}},13,{{"U"}},"##
+            ),
         );
         assert_eq!(item.table_settings_view_mode, Some(expected));
         assert_eq!(
@@ -21357,6 +21359,10 @@ fn settings_table_view_mode_and_named_item_detailed_representation_come_from_the
         // `ViewMode` before `SettingsNamedItemDetailedRepresentation`, and both
         // after the scalar properties they share the element with.
         assert!(at_view_mode < at_detailed, "{xml}");
+        assert!(
+            at_detailed < xml.find(r#"<RowFilter xsi:nil="true"/>"#).unwrap(),
+            "{xml}"
+        );
         assert!(
             xml.find("<AllowGettingCurrentRowURL>true</AllowGettingCurrentRowURL>")
                 .unwrap()

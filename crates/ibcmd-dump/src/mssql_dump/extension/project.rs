@@ -527,7 +527,8 @@ fn always_printed(element: &str) -> &'static [&'static str] {
 /// and forms in, whatever the order of the header list (upstream PR 387,
 /// `src/extension/adopted.rs`; `RecordSetModule` sits before the manager module
 /// as it does in the two registers of the БСП 8.3.27 extension).
-const BLOCK_STATE_ORDER: [&str; 17] = [
+const BLOCK_STATE_ORDER: [&str; 18] = [
+    "Synonym",
     "Predefined",
     "Module",
     "ObjectModule",
@@ -590,6 +591,25 @@ mod tests {
             projected,
             "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<MetaDataObject version=\"2.20\">\r\n\t<CommonModule uuid=\"eb50ccde-ac43-46b8-a693-56b559ca323a\">\r\n\t\t<InternalInfo>\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>Module</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>\r\n\t\t\t</xr:PropertyState>\r\n\t\t</InternalInfo>\r\n\t\t<Properties>\r\n\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n\t\t\t<Name>M</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<ExtendedConfigurationObject>640d7486-8abd-40aa-a244-2ed899b7225a</ExtendedConfigurationObject>\r\n\t\t\t<Server>true</Server>\r\n\t\t</Properties>\r\n\t</CommonModule>\r\n</MetaDataObject>"
         );
+    }
+
+    #[test]
+    fn extended_module_synonym_state_precedes_module_state() {
+        let mut header = module_header();
+        header.properties.push((
+            "cf4abea3-37b2-11d4-940f-008048da11f9".to_owned(),
+            STATE_EXTENDED,
+        ));
+        let projected = project_object_xml(MODULE_XML, &context(header)).unwrap();
+        let expected = concat!(
+            "<xr:Property>Synonym</xr:Property>\r\n",
+            "\t\t\t\t<xr:State>Extended</xr:State>\r\n",
+            "\t\t\t</xr:PropertyState>\r\n",
+            "\t\t\t<xr:PropertyState>\r\n",
+            "\t\t\t\t<xr:Property>Module</xr:Property>",
+        );
+        assert!(projected.contains(expected));
+        assert!(projected.contains("<Synonym/>"));
     }
 
     fn header(uuid: &str, properties: &[(&str, u8)]) -> AdoptedHeader {

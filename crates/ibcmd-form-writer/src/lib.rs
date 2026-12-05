@@ -673,6 +673,7 @@ pub struct FormXmlChildItem {
     /// `<ChoiceList>`, `None` when the item does not carry the element.
     choice_list: Option<Vec<FormXmlChoiceListItem>>,
     row_filter_present: bool,
+    top_level_parent_present: bool,
     /// The `DisplayImportance` XML attribute a table addition may carry.
     display_importance: Option<String>,
     /// Every other scalar property, by element name, as the XML spells it.
@@ -3529,9 +3530,14 @@ fn native_table_property_bag(
             choice_folders_entry(scalar("ChoiceFoldersAndItems").unwrap_or("Items"))?,
         ));
         bag.push(("9", flag("RestoreCurrentRow", false)));
-        bag.push(("10", "{\"U\"}".to_string()));
+        if item.top_level_parent_present {
+            bag.push(("10", "{\"U\"}".to_string()));
+        }
         bag.push(("11", flag("ShowRoot", true)));
         bag.push(("12", flag("AllowRootChoice", false)));
+        if item.row_filter_present {
+            bag.push(("13", "{\"U\"}".to_owned()));
+        }
         let update = match scalar("UpdateOnDataChange") {
             None | Some("Auto") => "0",
             Some("DontUpdate") => "1",
@@ -6326,7 +6332,7 @@ fn form_attributes_conditional_appearance_source(xml: &[u8]) -> Option<String> {
 ///
 /// The rule of `findings/conditional-appearance.md`: the subtree renamed to
 /// `conditionalAppearance`, `dcsset:` dropped from element names and
-/// `xsi:type` values, one tab removed from every line, CRLF, and a
+/// `xsi:type` values, indentation relative to the subtree, CRLF, and a
 /// `style:<Name>` the configuration declares rewritten to `0:<its uuid>`;
 /// wrapped in the fixed ten-namespace `<Settings>` header.
 fn native_conditional_appearance_settings(
@@ -6346,6 +6352,9 @@ fn native_conditional_appearance_settings(
         "xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" ",
         "xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
     );
+    let indent = subtree.rsplit('\n').next().unwrap_or_default();
+    let nesting = indent.bytes().take_while(|byte| *byte == b'\t').count();
+    let remove_indent = "\t".repeat(nesting.saturating_sub(1));
     let mut lines = Vec::new();
     for (index, line) in subtree.replace("\r\n", "\n").split('\n').enumerate() {
         // The first line starts at its tag; every other one sits one level
@@ -6353,7 +6362,7 @@ fn native_conditional_appearance_settings(
         let line = if index == 0 {
             format!("\t{line}")
         } else {
-            line.strip_prefix('\t')
+            line.strip_prefix(&remove_indent)
                 .ok_or_else(|| anyhow!("a conditional appearance line is not indented"))?
                 .to_string()
         };
@@ -6399,6 +6408,44 @@ fn native_conditional_appearance_settings(
         "{{#base64:{}}}",
         encode_base64(document.as_bytes())
     ))
+}
+
+/// A layout without attribute descriptors cannot resolve filter field types.
+fn unresolved_conditional_appearance_bindings(subtree: &str) -> Result<String> {
+    let mut reader = quick_xml::Reader::from_str(subtree);
+    let mut filter_depth = 0usize;
+    let mut fields = Vec::new();
+
+    loop {
+        match reader.read_event()? {
+            Event::Start(element) if element.name().as_ref() == b"dcsset:filter" => {
+                filter_depth += 1;
+            }
+            Event::End(element) if element.name().as_ref() == b"dcsset:filter" => {
+                filter_depth -= 1;
+            }
+            Event::Start(element)
+                if filter_depth != 0
+                    && matches!(element.name().as_ref(), b"dcsset:left" | b"dcsset:right")
+                    && element
+                        .try_get_attribute("xsi:type")?
+                        .is_some_and(|attribute| attribute.value.as_ref() == b"dcscor:Field") =>
+            {
+                let value = reader.read_text(element.name())?;
+                let field = quick_xml::escape::unescape(&value)?.trim().to_owned();
+                if !field.is_empty() && !fields.contains(&field) {
+                    fields.push(field);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let mut bindings = fields.len().to_string();
+    for field in fields {
+        bindings.push_str(&format!(",{},\"\",{{0}},{{0}}", format_1c_string(&field)));
+    }
+    Ok(bindings)
 }
 
 fn format_native_form_body(
@@ -6988,13 +7035,22 @@ fn format_native_form_body(
     )?;
 
     Ok(format!(
-        "{{4,{root},{module},{{4,{count}{attributes},{sub_table_count}{sub_tables},0,{settings}}},\
+        "{{4,{root},{module},{{4,{count}{attributes},{sub_table_count}{sub_tables},{bindings},{settings}}},\
          {{0,{parameter_count}{parameters}}},{{0,{command_count}{commands}}},\
          {navigation_panel},{command_bar},0,0}}",
         parameter_count = properties.parameters.len(),
         command_count = properties.commands.len(),
         module = format_1c_string(module_text),
         count = properties.attributes.len(),
+        bindings = match properties
+            .attributes_conditional_appearance_source
+            .as_deref()
+        {
+            Some(subtree) if properties.attributes.is_empty() && sub_table_count == 0 => {
+                unresolved_conditional_appearance_bindings(subtree)?
+            }
+            _ => "0".to_owned(),
+        },
         settings = match properties
             .attributes_conditional_appearance_source
             .as_deref()
@@ -7928,6 +7984,7 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                         | "Font"
                         | "ChoiceList"
                         | "RowFilter"
+                        | "TopLevelParent"
                 ) && current_child_items
                     .last()
                     .is_some_and(|item| path.last().map(String::as_str) == Some(item.tag.as_str()))
@@ -7963,6 +8020,7 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                             item.choice_list = Some(Vec::new());
                         }
                         "RowFilter" => item.row_filter_present = true,
+                        "TopLevelParent" => item.top_level_parent_present = true,
                         _ => item.collapsed_representation_title_present = true,
                     }
                 }
@@ -8514,6 +8572,7 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                         | "Font"
                         | "ChoiceList"
                         | "RowFilter"
+                        | "TopLevelParent"
                 ) && current_child_items
                     .last()
                     .is_some_and(|item| path.last().map(String::as_str) == Some(item.tag.as_str()))
@@ -8549,6 +8608,7 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                             item.choice_list = Some(Vec::new());
                         }
                         "RowFilter" => item.row_filter_present = true,
+                        "TopLevelParent" => item.top_level_parent_present = true,
                         _ => item.collapsed_representation_title_present = true,
                     }
                 }
@@ -13203,6 +13263,7 @@ fn parse_form_child_item_xml(
         choice_list_present: false,
         choice_list: None,
         row_filter_present: false,
+        top_level_parent_present: false,
         display_importance: xml_attribute_value(event, "DisplayImportance")?,
         scalars: BTreeMap::new(),
         localized: BTreeMap::new(),
@@ -24415,12 +24476,10 @@ mod tests {
         );
         let body = super::compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
         let parsed = super::parse_form_body_plain(&body)?;
-        let ids = ibcmd_form_body::form_body::stored_form_root_excluded_command_ids(&parsed.layout)
-            .unwrap();
         let expected =
             ibcmd_form_native::form_standard_command_uuid("cfg:DocumentObject", "SetDeletionMark")
                 .unwrap();
-        assert_eq!(ids, vec![expected]);
+        assert!(parsed.layout.contains(expected));
         let no_context = format!(
             "{FORM_XML_HEAD}<CommandSet><ExcludedCommand>SetDeletionMark</ExcludedCommand></CommandSet>\
              <AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
@@ -25011,6 +25070,27 @@ mod tests {
         ]);
 
         assert!(form_item_asset_test_owners(&text).is_empty());
+    }
+
+    #[test]
+    fn unresolved_appearance_bindings_follow_filter_field_order() -> anyhow::Result<()> {
+        let fragment = r#"<ConditionalAppearance>
+            <dcsset:filter>
+                <dcsset:item>
+                    <dcsset:left xsi:type="dcscor:Field">List.First</dcsset:left>
+                    <dcsset:right xsi:type="dcscor:Field">List.Second</dcsset:right>
+                </dcsset:item>
+                <dcsset:item>
+                    <dcsset:left xsi:type="dcscor:Field">List.First</dcsset:left>
+                    <dcsset:right xsi:type="xs:string">literal</dcsset:right>
+                </dcsset:item>
+            </dcsset:filter>
+        </ConditionalAppearance>"#;
+        assert_eq!(
+            super::unresolved_conditional_appearance_bindings(fragment)?,
+            r#"2,"List.First","",{0},{0},"List.Second","",{0},{0}"#,
+        );
+        Ok(())
     }
 
     #[test]

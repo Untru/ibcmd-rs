@@ -34364,7 +34364,11 @@ pub(super) fn format_form_child_item_xml(
     // and on none of the other 2 557.  Pairing the read with the hierarchical
     // navigation flags only suppressed 4 of those 1 986 and prevented no false
     // positive, so the pairing is dropped rather than the read weakened.
-    if item.tag == "Table" && item.row_filter_nil == Some(true) {
+    let settings_table_row_filter = item.tag == "Table"
+        && item.row_filter_nil == Some(true)
+        && (item.table_settings_view_mode.is_some()
+            || item.settings_named_item_detailed_representation.is_some());
+    if item.tag == "Table" && item.row_filter_nil == Some(true) && !settings_table_row_filter {
         xml.push_str(&format!("{tab}\t<RowFilter xsi:nil=\"true\"/>\r\n"));
     }
     if item.default_button == Some(true) {
@@ -36901,6 +36905,9 @@ pub(super) fn format_form_child_item_xml(
                 xml_bool(detailed)
             ));
         }
+    }
+    if settings_table_row_filter {
+        xml.push_str(&format!("{tab}\t<RowFilter xsi:nil=\"true\"/>\r\n"));
     }
     if item.tag == "Table" {
         let mut context_menu_children = Vec::new();

@@ -51,6 +51,7 @@ pub(crate) fn meaning(element: &str, guid: &str) -> Option<Meaning> {
         TYPE_PROPERTY => return Some(Multi("Type")),
         // One id names the synonym whatever the class (upstream PR 387,
         // `external/adopted/props_all`: a document lists it too).
+        SYNONYM_PROPERTY if element == "CommonModule" => return Some(PropertyWithState("Synonym")),
         SYNONYM_PROPERTY => return Some(Property("Synonym")),
         _ => {}
     }
@@ -450,9 +451,7 @@ pub fn guid_for(element: &str, name: &str) -> Option<&'static str> {
                 | Meaning::PropertyWithState(value)
                 | Meaning::Block(value)
                 | Meaning::Multi(value),
-            ) => {
-                value == name
-            }
+            ) => value == name,
             Some(Meaning::ExtendedObject) => name == "ExtendedConfigurationObject",
             _ => false,
         })
