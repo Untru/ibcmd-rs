@@ -1711,6 +1711,14 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                                 "text",
                                 digits.strip_suffix(".0").unwrap_or(&digits)
                             ]));
+                        } else if edt_form
+                            && let Some(serde_json::Value::Array(previous)) = children.last_mut()
+                            && previous.first().and_then(serde_json::Value::as_str) == Some("text")
+                            && let Some(serde_json::Value::String(value)) = previous.get_mut(1)
+                        {
+                            // Entity references may split XML character data into
+                            // several reader events without changing the text.
+                            value.push_str(t.value());
                         } else {
                             children.push(serde_json::json!(["text", t.value()]));
                         }
@@ -1779,6 +1787,16 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_adjacent_edt_form_text_across_entity_boundaries() {
+        let raw = include_str!("../tests/fixtures/extension-adoption/form-quoted-label.form");
+        let escaped = raw.replace(r#"Use "one" mode."#, "Use &quot;one&quot; mode.");
+        let path = "ExchangePlans/Probe/Forms/Probe/Form.form";
+        assert!(same_body_bytes(path, raw.as_bytes(), escaped.as_bytes()).unwrap());
+        let literal_entity = escaped.replace("&quot;", "&amp;quot;");
+        assert!(!same_body_bytes(path, raw.as_bytes(), literal_entity.as_bytes()).unwrap());
+    }
 
     #[test]
     fn recognizes_the_observed_explicit_edt_form_defaults() {
