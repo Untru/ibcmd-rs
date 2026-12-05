@@ -13,9 +13,31 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
 
-use crate::sql::SqlExec;
+use crate::sql::{SqlBackend, SqlExec};
 
 type Graph = BTreeMap<String, Vec<u8>>;
+
+fn physical_name_identity(name: &str) -> Option<uuid::Uuid> {
+    // A Config body/asset shares the metadata identity that precedes its
+    // suffix. UUID spelling (including compact form) is not a new identity.
+    uuid::Uuid::parse_str(name.split('.').next()?).ok()
+}
+
+fn physical_identities(ids: &BTreeSet<String>) -> Result<BTreeSet<uuid::Uuid>> {
+    ids.iter()
+        .map(|id| uuid::Uuid::parse_str(id).map_err(Into::into))
+        .collect()
+}
+
+fn physical_identity_conflicts<'a>(
+    ids: &BTreeSet<String>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<bool> {
+    let ids = physical_identities(ids)?;
+    Ok(names
+        .into_iter()
+        .any(|name| physical_name_identity(name).is_some_and(|id| ids.contains(&id))))
+}
 
 /// Keep the prepared row bytes borrowed. A whole CF may include very large
 /// modules and other bodies; only its declared metadata descriptors matter.
@@ -140,11 +162,13 @@ fn prepared_inline_deletions(
         return Ok(candidate);
     }
     ensure!(
-        candidate.iter().all(|id| !old.contains_key(id)
-            && !staged.contains_key(id)
-            && !physical_deleted
-                .iter()
-                .any(|name| name.eq_ignore_ascii_case(id))),
+        !physical_identity_conflicts(
+            &candidate,
+            old.keys()
+                .chain(staged.keys())
+                .chain(physical_deleted.iter())
+                .map(String::as_str)
+        )?,
         "inline retirement conflicts with a physical row identity"
     );
     let effective = effective_graph(old, staged, physical_deleted, whole, true)?;
@@ -204,10 +228,14 @@ pub(super) fn live_inline_deletions(
         // An inline identity must not be a physical row name. Keep the
         // effective-name census and guard the raw physical table as well.
         ensure!(
-            candidate
-                .iter()
-                .all(|id| !names.iter().any(|name| name.eq_ignore_ascii_case(id))
-                    && !staged.contains_key(id)),
+            !physical_identity_conflicts(
+                &candidate,
+                names
+                    .iter()
+                    .chain(staged.keys())
+                    .chain(physical_deleted.iter())
+                    .map(String::as_str)
+            )?,
             "inline retirement conflicts with a physical Config or prepared row identity"
         );
         if !whole {
@@ -261,28 +289,45 @@ pub(super) fn live_inline_deletions(
 
 fn require_no_physical_ids(sql: &SqlExec, database: &str, ids: &BTreeSet<String>) -> Result<()> {
     // The active logical view can hide an older alias. Check the actual
-    // physical rows, all PartNo values, not just the part-zero prefetch.
-    for chunk in ids.iter().collect::<Vec<_>>().chunks(100) {
-        let selected = chunk
-            .iter()
-            .map(|id| format!("N'{}'", super::quote_string(id)))
-            .collect::<Vec<_>>()
-            .join(",");
-        let query = format!(
-            "SET NOCOUNT ON; USE {}; SELECT FileName AS file_name FROM dbo.Config WHERE LOWER(FileName) COLLATE Latin1_General_100_BIN2 IN ({selected}) FOR JSON PATH;",
-            super::quote_ident(database)
-        );
-        let reply = super::query_json(
-            sql,
-            &query,
-            "check inline metadata retirement physical row identities",
-        )?;
-        if let Some(reply) = reply {
-            let rows: Vec<serde_json::Value> = serde_json::from_str(&reply)?;
-            ensure!(
-                rows.is_empty(),
-                "inline retirement conflicts with a stored physical Config row identity"
-            );
+    // physical names, all PartNo values, not just the part-zero prefetch.
+    // Read no payload: SQL equality on an exact dashed UUID misses both
+    // alternate UUID spelling and any row with an asset suffix.
+    let query = format!(
+        "SET NOCOUNT ON; USE {}; SELECT FileName AS file_name FROM dbo.Config",
+        super::quote_ident(database)
+    );
+    match sql.backend() {
+        SqlBackend::Client(client) => {
+            super::ensure_online("check inline metadata retirement physical row identities")?;
+            let ids = physical_identities(ids)?;
+            client.read_rows(&query, &[], &mut |mut row| {
+                let name = row.take_text(0)?;
+                ensure!(
+                    !physical_name_identity(&name).is_some_and(|id| ids.contains(&id)),
+                    "inline retirement conflicts with a stored physical Config row identity"
+                );
+                Ok(())
+            })?;
+        }
+        SqlBackend::Tools(_) => {
+            #[derive(serde::Deserialize)]
+            struct PhysicalName {
+                file_name: String,
+            }
+            if let Some(reply) = super::query_json(
+                sql,
+                &format!("{query} FOR JSON PATH;"),
+                "check inline metadata retirement physical row identities",
+            )? {
+                let rows: Vec<PhysicalName> = serde_json::from_str(&reply)?;
+                ensure!(
+                    !physical_identity_conflicts(
+                        ids,
+                        rows.iter().map(|row| row.file_name.as_str())
+                    )?,
+                    "inline retirement conflicts with a stored physical Config row identity"
+                );
+            }
         }
     }
     Ok(())
@@ -297,6 +342,34 @@ mod tests {
 
     const OWNER: &str = "5eab8a1b-070f-4dcf-bdcc-a259c62c3693";
     const ATTRIBUTE: &str = "c60cdc87-198a-4f6e-8f17-76bcb1b1914b";
+
+    #[test]
+    fn physical_retirement_conflicts_include_uuid_spelling_and_asset_suffix() {
+        let ids = BTreeSet::from([ATTRIBUTE.to_owned()]);
+        for name in [
+            ATTRIBUTE.to_owned(),
+            ATTRIBUTE.to_ascii_uppercase(),
+            format!("{ATTRIBUTE}.0"),
+            format!("{}.asset", ATTRIBUTE.to_ascii_uppercase().replace('-', "")),
+            format!("{{{ATTRIBUTE}}}.2"),
+        ] {
+            assert!(
+                physical_identity_conflicts(&ids, [name.as_str()]).unwrap(),
+                "{name}"
+            );
+        }
+        for name in [
+            "root".to_owned(),
+            format!("{OWNER}.0"),
+            format!("malformed.{ATTRIBUTE}"),
+            format!("{ATTRIBUTE}x.0"),
+        ] {
+            assert!(
+                !physical_identity_conflicts(&ids, [name.as_str()]).unwrap(),
+                "{name}"
+            );
+        }
+    }
 
     // The public raw owner pair contains unrelated form declarations but not
     // their separate descriptors. Omit those groups from this small clean
@@ -439,6 +512,13 @@ mod tests {
             prepared_inline_deletions(&old, &patch, &[ATTRIBUTE.to_ascii_uppercase()], false)
                 .is_err()
         );
+        let asset = format!("{}.0", ATTRIBUTE.to_ascii_uppercase().replace('-', ""));
+        assert!(
+            prepared_inline_deletions(&old, &patch, std::slice::from_ref(&asset), false).is_err()
+        );
+        let mut staged_asset = patch.clone();
+        staged_asset.insert(asset, b"asset");
+        assert!(prepared_inline_deletions(&old, &staged_asset, &[], false).is_err());
         whole.remove(OWNER);
         assert!(prepared_inline_deletions(&old, &whole, &[], true).is_err());
     }
