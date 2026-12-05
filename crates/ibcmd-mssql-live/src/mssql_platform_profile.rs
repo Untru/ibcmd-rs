@@ -296,6 +296,16 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
     claimed: MssqlNativePlatformProfile,
     options: MssqlNativeProfileVerificationOptions<'_>,
 ) -> Result<MssqlNativeProfileVerification> {
+    let local_endpoint = options
+        .ras_endpoint
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| {
+            matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+                && port.parse::<u16>().is_ok_and(|value| value != 0)
+        });
+    if !local_endpoint {
+        bail!("configuration module source publication requires a local RAS endpoint");
+    }
     let user = options
         .infobase_user
         .filter(|value| !value.is_empty())
@@ -321,12 +331,16 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
             ],
         )?;
         require_infobase_summary(&registration, infobase_id)?;
-        require_registered_database(
-            &parse_rac_blocks(&registration),
-            &infobase_id.to_string(),
-            options.server,
-            options.database,
-        )?;
+        let records = parse_rac_blocks(&registration);
+        let [record] = records.as_slice() else {
+            bail!("configuration module source publication requires one physical registration");
+        };
+        if record.get("dbms").map(String::as_str) != Some("MSSQLServer")
+            || record.get("db-server").map(String::as_str) != Some(options.server)
+            || record.get("db-name").map(String::as_str) != Some(options.database)
+        {
+            bail!("configuration module source publication requires an exact physical SQL target");
+        }
         verify_probe(
             claimed,
             &build,

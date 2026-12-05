@@ -537,6 +537,8 @@ pub struct StageSourceObjectsReport {
     /// What a patch stage built from the tree because the target's rows could
     /// not carry it, when it looked.
     pub overrides: Option<StageOverrides>,
+    #[serde(skip)]
+    pub(crate) exact_stage: Option<Vec<crate::mssql_main_activation::MainStorageRow>>,
 }
 
 /// What a bulk stage writes besides the rows of the objects it prepared:
@@ -1134,14 +1136,9 @@ pub(crate) fn activate_staged_main_source_verified(
     profile: crate::mssql_platform_profile::MssqlNativeProfileVerification,
     managed: Option<&mut crate::mssql_managed_worker::NativeManagedWorker>,
     original: &crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
-    exact_configuration_module_online: bool,
+    exact_stage: Option<&[crate::mssql_main_activation::MainStorageRow]>,
 ) -> Result<MssqlActivateStagedMainReport> {
-    activate_staged_main_verified_inner(
-        args,
-        profile,
-        managed,
-        Some((original, exact_configuration_module_online)),
-    )
+    activate_staged_main_verified_inner(args, profile, managed, Some((original, exact_stage)))
 }
 
 fn activate_staged_main_verified_inner(
@@ -1150,10 +1147,11 @@ fn activate_staged_main_verified_inner(
     mut managed: Option<&mut crate::mssql_managed_worker::NativeManagedWorker>,
     source: Option<(
         &crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
-        bool,
+        Option<&[crate::mssql_main_activation::MainStorageRow]>,
     )>,
 ) -> Result<MssqlActivateStagedMainReport> {
-    let exact_configuration_module_online = source.is_some_and(|(_, exact)| exact);
+    let exact_stage = source.and_then(|(_, exact)| exact);
+    let exact_configuration_module_online = exact_stage.is_some();
     require_staged_main_capability(args, managed.as_deref(), exact_configuration_module_online)?;
     if exact_configuration_module_online
         && (!profile_verification.physical_database_binding_verified
@@ -1216,6 +1214,9 @@ fn activate_staged_main_verified_inner(
         &sql,
         &args.database,
     )?;
+    if exact_stage.is_some_and(|expected| expected != inputs.staged.as_slice()) {
+        bail!("configuration module ConfigSave changed after verified staging");
+    }
     if inputs.staged.is_empty() {
         bail!("ConfigSave is empty; there is no staged main-configuration change");
     }
@@ -3923,7 +3924,7 @@ pub(crate) fn stage_prepared_source_import(
     prepared: PreparedImport,
 ) -> Result<StageSourceObjectsReport> {
     let PreparedImport { sql, snapshot } = prepared;
-    stage_source_objects_prepared(args, Some(sql), None, Some(&snapshot))
+    stage_source_objects_prepared(args, Some(sql), None, Some(&snapshot), false)
 }
 
 #[cfg(test)]
@@ -3958,7 +3959,22 @@ pub(crate) fn stage_source_objects_with_source(
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
 ) -> Result<StageSourceObjectsReport> {
-    stage_source_objects_prepared(args, sql_override, original, None)
+    stage_source_objects_prepared(args, sql_override, original, None, false)
+}
+
+pub(crate) fn stage_exact_configuration_module_source(
+    args: &MssqlStageSourceObjectsArgs,
+    sql: SqlExec,
+    original: &MetadataSourceContext,
+) -> Result<StageSourceObjectsReport> {
+    if args.files.len() != 1
+        || !crate::mssql_source_change::is_measured_configuration_module_source(&args.files[0])
+        || !args.per_row
+        || args.script_only
+    {
+        bail!("an exact configuration module source stage requires one existing module");
+    }
+    stage_source_objects_prepared(args, Some(sql), Some(original), None, true)
 }
 
 fn stage_source_objects_prepared(
@@ -3966,14 +3982,15 @@ fn stage_source_objects_prepared(
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
     snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
+    capture_exact_stage: bool,
 ) -> Result<StageSourceObjectsReport> {
     if !args.files.is_empty() {
-        return stage_source_files(args, sql_override, original, snapshot);
+        return stage_source_files(args, sql_override, original, snapshot, capture_exact_stage);
     }
     if args.base_free {
         return empty_stage::stage_source_objects_base_free(args, sql_override, snapshot);
     }
-    stage_source_objects_patch(args, None, sql_override, original, snapshot)
+    stage_source_objects_patch(args, None, sql_override, original, snapshot, false)
 }
 
 /// `--file` (`infobase config import files`, #363): the objects the listed
@@ -3984,6 +4001,7 @@ fn stage_source_files(
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
     snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
+    capture_exact_stage: bool,
 ) -> Result<StageSourceObjectsReport> {
     if args.base_free {
         bail!(
@@ -4013,7 +4031,14 @@ fn stage_source_files(
         scoped.source_version =
             <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(&version, true).ok();
     }
-    stage_source_objects_patch(&scoped, Some(&selection), sql_override, original, snapshot)
+    stage_source_objects_patch(
+        &scoped,
+        Some(&selection),
+        sql_override,
+        original,
+        snapshot,
+        capture_exact_stage,
+    )
 }
 
 /// `import files` adds to a stage `ConfigSave` already holds (8.5.1.1529:
@@ -4061,6 +4086,7 @@ fn stage_source_objects_patch(
     sql_override: Option<SqlExec>,
     original: Option<&MetadataSourceContext>,
     snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
+    capture_exact_stage: bool,
 ) -> Result<StageSourceObjectsReport> {
     require_non_lab_confirmation(args.allow_non_lab, "source tree staging")?;
     if !args.replace_config_save {
@@ -4505,6 +4531,11 @@ fn stage_source_objects_patch(
     } else {
         build_source_stage_batches(metadata_objects.clone(), common_modules.clone(), batch_size)
     };
+    if capture_exact_stage
+        && (batches.len() != 1 || batches.first().is_none_or(|batch| batch.row_count != 1))
+    {
+        bail!("the selected configuration module did not produce exactly one body");
+    }
     // A script-only run changes nothing, so it measures nothing either.
     let before = if args.script_only {
         unqueried_storage_table_stats("ConfigSave")
@@ -4514,6 +4545,7 @@ fn stage_source_objects_patch(
     let mut scripts = Vec::with_capacity(batches.len().max(2));
     let mut running_rows = 0usize;
     let mut after = before.clone();
+    let mut exact_stage = None;
 
     if !args.per_row {
         scripts = stage_source_rows_bulk(
@@ -4545,18 +4577,29 @@ fn stage_source_objects_patch(
         let batch_report = &batch_reports[index];
         running_rows += batch.row_count;
         debug_assert_eq!(running_rows, batch_report.running_staged_rows);
+        let stable_rows = match (capture_exact_stage, batch_report.include_stable_rows) {
+            (true, _) => StableStageRows::CopyAndCapture,
+            (false, true) => StableStageRows::Copy,
+            (false, false) => StableStageRows::Skip,
+        };
         let statements = build_stage_source_objects_sql(
             &args.database,
             &batch.metadata_objects,
             &batch.common_modules,
             &patched_versions.blob,
-            batch_report.include_stable_rows,
+            stable_rows,
             batch_report.include_versions_row,
             batch_report.expected_total_rows,
         );
-        fs::write(&script, statements)
+        fs::write(&script, &statements)
             .with_context(|| format!("failed to write {}", script.display()))?;
-        if !args.script_only {
+        if capture_exact_stage {
+            exact_stage = Some(read_committed_configuration_module_stage(
+                &sql,
+                &statements,
+            )?);
+            after = storage_table_stats(&sql, &args.database, "ConfigSave")?;
+        } else if !args.script_only {
             run_sql_file(&sql, &script)?;
             after = storage_table_stats(&sql, &args.database, "ConfigSave")?;
         }
@@ -4617,7 +4660,34 @@ fn stage_source_objects_patch(
         version_replacements: patched_versions.replacements,
         verification,
         overrides,
+        exact_stage,
     })
+}
+
+fn read_committed_configuration_module_stage(
+    sql: &SqlExec,
+    statements: &str,
+) -> Result<Vec<crate::mssql_main_activation::MainStorageRow>> {
+    let SqlBackend::Client(client) = sql.backend() else {
+        bail!("the selected configuration module requires the built-in SQL client");
+    };
+    let rows = client.query_rows(statements, &[])?;
+    if rows.len() != 4 {
+        bail!("the selected configuration module stage receipt must contain four rows");
+    }
+    rows.into_iter()
+        .map(|row| {
+            Ok(crate::mssql_main_activation::MainStorageRow {
+                file_name: row.text(0)?.to_owned(),
+                part_no: row.i64(1)?.try_into()?,
+                attributes: row.i64(2)?.try_into()?,
+                creation: row.text(3)?.to_owned(),
+                modified: row.text(4)?.to_owned(),
+                data_size: row.i64(5)?.try_into()?,
+                binary_data: row.binary(6)?.to_owned(),
+            })
+        })
+        .collect()
 }
 
 pub fn stage_exchange_plan_object(
@@ -9749,21 +9819,30 @@ fn push_insert_metadata_body_row_sql(
     ));
 }
 
+#[derive(Clone, Copy)]
+enum StableStageRows {
+    Skip,
+    Copy,
+    CopyAndCapture,
+}
+
 fn build_stage_source_objects_sql(
     database: &str,
     metadata_objects: &[PreparedMetadataObjectStage],
     common_modules: &[PreparedCommonModuleObjectStage],
     versions_blob: &[u8],
-    include_stable_rows: bool,
+    stable_rows: StableStageRows,
     include_versions_row: bool,
     expected_total_rows: usize,
 ) -> String {
+    let capture_exact_stage = matches!(stable_rows, StableStageRows::CopyAndCapture);
     let versions_blob_hex = sql_hex(versions_blob);
     let mut sql = format!(
         "SET NOCOUNT ON;\n\
          SET XACT_ABORT ON;\n\
          USE {db};\n\
          BEGIN TRAN;\n\
+         {require_empty}\
          DELETE FROM ConfigSave;\n\
          INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
          SELECT FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, DataSize, BinaryData, PartNo\n\
@@ -9771,8 +9850,13 @@ fn build_stage_source_objects_sql(
          WHERE FileName IN (N'root', N'version') AND PartNo = 0;\n\
          IF @@ROWCOUNT <> 2 THROW 55000, 'Unexpected number of stable Config rows copied into ConfigSave', 1;\n",
         db = quote_ident(database),
+        require_empty = if capture_exact_stage {
+            "IF EXISTS (SELECT 1 FROM dbo.ConfigSave WITH (TABLOCKX, HOLDLOCK)) THROW 56996, 'Configuration module source requires empty ConfigSave', 1;\n"
+        } else {
+            ""
+        },
     );
-    if !include_stable_rows {
+    if matches!(stable_rows, StableStageRows::Skip) {
         sql.clear();
         sql.push_str(&format!(
             "SET NOCOUNT ON;\n\
@@ -9850,10 +9934,22 @@ fn build_stage_source_objects_sql(
         ));
     }
     sql.push_str(&format!(
-        "IF (SELECT COUNT_BIG(*) FROM ConfigSave) <> {expected_total_rows} THROW 56999, 'Unexpected ConfigSave row count after source tree staging', 1;\n\
-         COMMIT;\n",
+        "IF (SELECT COUNT_BIG(*) FROM ConfigSave) <> {expected_total_rows} THROW 56999, 'Unexpected ConfigSave row count after source tree staging', 1;\n",
         expected_total_rows = expected_total_rows,
     ));
+    if capture_exact_stage {
+        sql.push_str(&format!(
+            "IF EXISTS (SELECT 1 FROM dbo.ConfigSave WHERE CONVERT(bigint,DataSize) <> DATALENGTH(BinaryData) OR DATALENGTH(BinaryData) > {max_row}) OR (SELECT SUM(CONVERT(bigint,DATALENGTH(BinaryData))) FROM dbo.ConfigSave) > {max_stage} THROW 56995, 'Configuration module stage body exceeds the exact receipt bound', 1;\n\
+             SELECT FileName, PartNo, CONVERT(int,Attributes) AS Attributes, CONVERT(varchar(27),Creation,121) AS Creation, CONVERT(varchar(27),Modified,121) AS Modified, CONVERT(bigint,DataSize) AS DataSize, CONVERT(varbinary(max),BinaryData) AS BinaryData INTO #ibcmd_exact_source_stage FROM dbo.ConfigSave;\n\
+             COMMIT;\n\
+             SELECT FileName, PartNo, Attributes, Creation, Modified, DataSize, BinaryData FROM #ibcmd_exact_source_stage ORDER BY FileName,PartNo;\n\
+             DROP TABLE #ibcmd_exact_source_stage;\n",
+            max_row = crate::mssql_main_activation::MAX_ROW_BYTES,
+            max_stage = crate::mssql_main_activation::MAX_PLAN_BYTES,
+        ));
+    } else {
+        sql.push_str("COMMIT;\n");
+    }
 
     crate::mssql_live_continue::guard_pending_live(database, &sql)
 }
@@ -11587,7 +11683,7 @@ mod tests {
             &batch.metadata_objects,
             &[],
             b"versions",
-            true,
+            super::StableStageRows::Copy,
             true,
             report.expected_total_rows,
         );
@@ -11636,7 +11732,7 @@ mod tests {
             &[],
             &[edited],
             b"versions",
-            true,
+            super::StableStageRows::Copy,
             true,
             4,
         );
@@ -13427,7 +13523,7 @@ mod tests {
             &batches[0].metadata_objects,
             &batches[0].common_modules,
             &versions_blob,
-            reports[0].include_stable_rows,
+            super::StableStageRows::Copy,
             reports[0].include_versions_row,
             reports[0].expected_total_rows,
         );
@@ -13436,7 +13532,7 @@ mod tests {
             &batches[1].metadata_objects,
             &batches[1].common_modules,
             &versions_blob,
-            reports[1].include_stable_rows,
+            super::StableStageRows::Skip,
             reports[1].include_versions_row,
             reports[1].expected_total_rows,
         );
@@ -13445,7 +13541,7 @@ mod tests {
             &batches[2].metadata_objects,
             &batches[2].common_modules,
             &versions_blob,
-            reports[2].include_stable_rows,
+            super::StableStageRows::Skip,
             reports[2].include_versions_row,
             reports[2].expected_total_rows,
         );
@@ -14517,6 +14613,27 @@ mod tests {
                 hex_sha256(content.as_bytes())
             );
         }
+    }
+
+    #[test]
+    fn configuration_module_source_locks_an_empty_stage_and_returns_the_committed_image() {
+        let script = super::build_stage_source_objects_sql(
+            "TestDb",
+            &[],
+            &[],
+            b"versions",
+            super::StableStageRows::CopyAndCapture,
+            true,
+            4,
+        );
+        let lock = script.find("WITH (TABLOCKX, HOLDLOCK)").unwrap();
+        let delete = script.find("DELETE FROM ConfigSave").unwrap();
+        let snapshot = script.find("INTO #ibcmd_exact_source_stage").unwrap();
+        let commit = script.find("COMMIT;").unwrap();
+        let result = script
+            .find("FROM #ibcmd_exact_source_stage ORDER BY")
+            .unwrap();
+        assert!(lock < delete && delete < snapshot && snapshot < commit && commit < result);
     }
 
     #[test]
@@ -17873,7 +17990,7 @@ mod tests {
             &metadata,
             &[],
             &[0xDD, 0xEE],
-            true,
+            super::StableStageRows::Copy,
             true,
             5,
         );
@@ -17915,7 +18032,7 @@ mod tests {
             &metadata,
             &[],
             &[0xDD, 0xEE],
-            true,
+            super::StableStageRows::Copy,
             true,
             5,
         );

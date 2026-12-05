@@ -454,7 +454,8 @@ fn apply_source_change_inner(
     if let Some(original) = &source_preimages {
         original.require_current(&main_read_sql(args)?, &args.database)?;
     }
-    let build_stage = || -> Result<Value> {
+    let build_stage = || {
+        let mut exact_stage = None;
         let staging = if let Some(extension) = args.extension.as_deref() {
             let load_args = MssqlLoadExtensionArgs {
                 platform_profile: args.platform_profile,
@@ -508,58 +509,74 @@ fn apply_source_change_inner(
                 Some(&compiler_source),
             )?)?
         } else {
-            serde_json::to_value(crate::mssql::stage_source_objects_with_source(
-                &MssqlStageSourceObjectsArgs {
-                    server: args.server.clone(),
-                    sql_user: args.sql_user.clone(),
-                    sql_pwd: args.sql_pwd.clone(),
-                    sql_pwd_env: args.sql_pwd_env.clone(),
-                    trust_server_certificate: true,
-                    database: args.database.clone(),
-                    source_root: proposed_root.clone(),
-                    sqlcmd: args.sqlcmd.clone(),
-                    replace_config_save: true,
-                    allow_non_lab: args.allow_non_lab,
-                    batch_size: Some(1),
-                    platform: None,
-                    source_version: Some(args.source_version),
-                    path_prefix: if full_owner_export {
-                        Vec::new()
-                    } else {
-                        vec![path_prefix.clone()]
-                    },
-                    // Compile in the complete active owner graph, then stage
-                    // only the selected body's full file/resource closure.
-                    // Unchanged descriptors and siblings keep their originals.
-                    files: if full_owner_export {
-                        bounded_source_paths.clone()
-                    } else {
-                        Vec::new()
-                    },
-                    native_files: None,
-                    script_output: None,
-                    script_only: false,
-                    bulk: false,
-                    // One object: a bulk read of every Config row would cost more
-                    // than the handful of per-object queries it replaces.
-                    per_row: true,
-                    bcp_executable: None,
-                    base_free: false,
-                    verify: false,
+            let stage_args = MssqlStageSourceObjectsArgs {
+                server: args.server.clone(),
+                sql_user: args.sql_user.clone(),
+                sql_pwd: args.sql_pwd.clone(),
+                sql_pwd_env: args.sql_pwd_env.clone(),
+                trust_server_certificate: true,
+                database: args.database.clone(),
+                source_root: proposed_root.clone(),
+                sqlcmd: args.sqlcmd.clone(),
+                replace_config_save: true,
+                allow_non_lab: args.allow_non_lab,
+                batch_size: Some(1),
+                platform: None,
+                source_version: Some(args.source_version),
+                path_prefix: if full_owner_export {
+                    Vec::new()
+                } else {
+                    vec![path_prefix.clone()]
                 },
-                Some(main_read_sql(args)?),
-                Some(&compiler_source),
-            )?)?
+                // Compile in the complete active owner graph, then stage
+                // only the selected body's full file/resource closure.
+                // Unchanged descriptors and siblings keep their originals.
+                files: if full_owner_export {
+                    bounded_source_paths.clone()
+                } else {
+                    Vec::new()
+                },
+                native_files: None,
+                script_output: None,
+                script_only: false,
+                bulk: false,
+                // One object: a bulk read of every Config row would cost more
+                // than the handful of per-object queries it replaces.
+                per_row: true,
+                bcp_executable: None,
+                base_free: false,
+                verify: false,
+            };
+            let sql = main_read_sql(args)?;
+            let mut stage = if exact_configuration_module_online {
+                crate::mssql::stage_exact_configuration_module_source(
+                    &stage_args,
+                    sql,
+                    &compiler_source,
+                )?
+            } else {
+                crate::mssql::stage_source_objects_with_source(
+                    &stage_args,
+                    Some(sql),
+                    Some(&compiler_source),
+                )?
+            };
+            exact_stage = stage.exact_stage.take();
+            serde_json::to_value(stage)?
         };
-        Ok(staging)
+        Ok((staging, exact_stage))
     };
-    let staging = if let Some(session) = managed.as_deref_mut().filter(|_| !args.dry_run) {
-        session.stage_source(build_stage)?
-    } else {
-        build_stage()?
-    };
+    let (staging, exact_stage) =
+        if let Some(session) = managed.as_deref_mut().filter(|_| !args.dry_run) {
+            session.stage_source(build_stage)?
+        } else {
+            build_stage()?
+        };
     if args.dry_run && args.extension.is_none() {
         ensure_main_dry_run_stageable(&staging)?;
+    }
+    if exact_configuration_module_online && !args.dry_run && exact_stage.is_none() {
+        bail!("configuration module source publication has no exact stage receipt");
     }
     let staging_ms = staging_started.elapsed().as_millis();
 
@@ -576,7 +593,7 @@ fn apply_source_change_inner(
                 profile,
                 managed.as_deref_mut(),
                 original,
-                exact_configuration_module_online,
+                exact_stage.as_deref(),
             )
         } else if let Some(session) = managed.as_deref_mut() {
             crate::mssql::activate_staged_main_managed_verified(activation_args, profile, session)
@@ -1930,6 +1947,8 @@ mod tests {
                 "--source-root=unavailable-source-root",
                 "--sqlcmd=unavailable-sqlcmd.exe",
                 "--rac=unavailable-rac.exe",
+                "--cluster-id=00000000-0000-0000-0000-000000000000",
+                "--infobase-id=00000000-0000-0000-0000-000000000000",
                 "--mode",
                 mode,
                 "--path",

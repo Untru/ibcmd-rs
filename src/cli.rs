@@ -2451,10 +2451,12 @@ pub struct MssqlApplySourceChangeArgs {
     pub cluster_id: Option<Uuid>,
     #[arg(long, required_unless_present = "managed_worker_parent")]
     pub infobase_id: Option<Uuid>,
-    /// Legacy compatibility option; direct SQL verification ignores it.
+    /// Infobase administrator used to confirm the physical registration for
+    /// 8.3.27.2342 ONLINE configuration-module source changes.
     #[arg(long)]
     pub infobase_user: Option<String>,
-    /// Legacy compatibility option; direct SQL verification ignores it.
+    /// Infobase administrator password for the 8.3.27.2342 registration check.
+    /// The local native RAC utility receives this value as an argument.
     #[arg(long)]
     pub infobase_pwd: Option<String>,
     /// Watch the selected source closure and activate every stable save.
