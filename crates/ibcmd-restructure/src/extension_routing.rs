@@ -1,9 +1,12 @@
-//! Service payloads for the first additive expansion of an adopted defined type.
+//! Service payloads for extension changes that route existing base tables.
 
 use crate::brace::{Brace, parse_row, serialize};
 use crate::brace_list;
 use anyhow::{Context, Result, bail};
-use ibcmd_schema::extension_schema::ExtensionDefinedTypeServiceLayout as Layout;
+use ibcmd_schema::extension_schema::{
+    ExtensionCatalogRegistrationLayout as RegistrationLayout,
+    ExtensionDefinedTypeServiceLayout as Layout,
+};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
@@ -67,6 +70,14 @@ pub struct IdentityMap {
 }
 
 impl IdentityMap {
+    pub fn empty() -> Self {
+        Self {
+            adopted_to_base: Vec::new(),
+            base_to_adopted: Vec::new(),
+            expanded_types: BTreeSet::new(),
+        }
+    }
+
     pub fn parse(data: &[u8]) -> Result<Self> {
         let text = std::str::from_utf8(data)?;
         let (prefix, payload) = text
@@ -123,21 +134,41 @@ impl IdentityMap {
         })
     }
 
-    pub fn add_expansion(&mut self, adopted: Uuid, base: Uuid, generated_type: Uuid) -> Result<()> {
-        for id in [adopted, base, generated_type] {
-            checked_id(id)?;
-        }
+    pub fn contains_adoption(&self, adopted: Uuid, base: Uuid) -> bool {
+        self.adopted_to_base.contains(&(adopted, base))
+    }
+
+    pub fn matches_childless_adoptions(&self, expected: &[(Uuid, Uuid)]) -> bool {
+        self.expanded_types.is_empty()
+            && self.adopted_to_base.len() == expected.len()
+            && self
+                .adopted_to_base
+                .iter()
+                .all(|adoption| expected.contains(adoption))
+    }
+
+    pub fn add_adoption(&mut self, adopted: Uuid, base: Uuid) -> Result<()> {
+        checked_id(adopted)?;
+        checked_id(base)?;
         if adopted == base
             || self
                 .adopted_to_base
                 .iter()
                 .any(|&(left, right)| left == adopted || right == base)
-            || self.expanded_types.contains(&generated_type)
         {
-            bail!("adopted defined type already has a service identity");
+            bail!("adopted metadata already has a conflicting service identity");
         }
         self.adopted_to_base.push((adopted, base));
         self.base_to_adopted.push((base, adopted));
+        Ok(())
+    }
+
+    pub fn add_expansion(&mut self, adopted: Uuid, base: Uuid, generated_type: Uuid) -> Result<()> {
+        checked_id(generated_type)?;
+        if self.expanded_types.contains(&generated_type) {
+            bail!("adopted defined type already has a generated service identity");
+        }
+        self.add_adoption(adopted, base)?;
         self.expanded_types.insert(generated_type);
         Ok(())
     }
@@ -277,6 +308,91 @@ fn pattern(reference_type: Uuid) -> Brace {
     ]
 }
 
+/// Catalogue change registration for an already registered exchange extension.
+/// The payload is stored under the base catalogue identity, separately from its descriptor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogRegistrationService {
+    registry_id: Uuid,
+    correlation_id: Uuid,
+    table_number: u64,
+}
+
+impl CatalogRegistrationService {
+    pub fn parse(data: &[u8]) -> Result<Self> {
+        let text = std::str::from_utf8(data)?;
+        let (class, payload) = text
+            .strip_prefix('\u{feff}')
+            .and_then(|text| text.split_once(",\r\n"))
+            .context("catalogue registration service lacks native framing")?;
+        if class != Layout::OBJECT_DELTA {
+            bail!("unknown catalogue registration service class");
+        }
+        let root = parse_row(payload.as_bytes())?;
+        let Some([version, identity, tables]) = root.as_list() else {
+            bail!("incomplete catalogue registration service");
+        };
+        if version.as_atom() != Some("1") {
+            bail!("unsupported catalogue registration service version");
+        }
+        let Some([registry, correlation]) = identity.as_list() else {
+            bail!("catalogue registration service lacks its identity pair");
+        };
+        let [table] = parse_counted(tables, 1)? else {
+            bail!("expected one catalogue change-registration table");
+        };
+        let number = table
+            .as_str()
+            .and_then(|name| name.strip_prefix(RegistrationLayout::TABLE_KIND))
+            .context("unexpected catalogue change-registration table family")?;
+        let table_number: u64 = number.parse()?;
+        if table_number == 0 || table_number.to_string() != number {
+            bail!("invalid catalogue change-registration table number");
+        }
+        Ok(Self {
+            registry_id: parse_id(registry)?,
+            correlation_id: parse_id(correlation)?,
+            table_number,
+        })
+    }
+
+    pub fn registry_id(self) -> Uuid {
+        self.registry_id
+    }
+
+    pub fn table_number(self) -> u64 {
+        self.table_number
+    }
+
+    pub fn for_table(self, table_number: u64) -> Result<Self> {
+        if table_number == 0 {
+            bail!("catalogue change-registration table number is zero");
+        }
+        Ok(Self {
+            table_number,
+            ..self
+        })
+    }
+
+    pub fn to_bytes(self) -> Vec<u8> {
+        let table = format!(
+            "{}{number}",
+            RegistrationLayout::TABLE_KIND,
+            number = self.table_number
+        );
+        encode(
+            Layout::OBJECT_DELTA,
+            &brace_list![
+                Brace::num(1),
+                brace_list![
+                    Brace::atom(self.registry_id),
+                    Brace::atom(self.correlation_id)
+                ],
+                counted(vec![Brace::str(table)], 1),
+            ],
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +470,34 @@ mod tests {
             Some(19)
         );
         assert!(context.defined_type(Uuid::nil()).is_err());
+    }
+
+    #[test]
+    fn catalogue_registration_service_preserves_the_registry_and_correlation() {
+        let registry = Uuid::from_u128(1);
+        let correlation = Uuid::from_u128(2);
+        let native = |number| {
+            format!(
+                "\u{feff}{},\r\n{{1,\r\n{{{registry},{correlation}}},\r\n{{1,\"ReferenceChngR{number}\"}}\r\n}}",
+                Layout::OBJECT_DELTA,
+            )
+        };
+        let observed = native(42);
+        let mapping = CatalogRegistrationService::parse(observed.as_bytes()).unwrap();
+        assert_eq!(mapping.to_bytes(), observed.as_bytes());
+        assert_eq!(mapping.registry_id(), registry);
+        assert_eq!(mapping.table_number(), 42);
+        assert_eq!(
+            mapping.for_table(7).unwrap().to_bytes(),
+            native(7).as_bytes()
+        );
+        assert!(mapping.for_table(0).is_err());
+        for malformed in [
+            observed.replace("ReferenceChngR42", "DocumentChngR42"),
+            observed.replace("ReferenceChngR42", "ReferenceChngR042"),
+            observed.replace("{1,\"ReferenceChngR42\"}", "{2,\"ReferenceChngR42\"}"),
+        ] {
+            assert!(CatalogRegistrationService::parse(malformed.as_bytes()).is_err());
+        }
     }
 }
