@@ -62,3 +62,5 @@ ibcmd-rs cf export scratch/fixture.cfe scratch/readback --platform 8.5.1.1150 --
 В двух формах одного события касаются пары перехватчиков `Before` / `After` и `ChangeAndValidate` / `After`. Проверяются порядок и отказ при пустом имени второго обработчика. Тесты `ibcmd-form-writer` проверяют физические коды вызовов у формы без `BaseForm`.
 
 Сценарий `InheritedModule` содержит только BSL. Конвертация сохраняет его в XML. `cf bootstrap` останавливается с сообщением `the form has a module but no Form.xml`, пока для такого входа нет подтверждённой раскладки тела CFE.
+
+В `sparse-register/ProbeSparseHistory.mdo` у заимствованного регистра есть проверяемый тип измерения, а блок `producedTypes` отсутствует. Тест проверяет, что EDT → XML сохраняет привязку и тип измерения без генерации новых UUID. Для отдельного прогона положите файл в `edt/src/InformationRegisters/ProbeSparseHistory/` одноразовой копии и добавьте `InformationRegister.ProbeSparseHistory` в `informationRegisters` корня. Компилятор CFE требует собственный `GeneratedType` категории `Record`.

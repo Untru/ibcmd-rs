@@ -366,6 +366,59 @@ fn edt_extension_adoption_retains_compound_register_children() {
 }
 
 #[test]
+fn edt_extension_adoption_preserves_absent_register_type_ids() {
+    let root = extension_adoption_fixture();
+    let source = read_xml_source(&root.join("edt"), ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(root.join("edt").join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            concat!(
+                "<informationRegisters>InformationRegister.ProbeSparseHistory</informationRegisters>",
+                "</mdclass:Configuration>",
+            ),
+        );
+    let input = replace_fixture_source(&source, config_path, config.as_bytes());
+    let register = SourceEntry::from_bytes(
+        SourcePath::new("src/InformationRegisters/ProbeSparseHistory/ProbeSparseHistory.mdo")
+            .unwrap(),
+        include_bytes!("fixtures/extension-adoption/sparse-register/ProbeSparseHistory.mdo")
+            .to_vec(),
+    )
+    .unwrap();
+    let tree = SourceTree::new(
+        input
+            .tree()
+            .entries()
+            .iter()
+            .cloned()
+            .chain([register])
+            .collect(),
+    )
+    .unwrap();
+    let result = edt_to_xml(&Project::from_tree(tree).unwrap(), &options()).unwrap();
+    let register = result
+        .tree
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "InformationRegisters/ProbeSparseHistory.xml")
+        .unwrap();
+    let xml = std::str::from_utf8(register.bytes()).unwrap();
+    assert!(xml.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+    for uuid in [
+        "b1000000-0000-4000-8000-0000000000e1",
+        "b1000000-0000-4000-8000-0000000000e2",
+    ] {
+        assert!(xml.contains(&format!(
+            "<ExtendedConfigurationObject>{uuid}</ExtendedConfigurationObject>"
+        )));
+    }
+    assert!(xml.contains("<v8:Length>50</v8:Length>"));
+    assert!(!xml.contains("<xr:GeneratedType"));
+}
+
+#[test]
 fn edt_extension_adoption_rejects_inconsistent_compound_controls() {
     let input = compound_adoption_input();
     for (path, from, to, diagnostic) in [
