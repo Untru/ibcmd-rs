@@ -94,7 +94,13 @@ and a document with two, both with new own attributes and a new attribute in a s
 registry and the XDTO model (`tests_corpus.rs` of `restructure`: `corpus_plan_of_*_equals_the_native_result`). The
 registry and the XDTO model are text edits and compose in any order.
 
-## 4. `c4629235`: proven acceptable, not byte-exact
+## 4. `c4629235`: measured insertion order and legacy fallback
+
+The current planner reconstructs the native insertion order when it can
+classify the complete cache from the registry and the property values
+and reproduce both aggregate memberships. See
+[the 2342 measurement](evidence/derived-caches/issue403-2342.md). The earlier
+twin proof below covers the approximate placement retained for other baselines.
 
 The map is filled in an order that is neither the root's nor the registry's (`1a621f0f`) nor a finer hash
 order (tested), and its tail interleaves the nested elements of documents, data processors and registers (the
@@ -270,7 +276,8 @@ Add to the platform's own derived state that a twin comparison tolerates:
 
 ## 11. What is left
 
-- **`c4629235` exact order** (see 4): stopped by decision; `exact = false` stays.
+- **`c4629235` unrecognized baselines** (see 4): when the planner cannot
+  reproduce the stored order, the result remains marked approximate.
 - **The service properties** of section 6 are the common attributes that list an object: none for a new object of
   the corpus (the risk is closed there); the refusal of another `AutoUse = Use` common attribute is S1-F's.
 - **Defined types** of attributes: refused (the `Ref` and composite mapping is built).

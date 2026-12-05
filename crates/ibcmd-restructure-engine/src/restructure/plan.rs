@@ -27,14 +27,17 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::metadata_model::brace::{Brace, parse_row};
 use crate::restructure::caches::change::{ChangedObject as ChangedForCaches, Staged, rewrite};
+use crate::restructure::caches::names_tables::NamesTables;
 use crate::restructure::caches::plan::rows as cache_rows;
+use crate::restructure::caches::xdto_types::{RefNames, attribute_property};
 use crate::restructure::catalog::{AttributeFacts, type_entries};
 use crate::restructure::create;
+use crate::restructure::entry::{RefTables, pattern_types};
 use crate::restructure::extensions::{ChangedObject, ExtensionInputs};
 use crate::restructure::names::{DbNames, deflate, inflate, next_number, version_row};
 use crate::restructure::object::{ObjectFacts, ObjectKind};
@@ -47,6 +50,14 @@ use crate::restructure::schema::{
 };
 use crate::restructure::storage::EMPTY_GENERATION;
 use crate::restructure::xdto;
+
+const PREDEFINED_STATE_TABLE_KIND: &str = "RefSInf";
+const PREDEFINED_INITIALIZED_COLUMN: &str = "_PDInitialized";
+const COMPOSITE_DISCRIMINATOR_COLUMN_SUFFIX: &str = "_TYPE";
+const COMPOSITE_DISCRIMINATOR_TAG: &str = "E";
+const REFERENCE_TAG: &str = "R";
+const NUMBER_TAG: &str = "N";
+const STRING_TAG: &str = "S";
 
 /// The staged image against the stored one, reduced to what the plan reads.
 #[derive(Clone, Debug, Default)]
@@ -260,6 +271,16 @@ impl TablePlan {
             insert_values: Vec::new(),
             create: true,
         }
+    }
+
+    pub(super) fn copies_predefined_state(&self) -> bool {
+        !self.create
+            && self.table.name.strip_prefix('_').is_some_and(|name| {
+                name.strip_prefix(PREDEFINED_STATE_TABLE_KIND)
+                    .is_some_and(|number| {
+                        !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+                    })
+            })
     }
 }
 
@@ -918,6 +939,12 @@ fn default_expr(
         );
     }
     let value = match &column.sql_type {
+        SqlType::Binary(1)
+            if entry.is_some_and(|entry| entry.tag == COMPOSITE_DISCRIMINATOR_TAG)
+                && column.name.ends_with(COMPOSITE_DISCRIMINATOR_COLUMN_SUFFIX) =>
+        {
+            "0x01".to_owned()
+        }
         SqlType::Binary(1) => "0x00".to_owned(),
         SqlType::Binary(n) => format!("0x{}", "00".repeat(*n as usize)),
         SqlType::VarBinaryMax => match entry {
@@ -1028,6 +1055,7 @@ struct Stored<'a> {
     schema: &'a DbSchema,
     main_names: &'a DbNames,
     predefined: &'a BTreeSet<String>,
+    reference_tables: Option<RefTables>,
 }
 
 /// What the objects share while they are planned one after another.
@@ -1156,10 +1184,17 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         next: next_number(counter_sources.iter().copied()),
         names_after: main_names.clone(),
     };
+    let names_tables = inputs
+        .cache_rows
+        .iter()
+        .find(|(name, _)| name == cache_rows::NAMES_TABLES)
+        .and_then(|(_, row)| inflate(row).ok())
+        .and_then(|row| NamesTables::parse(&row).ok());
     let stored = Stored {
         schema: &schema,
         main_names: &main_names,
         predefined: &inputs.predefined_tables,
+        reference_tables: names_tables.as_ref().map(RefTables::build),
     };
 
     // The created objects take their numbers first, all of them (`create::allocate`: the main tables, then the
@@ -1212,8 +1247,12 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             reserves.remove(0);
             running.reserve();
         }
-        let (object, entry) = plan_object(&stored, &mut running, item, options.method)?;
+        let (object, entry, companion) = plan_object(&stored, &mut running, item, options.method)?;
         entries.push((object.object.clone(), entry));
+        if let Some(companion) = companion {
+            let name = TableView::new(&companion)?.name().to_owned();
+            entries.push((name, companion));
+        }
         objects.push(object);
     }
     for _ in reserves {
@@ -1308,7 +1347,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             .map(|&index| &objects[index])
             .collect();
         if !options.skip_xdto {
-            let row = xdto_update(inputs, &subset, &planned, &rows)?;
+            let row = xdto_update(inputs, &subset, &planned, &rows, names_tables.as_ref())?;
             put_row(&mut rows, row);
         }
         if !options.skip_registry {
@@ -1361,38 +1400,52 @@ fn plan_object(
     running: &mut Running,
     item: &Prepared,
     method: Method,
-) -> Result<(ObjectPlan, Brace)> {
+) -> Result<(ObjectPlan, Brace, Option<Brace>)> {
     let new_facts = &item.new;
     let kind = new_facts.kind();
     let object = format!("{}{}", kind.table_kind(), item.number);
     // The tables the object's other names stand for. The change-registration table of an exchange
     // plan (`ReferenceChngR`, `DocumentChngR`) is not rebuilt with the object (cases a2, b); the
-    // predefined-data table (`RefSInf`) is empty for a catalog without predefined items and was not
-    // rebuilt either, but for the catalog that has them (14 of 75) the platform rebuilt it with the
-    // object (case h): that one is refused. Any other table of the object is refused.
+    // predefined-data table (`RefSInf`) stays put when empty. In case h the platform rebuilt the
+    // populated table after the catalog, copying its state without modifying its definition.
     let change_registration = format!("{}ChngR", kind.table_kind());
+    let mut companion = None;
     for entry in stored.main_names.entries_of(new_facts.uuid()) {
         if entry.kind == kind.table_kind() {
             continue;
         }
         let table = format!("{}{}", entry.kind, entry.number);
-        if stored.schema.position(&table).is_none() {
+        let Some(position) = stored.schema.position(&table) else {
+            continue;
+        };
+        if entry.kind == change_registration {
             continue;
         }
-        let harmless = if entry.kind == change_registration {
-            true
-        } else if entry.kind == "RefSInf" {
-            !stored.predefined.contains(&table)
-        } else {
-            false
-        };
-        if !harmless {
-            bail!(
-                "{} {} has the companion table {table}: the platform rebuilds it with the object (predefined data?), not supported",
-                kind.label(),
-                new_facts.name()
-            );
+        if entry.kind == PREDEFINED_STATE_TABLE_KIND {
+            if !stored.predefined.contains(&table) {
+                continue;
+            }
+            if kind == ObjectKind::Catalog
+                && method == Method::Rebuild
+                && companion.is_none()
+                && item.change.removed.is_empty()
+                && item.change.retyped.is_empty()
+                && item.change.reindexed.is_empty()
+                && item
+                    .change
+                    .added
+                    .iter()
+                    .all(|uuid| new_facts.attributes().iter().any(|attr| &attr.uuid == uuid))
+            {
+                companion = Some(stored.schema.tables()[position].clone());
+                continue;
+            }
         }
+        bail!(
+            "{} {} has the companion table {table}: the platform rebuilds it with the object (predefined data?), not supported",
+            kind.label(),
+            new_facts.name()
+        );
     }
     let old_position = stored
         .schema
@@ -1515,6 +1568,28 @@ fn plan_object(
             bail!("the alter method adds columns without indexes");
         }
         let entries = type_entries(&attribute.pattern_node)
+            .or_else(|primitive_error| {
+                let Some(refs) = &stored.reference_tables else {
+                    return Err(primitive_error);
+                };
+                let types = pattern_types(&attribute.pattern_node, refs)?;
+                let tags = || types.iter().map(|part| part.tag.as_str());
+                if indexing == 0
+                    && method == Method::Rebuild
+                    && (tags().eq([REFERENCE_TAG])
+                        || tags().eq([
+                            COMPOSITE_DISCRIMINATOR_TAG,
+                            NUMBER_TAG,
+                            STRING_TAG,
+                            REFERENCE_TAG,
+                        ]))
+                    && types.last().is_some_and(|part| !part.reference.is_empty())
+                {
+                    Ok(types)
+                } else {
+                    Err(primitive_error)
+                }
+            })
             .with_context(|| format!("attribute {}", attribute.name))?;
         let nullable = new_facts.nullable(attribute, has_folder);
         let number = running.allocate(&attribute.uuid, "Fld")?;
@@ -1665,10 +1740,15 @@ fn plan_object(
     if old_tables.len() + created.len() != new_tables.len() {
         bail!("the rebuild changes the number of tables of {object}");
     }
-    let every_addition: Vec<&Addition> = additions
+    let mut new_fields_by_column = HashMap::new();
+    for addition in additions
         .iter()
-        .chain(sections.iter().flat_map(|section| section.additions.iter()))
-        .collect();
+        .chain(sections.iter().flat_map(|section| &section.additions))
+    {
+        for column in field_columns(&addition.field)? {
+            new_fields_by_column.insert(column.name, addition);
+        }
+    }
     let mut tables = Vec::new();
     for (index, after) in new_tables.into_iter().enumerate() {
         let Some(before) = old_tables.get(index) else {
@@ -1705,10 +1785,7 @@ fn plan_object(
             }
             // The new field this column belongs to (`_Fld1`, `_Fld1_S`, ...): its first type entry
             // and the folder marker of a nullable one.
-            let new_field = every_addition.iter().find(|addition| {
-                let base = format!("_{}", addition.field.name);
-                column.name == base || column.name.starts_with(&format!("{base}_"))
-            });
+            let new_field = new_fields_by_column.get(&column.name).copied();
             let widened = widenings
                 .iter()
                 .any(|widening| column.name == format!("_{}", widening.after.name));
@@ -1727,6 +1804,46 @@ fn plan_object(
             table: after,
             insert_columns,
             insert_values,
+            create: false,
+        });
+    }
+    if let Some(companion) = &companion {
+        let view = TableView::new(companion)?;
+        let [table] = physical_tables(&view)?.try_into().map_err(|_: Vec<_>| {
+            anyhow::anyhow!(
+                "unsupported subtable in predefined-data companion {}",
+                view.name()
+            )
+        })?;
+        ensure!(
+            table.inline_pk.is_none()
+                && table.indexes.is_empty()
+                && table.columns.first().is_some_and(|column| {
+                    column.name == PREDEFINED_INITIALIZED_COLUMN
+                        && column.sql_type == SqlType::Binary(1)
+                        && !column.nullable
+                })
+                && table
+                    .columns
+                    .iter()
+                    .all(|column| { !column.identity && column.sql_type != SqlType::Timestamp }),
+            "unsupported predefined-data companion table {}",
+            view.name()
+        );
+        let alias = tables.len() + 1;
+        tables.push(TablePlan {
+            old_columns: table.columns.clone(),
+            insert_columns: table
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect(),
+            insert_values: table
+                .columns
+                .iter()
+                .map(|column| format!("T{alias}.{}", column.name))
+                .collect(),
+            table,
             create: false,
         });
     }
@@ -1768,6 +1885,7 @@ fn plan_object(
             created: false,
         },
         entry,
+        companion,
     ))
 }
 
@@ -2061,7 +2179,9 @@ fn xdto_update(
     prepared: &[&Prepared],
     objects: &[&ObjectPlan],
     earlier: &[RowText],
+    names_tables: Option<&NamesTables>,
 ) -> Result<RowText> {
+    let ref_names = names_tables.map(RefNames::build);
     let first = prepared
         .iter()
         .zip(objects)
@@ -2100,7 +2220,21 @@ fn xdto_update(
                     .types
                     .first()
                     .context("a new field has no type")?;
-                let line = xdto::property_line(entry, &addition.name, addition.field.nullable)?;
+                let line = if matches!(
+                    entry.tag.as_str(),
+                    REFERENCE_TAG | COMPOSITE_DISCRIMINATOR_TAG
+                ) {
+                    attribute_property(
+                        &addition.name,
+                        &attributes[index].pattern_node,
+                        addition.field.nullable,
+                        ref_names.as_ref().context("missing XDTO reference names")?,
+                    )?
+                    .trim()
+                    .to_owned()
+                } else {
+                    xdto::property_line(entry, &addition.name, addition.field.nullable)?
+                };
                 let after = index
                     .checked_sub(1)
                     .map(|before| attributes[before].name.as_str());
@@ -2535,6 +2669,23 @@ impl Plan {
             Vec::new(),
             None,
         );
+        for table in self
+            .tables()
+            .filter(|table| table.copies_predefined_state())
+        {
+            let mut guard = String::new();
+            crate::restructure::script::guard_predefined_state(&mut guard, &table.table);
+            push(
+                Phase::Guard,
+                format!(
+                    "the predefined-state heap {} can be recreated",
+                    table.table.name
+                ),
+                guard,
+                Vec::new(),
+                None,
+            );
+        }
         if self.method == Method::AlterAdd {
             for object in &self.objects {
                 for added in &object.alter {
