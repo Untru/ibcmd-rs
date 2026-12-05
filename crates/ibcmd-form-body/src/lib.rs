@@ -63,7 +63,7 @@ pub use attributes_tail::{
 };
 pub use blob::{
     FormBodyContainer, FormBodyRevision, ParsedFormBodyBlob, managed_form_uses_type,
-    parse_form_body_plain,
+    ordinary_form_records_use_type, parse_form_body_plain,
 };
 pub use compatibility::{
     FormCompatibility, compatibility_mode_spells_any_ref, forms_mark_no_main_table_default_picture,
