@@ -463,6 +463,24 @@ class Controls(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 RUNNER.verify_reference_column(dict(column,**{key:value}),'postgres',11)
 
+    def test_route_point_negative_uses_bound_index_without_dropped_column_tombstone(self):
+        table='_bprpoints59'
+        ms={'table':table,'column':'_IDRRef','type':'binary','max_length':16,'nullable':False,'precision':0,'scale':0}
+        pg={'table_name':table,'column_name':'_idrref','data_type':'bytea','udt_name':'bytea','udt_schema':'pg_catalog',
+            'is_nullable':'NO','column_default':None,'domain_schema':None,'domain_name':None,
+            'is_identity':'NO','is_generated':'NEVER','generation_expression':None,'ordinal_position':1}
+        for backend,column,key in [('mssql',ms,'_IDRRef'),('postgres',pg,'_idrref')]:
+            snapshot={'catalog':{'columns':[column]},'tables':{table:[{'_idrref':'one'},{'_idrref':'two'}]}}
+            self.assertEqual(RUNNER.bound_route_point_drift_key(snapshot,table,backend),key)
+            add,drop=RUNNER.drift_index_statements('owned_target','_bprpoints59_retained_witness_control',key,backend)
+            self.assertTrue(add.startswith('CREATE INDEX '))
+            self.assertTrue(drop.startswith('DROP INDEX '))
+            self.assertNotIn('ALTER TABLE',add+drop)
+            broken=deepcopy(snapshot)
+            broken['catalog']['columns'][0].update({'max_length':15} if backend=='mssql' else {'ordinal_position':2})
+            with self.assertRaises(RuntimeError):
+                RUNNER.bound_route_point_drift_key(broken,table,backend)
+
     def test_absence_requires_filenotfound_not_permission_failure(self):
         path=Mock()
         path.lstat.side_effect=FileNotFoundError

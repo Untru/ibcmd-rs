@@ -872,6 +872,24 @@ def verify_reference_column(column,backend,expected_position):
                 'invalid PostgreSQL reference column definition or position')
 
 
+def bound_route_point_drift_key(snapshot,table,backend):
+    require(table.lower().startswith('_bprpoints') and RELATION.fullmatch(table),'unbound route point relation')
+    catalog=REF.catalog_for(snapshot['catalog'],table,True)
+    name_field='column' if backend=='mssql' else 'column_name'
+    columns=[column for column in catalog['columns'] if column[name_field].lower()=='_idrref']
+    require(len(columns)==1,'route point identity column missing or ambiguous')
+    verify_reference_column(columns[0],backend,1)
+    require(len(sorted_record_map(snapshot,table,'_idrref'))==2,'route point key census differs')
+    return columns[0][name_field]
+
+
+def drift_index_statements(target,index,key,backend):
+    add=f'CREATE INDEX {ident(index,backend)} ON {target} ({ident(key,backend)});'
+    drop=(f'DROP INDEX {ident(index,backend)} ON {target};' if backend=='mssql'
+          else f'DROP INDEX public.{ident(index,backend)};')
+    return add,drop
+
+
 def sorted_record_map(snapshot,table,key_column='_idrref'):
     rows=REF.rows(snapshot,table)
     require(all(key_column in row for row in rows),'expected bound owner key column')
@@ -1566,8 +1584,6 @@ class Case(OWNER.Case):
         require(RELATION.fullmatch(point) and (point==self.register_table if register else point.lower().startswith('_bprpoints')),
                 'unbound retained source-relation drift control')
         self.custody(label+'-custody',self.own_db)
-        column='_retained_witness_control'
-        require(all(column not in row for row in REF.rows(staged,point)),'control column exists')
         if self.backend=='mssql':
             target=f'[{self.own_db.name}].dbo.{ident(point,self.backend)}'
             run=lambda step,sql:self.ms(step,sql)
@@ -1580,18 +1596,15 @@ class Case(OWNER.Case):
             # ordinal behind in PostgreSQL's old physical generation.
             key=self.register_columns['dimension']
             require_register_index(REF.catalog_for(staged['catalog'],point,True)['indexes'],point,key,self.backend)
-            index=point+'_retained_witness_control'
-            require(all(str(row.get('name',row.get('indexname',''))).lower()!=index.lower() for row in staged['catalog']['indexes']),
-                    'register drift control index already exists')
-            add=f'CREATE INDEX {ident(index,self.backend)} ON {target} ({ident(key,self.backend)});'
-            drop=(f'DROP INDEX {ident(index,self.backend)} ON {target};' if self.backend=='mssql'
-                  else f'DROP INDEX public.{ident(index,self.backend)};')
-        elif self.backend=='mssql':
-            add=f'ALTER TABLE {target} ADD [{column}] binary(16) NULL;'
-            drop=f'ALTER TABLE {target} DROP COLUMN [{column}];'
         else:
-            add=f'ALTER TABLE {target} ADD COLUMN "{column}" bytea;'
-            drop=f'ALTER TABLE {target} DROP COLUMN "{column}";'
+            # Route points have a stable schema-owned reference identity.
+            # Avoid a PG attisdropped tombstone from ALTER ADD/DROP, which
+            # would not restore the exact physical source for this control.
+            key=bound_route_point_drift_key(staged,point,self.backend)
+        index=point+'_retained_witness_control'
+        require(all(str(row.get('name',row.get('indexname',''))).lower()!=index.lower() for row in staged['catalog']['indexes']),
+                'retained drift control index already exists')
+        add,drop=drift_index_statements(target,index,key,self.backend)
         run(label+'-alter',add)
         try:
             corrupted=self.capture(label+'-corrupt')
@@ -1602,7 +1615,7 @@ class Case(OWNER.Case):
             require(result.returncode!=0,'mismatched retained actual shape was accepted')
             diagnostic=(result.stdout+result.stderr).decode('utf8','replace').lower()
             require(any(word in diagnostic for word in (('inforg','register','index','physical','structure') if register
-                                                        else ('companion','bprpoints','physical','structure','columns'))),
+                                                        else ('companion','bprpoints','physical','structure','index','columns'))),
                     'retained refusal diagnostic not tied to physical source')
             self.exact(label+'-refused-exact',corrupted,self.capture(label+'-refused'))
             if backup:
