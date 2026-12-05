@@ -42,7 +42,7 @@ fn member(kind: MemberKind, item: &Brace) -> Result<AttributeFacts> {
     };
     ensure!(trailer == &Brace::num(0), "register member trailer differs");
     let record = record.as_list().context("register member record")?;
-    let flag = |value: &Brace| matches!(value.as_atom(), Some("0" | "1"));
+    let flag = |value: &Brace| value == &Brace::num(0) || value == &Brace::num(1);
     let (body, indexing) = match kind {
         MemberKind::Dimension => {
             let (old, modern) = l::DIMENSION_REVISIONS;
@@ -164,11 +164,13 @@ impl RetainedInformationRegister {
                 .all(|&slot| record[slot].as_atom() == Some(NIL_UUID)),
             "register has unrepresented Form reference"
         );
-        let flag = |slot| -> Result<u8> {
-            match record[slot].as_atom() {
-                Some("0") => Ok(0),
-                Some("1") => Ok(1),
-                _ => bail!("register owner flag differs"),
+        let flag = |slot: usize| -> Result<u8> {
+            if record[slot] == Brace::num(0) {
+                Ok(0)
+            } else if record[slot] == Brace::num(1) {
+                Ok(1)
+            } else {
+                bail!("register owner flag differs")
             }
         };
         let Some([header_tag, base]) = record[l::HEADER_SLOT].as_list() else {

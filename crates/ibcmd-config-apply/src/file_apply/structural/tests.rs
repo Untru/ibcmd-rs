@@ -1323,8 +1323,14 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
         let before = fs::read(&image).unwrap();
         let backup_before = fs::read(&backup).unwrap();
         assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
-        assert_eq!(fs::read(&image).unwrap(), before);
-        assert_eq!(fs::read(&backup).unwrap(), backup_before);
+        assert!(
+            fs::read(&image).unwrap() == before,
+            "refused register apply changed the data file"
+        );
+        assert!(
+            fs::read(&backup).unwrap() == backup_before,
+            "refused register apply changed the backup"
+        );
         stage(&scratch, source(&combined));
         let mut drifted = ibcmd_filedb::TableDefinition {
             name: table.clone(),
@@ -1341,9 +1347,16 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             }])
             .unwrap();
         let before = fs::read(&image).unwrap();
+        let backup_before = fs::read(&backup).unwrap();
         assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
-        assert_eq!(fs::read(&image).unwrap(), before);
-        assert_eq!(fs::read(&backup).unwrap(), backup_before);
+        assert!(
+            fs::read(&image).unwrap() == before,
+            "refused drifted register apply changed the data file"
+        );
+        assert!(
+            fs::read(&backup).unwrap() == backup_before,
+            "refused drifted register apply changed the backup"
+        );
         open_for_write(&scratch.0)
             .unwrap()
             .mutate(&[Mutation::Define {
@@ -1370,12 +1383,23 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             .unwrap();
         stage(&scratch, source(&stable));
         let before = fs::read(&image).unwrap();
+        let backup_before = fs::read(&backup).unwrap();
         assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
-        assert_eq!(fs::read(&image).unwrap(), before);
+        assert!(
+            fs::read(&image).unwrap() == before,
+            "missing retirement marker changed the data file"
+        );
+        assert!(
+            fs::read(&backup).unwrap() == backup_before,
+            "missing retirement marker changed the backup"
+        );
         stage_with_deleted(&scratch, source(&stable), &[&extra_id]);
         let before = fs::read(&image).unwrap();
         file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
-        assert_eq!(fs::read(&backup).unwrap(), before);
+        assert!(
+            fs::read(&backup).unwrap() == before,
+            "register retirement did not keep its exact preimage"
+        );
         let (names, _, def, final_rows, registry, xml) = inspect();
         assert_eq!(final_rows, stored);
         assert_eq!(def.fields, original_def.fields);
@@ -1403,8 +1427,14 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
                 format!("{error:#}")
                     .contains("register historical name lifetime requires independent measurement")
             );
-            assert_eq!(fs::read(&image).unwrap(), before);
-            assert_eq!(fs::read(&backup).unwrap(), backup_before);
+            assert!(
+                fs::read(&image).unwrap() == before,
+                "refused historical register apply changed the data file"
+            );
+            assert!(
+                fs::read(&backup).unwrap() == backup_before,
+                "refused historical register apply changed the backup"
+            );
         }
     }
 }
