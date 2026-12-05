@@ -35,6 +35,12 @@
   and profile-specific positive/negative tests without backend changes.
 - [ ] 7. Inventory and implement remaining native command families and options;
   a recorded unsupported command remains open acceptance work.
+- [ ] 7-extension-export-pg. Implement the still-refused named full
+  PostgreSQL extension export using the shared CAS/source codecs, one
+  protected registry/content/base generation and atomic output. Prove both
+  observed profiles, complete active-graph source, corruption/refusal and
+  unchanged database/cleanup. Prepared and batch routes remain separate
+  acceptance. [Design](design-postgres-extension-export.md).
 - [ ] 7-export-query-pg. Implement main `config export info/status/objects`
   on PostgreSQL with one protected read-only generation and the existing
   native output/selection contract. Prove route and snapshot ownership in

@@ -126,3 +126,30 @@ The 12,228,287-byte owned PostgreSQL base was dropped, absence checked,
 and all scratch removed. The next runner revision must retain the current
 replay artifact until the own `postgres-config-finalize` operation and
 exact public readback prove the bound recovery namespace is absent.
+
+### Additional sealed MSSQL results
+
+The same seal and original runner `a27f21b0230d3783771f64424da3f182b95f69689e6ce8af9919c5b33b27c48d`
+completed all twelve structural transitions on MSSQL 8.5.1.1529 as well.
+The full recovery and repeated publication checks passed, including the
+unchanged companion-index refusal. Manifest
+`own-retained-physical-sql-de6463484b984c2b8f611598634f5d37/manifest.json`
+SHA-256 `063f91ca3e308378be5f4502ca47dac293158bdab289ccd5c1be5c8f367a2d63`,
+case `220829bcc2008ad74afcfb8e34a21b08c8d0d7c2bfeacdd38c0189df2839857c`.
+The 64 MiB DB was dropped and verified absent, 235 exact cycle cleanups
+removed 77,304,838 bytes, plus 21,679,884 bytes of discarded snapshots
+and 11,398 bytes final scratch. Only 611,740 bytes of case evidence
+remain, no directories. Therefore the named structural MSSQL cohort is
+24/24 across both profiles, not a general claim for all metadata families.
+
+The independent `--register-only --recovery-scope all` scenario on
+MSSQL 8.3.27.2214 added, populated, and retired the InformationRegister
+own Attribute while retaining dimensions/resources/key and pre-existing
+rows, including an exact key-drift refusal, recovery and replay. Manifest
+`own-retained-physical-sql-400d492bb6ec40c4875264f7160af375/manifest.json`
+SHA-256 `ac84cce093d11b59dbd90c6ca62a207d68bcac40b2f39c8e4ea19ed34f07e33b`,
+case `603e4db991f5542b75ee24b740d7b361c0843f09d60e134aae2b8f7312e05c7b`.
+The 64 MiB database was dropped and independently verified absent;
+53 cycle cleanups removed 14,010,372 bytes, plus 3,937,106 bytes of
+discarded snapshots and 11,397 bytes final scratch. 131,463 bytes case
+evidence only, no remaining directories. No native tool invocation.
