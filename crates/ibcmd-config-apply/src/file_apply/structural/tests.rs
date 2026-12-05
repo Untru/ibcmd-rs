@@ -898,6 +898,117 @@ fn populated_document_and_exchange_plan_remove_own_reference_attributes() {
 }
 
 #[test]
+fn source_stage_census_distinguishes_retired_inline_fields_from_physical_rows() {
+    use ibcmd_metadata_model::metadata_model::export::{
+        removed_retained_direct_attribute_ids, retained_attribute_source_rows,
+    };
+    use std::collections::BTreeSet;
+    let id = uuid::Uuid::from_u128(0x8750_2180).to_string();
+    let attribute = named_reference_attribute("Catalog", "CovTemplate", "RetiredRef", &id)
+        .replace("<Use>ForItem</Use>", "");
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let scratch = fixture();
+        let targets = &EXTRA_REFERENCE_TARGETS[..1];
+        let published = rows_with_owner_attributes(
+            &scratch,
+            profile,
+            12,
+            "",
+            false,
+            targets,
+            &[("Document", &attribute)],
+        );
+        let staged = rows_with_owner_attributes(&scratch, profile, 12, "", false, targets, &[]);
+        let projection = retained_attribute_source_rows(&published).unwrap();
+        assert_eq!(
+            removed_retained_direct_attribute_ids(&projection, &staged).unwrap(),
+            BTreeSet::from([id.clone()])
+        );
+        // A direct UUID moved into another owner is not retired, and a
+        // case-variant surviving physical row must not be deleted as metadata.
+        let catalog_attribute =
+            named_reference_attribute("Catalog", "CovTemplate", "RetiredRef", &id);
+        let moved = rows_with_owner_attributes(
+            &scratch,
+            profile,
+            12,
+            &catalog_attribute,
+            false,
+            targets,
+            &[],
+        );
+        assert!(removed_retained_direct_attribute_ids(&projection, &moved).is_err());
+        let mut physical_alias = staged.clone();
+        physical_alias.insert(id.to_ascii_uppercase(), vec![0]);
+        assert!(removed_retained_direct_attribute_ids(&projection, &physical_alias).is_err());
+        // A UUID in an unrelated opaque collection must not be considered
+        // absent merely because the tolerant name index ignores that class.
+        use ibcmd_restructure::brace::{Brace, parse_row, serialize_row};
+        let mut opaque_alias = staged.clone();
+        let catalog_id = opaque_alias
+            .iter()
+            .find_map(|(key, bytes)| {
+                let row = parse_row(&ibcmd_module_blob::inflate_raw(bytes).ok()?).ok()?;
+                let names =
+                    ibcmd_metadata_model::metadata_model::export::object_names("Catalog", &row)
+                        .ok()?;
+                (names.uuid == *key && names.full_name == "Catalog.CovTemplate")
+                    .then(|| key.clone())
+            })
+            .unwrap();
+        let mut descriptor =
+            parse_row(&ibcmd_module_blob::inflate_raw(&opaque_alias[&catalog_id]).unwrap())
+                .unwrap();
+        let fields = descriptor.as_list_mut().unwrap();
+        let next_count = fields.len() - 2;
+        fields[2] = Brace::atom(next_count);
+        fields.push(Brace::list(vec![
+            Brace::uuid(&uuid::Uuid::from_u128(0x8750_fff1).to_string()),
+            Brace::num(1),
+            Brace::atom(id.to_ascii_uppercase()),
+        ]));
+        opaque_alias.insert(
+            catalog_id,
+            ibcmd_module_blob::deflate_raw(&serialize_row(&descriptor)).unwrap(),
+        );
+        assert!(removed_retained_direct_attribute_ids(&projection, &opaque_alias).is_err());
+        assert!(
+            removed_retained_direct_attribute_ids(
+                &projection,
+                &retained_attribute_source_rows(&staged).unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            removed_retained_direct_attribute_ids(&staged, &published)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            removed_retained_direct_attribute_ids(&published, &published)
+                .unwrap()
+                .is_empty()
+        );
+        let without_owner = rows_with_owner_attributes(&scratch, profile, 12, "", false, &[], &[]);
+        assert!(
+            removed_retained_direct_attribute_ids(&published, &without_owner)
+                .unwrap()
+                .is_empty()
+        );
+        let blob = ibcmd_module_blob::deleted_row_with_metadata(
+            &["asset.1".into()],
+            &BTreeSet::from([id.clone()]),
+        )
+        .unwrap();
+        assert_eq!(
+            ibcmd_module_blob::parse_deleted_plain(&ibcmd_module_blob::inflate_raw(&blob).unwrap())
+                .unwrap(),
+            vec![("asset.1".into(), 0), (id.clone(), 1)]
+        );
+    }
+}
+
+#[test]
 fn retained_document_retirement_requires_exact_deleted_census_on_both_profiles() {
     use crate::restructure::plan::NameAllocation;
     let targets = &EXTRA_REFERENCE_TARGETS[..1];

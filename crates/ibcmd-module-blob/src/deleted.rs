@@ -3,6 +3,8 @@
 //! It moved here from the root's `mssql/override_stage.rs`, which re-exports
 //! it at its old path; its test stays there.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::deflate_raw;
@@ -29,12 +31,42 @@ impl DeletedEntryKind {
 /// then each name in quotes followed by `0` (the flag of a Config row), raw
 /// deflate.
 pub fn deleted_row(names: &[String]) -> Result<Vec<u8>> {
-    let mut text = format!("\u{feff}{}", names.len());
+    deleted_row_with_metadata(names, &BTreeSet::new())
+}
+
+/// Inline metadata members are distinct from independently stored Config rows.
+/// Retain the existing physical row order and emit the metadata UUIDs with flag 1.
+pub fn deleted_row_with_metadata(names: &[String], metadata: &BTreeSet<String>) -> Result<Vec<u8>> {
+    let count = names
+        .len()
+        .checked_add(metadata.len())
+        .context("deleted count overflow")?;
+    let mut text = format!("\u{feff}{count}");
     for name in names {
         if name.contains('"') {
             bail!("a row name with a quote cannot be listed in the deleted row: {name}");
         }
         text.push_str(&format!(",\"{name}\",0"));
+    }
+    let physical_identities = if metadata.is_empty() {
+        BTreeSet::new()
+    } else {
+        names
+            .iter()
+            .filter_map(|name| uuid::Uuid::parse_str(name.split('.').next().unwrap_or(name)).ok())
+            .collect::<BTreeSet<_>>()
+    };
+    for id in metadata {
+        let uuid = uuid::Uuid::parse_str(id).context("invalid deleted metadata identity")?;
+        ensure!(
+            !uuid.is_nil() && uuid.to_string() == *id,
+            "noncanonical deleted metadata identity {id}"
+        );
+        ensure!(
+            !physical_identities.contains(&uuid),
+            "deleted metadata identity aliases a physical row {id}"
+        );
+        text.push_str(&format!(",\"{id}\",1"));
     }
     deflate_raw(text.as_bytes())
 }
@@ -90,5 +122,25 @@ mod tests {
         assert!(parse_deleted_plain(format!("{},\"x\",0", usize::MAX).as_bytes()).is_err());
         assert!(parse_deleted_plain(b"0,\"unexpected\",0").is_err());
         assert!(parse_deleted_plain(b"1,\"x\",0,trailer").is_err());
+    }
+
+    #[test]
+    fn mixed_deletion_preserves_the_two_protocol_kinds() {
+        let id = "9ce70b7a-323a-4aee-b905-14c77f7acba5".to_string();
+        let inline = BTreeSet::from([id.clone()]);
+        let bytes = deleted_row_with_metadata(&["Asset.1".into()], &inline).unwrap();
+        let plain = crate::inflate_raw(&bytes).unwrap();
+        assert_eq!(
+            parse_deleted_plain(&plain).unwrap(),
+            vec![("asset.1".into(), 0), (id.clone(), 1)]
+        );
+        assert!(deleted_row_with_metadata(&[id.to_ascii_uppercase()], &inline).is_err());
+        assert!(
+            deleted_row_with_metadata(&[format!("{}.0", id.replace('-', ""))], &inline).is_err()
+        );
+        assert!(
+            deleted_row_with_metadata(&[], &BTreeSet::from([uuid::Uuid::nil().to_string()]))
+                .is_err()
+        );
     }
 }

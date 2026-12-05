@@ -21,11 +21,11 @@ pub mod names;
 #[path = "export_values.rs"]
 pub mod values;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as ConfigurationLayout;
 
 use super::brace::{Brace, NIL_UUID, parse_row};
@@ -514,6 +514,332 @@ pub fn object_names(kind: &str, row: &Brace) -> Result<ObjectNames> {
 /// from rows reads next.
 pub fn configuration_objects(row: &Brace) -> Result<Vec<(String, String)>> {
     super::root::export::top_level_objects(row)
+}
+
+fn canonical_member_id(id: &str) -> Result<String> {
+    let uuid = uuid::Uuid::parse_str(id).context("invalid metadata identity")?;
+    ensure!(!uuid.is_nil(), "nil metadata identity");
+    Ok(uuid.to_string())
+}
+
+/// Read the complete direct Attribute collection of a retained owner, not
+/// nested tabular-section fields or independently stored child descriptors.
+/// The apply planner still proves whether the physical transition is supported.
+pub fn retained_direct_attribute_ids(
+    kind: &str,
+    owner_uuid: &str,
+    stored: &[u8],
+) -> Result<BTreeSet<String>> {
+    use ibcmd_restructure::descriptor::{Coll, layout};
+    use ibcmd_schema::metadata_kind::{ATTRIBUTE_KIND, retained_own_attribute_kind};
+    ensure!(
+        retained_own_attribute_kind(kind),
+        "not a retained attribute owner: {kind}"
+    );
+    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(stored)?;
+    let row = parse_row(&plain)?;
+    // Inspect the schema-owned direct collection only. Unrelated legacy or
+    // opaque collections are not a new admission gate for preparation.
+    let attribute_class = if kind == ibcmd_schema::information_register::KIND {
+        ibcmd_schema::information_register::ATTRIBUTE_CLASS
+    } else {
+        layout(kind)
+            .context("retained owner has no reference schema")?
+            .collections
+            .iter()
+            .find_map(|(class, content)| {
+                matches!(content, Coll::Children(tag, _) if *tag == ATTRIBUTE_KIND)
+                    .then_some(*class)
+            })
+            .context("owner has no direct Attribute collection")?
+    };
+    let [version, owner, n, collections @ ..] = row.as_list().context("owner envelope")? else {
+        bail!("incomplete owner envelope");
+    };
+    ensure!(
+        version.as_atom() == Some("1")
+            && owner.as_list().is_some()
+            && n.as_atom().and_then(|v| v.parse::<usize>().ok()) == Some(collections.len()),
+        "invalid owner collections envelope"
+    );
+    let mut count = None;
+    for collection in collections {
+        let values = collection.as_list().context("owner collection envelope")?;
+        let class = values
+            .first()
+            .and_then(Brace::as_atom)
+            .context("owner collection class")?;
+        if class.eq_ignore_ascii_case(attribute_class) {
+            let [_, n, entries @ ..] = values else {
+                bail!("incomplete direct Attribute collection");
+            };
+            ensure!(
+                count.is_none()
+                    && n.as_atom().and_then(|v| v.parse::<usize>().ok()) == Some(entries.len()),
+                "duplicate or incomplete direct Attribute collection"
+            );
+            count = Some(entries.len());
+        }
+    }
+    let count = count.unwrap_or_default();
+    let names = object_names(kind, &row)?;
+    let owner_uuid = canonical_member_id(owner_uuid)?;
+    ensure!(
+        canonical_member_id(&names.uuid)? == owner_uuid,
+        "descriptor owner identity differs from root collection"
+    );
+    let prefix = format!("{}.{ATTRIBUTE_KIND}.", names.full_name);
+    let mut ids = BTreeSet::new();
+    let mut fields = BTreeSet::new();
+    for (path, id) in names.children {
+        if let Some(name) = path.strip_prefix(&prefix) {
+            ensure!(
+                !name.is_empty() && !name.contains('.') && fields.insert(name.to_owned()),
+                "ambiguous direct Attribute name {path}"
+            );
+            let id = canonical_member_id(&id)?;
+            ensure!(
+                id != owner_uuid && ids.insert(id),
+                "duplicate or aliased direct Attribute identity in {owner_uuid}"
+            );
+        }
+    }
+    ensure!(
+        ids.len() == count,
+        "direct Attribute census differs from its collection in {owner_uuid}"
+    );
+    Ok(ids)
+}
+
+fn retained_configuration_uuid(rows: &BTreeMap<String, Vec<u8>>) -> Result<Option<String>> {
+    rows.get("root")
+        .map(|stored| {
+            let plain = ibcmd_restructure::configuration_service::inflate_complete_row(stored)?;
+            Ok(
+                ibcmd_restructure::configuration_service::parse_root_plain(&plain)?
+                    .configuration_uuid,
+            )
+        })
+        .transpose()
+}
+
+fn configuration_owner_index(
+    rows: &BTreeMap<String, Vec<u8>>,
+    configuration: &str,
+) -> Result<BTreeMap<String, String>> {
+    let stored = rows
+        .get(configuration)
+        .context("root names a missing Configuration descriptor")?;
+    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(stored)?;
+    let row = parse_row(&plain)?;
+    let names = object_names(ibcmd_schema::metadata_kind::CONFIGURATION_KIND, &row)?;
+    ensure!(
+        canonical_member_id(&names.uuid)? == configuration,
+        "Configuration descriptor identity differs from root"
+    );
+    let mut owners = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for (kind, id) in configuration_objects(&row)? {
+        let id = canonical_member_id(&id)?;
+        ensure!(
+            id != configuration && seen.insert(id.clone()),
+            "duplicate or aliased root child identity {id}"
+        );
+        owners.insert(id, kind);
+    }
+    Ok(owners)
+}
+
+/// Keep only the small descriptor subset needed for comparing a source stage
+/// after the original packed rows have been consumed by the archive writer.
+pub fn retained_attribute_source_rows(
+    rows: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let Some(configuration) = retained_configuration_uuid(rows)? else {
+        return Ok(BTreeMap::new());
+    };
+    let owners = configuration_owner_index(rows, &configuration)?;
+    let mut result = BTreeMap::new();
+    for id in ["root".to_owned(), configuration]
+        .into_iter()
+        .chain(owners.into_iter().filter_map(|(id, kind)| {
+            ibcmd_schema::metadata_kind::retained_own_attribute_kind(&kind).then_some(id)
+        }))
+    {
+        let stored = rows
+            .get(&id)
+            .with_context(|| format!("missing retained descriptor {id}"))?;
+        result.insert(id, stored.clone());
+    }
+    Ok(result)
+}
+
+/// Preliminary candidate discovery using just root, Configuration and the
+/// supported descriptors. Do not encode these IDs without verifying them
+/// against the complete effective top-level descriptor inventory below.
+pub fn candidate_removed_retained_direct_attribute_ids(
+    old: &BTreeMap<String, Vec<u8>>,
+    new: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeSet<String>> {
+    let Some(configuration) = retained_configuration_uuid(old)? else {
+        return Ok(BTreeSet::new());
+    };
+    if retained_configuration_uuid(new)?.as_deref() != Some(&configuration) {
+        return Ok(BTreeSet::new());
+    }
+    let old_owners = configuration_owner_index(old, &configuration)?;
+    let new_owners = configuration_owner_index(new, &configuration)?;
+    let mut removed = BTreeSet::new();
+    for (id, kind) in &new_owners {
+        if !ibcmd_schema::metadata_kind::retained_own_attribute_kind(kind) {
+            continue;
+        }
+        let Some(old_kind) = old_owners.get(id) else {
+            continue;
+        };
+        ensure!(
+            kind == old_kind,
+            "retained owner {id} changed metadata kind"
+        );
+        let after = new
+            .get(id)
+            .with_context(|| format!("missing staged retained descriptor {id}"))?;
+        let before = old
+            .get(id)
+            .with_context(|| format!("missing published retained descriptor {id}"))?;
+        if before == after {
+            continue;
+        }
+        let after_ids = retained_direct_attribute_ids(kind, id, after)?;
+        let before_ids = retained_direct_attribute_ids(kind, id, before)?;
+        for attribute in before_ids.difference(&after_ids) {
+            ensure!(
+                removed.insert(attribute.clone()),
+                "duplicate retired direct Attribute identity {attribute}"
+            );
+        }
+    }
+    Ok(removed)
+}
+
+// A bare UUID is a typed descriptor token, not a textual comment. Even an
+// unknown/case-variant collection must not silently retain a retired identity.
+// A remaining UUID reference also makes this stage's retirement ambiguous.
+fn require_absent_retired_tokens(row: &Brace, removed: &BTreeSet<String>) -> Result<()> {
+    let mut pending = vec![row];
+    while let Some(value) = pending.pop() {
+        match value {
+            Brace::List(children) => pending.extend(children),
+            Brace::Atom(atom) => {
+                if let Ok(uuid) = uuid::Uuid::parse_str(atom) {
+                    ensure!(
+                        !removed.contains(&uuid.to_string()),
+                        "retired direct Attribute {atom} remains a descriptor identity/reference token"
+                    );
+                }
+            }
+            Brace::Str(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Compare the actual preimage and effective postimage. Deleting an entire
+/// owner is a physical row deletion, not inline retirement. Before emitting a
+/// flag-1 identity, prove it is not still a child or generated type elsewhere.
+pub fn removed_retained_direct_attribute_ids(
+    old: &BTreeMap<String, Vec<u8>>,
+    new: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeSet<String>> {
+    let removed = candidate_removed_retained_direct_attribute_ids(old, new)?;
+    if removed.is_empty() {
+        return Ok(removed);
+    }
+    let configuration = retained_configuration_uuid(new)?.context("missing postimage root")?;
+    let owners = configuration_owner_index(new, &configuration)?;
+    for name in new.keys() {
+        let physical_id = name.split('.').next().unwrap_or(name);
+        if let Ok(uuid) = uuid::Uuid::parse_str(physical_id) {
+            ensure!(
+                !removed.contains(&uuid.to_string()),
+                "retired direct Attribute aliases a surviving stored row {name}"
+            );
+        }
+    }
+    let configuration_row = parse_row(
+        &ibcmd_restructure::configuration_service::inflate_complete_row(&new[&configuration])?,
+    )?;
+    require_absent_retired_tokens(&configuration_row, &removed)?;
+    let facts = super::root::export::configuration_service_facts(&configuration_row)?;
+    ensure!(
+        !removed.contains(&facts.module_group_uuid),
+        "retired direct Attribute aliases the configuration module group"
+    );
+    let mut pending = owners
+        .into_iter()
+        .map(|(id, kind)| (id, kind, None::<String>))
+        .collect::<Vec<_>>();
+    let mut seen = BTreeSet::from([configuration]);
+    while let Some((id, kind, owner)) = pending.pop() {
+        ensure!(
+            seen.insert(id.clone()),
+            "duplicate postimage descriptor identity {id}"
+        );
+        ensure!(
+            !removed.contains(&id),
+            "retired direct Attribute aliases a root child {id}"
+        );
+        let stored = new.get(&id).with_context(|| {
+            format!("missing postimage descriptor {id} for inline retirement census")
+        })?;
+        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(stored)?;
+        let row = parse_row(&plain)?;
+        require_absent_retired_tokens(&row, &removed)?;
+        let names = if let Some(owner) = owner {
+            owned_object_names(&kind, &row, &owner)?
+        } else {
+            object_names(&kind, &row)?
+        };
+        ensure!(
+            canonical_member_id(&names.uuid)? == id,
+            "postimage descriptor identity differs from root"
+        );
+        for identity in names.children.iter().map(|(_, id)| id).chain(
+            names
+                .types
+                .iter()
+                .flat_map(|ty| [&ty.type_id, &ty.value_id]),
+        ) {
+            let identity = uuid::Uuid::parse_str(identity)
+                .context("invalid postimage child/type identity")?
+                .to_string();
+            ensure!(
+                !removed.contains(&identity),
+                "retired direct Attribute {identity} remains a declared child or type"
+            );
+        }
+        for (child_kind, child_id) in names::owned_objects_strict(&row)? {
+            pending.push((
+                child_id,
+                child_kind.to_owned(),
+                Some(names.full_name.clone()),
+            ));
+        }
+    }
+    Ok(removed)
+}
+
+/// The separately stored child descriptors needed for the final retirement
+/// proof. SQL callers can fetch only this graph, not unrelated asset bodies.
+pub fn retirement_postimage_owned_descriptors(
+    _kind: &str,
+    stored: &[u8],
+) -> Result<Vec<(String, String)>> {
+    let plain = ibcmd_restructure::configuration_service::inflate_complete_row(stored)?;
+    Ok(names::owned_objects_strict(&parse_row(&plain)?)?
+        .into_iter()
+        .map(|(kind, id)| (kind.to_owned(), id))
+        .collect())
 }
 
 /// Whether a `DefinedType` row's pattern lists a string member: an attribute

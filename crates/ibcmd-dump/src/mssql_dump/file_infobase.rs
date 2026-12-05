@@ -218,6 +218,9 @@ pub struct FileInfobaseConfig {
     pub published: BTreeMap<String, Vec<u8>>,
     /// Every row name it stores.
     pub stored_names: BTreeSet<String>,
+    /// The active descriptor preimage before folding in pending CONFIGSAVE.
+    /// None means `published` is itself the active image.
+    pub retained_attribute_preimage: Option<BTreeMap<String, Vec<u8>>>,
 }
 
 /// The `CONFIG` rows of a file infobase as an import stages over them; a table
@@ -238,6 +241,7 @@ pub fn file_infobase_config(rows: Vec<ConfigRow>) -> Result<FileInfobaseConfig> 
     Ok(FileInfobaseConfig {
         published,
         stored_names,
+        retained_attribute_preimage: None,
     })
 }
 
@@ -291,12 +295,24 @@ fn effective_import_base(
         );
     }
     let mut removed = BTreeSet::new();
+    let mut inline_removed = BTreeSet::new();
     for (name, flag) in deleted {
-        ensure!(
-            flag == 0 && removed.insert(name),
-            "CONFIGSAVE deletion list must contain unique physical row names; metadata-element deletion needs its separate structural proof"
-        );
+        match ibcmd_module_blob::DeletedEntryKind::from_wire(flag) {
+            Some(ibcmd_module_blob::DeletedEntryKind::PhysicalRow) => ensure!(
+                removed.insert(name),
+                "duplicate CONFIGSAVE physical deletion"
+            ),
+            Some(ibcmd_module_blob::DeletedEntryKind::MetadataElement) => ensure!(
+                inline_removed.insert(name),
+                "duplicate CONFIGSAVE metadata deletion"
+            ),
+            None => bail!("unknown CONFIGSAVE deletion flag"),
+        }
     }
+    ensure!(
+        removed.is_disjoint(&inline_removed),
+        "CONFIGSAVE physical deletion aliases an inline identity"
+    );
     let unlisted = super::config_dump_info::unlisted_entries(
         &staged[STAGE_INVENTORY_ROW],
         target
@@ -332,6 +348,10 @@ fn effective_import_base(
     );
     staged.remove("deleted");
     let physical_removed = physical_removed.into_iter().collect::<Vec<_>>();
+    let retained_attribute_preimage =
+        ibcmd_metadata_model::metadata_model::export::retained_attribute_source_rows(
+            &target.published,
+        )?;
     let mut published =
         OfflineRows::from_memory(target.published.into_iter().map(|(n, b)| (n, Arc::new(b))))
             .with_staged(
@@ -344,9 +364,17 @@ fn effective_import_base(
         &published[STAGE_INVENTORY_ROW],
         &published.keys().cloned().collect(),
     )?;
+    ensure!(
+        ibcmd_metadata_model::metadata_model::export::removed_retained_direct_attribute_ids(
+            &retained_attribute_preimage,
+            &published
+        )? == inline_removed,
+        "CONFIGSAVE inline deletion list differs from its actual published descriptor preimage"
+    );
     Ok(FileInfobaseConfig {
         published,
         stored_names: target.stored_names,
+        retained_attribute_preimage: Some(retained_attribute_preimage),
     })
 }
 
@@ -519,6 +547,8 @@ mod extension_base_budget_tests {
 #[cfg(test)]
 mod effective_stage_tests {
     use super::*;
+    const CONFIGURATION: &str = "6cf74b40-b0a3-49bd-bed0-7e180bff313e";
+    const LANGUAGE: &str = "a6538854-b6da-4e1b-b3f1-15d24cfa84f2";
 
     fn packed_row(file_name: &str, binary: Vec<u8>) -> ConfigRow {
         let now = ibcmd_filedb::Timestamp::now_utc();
@@ -535,8 +565,8 @@ mod effective_stage_tests {
 
     fn versions(names: &[&str]) -> ConfigRow {
         let id = "00000000-0000-0000-0000-000000000001";
-        let mut text = format!("{{1,{},\"\",{id}", names.len() + 4);
-        for name in ["root", "version", "versions"]
+        let mut text = format!("{{1,{},\"\",{id}", names.len() + 6);
+        for name in ["root", "version", "versions", CONFIGURATION, LANGUAGE]
             .into_iter()
             .chain(names.iter().copied())
         {
@@ -550,7 +580,17 @@ mod effective_stage_tests {
     }
 
     fn initial() -> Vec<ConfigRow> {
-        let mut result = ["root", "version", "kept", "removed.1"]
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/file-infobase/empty-xml-8.3.27");
+        let context = DescriptorContext::new(&base, "2.20").unwrap();
+        let root_path = base.join("Configuration.xml");
+        let configuration = std::fs::read(&root_path).unwrap();
+        let facts = root::configuration_facts(&configuration).unwrap();
+        assert_eq!(facts.uuid, CONFIGURATION);
+        let lang_path = base.join("Languages/Русский.xml");
+        let language = std::fs::read(&lang_path).unwrap();
+        let mut result = ["version", "kept", "removed.1"]
             .into_iter()
             .map(|name| {
                 packed_row(
@@ -559,6 +599,22 @@ mod effective_stage_tests {
                 )
             })
             .collect::<Vec<_>>();
+        for (name, plain) in [
+            ("root", root::root_row(&facts)),
+            (
+                CONFIGURATION,
+                compile_descriptor("Configuration", &root_path, &configuration, &context).unwrap(),
+            ),
+            (
+                LANGUAGE,
+                compile_descriptor("Language", &lang_path, &language, &context).unwrap(),
+            ),
+        ] {
+            result.push(packed_row(
+                name,
+                ibcmd_module_blob::deflate_raw(&plain).unwrap(),
+            ));
+        }
         result.push(versions(&["kept", "removed.1"]));
         result
     }
@@ -613,5 +669,102 @@ mod effective_stage_tests {
             packed_row("deleted", encoded),
         ];
         assert!(file_infobase_effective(initial(), saved).is_ok());
+    }
+
+    #[test]
+    fn selected_inline_retirement_uses_active_not_already_staged_preimage() {
+        use ibcmd_metadata_model::metadata_model::export::removed_retained_direct_attribute_ids;
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+        const FIELD: &str = "70c725c6-f28c-5078-aa6a-9abe0eac6aae";
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let base = fixtures.join("file-infobase/empty-xml-8.3.27");
+        let corpus = fixtures.join("1c-fixtures/coverage/8.3.27.2214/combined/native/Catalogs");
+        let configuration = std::fs::read_to_string(base.join("Configuration.xml")).unwrap().replace("</ChildObjects>", "<Catalog>CovBindingProducts</Catalog><Catalog>CovBindingUnits</Catalog></ChildObjects>");
+        let products = std::fs::read_to_string(corpus.join("CovBindingProducts.xml")).unwrap();
+        let start = products.find("<Attribute uuid=").unwrap();
+        let end = products[start..].find("</Attribute>").unwrap() + start + "</Attribute>".len();
+        let without_field = format!("{}{}", &products[..start], &products[end..]);
+        let make = |source: &str| {
+            let files = vec![
+                (
+                    base.join("Configuration.xml"),
+                    Arc::new(configuration.as_bytes().to_vec()),
+                ),
+                (
+                    base.join("Languages/Русский.xml"),
+                    Arc::new(std::fs::read(base.join("Languages/Русский.xml")).unwrap()),
+                ),
+                (
+                    base.join("Catalogs/CovBindingProducts.xml"),
+                    Arc::new(source.as_bytes().to_vec()),
+                ),
+                (
+                    base.join("Catalogs/CovBindingUnits.xml"),
+                    Arc::new(std::fs::read(corpus.join("CovBindingUnits.xml")).unwrap()),
+                ),
+            ];
+            let context = DescriptorContext::with_files(&base, "2.20", &files).unwrap();
+            let facts = root::configuration_facts(configuration.as_bytes()).unwrap();
+            let packed = |bytes: &[u8]| ibcmd_module_blob::deflate_raw(bytes).unwrap();
+            let mut rows = BTreeMap::from([("root".into(), packed(&root::root_row(&facts)))]);
+            for entry in context.index.objects.values() {
+                let xml = &files
+                    .iter()
+                    .find(|(path, _)| path == &entry.path)
+                    .unwrap()
+                    .1;
+                rows.insert(
+                    entry.uuid.clone(),
+                    packed(&compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap()),
+                );
+            }
+            rows.insert(
+                "version".into(),
+                packed(&root::version_row(&facts).unwrap()),
+            );
+            let names = rows.keys().cloned().collect::<Vec<_>>();
+            rows.insert(
+                "versions".into(),
+                packed(&root::versions_row(&names, || {
+                    uuid::Uuid::new_v4().to_string()
+                })),
+            );
+            rows
+        };
+        let before = make(&products);
+        let after = make(&without_field);
+        let rows = |source: &BTreeMap<String, Vec<u8>>| {
+            source
+                .iter()
+                .map(|(name, bytes)| packed_row(name, bytes.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut staged = rows(&after);
+        let deletion =
+            ibcmd_module_blob::deleted_row_with_metadata(&[], &BTreeSet::from([FIELD.into()]))
+                .unwrap();
+        staged.push(packed_row("deleted", deletion));
+        let effective = file_infobase_effective_selected(rows(&before), staged.clone()).unwrap();
+        let preimage = effective.retained_attribute_preimage.unwrap();
+        assert_eq!(
+            removed_retained_direct_attribute_ids(&preimage, &effective.published).unwrap(),
+            BTreeSet::from([FIELD.into()])
+        );
+        assert!(
+            removed_retained_direct_attribute_ids(&preimage, &before)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(file_infobase_effective(rows(&before), staged).is_err());
+        assert!(file_infobase_effective_selected(rows(&before), rows(&after)).is_err());
+        let effective_add = file_infobase_effective_selected(rows(&after), rows(&before)).unwrap();
+        assert!(
+            removed_retained_direct_attribute_ids(
+                &effective_add.retained_attribute_preimage.unwrap(),
+                &after
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 }

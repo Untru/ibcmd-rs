@@ -17,7 +17,7 @@
 //! written (unless `--no-verify`), and `ibcmd-filedb` writes `CONFIGSAVE` in a
 //! locked copy of the data file, keeping the original as a backup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -208,7 +208,18 @@ fn plan_stage_on_target(
     let crate::mssql_dump::FileInfobaseConfig {
         published,
         stored_names,
+        retained_attribute_preimage,
     } = target;
+
+    // Preserve only the descriptor preimage, not a second complete copy of
+    // the configuration's potentially large source and asset bodies.
+    let retained_preimage = if let Some(preimage) = retained_attribute_preimage {
+        preimage
+    } else if published.contains_key(&configuration) {
+        crate::metadata_model::export::retained_attribute_source_rows(&published)?
+    } else {
+        BTreeMap::new()
+    };
 
     let entries = if base_free {
         #[cfg(feature = "platform-oracle")]
@@ -243,6 +254,10 @@ fn plan_stage_on_target(
         .filter(|name| !entries.contains_key(*name))
         .cloned()
         .collect::<Vec<_>>();
+    let metadata_deleted = crate::metadata_model::export::removed_retained_direct_attribute_ids(
+        &retained_preimage,
+        &entries,
+    )?;
 
     let verification =
         if crate::mssql::stage_guard_wanted(!matches!(args.verify, InfobaseImportVerify::Off)) {
@@ -273,7 +288,7 @@ fn plan_stage_on_target(
             None
         };
 
-    let rows = stage_rows(&entries, &deleted)?;
+    let rows = stage_rows_with_metadata(&entries, &deleted, &metadata_deleted)?;
     crate::cancel::check()?;
     Ok(Stage {
         rows,
@@ -330,8 +345,12 @@ pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result
         .filter(|name| !entries.contains_key(*name))
         .cloned()
         .collect::<Vec<_>>();
+    let metadata_deleted = crate::metadata_model::export::removed_retained_direct_attribute_ids(
+        &target.published,
+        &entries,
+    )?;
     Ok(Stage {
-        rows: stage_rows(&entries, &deleted)?,
+        rows: stage_rows_with_metadata(&entries, &deleted, &metadata_deleted)?,
         base_free: true,
         reason: format!(
             "the .cf replaces the main configuration ({} elements)",
@@ -521,12 +540,13 @@ pub(crate) fn read_cf_entries(path: &Path) -> Result<BTreeMap<String, Vec<u8>>> 
 /// `CONFIGSAVE` rows: every entry split into parts, then the `deleted` row,
 /// stamped with the current time and no attributes, as the platform's import
 /// writes them.
-pub(crate) fn stage_rows(
+pub(crate) fn stage_rows_with_metadata(
     entries: &BTreeMap<String, Vec<u8>>,
     deleted: &[String],
+    metadata_deleted: &BTreeSet<String>,
 ) -> Result<Vec<ConfigRow>> {
     let now = Timestamp::now_utc();
-    let deleted_row = crate::mssql::stage_deleted_row(deleted)?;
+    let deleted_row = ibcmd_module_blob::deleted_row_with_metadata(deleted, metadata_deleted)?;
     let allocation =
         |resource, error: std::collections::TryReserveError| StorageBuildError::AllocationFailed {
             resource,
@@ -596,7 +616,7 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert("big".to_string(), vec![7u8; PART_BYTES * 2 + 5]);
         entries.insert("small".to_string(), vec![1u8; 3]);
-        let rows = stage_rows(&entries, &[]).unwrap();
+        let rows = stage_rows_with_metadata(&entries, &[], &BTreeSet::new()).unwrap();
         let big: Vec<_> = rows.iter().filter(|r| r.file_name == "big").collect();
         assert_eq!(big.len(), 3);
         assert!(

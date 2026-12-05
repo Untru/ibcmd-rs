@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use ibcmd_filedb::ConfigRow;
 
-use super::{Stage, plan_stage_on_target, read_cf_entries, stage_rows};
+use super::{Stage, plan_stage_on_target, read_cf_entries, stage_rows_with_metadata};
 use crate::{
     cli::{
         InfobaseConfigImportArgs, InfobaseConfigSourceVersion, InfobaseImportStageMode,
@@ -346,6 +346,12 @@ pub(crate) fn plan(
     );
     let base = scratch.join("target.cf");
     let output = scratch.join("staged.cf");
+    let retained_preimage = match effective.retained_attribute_preimage {
+        Some(preimage) => preimage,
+        None => {
+            crate::metadata_model::export::retained_attribute_source_rows(&effective.published)?
+        }
+    };
     crate::mssql_dump::config_save::write_rows_cf(effective.published, &base, false)?;
     crate::load::export_base(&base, &tree, version)?;
     let target = path_index(crate::load::relative_files(&tree)?.into_iter())?;
@@ -416,8 +422,12 @@ pub(crate) fn plan(
         .filter(|name| !entries.contains_key(*name))
         .cloned()
         .collect::<Vec<_>>();
+    let metadata_deleted = crate::metadata_model::export::removed_retained_direct_attribute_ids(
+        &retained_preimage,
+        &entries,
+    )?;
     let stage = Stage {
-        rows: stage_rows(&entries, &deleted)?,
+        rows: stage_rows_with_metadata(&entries, &deleted, &metadata_deleted)?,
         base_free: false,
         reason: "selected files over the effective configuration".into(),
         target_rows,

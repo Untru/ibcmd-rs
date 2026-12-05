@@ -318,6 +318,12 @@ fn prepare_locked(
     let scratch = ImportScratch::create()?;
     let base = scratch.join("base.cf");
     let tree = scratch.join("expected");
+    let retained_preimage = match effective.retained_attribute_preimage {
+        Some(preimage) => preimage,
+        None => {
+            crate::metadata_model::export::retained_attribute_source_rows(&effective.published)?
+        }
+    };
     crate::mssql_dump::config_save::write_rows_cf(effective.published, &base, false)?;
     let version = platform.xml_version();
     crate::platform::note_export_platform(platform);
@@ -489,7 +495,16 @@ fn prepare_locked(
             .filter(|name| !entries.contains_key(*name))
             .cloned()
             .collect::<Vec<_>>();
-        Some(crate::file_infobase::stage_rows(&entries, &deleted)?)
+        let metadata_deleted =
+            crate::metadata_model::export::removed_retained_direct_attribute_ids(
+                &retained_preimage,
+                &entries,
+            )?;
+        Some(crate::file_infobase::stage_rows_with_metadata(
+            &entries,
+            &deleted,
+            &metadata_deleted,
+        )?)
     } else {
         None
     };
