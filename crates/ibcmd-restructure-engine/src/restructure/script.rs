@@ -196,7 +196,64 @@ pub(crate) fn read_only_relation_guard(table: &PhysicalTable) -> String {
         quote(&name.replace(']', "]]"))
     ).unwrap();
     assert_structure(&mut sql, table, "");
+    // The companion remains in service, so prove more than the new-table
+    // postimage shape: a filtered, disabled, included or descending index
+    // and an unexpected computed/identity column are not the native model.
+    assert_that(
+        &mut sql,
+        &source_columns_drift_condition(name, &table.columns),
+        code::SCHEMA_DRIFTED,
+        "retained companion has unexpected source column attributes",
+    );
+    assert_that(
+        &mut sql,
+        &format!(
+            "EXISTS (SELECT 1 FROM sys.indexes i WHERE i.object_id=OBJECT_ID(N'dbo.{}') \
+             AND i.index_id>0 AND (i.type NOT IN (1,2) OR i.is_disabled=1 OR i.has_filter=1 OR i.is_hypothetical=1 \
+             OR EXISTS (SELECT 1 FROM sys.index_columns ic WHERE ic.object_id=i.object_id AND ic.index_id=i.index_id \
+             AND (ic.is_descending_key=1 OR ic.is_included_column=1))))",
+            quote(name)
+        ),
+        code::STRUCTURE,
+        "retained companion has unsupported physical index attributes",
+    );
     sql
+}
+
+#[cfg(test)]
+mod companion_guard_tests {
+    use super::*;
+
+    #[test]
+    fn companion_guard_attests_identity_and_active_complete_ascending_indexes() {
+        let table = PhysicalTable {
+            name: "_Synthetic1".into(),
+            columns: vec![Column {
+                name: "_IDRRef".into(),
+                sql_type: SqlType::Reference,
+                nullable: false,
+                identity: false,
+            }],
+            inline_pk: Some("_IDRRef".into()),
+            indexes: Vec::new(),
+            implicit_prefix: 0,
+        };
+        let sql = read_only_relation_guard(&table);
+        for required in [
+            "TABLOCKX,HOLDLOCK",
+            "c.is_identity",
+            "c.is_computed",
+            "i.is_disabled",
+            "i.has_filter",
+            "i.is_hypothetical",
+            "ic.is_descending_key",
+            "ic.is_included_column",
+            "_IDRRef|binary|16|0|0|0|0|0",
+        ] {
+            assert!(sql.contains(required), "missing guard for {required}");
+        }
+        assert!(!sql.contains("CREATE TABLE") && !sql.contains("DROP TABLE"));
+    }
 }
 
 /// T-SQL that assigns to `@ext_<which>` the fingerprint of everything the extensions keep (S1-I,

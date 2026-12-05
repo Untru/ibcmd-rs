@@ -1309,6 +1309,83 @@ fn retained_chart_process_task_own_fields_preserve_populated_tables() {
         assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
         assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), unchanged);
 
+        // A same-owner subsequent rebuild must copy an existing nonempty
+        // own field, not simply preserve the standard columns and create an
+        // empty new field. Exercise addition and inverse on the retained Task.
+        let task = owners.len() - 1;
+        let table = &tables[task].0;
+        let first_number = ledger.number_of(&ids[task], "Fld").unwrap();
+        let first_field = format!("_FLD{first_number}RREF");
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let prior = db.table(table).unwrap().clone();
+        let first_position = prior
+            .fields
+            .iter()
+            .position(|f| f.name == first_field)
+            .unwrap();
+        let mut rows = db.rows(table).unwrap();
+        rows[0][first_position] = Cell::Binary(vec![17; 16]);
+        drop(db);
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Rows { table, rows: &rows }])
+            .unwrap();
+        let extra_id = uuid::Uuid::from_u128(0x8750_31ff).to_string();
+        let extra = named_reference_attribute(
+            "Catalog",
+            "CovTemplate",
+            "RetainedSecondReference",
+            &extra_id,
+        )
+        .replace("<Use>ForItem</Use>", "");
+        let combined = format!("{}{}", attributes[task], extra);
+        let mut two_fields = members.clone();
+        two_fields[task].1 = &combined;
+        stage(&scratch, make_rows(&two_fields));
+        file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let names = DbNames::parse_row(
+            &db.config_rows("PARAMS")
+                .unwrap()
+                .into_iter()
+                .find(|row| row.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        assert_eq!(names.number_of(&ids[task], "Fld"), Some(first_number));
+        let extra_field = format!("_FLD{}RREF", names.number_of(&extra_id, "Fld").unwrap());
+        let actual = db.table(table).unwrap().clone();
+        assert_eq!(actual.fields[first_position], prior.fields[first_position]);
+        let extra_position = actual
+            .fields
+            .iter()
+            .position(|f| f.name == extra_field)
+            .unwrap();
+        let rows = db.rows(table).unwrap();
+        assert_eq!(rows[0][first_position], Cell::Binary(vec![17; 16]));
+        assert_eq!(rows[0][extra_position], Cell::Binary(vec![0; 16]));
+        db.verify_table_indexes(table).unwrap();
+        drop(db);
+        stage_with_deleted(&scratch, make_rows(&members), &[&extra_id]);
+        file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        assert_eq!(db.table(table).unwrap().fields, prior.fields);
+        assert_eq!(db.table(table).unwrap().indexes, prior.indexes);
+        let mut rows = db.rows(table).unwrap();
+        assert_eq!(rows[0][first_position], Cell::Binary(vec![17; 16]));
+        db.verify_table_indexes(table).unwrap();
+        // Subsequent shared validation expects all remaining own fields at
+        // their original empty default; restore only the synthetic cell.
+        rows[0][first_position] = Cell::Binary(vec![0; 16]);
+        drop(db);
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Rows { table, rows: &rows }])
+            .unwrap();
+        ledger = names;
+        assert_eq!(verify(owners.len(), true), ledger);
+
         for count in (0..owners.len()).rev() {
             let mut db = FileDb::open(&scratch.0).unwrap();
             let table = &tables[count].0;

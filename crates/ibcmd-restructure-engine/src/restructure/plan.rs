@@ -1272,7 +1272,9 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         || prepared.iter().any(|item| {
             matches!(
                 item.old,
-                ObjectFacts::Document(_) | ObjectFacts::ExchangePlan(_) | ObjectFacts::RetainedPhysical(_)
+                ObjectFacts::Document(_)
+                    | ObjectFacts::ExchangePlan(_)
+                    | ObjectFacts::RetainedPhysical(_)
             ) && !item.change.removed.is_empty()
         })
     {
@@ -1750,7 +1752,9 @@ fn plan_object(
         let types = if reusable.is_some()
             || matches!(
                 item.old,
-                ObjectFacts::Document(_) | ObjectFacts::ExchangePlan(_) | ObjectFacts::RetainedPhysical(_)
+                ObjectFacts::Document(_)
+                    | ObjectFacts::ExchangePlan(_)
+                    | ObjectFacts::RetainedPhysical(_)
             ) {
             Some(typed?)
         } else {
