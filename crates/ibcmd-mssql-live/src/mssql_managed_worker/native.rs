@@ -14,11 +14,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::child::{CensusIdentity, KernelProcess, OriginalChild};
-use super::paths::ordinary;
+use super::child::{CensusIdentity, KernelProcess, OriginalChild, ordinary};
 use super::{Journal, LifetimeBinding, ManagedWorker, Observation, OwnedRuntime, ProcessIdentity};
 #[cfg(windows)]
-use super::{paths::system_directory, quarantine};
+use super::{child::system_directory, quarantine};
 #[cfg(windows)]
 use crate::mssql_platform_profile::ManagedPhysicalRegistration;
 use crate::mssql_platform_profile::{

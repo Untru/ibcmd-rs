@@ -19,7 +19,6 @@ mod command;
 mod identity;
 pub(crate) use identity::ProcessIdentity;
 mod native;
-mod paths;
 #[cfg(windows)]
 #[path = "mssql_managed_worker/native/quarantine.rs"]
 mod quarantine;

@@ -3,6 +3,10 @@
 #![allow(dead_code)] // Shared private child also contains unrelated shutdown owners.
 
 mod common;
+#[allow(
+    unused_imports,
+    reason = "the shared modules' libtest cases do not run in this harness"
+)]
 #[path = "managed_command_deadline/modules.rs"]
 mod mssql_managed_worker;
 #[path = "../crates/ibcmd-mssql-live/src/rac_process.rs"]

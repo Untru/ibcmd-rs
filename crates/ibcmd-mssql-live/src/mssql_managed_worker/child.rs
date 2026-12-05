@@ -1,6 +1,7 @@
 //! Original child handles for the managed creator. An observation failure
 //! never kills a guessed process or turns a failed command into success.
 
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -16,6 +17,40 @@ use sha2::{Digest, Sha256};
 use super::ProcessIdentity;
 
 const OUTPUT_BOUND: usize = 1024 * 1024;
+
+pub(super) fn ordinary(path: &Path) -> Result<()> {
+    if !path.is_absolute() {
+        bail!("managed canonical absolute path required");
+    }
+    for ancestor in path.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if metadata.file_attributes() & 0x400 != 0 {
+                bail!("managed reparse ancestry refused");
+            }
+        }
+        if metadata.file_type().is_symlink() {
+            bail!("managed symlink ancestry refused");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn system_directory() -> Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buffer = [0u16; 32768];
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length >= buffer.len() {
+        bail!("OS SystemDirectory unproved");
+    }
+    let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+    ordinary(&path)?;
+    Ok(path)
+}
 
 /// The handle and pipe receivers remain owned on every failure. Dropping this
 /// value sends no signal; the caller must retain its unproved lifetime journal.
@@ -247,7 +282,7 @@ impl OriginalChild {
     }
 
     #[cfg(windows)]
-    pub(crate) fn start_in_job(&mut self, job: &super::quarantine::BootstrapJob) -> Result<()> {
+    pub(super) fn start_in_job(&mut self, job: &super::quarantine::BootstrapJob) -> Result<()> {
         job.assign(&self.child)?;
         if self.outcome_unproved {
             bail!("original suspended child custody was not proved");
@@ -272,7 +307,7 @@ impl OriginalChild {
         let mut command = Command::new(executable);
         #[cfg(windows)]
         if let Some(root) = protected_root {
-            let system = super::paths::system_directory()?;
+            let system = system_directory()?;
             let windows = system.parent().context("Windows directory is absent")?;
             let Some(std::path::Component::Prefix(system_drive)) = windows.components().next()
             else {
@@ -575,7 +610,7 @@ pub(crate) struct KernelProcess {
 
 impl KernelProcess {
     #[cfg(windows)]
-    pub(crate) fn require_job(&self, job: &super::quarantine::BootstrapJob) -> Result<()> {
+    pub(super) fn require_job(&self, job: &super::quarantine::BootstrapJob) -> Result<()> {
         use std::os::windows::io::AsRawHandle;
         if !job.contains(self.handle.as_raw_handle())? {
             bail!("native working process is outside its original Job");
