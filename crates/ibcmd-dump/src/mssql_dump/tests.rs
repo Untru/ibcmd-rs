@@ -55865,6 +55865,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         false,
         false,
         None,
+        SourceOperationPolicy::Bounded,
     )
     .unwrap();
     assert!(

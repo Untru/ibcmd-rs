@@ -3579,6 +3579,7 @@ pub fn export_storage_image_to_source(
         source_version,
         None,
         true,
+        SourceOperationPolicy::Bounded,
     )
 }
 
@@ -3591,18 +3592,38 @@ pub fn export_packed_cf_archive_to_source(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
+    export_packed_cf_archive_to_source_with_policy(
+        archive,
+        output_dir,
+        overwrite,
+        source_version,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+/// Export a packed main CF archive under the caller's already selected
+/// source-operation resource policy. Explicit bounded callers are unchanged.
+#[doc(hidden)]
+pub fn export_packed_cf_archive_to_source_with_policy(
+    archive: PackedCfArchive,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    policy: SourceOperationPolicy,
+) -> Result<StorageImageSourceExportReport> {
     let (_, source_profile, entries) = archive.into_parts();
     let entries = entries
         .into_iter()
         .map(|entry| entry.into_parts())
         .collect();
-    export_packed_entries_to_source(
+    export_packed_entries_to_source_with_policy(
         source_profile.as_str(),
         entries,
         output_dir,
         overwrite,
         source_version,
         None,
+        policy,
     )
 }
 
@@ -3631,6 +3652,26 @@ pub fn export_packed_entries_to_source(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
+) -> Result<StorageImageSourceExportReport> {
+    export_packed_entries_to_source_with_policy(
+        source_profile,
+        entries,
+        output_dir,
+        overwrite,
+        source_version,
+        foreign,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+fn export_packed_entries_to_source_with_policy(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    foreign: Option<&ForeignReferences>,
+    policy: SourceOperationPolicy,
 ) -> Result<StorageImageSourceExportReport> {
     let physical_entries = entries.len();
     let mut rows = Vec::with_capacity(physical_entries);
@@ -3663,6 +3704,7 @@ pub fn export_packed_entries_to_source(
         source_version,
         foreign,
         true,
+        policy,
     )
 }
 
@@ -3680,6 +3722,7 @@ fn export_direct_storage_rows_to_source(
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
     write_dump_info: bool,
+    source_policy: SourceOperationPolicy,
 ) -> Result<StorageImageSourceExportReport> {
     prepare_output_dir(output_dir, overwrite)?;
     // Reuses the same eligibility rule the streamed MSSQL pipeline uses
@@ -3715,6 +3758,7 @@ fn export_direct_storage_rows_to_source(
         false,
         write_dump_info && config_dump_info_plan.config_dump_info_eligible(),
         foreign,
+        source_policy,
     )?;
     let successful = dumped
         .rows
@@ -3919,6 +3963,7 @@ fn dump_table_rows_eager(
         false,
         inventory_plan.config_dump_info_eligible(),
         None,
+        SourceOperationPolicy::Bounded,
     )
 }
 
@@ -4128,6 +4173,7 @@ fn dump_table_rows_with_options(
         false,
         false,
         None,
+        SourceOperationPolicy::Bounded,
     )
 }
 
@@ -4153,6 +4199,7 @@ fn dump_table_rows_with_collect_all_source_asset_diagnostics(
         true,
         false,
         None,
+        SourceOperationPolicy::Bounded,
     )
 }
 
@@ -4172,6 +4219,7 @@ fn dump_table_rows_with_options_mode(
     collect_all_source_asset_diagnostics: bool,
     generate_config_dump_info: bool,
     foreign: Option<&ForeignReferences>,
+    moxel_source_policy: SourceOperationPolicy,
 ) -> Result<DumpedTable> {
     let table_dir = output_dir.join(table);
     if write_binary_rows {
@@ -4720,7 +4768,7 @@ fn dump_table_rows_with_options_mode(
         table,
         source_version,
         chart_series_names: MoxelChartSeriesAutomaticName::Stored,
-        moxel_source_policy: SourceOperationPolicy::Bounded,
+        moxel_source_policy,
         empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,

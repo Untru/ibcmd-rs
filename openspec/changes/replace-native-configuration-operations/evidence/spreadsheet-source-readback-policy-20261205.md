@@ -108,3 +108,12 @@ checks the complete actual active CONFIG row/header census during the
 edit. The reviewed Python runner attests the complete active CF archive
 and raw versions across staging instead of using the invalid flag. Actual
 both-profile result remains pending until rerun.
+
+The next actual retained edit (after successful initial apply and export)
+refused because its Source-mode base CF reconstruction still called the
+eager packed archive renderer with a hardcoded Bounded MXL decoder. The
+positive main-source caller now passes its already selected Source policy
+through that renderer. Existing bounded CF, external, extension, diagnostic
+and research entry points retain their prior policy. No comparison rule
+or XML correctness check is relaxed, and the failing retained source
+regression is reused for the corrected route.

@@ -477,6 +477,15 @@ fn export_base_with_policy(
     {
         return Ok(report);
     }
+    if policy == SourceOperationPolicy::Source && !crate::extension::is_extension(&archive) {
+        return crate::mssql_dump::export_packed_cf_archive_to_source_with_policy(
+            archive,
+            output_dir,
+            true,
+            source_version,
+            policy,
+        );
+    }
     crate::extension::export_packed_cf_archive_to_source(archive, output_dir, true, source_version)
 }
 
