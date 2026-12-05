@@ -5,7 +5,9 @@ use super::{
 };
 use crate::sql::{
     ScriptVariables, SqlExec, SqlSession,
-    postgres::{PgClient, PgConnection, PgTarget, TransactionStatus, decode_bytea},
+    postgres::{
+        PgClient, PgConnection, PgTarget, TransactionCommand, TransactionStatus, decode_bytea,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use ibcmd_metadata_model::metadata_model::{
@@ -200,7 +202,7 @@ fn collect_names(
                 seen.insert(id.clone()) && names.contains(&id),
                 "duplicate or absent declared metadata identity"
             );
-            if kind == "CommonAttribute" {
+            if kind == ibcmd_schema::information_register::COMMON_ATTRIBUTE_KIND {
                 members.push(id);
             }
         }
@@ -337,8 +339,8 @@ fn pg_protect(connection: &mut PgConnection) -> Result<()> {
     ensure!(
         pg_scalar(
             connection,
-            "SELECT count(*)=2 AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent IN ('public.config'::regclass,'public.configsave'::regclass) OR inhrelid IN ('public.config'::regclass,'public.configsave'::regclass)) FROM pg_catalog.pg_class WHERE oid IN ('public.config'::regclass,'public.configsave'::regclass) AND relkind='r' AND NOT relrowsecurity AND NOT relforcerowsecurity"
-        )? == "t",
+            "SELECT (count(*)=2 AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits WHERE inhparent IN ('public.config'::regclass,'public.configsave'::regclass) OR inhrelid IN ('public.config'::regclass,'public.configsave'::regclass)))::int FROM pg_catalog.pg_class WHERE oid IN ('public.config'::regclass,'public.configsave'::regclass) AND relkind='r' AND NOT relrowsecurity AND NOT relforcerowsecurity"
+        )?.parse::<i32>()? == 1,
         "separator inventory requires ordinary unfiltered PostgreSQL configuration relations"
     );
     let mut seen = BTreeSet::new();
@@ -350,7 +352,7 @@ fn pg_protect(connection: &mut PgConnection) -> Result<()> {
             let table = pg_text(&row, 0)?;
             let ordinal: usize = pg_text(&row, 1)?.parse()?;
             ensure!(
-                matches!(table, "config" | "configsave")
+                Layout::MAIN_POSTGRES_TABLES.contains(&table)
                     && seen.insert((table.to_owned(), ordinal)),
                 "ambiguous PostgreSQL Config catalog"
             );
@@ -365,7 +367,7 @@ fn pg_protect(connection: &mut PgConnection) -> Result<()> {
                         pg_text(&row, 4)?,
                         pg_text(&row, 5)?.parse::<i64>()?
                     ))
-                    && pg_text(&row, 6)? == "1",
+                    && pg_text(&row, 6)?.parse::<i32>()? == 1,
                 "unclassified PostgreSQL Config column"
             );
             Ok(())
@@ -428,7 +430,7 @@ fn pg(target: &PgTarget) -> Result<Vec<String>> {
                 &mut |_| Ok(()),
             )?;
             ensure!(
-                tags == ["BEGIN"]
+                TransactionCommand::Begin.completed(&tags)
                     && connection.transaction_status() == Some(TransactionStatus::InTransaction),
                 "PostgreSQL separator snapshot not established"
             );
@@ -440,7 +442,7 @@ fn pg(target: &PgTarget) -> Result<Vec<String>> {
             );
             let tags = connection.query_with_tags("COMMIT", &mut |_| Ok(()))?;
             ensure!(
-                tags == ["COMMIT"]
+                TransactionCommand::Commit.completed(&tags)
                     && connection.transaction_status() == Some(TransactionStatus::Idle),
                 "PostgreSQL separator snapshot completion not confirmed"
             );
@@ -449,7 +451,7 @@ fn pg(target: &PgTarget) -> Result<Vec<String>> {
         if result.is_err() && connection.transaction_status() != Some(TransactionStatus::Idle) {
             let tags = connection.query_with_tags("ROLLBACK", &mut |_| Ok(()))?;
             ensure!(
-                tags == ["ROLLBACK"]
+                TransactionCommand::Rollback.completed(&tags)
                     && connection.transaction_status() == Some(TransactionStatus::Idle),
                 "PostgreSQL separator rollback not confirmed"
             );
@@ -472,7 +474,7 @@ fn ms_layout(session: &mut dyn SqlSession) -> Result<()> {
         ensure!(row.values.len() == 8, "invalid SQL Server Config catalog result");
         let table = row.text(0)?;
         let ordinal = usize::try_from(row.i64(1)?)?;
-        ensure!(matches!(table,"Config"|"ConfigSave") && seen.insert((table.to_owned(),ordinal)), "ambiguous SQL Server Config catalog");
+        ensure!(Layout::MAIN_MSSQL_TABLES.contains(&table) && seen.insert((table.to_owned(),ordinal)), "ambiguous SQL Server Config catalog");
         let expected = ordinal.checked_sub(1).and_then(|i| Layout::MSSQL_STORAGE_COLUMNS.get(i)).context("extra SQL Server Config column")?;
         ensure!(expected == &(row.text(2)?, row.text(3)?, row.i64(4)?, row.i64(5)?, row.i64(6)?)
             && row.i64(7)? == 1, "unclassified SQL Server Config column");

@@ -448,7 +448,7 @@ fn mock_pg(
         let tag = if query=="BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" {"BEGIN"}
         else if query=="SET LOCAL search_path=pg_catalog,public" {"SET"}
         else if query=="LOCK TABLE ONLY public.config, ONLY public.configsave IN ACCESS SHARE MODE NOWAIT" {"LOCK TABLE"}
-        else if query.starts_with("SELECT count(*)=2 AND NOT EXISTS") { wire_row(&mut stream,&[if scenario==Scenario::Filtered {"f"} else {"t"}]); "SELECT 1" }
+        else if query.starts_with("SELECT (count(*)=2 AND NOT EXISTS") { wire_row(&mut stream,&[if scenario==Scenario::Filtered {"0"} else {"1"}]); "SELECT 1" }
         else if query.starts_with("SELECT c.relname::text,a.attnum") {
             for table in ["config","configsave"] { for (n,(name,ns,ty,width)) in Layout::POSTGRES_STORAGE_COLUMNS.iter().enumerate() {
                 wire_row(&mut stream,&[table,&(n+1).to_string(),name,ns,ty,&width.to_string(),if scenario==Scenario::WrongColumn && *name=="binarydata" {"0"} else {"1"}]);

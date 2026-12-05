@@ -6,7 +6,10 @@
 //! uses (the same in 2.20 and 2.21).
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_schema::common_attribute::DataSeparation;
 use ibcmd_schema::defined_type::DefinedTypeLayout;
+use ibcmd_schema::extension_adoption::ExtensionHeaderLayout as HeaderLayout;
+use ibcmd_schema::metadata_attribute_body as attribute_layout;
 use ibcmd_schema::owned_form_references as form_refs;
 
 use crate::metadata_model::brace::Brace;
@@ -314,7 +317,10 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
             "AutoUse",
             code_text(&fields[6], &[("Use", 0), ("DontUse", 1)])?,
         ),
-        leaf("DataSeparation", common_attribute_separation(fields)?),
+        leaf(
+            "DataSeparation",
+            common_attribute_separation(fields)?.xml_name(),
+        ),
         leaf(
             "SeparatedDataUse",
             code_text(
@@ -368,7 +374,7 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
 /// data value or session. Use the same closed enum reader as XML export.
 pub fn common_attribute_separator_identity(row: &Brace) -> Result<(String, String, bool)> {
     let root = list(row)?;
-    if root.len() != 3 || atom(item(root, 0)?)? != "1" || atom(item(root, 2)?)? != "0" {
+    if root.len() != 3 || item(root, 0)? != &Brace::num(1) || item(root, 2)? != &Brace::num(0) {
         bail!("invalid ordinary CommonAttribute descriptor envelope");
     }
     let fields = record(item(root, 1)?, "5", "CommonAttribute")?;
@@ -379,28 +385,43 @@ pub fn common_attribute_separator_identity(row: &Brace) -> Result<(String, Strin
     let slots = list(body)?;
     // The same measured attribute body and typed header layouts used by
     // the complete XML exporter, with the ordinary identity variant.
-    if slots.len() != 23 || atom(item(slots, 0)?)? != "27" {
+    if slots.len() != attribute_layout::FIELD_COUNT
+        || item(slots, 0)? != &Brace::num(attribute_layout::VERSION)
+    {
         bail!("invalid ordinary CommonAttribute body");
     }
-    let typed = list(item(slots, 1)?)?;
-    if typed.len() != 3 || atom(item(typed, 0)?)? != "2" {
+    let typed = list(item(slots, attribute_layout::TYPED_HEADER_SLOT)?)?;
+    if typed.len() != attribute_layout::TYPED_HEADER_FIELD_COUNT
+        || item(typed, 0)? != &Brace::num(attribute_layout::TYPED_HEADER_VERSION)
+    {
         bail!("invalid ordinary CommonAttribute typed header");
     }
-    list(item(typed, 2)?)?;
-    let identity = list(item(list(item(typed, 1)?)?, 1)?)?;
-    if identity.len() != 3 || atom(item(identity, 0)?)? != "1" || atom(item(identity, 1)?)? != "0" {
+    list(item(typed, attribute_layout::TYPED_HEADER_PATTERN_SLOT)?)?;
+    let identity = list(item(
+        list(item(typed, attribute_layout::TYPED_HEADER_IDENTITY_SLOT)?)?,
+        HeaderLayout::IDENTITY,
+    )?)?;
+    if identity.len() != HeaderLayout::IDENTITY_FIELDS
+        || item(identity, HeaderLayout::IDENTITY_VERSION)? != &Brace::num(1)
+        || item(identity, HeaderLayout::IDENTITY_RESERVED)? != &Brace::num(0)
+    {
         bail!("invalid ordinary CommonAttribute header identity");
     }
     let head = crate::metadata_model::export::values::attribute_header(body)?;
     Ok((
         head.uuid,
         head.name,
-        common_attribute_separation(fields)? == "Separate",
+        common_attribute_separation(fields)? == DataSeparation::Separate,
     ))
 }
 
-fn common_attribute_separation(fields: &[Brace]) -> Result<&'static str> {
-    code_text(item(fields, 5)?, &[("Separate", 0), ("DontUse", 1)])
+fn common_attribute_separation(fields: &[Brace]) -> Result<DataSeparation> {
+    use crate::metadata_model::export::values::UnsupportedDescriptorValue;
+    let node = item(fields, DataSeparation::SLOT)?;
+    let code =
+        number(node).map_err(|_| UnsupportedDescriptorValue::NonNumericEnumeration(short(node)))?;
+    DataSeparation::from_code(code)
+        .ok_or_else(|| UnsupportedDescriptorValue::Enumeration(code).into())
 }
 
 /// `{2,<md base>,<Location>,{0,<n>,{"#",3ea29ea5-...,{0,<metadata ref>}}...},

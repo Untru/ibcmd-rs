@@ -15,6 +15,7 @@ pub mod calculation_families;
 pub mod characteristic_chart;
 pub mod characteristics;
 pub mod command_service_cache;
+pub mod common_attribute;
 pub mod common_resource;
 pub mod configuration_mobile;
 pub mod configuration_rights;

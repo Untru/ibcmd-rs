@@ -97,6 +97,8 @@ pub struct SqlExtensionStorageLayout;
 impl SqlExtensionStorageLayout {
     pub const FILE_NAME_UTF16_UNITS: usize = 128;
     pub const EXTENSION_NAME_UTF16_UNITS: usize = 255;
+    pub const MAIN_POSTGRES_TABLES: [&'static str; 2] = ["config", "configsave"];
+    pub const MAIN_MSSQL_TABLES: [&'static str; 2] = ["Config", "ConfigSave"];
 
     /// Native 27/1529 catalog column ordinal, name, type, byte width,
     /// precision and scale. Both active and next registries use this layout.

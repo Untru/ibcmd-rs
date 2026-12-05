@@ -83,6 +83,25 @@ pub enum TransactionStatus {
     FailedTransaction,
 }
 
+/// Exact PostgreSQL CommandComplete tag for a transaction control command.
+/// ReadyForQuery alone is insufficient to distinguish COMMIT from ROLLBACK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionCommand {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+impl TransactionCommand {
+    pub fn completed(self, tags: &[String]) -> bool {
+        tags == [match self {
+            Self::Begin => "BEGIN",
+            Self::Commit => "COMMIT",
+            Self::Rollback => "ROLLBACK",
+        }]
+    }
+}
+
 trait Transport: Read + Write + Send + Sync {}
 impl<T: Read + Write + Send + Sync> Transport for T {}
 
