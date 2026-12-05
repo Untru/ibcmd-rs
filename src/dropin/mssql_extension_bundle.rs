@@ -23,7 +23,7 @@ use ibcmd_schema::extension_registry::{
 };
 use std::{collections::BTreeSet, path::Path};
 
-fn storage_layout(session: &mut dyn SqlSession) -> Result<()> {
+pub(super) fn storage_layout(session: &mut dyn SqlSession) -> Result<()> {
     let mut seen = BTreeSet::new();
     session.read_rows("SELECT OBJECT_NAME(c.object_id),CONVERT(bigint,c.column_id),c.name,t.name,CONVERT(bigint,c.max_length),CONVERT(bigint,c.precision),CONVERT(bigint,c.scale),CONVERT(bigint,CASE WHEN c.is_nullable=0 AND c.is_computed=0 AND c.is_identity=0 AND c.is_sparse=0 AND c.is_column_set=0 AND c.is_rowguidcol=0 AND c.is_hidden=0 AND c.is_filestream=0 AND c.generated_always_type=0 AND c.user_type_id=c.system_type_id AND t.is_user_defined=0 THEN 1 ELSE 0 END) FROM sys.columns c JOIN sys.types t ON t.user_type_id=c.user_type_id WHERE c.object_id IN (OBJECT_ID(N'dbo.Config',N'U'),OBJECT_ID(N'dbo.ConfigSave',N'U'),OBJECT_ID(N'dbo.ConfigCAS',N'U'),OBJECT_ID(N'dbo.ConfigCASSave',N'U'),OBJECT_ID(N'dbo.Params',N'U'))", &[], &mut |row| {
         ensure!(row.values.len()==8,"invalid SQL Server extension multipart catalog");

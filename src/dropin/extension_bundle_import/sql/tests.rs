@@ -1,4 +1,5 @@
 use super::*;
+use crate::dropin::extension_update::sql::pg_stage_locks;
 use ibcmd_mssql_extensions::{
     cas::{CasHash, CasStorageRow},
     extension_bundle_stage::{
@@ -319,7 +320,7 @@ fn stage_only_write_lock_preserves_existing_read_lock_coverage() {
     assert!(
         locks
             .iter()
-            .any(|q| q == "LOCK TABLE public.configcassave IN ACCESS EXCLUSIVE MODE NOWAIT")
+            .any(|q| q == "LOCK TABLE ONLY public.configcassave IN ACCESS EXCLUSIVE MODE NOWAIT")
     );
     assert!(
         locks
@@ -333,4 +334,170 @@ fn stage_only_write_lock_preserves_existing_read_lock_coverage() {
             .count(),
         1
     );
+}
+
+#[test]
+fn sql_server_stage_insert_binds_values_and_requires_exact_one_row_receipt() {
+    use crate::sql::{SqlRow, SqlValue};
+    struct InsertSession {
+        name: String,
+        fail: bool,
+        calls: usize,
+    }
+    impl SqlSession for InsertSession {
+        fn read_rows(
+            &mut self,
+            query: &str,
+            parameters: &[SqlParam<'_>],
+            each: &mut dyn FnMut(SqlRow) -> Result<()>,
+        ) -> Result<()> {
+            self.calls += 1;
+            assert!(query.starts_with("INSERT INTO dbo.ConfigCASSave "));
+            assert!(query.contains("OUTPUT CONVERT(varbinary(256),inserted.FileName)"));
+            assert_eq!(
+                parameters,
+                &[
+                    SqlParam::Text(&self.name),
+                    SqlParam::Text("4026-12-05T12:34:56"),
+                    SqlParam::I32(0),
+                    SqlParam::I64(3),
+                    SqlParam::Binary(b"abc"),
+                    SqlParam::I32(0)
+                ]
+            );
+            let provided = if self.fail { "unrelated" } else { &self.name };
+            let bytes = provided.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            each(SqlRow {
+                result_set: 0,
+                values: vec![SqlValue::Binary(bytes)],
+            })
+        }
+    }
+    let name = "namespace__синтетический";
+    for fail in [false, true] {
+        let mut session = InsertSession {
+            name: name.into(),
+            fail,
+            calls: 0,
+        };
+        let mut held = MsHeld {
+            session: &mut session,
+            server: "synthetic",
+            database: "synthetic",
+            offset: Some(2000),
+        };
+        let result = held.insert(
+            name,
+            "4026-12-05T12:34:56",
+            &ExtensionStageRow::new("synthetic", b"abc".to_vec()),
+        );
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(session.calls, 1);
+    }
+    assert!(ms_name(&[0]).is_err());
+    assert!(validate_pg_stored_clock("2026-12-05 12:34:56.123456").is_ok());
+    assert!(validate_pg_stored_clock("infinity").is_err());
+    assert!(validate_pg_stored_clock("2026-12-05 12:34:56.1234567").is_err());
+}
+
+#[test]
+fn postgres_stage_transaction_requires_complete_commit_or_confirmed_rollback() {
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        time::{Duration, Instant},
+    };
+    fn send(stream: &mut TcpStream, tag: u8, body: &[u8]) {
+        stream.write_all(&[tag]).unwrap();
+        stream
+            .write_all(&u32::try_from(body.len() + 4).unwrap().to_be_bytes())
+            .unwrap();
+        stream.write_all(body).unwrap();
+    }
+    fn complete(stream: &mut TcpStream, tag: &str, state: u8) {
+        let mut body = tag.as_bytes().to_vec();
+        body.push(0);
+        send(stream, b'C', &body);
+        send(stream, b'Z', &[state]);
+    }
+    for mode in 0..5 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let worker = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < end =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("mock PostgreSQL stage accept: {e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut header = [0; 4];
+            stream.read_exact(&mut header).unwrap();
+            let mut startup = vec![0; u32::from_be_bytes(header) as usize - 4];
+            stream.read_exact(&mut startup).unwrap();
+            send(&mut stream, b'R', &0u32.to_be_bytes());
+            send(&mut stream, b'Z', b"I");
+            let mut queries = Vec::new();
+            loop {
+                let mut header = [0; 5];
+                match stream.read_exact(&mut header) {
+                    Ok(()) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => panic!("mock PostgreSQL stage read: {e}"),
+                }
+                let mut body =
+                    vec![0; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize - 4];
+                stream.read_exact(&mut body).unwrap();
+                if header[0] == b'X' {
+                    break;
+                }
+                assert_eq!(header[0], b'Q');
+                let query = String::from_utf8(body[..body.len() - 1].to_vec()).unwrap();
+                match query.as_str() {
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ" => {
+                        complete(&mut stream, if mode == 2 { "SET" } else { "BEGIN" }, b'T')
+                    }
+                    "COMMIT" => complete(
+                        &mut stream,
+                        if mode == 3 { "ROLLBACK" } else { "COMMIT" },
+                        if mode == 4 { b'T' } else { b'I' },
+                    ),
+                    "ROLLBACK" => complete(&mut stream, "ROLLBACK", b'I'),
+                    other => panic!("unexpected transaction query {other}"),
+                }
+                queries.push(query);
+            }
+            queries
+        });
+        let target = PgTarget::new(&endpoint, "synthetic", Some("synthetic"), None).unwrap();
+        let mut entered = false;
+        let result = with_pg_stage_transaction(&target, |connection| {
+            require_pg_snapshot(connection)?;
+            entered = true;
+            ensure!(mode != 1, "late capture/readback error");
+            Ok(())
+        });
+        let observed = worker.join().unwrap();
+        assert_eq!(result.is_ok(), mode == 0, "{mode}: {result:?}");
+        assert_eq!(entered, mode != 2);
+        assert_eq!(observed[0], "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        assert_eq!(
+            observed.last().unwrap(),
+            if matches!(mode, 1 | 2 | 4) {
+                "ROLLBACK"
+            } else {
+                "COMMIT"
+            }
+        );
+    }
 }

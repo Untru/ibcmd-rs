@@ -48,7 +48,7 @@ struct Captured {
     version: Version,
 }
 
-fn storage_layout(connection: &mut PgConnection) -> Result<()> {
+pub(super) fn storage_layout(connection: &mut PgConnection) -> Result<()> {
     use ibcmd_schema::extension_registry::SqlExtensionStorageLayout as S;
     let mut seen = BTreeSet::new();
     connection.query("SELECT c.relname::text,a.attnum,a.attname::text,n.nspname::text,t.typname::text,a.atttypmod,CASE WHEN a.attnotnull AND NOT a.attisdropped AND a.attgenerated='' AND a.attidentity='' THEN 1 ELSE 0 END FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid JOIN pg_catalog.pg_type t ON t.oid=a.atttypid JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace WHERE c.oid IN ('public.config'::regclass,'public.configsave'::regclass,'public.configcas'::regclass,'public.configcassave'::regclass,'public.params'::regclass) AND a.attnum>0", &mut |row| {

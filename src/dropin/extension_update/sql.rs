@@ -18,7 +18,7 @@ use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Epoch {
+pub(in crate::dropin) enum Epoch {
     Pg(i32),
     Ms([u8; 8]),
 }
@@ -38,19 +38,19 @@ impl Epoch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RegistryRow {
-    id: [u8; 16],
-    name: String,
-    order: i64,
-    purpose: i64,
-    scope: i64,
-    distributed: bool,
-    blob: Vec<u8>,
-    master: String,
-    update_time: String,
-    epoch: Epoch,
+pub(in crate::dropin) struct RegistryRow {
+    pub(in crate::dropin) id: [u8; 16],
+    pub(in crate::dropin) name: String,
+    pub(in crate::dropin) order: i64,
+    pub(in crate::dropin) purpose: i64,
+    pub(in crate::dropin) scope: i64,
+    pub(in crate::dropin) distributed: bool,
+    pub(in crate::dropin) blob: Vec<u8>,
+    pub(in crate::dropin) master: String,
+    pub(in crate::dropin) update_time: String,
+    pub(in crate::dropin) epoch: Epoch,
 }
-type RegistryRows = BTreeMap<[u8; 16], RegistryRow>;
+pub(in crate::dropin) type RegistryRows = BTreeMap<[u8; 16], RegistryRow>;
 
 fn check_rows(rows: &RegistryRows, request: &ExtensionUpdateRequest) -> Result<RegistryRow> {
     let mut names = BTreeSet::new();
@@ -114,7 +114,7 @@ fn require_postimage(
     Ok(())
 }
 
-fn pg_rows(connection: &mut PgConnection) -> Result<RegistryRows> {
+pub(in crate::dropin) fn pg_rows(connection: &mut PgConnection) -> Result<RegistryRows> {
     let mut census = None;
     connection.query("SELECT count(*),coalesce(max(octet_length(_extname::text)),0),coalesce(max(octet_length(_extensionzippedinfo)),0),coalesce(max(octet_length(_masternode::text)),0) FROM ONLY public._extensionsinfo",&mut|r|{ensure!(r.len()==4 && census.is_none(),"invalid registry census");census=Some((pg_number(&r,0)?,pg_number(&r,1)?,pg_number(&r,2)?,pg_number(&r,3)?));Ok(())})?;
     let (count, a, b, c) = census.context("missing registry census")?;
@@ -131,7 +131,7 @@ fn pg_rows(connection: &mut PgConnection) -> Result<RegistryRows> {
     Ok(rows)
 }
 
-fn sql_rows(session: &mut dyn SqlSession) -> Result<RegistryRows> {
+pub(in crate::dropin) fn sql_rows(session: &mut dyn SqlSession) -> Result<RegistryRows> {
     let census=session.query_rows("SELECT COUNT_BIG(*),COALESCE(MAX(DATALENGTH(_ExtName)),0),COALESCE(MAX(DATALENGTH(_ExtensionZippedInfo)),0),COALESCE(MAX(DATALENGTH(_MasterNode)),0) FROM dbo._ExtensionsInfo",&[])?;
     let [census] = census.as_slice() else {
         bail!("invalid registry census");
@@ -158,7 +158,7 @@ fn sql_rows(session: &mut dyn SqlSession) -> Result<RegistryRows> {
 
 // All identifiers below are fixed core relations, not input from the CLI or
 // the registry. Protect reads from concurrent DDL and row-level filtering.
-const PG_RELATIONS: &str = "'public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass,'public._extensionsrestruct'::regclass,'public._extensionsrestructngs'::regclass,'public.configcas'::regclass,'public.configcassave'::regclass,'public.configsave'::regclass,'public.config'::regclass,'public.params'::regclass,'public.schemastorage'::regclass,'public.dbschema'::regclass,'public._yearoffset'::regclass";
+pub(in crate::dropin) const PG_RELATIONS: &str = "'public._extensionsinfo'::regclass,'public._extensionsinfongs'::regclass,'public._extensionsrestruct'::regclass,'public._extensionsrestructngs'::regclass,'public.configcas'::regclass,'public.configcassave'::regclass,'public.configsave'::regclass,'public.config'::regclass,'public.params'::regclass,'public.schemastorage'::regclass,'public.dbschema'::regclass,'public._yearoffset'::regclass";
 
 fn pg_bool(connection: &mut PgConnection, sql: &str) -> Result<bool> {
     let mut value = None;
@@ -181,6 +181,10 @@ pub(in crate::dropin) fn protect_pg(connection: &mut PgConnection, write: bool) 
         "ACCESS SHARE"
     };
     connection.query(&format!("LOCK TABLE public._extensionsinfo,public._extensionsinfongs,public._extensionsrestruct,public._extensionsrestructngs,public.configcas,public.configcassave,public.configsave,public.config,public.params,public.schemastorage,public.dbschema,public._yearoffset IN {lock} MODE NOWAIT"),&mut |_|Ok(()))?;
+    protect_pg_after_locks(connection)
+}
+
+fn protect_pg_after_locks(connection: &mut PgConnection) -> Result<()> {
     ensure!(
         pg_bool(
             connection,
@@ -201,11 +205,84 @@ pub(in crate::dropin) fn protect_pg(connection: &mut PgConnection, write: bool) 
     Ok(())
 }
 
-pub(in crate::dropin) fn pg_settled(connection: &mut PgConnection) -> Result<()> {
+pub(in crate::dropin) fn pg_stage_locks(write: bool) -> Vec<&'static str> {
+    if write {
+        vec![
+            "LOCK TABLE ONLY public._extensionsinfo,ONLY public._extensionsinfongs,ONLY public._extensionsrestruct,ONLY public._extensionsrestructngs,ONLY public.configcas,ONLY public.configsave,ONLY public.config,ONLY public.params,ONLY public.schemastorage,ONLY public.dbschema,ONLY public._yearoffset IN SHARE MODE NOWAIT",
+            "LOCK TABLE ONLY public.configcassave IN ACCESS EXCLUSIVE MODE NOWAIT",
+        ]
+    } else {
+        vec![
+            "LOCK TABLE ONLY public._extensionsinfo,ONLY public._extensionsinfongs,ONLY public._extensionsrestruct,ONLY public._extensionsrestructngs,ONLY public.configcas,ONLY public.configcassave,ONLY public.configsave,ONLY public.config,ONLY public.params,ONLY public.schemastorage,ONLY public.dbschema,ONLY public._yearoffset IN ACCESS SHARE MODE NOWAIT",
+        ]
+    }
+}
+
+pub(in crate::dropin) fn protect_pg_stage(
+    connection: &mut PgConnection,
+    write: bool,
+) -> Result<()> {
+    use crate::dropin::extension_query::require_pg_snapshot;
+    use ibcmd_schema::extension_registry::SqlExtensionStorageLayout as S;
+    require_pg_snapshot(connection)?;
+    let tags = connection.query_with_tags(
+        "SET LOCAL search_path=pg_catalog,public; SET LOCAL DateStyle='ISO,YMD'",
+        &mut |_| Ok(()),
+    )?;
+    ensure!(
+        tags == ["SET", "SET"],
+        "PostgreSQL stage session settings not confirmed"
+    );
+    require_pg_snapshot(connection)?;
+    for lock in pg_stage_locks(write) {
+        let tags = connection.query_with_tags(lock, &mut |_| Ok(()))?;
+        ensure!(
+            tags == ["LOCK TABLE"],
+            "PostgreSQL stage lock not confirmed"
+        );
+        require_pg_snapshot(connection)?;
+    }
+    protect_pg_after_locks(connection)?;
     ensure!(
         pg_bool(
             connection,
-            "SELECT NOT EXISTS(SELECT 1 FROM ONLY public._extensionsinfongs) AND NOT EXISTS(SELECT 1 FROM ONLY public._extensionsrestruct) AND NOT EXISTS(SELECT 1 FROM ONLY public._extensionsrestructngs) AND NOT EXISTS(SELECT 1 FROM ONLY public.configcassave) AND NOT EXISTS(SELECT 1 FROM ONLY public.configsave) AND NOT EXISTS(SELECT 1 FROM ONLY public.config WHERE lower(filename::text)='dynamicallyupdated') AND NOT EXISTS(SELECT 1 FROM ONLY public.params WHERE lower(filename::text)='dynamicallyupdated') AND NOT EXISTS(SELECT 1 FROM ONLY public._yearoffset)"
+            "SELECT NOT EXISTS(SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid='public.configcassave'::regclass AND tgenabled<>'D') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite WHERE ev_class='public.configcassave'::regclass) AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE oid='public.configcassave'::regclass AND relpersistence<>'p')"
+        )?,
+        "unclassified PostgreSQL stage trigger, rewrite rule or persistence"
+    );
+    ensure!(
+        pg_bool(
+            connection,
+            &format!(
+                "SELECT count(*)=1 AND COALESCE(bool_and(c.relname='{}' AND am.amname='btree' AND i.indisprimary AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate AND i.indnkeyatts=2 AND i.indnatts=2 AND i.indpred IS NULL AND i.indexprs IS NULL AND i.indoption::text='0 0' AND pg_catalog.pg_get_indexdef(i.indexrelid,1,true)='{}' AND pg_catalog.pg_get_indexdef(i.indexrelid,2,true)='{}'),false) AND (SELECT count(*) FROM pg_catalog.pg_constraint WHERE conrelid='public.configcassave'::regclass AND contype='p')=1 AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid='public.configcassave'::regclass AND contype NOT IN ('p','n')) AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_attrdef WHERE adrelid='public.configcassave'::regclass) FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid JOIN pg_catalog.pg_am am ON am.oid=c.relam WHERE i.indrelid='public.configcassave'::regclass",
+                S::POSTGRES_STAGE_PRIMARY_KEY,
+                S::POSTGRES_STAGE_KEY_COLUMNS[0],
+                S::POSTGRES_STAGE_KEY_COLUMNS[1]
+            )
+        )?,
+        "unclassified PostgreSQL stage key or constraints"
+    );
+    require_pg_snapshot(connection)
+}
+
+pub(in crate::dropin) fn pg_settled(connection: &mut PgConnection) -> Result<()> {
+    pg_settled_stage_evidence(connection, true).map(|_| ())
+}
+
+/// Current schema bytes with the same settled main/NGS/offset checks. The
+/// staging writer proves its newly inserted stage separately before commit.
+pub(in crate::dropin) fn pg_settled_stage_evidence(
+    connection: &mut PgConnection,
+    empty_stage: bool,
+) -> Result<Vec<u8>> {
+    ensure!(
+        pg_bool(
+            connection,
+            if empty_stage {
+                "SELECT NOT EXISTS(SELECT 1 FROM ONLY public._extensionsinfongs) AND NOT EXISTS(SELECT 1 FROM ONLY public._extensionsrestruct) AND NOT EXISTS(SELECT 1 FROM ONLY public._extensionsrestructngs) AND NOT EXISTS(SELECT 1 FROM ONLY public.configcassave) AND NOT EXISTS(SELECT 1 FROM ONLY public.configsave) AND NOT EXISTS(SELECT 1 FROM ONLY public.config WHERE lower(filename::text)='dynamicallyupdated') AND NOT EXISTS(SELECT 1 FROM ONLY public.params WHERE lower(filename::text)='dynamicallyupdated') AND NOT EXISTS(SELECT 1 FROM ONLY public._yearoffset)"
+            } else {
+                "SELECT NOT EXISTS(SELECT 1 FROM ONLY public._extensionsinfongs) AND NOT EXISTS(SELECT 1 FROM ONLY public._extensionsrestruct) AND NOT EXISTS(SELECT 1 FROM ONLY public._extensionsrestructngs) AND NOT EXISTS(SELECT 1 FROM ONLY public.configsave) AND NOT EXISTS(SELECT 1 FROM ONLY public.config WHERE lower(filename::text)='dynamicallyupdated') AND NOT EXISTS(SELECT 1 FROM ONLY public.params WHERE lower(filename::text)='dynamicallyupdated') AND NOT EXISTS(SELECT 1 FROM ONLY public._yearoffset)"
+            }
         )?,
         "unclassified pending extension/main generation or PostgreSQL date offset"
     );
@@ -236,7 +313,7 @@ pub(in crate::dropin) fn pg_settled(connection: &mut PgConnection) -> Result<()>
     );
     crate::restructure::schema::DbSchema::parse(current)
         .context("invalid PostgreSQL schema generation")?;
-    Ok(())
+    Ok(current.clone())
 }
 
 pub(in crate::dropin) fn pg_cas(
@@ -343,7 +420,7 @@ pub(super) fn postgres(target: &PgTarget, request: &ExtensionUpdateRequest) -> R
     })
 }
 
-const MSSQL_RELATIONS: [&str; 12] = [
+pub(in crate::dropin) const MSSQL_RELATIONS: [&str; 12] = [
     "_ExtensionsInfo",
     "_ExtensionsInfoNGS",
     "_ExtensionsRestruct",
@@ -359,6 +436,19 @@ const MSSQL_RELATIONS: [&str; 12] = [
 ];
 
 pub(in crate::dropin) fn mssql_work(database: &str, write: bool) -> Result<String> {
+    mssql_work_for(database, write.then_some("_ExtensionsInfo"))
+}
+
+pub(in crate::dropin) fn mssql_stage_work(database: &str, write: bool) -> Result<String> {
+    use ibcmd_schema::extension_registry::SqlExtensionStorageLayout as S;
+    use std::fmt::Write as _;
+    let mut work = mssql_work_for(database, write.then_some("ConfigCASSave"))?;
+    work.push_str("IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=OBJECT_ID(N'dbo.ConfigCASSave') AND is_disabled=0) OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=OBJECT_ID(N'dbo.ConfigCASSave') AND (temporal_type<>0 OR is_memory_optimized=1)) THROW 57365,'unclassified extension stage trigger or table kind',1;\n");
+    writeln!(work,"IF (SELECT COUNT_BIG(*) FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.ConfigCASSave') AND index_id>0)<>1 OR NOT EXISTS(SELECT 1 FROM sys.indexes WHERE object_id=OBJECT_ID(N'dbo.ConfigCASSave') AND index_id=1 AND name=N'{}' AND type=1 AND is_unique=1 AND is_primary_key=1 AND is_disabled=0 AND is_hypothetical=0 AND has_filter=0) OR (SELECT COUNT_BIG(*) FROM sys.index_columns WHERE object_id=OBJECT_ID(N'dbo.ConfigCASSave') AND index_id=1)<>2 OR NOT EXISTS(SELECT 1 FROM sys.index_columns i JOIN sys.columns c ON c.object_id=i.object_id AND c.column_id=i.column_id WHERE i.object_id=OBJECT_ID(N'dbo.ConfigCASSave') AND i.index_id=1 AND i.key_ordinal=1 AND i.is_descending_key=0 AND i.is_included_column=0 AND c.name=N'{}') OR NOT EXISTS(SELECT 1 FROM sys.index_columns i JOIN sys.columns c ON c.object_id=i.object_id AND c.column_id=i.column_id WHERE i.object_id=OBJECT_ID(N'dbo.ConfigCASSave') AND i.index_id=1 AND i.key_ordinal=2 AND i.is_descending_key=0 AND i.is_included_column=0 AND c.name=N'{}') OR EXISTS(SELECT 1 FROM sys.objects WHERE parent_object_id=OBJECT_ID(N'dbo.ConfigCASSave') AND type<>'PK') THROW 57366,'unclassified extension stage key or constraints',1;",S::MSSQL_STAGE_PRIMARY_KEY,S::MSSQL_STAGE_KEY_COLUMNS[0],S::MSSQL_STAGE_KEY_COLUMNS[1]).unwrap();
+    Ok(work)
+}
+
+fn mssql_work_for(database: &str, write_table: Option<&'static str>) -> Result<String> {
     let database = ibcmd_config_apply::mssql_config_apply::model::quote_ident(database)?;
     use std::fmt::Write as _;
     let mut work = format!(
@@ -366,7 +456,7 @@ pub(in crate::dropin) fn mssql_work(database: &str, write: bool) -> Result<Strin
     );
     for name in MSSQL_RELATIONS {
         writeln!(work,"IF OBJECT_ID(N'dbo.{name}',N'U') IS NULL THROW 57362,'missing ordinary extension update relation',1;").unwrap();
-        let lock = if write && name == "_ExtensionsInfo" {
+        let lock = if write_table == Some(name) {
             "TABLOCKX"
         } else {
             "TABLOCK"
@@ -388,7 +478,14 @@ pub(in crate::dropin) fn mssql_work(database: &str, write: bool) -> Result<Strin
 }
 
 pub(in crate::dropin) fn ms_settled(session: &mut dyn SqlSession) -> Result<i64> {
-    let rows=session.query_rows("SELECT CONVERT(bigint,CASE WHEN NOT EXISTS(SELECT 1 FROM dbo._ExtensionsInfoNGS) AND NOT EXISTS(SELECT 1 FROM dbo._ExtensionsRestruct) AND NOT EXISTS(SELECT 1 FROM dbo._ExtensionsRestructNGS) AND NOT EXISTS(SELECT 1 FROM dbo.ConfigCASSave) AND NOT EXISTS(SELECT 1 FROM dbo.ConfigSave) AND NOT EXISTS(SELECT 1 FROM dbo.Config WHERE LOWER(FileName)=N'dynamicallyupdated') AND NOT EXISTS(SELECT 1 FROM dbo.Params WHERE LOWER(FileName)=N'dynamicallyupdated') THEN 1 ELSE 0 END)",&[])?;
+    ms_settled_stage_evidence(session, true).map(|(offset, _)| offset)
+}
+
+pub(in crate::dropin) fn ms_settled_stage_evidence(
+    session: &mut dyn SqlSession,
+    empty_stage: bool,
+) -> Result<(i64, Vec<u8>)> {
+    let rows=session.query_rows(if empty_stage { "SELECT CONVERT(bigint,CASE WHEN NOT EXISTS(SELECT 1 FROM dbo._ExtensionsInfoNGS) AND NOT EXISTS(SELECT 1 FROM dbo._ExtensionsRestruct) AND NOT EXISTS(SELECT 1 FROM dbo._ExtensionsRestructNGS) AND NOT EXISTS(SELECT 1 FROM dbo.ConfigCASSave) AND NOT EXISTS(SELECT 1 FROM dbo.ConfigSave) AND NOT EXISTS(SELECT 1 FROM dbo.Config WHERE LOWER(FileName)=N'dynamicallyupdated') AND NOT EXISTS(SELECT 1 FROM dbo.Params WHERE LOWER(FileName)=N'dynamicallyupdated') THEN 1 ELSE 0 END)" } else { "SELECT CONVERT(bigint,CASE WHEN NOT EXISTS(SELECT 1 FROM dbo._ExtensionsInfoNGS) AND NOT EXISTS(SELECT 1 FROM dbo._ExtensionsRestruct) AND NOT EXISTS(SELECT 1 FROM dbo._ExtensionsRestructNGS) AND NOT EXISTS(SELECT 1 FROM dbo.ConfigSave) AND NOT EXISTS(SELECT 1 FROM dbo.Config WHERE LOWER(FileName)=N'dynamicallyupdated') AND NOT EXISTS(SELECT 1 FROM dbo.Params WHERE LOWER(FileName)=N'dynamicallyupdated') THEN 1 ELSE 0 END)" },&[])?;
     ensure!(
         rows.len() == 1 && rows[0].values.len() == 1 && rows[0].i64(0)? == 1,
         "unclassified pending extension or main generation"
@@ -427,7 +524,7 @@ pub(in crate::dropin) fn ms_settled(session: &mut dyn SqlSession) -> Result<i64>
         matches!(offset, 0 | 2000),
         "unclassified SQL Server registry date offset"
     );
-    Ok(offset)
+    Ok((offset, state.binary(2)?.to_vec()))
 }
 
 pub(in crate::dropin) fn ms_cas(

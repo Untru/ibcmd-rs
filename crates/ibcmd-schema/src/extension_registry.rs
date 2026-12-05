@@ -109,6 +109,13 @@ impl SqlExtensionStorageLayout {
     pub const MAIN_POSTGRES_TABLES: [&'static str; 2] = ["config", "configsave"];
     pub const MAIN_MSSQL_TABLES: [&'static str; 2] = ["Config", "ConfigSave"];
 
+    /// The ordinary stage has exactly this primary storage key on both
+    /// native SQL profiles (the frozen extension-registry catalogs).
+    pub const MSSQL_STAGE_PRIMARY_KEY: &'static str = "ByNameNo_ConfigCASSave";
+    pub const POSTGRES_STAGE_PRIMARY_KEY: &'static str = "configcassave_pkey";
+    pub const MSSQL_STAGE_KEY_COLUMNS: [&'static str; 2] = ["FileName", "PartNo"];
+    pub const POSTGRES_STAGE_KEY_COLUMNS: [&'static str; 2] = ["filename", "partno"];
+
     /// Native 27/1529 catalog column ordinal, name, type, byte width,
     /// precision and scale. Both active and next registries use this layout.
     pub const MSSQL_REGISTRY_COLUMNS: &'static [(&'static str, &'static str, i64, i64, i64)] = &[
