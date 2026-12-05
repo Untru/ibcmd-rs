@@ -1635,6 +1635,7 @@ fn reference_tables(
     objects: &[Object],
     names: &DbNames,
     extension_id: [u8; 16],
+    proposed_identities: Option<&IdentityMap>,
 ) -> Result<RefTables> {
     let p = param(s, "a07b62f0-1f01-484a-93d9-d42764cedac0.si")?;
     let text = inflate(&p.data).unwrap_or_else(|_| p.data.clone());
@@ -1657,16 +1658,18 @@ fn reference_tables(
             aliases.push((adoption, facts.generated_type("Ref")?.type_id.clone()));
         }
     }
-    if !aliases.is_empty()
+    let mut active_identities = None;
+    if proposed_identities.is_none()
+        && !aliases.is_empty()
         && let Some(payload) = identity_service_row(s, extension_id)?
     {
         // An unmodeled native map cannot prove an alias. An object using that
         // type will still fail the ordinary field admission check.
-        let Ok(published) = IdentityMap::parse(payload) else {
-            return Ok(refs);
-        };
+        active_identities = IdentityMap::parse(payload).ok();
+    }
+    if let Some(identities) = proposed_identities.or(active_identities.as_ref()) {
         for (adoption, reference) in aliases {
-            if !published.contains_adoption(adoption.adopted, adoption.base) {
+            if !identities.contains_adoption(adoption.adopted, adoption.base) {
                 continue;
             }
             let table = refs
@@ -1826,7 +1829,7 @@ fn allocation_steps(
     let old_ids: BTreeSet<_> = old.iter().map(|o| o.uuid.as_str()).collect();
     let created: Vec<_> = new
         .iter()
-        .filter(|o| !old_ids.contains(o.uuid.as_str()))
+        .filter(|o| !old_ids.contains(o.uuid.as_str()) && changed.contains(&o.uuid))
         .collect();
     let mut steps = Vec::new();
     let alloc = |o: &Object, kind: &str| {
@@ -1856,16 +1859,16 @@ fn allocation_steps(
         }
     }
     for kind in ["Catalog", "ScheduledJob", "Document"] {
-        for o in new.iter().filter(|o| o.kind == kind) {
+        for o in new
+            .iter()
+            .filter(|o| o.kind == kind && changed.contains(&o.uuid))
+        {
             if !old_ids.contains(o.uuid.as_str()) {
                 match kind {
                     "Catalog" => steps.push(NameStep::ReserveCatalog),
                     "ScheduledJob" => steps.push(alloc(o, JobsLayout::TABLE_KIND)),
                     _ => bail!("new documents are not a measured extension transition"),
                 }
-                continue;
-            }
-            if !changed.contains(&o.uuid) {
                 continue;
             }
             let before = old
@@ -2167,20 +2170,31 @@ fn plan_with_main_context(
     if transition.is_empty() {
         return Ok(None);
     }
-    if !transition.childless_adoptions.is_empty() {
+    let adoptions = if transition.childless_adoptions.is_empty() {
+        None
+    } else {
         anyhow::ensure!(
-            transition.objects.is_empty()
-                && transition.defined_type.is_none()
+            transition.defined_type.is_none()
                 && transition.owned_types.is_empty()
                 && transition.catalogue_registration.is_none(),
-            "publishing initial childless adoptions together with a schema change requires a composed plan"
+            "publishing childless adoptions with type changes or queue relocation has no measured route"
         );
         let proof = context
             .childless_adoptions
             .context("initial childless adoption requires matching active base metadata")?;
-        return plan_childless_adoptions(&transition.childless_adoptions, extension_id, s, proof)
+        if transition.objects.is_empty() {
+            return plan_childless_adoptions(
+                &transition.childless_adoptions,
+                extension_id,
+                s,
+                proof,
+            )
             .map(Some);
-    }
+        }
+        let publication =
+            prepare_adoption_publication(&transition.childless_adoptions, extension_id, s)?;
+        Some((publication, proof))
+    };
     let changed: BTreeSet<_> = transition.objects.into_iter().collect();
     if s.schemas
         .iter()
@@ -2219,7 +2233,15 @@ fn plan_with_main_context(
         .map(|p| DbNames::parse_row(&p.data).map(|n| n.max))
         .collect::<Result<Vec<_>>>()?;
     let (new_names, new_system) = allocate_extension_names(&names, &system_names, &all, &steps)?;
-    let refs = reference_tables(s, &new, &new_names, extension_id)?;
+    let refs = reference_tables(
+        s,
+        &new,
+        &new_names,
+        extension_id,
+        adoptions
+            .as_ref()
+            .map(|(publication, _)| &publication.identities),
+    )?;
     let old_context = DescriptorContext::new(
         base,
         MetadataXml::parse(&std::fs::read(base.join("Configuration.xml"))?)?
@@ -2285,6 +2307,7 @@ fn plan_with_main_context(
     let has_own_schema_changes =
         !(changes.is_empty() && deferred.is_empty() && enums.is_empty() && job_changes.is_empty());
     if !has_own_schema_changes
+        && adoptions.is_none()
         && transition.defined_type.is_none()
         && transition.owned_types.is_empty()
         && transition.catalogue_registration.is_none()
@@ -2320,6 +2343,23 @@ fn plan_with_main_context(
     }
     let scope = ServiceScope::from_schemas(&s.schemas, extension_id)?;
     let mut phase = guard_state(&s, &scope);
+    if let Some((publication, proof)) = &adoptions {
+        guard_adoption_fingerprint(&mut phase, proof)?;
+        labels.extend(
+            transition
+                .childless_adoptions
+                .iter()
+                .map(|change| change.path.clone()),
+        );
+        publish_service(
+            &mut phase,
+            &scope,
+            publication.key,
+            0,
+            publication.before,
+            &publication.identities.to_bytes(),
+        );
+    }
     let routing = if let Some(change) = &transition.defined_type {
         let main = context
             .adopted_type
@@ -2442,6 +2482,9 @@ fn plan_with_main_context(
         .iter()
         .flat_map(ibcmd_restructure::extension::TablePlan::touched_table_names)
         .collect::<Vec<_>>();
+    if adoptions.is_some() {
+        tables.push("_ExtensionsRestruct".to_owned());
+    }
     for (o, n) in enums {
         let table = format!(
             "_Enum{}X1",
@@ -2625,12 +2668,17 @@ fn plan_with_main_context(
     }))
 }
 
-fn plan_childless_adoptions(
+struct AdoptionPublication<'a> {
+    key: [u8; 16],
+    before: Option<&'a [u8]>,
+    identities: IdentityMap,
+}
+
+fn prepare_adoption_publication<'a>(
     changes: &[ChildlessAdoption],
     extension_id: [u8; 16],
-    state: &ExtensionRestructureState,
-    proof: &ChildlessAdoptionProof,
-) -> Result<ExtensionRestructurePlan> {
+    state: &'a ExtensionRestructureState,
+) -> Result<AdoptionPublication<'a>> {
     anyhow::ensure!(
         state.schemas.iter().all(|row| {
             row.status == 100 && row.created == EMPTY_GENERATION && row.dropped == EMPTY_GENERATION
@@ -2642,16 +2690,9 @@ fn plan_childless_adoptions(
         .iter()
         .find(|row| row.id == 0)
         .context("main schema is absent")?;
-    let extension = state
-        .schemas
-        .iter()
-        .find(|row| row.id == 1)
-        .context("extension schema is absent")?;
     let base_names = DbNames::parse_row(&param(state, "DBNames")?.data)?;
     let base_schema = DbSchema::parse(&main.current)?;
-    let scope = ServiceScope::from_schemas(&state.schemas, extension_id)?;
-    let namespace = extension_namespace_prefix(extension_id);
-    let registry = Uuid::parse_str(&namespace)?;
+    let registry = Uuid::parse_str(&extension_namespace_prefix(extension_id))?;
     let identity_id = registry.to_bytes_le();
     let existing = identity_service_row(state, extension_id)?;
     let mut identity = match existing {
@@ -2667,20 +2708,45 @@ fn plan_childless_adoptions(
             .add_adoption(change.adopted, change.base)
             .with_context(|| format!("{}: cannot add adoption", change.path))?;
     }
-    let mut sql = guard_state(state, &scope);
+    Ok(AdoptionPublication {
+        key: identity_id,
+        before: existing,
+        identities: identity,
+    })
+}
+
+fn guard_adoption_fingerprint(sql: &mut String, proof: &ChildlessAdoptionProof) -> Result<()> {
     writeln!(
         sql,
         "DECLARE @AdoptionsMainFingerprint varbinary(32)=({}); IF @AdoptionsMainFingerprint IS NULL OR @AdoptionsMainFingerprint<>0x{} THROW 57500,N'Main metadata changed before adoption publication',1;",
         main_metadata_fingerprint_sql(true),
         hex_upper(&proof.metadata_fingerprint)
     )?;
+    Ok(())
+}
+
+fn plan_childless_adoptions(
+    changes: &[ChildlessAdoption],
+    extension_id: [u8; 16],
+    state: &ExtensionRestructureState,
+    proof: &ChildlessAdoptionProof,
+) -> Result<ExtensionRestructurePlan> {
+    let publication = prepare_adoption_publication(changes, extension_id, state)?;
+    let extension = state
+        .schemas
+        .iter()
+        .find(|row| row.id == 1)
+        .context("extension schema is absent")?;
+    let scope = ServiceScope::from_schemas(&state.schemas, extension_id)?;
+    let mut sql = guard_state(state, &scope);
+    guard_adoption_fingerprint(&mut sql, proof)?;
     publish_service(
         &mut sql,
         &scope,
-        identity_id,
+        publication.key,
         0,
-        existing,
-        &identity.to_bytes(),
+        publication.before,
+        &publication.identities.to_bytes(),
     );
     assert_hash(
         &mut sql,
@@ -2692,7 +2758,7 @@ fn plan_childless_adoptions(
     );
     // A code-only extension can have no DBNames row. This transition never
     // writes a namespace or a version row for it.
-    let target_name = format!("DBNames-Ext-{namespace}");
+    let target_name = format!("DBNames-Ext-{}", extension_namespace_prefix(extension_id));
     let after_names = state
         .params
         .iter()
@@ -2788,8 +2854,14 @@ mod tests {
             max: 0,
             entries: vec![],
         };
-        let refs =
-            reference_tables(&state, std::slice::from_ref(&object), &names, extension_id).unwrap();
+        let refs = reference_tables(
+            &state,
+            std::slice::from_ref(&object),
+            &names,
+            extension_id,
+            None,
+        )
+        .unwrap();
         assert_eq!(refs.get(&base_type), Some("Reference70"));
         assert_eq!(refs.get(type_id), Some("Reference70"));
 
@@ -2798,12 +2870,18 @@ mod tests {
             .add_adoption(adoption.adopted, Uuid::from_u128(47))
             .unwrap();
         state.services[0].1 = different.to_bytes();
-        let refs =
-            reference_tables(&state, std::slice::from_ref(&object), &names, extension_id).unwrap();
+        let refs = reference_tables(
+            &state,
+            std::slice::from_ref(&object),
+            &names,
+            extension_id,
+            None,
+        )
+        .unwrap();
         assert_eq!(refs.get(type_id), None);
 
         state.services.clear();
-        let refs = reference_tables(&state, &[object], &names, extension_id).unwrap();
+        let refs = reference_tables(&state, &[object], &names, extension_id, None).unwrap();
         assert_eq!(refs.get(type_id), None);
     }
 
@@ -2862,6 +2940,44 @@ mod tests {
         assert!(target_namespace_rows(&state, name).is_err());
         state.params.remove(0);
         assert!(target_namespace_rows(&state, name).is_err());
+    }
+
+    #[test]
+    fn mixed_publication_allocates_names_only_for_new_owned_objects() {
+        let catalogue = |object_id, name: &str, properties: &str| {
+            let uuid = Uuid::from_u128(object_id).to_string();
+            let source = format!(
+                r#"<MetaDataObject version="2.20"><Catalog uuid="{uuid}">
+                    <Properties><Name>{name}</Name>{properties}</Properties>
+                    <ChildObjects/></Catalog></MetaDataObject>"#
+            );
+            let metadata = MetadataXml::parse(source.as_bytes()).unwrap();
+            Object {
+                family: "Catalogs".into(),
+                kind: "Catalog".into(),
+                uuid,
+                name: name.into(),
+                element: metadata.object().unwrap().clone(),
+                row: Brace::num(0),
+            }
+        };
+        let adopted = catalogue(
+            23,
+            "AdoptedCatalog",
+            &format!(
+                "<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{}</ExtendedConfigurationObject>",
+                Uuid::from_u128(24)
+            ),
+        );
+        let owned = catalogue(25, "OwnedCatalog", "<ObjectBelonging>Own</ObjectBelonging>");
+        let own_id = owned.uuid.clone();
+        let changed = BTreeSet::from([own_id.clone()]);
+        let steps = allocation_steps(&[], &[adopted, owned], &changed).unwrap();
+        assert!(
+            matches!(&steps[..], [NameStep::Allocate(request), NameStep::ReserveCatalog]
+                if request.uuid == own_id && request.kind == "Reference"),
+            "unexpected namespace allocation: {steps:?}"
+        );
     }
 
     #[test]

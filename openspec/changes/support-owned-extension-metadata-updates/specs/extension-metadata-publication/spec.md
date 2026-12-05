@@ -38,6 +38,14 @@ The updater SHALL resolve a new adopted descriptor to the active main configurat
 - **THEN** the adopted reference type resolves to the base object's allocated table by identity
 - **AND** an unpublished or mismatched identity cannot establish that reference
 
+#### Scenario: New fields and their childless adoptions arrive together
+
+- **GIVEN** a supported new data object referring to new childless catalogue or enumeration adoptions in the same update
+- **WHEN** the updater stages and activates the extension
+- **THEN** it resolves the reference tables using the verified base identities
+- **AND** the identity map, any new namespace, the new physical tables, and the active extension root are published atomically
+- **AND** the adopted objects retain their existing base tables without new allocations
+
 #### Scenario: A retained code-only extension first allocates physical storage
 
 - **GIVEN** the extension's DBNames and DBNamesVersion rows are both absent and the new objects use a supported storage layout
