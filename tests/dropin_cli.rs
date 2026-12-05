@@ -5,7 +5,7 @@
 //! POSIX) for a failed operation; 1 for what ibcmd-rs does not serve.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -447,6 +447,57 @@ fn an_extension_export_is_served_and_refuses_a_non_empty_directory_as_well() {
         );
         assert!(out.path().join("x.txt").is_file());
     }
+}
+
+#[test]
+fn data_separation_list_reads_an_empty_file_infobase_without_mutation() {
+    let scratch = TempDir::new("data-separation-empty");
+    let input =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/empty.1CD.gz");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(input).unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let db = scratch.path().join("1Cv8.1CD");
+    fs::write(&db, &bytes).unwrap();
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        let output = run(&[
+            "infobase",
+            "config",
+            "data-separation",
+            "list",
+            &format!("--platform={profile}"),
+            &format!("--db-path={}", scratch.arg()),
+        ]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        assert_eq!(fs::read(&db).unwrap(), bytes);
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn data_separation_list_refuses_application_authentication_before_access() {
+    let args = [
+        "infobase",
+        "config",
+        "data-separation",
+        "list",
+        "--db-path=missing",
+        "--user=unused",
+    ];
+    let output = assert_refused(&args, "--user");
+    assert!(output.stdout.is_empty());
+    let args = [
+        "infobase",
+        "config",
+        "data-separation",
+        "list",
+        "--remote=unused",
+    ];
+    let output = assert_refused(&args, "--remote");
+    assert!(output.stdout.is_empty());
 }
 
 #[test]
