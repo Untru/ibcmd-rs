@@ -48,11 +48,16 @@
   not independent named commits. [Design](design-extension-bundle.md).
   The complete pure plan binds all existing peers, captured generations and
   one checked stage postimage (7/7 tests); [preflight design](design-extension-bundle-preflight.md).
-  Physical batch publication and isolated Source compilation remain open.
+  The connected File/PG/MSSQL physical stage and isolated Source compiler
+  are implemented. [Connected stage evidence](evidence/task7-connected-extension-stage-20261205.md).
+  Populated SQL verification, wider states and exact full native acceptance
+  remain open.
 - [ ] 7-extension-load-stage. Admit named compatible CFE and atomically
   stage the complete checked nonstructural candidate on File/PostgreSQL/MSSQL
   on both exact profiles, without platform processes. Prove no-op and
   refusal/nonmutation before closing. [Design](design-extension-load-stage.md).
+  Connected route and checked graph reuse are implemented; see the same
+  [matrix](evidence/task7-connected-extension-stage-20261205.md).
 - [ ] 7-extension-save. Save the complete admitted settled local extension
   graph as a standalone verified CFE on File/PostgreSQL/MSSQL and both
   profiles. Preserve the original packed manifest and all logical payloads;

@@ -11,8 +11,14 @@ The current audit is in [native-dependency-audit](../../../../docs/apply/native-
   on both exact builds: two successful main imports/apply/exports,
   fourteen positive File/PG CFE saves with original packed graph equality
   and two exact MSSQL missing-extension controls. The installed-extension
-  MSSQL positive, physical creation/deletion and atomic batch publication
-  remain open; the XML/CFE fixtures are not a persisted registry.
+  MSSQL positive populated case and physical creation/deletion remain open;
+  the XML/CFE fixtures are not a persisted registry.
+
+- [Connected complete extension staging](task7-connected-extension-stage-20261205.md):
+  actual populated File stage on both exact profiles, protected SQL empty
+  stage admission on both profiles and both SQL backends, complete graph
+  worker, unchanged peers and atomic backend publication. Positive populated
+  SQL stage/activation and wider states remain open.
 
 - The local settled named PostgreSQL extension export is implemented; the
   [two-profile live replay](own-postgres-named-extension-export-harness-20261205.md)
@@ -61,7 +67,8 @@ establishes grammar, but not successful or unsuccessful result bytes. SHA-256:
 | Route | Available building blocks | Still required for exact acceptance |
 |---|---|---|
 | `config export all-extensions` | Shared atomic directory publication, held complete registry/CAS/base readers for File/PG/MSSQL | Exact native bundle directory/file/manifest/empty/error contract and archive semantics; unsupported generations and wider registry modes. Own File/PG populated and MSSQL empty controls pass; populated MSSQL setup is blocked and replay remains open. |
-| `config import all-extensions` | Named MSSQL compiler and independent fixture graphs | Exact bundle, existing/new registry, `--no-check`, validation/error and no-partial-publication behavior; one atomic batch across File/PG/MSSQL. A sequence of separate per-extension commits is insufficient. |
+| `config import all-extensions` | Connected protected complete existing-member staging on File/PG/MSSQL, isolated Source workers, one atomic proposal and physical commit; [evidence](task7-connected-extension-stage-20261205.md) | Populated SQL write witnesses, registration/creation, prepared stage replacement, exact native bundle/option/error contract and wider states; a sequence of separate per-extension commits is insufficient. |
+| `config load --extension` | Verified complete CFE graph, matching captured identity, nonstructural proof and the same atomic publisher | Complete positive populated backend/profile matrix, wider lifecycle/scope and prepared states. |
 | `config data-separation list` | Own protected declarative inventory; four frozen Independent/Simultaneous File CommonAttribute cases pass on 27/85; empty PG/MSSQL database controls pass | Actual native leaf stdout, ordering, quoting and scope; populated SQL proof; wider separating configurations and physical schema publication are separate. |
 | `config extension create/delete` | Measured default descriptor graphs on both builds/all purposes | Independently confirmed ordinary unsigned lifecycle, atomic registry and CAS publication/deletion and unrelated data preservation; no fabricated opaque descriptors. |
 | Extension queries | Measured Windows local active registry and File staged replay, PG mixed wire controls | Actual native mixed/prepared SQL captures, Linux output and remaining supported registry modes. |

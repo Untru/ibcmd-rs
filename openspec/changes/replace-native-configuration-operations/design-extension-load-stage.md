@@ -28,8 +28,9 @@ with active version still blank during staging). Witness manifests SHA-256
 `80c7d3b76101791a38e85097c34bf36bad510c3859be18de5112f46598a52580` /
 `8f5f95f17129127c88d5a68f99d7addc923f6634f112f56060bc3707b268f3aa`.
 Only the scalar Version comparison is independent of text shape for a
-complete validated/rendered candidate. Both roots must have a unique
-ordinary scalar Version property; all other properties, namespace/root
+complete validated/rendered candidate. When Version changes, both roots
+must have a unique ordinary scalar Version property; unchanged absence is
+not a change. All other properties, namespace/root
 identity, child membership, structural checks and registry gates retain the
 same admission. The legacy direct patch route retains its old format gate.
 
