@@ -13,9 +13,20 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use ibcmd_form_schema::{FORM_EVENT_CALL_TYPE_ATTRIBUTE, FORM_EVENT_ELEMENT};
+use ibcmd_form_native::FormCommandActionCallType;
+use ibcmd_form_schema::embedded_spreadsheet::FORM_NAMESPACE;
+use ibcmd_form_schema::{FORM_EVENT_CALL_TYPE_ATTRIBUTE, FORM_EVENT_ELEMENT, FormCommandSchema};
 use ibcmd_metadata_source::MetadataSource;
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode};
+
+const FORM_VERSION_ATTRIBUTE: &str = "version";
+const FORM_VERSION_8_3: &str = "2.20";
+const STANDALONE_COMMAND_ACTION_PATH: [&[u8]; 4] = [
+    b"Form",
+    b"Commands",
+    b"Command",
+    FormCommandSchema::ACTION_XML_NAME.as_bytes(),
+];
 
 fn form_events(root: &XmlElement) -> impl Iterator<Item = &XmlElement> {
     let mut pending = vec![root];
@@ -294,10 +305,31 @@ pub fn without_adoption(
         .collect();
     let split = split_form_base_xml(xml)?;
     let has_base = split.is_some();
-    let mut reader = quick_xml::Reader::from_str(xml);
+    let standalone_8_3 = !has_base
+        && !crate::form::load_8_5_1::is_xml_2_21_form(xml.as_bytes())
+        && document.root().attributes().iter().any(|attribute| {
+            matches!(attribute.kind(), AttributeKind::Ordinary(name)
+                if name.raw() == FORM_VERSION_ATTRIBUTE && attribute.value() == FORM_VERSION_8_3)
+        });
+    let mut reader = quick_xml::NsReader::from_str(xml);
+    let mut depth = 0usize;
+    let mut matched_path_depth = 0usize;
+    let mut standalone_interceptor = false;
     loop {
-        match reader.read_event()? {
-            quick_xml::events::Event::Start(node) | quick_xml::events::Event::Empty(node) => {
+        use quick_xml::events::Event;
+        let event = reader.read_event()?;
+        if standalone_interceptor && !matches!(&event, Event::Text(_) | Event::End(_)) {
+            bail!("a standalone command interceptor requires a plain-text handler");
+        }
+        let empty = matches!(&event, Event::Empty(_));
+        match event {
+            Event::Start(node) | Event::Empty(node) => {
+                let matches_action_path = standalone_8_3
+                    && matched_path_depth == depth
+                    && STANDALONE_COMMAND_ACTION_PATH.get(depth) == Some(&node.name().as_ref())
+                    && matches!(reader.resolve_element(node.name()).0,
+                        quick_xml::name::ResolveResult::Bound(namespace)
+                            if namespace.as_ref() == FORM_NAMESPACE.as_bytes());
                 for attribute in node.attributes() {
                     let attribute = attribute?;
                     if attribute.key.local_name().as_ref() != b"callType" {
@@ -316,16 +348,40 @@ pub fn without_adoption(
                         bail!("unsupported form interceptor callType {call_type:?}");
                     }
                     if !has_base
-                        && node.name().local_name().as_ref() == b"Action"
-                        && call_type != "Before"
+                        && node_name.as_ref() == FormCommandSchema::ACTION_XML_NAME.as_bytes()
+                        && FormCommandActionCallType::from_xml(&call_type)
+                            != Some(FormCommandActionCallType::Before)
                     {
-                        bail!(
-                            "a command interceptor without BaseForm is only evidenced for Before"
-                        );
+                        if !matches_action_path
+                            || depth + 1 != STANDALONE_COMMAND_ACTION_PATH.len()
+                            || node.attributes().count() != 1
+                            || empty
+                            || !matches!(
+                                FormCommandActionCallType::from_xml(&call_type),
+                                Some(
+                                    FormCommandActionCallType::After
+                                        | FormCommandActionCallType::Override
+                                )
+                            )
+                        {
+                            bail!("unsupported standalone command interceptor {call_type:?}");
+                        }
+                        standalone_interceptor = true;
+                    }
+                }
+                if !empty {
+                    depth += 1;
+                    if matches_action_path {
+                        matched_path_depth = depth;
                     }
                 }
             }
-            quick_xml::events::Event::Eof => break,
+            Event::End(_) => {
+                standalone_interceptor = false;
+                depth = depth.checked_sub(1).context("Form XML depth underflow")?;
+                matched_path_depth = matched_path_depth.min(depth);
+            }
+            Event::Eof => break,
             _ => {}
         }
     }
@@ -687,6 +743,114 @@ mod tests {
                 Some("ChangeAndValidate")
             );
             assert_eq!(types.get("OnCreateAtServer", "ProbeFinish"), Some("After"));
+        }
+    }
+
+    fn standalone_command_form(dialect: &str, events: &str, action: &str) -> String {
+        format!(
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}">
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+    {events}
+    <Attributes/>
+    <Commands><Command name="Run" id="1000001">{action}</Command></Commands>
+</Form>"#
+        )
+    }
+
+    const STANDALONE_COMMAND_EVENTS: &str =
+        r#"<Events><Event name="OnCreateAtServer" callType="After">ProbeOpen</Event></Events>"#;
+
+    #[test]
+    fn standalone_adopted_command_roundtrips_with_or_without_event() -> anyhow::Result<()> {
+        use ibcmd_form_body::form_body::{
+            DetailedFormBodyExtraction, FormParseContext,
+            extract_form_body_xml_from_body_detailed_timed,
+        };
+
+        let names = std::collections::BTreeMap::new();
+        let collisions = std::collections::BTreeSet::new();
+        let dcs = ibcmd_form_body::DcsTypeIndex::default();
+        let field_types = std::sync::Arc::new(Default::default());
+        let fields = ibcmd_form_body::InformationRegisterFieldReferenceIndex::default();
+        let masters = std::sync::Arc::new(Default::default());
+        let context = FormParseContext::new(
+            &names,
+            &collisions,
+            &dcs,
+            &names,
+            &field_types,
+            &fields,
+            &masters,
+            None,
+            None,
+        );
+        for (call_type, action_slot, binding_slots) in [
+            ("After", r#","",3,0,0,"#, r#",2,0,"ProbeКоманда",1,0,2}"#),
+            ("Override", r#","ProbeКоманда",3,0,0,"#, ",1,2,0,2}"),
+        ] {
+            let action = format!(r#"<Action callType="{call_type}">ProbeКоманда</Action>"#);
+            for events in ["", STANDALONE_COMMAND_EVENTS] {
+                let source = standalone_command_form("2.20", events, &action);
+                let raw =
+                    crate::compile_native_form_body_through(source.as_bytes(), None, None, None)?;
+                let body = ibcmd_form_body::parse_form_body_plain(&raw)?;
+                let commands = &body.trailing[2];
+                assert!(commands.contains(action_slot), "{commands}");
+                assert!(commands.contains(binding_slots), "{commands}");
+                let adoption = ibcmd_form_body::adoption_without_base_form(&body.layout)?;
+                let Some(DetailedFormBodyExtraction::Emitted { xml, .. }) =
+                    extract_form_body_xml_from_body_detailed_timed(
+                        &body,
+                        &context,
+                        Some(&adoption),
+                        None,
+                    )
+                else {
+                    anyhow::bail!("the standalone adopted form could not be read back");
+                };
+                assert!(xml.contains(&action), "{xml}");
+                assert!(events.is_empty() || xml.contains("callType=\"After\">ProbeOpen</Event>"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn standalone_adopted_command_rejects_unmeasured_action_shapes() {
+        let compile =
+            |xml: &str| crate::compile_native_form_body_through(xml.as_bytes(), None, None, None);
+        for events in ["", STANDALONE_COMMAND_EVENTS] {
+            for action in [
+                r#"<Action callType="After"/>"#,
+                r#"<Action callType="Override">Probe</Action><Action>Extra</Action>"#,
+                r#"<Action>Probe</Action><Action callType="After">Extra</Action>"#,
+            ] {
+                assert!(compile(&standalone_command_form("2.20", events, action)).is_err());
+            }
+        }
+        for (dialect, action) in [
+            (
+                "2.20",
+                r#"<Action callType="ChangeAndValidate">Probe</Action>"#,
+            ),
+            (
+                "2.20",
+                r#"<Action callType="After" xmlns="urn:other">Probe</Action>"#,
+            ),
+            (
+                "2.20",
+                r#"<Action callType="Override">Probe<Unexpected/></Action>"#,
+            ),
+            ("2.21", r#"<Action callType="After">Probe</Action>"#),
+        ] {
+            assert!(
+                compile(&standalone_command_form(
+                    dialect,
+                    STANDALONE_COMMAND_EVENTS,
+                    action
+                ))
+                .is_err()
+            );
         }
     }
 
