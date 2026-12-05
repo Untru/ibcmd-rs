@@ -59,10 +59,20 @@ Results: `docs/apply/evidence/derived-caches/{prove_*_all,necessity_*,prove_*_al
 
 The stages of the seven cases are made from the native export tree of the base (a database that already had a native apply):
 `make_cases_n.py [case ...]` writes `F:\ibcmd\lab\05\s1g\n\<case>\{stage, files.txt}` (the uuids are new at every run: name the
-cases to write). One case, end to end:
+cases to write).
+
+On a new lab, set `IBCMD_RS_S1G_NATIVE_TREE` to the input XML tree and
+`IBCMD_RS_S1G_CASE_DIR` to a separate case output directory. If the tree lacks
+`Catalogs/ДемоНовыйСправочник.xml`, set `IBCMD_RS_S1G_CATALOG_SKELETON` to
+the [preserved catalog skeleton](../../../restructure-lab/s1k/skeleton_catalog.xml).
+The stage reader uses the same case directory as the generator. Reuse that
+directory for repeats so the UUIDs stay identical. Give each twin run with
+an override a fresh `-Tag` so it builds its backup from that directory.
+
+One case, end to end:
 
 ```
-twin_stage.ps1 -Case n5 -Tag tw5 -Native     # staged clone, native partial import, backup n5_staged.bak, the twins _nat and _own,
+twin_stage.ps1 -Case n5 -Tag tw5 -Native     # staged clone, native partial import, staged backup, the twins _nat and _own,
                                              # the native apply on _nat, full snapshot nat_after
 twin_run.ps1 (ddl kit, DDL_LAB=<store>) -Case n5 -Nat ..._tw5_nat -Own ..._tw5_own -Base ..._tw5_st -StagedLabel n5_staged -Exe <ibcmd-rs.exe>
                                              # dry run, rehearsal (check 10), the real run, checks 2-6
