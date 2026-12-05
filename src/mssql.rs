@@ -99,6 +99,7 @@ use crate::sql::{ScriptVariables, SqlBackend, SqlExec, SqlOptions, SqlParam, Sql
 
 pub mod base_free_cf;
 pub mod cf_load_stage;
+mod deleted_metadata;
 mod delta_stage;
 mod import_guard;
 pub(crate) use import_guard::PreparedImport;
