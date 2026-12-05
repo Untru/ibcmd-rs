@@ -206,11 +206,62 @@ fn names(values: impl IntoIterator<Item = String>) -> Result<BTreeSet<String>, E
     for name in values {
         resources::check()?;
         validate_bundle_name(&name)?;
-        if !folded.insert(name.to_lowercase()) || !exact.insert(name) {
+        if !folded.insert(folded_storage_name(&name)) || !exact.insert(name) {
             return Err(gate("duplicate or case-aliased extension bundle names"));
         }
     }
     Ok(exact)
+}
+
+/// SQL Server ordinary storage keys compare trailing ASCII spaces as equal.
+/// Use the conservative shared comparison on all three physical backends
+/// without altering the original name that will actually be published.
+fn folded_storage_name(name: &str) -> String {
+    name.trim_end_matches(' ').to_lowercase()
+}
+
+fn bind_shared_address<'a>(
+    known: &mut BTreeMap<CasHash, &'a [u8]>,
+    hash: CasHash,
+    bytes: &'a [u8],
+) -> Result<(), Error> {
+    resources::check()?;
+    match known.entry(hash) {
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(bytes);
+        }
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            if *entry.get() != bytes {
+                return Err(gate(
+                    "same CAS address names different packed bytes across bundle peers",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One content address denotes one exact packed stream throughout the
+/// protected active census and proposed stages. Borrow existing payloads;
+/// don't materialize a duplicate corpus or infer equality from SHA-1 alone.
+fn require_shared_addresses(
+    active: &[BundleMemberCapture],
+    stages: &[BundleStage],
+) -> Result<(), Error> {
+    let mut known = BTreeMap::new();
+    for member in active {
+        for row in &member.active_rows {
+            bind_shared_address(&mut known, row.hash, &row.packed)?;
+        }
+    }
+    for member in stages {
+        for row in member.plan.rows() {
+            let hash = CasHash::for_packed_bytes_checked(&row.binary_data, &mut cancellation)
+                .map_err(cas_error)?;
+            bind_shared_address(&mut known, hash, &row.binary_data)?;
+        }
+    }
+    Ok(())
 }
 
 fn require_epoch(backend: BundleBackend, member: &BundleMemberCapture) -> Result<(), Error> {
@@ -269,6 +320,11 @@ fn active_graph(
         .ok_or_else(|| gate("captured active CAS root is absent"))?;
     let manifest =
         CasManifest::decode_for_admission(packed, &mut cancellation).map_err(cas_error)?;
+    if manifest.identity().configuration_id.is_nil() {
+        return Err(gate(
+            "captured active CAS manifest has a nil configuration identity",
+        ));
+    }
     if ExtensionCreationProfile::from_storage_format(manifest.identity().storage_format)
         != Some(profile)
     {
@@ -279,9 +335,8 @@ fn active_graph(
     let mut logical_names = BTreeSet::new();
     for entry in manifest.entries() {
         resources::check()?;
-        if entry.logical_name.eq_ignore_ascii_case("configinfo")
-            || !logical_names.insert(entry.logical_name.to_lowercase())
-        {
+        let folded = folded_storage_name(&entry.logical_name);
+        if folded.is_empty() || folded == "configinfo" || !logical_names.insert(folded) {
             return Err(gate("ambiguous active extension logical names"));
         }
     }
@@ -354,6 +409,7 @@ impl BundlePreflight {
             }
         }
         let roots = all_local_active_roots(&entries).map_err(|error| gate(error.to_string()))?;
+        require_shared_addresses(&capture.members, &[])?;
         let mut graphs = Vec::new();
         resources::reserve(
             &mut graphs,
@@ -394,10 +450,12 @@ impl BundlePreflight {
             let mut logical_names = BTreeSet::new();
             for row in &child.content_rows {
                 resources::check()?;
+                let folded = folded_storage_name(&row.logical_name);
                 if row.attributes != 0
                     || row.part_no != 0
-                    || row.logical_name.eq_ignore_ascii_case("configinfo")
-                    || !logical_names.insert(row.logical_name.to_lowercase())
+                    || folded.is_empty()
+                    || folded == "configinfo"
+                    || !logical_names.insert(folded)
                 {
                     return Err(gate(
                         "unclassified or ambiguous compiled bundle content row",
@@ -427,6 +485,7 @@ impl BundlePreflight {
         if stages.len().checked_add(unchanged.len()) != Some(self.names.len()) {
             return Err(gate("incomplete atomic bundle proposal"));
         }
+        require_shared_addresses(&self.capture.members, &stages)?;
         let physical = physical_postimage(&stages)?;
         Ok(BundleStagePlan {
             preimage: self.capture,
@@ -450,7 +509,7 @@ fn physical_postimage(stages: &[BundleStage]) -> Result<Vec<PhysicalRowLocator>,
             file_name.push_str(prefix);
             file_name.push_str("__");
             file_name.push_str(&row.logical_name);
-            if !folded.insert(file_name.to_lowercase()) {
+            if !folded.insert(folded_storage_name(&file_name)) {
                 return Err(gate("ambiguous complete physical stage row name"));
             }
             resources::reserve(&mut all, 1, "complete physical bundle stage")?;
@@ -559,5 +618,23 @@ impl BundleStagePlan {
             return Err(gate("complete bundle preimage changed after compilation"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_address_binding_preserves_the_first_exact_payload() {
+        // Inject the declared address directly in this unit test; producing
+        // an actual SHA collision is neither needed nor appropriate. The
+        // production caller also validates the digest of every packed row.
+        let address = CasHash::for_packed_bytes(b"first payload");
+        let mut known = BTreeMap::new();
+        bind_shared_address(&mut known, address, b"first payload").unwrap();
+        bind_shared_address(&mut known, address, b"first payload").unwrap();
+        assert!(bind_shared_address(&mut known, address, b"different payload").is_err());
+        assert_eq!(known[&address], b"first payload");
     }
 }

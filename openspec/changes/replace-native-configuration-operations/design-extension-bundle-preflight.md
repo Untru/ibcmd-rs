@@ -27,7 +27,11 @@ and file identities and their recheck before publication.
 and one child name for every member. It uses the same portable name rule as
 export, rejects duplicate/case-aliased or unexpected names, binds measured
 registry fields including raw clock/epoch/envelope and local master, and
-validates each complete reachable CAS graph, SHA-1 and packed stream. Both
+validates each complete reachable CAS graph, nonnil manifest identity,
+SHA-1 and packed stream. Equal CAS addresses across peers or stages must
+also bind equal packed bytes, not merely equal digests. Logical and
+physical storage name comparisons reject case and trailing-space aliases
+without renaming the stored names. Both
 exact 2214/1529 profile formats are typed; no platform is selected from an
 unrelated root. The first narrow scope requires an empty `ConfigCASSave`.
 Prepared stage replacement, distributed scope, named security-profile staging,

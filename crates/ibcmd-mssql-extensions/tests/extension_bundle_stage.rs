@@ -123,6 +123,27 @@ fn pair(
     )
 }
 
+fn replace_active_graph(
+    member: &mut BundleMemberCapture,
+    identity: &ConfigInfoIdentity,
+    rows: &[ExtensionStageRow],
+) {
+    let packed_manifest = pack(&generate_configinfo_manifest(identity, rows).unwrap());
+    let root = CasHash::for_packed_bytes(&packed_manifest);
+    assert_eq!(
+        CasManifest::decode(&packed_manifest).unwrap().identity(),
+        identity
+    );
+    member.zipped_info = test_envelope(root);
+    member.active_rows = vec![CasStorageRow::new(root, packed_manifest)];
+    member.active_rows.extend(rows.iter().map(|r| {
+        CasStorageRow::new(
+            CasHash::for_packed_bytes(&r.binary_data),
+            r.binary_data.clone(),
+        )
+    }));
+}
+
 fn prepare(capture: BundleCapture) -> BundlePreflight {
     BundlePreflight::new(capture, ["First".to_owned(), "Second".to_owned()]).unwrap()
 }
@@ -303,6 +324,97 @@ fn late_graph_corruption_never_returns_a_prefix_plan() {
         }
         assert!(prepare(capture.clone()).finish(broken).is_err());
     }
+}
+
+#[test]
+fn validly_packed_nil_root_and_trailing_space_aliases_cannot_enter_a_bundle() {
+    let (capture, children) = pair(BundleBackend::Mssql, ExtensionCreationProfile::V8327);
+    let mut nil = capture.clone();
+    let mut identity = CasManifest::decode(&nil.members[1].active_rows[0].packed)
+        .unwrap()
+        .identity()
+        .clone();
+    identity.configuration_id = Uuid::nil();
+    let nil_content = [ExtensionStageRow::new(
+        Uuid::nil().to_string(),
+        pack(b"synthetic nil root"),
+    )];
+    replace_active_graph(&mut nil.members[1], &identity, &nil_content);
+    let error = BundlePreflight::new(nil, ["First".into(), "Second".into()])
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("nil configuration identity"),
+        "{error}"
+    );
+
+    for (suffix, body) in [
+        (" ", b"distinct trailing-space alias".as_slice()),
+        ("  ", b"second alias".as_slice()),
+    ] {
+        let mut bad = capture.clone();
+        let identity = CasManifest::decode(&bad.members[1].active_rows[0].packed)
+            .unwrap()
+            .identity()
+            .clone();
+        let mut rows = children[1].content_rows.clone();
+        rows.push(ExtensionStageRow::new(
+            format!("{}{suffix}", rows[1].logical_name),
+            pack(body),
+        ));
+        replace_active_graph(&mut bad.members[1], &identity, &rows);
+        let error = BundlePreflight::new(bad, ["First".into(), "Second".into()])
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("ambiguous active extension logical names"),
+            "{error}"
+        );
+        let mut candidate = children.clone();
+        candidate[0].content_rows[1].binary_data = pack(b"earlier valid edit");
+        candidate[1].content_rows = rows;
+        assert!(prepare(capture.clone()).finish(candidate).is_err());
+    }
+    let mut candidate = children;
+    candidate[1].content_rows.push(ExtensionStageRow::new(
+        "ConfigInfo ",
+        pack(b"alias of generated manifest"),
+    ));
+    assert!(prepare(capture).finish(candidate).is_err());
+}
+
+#[test]
+fn shared_active_address_is_exact_across_peers_before_graph_validation() {
+    let (capture, children) = pair(BundleBackend::Postgres, ExtensionCreationProfile::V851529);
+    // The same synthetic body is really shared by both manifest mappings.
+    let hash = CasHash::for_packed_bytes(&children[0].content_rows[1].binary_data);
+    assert!(
+        capture
+            .members
+            .iter()
+            .all(|member| member.active_rows.iter().any(|row| row.hash == hash))
+    );
+    let mut mismatch = capture.clone();
+    let shared = mismatch.members[1]
+        .active_rows
+        .iter_mut()
+        .find(|row| row.hash == hash)
+        .unwrap();
+    shared.packed.push(0);
+    let error = BundlePreflight::new(mismatch, ["First".into(), "Second".into()])
+        .err()
+        .unwrap();
+    // Distinguish the cross-peer consistency gate from the later SHA check:
+    // no actual SHA collision or malformed content is needed as evidence.
+    assert!(
+        error
+            .to_string()
+            .contains("same CAS address names different packed bytes across bundle peers"),
+        "{error}"
+    );
+    assert!(prepare(capture).finish(children).is_ok());
 }
 
 #[test]
