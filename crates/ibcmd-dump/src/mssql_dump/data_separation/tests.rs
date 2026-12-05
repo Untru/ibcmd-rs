@@ -233,6 +233,90 @@ fn data_separation_list_rejects_unknown_enum_and_duplicate_descriptor_identity()
 }
 
 #[test]
+fn data_separation_list_rejects_a_valid_but_stale_configuration_version() {
+    let old = fixture("8.3.27.2214", "2.20");
+    let mut current = fixture("8.5.1.1529", "2.21");
+    let current_version = current[service::VERSION].clone();
+    let current_root = parse_root_plain(&inflate(&current[service::ROOT]).unwrap()).unwrap();
+    let root_facts = root::configuration_service_facts(
+        &descriptor(&current, &current_root.configuration_uuid).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(root_facts.compatibility, 80501);
+    let stale = old[service::VERSION].clone();
+    assert!(parse_version_plain(&inflate(&stale).unwrap()).is_ok());
+    current.insert(service::VERSION.into(), stale);
+    assert!(collect_names(headers(&current), 0, |names| Ok(fetch(&current, names))).is_err());
+    current.insert(service::VERSION.into(), current_version);
+    assert_eq!(
+        collect_names(headers(&current), 0, |names| Ok(fetch(&current, names))).unwrap(),
+        expected()
+    );
+}
+
+#[test]
+fn data_separation_list_rejects_unclassified_attribute_identity_and_body_shapes() {
+    for (profile, dialect) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+        let rows = fixture(profile, dialect);
+        let root_id = parse_root_plain(&inflate(&rows[service::ROOT]).unwrap()).unwrap();
+        let members = root::configuration_service_facts(
+            &descriptor(&rows, &root_id.configuration_uuid).unwrap(),
+        )
+        .unwrap()
+        .children
+        .into_iter()
+        .find(|(kind, _)| kind == "CommonAttribute")
+        .unwrap()
+        .1;
+        for mutation in [
+            "truncated-body",
+            "wrapper-width",
+            "wrapper-tag",
+            "identity-width",
+            "identity-tag",
+            "identity-variant",
+        ] {
+            let mut corrupted = rows.clone();
+            let mut row = descriptor(&rows, &members[0]).unwrap();
+            let body = row.as_list_mut().unwrap()[1].as_list_mut().unwrap()[1]
+                .as_list_mut()
+                .unwrap();
+            if mutation == "truncated-body" {
+                body.pop();
+            } else {
+                let typed = body[1].as_list_mut().unwrap();
+                match mutation {
+                    "wrapper-width" => {
+                        typed.pop();
+                    }
+                    "wrapper-tag" => typed[0] = Brace::num(3),
+                    _ => {
+                        let header = typed[1].as_list_mut().unwrap();
+                        let identity = header[1].as_list_mut().unwrap();
+                        match mutation {
+                            "identity-width" => identity.push(Brace::num(0)),
+                            "identity-tag" => identity[0] = Brace::num(2),
+                            "identity-variant" => identity[1] = Brace::num(1),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+            }
+            corrupted.insert(
+                members[0].clone(),
+                ibcmd_module_blob::deflate_raw(&ibcmd_restructure::brace::serialize_row(&row))
+                    .unwrap(),
+            );
+            assert!(
+                collect_names(headers(&corrupted), 0, |names| Ok(fetch(&corrupted, names)))
+                    .is_err(),
+                "{profile}/{mutation}"
+            );
+        }
+    }
+}
+
+#[test]
 fn data_separation_list_file_selects_only_metadata_and_preserves_the_disposable_file() {
     for (profile, dialect) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
         let scratch = crate::test_scratch::TestScratch::new("separator-metadata-file");
