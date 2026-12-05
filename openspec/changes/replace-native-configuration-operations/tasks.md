@@ -158,6 +158,10 @@ and `verify-change` / `review-change` to each integrated increment.
   Document and registration-free ExchangePlan owner stage on all six
   backend/profile combinations with actual records, source and recovery.
   See [retained owner design](design-retained-reference-owners.md).
+  [Six-case additive owner matrix](evidence/retained-reference-owner-fields-20261205.md)
+  proves populated File engine controls, both File CLI lifecycles and four
+  populated SQL lifecycles with exact source, repeat and recovery; broader
+  owner changes and SQL refusal coverage remain open.
 - [x] 5a. In `crates/ibcmd-restructure/src/`, render PostgreSQL DDL from the
   existing typed physical table model, without translating T-SQL. Test
   every represented column/index type, quoting, defaults and unsupported

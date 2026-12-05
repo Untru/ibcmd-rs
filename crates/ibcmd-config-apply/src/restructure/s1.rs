@@ -262,7 +262,7 @@ pub fn decide_plan(
             return refuse(
                 verdict,
                 &checked.row,
-                "the planned structural owner identity/family differs from the semantic check"
+                "the two decoders disagree: the planned structural owner identity/family/name differs from the semantic check"
                     .to_owned(),
             );
         }

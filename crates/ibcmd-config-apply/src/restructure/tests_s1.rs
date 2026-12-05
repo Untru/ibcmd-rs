@@ -156,6 +156,30 @@ fn a_planned_attribute_is_let_through_and_its_blocker_withdrawn() {
 }
 
 #[test]
+fn semantic_owner_binding_refuses_a_different_family_or_name() {
+    for (kind, name) in [
+        ("ExchangePlan", "ExchangePlan._ДемоПартнеры"),
+        ("Catalog", "Catalog.Новый"),
+    ] {
+        let check = check_of(vec![structure(
+            RuleId::ColumnAddedOrDropped,
+            kind,
+            name,
+            attribute_path("ДемоНовыйРеквизит"),
+            Some(ChangeOp::Added),
+        )]);
+        let (verdict, phase) = decide(
+            conservative(&[CATALOG]),
+            &check,
+            &inputs(OLD_ROW, NEW_ROW),
+            &options(),
+        );
+        assert!(verdict.restructuring_required && phase.is_none());
+        assert!(blocked_with(&verdict, "the two decoders disagree"));
+    }
+}
+
+#[test]
 fn typed_structural_decision_retains_native_defaults_and_source_bindings() {
     use crate::restructure::plan::value::{ColumnValue, NativeDefault};
     use crate::restructure::schema::SqlType;
