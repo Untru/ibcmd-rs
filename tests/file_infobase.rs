@@ -949,6 +949,139 @@ fn high_expansion_text() -> Vec<u8> {
     text
 }
 
+// Same ordinary-row cohort as authored_spreadsheet_patch_crosses_legacy_eight_mib_limit,
+// in the public XML writer's shape (not expectations learned from an export).
+fn large_spreadsheet_xml(edited: bool) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut xml = String::from(concat!(
+        "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
+        "<document xmlns=\"http://v8.1c.ru/8.2/data/spreadsheet\" xmlns:style=\"http://v8.1c.ru/8.1/data/ui/style\" xmlns:v8=\"http://v8.1c.ru/8.1/data/core\" xmlns:v8ui=\"http://v8.1c.ru/8.1/data/ui\" xmlns:xs=\"http://www.w3.org/2001/XMLSchema\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">\r\n",
+        "\t<languageSettings>\r\n\t\t<currentLanguage>ru</currentLanguage>\r\n\t\t<defaultLanguage>ru</defaultLanguage>\r\n",
+        "\t\t<languageInfo>\r\n\t\t\t<id>ru</id>\r\n\t\t\t<code>Russian</code>\r\n\t\t\t<description>Russian</description>\r\n\t\t</languageInfo>\r\n\t</languageSettings>\r\n",
+        "\t<columns>\r\n\t\t<size>1</size>\r\n\t</columns>\r\n",
+    ));
+    let cell = "x".repeat(2048);
+    for index in 0..4500 {
+        let value = if index == 0 && !edited {
+            "Previous cell"
+        } else {
+            &cell
+        };
+        write!(xml, "\t<rowsItem>\r\n\t\t<index>{index}</index>\r\n\t\t<row>\r\n\t\t\t<c>\r\n\t\t\t\t<c>\r\n\t\t\t\t\t<f>0</f>\r\n\t\t\t\t\t<tl>\r\n\t\t\t\t\t\t<v8:item>\r\n\t\t\t\t\t\t\t<v8:lang>ru</v8:lang>\r\n\t\t\t\t\t\t\t<v8:content>{value}</v8:content>\r\n\t\t\t\t\t\t</v8:item>\r\n\t\t\t\t\t</tl>\r\n\t\t\t\t</c>\r\n\t\t\t</c>\r\n\t\t</row>\r\n\t</rowsItem>\r\n").unwrap();
+    }
+    xml.push_str("\t<defaultFormatIndex>1</defaultFormatIndex>\r\n\t<vgRows>0</vgRows>\r\n\t<format>\r\n\t\t<width>72</width>\r\n\t</format>\r\n</document>");
+    xml.into_bytes()
+}
+
+#[test]
+fn public_file_spreadsheet_import_and_export_accept_complete_large_source() {
+    use ibcmd_core::source_policy::SourceOperationPolicy;
+    const NAME: &str = "CovModernSpreadsheetTemplate";
+    const KEY: &str = "72ddf1cf-a0a8-5901-a9bd-b11683e64a56.0";
+    let relative = format!("CommonTemplates/{NAME}/Ext/Template.xml");
+    // Symmetric comparison of the independently authored and read-back XML.
+    // Every structural event and non-layout text value is retained.
+    let xml_events = |bytes: &[u8]| {
+        let mut reader = quick_xml::Reader::from_reader(bytes);
+        let mut events = Vec::new();
+        loop {
+            use quick_xml::events::Event;
+            match reader.read_event().unwrap() {
+                Event::Eof => return events,
+                Event::Text(text) if text.as_ref().iter().all(u8::is_ascii_whitespace) => {}
+                event => events.push(event.into_owned()),
+            }
+        }
+    };
+    for (platform, fixture) in [
+        ("8.3.27.2214", "empty-xml-8.3.27"),
+        ("8.5.1.1529", "empty-xml-8.5.1"),
+    ] {
+        let dir = scratch("large-spreadsheet-source");
+        let source = dir.join("source");
+        for (name, bytes) in files(&fixtures().join(fixture)) {
+            if name != "ConfigDumpInfo.xml" {
+                let target = source.join(name);
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(target, bytes).unwrap();
+            }
+        }
+        let configuration = source.join("Configuration.xml");
+        let root = fs::read_to_string(&configuration).unwrap();
+        assert_eq!(root.matches("</ChildObjects>").count(), 1);
+        fs::write(
+            configuration,
+            root.replacen("\t\t</ChildObjects>", &format!("\t\t\t<CommonTemplate>{NAME}</CommonTemplate>\r\n\t\t</ChildObjects>"), 1),
+        ).unwrap();
+        let descriptor_name = format!("CommonTemplates/{NAME}.xml");
+        let descriptor = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage")
+            .join(platform)
+            .join("combined/native")
+            .join(&descriptor_name);
+        let body = source.join(&relative);
+        fs::create_dir_all(body.parent().unwrap()).unwrap();
+        fs::copy(descriptor, source.join(descriptor_name)).unwrap();
+        let base = dir.join("base");
+        let platform_arg: std::ffi::OsString = format!("--platform={platform}").into();
+        ok(&run_without_platform(&[
+            "infobase".into(), "create".into(), db_path(&base), platform_arg.clone(),
+            "--create-database".into(), "--locale=en_US".into(),
+        ]));
+        let import = || run_without_platform(&[
+            "infobase".into(), "config".into(), "import".into(), db_path(&base),
+            platform_arg.clone(), source.clone().into_os_string(),
+        ]);
+        let apply = || run_without_platform(&[
+            "infobase".into(), "config".into(), "apply".into(), db_path(&base),
+            platform_arg.clone(), "--dynamic=disable".into(), "--force".into(),
+        ]);
+        let verify_export = |output: &Path, expected: &[u8], active: bool| {
+            let before = fs::read(base.join("1Cv8.1CD")).unwrap();
+            let mut args = vec!["infobase".into(), "config".into(), "export".into(), db_path(&base), platform_arg.clone()];
+            if active { args.push("--db".into()); }
+            args.push(output.as_os_str().to_owned());
+            ok(&run_without_platform(&args));
+            assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), before);
+            let mut actual = files(output);
+            assert!(actual.remove("ConfigDumpInfo.xml").is_some());
+            assert!(xml_events(&actual.remove(&relative).unwrap()) == xml_events(expected));
+            let mut unrelated = files(&source);
+            assert!(unrelated.remove(&relative).is_some());
+            assert_eq!(actual, unrelated);
+        };
+        let baseline = large_spreadsheet_xml(false);
+        let edited = large_spreadsheet_xml(true);
+        for (index, expected) in [&baseline, &edited].into_iter().enumerate() {
+            fs::write(&body, expected).unwrap();
+            // This is the verified public command; no verification-off switch.
+            ok(&import());
+            let staged = ibcmd_filedb::FileDb::open(&base).unwrap().config_rows("CONFIGSAVE").unwrap();
+            let mut rows = staged.iter().filter(|row| row.file_name == KEY).collect::<Vec<_>>();
+            rows.sort_unstable_by_key(|row| row.part_no);
+            assert!(!rows.is_empty());
+            let packed = rows.iter().flat_map(|row| row.binary.iter().copied()).collect::<Vec<_>>();
+            for (part, row) in rows.iter().enumerate() {
+                assert_eq!(row.part_no as usize, part);
+                assert_eq!(row.data_size as usize, packed.len());
+            }
+            let plain = ibcmd_compiler::compiler::bodies::mxl_native::inflate_template_patch_with_policy(
+                &packed, SourceOperationPolicy::Source, &mut || Ok(()),
+            ).unwrap();
+            assert!(plain.len() > 8 * 1024 * 1024);
+            assert!(plain.len() > packed.len() * 200);
+            let bounded = ibcmd_rs::mssql_dump::try_extract_moxel_spreadsheet_xml(&packed, &BTreeMap::new()).unwrap_err();
+            assert_eq!(bounded.code(), "mxl.decoder.binary-container");
+            verify_export(&dir.join(format!("staged-{index}")), expected, false);
+            if index == 1 {
+                verify_export(&dir.join("retained-active"), &baseline, true);
+            }
+            ok(&apply());
+            verify_export(&dir.join(format!("applied-{index}")), expected, true);
+        }
+    }
+}
+
 fn add_text_fixture_module(source: &Path, platform: &str) {
     let module_name = "ФайловаяБазаПроверка";
     let configuration = source.join("Configuration.xml");
