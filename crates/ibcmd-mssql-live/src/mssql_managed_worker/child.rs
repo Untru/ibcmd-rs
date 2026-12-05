@@ -247,15 +247,12 @@ impl OriginalChild {
     }
 
     #[cfg(windows)]
-    pub(crate) fn start_in_job(
-        &mut self,
-        job: &super::native::quarantine::BootstrapJob,
-    ) -> Result<()> {
+    pub(crate) fn start_in_job(&mut self, job: &super::quarantine::BootstrapJob) -> Result<()> {
         job.assign(&self.child)?;
         if self.outcome_unproved {
             bail!("original suspended child custody was not proved");
         }
-        super::native::quarantine::resume_assigned(&mut self.child)
+        super::quarantine::resume_assigned(&mut self.child)
     }
 
     fn spawn_original_with_readers(
@@ -275,7 +272,7 @@ impl OriginalChild {
         let mut command = Command::new(executable);
         #[cfg(windows)]
         if let Some(root) = protected_root {
-            let system = super::native::system_directory()?;
+            let system = super::paths::system_directory()?;
             let windows = system.parent().context("Windows directory is absent")?;
             let Some(std::path::Component::Prefix(system_drive)) = windows.components().next()
             else {
@@ -578,7 +575,7 @@ pub(crate) struct KernelProcess {
 
 impl KernelProcess {
     #[cfg(windows)]
-    pub(crate) fn require_job(&self, job: &super::native::quarantine::BootstrapJob) -> Result<()> {
+    pub(crate) fn require_job(&self, job: &super::quarantine::BootstrapJob) -> Result<()> {
         use std::os::windows::io::AsRawHandle;
         if !job.contains(self.handle.as_raw_handle())? {
             bail!("native working process is outside its original Job");
@@ -756,7 +753,7 @@ mod shutdown_pipe_tests {
     #[cfg(windows)]
     #[test]
     fn suspended_child_runs_only_after_original_job_assignment() {
-        use super::super::native::quarantine::BootstrapJob;
+        use super::super::quarantine::BootstrapJob;
 
         let job = BootstrapJob::new().unwrap();
         job.require_empty().unwrap();

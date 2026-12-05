@@ -19,6 +19,10 @@ mod command;
 mod identity;
 pub(crate) use identity::ProcessIdentity;
 mod native;
+mod paths;
+#[cfg(windows)]
+#[path = "mssql_managed_worker/native/quarantine.rs"]
+mod quarantine;
 // The guarded live undo is built and tested, but no command runs it yet; in
 // the root its unused items were dead-code warnings.
 #[allow(dead_code)]
