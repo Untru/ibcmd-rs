@@ -17,6 +17,14 @@ The catalogue's reference table number is already allocated in the main configur
 
 Building and exporting with a supplied main-configuration context emitted the added member as an external TypeId. The TypeId was matched against the generated identity of the catalogue member in the base metadata. Substituting the ordinary symbolic reference in the staged source passed round-trip validation. The schema gate then refused the owned type before staging. The implementation must preserve this identity across both input representations.
 
+## Registration in a retained exchange plan
+
+The complete ERP candidate changes the version, two owned type descriptors and one exchange plan's content. The added catalogue already has a base change-registration table. Its keys include the data separator, the node's type and reference, the message number and the catalogue reference. Existing members of the same exchange plan have byte-identical logical table entries in both schemas, matching indexes on the suffixed tables and an empty unsuffixed table. The suffixed tables retain the active queues. Their service rows use data type 1 and carry the target extension identity, a shared correlation identity and the logical queue name.
+
+The portable planner regression uses a synthetic queue with the same field and key layout. It demonstrated a refusal before the change and verifies the generated relocation, key order, copy validation and preservation of the original physical table. The service codec round-trips a synthetic record with this framing and carries the same identities when selecting another table.
+
+The membership-only dry run passed against the active MSSQL schema. The staging-row count and absence of the destination table were unchanged. On a disposable SQL Server database, the generated DDL preserved the exact rows across both separator values, including a `NULL` message number. A late failure restored the source rows and removed the destination on rollback. A second relocation refused to run and preserved the published rows. These checks exercise the physical migration. Activating the new membership in a disposable 1C infobase and checking registration through the application remain open.
+
 ## New adopted descriptors
 
 The active extension consulted on two WMS test databases has the same narrow common-module footprint. The target adds borrowed metadata with empty child lists, borrowed metadata with children or forms, and new owned objects. A full staging test stops at the first new adopted catalogue with an empty child list. This symptom covers only the first refusal. Capability coverage must account for the remaining changes before any whole-package claim.

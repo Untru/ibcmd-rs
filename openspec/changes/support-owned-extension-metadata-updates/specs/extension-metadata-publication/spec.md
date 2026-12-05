@@ -10,6 +10,16 @@ The updater SHALL preserve the identity of an extension-owned defined type while
 - **WHEN** the reference and object of the same base catalogue are added to those types
 - **THEN** existing values remain accessible, the register accepts the new reference and the subscription observes the new catalogue object after activation
 
+### Requirement: Preserve catalogue registration when an exchange plan adds a member
+
+The updater SHALL migrate an existing base catalogue queue and publish its new routing atomically when the catalogue becomes a member of a retained extension-owned exchange plan with a verified queue layout.
+
+#### Scenario: A catalogue with queued records is added to the plan
+
+- **GIVEN** a populated catalogue queue with measured fields and keys and a proven registration mapping for the selected extension
+- **WHEN** the membership update is activated
+- **THEN** the routed table contains the original rows and accepts registrations through the updated plan
+
 ### Requirement: Publish additions that adopt base descriptors
 
 The updater SHALL resolve a new adopted descriptor to the active main configuration and include any measured storage or service changes in the same publication transaction.

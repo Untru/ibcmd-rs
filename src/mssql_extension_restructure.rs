@@ -13,9 +13,12 @@ use ibcmd_core::storage::StorageImage;
 use ibcmd_restructure::extension::{
     NameRequest, NameStep, SchemaPlan, TableChange, allocate_extension_names,
 };
-use ibcmd_restructure::extension_routing::{IdentityMap, ObjectDeltaContext};
+use ibcmd_restructure::extension_routing::{
+    CatalogRegistrationService, IdentityMap, ObjectDeltaContext,
+};
 use ibcmd_restructure::scheduled_jobs::{Job as ScheduledJob, Service as JobService};
 use ibcmd_schema::extension_schema::{
+    ExtensionCatalogRegistrationLayout as RegistrationLayout,
     ExtensionScheduledJobsLayout as JobsLayout, ExtensionServiceScopeLayout as ScopeLayout,
 };
 use sha2::{Digest, Sha256};
@@ -23,7 +26,7 @@ use uuid::Uuid;
 
 use crate::metadata_model::DescriptorContext;
 use crate::metadata_model::brace::{Brace, parse_row};
-use crate::metadata_model::xml::{Element, MetadataXml};
+use crate::metadata_model::xml::{Element, MetadataXml, parse_element_tree};
 use crate::mssql_config_apply::model::{hex_upper, quote_ident, quote_string};
 use crate::mssql_extension_stage::{
     ExtensionRegistrySnapshot, ExtensionStagePlan, extension_namespace_prefix,
@@ -409,15 +412,127 @@ struct DefinedTypeChange {
     path: String,
 }
 
+struct RegistrationChange {
+    plan: String,
+    added: String,
+    existing_catalogues: Vec<String>,
+    path: String,
+}
+
+fn registration_content(content: &Element) -> Result<BTreeMap<String, String>> {
+    anyhow::ensure!(
+        content.name == "ExchangePlanContent" && content.text.trim().is_empty(),
+        "invalid exchange plan content"
+    );
+    let mut members = BTreeMap::new();
+    for item in &content.children {
+        let [metadata, auto_record] = item.children.as_slice() else {
+            bail!("invalid exchange plan member");
+        };
+        anyhow::ensure!(
+            item.name == "Item"
+                && item.attrs.is_empty()
+                && item.text.trim().is_empty()
+                && metadata.name == "Metadata"
+                && metadata.children.is_empty()
+                && metadata.attrs.is_empty()
+                && auto_record.name == "AutoRecord"
+                && auto_record.children.is_empty()
+                && auto_record.attrs.is_empty()
+                && matches!(auto_record.text.trim(), "Allow" | "Deny"),
+            "unsupported properties of an exchange plan member"
+        );
+        anyhow::ensure!(
+            members
+                .insert(
+                    metadata.text.trim().to_owned(),
+                    auto_record.text.trim().to_owned()
+                )
+                .is_none(),
+            "duplicate exchange plan member {}",
+            metadata.text.trim()
+        );
+    }
+    Ok(members)
+}
+
+fn catalogue_registration_change(
+    base: &Path,
+    next: &Path,
+    plan_name: &str,
+    before: &[u8],
+    after: &[u8],
+    path: &str,
+) -> Result<RegistrationChange> {
+    let descriptor = Path::new("ExchangePlans").join(format!("{plan_name}.xml"));
+    let left_plan = MetadataXml::parse(&std::fs::read(base.join(&descriptor))?)?;
+    let next_plan = MetadataXml::parse(&std::fs::read(next.join(&descriptor))?)?;
+    let plan = next_plan.object()?;
+    let properties = plan
+        .child("Properties")
+        .context("missing exchange plan properties")?;
+    anyhow::ensure!(
+        equal(left_plan.object()?, plan)
+            && plan.name == "ExchangePlan"
+            && !matches!(properties.child_text("ObjectBelonging"), Some("Adopted"))
+            && properties.child_text("DistributedInfoBase") == Some("false"),
+        "expected a retained, non-distributed exchange plan owned by the extension"
+    );
+    let before = parse_element_tree(before)?;
+    let after = parse_element_tree(after)?;
+    anyhow::ensure!(
+        equal(&without(&before, &["Item"]), &without(&after, &["Item"])),
+        "exchange plan content header changed"
+    );
+    let existing = registration_content(&before)?;
+    let extra = registration_content(&after)?;
+    anyhow::ensure!(
+        existing
+            .iter()
+            .all(|(name, record)| extra.get(name) == Some(record)),
+        "exchange plan content removes an existing member or changes its registration"
+    );
+    let additions = extra
+        .iter()
+        .filter(|(name, _)| !existing.contains_key(*name))
+        .collect::<Vec<_>>();
+    let [(added, flag)] = additions.as_slice() else {
+        bail!("expected a single new catalogue membership");
+    };
+    let name = added
+        .strip_prefix("Catalog.")
+        .context("new member is not a catalogue")?;
+    anyhow::ensure!(
+        flag.as_str() == "Deny"
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|character| character == '_' || character.is_alphanumeric()),
+        "expected an explicit catalogue registration with AutoRecord=Deny"
+    );
+    Ok(RegistrationChange {
+        plan: id(plan)?,
+        added: added.to_string(),
+        existing_catalogues: existing
+            .into_keys()
+            .filter(|key| key.starts_with("Catalog."))
+            .collect(),
+        path: path.to_owned(),
+    })
+}
+
 #[derive(Default)]
 struct Transition {
     objects: Vec<String>,
     defined_type: Option<DefinedTypeChange>,
+    catalogue_registration: Option<RegistrationChange>,
 }
 
 impl Transition {
     fn is_empty(&self) -> bool {
-        self.objects.is_empty() && self.defined_type.is_none()
+        self.objects.is_empty()
+            && self.defined_type.is_none()
+            && self.catalogue_registration.is_none()
     }
 }
 
@@ -478,6 +593,23 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
         let family = parts.first().copied().unwrap_or_default();
         if path.contains("/Ext/Predefined") {
             bail!("predefined-data edits require a separate data migration: {path}");
+        }
+        if let ["ExchangePlans", plan, "Ext", "Content.xml"] = parts.as_slice() {
+            anyhow::ensure!(
+                changed.catalogue_registration.is_none(),
+                "multiple exchange plans changed their catalogue registrations"
+            );
+            changed.catalogue_registration = Some(catalogue_registration_change(
+                base,
+                next,
+                plan,
+                left.as_deref().context("exchange plan content appeared")?,
+                right
+                    .as_deref()
+                    .context("exchange plan content was removed")?,
+                path,
+            )?);
+            continue;
         }
         if family == "DefinedTypes" && parts.len() == 2 && path.ends_with(".xml") {
             let members = added_defined_type_members(left.as_deref(), right.as_deref())
@@ -844,6 +976,46 @@ struct MainTypeContext {
     other_extensions: Vec<ExtensionRegistrySnapshot>,
 }
 
+struct RegistrationContext {
+    catalogue: Uuid,
+    peers: BTreeSet<Uuid>,
+    metadata_fingerprint: Vec<u8>,
+}
+
+fn read_registration_context(
+    change: &RegistrationChange,
+    sql: &SqlExec,
+    database: &str,
+    version: crate::cli::InfobaseConfigSourceVersion,
+) -> Result<RegistrationContext> {
+    let metadata_fingerprint = main_metadata_fingerprint(sql, database)?;
+    let index = crate::mssql_dump::extension::base_index_provider(sql, database, version)()
+        .context("cannot read base catalogue identities for exchange registration")?;
+    let resolve = |name: &str| -> Result<Option<Uuid>> {
+        let mut matches = index.object_refs.iter().filter(|(_, value)| *value == name);
+        let first = matches.next();
+        anyhow::ensure!(matches.next().is_none(), "ambiguous base catalogue {name}");
+        first
+            .map(|(id, _)| Uuid::parse_str(id).context("invalid base catalogue identity"))
+            .transpose()
+    };
+    let catalogue = resolve(&change.added)?.context("new member is not a base catalogue")?;
+    let peers = change
+        .existing_catalogues
+        .iter()
+        .filter_map(|name| resolve(name).transpose())
+        .collect::<Result<_>>()?;
+    anyhow::ensure!(
+        main_metadata_fingerprint(sql, database)? == metadata_fingerprint,
+        "main metadata changed while resolving exchange registration"
+    );
+    Ok(RegistrationContext {
+        catalogue,
+        peers,
+        metadata_fingerprint,
+    })
+}
+
 fn reject_unmodeled_type_uses<'a>(
     label: &str,
     entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
@@ -1028,20 +1200,19 @@ fn replace_param(sql: &mut String, p: &Param, after: &[u8]) {
     writeln!(sql,"UPDATE dbo.Params SET BinaryData=0x{},DataSize={},Creation=DATEADD(year,2000,SYSUTCDATETIME()),Modified=DATEADD(year,2000,SYSUTCDATETIME()) WHERE FileName=N'{}' AND PartNo=0 AND DataSize={} AND HASHBYTES('SHA2_256',BinaryData)=0x{}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension names publication lost race',1;",hex_upper(after),after.len(),quote_string(&p.name),p.size,digest(&p.data)).unwrap();
 }
 
-struct TypeRouting<'a> {
+struct TypeRouting {
     tables: Vec<String>,
-    main_schema: &'a [u8],
     publication: String,
 }
 
-fn type_routing<'a>(
+fn type_routing(
     change: &DefinedTypeChange,
     main: &MainTypeContext,
     objects: &[Object],
     names: &DbNames,
-    s: &'a ExtensionRestructureState,
+    s: &ExtensionRestructureState,
     scope: &ServiceScope,
-) -> Result<TypeRouting<'a>> {
+) -> Result<TypeRouting> {
     let qualified = format!("cfg:CatalogRef.{}", change.catalog);
     anyhow::ensure!(
         !main.defined_type.members.contains(&qualified),
@@ -1142,6 +1313,7 @@ fn type_routing<'a>(
         &mut publication,
         scope,
         identity_id,
+        0,
         Some(identity),
         &mapping.to_bytes(),
     );
@@ -1151,19 +1323,110 @@ fn type_routing<'a>(
             !s.services.iter().any(|(key, ..)| key.as_slice() == id),
             "defined-type service identity is already routed by an installed extension"
         );
-        publish_service(&mut publication, scope, id, None, &data);
+        publish_service(&mut publication, scope, id, 0, None, &data);
     }
     Ok(TypeRouting {
         tables: tables.into_values().collect(),
-        main_schema,
         publication,
     })
+}
+
+struct RegistrationRouting {
+    id: [u8; 16],
+    table: String,
+    payload: Vec<u8>,
+}
+
+fn catalogue_registration_routing(
+    change: &RegistrationChange,
+    main: &RegistrationContext,
+    s: &ExtensionRestructureState,
+    registry_id: Uuid,
+    target_names: &DbNames,
+    before_schema: &DbSchema,
+) -> Result<RegistrationRouting> {
+    anyhow::ensure!(
+        target_names.number_of(&change.plan, "Node").is_some(),
+        "the retained exchange plan has no extension node storage mapping"
+    );
+    let base_names = DbNames::parse_row(&param(s, "DBNames")?.data)?;
+    let main_schema = DbSchema::parse(
+        &s.schemas
+            .iter()
+            .find(|schema| schema.id == 0)
+            .context("main schema is absent")?
+            .current,
+    )?;
+    let catalogue = main.catalogue.to_string();
+    let base_owner_number = base_names
+        .number_of(&catalogue, "Reference")
+        .context("exchange member lacks base catalogue storage")?;
+    let number = base_names
+        .number_of(&catalogue, RegistrationLayout::TABLE_KIND)
+        .context("the catalogue has no existing base change-registration table")?;
+    let table = format!("{}{number}", RegistrationLayout::TABLE_KIND);
+    let expected_owner = format!("Reference{base_owner_number}");
+    let queue_fields = main_schema.named(&table)?.fields()?;
+    anyhow::ensure!(
+        queue_fields.iter().any(|field| field.name == "ID"
+            && field.types.len() == 1
+            && field.types[0].reference == expected_owner),
+        "change-registration table does not refer to the selected base catalogue"
+    );
+    let id = main.catalogue.to_bytes_le();
+    anyhow::ensure!(
+        !s.services.iter().any(|(key, ..)| key.as_slice() == id),
+        "catalogue already has extension service rows in the selected scope"
+    );
+    let mut proof = None;
+    for (key, body, data_int, data_type) in &s.services {
+        if *data_int != RegistrationLayout::SERVICE_DATA_INT
+            || *data_type != RegistrationLayout::SERVICE_DATA_TYPE
+        {
+            continue;
+        }
+        let peer = Uuid::from_bytes_le(key.as_slice().try_into().context("invalid service key")?);
+        if !main.peers.contains(&peer) {
+            continue;
+        }
+        let donor = CatalogRegistrationService::parse(body)
+            .context("cannot read an existing catalogue registration in this exchange plan")?;
+        if donor.registry_id() != registry_id {
+            continue;
+        }
+        let peer_number = base_names
+            .number_of(&peer.to_string(), RegistrationLayout::TABLE_KIND)
+            .context("existing catalogue registration lacks its base storage mapping")?;
+        let peer_table = format!("{}{peer_number}", RegistrationLayout::TABLE_KIND);
+        let peer_base = main_schema
+            .position(&peer_table)
+            .context("peer queue is missing from main schema")?;
+        let peer_ext = before_schema
+            .position(&peer_table)
+            .context("peer queue is missing from extension schema")?;
+        anyhow::ensure!(
+            donor.table_number() == peer_number
+                && main_schema.tables()[peer_base] == before_schema.tables()[peer_ext],
+            "existing catalogue registration disagrees with its extension schema"
+        );
+        let candidate = donor.for_table(number)?;
+        anyhow::ensure!(
+            proof.is_none_or(|previous| previous == candidate),
+            "catalogue registration has ambiguous correlation identities"
+        );
+        proof = Some(candidate);
+    }
+    let payload = proof
+        .context("no matching catalogue registration in the current exchange plan")?
+        .to_bytes();
+    Ok(RegistrationRouting { id, table, payload })
 }
 
 fn publish_service(
     sql: &mut String,
     scope: &ServiceScope,
     id: [u8; 16],
+    data_type: i64,
     before: Option<&[u8]>,
     data: &[u8],
 ) {
@@ -1171,15 +1434,15 @@ fn publish_service(
     let payload = hex_upper(data);
     let predicate = scope.predicate("_ExtensionsRestruct");
     if let Some(before) = before {
-        writeln!(sql,"UPDATE dbo._ExtensionsRestruct SET _RestructData=0x{payload} WHERE _ExtDataID=0x{key} AND _RestructDataInt=0 AND _RestructDataType=0 AND DATALENGTH(_RestructData)={} AND HASHBYTES('SHA2_256',_RestructData)=0x{} AND {predicate}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension service row changed before publication',1;",before.len(),digest(before)).unwrap();
+        writeln!(sql,"UPDATE dbo._ExtensionsRestruct SET _RestructData=0x{payload} WHERE _ExtDataID=0x{key} AND _RestructDataInt=0 AND _RestructDataType={data_type} AND DATALENGTH(_RestructData)={} AND HASHBYTES('SHA2_256',_RestructData)=0x{} AND {predicate}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension service row changed before publication',1;",before.len(),digest(before)).unwrap();
     } else {
-        writeln!(sql,"IF EXISTS(SELECT 1 FROM dbo._ExtensionsRestruct WITH(UPDLOCK,HOLDLOCK) WHERE _ExtDataID=0x{key} AND {predicate}) THROW 57505,N'Extension service row appeared after planning',1; INSERT dbo._ExtensionsRestruct(_ExtDataID,_RestructData,_RestructDataInt,_RestructDataType{}) SELECT 0x{key},0x{payload},0,0{} FROM dbo._ExtensionsInfo ctx WITH(UPDLOCK,HOLDLOCK) WHERE {}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension service row context copy lost race',1;",scope.insert_columns(),scope.insert_values(),scope.registry_predicate()).unwrap();
+        writeln!(sql,"IF EXISTS(SELECT 1 FROM dbo._ExtensionsRestruct WITH(UPDLOCK,HOLDLOCK) WHERE _ExtDataID=0x{key} AND {predicate}) THROW 57505,N'Extension service row appeared after planning',1; INSERT dbo._ExtensionsRestruct(_ExtDataID,_RestructData,_RestructDataInt,_RestructDataType{}) SELECT 0x{key},0x{payload},0,{data_type}{} FROM dbo._ExtensionsInfo ctx WITH(UPDLOCK,HOLDLOCK) WHERE {}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension service row context copy lost race',1;",scope.insert_columns(),scope.insert_values(),scope.registry_predicate()).unwrap();
     }
     assert_hash(
         sql,
         "_ExtensionsRestruct",
         &format!(
-            "_ExtDataID=0x{key} AND _RestructDataInt=0 AND _RestructDataType=0 AND {predicate}"
+            "_ExtDataID=0x{key} AND _RestructDataInt=0 AND _RestructDataType={data_type} AND {predicate}"
         ),
         "_RestructData",
         data,
@@ -1561,6 +1824,17 @@ pub(crate) fn prepare(
             } else {
                 None
             };
+            let registration = transition
+                .catalogue_registration
+                .as_ref()
+                .map(|change| {
+                    anyhow::ensure!(
+                        profile == MssqlNativePlatformProfile::Platform8_3_27_2214,
+                        "catalogue registration relocation is measured only on platform 8.3.27.2214"
+                    );
+                    read_registration_context(change, sql, database, version)
+                })
+                .transpose()?;
             let plan = plan_with_main_context(
                 &base,
                 &next,
@@ -1569,6 +1843,7 @@ pub(crate) fn prepare(
                 extension_id,
                 &s,
                 main.as_ref(),
+                registration.as_ref(),
             )?;
             if let Some(admission) = plan.as_ref().and_then(|plan| plan.admission_sql.as_ref()) {
                 sql.client()
@@ -1597,7 +1872,7 @@ pub fn plan_from_source_trees(
     extension_id: [u8; 16],
     s: &ExtensionRestructureState,
 ) -> Result<Option<ExtensionRestructurePlan>> {
-    plan_with_main_context(base, next, active, proposed, extension_id, s, None)
+    plan_with_main_context(base, next, active, proposed, extension_id, s, None, None)
 }
 
 fn plan_with_main_context(
@@ -1608,6 +1883,7 @@ fn plan_with_main_context(
     extension_id: [u8; 16],
     s: &ExtensionRestructureState,
     main: Option<&MainTypeContext>,
+    registration_context: Option<&RegistrationContext>,
 ) -> Result<Option<ExtensionRestructurePlan>> {
     crate::mssql_extension_tree_load::require_structural_root_correspondence(base, next)?;
     let old = objects(base, active)?;
@@ -1708,7 +1984,10 @@ fn plan_with_main_context(
     }
     let has_own_schema_changes =
         !(changes.is_empty() && deferred.is_empty() && enums.is_empty() && job_changes.is_empty());
-    if !has_own_schema_changes && transition.defined_type.is_none() {
+    if !has_own_schema_changes
+        && transition.defined_type.is_none()
+        && transition.catalogue_registration.is_none()
+    {
         return Ok(None);
     }
     // The platform moves this unchanged system definition before rebuilt own
@@ -1766,17 +2045,49 @@ fn plan_with_main_context(
     } else {
         None
     };
-    let plan = match &routing {
-        Some(routing) => {
-            let tables: Vec<_> = routing.tables.iter().map(String::as_str).collect();
-            SchemaPlan::build_with_base_relocations(
-                &schema.current,
-                &changes,
-                &routing.main_schema,
-                &tables,
-            )?
-        }
-        None => SchemaPlan::build(&schema.current, &changes)?,
+    let registration = if let Some(change) = &transition.catalogue_registration {
+        let context =
+            registration_context.context("catalogue registration requires active base metadata")?;
+        let registry_id = Uuid::parse_str(&extension_namespace_prefix(extension_id))?;
+        let registration = catalogue_registration_routing(
+            change,
+            context,
+            s,
+            registry_id,
+            &names,
+            &before_schema,
+        )?;
+        labels.push(change.path.clone());
+        writeln!(phase, "DECLARE @RegistrationMainFingerprint varbinary(32)=({}); IF @RegistrationMainFingerprint IS NULL OR @RegistrationMainFingerprint<>0x{} THROW 57500,N'Main metadata changed before exchange registration publication',1;",
+            main_metadata_fingerprint_sql(true), hex_upper(&context.metadata_fingerprint)).unwrap();
+        Some(registration)
+    } else {
+        None
+    };
+    let tables_to_relocate: Vec<_> = routing
+        .iter()
+        .flat_map(|group| group.tables.iter().map(String::as_str))
+        .chain(
+            registration
+                .iter()
+                .map(|registration| registration.table.as_str()),
+        )
+        .collect();
+    let plan = if tables_to_relocate.is_empty() {
+        SchemaPlan::build(&schema.current, &changes)?
+    } else {
+        let main_schema = &s
+            .schemas
+            .iter()
+            .find(|schema| schema.id == 0)
+            .context("main schema is absent")?
+            .current;
+        SchemaPlan::build_with_base_relocations(
+            &schema.current,
+            &changes,
+            main_schema,
+            &tables_to_relocate,
+        )?
     };
     for (_, n) in &enums {
         let logical = format!(
@@ -1795,6 +2106,16 @@ fn plan_with_main_context(
     phase.push_str(&plan.ddl()?);
     if let Some(routing) = &routing {
         phase.push_str(&routing.publication);
+    }
+    if let Some(registration) = &registration {
+        publish_service(
+            &mut phase,
+            &scope,
+            registration.id,
+            RegistrationLayout::SERVICE_DATA_TYPE,
+            None,
+            &registration.payload,
+        );
     }
     let mut tables = plan
         .tables
@@ -1947,12 +2268,12 @@ fn plan_with_main_context(
         "",
     );
     tables.push("SchemaStorage".to_owned());
-    if after_scheduled_jobs.is_some() || routing.is_some() {
+    if after_scheduled_jobs.is_some() || routing.is_some() || registration.is_some() {
         tables.push("_ExtensionsRestruct".to_owned());
     }
     Ok(Some(ExtensionRestructurePlan {
         sql: phase,
-        admission_sql: routing.as_ref().map(|_| plan.preflight_sql()),
+        admission_sql: (!tables_to_relocate.is_empty()).then(|| plan.preflight_sql()),
         objects: labels,
         tables,
         after_schema: plan.after,
@@ -1967,6 +2288,44 @@ mod tests {
     use super::*;
     const WIDENED_ADOPTED_TYPE: &[u8] =
         include_bytes!("../tests/fixtures/external/adopted/widened/DefinedTypes/Владелец.xml");
+
+    #[test]
+    fn retained_exchange_plan_admits_only_first_explicit_catalogue_membership() {
+        let base = Scratch::new().unwrap();
+        let next = Scratch::new().unwrap();
+        let path = "ExchangePlans/Exchange/Ext/Content.xml";
+        let descriptor = br#"<MetaDataObject version="2.20"><ExchangePlan uuid="db4a58ee-8db8-4524-9818-d949053b0256"><Properties><Name>Exchange</Name><DistributedInfoBase>false</DistributedInfoBase></Properties></ExchangePlan></MetaDataObject>"#;
+        let content = |items: &str| {
+            format!("<ExchangePlanContent version=\"2.20\">{items}</ExchangePlanContent>")
+        };
+        let item = |name, mode| {
+            format!(
+                "<Item><Metadata>Catalog.{name}</Metadata><AutoRecord>{mode}</AutoRecord></Item>"
+            )
+        };
+        let existing = item("Merchant", "Deny");
+        let added = item("Purpose", "Deny");
+        for scratch in [&base.0, &next.0] {
+            std::fs::create_dir_all(scratch.join(path).parent().unwrap()).unwrap();
+            std::fs::write(scratch.join("ExchangePlans/Exchange.xml"), descriptor).unwrap();
+        }
+        std::fs::write(base.0.join(path), content(&existing)).unwrap();
+        std::fs::write(next.0.join(path), content(&format!("{existing}{added}"))).unwrap();
+        let transition = classify(&base.0, &next.0, &[], &[]).unwrap();
+        let registration = transition.catalogue_registration.unwrap();
+        assert_eq!(registration.added, "Catalog.Purpose");
+        assert_eq!(registration.existing_catalogues, ["Catalog.Merchant"]);
+        assert_eq!(registration.path, path);
+
+        for proposal in [
+            content(&added),
+            content(&format!("{existing}{existing}{added}")),
+            content(&format!("{existing}{}", item("Purpose", "Allow"))),
+        ] {
+            std::fs::write(next.0.join(path), proposal).unwrap();
+            assert!(classify(&base.0, &next.0, &[], &[]).is_err());
+        }
+    }
 
     #[test]
     fn identifies_catalog_reference_in_native_adopted_defined_type() {
