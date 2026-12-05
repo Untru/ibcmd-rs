@@ -3,6 +3,7 @@ import copy
 import importlib.util
 import os
 import pathlib
+import re
 import sys
 import unittest
 from types import SimpleNamespace
@@ -16,6 +17,28 @@ FIXTURES = pathlib.Path(os.environ.get('IBCMD_TASK7_TEST_FIXTURES', str(RUN.REPO
 
 
 class FixtureTests(unittest.TestCase):
+    def test_only_archived_cross_family_configuration_order_is_admitted(self):
+        for profile in RUN.PROFILES:
+            with self.subTest(profile=profile):
+                witness=RUN.fixture_witness(FIXTURES,profile)
+                group_order=witness['archive']['order']
+                self.assertEqual(group_order,('Language','Constant','Catalog','Enum','InformationRegister'))
+                source=witness['base']['files']; canonical=dict(source)
+                config=source['Configuration.xml']
+                match=re.search(rb'(<ChildObjects>\r?\n)(.*?)(\t\t</ChildObjects>)',config,re.S)
+                lines=match[2].splitlines(keepends=True)
+                by_kind=lambda line: re.search(rb'<([A-Za-z]+)>',line)[1].decode()
+                sorted_lines=sorted(lines,key=lambda line:group_order.index(by_kind(line)))
+                canonical['Configuration.xml']=config[:match.start(2)]+b''.join(sorted_lines)+config[match.end(2):]
+                self.assertTrue(RUN.compare_source(source,canonical,group_order)['configuration_child_grouping'])
+                catalogs=[i for i,line in enumerate(sorted_lines) if by_kind(line)=='Catalog']
+                changed=list(sorted_lines); changed[catalogs[0]],changed[catalogs[1]]=changed[catalogs[1]],changed[catalogs[0]]
+                for invalid in (changed,sorted_lines[1:], [line.replace(b'<Constant>',b'<Catalog>').replace(b'</Constant>',b'</Catalog>') for line in sorted_lines]):
+                    bad=dict(canonical); bad['Configuration.xml']=config[:match.start(2)]+b''.join(invalid)+config[match.end(2):]
+                    with self.assertRaises(RuntimeError): RUN.compare_source(source,bad,group_order)
+                bad=dict(canonical); bad['Configuration.xml']=canonical['Configuration.xml'].replace(b'<Vendor/>',b'<Vendor>Wrong</Vendor>')
+                with self.assertRaises(RuntimeError): RUN.compare_source(source,bad,group_order)
+
     def test_unvalidated_output_never_becomes_a_deletion_identity(self):
         case=SimpleNamespace(run=pathlib.Path('owned-case'),case_identity=('case',1,2),
                             witness={'base':{'files':{}}},receipt={},export=mock.Mock(),
