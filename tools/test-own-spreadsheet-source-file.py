@@ -12,6 +12,38 @@ SPEC.loader.exec_module(CYCLE)
 
 
 class Proof(unittest.TestCase):
+    def test_raw_selected_body_requires_exact_documented_owner_pair(self):
+        owner, body = CYCLE.IDENTITY, CYCLE.IDENTITY + '.0'
+        payloads = {owner: b'descriptor', body: b'body', 'versions': b'versions'}
+
+        def manifest(names):
+            return {'subprocess_journal': [], 'tables': [{'table': 'Config', 'rows': [
+                {'file_name': name, 'part_no': 0, 'data_size': len(payloads[name]),
+                 'binary_bytes': len(payloads[name]), 'binary_path': f'Config/{name}__part0.bin'}
+                for name in names]}]}
+
+        def read(relative):
+            return {f'Config/{name}__part0.bin': content for name, content in payloads.items()}[relative]
+
+        self.assertEqual(CYCLE.verify_raw_manifest(manifest([owner, body]), body, read),
+                         {owner: payloads[owner], body: payloads[body]})
+        self.assertEqual(CYCLE.verify_raw_manifest(manifest(['versions']), 'versions', read),
+                         {'versions': payloads['versions']})
+        for names in ([body], [owner], [owner, body, 'versions'], [owner, owner, body]):
+            with self.subTest(names=names), self.assertRaises(RuntimeError):
+                CYCLE.verify_raw_manifest(manifest(names), body, read)
+        for field, value in [('binary_path', '../other.bin'), ('part_no', 1), ('data_size', 0), ('binary_bytes', 1)]:
+            invalid = manifest([owner, body])
+            invalid['tables'][0]['rows'][1][field] = value
+            with self.subTest(field=field), self.assertRaises(RuntimeError):
+                CYCLE.verify_raw_manifest(invalid, body, read)
+        invalid = manifest([owner, body])
+        invalid['subprocess_journal'] = [{'unexpected': 'process'}]
+        with self.assertRaises(RuntimeError):
+            CYCLE.verify_raw_manifest(invalid, body, read)
+        with self.assertRaises(RuntimeError):
+            CYCLE.verify_raw_manifest(manifest([owner, body]), body, lambda _: b'')
+
     def test_profile_specific_palette_namespace(self):
         old = CYCLE.document(False, rows=3, cell_size=24)
         modern = CYCLE.document(False, rows=3, cell_size=24, palette=True)
