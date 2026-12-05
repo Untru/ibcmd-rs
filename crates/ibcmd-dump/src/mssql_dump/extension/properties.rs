@@ -230,7 +230,10 @@ mod tests {
                 "Constant",
             ),
         ] {
-            assert_eq!(meaning(kind, id), Some(Meaning::Property(property)));
+            assert_eq!(
+                meaning(kind, id),
+                Some(Meaning::PropertyWithState(property))
+            );
             assert_eq!(guid_for(kind, property), Some(id));
             assert_eq!(meaning(other, id), None);
             assert_eq!(guid_for(other, property), None);

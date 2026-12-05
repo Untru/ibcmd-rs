@@ -55592,7 +55592,7 @@ fn adopted_form_validation_does_not_leave_a_module() {
         "{{1,{{4,{{14,{{3,{{1,0,{form_uuid}}},\"AdoptedBroken\",{{1,\"en\",\"Adopted broken\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,{{2,{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},{{\"#\",1708fdaa-cbce-4289-b373-07a5a74bee91,2}}}},0}},{{0}},{{0}},0}},0}}"
     ).as_bytes());
     let body = deflate_for_test(format!(
-        "{{4,{{1,{event_id},\"Handler\",1,0,{event_id},3,1}},\"Procedure StillParsed()\r\nEndProcedure\r\n\",{{0}}}}"
+        "{{4,{{1,{event_id},\"Handler\",1,0,{event_id},99,1}},\"Procedure StillParsed()\r\nEndProcedure\r\n\",{{0}}}}"
     ).as_bytes());
     let _extension = extension::activate(extension::ExtensionContext::new([
         extension::AdoptedHeader {

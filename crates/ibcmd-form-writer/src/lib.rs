@@ -672,8 +672,7 @@ pub struct FormXmlChildItem {
     choice_list_present: bool,
     /// `<ChoiceList>`, `None` when the item does not carry the element.
     choice_list: Option<Vec<FormXmlChoiceListItem>>,
-    row_filter_present: bool,
-    top_level_parent_present: bool,
+    top_level_parent_nil: Option<bool>,
     /// The `DisplayImportance` XML attribute a table addition may carry.
     display_importance: Option<String>,
     /// Every other scalar property, by element name, as the XML spells it.
@@ -3493,6 +3492,14 @@ fn native_table_property_bag(
         || ["AutoRefresh", "UpdateOnDataChange"]
             .iter()
             .any(|name| item.scalars.contains_key(*name));
+    if item.row_filter_nil == Some(false) {
+        anyhow::bail!("unsupported RowFilter on table {}", item.name);
+    }
+    if item.top_level_parent_nil == Some(false)
+        || (item.top_level_parent_nil.is_some() && !dynamic_list)
+    {
+        anyhow::bail!("unsupported TopLevelParent on table {}", item.name);
+    }
     let choice_folders_entry = |value: &str| -> Result<String> {
         ibcmd_form_schema::table_choice_folders_and_items_bag_value(value)
             .ok_or_else(|| anyhow!("a table ChoiceFoldersAndItems value {value} is not measured"))
@@ -3530,12 +3537,12 @@ fn native_table_property_bag(
             choice_folders_entry(scalar("ChoiceFoldersAndItems").unwrap_or("Items"))?,
         ));
         bag.push(("9", flag("RestoreCurrentRow", false)));
-        if item.top_level_parent_present {
+        if item.top_level_parent_nil == Some(true) {
             bag.push(("10", "{\"U\"}".to_string()));
         }
         bag.push(("11", flag("ShowRoot", true)));
         bag.push(("12", flag("AllowRootChoice", false)));
-        if item.row_filter_present {
+        if item.row_filter_nil == Some(true) {
             bag.push(("13", "{\"U\"}".to_owned()));
         }
         let update = match scalar("UpdateOnDataChange") {
@@ -3597,7 +3604,7 @@ fn native_table_property_bag(
         if scalar("AllowRootChoice").is_some() {
             bag.push(("12", flag("AllowRootChoice", false)));
         }
-        if item.row_filter_present {
+        if item.row_filter_nil == Some(true) {
             bag.push(("13", "{\"U\"}".to_string()));
         }
         bag.push(("19", "{\"S\",\"\"}".to_string()));
@@ -8019,8 +8026,8 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                             item.choice_list_present = true;
                             item.choice_list = Some(Vec::new());
                         }
-                        "RowFilter" => item.row_filter_present = true,
-                        "TopLevelParent" => item.top_level_parent_present = true,
+                        "RowFilter" => item.row_filter_nil = Some(false),
+                        "TopLevelParent" => item.top_level_parent_nil = Some(false),
                         _ => item.collapsed_representation_title_present = true,
                     }
                 }
@@ -8607,8 +8614,20 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                             item.choice_list_present = true;
                             item.choice_list = Some(Vec::new());
                         }
-                        "RowFilter" => item.row_filter_present = true,
-                        "TopLevelParent" => item.top_level_parent_present = true,
+                        "RowFilter" => {
+                            item.row_filter_nil = Some(
+                                item.row_filter_nil.is_none()
+                                    && event.attributes().count() == 1
+                                    && xml_event_is_nil(&event)?,
+                            );
+                        }
+                        "TopLevelParent" => {
+                            item.top_level_parent_nil = Some(
+                                item.top_level_parent_nil.is_none()
+                                    && event.attributes().count() == 1
+                                    && xml_event_is_nil(&event)?,
+                            );
+                        }
                         _ => item.collapsed_representation_title_present = true,
                     }
                 }
@@ -8838,12 +8857,6 @@ pub fn parse_form_xml_body_properties(xml: &[u8]) -> Result<FormXmlBodyPropertie
                     } else if !matches!(local.as_str(), "Ref" | "LoadTransparent") {
                         picture.unwritable.push(local.clone());
                     }
-                } else if local == "RowFilter"
-                    && path_ends_with_for_child_row_filter(&path, &current_child_items)
-                    && xml_event_is_nil(&event)?
-                    && let Some(item) = current_child_items.last_mut()
-                {
-                    item.row_filter_nil = Some(true);
                 } else if ((is_form_child_item_xml_tag(&local)
                     && (path.last().map(String::as_str) == Some("ChildItems")
                         || current_child_items.last().is_some_and(|item| {
@@ -13262,8 +13275,7 @@ fn parse_form_child_item_xml(
         font: None,
         choice_list_present: false,
         choice_list: None,
-        row_filter_present: false,
-        top_level_parent_present: false,
+        top_level_parent_nil: None,
         display_importance: xml_attribute_value(event, "DisplayImportance")?,
         scalars: BTreeMap::new(),
         localized: BTreeMap::new(),
@@ -14859,13 +14871,6 @@ fn path_ends_with_for_child_table_search_on_input(
         return false;
     };
     item.tag == "Table" && path_ends_with(path, &[item.tag.as_str(), "SearchOnInput"])
-}
-
-fn path_ends_with_for_child_row_filter(path: &[String], items: &[FormXmlChildItem]) -> bool {
-    let Some(item) = items.last() else {
-        return false;
-    };
-    item.tag == "Table" && path.last().map(String::as_str) == Some(item.tag.as_str())
 }
 
 fn path_ends_with_for_child_row_picture_data_path(
@@ -22990,27 +22995,43 @@ fn patch_form_body_command_entry(
     {
         replacements.push((action_range.clone(), format_1c_string(action)));
     }
-    if command.primary_action_change_and_validate {
-        use ibcmd_form_schema::FormCommandSchema;
+    use ibcmd_form_native::CHANGE_AND_VALIDATE_ACTION_CODE;
+    use ibcmd_form_schema::FormCommandSchema;
 
-        let Some(call_type) = fields.get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT) else {
-            anyhow::bail!("missing primary action slot for command {}", command.name);
-        };
-        if Some(fields.len()) != FormCommandSchema::member_count_8_3_27(1)
-            || fields
+    let call_type = fields.get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT);
+    let stored_call_type = call_type.map(|range| text[range.clone()].trim());
+    if command.primary_action_change_and_validate
+        || (command.action.is_some() && stored_call_type == Some(CHANGE_AND_VALIDATE_ACTION_CODE))
+    {
+        let supported = Some(fields.len()) == FormCommandSchema::member_count_8_3_27(1)
+            && fields
                 .get(FormCommandSchema::ACTION_BINDING_COUNT_SLOT)
-                .is_none_or(|count| text[count.clone()].trim() != "1")
-            || command.action.as_deref().is_none_or(str::is_empty)
-        {
+                .is_some_and(|count| text[count.clone()].trim() == "1")
+            && fields
+                .get(8)
+                .is_some_and(|range| parse_1c_quoted_string(&text[range.clone()]).is_ok())
+            && command
+                .action
+                .as_deref()
+                .is_some_and(|action| !action.is_empty());
+        let Some(call_type) = call_type.filter(|_| {
+            supported
+                && matches!(
+                    stored_call_type,
+                    Some("0" | CHANGE_AND_VALIDATE_ACTION_CODE)
+                )
+        }) else {
             anyhow::bail!(
-                "unsupported ChangeAndValidate binding for command {}",
+                "unsupported primary action binding for command {}",
                 command.name
             );
-        }
-        replacements.push((
-            call_type.clone(),
-            ibcmd_form_native::CHANGE_AND_VALIDATE_ACTION_CODE.to_string(),
-        ));
+        };
+        let updated = if command.primary_action_change_and_validate {
+            CHANGE_AND_VALIDATE_ACTION_CODE
+        } else {
+            "0"
+        };
+        replacements.push((call_type.clone(), updated.to_owned()));
     }
     if let Some(current_row_use) = command.current_row_use
         && let Some(current_row_use_range) = fields.get(9)
@@ -24307,6 +24328,31 @@ pub fn form_body_base_free_blockers_with_resolver(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn patches_retained_primary_action_when_leaving_change_and_validate() -> anyhow::Result<()> {
+        let command = |action: &str| -> anyhow::Result<super::FormXmlCommand> {
+            let xml = format!(
+                r#"<Form><Commands><Command name="Run" id="1">{action}</Command></Commands></Form>"#
+            );
+            Ok(super::parse_form_xml_body_properties(xml.as_bytes())?
+                .commands
+                .remove(0))
+        };
+        let initial = command(r#"<Action callType="ChangeAndValidate">Old</Action>"#)?;
+        let updated = command(r#"<Action>New</Action>"#)?;
+        let uuid = "41234209-f1b3-476c-a690-06a805ec3e25";
+        let mut entry = super::format_form_body_new_command(&initial, uuid, None)?;
+
+        assert!(super::patch_form_body_command_entry(
+            &mut entry, &updated, None
+        )?);
+        assert_eq!(
+            entry,
+            super::format_form_body_new_command(&updated, uuid, None)?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn reads_primary_change_and_validate_action_on_adopted_form() -> anyhow::Result<()> {
         let xml = r#"<Form><Commands><Command name="Run" id="1"><Action callType="ChangeAndValidate">RunHandler</Action></Command></Commands><BaseForm/></Form>"#;
         let (own_xml, _) = super::adopted_form::without_adoption(xml)?;
@@ -25070,6 +25116,37 @@ mod tests {
         ]);
 
         assert!(form_item_asset_test_owners(&text).is_empty());
+    }
+
+    #[test]
+    fn table_undefined_properties_accept_only_a_single_nil_child() -> anyhow::Result<()> {
+        for (name, key) in [("TopLevelParent", "10"), ("RowFilter", "13")] {
+            for (body, valid) in [
+                (format!(r#"<{name} xsi:nil="true"/>"#), true),
+                (format!("<{name}/>"), false),
+                (format!("<{name}>value</{name}>"), false),
+                (
+                    format!(r#"<{name} xsi:nil="true"/><{name} xsi:nil="true"/>"#),
+                    false,
+                ),
+            ] {
+                let xml = format!(
+                    r#"{FORM_XML_HEAD}<ChildItems><Table name="List" id="1"><AutoRefresh>false</AutoRefresh>{body}</Table></ChildItems></Form>"#
+                );
+                let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+                let bag = super::native_table_property_bag(
+                    &properties.child_items[0],
+                    &Default::default(),
+                    None,
+                );
+                if valid {
+                    assert!(bag?.contains(&(key, r#"{"U"}"#.to_owned())));
+                } else {
+                    assert!(bag.is_err(), "{body}");
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
