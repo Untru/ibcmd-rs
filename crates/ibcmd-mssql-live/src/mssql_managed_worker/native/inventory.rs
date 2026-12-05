@@ -5,6 +5,10 @@ use uuid::Uuid;
 
 use crate::mssql_platform_profile::MssqlNativePlatformProfile;
 
+const RAC_AGENT_STANDARD_CALL: &str = "\"AgentStandardCall\"";
+const RAC_ADMINISTRATION: &str = "\"RAS\"";
+const RAC_JOB_SCHEDULER: &str = "\"JobScheduler\"";
+
 #[derive(Debug)]
 pub(super) struct UnclassifiedNilConnection;
 
@@ -42,9 +46,11 @@ pub(super) fn record_loaded(
         // scheduler after an ordinary thin client loads BSP. Require an
         // already-bound worker in every case.
         let application = field(row, "application");
-        let is_control = matches!(application, Some("\"AgentStandardCall\"" | "\"RAS\""))
-            || (profile == MssqlNativePlatformProfile::Platform8_3_27_2342
-                && application == Some("\"JobScheduler\""));
+        let is_control = matches!(
+            application,
+            Some(RAC_AGENT_STANDARD_CALL | RAC_ADMINISTRATION)
+        ) || (profile == MssqlNativePlatformProfile::Platform8_3_27_2342
+            && application == Some(RAC_JOB_SCHEDULER));
         let connection_number = field(row, "conn-id");
         let session_number = field(row, "session-number");
         if !is_control
