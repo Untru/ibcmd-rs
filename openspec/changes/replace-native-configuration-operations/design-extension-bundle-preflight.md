@@ -54,6 +54,26 @@ namespaced physical stage rows. A backend must call `verify_preimage` on a
 fresh, complete protected capture. No API commits a single member. An all-
 unchanged or empty registry yields no mutation and no replacement generation.
 
+The direct SQL adapter captures ordinary Config and ConfigCAS physical parts
+including name, clocks, lengths, attributes, part ordinals and packed bytes,
+the full registry and settled schema/offset on one held snapshot. The base
+provider is also derived within that snapshot, not through a later pooled
+query. Publication locks the same relations against mutation, takes an exact
+new capture, verifies the complete prior plan and the caller's source
+recheck, and writes only ConfigCASSave. The same transaction must prove the
+complete inserted stage and unchanged active/base/registry preimages before
+confirming commit. A changed or invalid later peer cannot commit a prefix.
+
+Use the existing ordinary SQL storage family's clock convention: one server
+clock at second precision for the entire proposed stage, PostgreSQL local
+timestamp under the measured absent date-offset table, SQL Server UTC with
+the admitted database YearOffset (0 or 2000). Both creation and modification
+are explicitly bound to that clock; compare the actual typed clock and all
+other row fields/payloads on readback. This is an own ordinary staging
+contract, not a claim of native timestamp-byte parity. No registry time or
+epoch, active CAS, application, tenant, authentication, licensing or opaque
+descriptor is rewritten by the SQL adapter.
+
 ## Remaining implementation and verification (not proved here)
 
 - Decouple the offline source compiler's base-row scope for sequential
