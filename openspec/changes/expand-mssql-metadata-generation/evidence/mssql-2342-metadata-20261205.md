@@ -161,6 +161,40 @@ compressed bytes and `ConfigSave` was empty. This control used native
 staging and measured publication of the bot `.1` and integration `.0`
 roles.
 
+## ERP УХ nested form owner proof
+
+ERP УХ 3.3.5.1 has 6,939 body-owning parent descriptors. Their compressed
+data totals 22,293,802 bytes and inflates to 142,266,189 bytes. Native
+8.3.27.2342 selected a single existing managed form module and staged its
+body, descriptor and three service rows in 105,908 ms. The previous binary
+refused at the owner-graph row bound. Before and after the refusal, all five
+stage rows had the same lengths and compressed digests.
+
+The candidate with the expanded owner-graph bounds reached the child
+descriptor and refused its revision. The active ERP form uses revision 14
+with the default interface compatibility mode. The same native partial import
+rewrites it as revision 13, with all other parsed record fields unchanged.
+Native dynamic apply completed in 85,452 ms, consumed the five staged rows
+and published both form aliases with their original compressed stage digests.
+The stage backup was verified with checksums and then restored for the
+candidate control.
+
+The next candidate reached the body check. Its refusal identified the
+existing root-59 body. Both native bodies have container revision 4,
+five counted sections and two zero tail scalars. The original form has
+the native 8.5 trailer and 67 root members. The staged 8.3 form has root
+marker 50 with 54 members. The original body gains admission only as an
+existing preimage, with the shared 8.5 trailer check and the same strict
+section validation. Staged unknown layouts remain refused.
+
+The public SQL-only CLI then applied the restored stage in 185,691 ms.
+Its report selected the offline 8.3.27.2214 storage profile. The native
+import and apply executables were 8.3.27.2342. Independent SQL readback
+found 118,444 active rows, zero staged rows, and both aliases with the
+same compressed SHA-256 digests as the native result. The measured CLI
+binary SHA-256 was
+`8e9432c4a2c801dc509f05d66b42d470b1f0131480c1d966da75e24ed7b4a622`.
+
 ## Managed WORKER with a polling BSP client
 
 The combined candidate with the scheduler census fix in PR #834 ran on
@@ -175,3 +209,17 @@ The polling control recorded 381 old samples, 42 mixed `AAAAAB` samples
 between SQL commit and worker replacement, and 78 new samples. The last
 marker reads the graphical template; the first five read module code. The
 mixed samples fail the generation-consistency control for this cohort.
+
+A separate native generation control published the same body cohort with
+`config apply --dynamic=force`, then dispatched `rac process turn-off` on
+the verified worker of an isolated cluster. The original thin client kept
+its RAC session during worker replacement. Eight samples before the
+replacement and four samples after it all returned the old generation.
+This establishes generation pinning across a native worker replacement.
+
+In a separate isolated test, the original client completed all ten polls
+while `sessions-deny` was active. A `Config` table lock on the SQL Server
+2022 test database with read-committed snapshot enabled also allowed the
+original client's reads. After dispatch of native retirement, the
+original worker remained visible for the 15-second lock interval. The tests
+released the settings and locks and stopped their private clusters.

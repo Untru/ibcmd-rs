@@ -10,12 +10,19 @@ use crate::metadata_model::export::names::own_header;
 use ibcmd_compiler::compiler::bodies::template::{TemplateKind, decode_compatible_template};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_compiler_families::compiler::families::native::{NativeValue, parse_optional_bom};
+use ibcmd_schema::metadata_record_upgrades::FormDescriptorRecordLayout as FormLayout;
 use ibcmd_schema::{graphical_scheme, metadata_kind as kind_name};
 
 /// Independent decoding bounds: a small compressed row must not inflate without limit.
 pub(super) const MAX_PLAIN_ROW: usize = 8 * 1024 * 1024;
 pub(super) const MAX_GRAPH_ROWS: usize = 2048;
 pub(super) const MAX_GRAPH_BYTES: usize = 32 * 1024 * 1024;
+// ERP УХ 3.3.5.1 has 6,939 body-owning parent rows. Their 22.3 MB of
+// compressed descriptors inflate to 142.3 MB. Bound this scan separately
+// from publication, overlay and per-row limits.
+pub(super) const MAX_OWNER_PROOF_ROWS: usize = 8192;
+pub(super) const MAX_OWNER_PROOF_PLAIN_BYTES: usize = 160 * 1024 * 1024;
+const MAX_OWNER_PROOF_CHILDREN: usize = 32768;
 
 /// Object and manager roles measured in the native matrix. Other module roles
 /// are admitted below with their own owner class requirements.
@@ -180,7 +187,7 @@ impl Owners {
             self.owned
                 .len()
                 .checked_add(children.len())
-                .is_some_and(|n| n <= MAX_GRAPH_ROWS),
+                .is_some_and(|n| n <= MAX_OWNER_PROOF_CHILDREN),
             "owned-body graph exceeds row budget"
         );
         // Publish bindings only after the complete descriptor passes validation.
@@ -223,13 +230,9 @@ impl Owners {
             owned.validated = true;
             return Ok(());
         }
-        let outer = exact_list(row, 3)?;
-        ensure!(
-            outer[0].as_atom() == Some("1") && outer[2].as_atom() == Some("0"),
-            "unknown owned descriptor root"
-        );
+        let payload = owned_descriptor_payload(row)?;
         if self.kinds.get(uuid).copied() == Some(kind_name::COMMON_TEMPLATE_KIND) {
-            let fields = exact_list(&outer[1], 3)?;
+            let fields = exact_list(payload, 3)?;
             ensure!(
                 fields[0].as_atom() == Some("4"),
                 "unknown common template descriptor"
@@ -247,41 +250,11 @@ impl Owners {
             .get(&owned.parent)
             .ok_or_else(|| anyhow!("parent kind missing"))?;
         match owned.kind {
-            "Form" => {
-                let payload = &outer[1];
-                let record = match *parent_kind {
-                    "Task"
-                    | "BusinessProcess"
-                    | "ChartOfAccounts"
-                    | "ChartOfCharacteristicTypes"
-                    | "AccountingRegister" => payload,
-                    "Report" | "DataProcessor" => {
-                        let wrapper = exact_list(payload, 2)?;
-                        ensure!(
-                            wrapper[0].as_atom() == Some("1"),
-                            "unknown presentation form wrapper"
-                        );
-                        let inner = exact_list(&wrapper[1], 3)?;
-                        ensure!(inner[0].as_atom() == Some("0"), "unknown form wrapper");
-                        &inner[1]
-                    }
-                    _ => {
-                        let wrapper = exact_list(payload, 2)?;
-                        ensure!(
-                            wrapper[0].as_atom() == Some("0"),
-                            "unknown versioned form wrapper"
-                        );
-                        &wrapper[1]
-                    }
-                };
-                let fields = exact_list(record, 5)?;
-                ensure!(
-                    fields[0].as_atom() == Some("13") && fields[3].as_atom() == Some("1"),
-                    "only measured managed form record 13 is dynamic"
-                );
+            kind_name::FORM_KIND => {
+                managed_form_record(parent_kind, payload)?;
             }
-            "Template" => {
-                let fields = exact_list(&outer[1], 3)?;
+            kind_name::TEMPLATE_KIND => {
+                let fields = exact_list(payload, 3)?;
                 ensure!(
                     fields[0].as_atom() == Some("2"),
                     "unknown template descriptor"
@@ -292,6 +265,35 @@ impl Owners {
         }
         owned.validated = true;
         Ok(())
+    }
+
+    /// A native 8.3 partial import can remove the default interface mode from
+    /// an existing 8.5 form descriptor. All other fields must be identical.
+    pub(super) fn measured_form_restamp(
+        &self,
+        uuid: &str,
+        baseline: &Brace,
+        staged: &Brace,
+    ) -> Result<bool> {
+        let Some(form) = self
+            .owned
+            .get(uuid)
+            .filter(|item| item.kind == kind_name::FORM_KIND)
+        else {
+            return Ok(false);
+        };
+        let parent = self
+            .kinds
+            .get(&form.parent)
+            .ok_or_else(|| anyhow!("parent kind missing"))?;
+        let (old, old_presentation) =
+            managed_form_record(parent, owned_descriptor_payload(baseline)?)?;
+        let (new, new_presentation) =
+            managed_form_record(parent, owned_descriptor_payload(staged)?)?;
+        Ok(old.len() == FormLayout::LEGACY_MEMBERS + 1
+            && new.len() == FormLayout::LEGACY_MEMBERS
+            && old[1..FormLayout::LEGACY_MEMBERS] == new[1..]
+            && old_presentation == new_presentation)
     }
 
     pub(super) fn admits(&self, uuid: &str) -> bool {
@@ -504,6 +506,63 @@ fn exact_list(row: &Brace, size: usize) -> Result<&[Brace]> {
         .ok_or_else(|| anyhow!("unknown descriptor shape"))
 }
 
+fn owned_descriptor_payload(row: &Brace) -> Result<&Brace> {
+    let outer = exact_list(row, 3)?;
+    ensure!(
+        outer[0].as_atom() == Some("1") && outer[2].as_atom() == Some("0"),
+        "unknown owned descriptor root"
+    );
+    Ok(&outer[1])
+}
+
+fn managed_form_record<'a>(
+    parent: &str,
+    payload: &'a Brace,
+) -> Result<(&'a [Brace], Option<&'a Brace>)> {
+    let (record, presentation) = match parent {
+        kind_name::TASK_KIND
+        | kind_name::BUSINESS_PROCESS_KIND
+        | kind_name::CHART_OF_ACCOUNTS_KIND
+        | kind_name::CHART_OF_CHARACTERISTIC_TYPES_KIND
+        | kind_name::ACCOUNTING_REGISTER_KIND => (payload, None),
+        kind_name::REPORT_KIND | kind_name::DATA_PROCESSOR_KIND => {
+            let wrapper = exact_list(payload, 2)?;
+            ensure!(
+                wrapper[0].as_atom() == Some("1"),
+                "unknown presentation form wrapper"
+            );
+            let inner = exact_list(&wrapper[1], 3)?;
+            ensure!(inner[0].as_atom() == Some("0"), "unknown form wrapper");
+            (&inner[1], Some(&inner[2]))
+        }
+        _ => {
+            let wrapper = exact_list(payload, 2)?;
+            ensure!(
+                wrapper[0].as_atom() == Some("0"),
+                "unknown versioned form wrapper"
+            );
+            (&wrapper[1], None)
+        }
+    };
+    let fields = record
+        .as_list()
+        .filter(|fields| match fields.first().and_then(Brace::as_atom) {
+            Some(FormLayout::LEGACY_REVISION) => fields.len() == FormLayout::LEGACY_MEMBERS,
+            Some(FormLayout::EXTENDED_REVISION) => {
+                fields.len() == FormLayout::LEGACY_MEMBERS + 1
+                    && fields[FormLayout::INTERFACE_MODE_SLOT].as_atom()
+                        == Some(FormLayout::DEFAULT_INTERFACE_MODE)
+            }
+            _ => false,
+        })
+        .ok_or_else(|| anyhow!("unknown managed form descriptor revision or interface mode"))?;
+    ensure!(
+        fields[FormLayout::FORM_TYPE_SLOT].as_atom() == Some(FormLayout::MANAGED_TYPE),
+        "only a managed form record is dynamic"
+    );
+    Ok((fields, presentation))
+}
+
 pub(super) fn inflate(blob: &[u8]) -> Result<Vec<u8>> {
     inflate_limit(blob, MAX_PLAIN_ROW)
 }
@@ -564,6 +623,14 @@ pub(super) fn descriptor_plain(plain: &[u8]) -> Result<Brace> {
 }
 
 pub(super) fn validate_body(role: BodyRole, blob: &[u8]) -> Result<()> {
+    validate_body_layout(role, blob, false)
+}
+
+pub(super) fn validate_existing_body(role: BodyRole, blob: &[u8]) -> Result<()> {
+    validate_body_layout(role, blob, true)
+}
+
+fn validate_body_layout(role: BodyRole, blob: &[u8], existing: bool) -> Result<()> {
     let plain = inflate(blob)?;
     match role {
         BodyRole::CommonModule if plain.starts_with(b"\xef\xbb\xbf") => {
@@ -605,14 +672,17 @@ pub(super) fn validate_body(role: BodyRole, blob: &[u8]) -> Result<()> {
             let body =
                 ibcmd_compiler::compiler::bodies::form::decode_compatible_managed_form(blob)?;
             let parsed = body.parsed();
+            let current = parsed
+                .layout
+                .trim()
+                .strip_prefix('{')
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                == Some("50");
+            let inherited = existing
+                && ibcmd_form_body::layout_8_5_1::has_valid_form_body_8_5_1_trailer(parsed);
             ensure!(
-                parsed
-                    .layout
-                    .trim()
-                    .strip_prefix('{')
-                    .and_then(|s| s.split(',').next())
-                    .map(str::trim)
-                    == Some("50")
+                (current || inherited)
                     && parsed.revision == ibcmd_form_body::FormBodyRevision::V4
                     && parsed.trailing_fields == 7
                     && parsed.trailing.len() == 7,
@@ -678,7 +748,10 @@ pub(super) fn validate_retained_alias(
             ensure!(owners.admits(owner), "unmeasured retained descriptor owner");
             let (base, _) = descriptor(baseline)?;
             let (pending, _) = descriptor(alias)?;
-            ensure!(base == pending, "retained descriptor/property change");
+            ensure!(
+                base == pending || owners.measured_form_restamp(owner, &base, &pending)?,
+                "retained descriptor/property change"
+            );
         }
         super::model::RowName::Body { owner, suffix } => {
             ensure!(owners.admits(owner), "unmeasured retained body owner");
@@ -691,7 +764,7 @@ pub(super) fn validate_retained_alias(
                     "retained help changed outside the body-only cohort"
                 );
             } else {
-                validate_body(role, baseline)?;
+                validate_existing_body(role, baseline)?;
                 validate_body(role, alias)?;
             }
         }
@@ -833,6 +906,77 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn existing_managed_form_accepts_a_revision_14_descriptor() {
+        let row = |help, form_type, mode: Option<i64>| {
+            let mut record = vec![
+                Brace::num(if mode.is_some() { 14 } else { 13 }),
+                header(CHILD),
+                Brace::num(help),
+                Brace::num(form_type),
+                crate::brace_list![Brace::num(0)],
+            ];
+            if let Some(mode) = mode {
+                record.push(Brace::num(mode));
+            }
+            crate::brace_list![
+                Brace::num(1),
+                crate::brace_list![Brace::num(0), Brace::List(record)],
+                Brace::num(0)
+            ]
+        };
+        let mut owners: Owners = HashMap::from([(PARENT.to_owned(), "Catalog")]).into();
+        owners
+            .bind_children(PARENT, "Catalog", &parent(catalog_groups()))
+            .unwrap();
+        assert!(owners.bind_descriptor(CHILD, &row(0, 0, Some(0))).is_err());
+        assert!(owners.bind_descriptor(CHILD, &row(0, 1, Some(1))).is_err());
+        assert!(!owners.admits(CHILD));
+        let active = row(0, 1, Some(0));
+        let staged = row(0, 1, None);
+        owners.bind_descriptor(CHILD, &active).unwrap();
+        assert_eq!(owners.role(CHILD, "0"), Some(BodyRole::Form));
+        assert!(
+            owners
+                .measured_form_restamp(CHILD, &active, &staged)
+                .unwrap()
+        );
+        assert!(
+            !owners
+                .measured_form_restamp(CHILD, &staged, &active)
+                .unwrap()
+        );
+        assert!(
+            !owners
+                .measured_form_restamp(CHILD, &active, &row(1, 1, None))
+                .unwrap()
+        );
+        assert!(
+            owners
+                .measured_form_restamp(CHILD, &row(0, 1, Some(1)), &staged)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn inherited_85_form_body_is_valid_only_as_an_existing_body() {
+        let body = |layout, scalars| {
+            deflate(
+                format!(
+                    "\u{feff}{{4,{layout},\"\",{{4,0,0,0,{{0}}}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},{scalars}}}"
+                )
+                .as_bytes(),
+            )
+        };
+        let imported = "{59,{59,0},0,0,0,0,0,0,0,0,0,0,0,0,0}";
+        let form = body(imported, "0,0");
+        validate_existing_body(BodyRole::Form, &form).unwrap();
+        assert!(validate_body(BodyRole::Form, &form).is_err());
+        assert!(validate_existing_body(BodyRole::Form, &body(imported, "0,1")).is_err());
+        let unknown = "{59,{58,0},0,0,0,0,0,0,0,0,0,0,0,0,0}";
+        assert!(validate_existing_body(BodyRole::Form, &body(unknown, "0,0")).is_err());
     }
 
     #[test]

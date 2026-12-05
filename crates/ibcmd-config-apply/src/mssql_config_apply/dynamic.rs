@@ -734,23 +734,30 @@ fn object_kinds(
         .map(|(id, kind)| (id.clone(), *kind))
         .collect();
     parents.sort();
-    ensure_graph_size(metas.len() + parents.len(), budget.compressed)?;
-    let filter = parents
-        .iter()
-        .map(|(id, _)| format!("N'{id}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let parent_metas = if filter.is_empty() {
-        Vec::new()
-    } else {
-        read_row_metas(
+    if metas.len() + parents.len() > dynamic_metadata::MAX_OWNER_PROOF_ROWS {
+        bail!("dynamic owner graph exceeds its independent row/byte budget");
+    }
+    let mut parent_metas = Vec::with_capacity(parents.len());
+    // Keep individual IN expressions bounded even when the complete proof
+    // needs every measured parent family in an ERP configuration.
+    for parents in parents.chunks(512) {
+        let filter = parents
+            .iter()
+            .map(|(id, _)| format!("N'{id}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut batch = read_row_metas(
             client,
             &format!(
                 "SELECT TOP ({}) {ROW_COLUMNS} FROM {db}.dbo.Config WHERE FileName IN ({filter}) ORDER BY FileName, PartNo",
-                dynamic_metadata::MAX_GRAPH_ROWS + 1
+                parents.len() + 1
             ),
-        )?
-    };
+        )?;
+        if batch.len() != parents.len() {
+            bail!("the bounded owner graph has missing or multipart descriptors");
+        }
+        parent_metas.append(&mut batch);
+    }
     let parent_kinds: HashMap<_, _> = parents.into_iter().collect();
     if parent_metas.len() != parent_kinds.len() {
         bail!("the bounded owner graph has missing or multipart descriptors");
@@ -762,6 +769,7 @@ fn object_kinds(
             || meta.attributes != 0
             || meta.data_size != meta.byte_len
             || meta.byte_len > MAX_ROW_BYTES as i64
+            || !parent_kinds.contains_key(&id)
             || !seen.insert(id.clone())
         {
             bail!("unmeasured owner descriptor metadata");
@@ -773,7 +781,8 @@ fn object_kinds(
         let id = meta.name.to_ascii_lowercase();
         let bytes = dynamic_overlay::read_bound_blob(client, &db, "Config", meta)?;
         let plain = budget.inflate(&bytes)?;
-        let tree = dynamic_metadata::descriptor_plain(&plain)?;
+        let tree = dynamic_metadata::descriptor_plain(&plain)
+            .with_context(|| format!("unreadable parent descriptor {id}"))?;
         // This route changes bodies only. A prior native generation with changed ownership
         // must not make the ordinary descriptor graph classify an orphaned/new child.
         for alias in overlay.iter().filter(|row| {
@@ -831,7 +840,8 @@ fn object_kinds(
         let id = meta.name.to_ascii_lowercase();
         let bytes = dynamic_overlay::read_bound_blob(client, &db, "Config", meta)?;
         let plain = budget.inflate(&bytes)?;
-        let tree = dynamic_metadata::descriptor_plain(&plain)?;
+        let tree = dynamic_metadata::descriptor_plain(&plain)
+            .with_context(|| format!("unreadable owned descriptor {id}"))?;
         for alias in overlay.iter().filter(|row| {
             row.name
                 .to_ascii_lowercase()
@@ -842,11 +852,21 @@ fn object_kinds(
             }
             budget.reserve(std::slice::from_ref(alias))?;
             let alias_bytes = dynamic_overlay::read_bound_blob(client, &db, "Config", alias)?;
-            if budget.inflate(&alias_bytes)? != plain {
+            let pending = budget.inflate(&alias_bytes)?;
+            if pending != plain
+                && (owners.kinds.get(&id).copied() != Some(kind_name::FORM_KIND)
+                    || !owners.measured_form_restamp(
+                        &id,
+                        &tree,
+                        &dynamic_metadata::descriptor_plain(&pending)?,
+                    )?)
+            {
                 bail!("pending owned descriptor/property change is outside the body-only cohort");
             }
         }
-        owners.bind_descriptor(&id, &tree)?;
+        owners
+            .bind_descriptor(&id, &tree)
+            .with_context(|| format!("unmeasured owned descriptor {id}"))?;
     }
     metas.extend(children);
     Ok((owners, metas))
@@ -861,7 +881,7 @@ struct GraphBudget {
 
 impl GraphBudget {
     fn reserve(&mut self, metas: &[RowMeta]) -> Result<()> {
-        self.reserve_for(metas, dynamic_metadata::MAX_GRAPH_ROWS)
+        self.reserve_for(metas, dynamic_metadata::MAX_OWNER_PROOF_ROWS)
     }
 
     fn reserve_for(&mut self, metas: &[RowMeta], row_limit: usize) -> Result<()> {
@@ -885,7 +905,7 @@ impl GraphBudget {
     }
 
     fn inflate(&mut self, blob: &[u8]) -> Result<Vec<u8>> {
-        let remaining = dynamic_metadata::MAX_GRAPH_BYTES
+        let remaining = dynamic_metadata::MAX_OWNER_PROOF_PLAIN_BYTES
             .checked_sub(self.decoded)
             .ok_or_else(|| anyhow!("decoded graph size overflow"))?;
         let plain = dynamic_metadata::inflate_limit(blob, remaining)?;
@@ -893,7 +913,6 @@ impl GraphBudget {
             .decoded
             .checked_add(plain.len())
             .ok_or_else(|| anyhow!("decoded graph size overflow"))?;
-        ensure_graph_size(self.rows, self.decoded)?;
         Ok(plain)
     }
 }
@@ -1313,7 +1332,21 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 "Config.{name} changed while its service row was judged; no publication was attempted"
             );
         }
-        same_semantic_text(name, &active_bytes, &staged_bytes, options.platform_profile)
+        if same_semantic_text(name, &active_bytes, &staged_bytes, options.platform_profile)? {
+            return Ok(true);
+        }
+        let RowName::Descriptor(owner) = classify_name(name) else {
+            return Ok(false);
+        };
+        let owner = owner.to_ascii_lowercase();
+        if kinds.kinds.get(&owner).copied() != Some(kind_name::FORM_KIND) {
+            return Ok(false);
+        }
+        kinds.measured_form_restamp(
+            &owner,
+            &dynamic_metadata::descriptor(&active_bytes)?.0,
+            &dynamic_metadata::descriptor(&staged_bytes)?.0,
+        )
     };
     let mut reasons = judge_rows(&staged, &active, &kinds, &mut same_text)?;
     if initial_85 {
@@ -1390,10 +1423,17 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 &judged_effective,
             )?
             .ok_or_else(|| anyhow!("effective body disappeared"))?;
-            for bytes in [&stage_bytes, &active_bytes] {
-                if let Err(error) = dynamic_metadata::validate_body(role, bytes) {
-                    reasons.push(format!("{}: unsupported body layout: {error:#}", row.name));
-                }
+            if let Err(error) = dynamic_metadata::validate_body(role, &stage_bytes) {
+                reasons.push(format!(
+                    "{}: unsupported staged body layout: {error:#}",
+                    row.name
+                ));
+            }
+            if let Err(error) = dynamic_metadata::validate_existing_body(role, &active_bytes) {
+                reasons.push(format!(
+                    "{}: unsupported active body layout: {error:#}",
+                    row.name
+                ));
             }
         }
     }
@@ -2683,7 +2723,11 @@ mod tests {
                 vec![row]
             } else {
                 assert!(query.contains("FileName IN ("));
-                self.parents.clone()
+                self.parents
+                    .iter()
+                    .filter(|row| query.contains(&format!("N'{}'", row.name)))
+                    .cloned()
+                    .collect()
             };
             for row in rows {
                 each(SqlRow {
@@ -2707,10 +2751,9 @@ mod tests {
     #[test]
     fn whole_graph_headers_refuse_before_any_large_parent_blob_read() {
         let config = "00000000-0000-4000-8000-000000000001";
-        let ids = [
-            "00000000-0000-4000-8000-000000000002",
-            "00000000-0000-4000-8000-000000000003",
-        ];
+        let ids: Vec<_> = (1..=513)
+            .map(|n| uuid::Uuid::from_u128(n).hyphenated().to_string())
+            .collect();
         let class = crate::metadata_model::export::names::root_class_kinds()
             .iter()
             .find(|(_, kind)| *kind == "Catalog")
@@ -2725,14 +2768,15 @@ mod tests {
                 ),
                 (
                     config.into(),
-                    deflate(format!("{{{class},2,{},{}}}", ids[0], ids[1]).as_bytes()).unwrap(),
+                    deflate(format!("{{{class},{},{}}}", ids.len(), ids.join(",")).as_bytes())
+                        .unwrap(),
                 ),
             ]),
             parents: ids
                 .iter()
                 .map(|id| {
                     let mut row = meta(id, "unused");
-                    row.byte_len = MAX_ROW_BYTES as i64;
+                    row.byte_len = (dynamic_metadata::MAX_GRAPH_BYTES / ids.len() + 1) as i64;
                     row.data_size = row.byte_len;
                     row
                 })
@@ -2877,23 +2921,29 @@ mod tests {
         let mut zero = meta("header", "unused");
         zero.byte_len = 0;
         row_budget
-            .reserve(&vec![zero.clone(); dynamic_metadata::MAX_GRAPH_ROWS])
+            .reserve(&vec![zero.clone(); dynamic_metadata::MAX_OWNER_PROOF_ROWS])
             .unwrap();
         assert!(row_budget.reserve(&[zero]).is_err());
         let mut negative = meta("negative", "unused");
         negative.byte_len = -1;
         assert!(GraphBudget::default().reserve(&[negative]).is_err());
         let payload = b"decoded-budget-boundary";
-        budget.decoded = dynamic_metadata::MAX_GRAPH_BYTES - payload.len();
+        budget.decoded = dynamic_metadata::MAX_OWNER_PROOF_PLAIN_BYTES - payload.len();
         let compressed = versions::deflate_row(payload).unwrap();
         assert_eq!(budget.inflate(&compressed).unwrap(), payload);
-        assert_eq!(budget.decoded, dynamic_metadata::MAX_GRAPH_BYTES);
+        assert_eq!(
+            budget.decoded,
+            dynamic_metadata::MAX_OWNER_PROOF_PLAIN_BYTES
+        );
         assert!(
             budget
                 .inflate(&versions::deflate_row(b"x").unwrap())
                 .is_err()
         );
-        assert_eq!(budget.decoded, dynamic_metadata::MAX_GRAPH_BYTES);
+        assert_eq!(
+            budget.decoded,
+            dynamic_metadata::MAX_OWNER_PROOF_PLAIN_BYTES
+        );
     }
 
     #[test]
@@ -3525,12 +3575,14 @@ mod tests {
         ];
         assert!(judged(&catalog, true).is_empty());
         let mut unsupported = kinds();
-        unsupported.kinds.insert(CATALOG.to_owned(), "Bot");
+        unsupported
+            .kinds
+            .insert(CATALOG.to_owned(), "WebSocketClient");
         let reasons = judge_rows(&catalog, &all_active(), &unsupported, &mut |_| Ok(true)).unwrap();
         // one reason for the object, though its descriptor and its body are staged
         assert_eq!(reasons.len(), 1, "{reasons:?}");
         assert!(
-            reasons[0].starts_with(&format!("{CATALOG}: the object is a Bot")),
+            reasons[0].starts_with(&format!("{CATALOG}: the object is a WebSocketClient")),
             "{reasons:?}"
         );
         // a new object: no row in Config
