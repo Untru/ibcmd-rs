@@ -988,7 +988,7 @@ fn public_file_spreadsheet_import_and_export_accept_complete_large_source() {
             use quick_xml::events::Event;
             match reader.read_event().unwrap() {
                 Event::Eof => return events,
-                Event::Text(text) if text.as_ref().iter().all(u8::is_ascii_whitespace) => {}
+                Event::Text(text) if text.iter().all(u8::is_ascii_whitespace) => {}
                 event => events.push(event.into_owned()),
             }
         }
