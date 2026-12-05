@@ -757,6 +757,7 @@ fn edt_extension_adoption_retains_descriptor_assets() {
     for name in [
         "role-rights-no-final-newline.rights",
         "role-rights-compact-object.rights",
+        "role-rights-compact-document.rights",
     ] {
         let rights = std::fs::read(fixture.join(name)).unwrap();
         let rights_input = replace_fixture_source(
@@ -767,6 +768,16 @@ fn edt_extension_adoption_retains_descriptor_assets() {
         let rights_output = edt_to_xml(&rights_input, &options()).unwrap();
         assert_adoption_fixture(&rights_output.tree, &memory.tree);
     }
+    let rights = std::fs::read_to_string(fixture.join("role-rights-compact-document.rights"))
+        .unwrap()
+        .replace("Administration", "Admin\nistration");
+    let malformed = replace_fixture_source(
+        input.tree(),
+        "src/Roles/InheritedRole/Rights.rights",
+        rights.as_bytes(),
+    );
+    let error = edt_to_xml(&malformed, &options()).err().unwrap();
+    assert!(error.to_string().contains("rights sidecar"), "{error}");
     assert!(!xml("Reports/InheritedBareReport.xml").contains("<xr:PropertyState>"));
     let report = xml("Reports/InheritedObjectReport.xml");
     assert!(report.contains("<xr:Property>ObjectModule</xr:Property>"));

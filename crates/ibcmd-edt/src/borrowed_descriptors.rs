@@ -471,6 +471,9 @@ impl BorrowedDescriptors {
 
 fn normalize_role_rights(bytes: &[u8]) -> Option<Vec<u8>> {
     let source = std::str::from_utf8(bytes).ok()?;
+    if let Some(expanded) = expand_compact_role_rights(source) {
+        return Some(expanded.into_bytes());
+    }
     if source.matches("\r\n").count() != source.matches('\n').count() {
         return None;
     }
@@ -489,6 +492,47 @@ fn normalize_role_rights(bytes: &[u8]) -> Option<Vec<u8>> {
         output.push_str("\r\n");
     }
     changed.then(|| output.into_bytes())
+}
+
+fn expand_compact_role_rights(source: &str) -> Option<String> {
+    const DECLARATION: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
+    const COMPACT_ROOT: &str = "<Rights xmlns=\"http://v8.1c.ru/8.2/roles\">";
+    let body = source
+        .strip_prefix(DECLARATION)?
+        .strip_prefix(COMPACT_ROOT)?;
+    let mut body = body
+        .strip_suffix("\r\n")
+        .unwrap_or(body)
+        .strip_suffix("</Rights>")?;
+    if body.contains(['\r', '\n']) {
+        return None;
+    }
+    let mut result = format!(
+        "{DECLARATION}<Rights xmlns:xsi=\"{XSI}\" xmlns=\"http://v8.1c.ru/8.2/roles\" xsi:type=\"Rights\">\r\n"
+    );
+    for flag in [
+        "setForNewObjects",
+        "setForAttributesByDefault",
+        "independentRightsOfChildObjects",
+    ] {
+        let (value, remainder) = body
+            .strip_prefix(&format!("<{flag}>"))?
+            .split_once(&format!("</{flag}>"))?;
+        if !matches!(value, "true" | "false") {
+            return None;
+        }
+        result.push_str(&format!("\t<{flag}>{value}</{flag}>\r\n"));
+        body = remainder;
+    }
+    while !body.is_empty() {
+        let (object, remainder) = body.split_once("</object>")?;
+        result.push_str(&expand_compact_rights_object(&format!(
+            "\t{object}</object>\r\n"
+        ))?);
+        body = remainder;
+    }
+    result.push_str("</Rights>\r\n");
+    Some(result)
 }
 
 // Rights.rights can mix multiline objects with compact objects containing
