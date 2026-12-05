@@ -74,6 +74,18 @@ pub fn read_inputs(connection: &mut dyn RowSource) -> Result<(Inputs, Vec<Schema
         schema: main.current_schema.clone(),
         ..Inputs::default()
     };
+    rows(
+        connection,
+        "SELECT SerializedData FROM dbo.DBSchema",
+        |mut row| {
+            if inputs.serialized_schema.is_some() {
+                bail!("DBSchema has more than one schema row");
+            }
+            inputs.serialized_schema = Some(row.take_binary(0)?);
+            Ok(())
+        },
+    )
+    .context("DBSchema")?;
     let mut have_main_names = false;
     rows(
         connection,

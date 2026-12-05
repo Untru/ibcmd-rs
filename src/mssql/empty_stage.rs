@@ -13,6 +13,8 @@
 //! `mssql-stage-source-objects --base-free`, which loads it into ConfigSave
 //! with SQL that does not read Config at all.
 
+mod neutral;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -25,7 +27,7 @@ use serde::Serialize;
 
 use super::stage_timing;
 use super::{
-    BASE_FREE_MISSING_ROW, BulkStageRow, GeneratedBlobReport, MetadataBodyFamily,
+    BASE_FREE_MISSING_ROW, BulkStageRow, GeneratedBlobReport, MetadataBodyFamily, PreparedImport,
     StageSourceObjectsReport, StagedMetadataBodyReport, StagedMetadataObjectReport,
     StorageTableManifest, build_bulk_stage_prepare_sql, bulk_stage_paths,
     bulk_stage_rows_file_needed, bulk_stage_table_name, command_interface_body_suffix,
@@ -1661,6 +1663,23 @@ pub(super) fn stage_source_objects_base_free(
     sql_override: Option<crate::sql::SqlExec>,
     snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
 ) -> Result<StageSourceObjectsReport> {
+    stage_base_free(args, false, sql_override, snapshot)
+}
+
+pub(crate) fn stage_existing_base_free(
+    args: &MssqlStageSourceObjectsArgs,
+    prepared: PreparedImport,
+) -> Result<StageSourceObjectsReport> {
+    let PreparedImport { sql, snapshot } = prepared;
+    stage_base_free(args, true, Some(sql), Some(&snapshot))
+}
+
+fn stage_base_free(
+    args: &MssqlStageSourceObjectsArgs,
+    retain_neutral: bool,
+    sql_override: Option<SqlExec>,
+    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
+) -> Result<StageSourceObjectsReport> {
     require_non_lab_confirmation(args.allow_non_lab, "source tree staging")?;
     if !args.replace_config_save {
         bail!("staging deletes existing ConfigSave rows; pass --replace-config-save");
@@ -1677,7 +1696,7 @@ pub(super) fn stage_source_objects_base_free(
         super::OFFLINE_STAGE.store(true, Ordering::Relaxed);
     }
     let version = args.source_version.map(|version| version.as_str());
-    let stage = prepare_empty_stage(&args.source_root, version)?;
+    let mut stage = prepare_empty_stage(&args.source_root, version)?;
     let tail_started = std::time::Instant::now();
     let failures = stage.failures().collect::<Vec<_>>();
     // A partial row set is only ever written, never loaded: it lets the
@@ -1717,6 +1736,19 @@ pub(super) fn stage_source_objects_base_free(
         );
     }
 
+    // The SQL handle is built before the first write, so a wrong server name or
+    // a missing password stops the stage before any file is written.
+    let sql = if args.script_only {
+        None
+    } else if let Some(sql) = sql_override {
+        Some(sql)
+    } else {
+        Some(super::source_stage_sql(args)?)
+    };
+    let retained = match &sql {
+        Some(sql) if retain_neutral => neutral::retain(&mut stage, sql, &args.database)?,
+        _ => Vec::new(),
+    };
     let rows = stage.rows().collect::<Vec<_>>();
     let mut seen = BTreeSet::new();
     for row in &rows {
@@ -1739,15 +1771,6 @@ pub(super) fn stage_source_objects_base_free(
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     let table = bulk_stage_table_name(&args.database);
-    // The SQL handle is built before the first write, so a wrong server name or
-    // a missing password stops the stage before any file is written.
-    let sql = if args.script_only {
-        None
-    } else if let Some(sql) = sql_override {
-        Some(sql)
-    } else {
-        Some(super::source_stage_sql(args)?)
-    };
     // The guard: the state this stage would leave, exported with the model and
     // compared with the tree, before anything is written.
     let verification = if super::stage_guard::wanted(args.verify) {
@@ -1772,10 +1795,11 @@ pub(super) fn stage_source_objects_base_free(
     }
     fs::write(&prepare_path, build_bulk_stage_prepare_sql(&table))
         .with_context(|| format!("failed to write {}", prepare_path.display()))?;
-    let statements = build_base_free_bulk_stage_apply_sql(
+    let statements = base_free_bulk_stage_sql(
         &args.database,
         &table,
         super::bulk_stage_part_count(&bulk),
+        &retained,
     );
     fs::write(
         &apply_path,
@@ -1885,7 +1909,25 @@ pub(super) fn build_base_free_bulk_stage_apply_sql(
     table: &str,
     staged_rows: usize,
 ) -> String {
+    base_free_bulk_stage_sql(database, table, staged_rows, &[])
+}
+
+fn base_free_bulk_stage_sql(
+    database: &str,
+    table: &str,
+    staged_rows: usize,
+    retained: &[String],
+) -> String {
     let stage = format!("tempdb.dbo.{}", quote_ident(table));
+    let guard = neutral::guard_sql(retained, &stage);
+    let retained_rows = if retained.is_empty() {
+        ""
+    } else {
+        " WHERE NOT EXISTS (SELECT 1 FROM @retained n WHERE n.name COLLATE DATABASE_DEFAULT = s.FileName)
+          UNION ALL
+          SELECT c.FileName COLLATE DATABASE_DEFAULT, c.Creation, c.Modified, c.Attributes, c.DataSize, c.BinaryData, c.PartNo
+          FROM dbo.Config c JOIN @retained n ON n.name COLLATE DATABASE_DEFAULT = c.FileName WHERE c.PartNo = 0"
+    };
     format!(
         "SET NOCOUNT ON;\n\
          SET XACT_ABORT ON;\n\
@@ -1899,10 +1941,10 @@ pub(super) fn build_base_free_bulk_stage_apply_sql(
          IF (SELECT COUNT_BIG(*) FROM {stage} WHERE FileName IN (N'root', N'version', N'versions')) <> 3\n\
              THROW 55005, 'A base-free stage must carry root, version and versions', 1;\n\
          BEGIN TRAN;\n\
-         DELETE FROM dbo.ConfigSave;\n\
+         {guard}DELETE FROM dbo.ConfigSave;\n\
          INSERT INTO dbo.ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
          SELECT s.FileName, DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), 0, s.DataSize, s.BinaryData, s.PartNo\n\
-         FROM {stage} s;\n\
+         FROM {stage} s{retained_rows};\n\
          IF (SELECT COUNT_BIG(*) FROM dbo.ConfigSave) <> {staged_rows}\n\
              THROW 56999, 'Unexpected ConfigSave row count after base-free staging', 1;\n\
          COMMIT;\n\
@@ -2203,5 +2245,32 @@ mod tests {
         assert!(!sql.contains("dbo.Config "));
         assert!(!sql.contains("dbo.Config\n"));
         assert!(sql.contains("DELETE FROM dbo.ConfigSave"));
+    }
+
+    #[test]
+    fn prepared_base_free_checks_retained_rows_before_replacing_the_stage() {
+        let hash = "A".repeat(64);
+        let snapshot = ibcmd_sql::mssql_import::ImportSnapshot::parse(&format!(
+            "IBCMD_IMPORT|11111111-1111-4111-8111-111111111111|1|{hash}|0|{hash}|0|{hash}|1"
+        ))
+        .unwrap();
+        let rows = ["root", "version", "versions"].map(|file_name| BulkStageRow {
+            file_name,
+            requires_config_row: false,
+            blob: b"test row",
+        });
+        let statements = base_free_bulk_stage_sql("db", "stage", rows.len(), &["root".to_owned()]);
+        let sql =
+            super::super::import_guard::protect(Some(&snapshot), "db", "stage", &rows, statements)
+                .unwrap();
+        let expected = [
+            "THROW 55191",
+            "THROW 55192",
+            "THROW 55006",
+            "DELETE FROM dbo.ConfigSave",
+            "THROW 55193",
+        ];
+        let positions = expected.map(|statement| sql.find(statement).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

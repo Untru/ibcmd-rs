@@ -39,6 +39,7 @@ pub(super) fn inputs(old: &[u8], new: &[u8]) -> Inputs {
     new_files.insert("deleted".to_owned());
     Inputs {
         schema: STAGED_SCHEMA.to_vec(),
+        serialized_schema: None,
         main_names: DbNames::parse(NAMES).unwrap().to_row().unwrap(),
         // The header numbers of the extensions of the lab database.
         extension_names: vec![
