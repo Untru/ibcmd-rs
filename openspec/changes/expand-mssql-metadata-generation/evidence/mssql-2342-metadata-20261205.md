@@ -21,7 +21,7 @@ number and sampled the result again after the second client connected.
 | Nested command, HTTP and web services, recalculation, and two register managers | 37 rows | 10 rows | 27,026 ms | 7,209 ms |
 | Two configuration modules and one sequence module | 9,565 rows | 6 rows | 46,944 ms | 2,482 ms |
 | Existing managed catalog form | 5 rows | 4 rows | 7,719 ms | 6,947 ms |
-| Managed forms of all 16 typed owner classes | 16 changed form bodies | 20 rows | 17,604 ms | 8,935 ms |
+| Managed forms of 16 BSP owner kinds | 16 changed form bodies | 20 rows | 17,604 ms | 8,935 ms |
 | 253 existing common module bodies | 509 rows | 509 rows | 18,930 ms | 32,353 ms |
 
 The same old session saw the original value and the new session saw the
@@ -30,7 +30,7 @@ actual list form and observed its visible title. The baseline CLI at
 `c737859d` refused the form on its owner classification and refused the
 large stage at the old 128-row limit, leaving both stages intact.
 
-The 16-owner case opened one managed form per supported owner class and
+The 16-owner case opened one managed form per measured BSP owner kind and
 checked every visible title in each client. The old session continuously
 reported all 16 original titles. The new session opened all 16 new titles.
 The fixture has explicit form modules. Native partial import preserves an
@@ -96,7 +96,7 @@ Candidate binaries (SHA-256):
   `0b11fb408ca9e77c390f7eabf77c87ef5dec84374acbaa072ebef842ce5ee51d`
 - Code of `2b7d1a723` for the 509-row stage.
   `d6e7d55a19a0c3d07a9d17048fe3f1e63da6d8e7814853ea53c3d34c62762ca3`
-- All 16 typed owner classes.
+- The 16 BSP owner kinds.
   `c0dcfa33e7fd3cfb220a20d953d4a75ffcceab7ae91e0645b336328951168118`
 - Seven common templates and one nested DCS template.
   `6d768d867a1fba2373392cc16c2f3414be09d0052b0a865886f2e3a613a3eada`
@@ -194,6 +194,26 @@ found 118,444 active rows, zero staged rows, and both aliases with the
 same compressed SHA-256 digests as the native result. The measured CLI
 binary SHA-256 was
 `8e9432c4a2c801dc509f05d66b42d470b1f0131480c1d966da75e24ed7b4a622`.
+
+## Managed forms owned by enumerations and filter criteria
+
+The 8.3.27.2342 ERP corpus contains 2,076 enumeration and 16 filter
+criterion descriptors. Together with the previously measured kinds,
+the typed owner scan covers 9,031 descriptors, 26,332,208 stored bytes,
+and 157,189,609 inflated bytes. The fixed 32 MiB stored and 160 MiB
+inflated bounds cover this scan.
+
+The native client module of one managed form per kind was edited. Native
+8.3.27.2342 staged both edits in seven rows. The pre-change CLI rejected
+both bodies because their owners were unproven, and the seven staged
+rows were byte-identical after refusal. Native dynamic apply completed
+in 90,213 ms. On the exact restored stage, the candidate public CLI
+`infobase config apply --dynamic=force` completed in 217,465 ms. SQL
+readback found 118,446 `Config` rows and zero `ConfigSave` rows on both
+paths. All four compressed form and descriptor aliases matched the
+native SHA-256 digests. The measured candidate revision was
+`eab6ccc143ea35475e22637ca4c6fa04218cad39`, with binary SHA-256
+`0e3e8755216fed71915b0fb41858423b1b89e7afe3d8426a13f3e5eaf1d8d78e`.
 
 ## Managed WORKER with a polling BSP client
 

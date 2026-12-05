@@ -18,5 +18,6 @@ ambiguous owner, an unknown layout, or a stale preimage fails before publication
 WORKER shares the alias and marker transaction used by ONLINE. The ordinary
 bodies remain available to already-connected clients while the new generation
 becomes available to fresh clients. The authenticated worker handoff and
-owned shutdown continue to operate on the original lifetime. Measure both
-client cohorts while their sessions overlap, including the handoff window.
+owned shutdown continue to operate on the original lifetime. Observe the
+retained cohort through the handoff and overlap it with a fresh cohort
+before shutdown.
