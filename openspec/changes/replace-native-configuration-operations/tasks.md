@@ -43,6 +43,11 @@
 - [ ] 7-extension-bundle-import. Implement complete preflight and atomic
   batch import on all three backends and both profiles, repeat and recovery;
   not independent named commits. [Design](design-extension-bundle.md).
+- [ ] 7-data-separation-list. Implement the documented declarative separator
+  name inventory on all three backends and both profiles, with protected
+  read-only admission, exact metadata identity and refusal tests. Native
+  stdout serialization and wider state acceptance remain separate.
+  [Design](design-data-separation-list.md).
 - [x] 7-extension-export-pg. Implement named full active-image
   PostgreSQL extension export using the shared CAS/source codecs, one
   protected registry/content/base generation and atomic output. Prove both
