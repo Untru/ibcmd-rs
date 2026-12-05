@@ -361,3 +361,18 @@ or opening any of its selected ports. The receipt SHA-256 is
 `65034e7d61658472d1d3f93018b942819f3c99a0e2d0d956684004568c479487`.
 The multipart inventory SHA-256 is
 `c3adfbe92fa7dfcdcc71f3e9384cc7b8026167526525433ed4577f6e08042ef4`.
+
+The multipart-aware release `a33a533b7` then published and verified the
+ONLINE generation. The CLI asked again after an invalid choice and accepted
+the corrected `undo`. The rollback outcome remained unproved. An
+independent read matched the published image in all five tables, with
+9,842 Config rows, an empty stage, one generation marker and zero undo
+witnesses.
+
+The SQL login's default catalog was the target database. A separate control
+with that login reproduced error 57564 when a second connection remained in
+the target catalog. The same guard passed when the other connection started
+in `master`. The login could read backup history and add an extended
+property inside a transaction that was rolled back. The next candidate
+opens its guarded ONLINE pool explicitly in `master`. The target database
+checks and no-foreign-session guard still run in the actual undo transaction.

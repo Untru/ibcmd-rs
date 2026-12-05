@@ -95,7 +95,9 @@ use crate::source_audit::{
     SourceLoadCoverageAuditReport, audit_source_load_coverage_from_manifest,
 };
 use crate::source_listing;
-use crate::sql::{ScriptVariables, SqlBackend, SqlExec, SqlOptions, SqlParam, SqlTools};
+use crate::sql::{
+    ScriptVariables, SqlBackend, SqlExec, SqlLogin, SqlOptions, SqlParam, SqlTarget, SqlTools,
+};
 
 pub mod base_free_cf;
 pub mod cf_load_stage;
@@ -1190,15 +1192,24 @@ fn activate_staged_main_verified_inner(
         &args.sql_pwd_env,
     );
     let user = args.sql_user.as_deref();
-    let sql = stage_sql_with_certificate_policy(
-        args.sqlcmd.as_deref(),
-        args.bcp_executable.as_deref(),
-        &args.server,
-        user,
-        password.as_deref(),
-        &args.sql_pwd_env,
-        args.sqlcmd_trust_cert,
-    )?;
+    let sql = if args.retain_for_undo {
+        guarded_online_undo_sql(
+            &args.server,
+            user,
+            password.as_deref(),
+            args.sqlcmd_trust_cert,
+        )?
+    } else {
+        stage_sql_with_certificate_policy(
+            args.sqlcmd.as_deref(),
+            args.bcp_executable.as_deref(),
+            &args.server,
+            user,
+            password.as_deref(),
+            &args.sql_pwd_env,
+            args.sqlcmd_trust_cert,
+        )?
+    };
     let live_sql_version = args
         .live_checkpoint
         .then(|| {
@@ -9050,6 +9061,22 @@ pub(crate) fn source_stage_sql(args: &MssqlStageSourceObjectsArgs) -> Result<Sql
         &args.sql_pwd_env,
         args.trust_server_certificate,
     )
+}
+
+pub(crate) fn guarded_online_undo_sql(
+    server: &str,
+    user: Option<&str>,
+    password: Option<&str>,
+    trust_server_certificate: bool,
+) -> Result<SqlExec> {
+    // Pooled connections return to their login database. Keep idle connections
+    // out of the database whose session census must be empty during undo.
+    SqlExec::sql_server(SqlTarget {
+        server: server.to_owned(),
+        database: Some("master".to_owned()),
+        login: SqlLogin::from_user(user, password),
+        trust_server_certificate,
+    })
 }
 
 fn stage_sql_with_certificate_policy(
@@ -18478,6 +18505,20 @@ mod tests {
             expected.extend(["-a", "65535", "-b", "2000", "-h", "TABLOCK", "-T"]);
             assert_eq!(args, expected);
         }
+    }
+
+    #[test]
+    fn guarded_online_undo_leaves_idle_pool_connections_outside_the_target() {
+        let sql = super::guarded_online_undo_sql(
+            "tcp:127.0.0.1,14409",
+            Some("test-login"),
+            Some("test-password"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(sql.target().database.as_deref(), Some("master"));
+        assert!(!sql.target().trust_server_certificate);
+        assert!(sql.client().is_some());
     }
 
     #[test]

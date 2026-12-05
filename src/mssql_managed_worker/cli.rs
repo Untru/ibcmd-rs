@@ -301,9 +301,14 @@ struct Failure {
 impl Failure {
     fn public_reason(&self) -> String {
         match &self.error {
-            Some(error) => {
-                super::retained_diagnostic(error).unwrap_or_else(|| "outcome unproved".into())
-            }
+            Some(error) => super::retained_diagnostic(error)
+                .or_else(|| {
+                    error
+                        .downcast_ref::<tiberius::error::Error>()?
+                        .code()
+                        .map(|code| format!("SQL Server error {code}; outcome unproved"))
+                })
+                .unwrap_or_else(|| "outcome unproved".into()),
             None => "internal panic; outcome unproved".into(),
         }
     }
@@ -638,15 +643,12 @@ pub(crate) fn activate(
         &args.sql_pwd_env,
     )?;
     if args.retain_for_undo {
-        let sql = crate::sql::SqlExec::from_options(crate::sql::SqlOptions {
-            sqlcmd: None,
-            bcp: None,
-            server: &args.server,
-            user: Some(&resolved.sql_user),
-            password: Some(&resolved.sql_password),
-            password_env: &args.sql_pwd_env,
-            trust_server_certificate: args.sqlcmd_trust_cert,
-        })?;
+        let sql = crate::mssql::guarded_online_undo_sql(
+            &args.server,
+            Some(&resolved.sql_user),
+            Some(&resolved.sql_password),
+            args.sqlcmd_trust_cert,
+        )?;
         super::preflight_online_undo(&sql)?;
     }
     let created = fresh(
