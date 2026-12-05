@@ -197,6 +197,31 @@ fn exact_1529_uses_the_reserved_catalog_slots_before_advancing_the_header() {
                 .is_err()
         );
     }
+    // A removal of the highest allocation followed by reuse of a lower
+    // vacant number would also evict the highest historical entry. This
+    // would produce unmeasured trailing slack under the retained header.
+    // It must not publish a ledger the next exact-profile apply cannot read.
+    let retire_maximum = stage([vec![1003], vec![1002]]);
+    let mut tail = published(&input, &result, &third, &retire_maximum);
+    tail.staged.deleted = Some(
+        ibcmd_restructure_engine::restructure::names::deflate(
+            format!("\u{feff}1,\"{}\",1", Uuid::from_u128(1004)).as_bytes(),
+        )
+        .unwrap(),
+    );
+    let retired_tail = advance(&tail, NameAllocation::Platform85_1529);
+    let reuse_lower = stage([vec![1003], vec![1002, 1005]]);
+    let tail = published(&tail, &retired_tail, &retire_maximum, &reuse_lower);
+    let refused = incremental(
+        &tail,
+        &PlanOptions {
+            name_allocation: NameAllocation::Platform85_1529,
+            ..Default::default()
+        },
+    )
+    .err()
+    .expect("unmeasured trailing historical eviction was admitted");
+    assert!(format!("{refused:#}").contains("unproven trailing allocation gap"));
     let fourth = stage([vec![1003], vec![1002, 1004, 1005]]);
     let input = published(&input, &result, &third, &fourth);
     assert_eq!(
