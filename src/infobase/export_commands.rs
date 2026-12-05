@@ -258,6 +258,7 @@ pub fn objects(args: &InfobaseConfigExportArgs, names: &[String], recursive: boo
             object_recursion: Some(recursive),
             select_objects: Some(crate::stored_objects::stored_rows_selected),
             native_versions: false,
+            source_policy: ibcmd_core::source_policy::SourceOperationPolicy::Source,
         },
     )?;
     report.ensure_selected_complete()?;

@@ -1011,8 +1011,13 @@ fn public_file_spreadsheet_import_and_export_accept_complete_large_source() {
         assert_eq!(root.matches("</ChildObjects>").count(), 1);
         fs::write(
             configuration,
-            root.replacen("\t\t</ChildObjects>", &format!("\t\t\t<CommonTemplate>{NAME}</CommonTemplate>\r\n\t\t</ChildObjects>"), 1),
-        ).unwrap();
+            root.replacen(
+                "\t\t</ChildObjects>",
+                &format!("\t\t\t<CommonTemplate>{NAME}</CommonTemplate>\r\n\t\t</ChildObjects>"),
+                1,
+            ),
+        )
+        .unwrap();
         let descriptor_name = format!("CommonTemplates/{NAME}.xml");
         let descriptor = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/1c-fixtures/coverage")
@@ -1025,21 +1030,46 @@ fn public_file_spreadsheet_import_and_export_accept_complete_large_source() {
         let base = dir.join("base");
         let platform_arg: std::ffi::OsString = format!("--platform={platform}").into();
         ok(&run_without_platform(&[
-            "infobase".into(), "create".into(), db_path(&base), platform_arg.clone(),
-            "--create-database".into(), "--locale=en_US".into(),
+            "infobase".into(),
+            "create".into(),
+            db_path(&base),
+            platform_arg.clone(),
+            "--create-database".into(),
+            "--locale=en_US".into(),
         ]));
-        let import = || run_without_platform(&[
-            "infobase".into(), "config".into(), "import".into(), db_path(&base),
-            platform_arg.clone(), source.clone().into_os_string(),
-        ]);
-        let apply = || run_without_platform(&[
-            "infobase".into(), "config".into(), "apply".into(), db_path(&base),
-            platform_arg.clone(), "--dynamic=disable".into(), "--force".into(),
-        ]);
+        let import = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                source.clone().into_os_string(),
+            ])
+        };
+        let apply = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                db_path(&base),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+                "--force".into(),
+            ])
+        };
         let verify_export = |output: &Path, expected: &[u8], active: bool| {
             let before = fs::read(base.join("1Cv8.1CD")).unwrap();
-            let mut args = vec!["infobase".into(), "config".into(), "export".into(), db_path(&base), platform_arg.clone()];
-            if active { args.push("--db".into()); }
+            let mut args = vec![
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(&base),
+                platform_arg.clone(),
+            ];
+            if active {
+                args.push("--db".into());
+            }
             args.push(output.as_os_str().to_owned());
             ok(&run_without_platform(&args));
             assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), before);
@@ -1056,21 +1086,36 @@ fn public_file_spreadsheet_import_and_export_accept_complete_large_source() {
             fs::write(&body, expected).unwrap();
             // This is the verified public command; no verification-off switch.
             ok(&import());
-            let staged = ibcmd_filedb::FileDb::open(&base).unwrap().config_rows("CONFIGSAVE").unwrap();
-            let mut rows = staged.iter().filter(|row| row.file_name == KEY).collect::<Vec<_>>();
+            let staged = ibcmd_filedb::FileDb::open(&base)
+                .unwrap()
+                .config_rows("CONFIGSAVE")
+                .unwrap();
+            let mut rows = staged
+                .iter()
+                .filter(|row| row.file_name == KEY)
+                .collect::<Vec<_>>();
             rows.sort_unstable_by_key(|row| row.part_no);
             assert!(!rows.is_empty());
-            let packed = rows.iter().flat_map(|row| row.binary.iter().copied()).collect::<Vec<_>>();
+            let packed = rows
+                .iter()
+                .flat_map(|row| row.binary.iter().copied())
+                .collect::<Vec<_>>();
             for (part, row) in rows.iter().enumerate() {
                 assert_eq!(row.part_no as usize, part);
                 assert_eq!(row.data_size as usize, packed.len());
             }
-            let plain = ibcmd_compiler::compiler::bodies::mxl_native::inflate_template_patch_with_policy(
-                &packed, SourceOperationPolicy::Source, &mut || Ok(()),
-            ).unwrap();
+            let plain =
+                ibcmd_compiler::compiler::bodies::mxl_native::inflate_template_patch_with_policy(
+                    &packed,
+                    SourceOperationPolicy::Source,
+                    &mut || Ok(()),
+                )
+                .unwrap();
             assert!(plain.len() > 8 * 1024 * 1024);
             assert!(plain.len() > packed.len() * 200);
-            let bounded = ibcmd_rs::mssql_dump::try_extract_moxel_spreadsheet_xml(&packed, &BTreeMap::new()).unwrap_err();
+            let bounded =
+                ibcmd_rs::mssql_dump::try_extract_moxel_spreadsheet_xml(&packed, &BTreeMap::new())
+                    .unwrap_err();
             assert_eq!(bounded.code(), "mxl.decoder.binary-container");
             verify_export(&dir.join(format!("staged-{index}")), expected, false);
             if index == 1 {

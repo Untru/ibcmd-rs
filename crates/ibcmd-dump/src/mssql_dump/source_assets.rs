@@ -27,8 +27,7 @@ use super::{
     parse_exchange_plan_content_extension, parse_form_body_blob, parse_home_page_work_area_blob,
     parse_metadata_type_pattern, parse_non_zero_uuid, parse_role_rights_blob, parse_uuid_field,
     sanitize_source_path_segment, scan_1c_braced_value, skip_ascii_ws_at, split_1c_braced_fields,
-    standard_picture_name, try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy,
-    unpack_module_blob_text, xml_bool,
+    standard_picture_name, unpack_module_blob_text, xml_bool,
 };
 #[cfg(test)]
 use super::{MxlDiagnostic, MxlDiagnosticStage};
@@ -3453,6 +3452,7 @@ fn write_source_asset_inner(
                 context.object_refs,
                 context.moxel_generated_types,
                 context.chart_series_names,
+                context.moxel_source_policy,
                 &asset.primary_path,
             )?;
             let xml = if context.source_version == InfobaseConfigSourceVersion::V2_20 {
@@ -3529,13 +3529,15 @@ fn extract_moxel_source_asset_xml(
     object_refs: &BTreeMap<String, String>,
     generated_types: &BTreeMap<String, String>,
     chart_series_names: MoxelChartSeriesAutomaticName,
+    source_policy: ibcmd_core::source_policy::SourceOperationPolicy,
     source_path: &Path,
 ) -> Result<String> {
-    try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
+    super::moxel_entry::try_extract_moxel_spreadsheet_xml_with_source_policy(
         bytes,
         object_refs,
         generated_types,
         chart_series_names,
+        source_policy,
     )
     .with_context(|| {
         format!(
@@ -3556,6 +3558,7 @@ mod mxl_source_asset_tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             MoxelChartSeriesAutomaticName::Stored,
+            ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
             Path::new("Templates/Example/Ext/Template.xml"),
         )
         .unwrap_err();

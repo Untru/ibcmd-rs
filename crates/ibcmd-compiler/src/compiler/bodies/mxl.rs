@@ -2,8 +2,8 @@
 
 pub(crate) use ibcmd_compiler_families::compiler::bodies::mxl::decode_evidenced_mxl;
 pub use ibcmd_compiler_families::compiler::bodies::mxl::{
-    MxlBody, MxlCodecError, MxlCodecProfile, decode_compatible_mxl, decode_inflated_compatible_mxl,
-    decode_mxl,
+    MxlBody, MxlCodecError, MxlCodecProfile, decode_compatible_mxl,
+    decode_compatible_mxl_with_policy, decode_inflated_compatible_mxl, decode_mxl,
 };
 
 use super::mxl_native::pack_moxel_spreadsheet_blob_for_configuration_xml_import;

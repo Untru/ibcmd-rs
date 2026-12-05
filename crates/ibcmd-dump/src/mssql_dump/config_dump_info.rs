@@ -1687,6 +1687,7 @@ pub fn read_config_dump_info_reusing(
             object_recursion: None,
             select_objects: None,
             native_versions: false,
+            source_policy: SourceOperationPolicy::Bounded,
         },
     )?;
     if profile_native_inventory() {

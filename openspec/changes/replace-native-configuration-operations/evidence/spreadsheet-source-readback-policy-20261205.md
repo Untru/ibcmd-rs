@@ -1,0 +1,87 @@
+# Verified source and ordinary XML export use the MXL Source policy (#817)
+
+## Actual RED and scope
+
+The source-only harness `dc72c1cacb9f93f8d0062dba326ded055e9ef065` ran against
+sealed `b958f5af57670f8aa6c01e89a2a8640b858504c5` / SHA-256
+`f954758062e016bdab7eaca3d09ec60f0450a5b68a42f0761041d1b3b9196943`,
+fixture pin `0b42ad11c12cbeda47e11495a2dfcabd8171ac9f`, File
+8.3.27.2214, no native operations. `create` returned 0. The verified public
+`infobase config import` returned 4294967295 with the following diagnostic
+before writing ConfigSave:
+
+```text
+MXL decoder [mxl.decoder.binary-container]: native MXL codec rejected data:
+native payload codec rejected data: payload resource limit rejected input:
+decoded payload ratio 5865472/29296 exceeds the configured maximum 200:1
+```
+
+The exact generated fixture comprises 4,500 ordinary one-cell rows, with
+2,048 ASCII characters in each cell except a short first cell. This is an
+authored, valid SpreadsheetDocument under the ordinary compiler grammar,
+not a fabricated compressed payload. The stage compiler already selected
+Source, but its independent verification reached the bounded exporter.
+The immutable local receipt's SHA-256 is
+`c499168c87833890c2b4431c630b776d40564ddd79fdc7c82dc96242f1fa33ea`;
+cleanup inventoried and removed 9 files / 24,081,641 bytes, and the exact
+owned case directory was absent. The 8.5.1 case was not started after RED.
+
+The failing public File integration regression was committed first at
+`938197763822dc91beb20bc7232cb2296e739793`. The old product's RED is the
+actual sealed public command above, **not** a claimed execution of the new
+Rust test.
+
+## Correction
+
+`stage_guard::compare_state` calls `export_staged_state`, whose streamed
+dump context routes the SpreadsheetDocument row through `write_source_asset`
+and `moxel_entry`, finally calling `decode_compatible_mxl` and the standalone
+bounded `native::inflate`. Normal public `infobase config export` and
+`export objects` share that same streamed source-asset path.
+
+The correction explicitly carries `SourceOperationPolicy::Source` at these
+source operation callers. The diagnostic `DumpHooks::default`, research
+`mssql-dump-config`, editor/standalone/compatibility extraction and strict
+profile decoder keep `Bounded`. The chart label policy remains independent.
+Only the MOXCEL source-asset extraction uses the additional hook.
+
+The new explicit Source MOXCEL decoder delegates to the existing complete
+`template_payload::decode_text_source`: it validates StreamEnd, trailing
+bytes, counter/allocation errors and checks cancellation during inflation.
+The same compatible native framing, UTF-8, root shape, derived node count,
+depth and grammar checks are used. The outline's separate historical
+plaintext byte ceiling remains for bounded calls; Source uses the same
+outline scanner without that compatibility byte quota. The already-typed
+Source fresh compilation and retained-language paths use the same policy
+when re-reading their plaintext. Cancellation checks bracket grammar and
+XML conversion as well, before any source result can be published. Typed
+storage errors are preserved through the codec, with the existing typed
+MXL diagnostic at the dump boundary. No verification is disabled, and no
+new dependence or data-derived policy selection is introduced.
+
+## Verification still required
+
+Source and test preparation only: Rustfmt from the installed pinned 1.95.0
+toolchain, `git diff --check`, no Cargo, native platform, SQL or infobase
+execution after the correction. Required targeted checks on the integrated
+candidate (not yet claimed green):
+
+```text
+cargo test --locked -p ibcmd-compiler-families source_outline_retains_grammar_but_not_the_standalone_byte_budget
+cargo test --locked -p ibcmd-compiler authored_spreadsheet_patch_crosses_legacy_eight_mib_limit
+cargo test --locked -p ibcmd-dump moxel_exact_parity_tests
+cargo test --locked -p ibcmd-dump mxl_source_asset_tests
+cargo test --locked -p ibcmd-rs --test integration file_infobase::public_file_spreadsheet_import_and_export_accept_complete_large_source --no-default-features -- --nocapture
+```
+
+The compiler test checks the actual generated large row's exact decoded
+bytes, bounded refusal, truncated/trailing compressed data, invalid MOXCEL
+root and typed interrupted Source decode. The outline test checks the
+compatibility boundary arithmetically (without creating a huge fixture)
+and matching grammar acceptance/refusal. The File regression checks both
+exact profile imports, physical complete body greater than 8 MiB, bounded
+diagnostic refusal, independent source events and unrelated files, active
+versus staged readback and retained single-cell modification. Finally rerun
+the reviewed own-only File harness both profiles against a fresh clean
+sealed build. The actual full lifecycle and broader large format families
+remain unclaimed until those receipts and required gates are green.

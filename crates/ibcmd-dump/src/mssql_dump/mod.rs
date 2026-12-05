@@ -63,6 +63,7 @@ use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::characteristics::Characteristics;
 use ibcmd_core::diagnostic::{MetadataSourceFailureClass, ObjectPath};
 use ibcmd_core::family::FamilyId;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_core::storage::StorageImage;
 // The indexes a form is parsed against (`FormParseContext`'s fields) are the
 // `ibcmd-form-body` crate's; `mssql_dump`'s modules reach them by their old
@@ -2086,6 +2087,7 @@ pub fn dump_config_with_sql(
             object_recursion: None,
             select_objects: None,
             native_versions: false,
+            source_policy: SourceOperationPolicy::Bounded,
             sink: None,
         },
     )
@@ -2097,6 +2099,10 @@ pub fn dump_config_with_sql(
 #[derive(Default)]
 #[doc(hidden)]
 pub struct DumpHooks {
+    /// Only an ordinary, explicitly selected source export/verification
+    /// opts into the source resource policy at the MOXCEL asset boundary.
+    /// Research and diagnostic callers retain the bounded default.
+    pub source_policy: SourceOperationPolicy,
     /// Capability-checked immutable Config rows, through the existing offline reader.
     pub rows_snapshot: Option<Arc<BTreeMap<String, Arc<Vec<u8>>>>>,
     /// The database handle to read with, whose connections the caller keeps
@@ -2957,6 +2963,7 @@ fn dump_config_inner(
             args.extract_metadata_xml,
             source_version,
             args.chart_series_names,
+            hooks.source_policy,
             args.collect_all_source_asset_diagnostics,
             model_export::requested(args.model_export, args.legacy_export),
             hooks.sink.clone(),
@@ -3216,6 +3223,7 @@ pub fn export_staged_state(
             true,
             source_version,
             MoxelChartSeriesAutomaticName::Stored,
+            SourceOperationPolicy::Source,
             false,
             model_export::requested(false, false),
             Some(sink),
@@ -3969,6 +3977,7 @@ struct DumpRowContext<'a> {
     table: &'a str,
     source_version: InfobaseConfigSourceVersion,
     chart_series_names: MoxelChartSeriesAutomaticName,
+    moxel_source_policy: SourceOperationPolicy,
     empty_dcs_picture: ibcmd_schema::dcs_picture_values::EmptyPictureSpelling,
     write_binary_rows: bool,
     inflate: bool,
@@ -4711,6 +4720,7 @@ fn dump_table_rows_with_options_mode(
         table,
         source_version,
         chart_series_names: MoxelChartSeriesAutomaticName::Stored,
+        moxel_source_policy: SourceOperationPolicy::Bounded,
         empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,
@@ -5066,6 +5076,7 @@ fn dump_table_rows_streamed(
     extract_metadata_xml: bool,
     source_version: InfobaseConfigSourceVersion,
     chart_series_names: MoxelChartSeriesAutomaticName,
+    moxel_source_policy: SourceOperationPolicy,
     collect_all_source_asset_diagnostics: bool,
     model_export: bool,
     sink: Option<Arc<dyn FileSink>>,
@@ -6570,6 +6581,7 @@ fn dump_table_rows_streamed(
         table,
         source_version,
         chart_series_names,
+        moxel_source_policy,
         empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,

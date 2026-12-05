@@ -37,7 +37,10 @@ use quick_xml::escape::{resolve_xml_entity, unescape};
 use quick_xml::events::{BytesStart, Event};
 
 use ibcmd_compiler_families::compiler::{
-    bodies::mxl::{MOXCEL_HEADER, verify_compatible_mxl_plain, verify_evidenced_mxl_plain},
+    bodies::mxl::{
+        MOXCEL_HEADER, verify_compatible_mxl_plain_with_policy,
+        verify_evidenced_mxl_plain_with_policy,
+    },
     families::template_payload,
 };
 use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
@@ -205,7 +208,7 @@ pub fn compile_spreadsheet_template_with_policy(
     )?;
     check()?;
     let plain = source_parts(&[MOXCEL_HEADER, b"\xef\xbb\xbf", body.as_bytes()], check)?;
-    verify_evidenced_mxl_plain(&plain)?;
+    verify_evidenced_mxl_plain_with_policy(&plain, policy)?;
     check()?;
     pack_source_plain(&plain, check)
 }
@@ -311,18 +314,19 @@ pub fn preserve_spreadsheet_language_with_policy(
     policy: SourceOperationPolicy,
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<Vec<u8>> {
-    use crate::compiler::families::native::{outline, required_list, required_token};
+    use crate::compiler::families::native::{outline_with_policy, required_list, required_token};
     use ibcmd_form_body::record_text::scan_braced_fields;
     const HEADER: &[u8] = b"MOXCEL\0\x08\0\x01\0\x0c\0";
     const BOM: &[u8] = b"\xef\xbb\xbf";
     fn language(
         plain: &[u8],
+        policy: SourceOperationPolicy,
     ) -> Result<(
         &str,
         std::ops::Range<usize>,
         Vec<crate::compiler::families::native::NativeValue>,
     )> {
-        verify_compatible_mxl_plain(plain)?;
+        verify_compatible_mxl_plain_with_policy(plain, policy)?;
         ensure!(
             plain.starts_with(HEADER),
             "template language patch requires the native MOXCEL header"
@@ -332,7 +336,7 @@ pub fn preserve_spreadsheet_language_with_policy(
             body.starts_with(BOM),
             "template language patch requires UTF-8 BOM"
         );
-        let parsed = outline(body, 4, 0)?;
+        let parsed = outline_with_policy(body, 4, 0, policy)?;
         ensure!(
             parsed.head[0].as_token() == Some("8")
                 && parsed.head[1].as_token() == Some("1")
@@ -370,9 +374,9 @@ pub fn preserve_spreadsheet_language_with_policy(
     }
     let base_plain = inflate_template_patch_with_policy(base, policy, check)?;
     let compiled_plain = inflate_template_patch_with_policy(compiled, policy, check)?;
-    let (base_text, base_range, base_settings) = language(&base_plain)?;
+    let (base_text, base_range, base_settings) = language(&base_plain, policy)?;
     check()?;
-    let (compiled_text, compiled_range, compiled_settings) = language(&compiled_plain)?;
+    let (compiled_text, compiled_range, compiled_settings) = language(&compiled_plain, policy)?;
     check()?;
     if base_settings != compiled_settings
         || base_text[base_range.clone()] == compiled_text[compiled_range.clone()]
@@ -393,7 +397,7 @@ pub fn preserve_spreadsheet_language_with_policy(
             ],
             check,
         )?;
-        verify_compatible_mxl_plain(&patched)?;
+        verify_compatible_mxl_plain_with_policy(&patched, policy)?;
         check()?;
         return pack_source_plain(&patched, check);
     }
@@ -3663,6 +3667,43 @@ mod tests {
             )
             .unwrap(),
             text.as_bytes()
+        );
+        // Public stage verification/export consumes the same packed row.
+        // Source admission must not change the compatible reader's grammar,
+        // complete-stream validation or its explicitly bounded contract.
+        use crate::compiler::bodies::mxl::{
+            MxlCodecError, decode_compatible_mxl, decode_compatible_mxl_with_policy,
+        };
+        assert!(decode_compatible_mxl(&compiled).is_err());
+        let decode = |bytes: &[u8]| {
+            decode_compatible_mxl_with_policy(bytes, SourceOperationPolicy::Source, &mut || Ok(()))
+        };
+        assert_eq!(decode(&compiled).unwrap().plaintext(), text.as_bytes());
+        assert!(decode(&compiled[..compiled.len() - 1]).is_err());
+        let mut trailing = compiled.clone();
+        trailing.push(0);
+        assert!(decode(&trailing).is_err());
+        let invalid_shape = text.replacen("{8,1,12,", "{8,2,12,", 1);
+        assert_ne!(invalid_shape, text);
+        let invalid_shape = pack_source_plain(invalid_shape.as_bytes(), &mut || Ok(())).unwrap();
+        assert!(decode(&invalid_shape).is_err());
+        let mut checks = 0;
+        let cancelled = decode_compatible_mxl_with_policy(
+            &compiled,
+            SourceOperationPolicy::Source,
+            &mut || {
+                checks += 1;
+                if checks >= 4 {
+                    Err(StorageBuildError::Interrupted("source MXL test".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            cancelled,
+            MxlCodecError::Storage(StorageBuildError::Interrupted("source MXL test".to_owned()))
         );
         let restored = preserve_spreadsheet_language_with_policy(
             &base,

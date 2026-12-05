@@ -503,6 +503,7 @@ fn export_config_report_policy(
         &dump_args,
         crate::mssql_dump::DumpHooks {
             native_versions,
+            source_policy: ibcmd_core::source_policy::SourceOperationPolicy::Source,
             ..Default::default()
         },
     )?;

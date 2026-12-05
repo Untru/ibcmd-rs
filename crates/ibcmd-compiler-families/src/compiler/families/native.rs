@@ -6,6 +6,7 @@ use std::fmt::{self, Display, Formatter};
 use ibcmd_cf::payload::{PayloadEncoding, decode_payload, encode_payload};
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_core::limits::ResourceLimits;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 
 const UTF8_BOM: &[u8; 3] = b"\xef\xbb\xbf";
 /// Two ERP УХ common templates (the АТОЛ and Масса-К driver packages) decode
@@ -924,12 +925,18 @@ pub struct NativeRootOutline {
 
 /// [`parse`]'s outline: the same acceptance and the same errors.
 pub fn outline(input: &[u8], head: usize, tail: usize) -> Result<NativeRootOutline, NativeError> {
-    if input.len() > MAX_PLAIN_BYTES {
-        return Err(NativeError::PlainPayloadTooLarge {
-            maximum: MAX_PLAIN_BYTES,
-            actual: input.len(),
-        });
-    }
+    outline_with_policy(input, head, tail, SourceOperationPolicy::Bounded)
+}
+
+/// Source framing scans the same complete grammar and derived node count,
+/// without the standalone plaintext byte budget.
+pub fn outline_with_policy(
+    input: &[u8],
+    head: usize,
+    tail: usize,
+    policy: SourceOperationPolicy,
+) -> Result<NativeRootOutline, NativeError> {
+    check_outline_plain_size(input.len(), policy)?;
     if !input.starts_with(UTF8_BOM) {
         return Err(NativeError::MissingBom);
     }
@@ -946,6 +953,16 @@ pub fn outline_without_bom(
     head: usize,
     tail: usize,
 ) -> Result<NativeRootOutline, NativeError> {
+    outline_without_bom_with_policy(input, head, tail, SourceOperationPolicy::Bounded)
+}
+
+/// The no-BOM variant of the checked source outline.
+pub fn outline_without_bom_with_policy(
+    input: &[u8],
+    head: usize,
+    tail: usize,
+    policy: SourceOperationPolicy,
+) -> Result<NativeRootOutline, NativeError> {
     let total =
         input
             .len()
@@ -954,15 +971,23 @@ pub fn outline_without_bom(
                 maximum: MAX_PLAIN_BYTES,
                 actual: usize::MAX,
             })?;
-    if total > MAX_PLAIN_BYTES {
+    check_outline_plain_size(total, policy)?;
+    let mut parser = NativeParser::new(input);
+    parser.max_nodes = total.saturating_add(1);
+    parser.outline_document(head, tail)
+}
+
+fn check_outline_plain_size(
+    total: usize,
+    policy: SourceOperationPolicy,
+) -> Result<(), NativeError> {
+    if policy == SourceOperationPolicy::Bounded && total > MAX_PLAIN_BYTES {
         return Err(NativeError::PlainPayloadTooLarge {
             maximum: MAX_PLAIN_BYTES,
             actual: total,
         });
     }
-    let mut parser = NativeParser::new(input);
-    parser.max_nodes = total.saturating_add(1);
-    parser.outline_document(head, tail)
+    Ok(())
 }
 
 impl NativeParser<'_> {
@@ -1264,6 +1289,34 @@ impl Error for NativeError {}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_outline_retains_grammar_but_not_the_standalone_byte_budget() {
+        use super::*;
+        assert!(check_outline_plain_size(MAX_PLAIN_BYTES, SourceOperationPolicy::Bounded).is_ok());
+        assert!(matches!(
+            check_outline_plain_size(MAX_PLAIN_BYTES + 1, SourceOperationPolicy::Bounded),
+            Err(NativeError::PlainPayloadTooLarge { .. })
+        ));
+        assert!(
+            check_outline_plain_size(MAX_PLAIN_BYTES + 1, SourceOperationPolicy::Source).is_ok()
+        );
+        for bytes in [b"{1,2}".as_slice(), b"{1,{2,\"abc\"}}"] {
+            let bounded = outline_without_bom(bytes, 2, 1).unwrap();
+            assert_eq!(
+                outline_without_bom_with_policy(bytes, 2, 1, SourceOperationPolicy::Source)
+                    .unwrap(),
+                bounded
+            );
+        }
+        for malformed in [b"{1,}".as_slice(), b"{1}tail", b"{\"bad\xff\"}"] {
+            assert!(outline_without_bom(malformed, 2, 1).is_err());
+            assert!(
+                outline_without_bom_with_policy(malformed, 2, 1, SourceOperationPolicy::Source)
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn borrowed_descriptor_scanner_keeps_canonical_grammar_and_ancestor_header_order() {
         for text in [

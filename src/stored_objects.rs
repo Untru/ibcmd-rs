@@ -1336,6 +1336,7 @@ impl StoredConfiguration {
             object_recursion: selected.map(|_| false),
             select_objects: Some(stored_rows_selected),
             native_versions: false,
+            source_policy: ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
             sink: Some(sink.clone()),
         };
         let report = if selected.is_some() {

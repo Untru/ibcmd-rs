@@ -5,11 +5,14 @@ use std::fmt::{self, Display, Formatter};
 
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::profile::EffectiveProfile;
+use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
 
 use super::{BodyProfileError, SelectedBodyProfile};
 use crate::compiler::families::native::{
-    NativeError, exact_token, inflate, outline, outline_without_bom, required_list, required_token,
+    NativeError, exact_token, inflate, outline_with_policy, outline_without_bom_with_policy,
+    required_list, required_token,
 };
+use crate::compiler::families::template_payload;
 
 const LAYOUT_KEY: &str = "bootstrap.body.mxl.layout";
 const LAYOUT: &str = "moxel-v8-raw-deflate-v1";
@@ -77,28 +80,68 @@ pub fn decode_compatible_mxl(blob: &[u8]) -> Result<MxlBody, MxlCodecError> {
     decode(blob, false)
 }
 
+/// The normal source-operation decoder reads the same compatible MOXCEL
+/// grammar. Only its raw payload resource accounting differs from the
+/// explicit standalone/diagnostic decoder.
+pub fn decode_compatible_mxl_with_policy(
+    blob: &[u8],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<MxlBody, MxlCodecError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return decode_compatible_mxl(blob);
+    }
+    check().map_err(MxlCodecError::Storage)?;
+    let plain = template_payload::decode_text_source(blob, check).map_err(|error| match error {
+        ibcmd_cf::payload::PayloadDecodeError::Storage(source) => MxlCodecError::Storage(source),
+        other => MxlCodecError::Native(other.to_string()),
+    })?;
+    check().map_err(MxlCodecError::Storage)?;
+    let body = decode_plain(plain, false, false, policy)?;
+    check().map_err(MxlCodecError::Storage)?;
+    Ok(body)
+}
+
 /// Decode a retained `Config_inflated` MOXCEL payload.  It shares the exact
 /// signature, framing and body-shape checks of the compatible blob decoder;
 /// only the outer deflate layer has already been removed by the dump reader.
 #[doc(hidden)]
 pub fn decode_inflated_compatible_mxl(plain: &[u8]) -> Result<MxlBody, MxlCodecError> {
-    decode_plain(plain.to_vec(), false, true)
+    decode_plain(plain.to_vec(), false, true, SourceOperationPolicy::Bounded)
 }
 
 /// The exact same retained framing/shape check, without duplicating the
 /// already validated complete plaintext for an owner that only needs proof.
 pub fn verify_compatible_mxl_plain(plain: &[u8]) -> Result<(), MxlCodecError> {
-    verify_plain(plain, false)
+    verify_compatible_mxl_plain_with_policy(plain, SourceOperationPolicy::Bounded)
+}
+
+pub fn verify_compatible_mxl_plain_with_policy(
+    plain: &[u8],
+    policy: SourceOperationPolicy,
+) -> Result<(), MxlCodecError> {
+    verify_plain(plain, false, policy)
 }
 
 /// Strict fresh-writer readback, reusing the ordinary body grammar. The
 /// caller owns the independent complete raw-DEFLATE validation.
 pub fn verify_evidenced_mxl_plain(plain: &[u8]) -> Result<(), MxlCodecError> {
-    verify_plain(plain, true)
+    verify_evidenced_mxl_plain_with_policy(plain, SourceOperationPolicy::Bounded)
 }
 
-fn verify_plain(plain: &[u8], strict: bool) -> Result<(), MxlCodecError> {
-    validate_plain(plain, strict, true)?;
+pub fn verify_evidenced_mxl_plain_with_policy(
+    plain: &[u8],
+    policy: SourceOperationPolicy,
+) -> Result<(), MxlCodecError> {
+    verify_plain(plain, true, policy)
+}
+
+fn verify_plain(
+    plain: &[u8],
+    strict: bool,
+    policy: SourceOperationPolicy,
+) -> Result<(), MxlCodecError> {
+    validate_plain(plain, strict, true, policy)?;
     std::str::from_utf8(plain)
         .map_err(|_| MxlCodecError::InvalidShape("MOXCEL body is not UTF-8".to_string()))?;
     Ok(())
@@ -115,16 +158,17 @@ pub fn decode_evidenced_mxl(blob: &[u8]) -> Result<MxlBody, MxlCodecError> {
 
 fn decode(blob: &[u8], strict: bool) -> Result<MxlBody, MxlCodecError> {
     let plain = inflate(blob)?;
-    decode_plain(plain, strict, false)
+    decode_plain(plain, strict, false, SourceOperationPolicy::Bounded)
 }
 
 fn decode_plain(
     plain: Vec<u8>,
     strict: bool,
     exact_inflated_framing: bool,
+    policy: SourceOperationPolicy,
 ) -> Result<MxlBody, MxlCodecError> {
     let (body_start, declared_columns, native_fields) =
-        validate_plain(&plain, strict, exact_inflated_framing)?;
+        validate_plain(&plain, strict, exact_inflated_framing, policy)?;
     let plain = String::from_utf8(plain)
         .map_err(|_| MxlCodecError::InvalidShape("MOXCEL body is not UTF-8".to_string()))?;
     Ok(MxlBody {
@@ -139,6 +183,7 @@ fn validate_plain(
     plain: &[u8],
     strict: bool,
     exact_inflated_framing: bool,
+    policy: SourceOperationPolicy,
 ) -> Result<(usize, usize, usize), MxlCodecError> {
     if !plain.starts_with(b"MOXCEL") {
         return Err(MxlCodecError::UnsupportedLayout(
@@ -169,9 +214,9 @@ fn validate_plain(
     // body is checked the way the full parse checks it without building the
     // tree of the rest.
     let native = if strict {
-        outline(&plain[MOXCEL_HEADER.len()..], 4, 6)?
+        outline_with_policy(&plain[MOXCEL_HEADER.len()..], 4, 6, policy)?
     } else {
-        outline_without_bom(&plain[body_start..], 4, 6)?
+        outline_without_bom_with_policy(&plain[body_start..], 4, 6, policy)?
     };
     let Some(field_count) = native.len else {
         return Err(NativeError::Shape {
@@ -252,6 +297,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MxlCodecError {
     Profile(BodyProfileError),
+    Storage(StorageBuildError),
     Native(String),
     Source(String),
     UnsupportedLayout(String),
@@ -263,6 +309,7 @@ impl Display for MxlCodecError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Profile(source) => Display::fmt(source, formatter),
+            Self::Storage(source) => Display::fmt(source, formatter),
             Self::Native(reason) => write!(formatter, "native MXL codec rejected data: {reason}"),
             Self::Source(reason) => write!(formatter, "MXL source cannot be compiled: {reason}"),
             Self::UnsupportedLayout(reason) => {
@@ -278,6 +325,7 @@ impl Error for MxlCodecError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Profile(source) => Some(source),
+            Self::Storage(source) => Some(source),
             _ => None,
         }
     }
