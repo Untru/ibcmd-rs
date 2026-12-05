@@ -125,7 +125,7 @@ fn validate_unsigned_graph(
         CasHash::for_packed_bytes(packed_root) == root,
         "unsigned creation configinfo address mismatch"
     );
-    let manifest = CasManifest::decode_bounded(packed_root)?;
+    let manifest = CasManifest::decode(packed_root)?;
     ensure!(
         manifest.identity().descriptor.is_empty()
             && manifest.identity().storage_format == profile.storage_format()
@@ -248,7 +248,7 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(physical.len(), 3);
-                let manifest = CasManifest::decode_bounded(physical[&graph.root_hash()]).unwrap();
+                let manifest = CasManifest::decode(physical[&graph.root_hash()]).unwrap();
                 assert_eq!(manifest.identity().storage_format, format);
                 assert_eq!(manifest.identity().configuration_id, ids.configuration);
                 assert!(manifest.identity().descriptor.is_empty());
