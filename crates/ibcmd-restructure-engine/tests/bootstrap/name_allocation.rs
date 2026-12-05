@@ -129,8 +129,27 @@ fn exact_1529_uses_the_reserved_catalog_slots_before_advancing_the_header() {
     let input = inputs(&old, &new);
     let legacy = advance(&input, NameAllocation::AppendOnly);
     assert_eq!(legacy.additions().next().unwrap().number, 58);
+    assert!(legacy.vacant_field_numbers.is_empty());
     let exact = advance(&input, NameAllocation::Platform85_1529);
     assert_eq!(exact.additions().next().unwrap().number, 55);
+    assert_eq!(
+        exact.vacant_field_numbers,
+        std::collections::BTreeSet::from([55])
+    );
+    assert!(
+        exact
+            .require_vacant_field_columns([("unrelated", "_Fld55RRef")])
+            .is_err()
+    );
+    assert!(
+        exact
+            .require_vacant_field_columns([("unrelated", "_Fld550RRef"), ("another", "_Fld5_TYPE")])
+            .is_ok()
+    );
+    assert!(exact.phase_sql("@now").unwrap().contains("sys.columns"));
+    assert!(exact.statements().iter().any(|statement| statement.phase
+        == ibcmd_restructure_engine::restructure::plan::Phase::Guard
+        && statement.sql.contains("sys.columns")));
     let names = DbNames::parse(&exact.new_names_text).unwrap();
     assert_eq!(names.max, 57);
     let field = names.entries.last().unwrap();
@@ -160,12 +179,24 @@ fn exact_1529_uses_the_reserved_catalog_slots_before_advancing_the_header() {
     );
     let result = advance(&input, NameAllocation::Platform85_1529);
     assert_eq!(DbNames::parse(&result.new_names_text).unwrap(), prior);
+    assert!(result.vacant_field_numbers.is_empty());
     assert_eq!(result.objects[0].removals.len(), 1);
     assert_eq!(result.objects[0].removals[0].number, 55);
     let third = stage([vec![1003], vec![1002, 1004]]);
     let input = published(&input, &result, &removed, &third);
     let result = advance(&input, NameAllocation::Platform85_1529);
     let names = only_addition(&result, 59, 59);
+    assert_eq!(
+        result.vacant_field_numbers,
+        std::collections::BTreeSet::from([55, 59])
+    );
+    for column in ["_FLD55", "_fld55_type", "_Fld59RRef"] {
+        assert!(
+            result
+                .require_vacant_field_columns([("unrelated", column)])
+                .is_err()
+        );
+    }
     let fourth = stage([vec![1003], vec![1002, 1004, 1005]]);
     let input = published(&input, &result, &third, &fourth);
     assert_eq!(

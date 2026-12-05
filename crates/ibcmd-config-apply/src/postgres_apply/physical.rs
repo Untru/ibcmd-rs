@@ -66,6 +66,28 @@ pub(super) fn relations(connection: &mut PgConnection) -> Result<BTreeSet<String
     Ok(names)
 }
 
+/// Check every actual relation, not just the tables rebuilt by the plan.
+/// The publication holds the catalog and table locks while this runs.
+pub(super) fn require_vacant_field_columns(
+    connection: &mut PgConnection,
+    plan: &crate::restructure::plan::Plan,
+) -> Result<()> {
+    if plan.vacant_field_numbers.is_empty() {
+        return Ok(());
+    }
+    query_on(
+        connection,
+        "SELECT c.relname::text,a.attname::text FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind IN ('r','p','f') AND a.attnum>0 AND NOT a.attisdropped",
+        &[],
+        &mut |mut row| {
+            let table = row.take_text(0)?;
+            let column = row.take_text(1)?;
+            plan.require_vacant_field_columns([(table.as_str(), column.as_str())])
+        },
+    )?;
+    Ok(())
+}
+
 pub(super) fn relation_identities(connection: &mut PgConnection) -> Result<Vec<serde_json::Value>> {
     let mut values = Vec::new();
     query_on(

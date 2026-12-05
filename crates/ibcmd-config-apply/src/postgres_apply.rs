@@ -252,6 +252,9 @@ fn attempt(
     let source = repair::planning_source(transaction.snapshot(), &preparation);
     plan.require_source(source)?;
     plan.require_context_binding(&context.binding(source)?)?;
+    if let Some(structure) = plan.structural_plan() {
+        physical::require_vacant_field_columns(transaction.connection(), structure)?;
+    }
     if let Some((_, pending)) = &preparation {
         pending.require_plan(&plan)?;
     }

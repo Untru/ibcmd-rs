@@ -204,6 +204,14 @@ impl Plan {
         .unwrap();
         sql.push_str(&extension_state_sql("before"));
         writeln!(sql, "-- restructure: guards").unwrap();
+        if let Some(condition) = self.occupied_field_condition() {
+            assert_that(
+                &mut sql,
+                &condition,
+                code::SCHEMA_DRIFTED,
+                "a proposed vacant field number exists in a physical table",
+            );
+        }
         assert_that(
             &mut sql,
             &format!(

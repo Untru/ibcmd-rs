@@ -69,6 +69,12 @@ pub(super) fn prepare(
             && format!("{:x}", Sha256::digest(&old_names)) == plan.old_names_sha256,
         "File structural source names changed"
     );
+    plan.require_vacant_field_columns(session.tables().flat_map(|table| {
+        table
+            .fields
+            .iter()
+            .map(move |field| (table.name.as_str(), field.name.as_str()))
+    }))?;
     for (name, bytes) in [
         (
             ibcmd_restructure::service_cache::DB_NAMES,

@@ -486,6 +486,55 @@ fn exact_1529_retired_field_is_reusable_only_after_the_next_allocation() {
 }
 
 #[test]
+fn exact_1529_vacancy_checks_unrelated_actual_file_columns() {
+    use crate::restructure::plan::NameAllocation;
+    let profile = BootstrapProfile::Platform85;
+    let scratch = fixture();
+    stage(&scratch, rows_with_target(&scratch, profile, 0, "", true));
+    file_apply::apply(&scratch.0, Some(profile)).unwrap();
+    // This relation is absent from both logical DBSchema and DBNames, but
+    // physically occupies a separately reserved field number.
+    let control = ibcmd_filedb::TableDefinition {
+        name: "STRUCTURALCONTROL".into(),
+        fields: vec![ibcmd_filedb::Field {
+            name: "_FLD55RREF".into(),
+            kind: FieldKind::Binary,
+            nullable: false,
+            length: 16,
+            precision: 0,
+            case_insensitive: false,
+        }],
+        indexes: vec![],
+    };
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &control,
+            rows: &[vec![Cell::Binary(vec![7; 16])]],
+        }])
+        .unwrap();
+    stage(&scratch, rows_with_target(&scratch, profile, 12, "", true));
+    let image = scratch.0.join("1Cv8.1CD");
+    let prior = fs::read(&image).unwrap();
+    let backup = fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap();
+    let error = file_apply::apply_with_name_allocation(
+        &scratch.0,
+        Some(profile),
+        NameAllocation::Platform85_1529,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("vacant field number 55"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read(&image).unwrap(), prior);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        backup
+    );
+}
+
+#[test]
 fn platform83_retired_fields_remain_append_only() {
     verify_catalog_retirement(
         BootstrapProfile::Platform83,

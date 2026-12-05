@@ -343,6 +343,9 @@ pub struct Plan {
     pub old_names_sha256: String,
     pub method: Method,
     pub name_allocation: NameAllocation,
+    /// Newly allocated and evicted historical field numbers that must be
+    /// absent from every actual physical relation before publication.
+    pub vacant_field_numbers: BTreeSet<u64>,
     /// The derived caches rewritten with the plan.
     pub caches: Vec<CacheUpdate>,
 }
@@ -460,6 +463,52 @@ impl ObjectPlan {
 }
 
 impl Plan {
+    /// The backend supplies its complete, held physical column inventory.
+    /// Logical DBSchema absence alone does not authorize number reuse.
+    pub fn require_vacant_field_columns<'a>(
+        &self,
+        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
+        if self.vacant_field_numbers.is_empty() {
+            return Ok(());
+        }
+        for (table, column) in columns {
+            if let Some(number) = exact_name_allocation::physical_field_number(column) {
+                anyhow::ensure!(
+                    !self.vacant_field_numbers.contains(&number),
+                    "physical relation {table} still contains {column} for vacant field number {number}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The same vacancy check against SQL Server's actual held table catalog,
+    /// including unrelated relations. Used by both SQL renderers.
+    pub(super) fn occupied_field_condition(&self) -> Option<String> {
+        if self.vacant_field_numbers.is_empty() {
+            return None;
+        }
+        let prefix = format!(
+            "_{}",
+            ibcmd_restructure::names::ATTRIBUTE_FIELD_KIND.to_ascii_lowercase()
+        );
+        let numbers = self
+            .vacant_field_numbers
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        Some(format!(
+            "EXISTS (SELECT 1 FROM sys.columns c JOIN sys.tables t ON t.object_id=c.object_id \
+             CROSS APPLY (VALUES (SUBSTRING(c.name,{start},LEN(c.name)))) f(tail) \
+             WHERE t.schema_id=SCHEMA_ID(N'dbo') AND LEFT(LOWER(c.name),{length})=N'{prefix}' \
+             AND TRY_CONVERT(bigint,LEFT(f.tail,PATINDEX(N'%[^0-9]%',f.tail+N'X')-1)) IN ({numbers}))",
+            start = prefix.len() + 1,
+            length = prefix.len(),
+        ))
+    }
+
     /// Every physical table of every rebuilt object.
     pub fn tables(&self) -> impl Iterator<Item = &TablePlan> {
         self.objects.iter().flat_map(|object| object.tables.iter())
@@ -1270,9 +1319,17 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         new_schema.remove(&object)?;
         new_schema.insert_rebuilt(entry);
     }
-    if let Some(reusable) = &reusable {
-        reusable.finish(&mut running)?;
-    }
+    let vacant_field_numbers = if let Some(reusable) = &reusable {
+        let mut numbers = reusable.finish(&mut running)?;
+        numbers.extend(
+            objects
+                .iter()
+                .flat_map(|object| object.additions.iter().map(|addition| addition.number)),
+        );
+        numbers
+    } else {
+        BTreeSet::new()
+    };
     let new_names_text = running.names_after.to_text();
     let new_names_row = deflate(&new_names_text)?;
     let version = options
@@ -1385,6 +1442,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         old_names_sha256: sha256_hex(&inputs.main_names),
         method: options.method,
         name_allocation: options.name_allocation,
+        vacant_field_numbers,
         caches,
     })
 }
@@ -2685,6 +2743,17 @@ impl Plan {
             Vec::new(),
             None,
         );
+        if let Some(condition) = self.occupied_field_condition() {
+            push(
+                Phase::Guard,
+                "vacant field numbers are absent from SQL Server's physical catalog".to_owned(),
+                format!(
+                    "IF {condition} THROW 51000, 'A proposed vacant field number exists in a physical table', 1;"
+                ),
+                Vec::new(),
+                None,
+            );
+        }
         if self.method == Method::AlterAdd {
             for object in &self.objects {
                 for added in &object.alter {

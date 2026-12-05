@@ -37,6 +37,13 @@ entries and allocate above the maximum.
   Preserve the global header and all unrelated entries. Do not infer the
   broader no-addition or same-UUID reintroduction policy from the measured
   two-Catalog sequence alone.
+- Pass the set of newly allocated and previously retired numbers being
+  evicted to the executor. Check the complete actual locked physical table
+  column inventory, not just the logical DBSchema. Decode the exact decimal
+  `_Fld` number before any type-specific suffix (so `Fld55` cannot be
+  confused with `Fld550`). File checks its held descriptor; PostgreSQL reads
+  the locked physical relation catalog; both SQL Server renderers assert
+  vacancy before rebuilding. Any conflict must refuse publication.
 - Independently bind both retained owner descriptors. For a registration-free
   ExchangePlan, compare the exact unchanged owner shape and ordered byte
   representation of every retained member, permitting only the proven

@@ -9,6 +9,17 @@ use crate::restructure::object::{ObjectFacts, ObjectKind};
 use crate::restructure::schema::{DbSchema, FieldEntry, SqlType, TableView, field_columns};
 use anyhow::{Context, Result, ensure};
 
+/// Native physical names carry the schema-owned field kind and its decimal
+/// allocation before any storage-specific suffix. Keep the whole number so
+/// that Fld55 never matches Fld550 or another field's column.
+pub(super) fn physical_field_number(column: &str) -> Option<u64> {
+    let folded = column.to_ascii_lowercase();
+    let prefix = format!("_{}", ATTRIBUTE_FIELD_KIND.to_ascii_lowercase());
+    let suffix = folded.strip_prefix(&prefix)?;
+    let digits = suffix.bytes().take_while(u8::is_ascii_digit).count();
+    suffix.get(..digits)?.parse().ok()
+}
+
 /// Exact 1529 uses the lowest available number below the published header
 /// before advancing the counter. Previously retired entries are still
 /// occupied during allocation; the measured subsequent allocation removes
@@ -294,9 +305,9 @@ impl ReusableNames {
 
     /// Only the names proved retired at the start of this apply are cleaned
     /// after a subsequent allocation. Current removals remain in the ledger.
-    pub(super) fn finish(&self, running: &mut Running) -> Result<()> {
+    pub(super) fn finish(&self, running: &mut Running) -> Result<BTreeSet<u64>> {
         if !self.allocated || self.previously_retired.is_empty() {
-            return Ok(());
+            return Ok(BTreeSet::new());
         }
         let before = running.names_after.entries.len();
         running.names_after.entries.retain(|entry| {
@@ -306,6 +317,6 @@ impl ReusableNames {
             before - running.names_after.entries.len() == self.previously_retired.len(),
             "1529 retired name census changed during allocation"
         );
-        Ok(())
+        Ok(self.previously_retired.clone())
     }
 }

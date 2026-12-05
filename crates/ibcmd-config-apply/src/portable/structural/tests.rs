@@ -125,6 +125,7 @@ fn structural_cache_policy_preserves_creation_except_explicit_recreation() {
         old_names_sha256: String::new(),
         method: Method::Rebuild,
         name_allocation: Default::default(),
+        vacant_field_numbers: Default::default(),
         caches: vec![
             CacheUpdate {
                 row_name: "recreated.si".into(),
