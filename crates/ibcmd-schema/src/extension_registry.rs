@@ -113,6 +113,22 @@ impl SqlExtensionStorageLayout {
         ("_Version", "timestamp", 8, 0, 0),
     ];
 
+    /// Exact native 2214/1529 SQL Server Config, ConfigSave, ConfigCAS,
+    /// ConfigCASSave and Params catalog: ordinal, name, type, byte width,
+    /// precision, scale. All five relations have the same storage layout.
+    /// Native extension registry controls' frozen catalog SHA-256:
+    /// 15233a9202a22b19cbaf63f46f12804c439d1feef7696195a3f12c43263ba8d2 (2214),
+    /// c0c70f36e7e22b421316d263b1351f89f559a78280e93f58c4eede0e5ccd8ee3 (1529).
+    pub const MSSQL_STORAGE_COLUMNS: &'static [(&'static str, &'static str, i64, i64, i64)] = &[
+        ("FileName", "nvarchar", 256, 0, 0),
+        ("Creation", "datetime2", 6, 19, 0),
+        ("Modified", "datetime2", 6, 19, 0),
+        ("Attributes", "smallint", 2, 5, 0),
+        ("DataSize", "bigint", 8, 19, 0),
+        ("BinaryData", "varbinary", -1, 0, 0),
+        ("PartNo", "int", 4, 10, 0),
+    ];
+
     /// Native PostgreSQL 18.1-2.1C catalogs: name, type namespace, name
     /// and modifier. The 1C `mvarchar` extension defines its own modifier.
     pub const POSTGRES_REGISTRY_COLUMNS: &'static [(

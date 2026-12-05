@@ -44,9 +44,12 @@ use super::{
 use crate::legacy_version::InfobaseConfigSourceVersion;
 use crate::sql::SqlExec;
 
+mod base_snapshot;
 mod defined_types;
 mod form;
 mod project;
+pub(super) use base_snapshot::BaseSnapshot;
+pub use base_snapshot::mssql_extension_base_provider;
 #[doc(hidden)]
 pub use defined_types::{BaseDefinedType, read_base_defined_type};
 #[doc(hidden)]

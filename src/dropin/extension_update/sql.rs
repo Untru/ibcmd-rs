@@ -358,7 +358,7 @@ const MSSQL_RELATIONS: [&str; 12] = [
     "_YearOffset",
 ];
 
-fn mssql_work(database: &str) -> Result<String> {
+pub(in crate::dropin) fn mssql_work(database: &str, write: bool) -> Result<String> {
     let database = ibcmd_config_apply::mssql_config_apply::model::quote_ident(database)?;
     use std::fmt::Write as _;
     let mut work = format!(
@@ -366,7 +366,7 @@ fn mssql_work(database: &str) -> Result<String> {
     );
     for name in MSSQL_RELATIONS {
         writeln!(work,"IF OBJECT_ID(N'dbo.{name}',N'U') IS NULL THROW 57362,'missing ordinary extension update relation',1;").unwrap();
-        let lock = if name == "_ExtensionsInfo" {
+        let lock = if write && name == "_ExtensionsInfo" {
             "TABLOCKX"
         } else {
             "TABLOCK"
@@ -387,7 +387,7 @@ fn mssql_work(database: &str) -> Result<String> {
     Ok(work)
 }
 
-fn ms_settled(session: &mut dyn SqlSession) -> Result<i64> {
+pub(in crate::dropin) fn ms_settled(session: &mut dyn SqlSession) -> Result<i64> {
     let rows=session.query_rows("SELECT CONVERT(bigint,CASE WHEN NOT EXISTS(SELECT 1 FROM dbo._ExtensionsInfoNGS) AND NOT EXISTS(SELECT 1 FROM dbo._ExtensionsRestruct) AND NOT EXISTS(SELECT 1 FROM dbo._ExtensionsRestructNGS) AND NOT EXISTS(SELECT 1 FROM dbo.ConfigCASSave) AND NOT EXISTS(SELECT 1 FROM dbo.ConfigSave) AND NOT EXISTS(SELECT 1 FROM dbo.Config WHERE LOWER(FileName)=N'dynamicallyupdated') AND NOT EXISTS(SELECT 1 FROM dbo.Params WHERE LOWER(FileName)=N'dynamicallyupdated') THEN 1 ELSE 0 END)",&[])?;
     ensure!(
         rows.len() == 1 && rows[0].values.len() == 1 && rows[0].i64(0)? == 1,
@@ -430,10 +430,21 @@ fn ms_settled(session: &mut dyn SqlSession) -> Result<i64> {
     Ok(offset)
 }
 
-fn ms_cas(session: &mut dyn SqlSession, hash: CasHash) -> Result<Vec<CasPart>> {
+pub(in crate::dropin) fn ms_cas(
+    session: &mut dyn SqlSession,
+    hash: CasHash,
+) -> Result<Vec<CasPart>> {
     let mut rows = Vec::new();
     let name = hash.to_hex();
-    session.read_rows("SELECT CONVERT(nvarchar(max),FileName),CONVERT(bigint,PartNo),CONVERT(bigint,DataSize),CONVERT(bigint,Attributes),CONVERT(varbinary(max),BinaryData) FROM dbo.ConfigCAS WHERE FileName=@P1 ORDER BY PartNo",&[SqlParam::Text(&name)],&mut|r|{ensure!(r.values.len()==5,"invalid CAS row width");rows.push(CasPart{name:r.text(0)?.into(),part:u32::try_from(r.i64(1)?)?,size:u64::try_from(r.i64(2)?)?,attributes:u32::try_from(r.i64(3)?)?,bytes:r.binary(4)?.to_vec()});Ok(())})?;
+    session.read_rows("SELECT CONVERT(nvarchar(max),FileName),CONVERT(bigint,PartNo),CONVERT(bigint,DataSize),CONVERT(bigint,Attributes),CONVERT(varbinary(max),BinaryData) FROM dbo.ConfigCAS WHERE FileName=@P1 ORDER BY PartNo",&[SqlParam::Text(&name)],&mut|r|{
+        crate::cancel::check()?;
+        ensure!(r.values.len()==5,"invalid CAS row width");
+        let source=r.binary(4)?;
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(source.len())?;
+        bytes.extend_from_slice(source);
+        rows.try_reserve(1)?;
+        rows.push(CasPart{name:r.text(0)?.into(),part:u32::try_from(r.i64(1)?)?,size:u64::try_from(r.i64(2)?)?,attributes:u32::try_from(r.i64(3)?)?,bytes});Ok(())})?;
     Ok(rows)
 }
 
@@ -491,7 +502,7 @@ pub(super) fn mssql(sql: &SqlExec, database: &str, request: &ExtensionUpdateRequ
         .client()
         .context("extension update requires the built-in SQL Server client")?;
     client.run_script_with_precommit(
-        &mssql_work(database)?,
+        &mssql_work(database, true)?,
         ScriptVariables::Refuse,
         &mut |session| ms_change(session, request),
     )?;

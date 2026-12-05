@@ -242,93 +242,27 @@ fn text(row: &[Option<Vec<u8>>], column: usize) -> Result<String> {
 pub fn postgres_extension_base_provider(
     connection: &mut PgConnection,
 ) -> Result<super::extension::BaseIndexProvider> {
-    use super::config_check::{Part, assemble, descriptor_graph};
-    use ibcmd_restructure::{
-        configuration_service::{inflate_complete_row, parse_version_plain, parse_versions_plain},
-        service_cache::configuration_rows as service,
-    };
-
-    let mut names = BTreeSet::new();
-    let mut folded = BTreeSet::new();
+    use super::{config_check::Part, extension::BaseSnapshot};
+    let mut snapshot = BaseSnapshot::default();
     connection.query(
         "SELECT DISTINCT filename::text COLLATE \"C\" FROM ONLY public.config",
         &mut |row| {
-            crate::cancel::check()?;
             ensure!(row.len() == 1, "invalid base Config name census");
-            let name = text(&row, 0)?;
-            ensure!(
-                !name.is_empty() && folded.insert(name.to_lowercase()),
-                "ambiguous base Config names"
-            );
-            // A retained history alias is not part of an active ordinary graph.
-            if !super::dynamic_generation::is_dynamic_generation_alias(&name) {
-                names.insert(name);
-            }
-            Ok(())
+            snapshot.add_name(text(&row, 0)?)
         },
     )?;
-    super::config_save::validate_reset_inventory(&folded, &BTreeSet::new(), None)?;
-    if names.is_empty() {
-        ensure!(
-            folded.is_empty(),
-            "base Config contains only historical aliases"
-        );
-        return Ok(Arc::new(|| {
-            Some(super::extension::ResolvedIndexes::default())
-        }));
+    if snapshot.needs_parts()? {
+        connection.query("SELECT filename::text,partno,datasize,encode(binarydata,'hex'),attributes FROM ONLY public.config WHERE position('.' IN filename::text)=0", &mut |row| {
+            ensure!(row.len() == 5, "invalid base Config part row");
+            let name = text(&row, 0)?;
+            if !snapshot.wants_part(&name)? { return Ok(()); }
+            snapshot.add_part(Part {
+                name, number: text(&row, 1)?.parse()?,
+                total: text(&row, 2)?.parse()?, bytes: decode_bytea(text(&row, 3)?.as_bytes())?,
+            }, text(&row, 4)?.parse()?)
+        })?;
     }
-    let mut parts = Vec::new();
-    connection.query("SELECT filename::text,partno,datasize,encode(binarydata,'hex'),attributes FROM ONLY public.config WHERE position('.' IN filename::text)=0", &mut |row| {
-        crate::cancel::check()?;
-        ensure!(row.len() == 5, "invalid base Config part row");
-        let name = text(&row, 0)?;
-        if !names.contains(&name) {
-            ensure!(super::dynamic_generation::is_dynamic_generation_alias(&name), "base Config part has no exact census entry");
-            return Ok(());
-        }
-        ensure!(text(&row, 4)?.parse::<u32>()? == 0, "unclassified base Config descriptor attributes");
-        parts.try_reserve(1)?;
-        parts.push(Part {
-            name,
-            number: text(&row, 1)?.parse()?,
-            total: text(&row, 2)?.parse()?,
-            bytes: decode_bytea(text(&row, 3)?.as_bytes())?,
-        });
-        Ok(())
-    })?;
-    let mut rows = assemble(parts)?;
-    ensure!(
-        rows.keys()
-            .eq(names.iter().filter(|name| !name.contains('.'))),
-        "incomplete base Config row census"
-    );
-    let versions = rows
-        .get(service::VERSIONS)
-        .context("base Config has no versions row")?;
-    super::config_dump_info::validate_effective_inventory(versions, &names)?;
-    parse_versions_plain(&inflate_complete_row(versions)?)?;
-    parse_version_plain(&inflate_complete_row(
-        rows.get(service::VERSION)
-            .context("base Config has no version row")?,
-    )?)?;
-    let (base_version, ids) = descriptor_graph(&rows)?;
-    let mut descriptors = Vec::new();
-    descriptors.try_reserve_exact(ids.len())?;
-    for id in ids {
-        let bytes = rows.remove(&id).context("base descriptor is missing")?;
-        descriptors.push(super::config_row_from_binary(super::BinaryConfigRow {
-            file_name: id,
-            part_no: 0,
-            data_size: i64::try_from(bytes.len())?,
-            binary: bytes,
-        }));
-    }
-    ensure!(
-        !rows.keys().any(|name| uuid::Uuid::parse_str(name).is_ok()),
-        "base Config contains an unclassified standalone descriptor"
-    );
-    let indexes = super::extension::base_indexes_from_rows_checked(&descriptors, base_version)?;
-    Ok(Arc::new(move || Some(indexes.clone())))
+    snapshot.finish()
 }
 
 #[cfg(test)]

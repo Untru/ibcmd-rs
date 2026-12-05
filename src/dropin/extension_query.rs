@@ -153,26 +153,42 @@ fn mssql(sql: &SqlExec, database: &str) -> Result<Vec<NativeRegistryEntry>> {
     );
     let mut result = None;
     client.run_script_with_precommit(&work, ScriptVariables::Refuse, &mut |session| {
-        mssql_layout(session)?;
-        let census = session.query_rows("SELECT COUNT_BIG(*), COALESCE(MAX(DATALENGTH(_ExtName)),0), COALESCE(MAX(DATALENGTH(_ExtensionZippedInfo)),0), COALESCE(MAX(DATALENGTH(_MasterNode)),0) FROM dbo._ExtensionsInfo", &[])?;
-        let [census] = census.as_slice() else { bail!("invalid extension registry census"); };
-        ensure!(census.values.len()==4, "invalid extension registry census width");
-        let (count, mut entries) = reserve_entries(census.i64(0)?, census.i64(1)?, census.i64(2)?, census.i64(3)?, true)?;
-        session.read_rows("SELECT CONVERT(varbinary(max),_IDRRef),CONVERT(nvarchar(max),_ExtName),CONVERT(bigint,_ExtensionOrder),CONVERT(bigint,_ExtensionUsePurpose),CONVERT(bigint,_ExtensionScope),CONVERT(varbinary(max),_UsedInDistributedInfoBase),CONVERT(varbinary(max),_ExtensionZippedInfo),CONVERT(nvarchar(max),_MasterNode) FROM dbo._ExtensionsInfo", &[], &mut |row| {
-            crate::cancel::check()?;
-            ensure!(row.values.len()==8 && entries.len()<count, "extension registry census differs");
-            ensure!(row.text(7)? == L::EMPTY_FILE_MASTER_NODE, "unclassified extension master-node state");
-            let id = row.binary(0)?.try_into().context("invalid extension registry identity width")?;
-            let distributed = match row.binary(5)? { [0] => false, [1] => true, _ => bail!("invalid extension distributed-use flag") };
-            entries.push(NativeRegistryEntry::from_fields(id, row.text(1)?.to_owned(), row.i64(2)?, row.i64(3)?, row.i64(4)?, distributed, row.binary(6)?)?);
-            Ok(())
-        })?;
-        ensure!(entries.len()==count, "extension registry census differs");
-        crate::cancel::check()?;
-        result = Some(entries);
+        result = Some(mssql_inventory(session)?);
         Ok(())
     })?;
     result.context("extension inventory did not read a held SQL snapshot")
+}
+
+/// Caller owns the ordinary unfiltered registry and next-generation locks.
+pub(super) fn mssql_inventory(session: &mut dyn SqlSession) -> Result<Vec<NativeRegistryEntry>> {
+    mssql_layout(session)?;
+    let census = session.query_rows("SELECT COUNT_BIG(*), COALESCE(MAX(DATALENGTH(_ExtName)),0), COALESCE(MAX(DATALENGTH(_ExtensionZippedInfo)),0), COALESCE(MAX(DATALENGTH(_MasterNode)),0) FROM dbo._ExtensionsInfo", &[])?;
+    let [census] = census.as_slice() else {
+        bail!("invalid extension registry census");
+    };
+    ensure!(
+        census.values.len() == 4,
+        "invalid extension registry census width"
+    );
+    let (count, mut entries) = reserve_entries(
+        census.i64(0)?,
+        census.i64(1)?,
+        census.i64(2)?,
+        census.i64(3)?,
+        true,
+    )?;
+    session.read_rows("SELECT CONVERT(varbinary(max),_IDRRef),CONVERT(nvarchar(max),_ExtName),CONVERT(bigint,_ExtensionOrder),CONVERT(bigint,_ExtensionUsePurpose),CONVERT(bigint,_ExtensionScope),CONVERT(varbinary(max),_UsedInDistributedInfoBase),CONVERT(varbinary(max),_ExtensionZippedInfo),CONVERT(nvarchar(max),_MasterNode) FROM dbo._ExtensionsInfo", &[], &mut |row| {
+        crate::cancel::check()?;
+        ensure!(row.values.len()==8 && entries.len()<count, "extension registry census differs");
+        ensure!(row.text(7)? == L::EMPTY_FILE_MASTER_NODE, "unclassified extension master-node state");
+        let id = row.binary(0)?.try_into().context("invalid extension registry identity width")?;
+        let distributed = match row.binary(5)? { [0] => false, [1] => true, _ => bail!("invalid extension distributed-use flag") };
+        entries.push(NativeRegistryEntry::from_fields(id, row.text(1)?.to_owned(), row.i64(2)?, row.i64(3)?, row.i64(4)?, distributed, row.binary(6)?)?);
+        Ok(())
+    })?;
+    ensure!(entries.len() == count, "extension registry census differs");
+    crate::cancel::check()?;
+    Ok(entries)
 }
 
 pub(super) fn mssql_layout(session: &mut dyn SqlSession) -> Result<()> {
