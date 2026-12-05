@@ -101,6 +101,15 @@ pub fn decode_evidenced_mxl_with_policy(
     decode_with_policy(blob, true, policy, check)
 }
 
+/// Verify an owner-bound source operation without exposing a compatibility
+/// policy choice to callers that only publish ordinary source generations.
+pub fn verify_evidenced_mxl_source(
+    blob: &[u8],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<(), MxlCodecError> {
+    decode_evidenced_mxl_with_policy(blob, SourceOperationPolicy::Source, check).map(|_| ())
+}
+
 fn decode_with_policy(
     blob: &[u8],
     strict: bool,
