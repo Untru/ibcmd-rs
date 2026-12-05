@@ -366,22 +366,64 @@ fn platform_edited_tree(case: &str, tag: &str) -> common::Scratch {
 }
 
 #[test]
-#[ignore = "children added to an adopted object need its full record; refused for now"]
 fn an_own_attribute_added_to_an_adopted_document_loads() {
     let base = common::fixture("adopted/document_children").join("input.cfe");
     let tree = platform_edited_tree("ext_own_attribute", "compiled-own-attr");
-    let (report, _) = assert_loads_back_objects(&tree, &base, "compiled-own-attr", "cfe");
+    let (report, _, result) = load_back(&tree, &base, "compiled-own-attr", "cfe", true);
     assert_eq!(
         report["compiled_objects"],
         serde_json::json!(["Documents/Документ"])
     );
+
+    use ibcmd_rs::metadata_model::{
+        brace::{self, Brace},
+        export::names::own_header,
+    };
+    use std::io::Read;
+    let owner = "e1000000-0000-4000-8000-000000000001";
+    let read_owner = |path: &Path| {
+        let entries = packed_entries(path);
+        let mut bytes = Vec::new();
+        flate2::read::DeflateDecoder::new(entries[owner].as_slice())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        brace::parse_row(&bytes).unwrap()
+    };
+    let original = read_owner(&base);
+    let mut updated = read_owner(&result);
+    let class =
+        ibcmd_restructure_engine::restructure::object::ObjectKind::Document.attribute_class();
+    let collection = updated
+        .as_list_mut()
+        .unwrap()
+        .iter_mut()
+        .filter_map(Brace::as_list_mut)
+        .find(|items| items.first().and_then(Brace::as_atom) == Some(class))
+        .unwrap();
+    let added = collection.pop().unwrap();
+    assert_eq!(
+        own_header(&added).unwrap().0,
+        "e1000000-0000-4000-8000-000000000009"
+    );
+    collection[1] = Brace::atom(collection.len() - 2);
+    assert_eq!(updated, original);
 }
 
 #[test]
-fn an_own_attribute_added_to_an_adopted_document_is_refused_by_name() {
-    let base = common::fixture("adopted/document_children").join("input.cfe");
-    let tree = platform_edited_tree("ext_own_attribute", "compiled-own-attr-refused");
-    let out = fresh_output("compiled-own-attr-refused-out", "cfe");
+fn removing_an_existing_attribute_from_an_adopted_document_is_refused() {
+    let (base, tree) = exported(
+        "adopted/document_children",
+        "input.cfe",
+        "compiled-removed-adoption",
+    );
+    let xml = tree.join("Documents/Документ.xml");
+    let mut source = fs::read_to_string(&xml).unwrap();
+    let start = source.find("\t\t\t<Attribute ").unwrap();
+    let end_tag = "\t\t\t</Attribute>";
+    let end = start + source[start..].find(end_tag).unwrap() + end_tag.len();
+    source.replace_range(start..end, "");
+    fs::write(xml, source).unwrap();
+    let out = fresh_output("compiled-removed-adoption-out", "cfe");
     let run = load(&tree, &out, &base);
     assert!(!run.status.success());
     let stderr = String::from_utf8_lossy(&run.stderr);
