@@ -254,6 +254,117 @@ fn require_source_asset_transition(path: &str, added: bool, removed: bool) -> Re
     Ok(())
 }
 
+fn adopted_defined_type(element: &Element) -> Result<(uuid::Uuid, BTreeSet<String>)> {
+    let properties = element
+        .child("Properties")
+        .context("missing defined type properties")?;
+    anyhow::ensure!(
+        element.name == "DefinedType"
+            && properties.child_text("ObjectBelonging") == Some("Adopted"),
+        "defined type is not adopted from the main configuration"
+    );
+    let base_id = uuid::Uuid::parse_str(
+        properties
+            .child_text("ExtendedConfigurationObject")
+            .context("missing base type identity")?,
+    )?;
+    anyhow::ensure!(!base_id.is_nil(), "base type identity is nil");
+    let declared = properties
+        .child("Type")
+        .context("missing type declaration")?;
+    let mut members = BTreeSet::new();
+    if declared.children.is_empty() && declared.attrs.is_empty() && declared.text.trim().is_empty()
+    {
+        return Ok((base_id, members));
+    }
+    let states: Vec<_> = element
+        .child("InternalInfo")
+        .context("missing type internal info")?
+        .children_named("PropertyState")
+        .filter(|state| state.child_text("Property") == Some("Type"))
+        .collect();
+    anyhow::ensure!(
+        states.len() == 1
+            && states[0].child_text("State") == Some("MultiState")
+            && declared.attr("type") == Some("xr:ExtendedProperty"),
+        "expected a multistate defined type extension"
+    );
+    let extension = match declared.children.as_slice() {
+        [extension] if extension.name == "ExtendValue" => extension,
+        [check, extension]
+            if check.name == "CheckValue"
+                && check.attr("type") == Some("v8:TypeDescription")
+                && check.children.is_empty()
+                && check.text.trim().is_empty()
+                && extension.name == "ExtendValue" =>
+        {
+            extension
+        }
+        _ => bail!("unmodeled checked value or ambiguous defined type extension"),
+    };
+    anyhow::ensure!(
+        extension.attr("type") == Some("v8:TypeDescription") && !extension.children.is_empty(),
+        "empty or unsupported defined type extension"
+    );
+    for member in &extension.children {
+        anyhow::ensure!(
+            member.name == "Type"
+                && member.children.is_empty()
+                && member.attrs.is_empty()
+                && member.type_name_namespace.as_deref()
+                    == Some("http://v8.1c.ru/8.1/data/enterprise/current-config"),
+            "defined type extension must list explicit configuration references"
+        );
+        let (_, qualified) = member
+            .text
+            .trim()
+            .split_once(':')
+            .context("unqualified type member")?;
+        let (family, name) = qualified
+            .split_once('.')
+            .context("missing reference metadata name")?;
+        anyhow::ensure!(
+            family == "CatalogRef"
+                && !name.is_empty()
+                && name.chars().all(|c| c == '_' || c.is_alphanumeric()),
+            "unmodeled added defined type member: {qualified}"
+        );
+        anyhow::ensure!(
+            members.insert(qualified.to_owned()),
+            "duplicate defined type member: {qualified}"
+        );
+    }
+    Ok((base_id, members))
+}
+
+fn added_defined_type_members(
+    before: Option<&[u8]>,
+    after: Option<&[u8]>,
+) -> Result<BTreeSet<String>> {
+    let after =
+        MetadataXml::parse(after.context("removing an adopted defined type is unsupported")?)?;
+    let next = after.object()?;
+    let (base_id, members) = adopted_defined_type(next)?;
+    let Some(before) = before else {
+        return Ok(members);
+    };
+    let before = MetadataXml::parse(before)?;
+    let prev = before.object()?;
+    let (old_base_id, old_members) = adopted_defined_type(prev)?;
+    anyhow::ensure!(
+        id(prev)? == id(next)?
+            && old_base_id == base_id
+            && prev.path(&["Properties", "Name"]).map(|n| &n.text)
+                == next.path(&["Properties", "Name"]).map(|n| &n.text),
+        "defined type expansion changes metadata identity"
+    );
+    anyhow::ensure!(
+        old_members.is_subset(&members),
+        "defined type expansion removes an existing member"
+    );
+    Ok(members.difference(&old_members).cloned().collect())
+}
+
 /// Inspect every changed path: a schema planner never turns ignored families
 /// into an accidental permission to publish an unmodeled metadata change.
 fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<Vec<String>> {
@@ -303,6 +414,17 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
         let family = parts.first().copied().unwrap_or_default();
         if path.contains("/Ext/Predefined") {
             bail!("predefined-data edits require a separate data migration: {path}");
+        }
+        if family == "DefinedTypes" && parts.len() == 2 && path.ends_with(".xml") {
+            let members = added_defined_type_members(left.as_deref(), right.as_deref())
+                .with_context(|| format!("unsupported defined type transition in {path}"))?;
+            if !members.is_empty() {
+                bail!(
+                    "defined type expansion in {path} ({}) requires a dependent table and service routing plan",
+                    members.into_iter().collect::<Vec<_>>().join(", ")
+                );
+            }
+            bail!("unmodeled defined type transition in {path}");
         }
         if DATA.contains(&family) {
             // A separate schema delta does not prove the lifecycle of a
@@ -1365,6 +1487,37 @@ pub fn plan_from_source_trees(
 #[cfg(test)]
 mod tests {
     use super::*;
+    const WIDENED_ADOPTED_TYPE: &[u8] =
+        include_bytes!("../tests/fixtures/external/adopted/widened/DefinedTypes/Владелец.xml");
+
+    #[test]
+    fn identifies_catalog_reference_in_native_adopted_defined_type() {
+        let members = added_defined_type_members(None, Some(WIDENED_ADOPTED_TYPE)).unwrap();
+        assert_eq!(
+            members,
+            BTreeSet::from(["CatalogRef.ТестРасширение_Свой".into()])
+        );
+        let aliased = std::str::from_utf8(WIDENED_ADOPTED_TYPE)
+            .unwrap()
+            .replace("xmlns:cfg", "xmlns:catalogs")
+            .replace("cfg:CatalogRef.", "catalogs:CatalogRef.");
+        assert_eq!(
+            added_defined_type_members(None, Some(aliased.as_bytes())).unwrap(),
+            members
+        );
+    }
+
+    #[test]
+    fn rejects_replacement_of_retained_defined_type_reference() {
+        let replacement = std::str::from_utf8(WIDENED_ADOPTED_TYPE)
+            .unwrap()
+            .replace("CatalogRef.ТестРасширение_Свой", "CatalogRef.Other");
+        let error =
+            added_defined_type_members(Some(WIDENED_ADOPTED_TYPE), Some(replacement.as_bytes()))
+                .unwrap_err();
+        assert!(error.to_string().contains("removes an existing member"));
+    }
+
     fn enumeration(values: &[&str]) -> Object {
         let mut xml = String::from(
             r#"<MetaDataObject><Enum uuid="aaaaaaaa-0000-4000-8000-000000000001"><Properties><Name>E</Name><DataHistory>DontUse</DataHistory></Properties><ChildObjects>"#,
