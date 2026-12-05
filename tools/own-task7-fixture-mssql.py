@@ -30,6 +30,8 @@ PROFILES = ('8.3.27.2214', '8.5.1.1529')
 PIN = '0b42ad11c12cbeda47e11495a2dfcabd8171ac9f'
 MANIFESTS = dict(zip(PROFILES, ('dfd471f0bd62a5f8a41ee0873712aa9ad6b97f537d3daacb761fab8f384d840f',
                                '8de8e978b247fe70677d850bd6312d472e79c8f0cd2867d5af0dd05c82229913'), strict=True))
+NATIVE_ORDER_MANIFESTS = dict(zip(PROFILES, ('c2c8a24ef0116a082eda4e013a934d8aeaed2f6d7961cf2ffec1ad5b530aa7c5',
+                                            '3c0fd4e27e4a31eafce693cf8e6481b23dfa99638f230fccf572176d8b57b615'), strict=True))
 MD = '{http://v8.1c.ru/8.3/MDClasses}'
 BASE_PATHS = {'Configuration.xml','Languages/Русский.xml','InformationRegisters/CovAdoptedRegister.xml',
               'Enums/CovExternalEnum.xml','Catalogs/CovBase.xml','Catalogs/CovAdoptedType.xml',
@@ -139,6 +141,34 @@ def metadata_identities(source, profile):
     return ids,separators
 
 
+def archived_order(fixtures,profile):
+    # The extension fixture generator appends child entries across families.
+    # Derive the only admitted lexical grouping from the archived, independent
+    # same-profile native combined Configuration.xml, not our output.
+    directory=fixtures/'coverage'/profile/'combined'
+    manifest=directory/'manifest.json'; source=directory/'native/Configuration.xml'
+    manifest_id=OWN.path_identity(manifest); source_id=OWN.path_identity(source)
+    require(manifest_id[0]==manifest.absolute() and source_id[0]==source.absolute(),'native order archive redirected')
+    raw=manifest.read_bytes(); require(digest(raw)==NATIVE_ORDER_MANIFESTS[profile],'native order manifest pin differs')
+    proof=json.loads(raw)
+    require(proof['evidence']['status']=='platform_proven' and proof['evidence']['platform_version']==profile,'wrong native order evidence')
+    variant=[v for v in proof['variants'] if v['name']=='configuration' and v['status']=='platform_proven']
+    require(len(variant)==1,'missing native root order variant')
+    files=[entry for entry in variant[0]['files'] if entry['path']=='Configuration.xml']
+    data=source.read_bytes(); require(len(files)==1 and files[0]['sha256']==digest(data) and files[0]['size']==len(data),'native root order artifact differs')
+    require(OWN.path_identity(manifest)==manifest_id and OWN.path_identity(source)==source_id,'native order archive changed while reading')
+    root=xml(data); dialect='2.20' if profile==PROFILES[0] else '2.21'
+    require(root.tag==MD+'MetaDataObject' and root.attrib=={'version':dialect} and len(root)==1 and root[0].tag==MD+'Configuration','wrong native root shape')
+    group=one(root[0],'ChildObjects'); tags=[child.tag[len(MD):] for child in group if child.tag.startswith(MD) and child.tag[len(MD):] in FOLDERS]
+    order=[]
+    for kind in tags:
+        if not order or order[-1]!=kind:
+            require(kind not in order,'native root family not contiguous'); order.append(kind)
+    require(set(order)==set(FOLDERS),'native root order lacks one fixture family')
+    return dict(fixtures=fixtures,profile=profile,manifest_identity=manifest_id,source_identity=source_id,
+                manifest_sha256=digest(raw),source_sha256=digest(data),order=tuple(order))
+
+
 def fixture_witness(fixtures, profile):
     require(profile in PROFILES,'unmeasured fixture profile')
     directory=fixtures/'coverage'/profile/'extensions/combined-real-world'
@@ -154,26 +184,35 @@ def fixture_witness(fixtures, profile):
     ids,separators=metadata_identities(base['files'],profile)
     require(not separators,'compact fixture base unexpectedly separates data')
     return dict(base=base,extension=extension,identities=ids,separator_names=separators,
-                proof_path=proof,proof_identity=proof_identity,proof_sha256=digest(raw))
+                proof_path=proof,proof_identity=proof_identity,proof_sha256=digest(raw),archive=archived_order(fixtures,profile))
 
 
 def verify_witness(witness):
     require(OWN.path_identity(witness['proof_path'])==witness['proof_identity'] and digest(witness['proof_path'].read_bytes())==witness['proof_sha256'],'fixture proof changed')
     for key in ('base','extension'):
         require(bind_tree(witness[key]['path'])==witness[key], 'fixture source or custody changed: '+key)
+    archive=witness['archive']; require(archived_order(archive['fixtures'],archive['profile'])==archive,'native order witness changed')
 
 
-def compare_source(expected, output):
+def compare_source(expected, output, root_order=None):
     require(set(output)==set(expected),'exported source file census differs')
-    exact=0; hashes={}
+    exact=0; hashes={}; grouped=False
     for path, original in sorted(expected.items()):
         actual=output[path]
         actual_xml,actual_scopes=PG.xml_document(actual)
         source_xml,source_scopes=PG.xml_document(original)
+        if path=='Configuration.xml' and root_order is not None:
+            require(len(root_order)==len(FOLDERS) and set(root_order)==set(FOLDERS),'unbound archived family order')
+            group=one(source_xml[0],'ChildObjects'); children=list(group)
+            rank={MD+kind:index for index,kind in enumerate(root_order)}
+            require(all(child.tag in rank and not child.attrib and len(child)==0 for child in children),'unclassified root family')
+            # Python sort is stable: do not normalize names within families.
+            projected=sorted(children,key=lambda child:rank[child.tag]); grouped=projected!=children
+            group[:]=projected
         require(semantic(actual_xml,actual_scopes)==semantic(source_xml,source_scopes), 'source XML semantics differ: '+path)
         exact+=int(actual==original)
         hashes[path]={'source_sha256':digest(original),'export_sha256':digest(actual)}
-    return dict(files=len(expected),exact_bytes=exact,complete_semantics=True,hashes=hashes)
+    return dict(files=len(expected),exact_bytes=exact,complete_semantics=True,configuration_child_grouping=grouped,hashes=hashes)
 
 
 def check_identity_versions(expected, cdi, stored):
@@ -202,6 +241,7 @@ class Case(BUNDLE.Case):
         self.binary_stat=(args.binary.stat().st_size,args.binary.stat().st_mtime_ns)
         self.receipt.update(scope='own_nonempty_main_fixture_mssql',extension_registry_seeded=False,
                             native_invocations=0,native_xml_byte_parity_claimed=False,fixture_pin=PIN)
+        self.receipt['source_order_proof']={key:witness['archive'][key] for key in ('manifest_sha256','source_sha256','order')}
 
     def seed(self,initial):
         raise RuntimeError('fixture main runner never seeds an extension registry')
@@ -222,7 +262,7 @@ class Case(BUNDLE.Case):
             expected=self.witness['base']['files']
             tree,actual=PG.read_output(path,self.case_identity,set(expected)|{'ConfigDumpInfo.xml'})
             require(actual==observed,'source output identity changed')
-            proof=compare_source(expected,{name:data for name,data in tree.items() if name!='ConfigDumpInfo.xml'})
+            proof=compare_source(expected,{name:data for name,data in tree.items() if name!='ConfigDumpInfo.xml'},self.witness['archive']['order'])
             cdi=OWN.dump_info(tree['ConfigDumpInfo.xml'],self.profile)
             check_identity_versions(self.witness['identities'],cdi,PHYS.configuration_versions(before))
             after=self.capture(label+'-after'); UPDATE.exact_snapshot(before,after)

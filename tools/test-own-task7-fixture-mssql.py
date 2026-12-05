@@ -41,7 +41,7 @@ class FixtureTests(unittest.TestCase):
 
     def test_unvalidated_output_never_becomes_a_deletion_identity(self):
         case=SimpleNamespace(run=pathlib.Path('owned-case'),case_identity=('case',1,2),
-                            witness={'base':{'files':{}}},receipt={},export=mock.Mock(),
+                            witness={'base':{'files':{}},'archive':{'order':()}},receipt={},export=mock.Mock(),
                             clean_output=mock.Mock(),check_new_stage_paths=mock.Mock(),record=mock.Mock())
         observed=('output',3,4)
         with mock.patch.object(RUN.PHYS,'absent',return_value=True), \

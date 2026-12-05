@@ -49,11 +49,43 @@ the original verification error is preserved in the receipt. All expected
 refusals compare the whole stdout/stderr envelope and exact return code
 (only CRLF versus LF is normalized), not a diagnostic substring.
 
+The first real 27/85 runs both created, imported, applied and exported the
+complete main fixture (each command returned zero), then stopped on the
+strict initial source comparator. The only XML semantic difference was the
+generated Configuration's cross-family child order. The fixture generator
+`extension_real_world_set.py:add` calls `extension_set.py:add_child`, which
+appends new declarations in creation order. The independently archived
+same-build `combined/native/Configuration.xml` is bound to its platform-proven
+manifest's exact `configuration` file entry:
+
+| Build | Native root SHA-256 | Native manifest SHA-256 |
+|---|---|---|
+| 8.3.27.2214 | `920dc43020e515ebd0f4f0dd913f964910ef9308ffa4207b4b0484664715197e` | `c2c8a24ef0116a082eda4e013a934d8aeaed2f6d7961cf2ffec1ad5b530aa7c5` |
+| 8.5.1.1529 | `429f611fdaf456ba533887b35711407dbb22f17ea546b3a0f39c3a42e97d0856` | `3c0fd4e27e4a31eafce693cf8e6481b23dfa99638f230fccf572176d8b57b615` |
+
+Both archives project the fixture families in `Language, Constant, Catalog,
+Enum, InformationRegister` order. The comparator now requires the actual
+root child sequence to equal that **stable** projection of the authored
+source, preserving every declaration and within-family order. Other XML
+fields, namespaces and order are still exact. This is not a broad sort of
+both trees or a new native oracle. Offline readback of both retained actual
+outputs confirms 8/8 complete semantic files, 6/8 exact bytes (one root
+grouping and one line-ending-only catalog difference), and all 9 logical
+CDI members/parents. Raw stored-version binding and subsequent read-only
+commands still require the full corrected live rerun. Both first-run SQL
+bases were dropped with verified absence (67,108,864 bytes each). The two
+unbound source outputs, 37,610 and 38,752 bytes, intentionally remain as
+diagnostic evidence; do not re-adopt their deletion identities. Initial
+receipts: `1cf908d3e993de6d22c3d63fab236d1aac8597db91f1fca821a42b6c12a1be79`
+and `2d17e8cc6be4044cc7d8d81f6fd2ab7d64ccfbd7ff2816cf9fde8b64ec64003a`.
+
 Offline regression passes with
 `IBCMD_TASK7_TEST_FIXTURES=<pinned-fixtures> python -B tools/test-own-task7-fixture-mssql.py`:
-five tests, including missing/changed source and incorrect namespace,
+six tests, including missing/changed source and incorrect namespace,
 missing/wrong ConfigDumpInfo parent/version-binding refusal, unvalidated
-output custody and unexpected stdout/stderr. Dry-run with
+output custody, unexpected stdout/stderr and the narrowly archived root
+grouping (reject within-family reorder, missing, type/property changes).
+Dry-run with
 the exact sealed `5f08e9fb087900da42b22aad004b3e7d1522232f` candidate passed
 both fixture witnesses and helper hashes. No live SQL operation, new
 database, build, native invocation or F scratch was performed while preparing
