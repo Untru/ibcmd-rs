@@ -202,3 +202,25 @@ bytes, plus 3,937,106 discarded snapshot bytes and 11,383 final scratch
 bytes. 131,441 bytes case logs and zero directories remain. Both SQL Server
 runtime profiles now have this measured independent-register evidence;
 PostgreSQL and wider historical retirement/reuse remain separate.
+
+### Corrected PostgreSQL 8.3.27 live result
+
+The independently reviewed runner
+`c8a77636938d3651769970cf772bc88b3a4f32887e4f0433d171b1f0a7346fe0`
+on the unchanged sealed candidate completed all twelve physical-owner
+transitions and the unchanged negative companion-index control. All
+twelve explicit finalizations confirmed the complete public snapshot
+unchanged and the exact retained namespace absent; recovery, replay and
+source readback all passed. This crosses the previous second-apply
+refusal boundary without relaxing it. It does not claim automatic
+successor-chain behavior.
+
+Manifest `own-retained-physical-sql-eda87072b9b44a058dfcae0512b8109b/manifest.json`,
+SHA-256 `a9a8069a65e6c5defebd83a811f25c0dcf1e83ec219bf2ed7dd1790715eee3bb`,
+case `c6bb7ff7ac2d29e87c25f0d7a58bf4affc8a0b6978701fe351d587eb0cbc87f5`.
+593.95 seconds and 1,669 subprocess steps, zero native invocations.
+13,022,911-byte owned PG database and exact directory verified absent;
+63 cycle cleanups removed 46,371,552 bytes (including 25 recovery
+artifacts totaling 44,678,864 bytes), plus 62,702,144 discarded snapshot
+bytes; zero final scratch/residue. PostgreSQL 1529 and register-only
+cases require their own manifests.
