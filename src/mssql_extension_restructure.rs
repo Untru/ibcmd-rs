@@ -2753,7 +2753,8 @@ mod tests {
         let adoption = ChildlessAdoption::classify(&object, "Catalogs/Справочник.xml").unwrap();
         let catalog = ObjectFacts::parse(&object.kind, &object.row).unwrap();
         let type_id = &catalog.generated_type("Ref").unwrap().type_id;
-        let registry = Uuid::from_u128(45);
+        let extension_id = Uuid::from_u128(45).to_bytes_le();
+        let registry = Uuid::parse_str(&extension_namespace_prefix(extension_id)).unwrap();
         let base_type = Uuid::from_u128(46).to_string();
         let cache = NamesTables {
             entries: vec![crate::restructure::caches::names_tables::Entry {
@@ -2787,7 +2788,6 @@ mod tests {
             max: 0,
             entries: vec![],
         };
-        let extension_id = registry.to_bytes_le();
         let refs =
             reference_tables(&state, std::slice::from_ref(&object), &names, extension_id).unwrap();
         assert_eq!(refs.get(&base_type), Some("Reference70"));
