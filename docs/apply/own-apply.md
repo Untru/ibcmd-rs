@@ -229,8 +229,10 @@ competed for the CPU) the database answers every `ibcmd config` command with Â«Ð
 `DBSchema` already rewritten, `*.new` rows in `Config` (and a `commit` row once the renames
 began), `ConfigSave` still full. The own apply **refuses** that state before it writes anything
 (the `*.new` and marker names, and `SchemaStorage.Status <> 100`, are checked in the plan and
-again under the locks) and points at the native `config repair`. It never produces the state
-itself: the whole move is one transaction.
+again under the locks) and points to the separate own
+`ibcmd-rs infobase config repair`, which recovers only admitted measured states
+and refuses unclassified later phases before writing. Apply never produces
+that interrupted state itself: the whole move is one transaction.
 
 ### What the importer stages (findings for the import track)
 
