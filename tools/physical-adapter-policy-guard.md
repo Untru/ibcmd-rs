@@ -562,3 +562,26 @@ literals, count one each, in two files:
   `7a30a52c2d3f649386ff8058df5a1e4faad390fa40c22999dc33ae3a8aadb29c` (a
   `then(…).unwrap_or_default()` written as `if … else`).
 Every other record, the two stale ones included, is unchanged.
+
+### Managed RAC connection inventory (#409)
+
+The guarded inventory parser recognizes the exact quoted application values
+`"AgentStandardCall"` and `"RAS"` measured in the authenticated 8.3.27.2342
+[worker control](../docs/apply/evidence/issue409-worker-current.md). The parser
+requires zero connection and session numbers, a nonnil connection UUID, and a
+process UUID already bound to the owned worker or rotation cohort. It retains
+every nonnil infobase ID and rejects an unclassified nil infobase. These two
+application literals are RAC wire values. The baseline adds one occurrence
+of each in `mssql_managed_worker/native/inventory.rs` with fingerprints
+`1f0651a69e10055175d8253418508253855dd14c4df2c00bb2ca634b5c68f6a3` and
+`5c21c719b776c682c8160f8607eee594aa5ab62919d4b0c5346d80828d2e5845`.
+
+### Managed thin-client observation (#409)
+
+The opt-in observer compares RAC's exact `1CV8C` value in the authenticated
+session and connection inventories. The native 8.3.27.2342 worker control
+records the two fields in its pre-handoff inventories. The baseline adds one
+wire-value comparison in `mssql_managed_worker/native/observer.rs` with
+fingerprint `0b336f436aaeaa84ffaefc30b919ea3e2f1210b6c0b9d59510334963fa203c32`.
+The accompanying test file has an empty record. Other baseline records stay
+intact.
