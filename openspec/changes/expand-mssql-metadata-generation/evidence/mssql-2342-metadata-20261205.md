@@ -217,6 +217,33 @@ native SHA-256 digests. The measured candidate revision was
 
 ## Managed WORKER with a polling BSP client
 
+### Generation-preserving publication
+
+The public `mssql-activate-staged-main --mode=worker` command completed
+on 1C 8.3.27.2342 and SQL Server 16.0.1220.3 with the local HASP keys
+present and software licenses disabled. The candidate was built from
+`682a883e6f3b4fbbd2e7fa5e1415cf64697cd2f0` with SHA-256
+`621cb91f0ebd317b3c1cbab2c5d75beb20dee424df3af06973ed83079b261c38`.
+
+The first thin client, PID 91556, retained RAC session
+`80303974-096e-47f2-91df-a5b11b410279` across replacement of worker
+39580 by 18684. The client identity and creation time matched, and
+its server-call count advanced from 131 to 539. It read A on all
+522 samples across publication and handoff. A fresh client (PID
+74132) read B on all three samples while the original client recorded
+another 14 A samples. Each sample checks five module values and one
+graphical-template value. Both clients exited cleanly, with zero
+mixed or failed samples.
+
+The 16 published rows matched the staged byte digests. Both
+`DynamicallyUpdated` markers were present, `ConfigSave` was empty,
+and the 14 ordinary preimages for version and body reads remained
+byte-identical. The CLI proved cold shutdown with zero remaining
+private listeners. The aggregate JSON receipt SHA-256 is
+`46858cf1341cf695d8ba40e6abcc8c888dbc13ff18eda9bf620d17ef6f0d8747`.
+
+### Historical in-place publication and native control
+
 The combined candidate with the scheduler census fix in PR #834 ran on
 8.3.27.2342 and SQL Server 16.0.1220.3. The client kept PID 48392 and RAC
 session `662b41d5-cd7d-453e-84e8-bff1aae33b1c` as worker PID 76948 was
