@@ -3401,9 +3401,10 @@ mod tests {
                         "occupied and empty security census differ outside the fresh epoch GUIDs"
                     );
                 } else {
-                    let error = assigned
-                        .err()
-                        .expect("unclassified occupied Role lifecycle admitted");
+                    let error = match assigned {
+                        Ok(_) => panic!("unclassified occupied Role lifecycle admitted"),
+                        Err(error) => error,
+                    };
                     assert!(
                         format!("{error:#}")
                             .contains("requires the separate assigned-user security transition")
