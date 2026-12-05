@@ -951,7 +951,7 @@ fn high_expansion_text() -> Vec<u8> {
 
 // Same ordinary-row cohort as authored_spreadsheet_patch_crosses_legacy_eight_mib_limit,
 // in the public XML writer's shape (not expectations learned from an export).
-fn large_spreadsheet_xml(edited: bool) -> Vec<u8> {
+fn large_spreadsheet_xml(edited: bool, palette: bool) -> Vec<u8> {
     use std::fmt::Write as _;
     let mut xml = String::from(concat!(
         "\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n",
@@ -960,6 +960,15 @@ fn large_spreadsheet_xml(edited: bool) -> Vec<u8> {
         "\t\t<languageInfo>\r\n\t\t\t<id>ru</id>\r\n\t\t\t<code>Russian</code>\r\n\t\t\t<description>Russian</description>\r\n\t\t</languageInfo>\r\n\t</languageSettings>\r\n",
         "\t<columns>\r\n\t\t<size>1</size>\r\n\t</columns>\r\n",
     ));
+    if palette {
+        // Independently measured 8.5.1.1529 native root declares this
+        // namespace even when the body contains no palette colors.
+        xml = xml.replacen(
+            " xmlns:style=",
+            " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\" xmlns:style=",
+            1,
+        );
+    }
     let cell = "x".repeat(2048);
     for index in 0..4500 {
         let value = if index == 0 && !edited {
@@ -1077,8 +1086,9 @@ fn public_file_spreadsheet_import_and_export_accept_complete_large_source() {
             assert!(unrelated.remove(&relative).is_some());
             assert_eq!(actual, unrelated);
         };
-        let baseline = large_spreadsheet_xml(false);
-        let edited = large_spreadsheet_xml(true);
+        let palette = platform == "8.5.1.1529";
+        let baseline = large_spreadsheet_xml(false, palette);
+        let edited = large_spreadsheet_xml(true, palette);
         let active_rows = || {
             ibcmd_filedb::FileDb::open(&base)
                 .unwrap()
@@ -1132,9 +1142,35 @@ fn public_file_spreadsheet_import_and_export_accept_complete_large_source() {
                 );
             }
             ok(&apply());
+            let applied = active_rows();
+            assert!(
+                ibcmd_filedb::FileDb::open(&base)
+                    .unwrap()
+                    .config_rows("CONFIGSAVE")
+                    .unwrap()
+                    .is_empty(),
+                "successful apply retained a stage"
+            );
+            let packed_parts = |rows: &[ibcmd_filedb::ConfigRow], name: &str| {
+                let mut parts = rows
+                    .iter()
+                    .filter(|row| row.file_name == name)
+                    .map(|row| (row.part_no, row.data_size, row.binary.clone()))
+                    .collect::<Vec<_>>();
+                parts.sort_unstable_by_key(|part| part.0);
+                parts
+            };
+            for name in [KEY, "versions"] {
+                let expected_parts = packed_parts(&staged, name);
+                assert!(!expected_parts.is_empty(), "missing staged {name}");
+                assert!(
+                    packed_parts(&applied, name) == expected_parts,
+                    "applied CONFIG differs from staged {name}"
+                );
+            }
             verify_export(&dir.join(format!("applied-{index}")), expected);
             if index == 0 {
-                baseline_active = Some(active_rows());
+                baseline_active = Some(applied);
             }
         }
     }

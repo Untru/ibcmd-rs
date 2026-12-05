@@ -37,6 +37,7 @@ ROWS, CELL_SIZE = 4500, 2048
 LEGACY_BYTES = 8 * 1024**2
 PEAK = 2 * SQL.GIB
 PREVIOUS = 'Previous cell'
+PALETTE_NS = b'xmlns:pal="http://v8.1c.ru/8.1/data/ui/colors/palette"'
 LANGUAGE_WIRE = b'{"ru","ru",0,1,"ru","Russian","Russian",0}'
 MOXCEL_PREFIX = b'MOXCEL\0\x08\0\x01\0\x0c\0\xef\xbb\xbf{8,1,12,\r\n' + LANGUAGE_WIRE + b',\r\n'
 
@@ -45,7 +46,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def document(edited, rows=ROWS, cell_size=CELL_SIZE):
+def document(edited, rows=ROWS, cell_size=CELL_SIZE, palette=False):
     # The same shape as authored_spreadsheet_patch_crosses_legacy_eight_mib_limit,
     # with the exporter-owned vgRows:0 made explicit in both source versions.
     lines = ['\ufeff<?xml version="1.0" encoding="UTF-8"?>',
@@ -55,6 +56,10 @@ def document(edited, rows=ROWS, cell_size=CELL_SIZE):
              '\t\t\t<id>ru</id>', '\t\t\t<code>Russian</code>',
              '\t\t\t<description>Russian</description>', '\t\t</languageInfo>',
              '\t</languageSettings>', '\t<columns>', '\t\t<size>1</size>', '\t</columns>']
+    if palette:
+        # The independent 1529 native spreadsheet fixture declares this at
+        # the root even without a palette-valued cell or format.
+        lines[1] = lines[1].replace(' xmlns:style=', ' ' + PALETTE_NS.decode('ascii') + ' xmlns:style=', 1)
     cell = 'x' * cell_size
     for index in range(rows):
         value = cell if edited or index else PREVIOUS
@@ -92,11 +97,14 @@ def same_node(actual, expected, path='document'):
         same_node(child, wanted, f'{path}/{wanted.tag.split("}")[-1]}[{index}]')
 
 
-def verify_document(data, edited, rows=ROWS, cell_size=CELL_SIZE):
+def verify_document(data, edited, rows=ROWS, cell_size=CELL_SIZE, palette=False):
     # Symmetric structural equality, exact leaf text, namespaces, attributes,
     # child order and count. The independent writer grammar admits no extra
     # fields or omitted rows. Representation is not learned from roundtrip.
-    expected = document(edited, rows, cell_size)
+    expected = document(edited, rows, cell_size, palette)
+    root = re.search(rb'<document\s[^>]*>', data)
+    require(root is not None and (PALETTE_NS in root.group()) == palette,
+            'profile-specific root palette namespace differs')
     actual = xml_tree(data)
     same_node(actual, xml_tree(expected))
     items = actual.findall(MXL + 'rowsItem')
@@ -113,7 +121,7 @@ def verify_sources(actual, expected, edited, rows=ROWS, cell_size=CELL_SIZE):
     for name, data in expected.items():
         if name != BODY:
             require(actual[name] == data, f'unrelated source differs: {name}')
-    result = verify_document(actual[BODY], edited, rows, cell_size)
+    result = verify_document(actual[BODY], edited, rows, cell_size, PALETTE_NS in expected[BODY])
     result['unrelated_sha256'] = {name: digest(data) for name, data in expected.items() if name != BODY}
     return result
 
@@ -151,7 +159,7 @@ def authored_source(fixtures, profile, edited):
     require(node is not None and node.get('uuid') == IDENTITY and node.findtext(f'{MD}Properties/{MD}Name') == NAME
             and node.findtext(f'{MD}Properties/{MD}TemplateType') == 'SpreadsheetDocument', 'fixture descriptor differs')
     return {'Configuration.xml': root, 'Languages/Русский.xml': (scaffold / 'Languages/Русский.xml').read_bytes(),
-            DESCRIPTOR: descriptor, BODY: document(edited)}
+            DESCRIPTOR: descriptor, BODY: document(edited, palette=profile == '8.5.1.1529')}
 
 
 def expected_ids(source):
@@ -525,6 +533,11 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         applied_cdi = check_export('applied-export', db, changed, True)
         require(applied_cdi == staged_cdi, 'published stored metadata versions differ from stage')
         applied_raw = check_raw('applied-raw', db, True)
+        applied_active = active_archive('applied-active', db)
+        require(applied_active['archive_sha256'] != baseline_active['archive_sha256'] and
+                applied_active['raw_versions_sha256'] == case['proofs']['applied-export']['raw_versions_sha256'] and
+                applied_active['raw_versions_sha256'] == case['proofs']['staged-export']['raw_versions_sha256'],
+                'apply did not publish the exact staged version generation to active CONFIG')
         require(baseline_raw['plain_sha256'] != applied_raw['plain_sha256'] and baseline_raw['language_tuple_sha256'] == applied_raw['language_tuple_sha256'],
                 'retained raw body did not change as intended')
         settled = settled_image[1]
@@ -549,6 +562,8 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
                 case['proofs']['recovered-export']['raw_versions_sha256'] == case['proofs']['applied-export']['raw_versions_sha256'],
                 'recovered CDI or raw versions differs')
         require(check_raw('recovered-raw', restored, True) == applied_raw, 'recovery changed physical body')
+        require(active_archive('recovered-active', restored) == applied_active,
+                'recovery changed the complete active CF or its versions')
         require(image(db) == settled_image, 'recovery changed original settled database')
         bind_direct(backup, dirs[db], saved=backup_identity)
         require(SQL.fixture.sha(backup) == staged, 'recovery changed original staged backup')

@@ -117,3 +117,12 @@ through that renderer. Existing bounded CF, external, extension, diagnostic
 and research entry points retain their prior policy. No comparison rule
 or XML correctness check is relaxed, and the failing retained source
 regression is reused for the corrected route.
+
+With that correction the test completed the 27 sequence and reached the
+first 1529 import. Its failure named only the missing `xmlns:pal` declaration
+on the authored document. The independent pinned 1529 native
+`CovModernSpreadsheetTemplate` source confirms the root declaration, unlike
+the 27 fixture; both authored generators now use the correct profile.
+The verifier also requires actual active CONFIG and drained ConfigSave
+instead of treating an effective export alone as proof of apply. No
+expectation was regenerated from a candidate export.

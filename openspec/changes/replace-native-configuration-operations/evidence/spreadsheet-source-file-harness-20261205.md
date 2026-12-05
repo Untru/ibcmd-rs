@@ -27,12 +27,15 @@ The existing Rust test separately measures historical language flags and a
 compressed body over 8 MiB; this public harness does not forge either.
 
 In-memory construction/verification used both exact profiles 8.3.27.2214
-and 8.5.1.1529 and produced the following identical body counts/hashes:
+and 8.5.1.1529. Cell counts/content are identical; the latter root includes
+the independent native fixture's palette namespace declaration:
 
-| Source state | Rows | Cell-text bytes | XML bytes | XML SHA-256 |
+| Profile/state | Rows | Cell-text bytes | XML bytes | XML SHA-256 |
 |---|---:|---:|---:|---|
-| Baseline | 4500 | 9213965 | 10302589 | `9db7123141012e9533df8b39569d78589ea7a27329de59dd892bb106532aac43` |
-| Edited | 4500 | 9216000 | 10304624 | `f65369ccbc910d8076df0f73ec272745a78b58b0ae6fddfd688de08fca4b6d43` |
+| 27 baseline | 4500 | 9213965 | 10302589 | `9db7123141012e9533df8b39569d78589ea7a27329de59dd892bb106532aac43` |
+| 27 edited | 4500 | 9216000 | 10304624 | `f65369ccbc910d8076df0f73ec272745a78b58b0ae6fddfd688de08fca4b6d43` |
+| 85 baseline | 4500 | 9213965 | 10302644 | `536e3bf1534d657ef53468e71282478c0d2b9acb07f2ce58bdaab7f2bc4f89e9` |
+| 85 edited | 4500 | 9216000 | 10304679 | `811f7dde253abcece80c645bd222161ca21ad543ee7aab1efce0cbdea1db7ebd` |
 
 Only the body path differs between the two independently authored source
 trees. The verifier compares every XML node, attribute, namespace-qualified
@@ -59,8 +62,12 @@ attested through public `config save --db` and `cf extract versions`, which
 retain the stored packed bytes (`write_rows_cf_with_policy`) and produce
 the exact selected raw and plain payloads. Their complete DEFLATE must agree.
 The complete deterministic active CF and its raw versions must be identical
-before and during staging; the separate Rust integration test also compares
-every actual active CONFIG row and header. There is no `--db` export flag.
+before and during staging; the applied active CF must contain the same raw
+version generation as the effective stage and differ from the previous
+baseline, and the restored-and-reapplied active CF must equal the applied
+one. The separate Rust integration test additionally compares every actual
+active CONFIG row/header during staging, exact applied body/version parts
+and empty ConfigSave following each apply. There is no `--db` export flag.
 The body
 generation alone must advance, all three unrelated source generations must
 remain exact, published versions must equal the staged versions, and the

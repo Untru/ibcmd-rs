@@ -12,6 +12,16 @@ SPEC.loader.exec_module(CYCLE)
 
 
 class Proof(unittest.TestCase):
+    def test_profile_specific_palette_namespace(self):
+        old = CYCLE.document(False, rows=3, cell_size=24)
+        modern = CYCLE.document(False, rows=3, cell_size=24, palette=True)
+        self.assertIn(CYCLE.PALETTE_NS, modern)
+        self.assertTrue(CYCLE.verify_document(modern, False, rows=3, cell_size=24, palette=True)['exact_canonical_bytes'])
+        with self.assertRaises(RuntimeError):
+            CYCLE.verify_document(old, False, rows=3, cell_size=24, palette=True)
+        with self.assertRaises(RuntimeError):
+            CYCLE.verify_document(modern, False, rows=3, cell_size=24, palette=False)
+
     def test_complete_authored_document_and_single_edit(self):
         for edited in (False, True):
             data = CYCLE.document(edited, rows=3, cell_size=24)
