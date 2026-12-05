@@ -17,6 +17,19 @@ fn only_distinct_complete_marker_rows_after_the_phase_boundary_count() {
 }
 
 #[test]
+fn original_client_rejects_mixed_and_new_generation_reads_even_before_handoff() {
+    let old = b"2026-12-05 09:00:00 OK sentinel=1\r\n";
+    assert!(require_retained_generation(old).is_ok());
+    for wrong in [
+        b"2026-12-05 09:00:01 ERR Mixed markers AAAAAB\r\n".as_slice(),
+        b"2026-12-05 09:00:01 OK sentinel=2\r\n".as_slice(),
+    ] {
+        let bytes = [old.as_slice(), wrong, old].concat();
+        assert!(require_retained_generation(&bytes).is_err());
+    }
+}
+
+#[test]
 fn sole_authenticated_thin_session_requires_target_owned_connection() {
     let infobase = Uuid::from_u128(1);
     let worker = Uuid::from_u128(2);

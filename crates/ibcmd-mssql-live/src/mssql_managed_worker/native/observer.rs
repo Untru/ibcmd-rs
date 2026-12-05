@@ -259,14 +259,14 @@ impl NativeRuntime {
         if !floor.starts_with(&observer.previous_log) {
             bail!("managed thin poll history changed");
         }
-        let target = if after { b'2' } else { b'1' };
         let needed = if after { 3 } else { 1 };
         loop {
             let Some(bytes) = observer.read_log()? else {
                 sleep_until(deadline)?;
                 continue;
             };
-            let count = verified_polls(&floor, &bytes, target)?;
+            require_retained_generation(&bytes)?;
+            let count = verified_polls(&floor, &bytes, b'1')?;
             if count >= needed
                 && let Some((session, calls)) = self.thin_rac_session(worker.0)?
                 && let Some(client) = self.thin_client_socket(worker.1.pid, &observer.log)?
@@ -503,6 +503,26 @@ fn verified_polls(floor: &[u8], bytes: &[u8], target: u8) -> Result<usize> {
         }
     }
     Ok(steps.len())
+}
+
+fn require_retained_generation(bytes: &[u8]) -> Result<()> {
+    for row in bytes.split_inclusive(|&byte| byte == b'\n') {
+        let Some(row) = row.strip_suffix(b"\n") else {
+            break;
+        };
+        let row = row.strip_suffix(b"\r").unwrap_or(row);
+        let row = row.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(row);
+        if row
+            .windows(b" ERR Mixed markers ".len())
+            .any(|part| part == b" ERR Mixed markers ")
+            || row
+                .strip_suffix(b" OK sentinel=2")
+                .is_some_and(valid_poll_timestamp)
+        {
+            bail!("original thin client read a different or mixed generation");
+        }
+    }
+    Ok(())
 }
 
 // The exact fixture runs with a Russian or ISO date and a one/two digit hour.

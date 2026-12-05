@@ -52,8 +52,7 @@ that inherited F-12 exposure remains a separate limitation.
 
 For source apply, also supply `--source-root` and `--path`, using an existing
 measured main-configuration module, form or template body. The same source
-cohort check as ordinary source apply runs before creation; nested forms and
-unmeasured roles remain refused. For already-staged activation,
+cohort check as ordinary source apply runs before creation. For already-staged activation,
 use the same creation group without those two source arguments. The generated
 cluster and infobase UUIDs, RAC path and RAS endpoint come solely from the
 original Ready owner after registration/load. `--cluster-id`, `--infobase-id`,
@@ -96,12 +95,9 @@ prevents undo. The same process verifies the recorded SQL commit witness
 after a successful undo. The command accepts no recovery file as mutation
 authority and retains the original owner when the outcome is uncertain.
 
-Allow space in the worker port range for both workers and the manager helpers
-when clients need a fast switch. In the 2342 lab, four worker ports were
-occupied and the replacement had to wait to reuse the original port. With
-the larger range the replacement listened on another port while the original
-was serving. Both ordinary publications delivered the new marker to the
-original client. See the [same-client measurements](evidence/issue409-worker-current.md).
+Allow space in the worker port range for both workers and the manager helpers.
+WORKER publishes generation aliases and retains the original generation for
+connected RAC sessions. Fresh sessions use the new generation.
 
 The owner sends one turn-off command and observes the rotation under one
 timeout budget. While both workers are present, it checks their identities;

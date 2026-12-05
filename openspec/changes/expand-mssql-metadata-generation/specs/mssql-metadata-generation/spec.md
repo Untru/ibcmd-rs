@@ -34,3 +34,15 @@ independent row-size, aggregate-byte, and metadata graph bounds.
 - **GIVEN** a stage beyond a supported row, byte, or metadata graph limit
 - **WHEN** main-configuration activation is requested
 - **THEN** the planner refuses before publication
+
+### Requirement: Managed WORKER retains session generations
+
+WORKER publication SHALL add a new generation beside the existing generation
+before the verified worker handoff. A retained RAC session keeps its original
+generation and new sessions use the published generation.
+
+#### Scenario: An existing worker serves modules and a graphical template
+
+- **GIVEN** one RAC session has loaded generation A and a body-only generation B is staged
+- **WHEN** WORKER publishes the stage and replaces its owned worker
+- **THEN** the original RAC session sees only A, a fresh session sees only B, and each reading uses one generation across all affected bodies
