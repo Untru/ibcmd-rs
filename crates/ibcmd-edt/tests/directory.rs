@@ -366,6 +366,49 @@ fn edt_extension_adoption_retains_compound_register_children() {
 }
 
 #[test]
+fn edt_extension_adoption_renders_native_empty_child_rosters() {
+    let fixture = extension_adoption_fixture().join("adopted-compound");
+    let input = compound_adoption_input();
+    for (descriptor, member, target, ending) in [
+        (
+            "AccumulationRegisters/ProbeTurns/ProbeTurns.mdo",
+            "resources",
+            "AccumulationRegisters/ProbeTurns.xml",
+            "\t\t<ChildObjects/>\r\n\t</AccumulationRegister>",
+        ),
+        (
+            "ExchangePlans/ProbeExchange/ProbeExchange.mdo",
+            "attributes",
+            "ExchangePlans/ProbeExchange.xml",
+            "\t\t\t\t<ChildObjects/>\r\n\t\t\t</TabularSection>",
+        ),
+    ] {
+        let original = std::fs::read_to_string(fixture.join(descriptor)).unwrap();
+        let (before, tail) = original.split_once(&format!("  <{member} ")).unwrap();
+        let (_, after) = tail.split_once(&format!("</{member}>")).unwrap();
+        let sparse = format!("{before}{after}");
+        let input = replace_fixture_source(
+            input.tree(),
+            &format!("src/{descriptor}"),
+            sparse.as_bytes(),
+        );
+        let converted = edt_to_xml(&input, &options()).unwrap();
+        let result = converted
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == target)
+            .unwrap();
+        assert!(
+            std::str::from_utf8(result.bytes())
+                .unwrap()
+                .contains(ending),
+            "{target}"
+        );
+    }
+}
+
+#[test]
 fn edt_extension_adoption_preserves_absent_register_type_ids() {
     let root = extension_adoption_fixture();
     let source = read_xml_source(root.join("edt"), ReaderLimits::default()).unwrap();

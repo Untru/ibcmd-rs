@@ -1,7 +1,10 @@
 //! Borrowed owners with inline child metadata.
 use crate::{
     EdtError,
-    borrowed_children::{Children, adopted_properties, collection_kind, field, parse_binding},
+    borrowed_children::{
+        Children, adopted_properties, collection_kind, ensure_declared_child_objects, field,
+        parse_binding,
+    },
     borrowed_descriptors::{append_staged_properties, attach_states},
     borrowed_languages::{
         attribute, child, leaf_text, namespace, remove_child, replace_child,
@@ -400,6 +403,9 @@ impl Compound {
             .map(|rule| (rule.designer, "Extended"))
             .collect();
         let mut object = attach_states(root_node, object, &states)?;
+        if matches!(self.kind, "InformationRegister" | "AccumulationRegister") {
+            object = ensure_declared_child_objects(object)?;
+        }
         if let Some(this_node) = self.this_node {
             let internal = child(&object, "InternalInfo")?
                 .ok_or_else(|| EdtError::new("generated ExchangePlan is missing InternalInfo"))?;

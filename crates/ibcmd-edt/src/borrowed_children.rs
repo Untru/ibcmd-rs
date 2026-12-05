@@ -9,7 +9,7 @@ use crate::{
     borrowed_type, bounded,
 };
 use ibcmd_core::identity::ObjectUuid;
-use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
+use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader, XmlText};
 use std::collections::{BTreeMap, BTreeSet};
 
 const EXTENSION: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass/extension";
@@ -289,6 +289,28 @@ impl Children {
     }
 }
 
+/// Native emits this empty roster for a borrowed register or tabular
+/// section even when the extension adopts none of its children.
+pub(crate) fn ensure_declared_child_objects(parent: XmlElement) -> Result<XmlElement, EdtError> {
+    if child(&parent, "ChildObjects")?.is_some() {
+        return Ok(parent);
+    }
+    let mut nodes = parent.children().to_vec();
+    let empty = XmlReader::from_slice(b"<ChildObjects/>").map_err(EdtError::source)?;
+    let marker = XmlNode::Element(empty.root().clone());
+    if let Some(XmlNode::Text(text)) = nodes.last()
+        && text.value().trim().is_empty()
+        && let Some((_, indent)) = text.value().rsplit_once('\n')
+    {
+        let indent = XmlNode::Text(XmlText::new(format!("\r\n{indent}\t")));
+        let before_close = nodes.len() - 1;
+        nodes.splice(before_close..before_close, [indent, marker]);
+    } else {
+        nodes.push(marker);
+    }
+    Ok(parent.with_children(nodes))
+}
+
 impl AdoptedChild {
     fn restore(&self, root: &XmlElement, element: &XmlElement) -> Result<XmlElement, EdtError> {
         let properties = child(element, "Properties")?
@@ -317,7 +339,11 @@ impl AdoptedChild {
         if self.extended_module {
             rebuilt = attach_states(root, rebuilt, &[("CommandModule", "Extended")])?;
         }
-        self.children.restore(root, &rebuilt)
+        let rebuilt = self.children.restore(root, &rebuilt)?;
+        if self.kind == "TabularSection" {
+            return ensure_declared_child_objects(rebuilt);
+        }
+        Ok(rebuilt)
     }
 }
 

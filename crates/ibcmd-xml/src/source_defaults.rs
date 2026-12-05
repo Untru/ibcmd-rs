@@ -4,7 +4,16 @@ use crate::source_comparison::documents_equal;
 use crate::{Attribute, AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 
 mod adopted_form_commands;
-pub use adopted_form_commands::project_stale_base_form_commands;
+mod adopted_form_data_paths;
+mod form_choice_lists;
+pub use form_choice_lists::project_choice_list_readback;
+mod structural_forms;
+pub use adopted_form_commands::{
+    project_excluded_table_button_command_names, project_implicit_button_command_names,
+    project_stale_base_form_commands,
+};
+pub use adopted_form_data_paths::project_inherited_form_dynamic_list_paths;
+pub use structural_forms::{project_form_bound_write_events, project_form_structural_readback};
 
 fn elements(e: &XmlElement) -> impl Iterator<Item = &XmlElement> {
     e.children().iter().filter_map(|n| {
@@ -181,6 +190,11 @@ pub fn metadata_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
 /// An explicit service, a nonempty service, or any other source change must
 /// still match the original source exactly.
 pub fn implicit_form_control_services_input_equal(expected: &[u8], actual: &[u8]) -> bool {
+    project_implicit_form_control_services(expected)
+        .is_some_and(|projected| crate::equal_ignoring_source_formatting(&projected, actual))
+}
+
+pub fn project_implicit_form_control_services(expected: &[u8]) -> Option<Vec<u8>> {
     fn max_item_id(node: &XmlElement) -> Option<u64> {
         if matches!(
             node.name().raw(),
@@ -342,22 +356,15 @@ pub fn implicit_form_control_services_input_equal(expected: &[u8], actual: &[u8]
         Some(node.with_children(children))
     }
 
-    let (Ok(expected), Ok(actual)) = (
-        XmlReader::from_slice(expected),
-        XmlReader::from_slice(actual),
-    ) else {
-        return false;
-    };
+    let expected = XmlReader::from_slice(expected).ok()?;
     let root = expected.root();
     if root.name().raw() != "Form"
         || namespace(root) != Some("http://v8.1c.ru/8.3/xcf/logform")
         || attr(root, "version") != Some("2.20")
     {
-        return false;
+        return None;
     }
-    let Some(initial_id) = max_item_id(root) else {
-        return false;
-    };
+    let initial_id = max_item_id(root)?;
     let dynamic_lists = elements(root)
         .filter(|node| node.name().raw() == "Attributes")
         .flat_map(elements)
@@ -371,14 +378,66 @@ pub fn implicit_form_control_services_input_equal(expected: &[u8], actual: &[u8]
         .filter_map(|attribute| attr(attribute, "name"))
         .collect();
     let mut next_id = initial_id;
-    let Some(completed) = complete_services(root, "", "", &dynamic_lists, &mut next_id) else {
-        return false;
-    };
-    next_id > initial_id && documents_equal(&expected.with_root(completed), &actual)
+    let completed = complete_services(root, "", "", &dynamic_lists, &mut next_id)?;
+    if next_id == initial_id {
+        return None;
+    }
+    crate::XmlWriter::to_vec(
+        &expected.with_root(completed),
+        crate::LexicalPolicy::Preserve,
+    )
+    .ok()
 }
-/// EDT can omit the zero index of a picture placeholder. All other drawing
-/// fields and the actual picture references remain part of the comparison.
+/// EDT can omit a picture placeholder's zero index and repeat an identical
+/// full-column merge. The native exporter collapses duplicate regions.
 pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
+    fn full_column_merge_key(node: &XmlElement) -> Option<(&str, &str, Option<&str>)> {
+        if node.name().raw() != "merge"
+            || !node.attributes().is_empty()
+            || scalar(node, "r") != Some("-1")
+        {
+            return None;
+        }
+        let column = scalar(node, "c")?;
+        let width = scalar(node, "w")?;
+        if column.parse::<u32>().is_err() || width.parse::<u32>().ok()? == 0 {
+            return None;
+        }
+        let height = scalar(node, "h");
+        let names = if let Some(height) = height {
+            height.parse::<u32>().ok()?;
+            &["r", "c", "h", "w"][..]
+        } else {
+            &["r", "c", "w"][..]
+        };
+        if node.children().iter().any(|child| {
+            !matches!(child, XmlNode::Text(text) if text.value().trim().is_empty())
+                && !matches!(child, XmlNode::Element(_))
+        }) || !elements(node)
+            .map(|child| child.name().raw())
+            .eq(names.iter().copied())
+        {
+            return None;
+        }
+        Some((column, width, height))
+    }
+
+    fn collapse_column_merges(root: XmlElement) -> XmlElement {
+        let mut seen = std::collections::BTreeSet::new();
+        let children = root
+            .children()
+            .iter()
+            .filter(|child| {
+                let XmlNode::Element(node) = child else {
+                    return true;
+                };
+                full_column_merge_key(node).is_none_or(|key| seen.insert(key))
+            })
+            .cloned()
+            .collect();
+        root.with_children(children)
+    }
+
     fn without_zero_picture_indexes(root: &XmlElement) -> Option<XmlElement> {
         if root.name().raw() != "document"
             || namespace(root) != Some("http://v8.1c.ru/8.2/data/spreadsheet")
@@ -415,7 +474,10 @@ pub fn spreadsheet_source_input_equal(expected: &[u8], actual: &[u8]) -> bool {
     ) else {
         return false;
     };
-    documents_equal(&expected.with_root(a), &actual.with_root(b))
+    documents_equal(
+        &expected.with_root(collapse_column_merges(a)),
+        &actual.with_root(b),
+    )
 }
 
 #[cfg(test)]
@@ -493,6 +555,40 @@ mod tests {
             ),
         ] {
             assert!(!eq(source.as_bytes(), changed.as_bytes()));
+        }
+    }
+
+    #[test]
+    fn spreadsheet_collapses_only_exact_full_column_merges() {
+        use super::spreadsheet_source_input_equal as equivalent;
+        let wrap = |regions: &str| {
+            format!("<document xmlns='http://v8.1c.ru/8.2/data/spreadsheet'>{regions}</document>")
+        };
+        let one = "<merge><r>-1</r><c>13</c><w>7</w></merge>";
+        let other = "<merge><r>-1</r><c>13</c><w>8</w></merge>";
+        let with_duplicates = wrap(&format!("{one}{other}{one}"));
+        let unique = wrap(&format!("{one}{other}"));
+        let measured = "<merge><r>-1</r><c>24</c><h>2</h><w>11</w></merge>";
+        assert!(equivalent(
+            wrap(&format!("{measured}{measured}")).as_bytes(),
+            wrap(measured).as_bytes()
+        ));
+        assert!(equivalent(with_duplicates.as_bytes(), unique.as_bytes()));
+        assert!(!equivalent(unique.as_bytes(), with_duplicates.as_bytes()));
+        assert!(!equivalent(
+            with_duplicates.as_bytes(),
+            wrap(one).as_bytes()
+        ));
+        for distinct in [
+            one.replace("<r>-1</r>", "<r>0</r>"),
+            one.replace("<w>7</w>", "<h>1</h><w>7</w>"),
+            one.replace("<merge>", "<merge xmlns='other'>"),
+            one.replace("<w>7</w>", "<w>7</w><!-- content -->"),
+        ] {
+            assert!(!equivalent(
+                wrap(&format!("{one}{distinct}")).as_bytes(),
+                wrap(one).as_bytes()
+            ));
         }
     }
 

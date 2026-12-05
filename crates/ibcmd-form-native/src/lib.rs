@@ -7462,6 +7462,36 @@ pub fn format_form_value_list_element_type(type_pattern: &str) -> String {
 /// The stored call type of a primary `ChangeAndValidate` command action.
 pub const CHANGE_AND_VALIDATE_ACTION_CODE: &str = "3";
 
+/// The adopted callback of a command with one explicit action.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum FormCommandActionCallType {
+    #[default]
+    Before,
+    After,
+    Override,
+    ChangeAndValidate,
+}
+
+impl FormCommandActionCallType {
+    pub fn from_xml(value: &str) -> Option<Self> {
+        Some(match value {
+            "Before" => Self::Before,
+            "After" => Self::After,
+            "Override" => Self::Override,
+            "ChangeAndValidate" => Self::ChangeAndValidate,
+            _ => return None,
+        })
+    }
+
+    pub const fn primary_code(self) -> &'static str {
+        match self {
+            Self::Before | Self::After => "0",
+            Self::Override => "2",
+            Self::ChangeAndValidate => CHANGE_AND_VALIDATE_ACTION_CODE,
+        }
+    }
+}
+
 /// A form command, as the body stores it.
 ///
 /// Nineteen members, told apart from an attribute by the namespace in its id
@@ -7492,7 +7522,7 @@ pub struct NativeFormCommand<'a> {
     /// `<Action>`: the procedure the command runs.
     pub action: &'a str,
     pub extra_actions: &'a [String],
-    pub primary_action_change_and_validate: bool,
+    pub action_call_type: FormCommandActionCallType,
     /// `<Representation>`: `Text`, `Picture`, `TextPicture` or `Auto`.
     pub representation: Option<&'a str>,
     pub modifies_saved_data: bool,
@@ -7516,7 +7546,7 @@ impl Default for NativeFormCommand<'_> {
             picture: "{4,0,{0},\"\",-1,-1,1,0,\"\"}",
             action: "",
             extra_actions: &[],
-            primary_action_change_and_validate: false,
+            action_call_type: FormCommandActionCallType::Before,
             representation: None,
             modifies_saved_data: false,
             functional_options: "{0,0}",
@@ -7548,20 +7578,29 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         &[("Use", "0"), ("DontUse", "1"), ("Auto", "2")],
         "2",
     )?;
-    let extra_actions: String = command
-        .extra_actions
-        .iter()
-        .map(|handler| format!(",{},1", quoted(handler)))
-        .collect();
-    let bindings = command.extra_actions.len() + 1;
-    let primary_action_call_type = if command.primary_action_change_and_validate {
-        if command.action.is_empty() || !command.extra_actions.is_empty() {
-            return None;
-        }
-        CHANGE_AND_VALIDATE_ACTION_CODE
+    let call_type = command.action_call_type;
+    if call_type != FormCommandActionCallType::Before
+        && (command.action.is_empty() || !command.extra_actions.is_empty())
+    {
+        return None;
+    }
+    // Native 8.3.27 BER710 places an After-only command in the second
+    // binding, leaving the ordinary primary slot empty. Override uses the
+    // primary slot with code 2.
+    let (action, bindings, extra_actions) = if call_type == FormCommandActionCallType::After {
+        ("", 2, format!(",{},1", quoted(command.action)))
     } else {
-        "0"
+        (
+            command.action,
+            command.extra_actions.len() + 1,
+            command
+                .extra_actions
+                .iter()
+                .map(|handler| format!(",{},1", quoted(handler)))
+                .collect(),
+        )
     };
+    let primary_action_call_type = call_type.primary_code();
     Some(format!(
         "{{9,{{{id},{ns}}},{name},{title},{tooltip},{use_always},{picture_index},{picture},\
          {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},{bindings},{primary_action_call_type}{extra_actions},0,\
@@ -7574,7 +7613,7 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         use_always = command.use_always,
         picture_index = command.picture_index,
         picture = command.picture,
-        action = quoted(command.action),
+        action = quoted(action),
         modifies = u8::from(command.modifies_saved_data),
         options = command.functional_options,
         fourteenth = command.fourteenth,
@@ -7600,7 +7639,7 @@ fn writes_change_and_validate_in_the_primary_call_type_slot() {
     let command = NativeFormCommand {
         action: "RunHandler",
         representation: Some("Text"),
-        primary_action_change_and_validate: true,
+        action_call_type: FormCommandActionCallType::ChangeAndValidate,
         ..NativeFormCommand::default()
     };
     let record = format_form_command(&command).unwrap();

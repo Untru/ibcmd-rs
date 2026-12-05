@@ -649,31 +649,24 @@ fn verify_source(
         .keys()
         .chain(actual.keys())
         .collect::<std::collections::BTreeSet<_>>();
-    let differences =
-        names
-            .into_iter()
-            .filter(|n| match (expected.get(*n), actual.get(*n)) {
-                (Some(expected), Some(actual)) if expected == actual => false,
-                (Some(expected), Some(actual)) if n.ends_with(".xml") => {
-                    let role_rights = n
-                        .strip_prefix("Roles/")
-                        .and_then(|path| path.split_once('/'))
-                        .is_some_and(|(_, path)| path == "Ext/Rights.xml");
-                    !(source_equivalence::native_normalization(expected, actual, base, |name| {
+    let differences = names
+        .into_iter()
+        .filter(|n| match (expected.get(*n), actual.get(*n)) {
+            (Some(expected), Some(actual)) if expected == actual => false,
+            (Some(expected), Some(actual)) if n.ends_with(".xml") => {
+                let role_rights = n
+                    .strip_prefix("Roles/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(_, path)| path == "Ext/Rights.xml");
+                !(source_equivalence::native_normalization(expected, actual, base, |name| {
                     descriptors.index.generated_types.contains_key(name)
                 }) || (n.ends_with("/Ext/Template.xml")
                     && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(
                         expected, actual,
                     ))
                     || (n.ends_with("/Ext/Form.xml")
-                        && ibcmd_xml::source_defaults::implicit_form_control_services_input_equal(
-                            expected, actual,
-                        ))
-                    || (n.ends_with("/Ext/Form.xml")
-                        && descriptors.source.has_external_form_sources()
-                        && stale_form_command_projection_matches(
-                            root, n, expected, actual, descriptors,
-                        ).unwrap_or(false))
+                        && form_source_roundtrip_matches(root, n, expected, actual, descriptors)
+                            .unwrap_or(false))
                     || (role_rights
                         && crate::compiler::bodies::role_rights_writer::source_input_matches(
                             expected,
@@ -681,11 +674,17 @@ fn verify_source(
                             descriptors.source.role_rights_source(),
                         )
                         .unwrap_or(false)))
-                }
-                _ => true,
-            })
-            .cloned()
-            .collect::<Vec<_>>();
+            }
+            (Some(expected), Some(actual))
+                if n.split_once("/Ext/Help/")
+                    .is_some_and(|(_, name)| name.ends_with(".html") && !name.contains('/')) =>
+            {
+                !crate::module_blob::help_html_source_input_equal(expected, actual)
+            }
+            _ => true,
+        })
+        .cloned()
+        .collect::<Vec<_>>();
     if !differences.is_empty() {
         bail!(
             "compiled extension export differs in {} source files: {}; scratch {}",
@@ -697,31 +696,125 @@ fn verify_source(
     Ok(())
 }
 
-fn stale_form_command_projection_matches(
+fn form_source_roundtrip_matches(
     root: &Path,
     relative: &str,
     expected: &[u8],
     actual: &[u8],
     descriptors: &DescriptorContext,
 ) -> Result<bool> {
-    let Some(owner) = relative.strip_suffix("/Ext/Form.xml") else {
-        return Ok(false);
+    use ibcmd_xml::{equal_ignoring_source_formatting, source_defaults};
+    use std::borrow::Cow;
+
+    if equal_ignoring_source_formatting(expected, actual) {
+        return Ok(true);
+    }
+    let mut expected = Cow::Borrowed(expected);
+    if descriptors.source.has_external_form_sources()
+        && let Some(owner) = relative.strip_suffix("/Ext/Form.xml")
+    {
+        let descriptor = std::fs::read(root.join(format!("{owner}.xml")))?;
+        if let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(&descriptor)?
+            && let Some(main) = descriptors.source.external_form_source(&main_uuid)?
+        {
+            if let Some(projected) =
+                source_defaults::project_stale_base_form_commands(&expected, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+            if let Some(projected) =
+                source_defaults::project_inherited_form_dynamic_list_paths(&expected, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+            if let Some(projected) =
+                source_defaults::project_form_bound_write_events(&expected, actual, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+        }
+    }
+    for project in [
+        source_defaults::project_implicit_button_command_names,
+        source_defaults::project_form_structural_readback,
+    ] {
+        if let Some(projected) = project(&expected, actual) {
+            expected = Cow::Owned(projected);
+        }
+    }
+    if let Some(projected) =
+        source_defaults::project_choice_list_readback(&expected, actual, |name| {
+            ibcmd_form_writer::native_choice_list_reference(name, Some(&descriptors.source))
+                .ok()
+                .map(|(type_id, value_id)| format!("{type_id}.{value_id}"))
+        })
+    {
+        expected = Cow::Owned(projected);
+    }
+    if let Some(projected) = source_defaults::project_excluded_table_button_command_names(
+        &expected,
+        actual,
+        |path, command| {
+            use ibcmd_form_native::table_item_standard_command_uuid;
+            use ibcmd_form_schema::FormTableSchema;
+
+            let flat =
+                table_item_standard_command_uuid(FormTableSchema::XML_TAG, false, path, command)?;
+            let dynamic =
+                table_item_standard_command_uuid(FormTableSchema::XML_TAG, true, path, command)?;
+            (flat == dynamic).then_some(flat)
+        },
+    ) {
+        expected = Cow::Owned(projected);
+    }
+    let exact_form = |expected: &[u8]| {
+        equal_ignoring_source_formatting(expected, actual)
+            || source_defaults::form_source_input_equal(expected, actual)
     };
-    let descriptor = std::fs::read(root.join(format!("{owner}.xml")))?;
-    let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(&descriptor)? else {
-        return Ok(false);
-    };
-    let Some(main) = descriptors.source.external_form_source(&main_uuid)? else {
-        return Ok(false);
-    };
-    let projected = ibcmd_xml::source_defaults::project_stale_base_form_commands(expected, &main);
-    Ok(projected
-        .is_some_and(|projected| ibcmd_xml::equal_ignoring_source_formatting(&projected, actual)))
+    Ok(exact_form(&expected)
+        || source_defaults::project_implicit_form_control_services(&expected)
+            .is_some_and(|projected| exact_form(&projected)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cfe_readback_combines_proven_form_spellings_and_checks_other_properties() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.21").unwrap();
+        let form = |command: &str, event: &str| {
+            format!(
+                concat!(
+                    "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' version='2.20'>",
+                    "<Events><Event name='{}' callType='After'>HandleWrite</Event></Events>",
+                    "<ChildItems><Button name='Confirm' id='1'><Type>UsualButton</Type>{}</Button></ChildItems>",
+                    "</Form>"
+                ),
+                event, command
+            )
+        };
+        let source = form("", "AfterWriteAtServer");
+        let native = form(
+            "<CommandName>0</CommandName>",
+            "213d1900-dcad-4616-9f20-3f077156a40f",
+        );
+        let compare = |actual: &str| {
+            form_source_roundtrip_matches(
+                &root.0,
+                "CommonForms/Example/Ext/Form.xml",
+                source.as_bytes(),
+                actual.as_bytes(),
+                &context,
+            )
+            .unwrap()
+        };
+        assert!(compare(&native));
+        assert!(!compare(&native.replace("HandleWrite", "DifferentHandler")));
+        assert!(!compare(&native.replace(">0<", ">1<")));
+        assert!(!compare(&native.replace("name='Confirm'", "name='Wrong'")));
+    }
 
     #[test]
     fn root_form_and_style_are_controlled_when_present() {

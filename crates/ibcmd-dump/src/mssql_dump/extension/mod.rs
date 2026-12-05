@@ -612,19 +612,19 @@ impl ExtensionContext {
     /// Add base children to the form's reference universe by adopted object
     /// identity. Keep the extension's own references authoritative and refuse
     /// a child whose effective name cannot be established unambiguously.
-    pub(crate) fn inherit_form_catalog_children(
+    pub(crate) fn inherit_form_metadata_children(
         &self,
         form_refs: &mut BTreeMap<String, String>,
     ) -> Result<()> {
         let Some(base) = self.base_indexes() else {
             return Ok(());
         };
-        let mut inherited = Vec::new();
+        let mut inherited = BTreeMap::new();
         for (uuid, header) in &self.adopted {
-            let Some(name) = form_refs
-                .get(uuid)
-                .filter(|name| is_catalog_reference(name))
-            else {
+            let Some(name) = form_refs.get(uuid) else {
+                continue;
+            };
+            let Some(family) = ibcmd_schema::form_metadata_owner_family(name) else {
                 continue;
             };
             let base_uuid = header.extended_object.as_deref().unwrap_or(uuid);
@@ -632,23 +632,24 @@ impl ExtensionContext {
                 .object_refs
                 .get(&base_uuid.to_ascii_lowercase())
                 .with_context(|| {
-                    format!("adopted catalogue {uuid} has no base object {base_uuid}")
+                    format!("adopted form data owner {uuid} has no base object {base_uuid}")
                 })?;
-            if !is_catalog_reference(base_name) {
-                bail!("adopted catalogue {uuid} refers to a non-catalogue base object");
+            if ibcmd_schema::form_metadata_owner_family(base_name) != Some(family) {
+                bail!("adopted form data owner {uuid} has a different base metadata kind");
             }
             let prefix = format!("{base_name}.");
             for (child_id, child_name) in &base.object_refs {
                 let Some(suffix) = child_name.strip_prefix(&prefix) else {
                     continue;
                 };
-                let Some((kind, child)) = suffix.split_once('.') else {
-                    continue;
-                };
-                if child.is_empty()
-                    || child.contains('.')
-                    || !ibcmd_form_body::form_body::is_dynamic_list_main_table_child_kind(kind)
-                {
+                let supported = ibcmd_schema::parse_metadata_data_path(child_name).is_some()
+                    || (family == ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog
+                        && suffix.split_once('.').is_some_and(|(kind, child)| {
+                            !child.is_empty()
+                                && !child.contains('.')
+                                && ibcmd_form_body::form_body::is_dynamic_list_main_table_child_kind(kind)
+                        }));
+                if !supported {
                     continue;
                 }
                 let effective = format!("{name}.{suffix}");
@@ -656,7 +657,7 @@ impl ExtensionContext {
                     .get(child_id)
                     .is_some_and(|existing| existing != &effective)
                 {
-                    bail!("conflicting effective catalogue child {child_id}");
+                    bail!("conflicting effective form data owner child {child_id}");
                 }
                 for adopted_child in self.adopted.values().filter(|item| {
                     item.extended_object
@@ -667,10 +668,14 @@ impl ExtensionContext {
                         .get(&adopted_child.uuid)
                         .is_none_or(|existing| existing != &effective)
                     {
-                        bail!("unresolved adopted catalogue child {child_id}");
+                        bail!("unresolved adopted form data owner child {child_id}");
                     }
                 }
-                inherited.push((child_id.clone(), effective));
+                if let Some(previous) = inherited.insert(child_id.clone(), effective.clone())
+                    && previous != effective
+                {
+                    bail!("conflicting adopted owners of form data child {child_id}");
+                }
             }
         }
         form_refs.extend(inherited);
@@ -694,12 +699,8 @@ impl ExtensionContext {
 }
 
 fn is_catalog_reference(name: &str) -> bool {
-    let Some((family, object)) = name.split_once('.') else {
-        return false;
-    };
-    family == ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog.token()
-        && !object.is_empty()
-        && !object.contains('.')
+    ibcmd_schema::form_metadata_owner_family(name)
+        == Some(ibcmd_schema::GeneratedMetadataOwnerFamily::Catalog)
 }
 
 static ACTIVE: RwLock<Option<Arc<ExtensionContext>>> = RwLock::new(None);
@@ -786,8 +787,78 @@ mod effective_catalog_fields_regression {
         let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
         let mut names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
 
-        context.inherit_form_catalog_children(&mut names).unwrap();
+        context.inherit_form_metadata_children(&mut names).unwrap();
         assert_eq!(names[child], "Catalog.Renamed.Attribute.Field");
+    }
+
+    #[test]
+    fn inherited_form_data_paths_resolve_exact_documents_and_data_processors() {
+        let own = "10000000-0000-4000-8000-000000000001";
+        let base_id = "10000000-0000-4000-8000-000000000002";
+        let child_id = "10000000-0000-4000-8000-000000000003";
+        let foreign_id = "10000000-0000-4000-8000-000000000004";
+        for (family, suffix) in [
+            ("Document", "TabularSection.Lines.Attribute.Product"),
+            ("DataProcessor", "Attribute.Options"),
+            ("InformationRegister", "Dimension.Product"),
+        ] {
+            let header = AdoptedHeader {
+                uuid: own.to_owned(),
+                properties: Vec::new(),
+                extended_object: Some(base_id.to_owned()),
+                added_values: Vec::new(),
+            };
+            let base = ResolvedIndexes {
+                object_refs: [
+                    (base_id.to_owned(), format!("{family}.Original")),
+                    (child_id.to_owned(), format!("{family}.Original.{suffix}")),
+                    (foreign_id.to_owned(), format!("{family}.Foreign.{suffix}")),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+            let context = ExtensionContext::new([header]).with_base_provider(Some(provider));
+            let mut names = [(own.to_owned(), format!("{family}.Renamed"))].into();
+            context.inherit_form_metadata_children(&mut names).unwrap();
+            assert_eq!(names[child_id], format!("{family}.Renamed.{suffix}"));
+            assert!(!names.contains_key(foreign_id));
+        }
+    }
+
+    #[test]
+    fn inherited_form_child_aliases_must_have_one_effective_owner() {
+        let own_a = "10000000-0000-4000-8000-000000000001";
+        let own_b = "10000000-0000-4000-8000-000000000002";
+        let main_id = "10000000-0000-4000-8000-000000000003";
+        let field_id = "10000000-0000-4000-8000-000000000004";
+        let header = |id: &str| AdoptedHeader {
+            uuid: id.to_owned(),
+            properties: Vec::new(),
+            extended_object: Some(main_id.to_owned()),
+            added_values: Vec::new(),
+        };
+        let base = ResolvedIndexes {
+            object_refs: [
+                (main_id.to_owned(), "Document.Main".to_owned()),
+                (
+                    field_id.to_owned(),
+                    "Document.Main.Attribute.Code".to_owned(),
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let provider: BaseIndexProvider = Arc::new(move || Some(base.clone()));
+        let context = ExtensionContext::new([header(own_a), header(own_b)])
+            .with_base_provider(Some(provider));
+        let mut names = [
+            (own_a.to_owned(), "Document.First".to_owned()),
+            (own_b.to_owned(), "Document.Second".to_owned()),
+        ]
+        .into();
+        assert!(context.inherit_form_metadata_children(&mut names).is_err());
+        assert!(!names.contains_key(field_id));
     }
 
     #[test]
@@ -826,7 +897,7 @@ mod effective_catalog_fields_regression {
         .into();
         let original = names.clone();
 
-        assert!(context.inherit_form_catalog_children(&mut names).is_err());
+        assert!(context.inherit_form_metadata_children(&mut names).is_err());
         assert_eq!(names, original);
     }
 
@@ -864,7 +935,7 @@ mod effective_catalog_fields_regression {
         // Forms live in their separate form-reference index, not object_refs.
         let mut names = [(own.to_owned(), "Catalog.Renamed".to_owned())].into();
 
-        context.inherit_form_catalog_children(&mut names).unwrap();
+        context.inherit_form_metadata_children(&mut names).unwrap();
         assert_eq!(names[base_field], "Catalog.Renamed.Attribute.Field");
         assert!(!names.contains_key(base_form));
     }

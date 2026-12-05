@@ -26,7 +26,14 @@ pub(crate) fn normalize_edt_form(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtErr
     let auto_fill = contains(b"autoCommandBar") && contains(b"<autoFill>false</autoFill>");
     let comments = contains(b"<!--");
     let columns = contains(b"<columns>");
-    if !explicit_visibility && !catalog_handler && !auto_fill && !comments && !columns {
+    let dynamic_table = contains(b"DynamicListTableExtInfo");
+    if !explicit_visibility
+        && !catalog_handler
+        && !auto_fill
+        && !comments
+        && !columns
+        && !dynamic_table
+    {
         return Ok(None);
     }
     let document = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
@@ -35,7 +42,7 @@ pub(crate) fn normalize_edt_form(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtErr
         return Ok(None);
     }
     let mut changed = false;
-    let root = if explicit_visibility || columns {
+    let root = if explicit_visibility || columns || dynamic_table {
         normalize_form_item(root, &mut Vec::new(), &mut changed)?
     } else {
         root.clone()
@@ -173,6 +180,7 @@ fn normalize_form_item<'a>(
         None
     };
     let missing_column_access = column_uses_default_access(scope, element)?;
+    let refresh_period = default_table_refresh_period(scope, element)?;
     let mut nodes = Vec::with_capacity(element.children().len());
     for node in element.children() {
         nodes.push(match node {
@@ -191,12 +199,47 @@ fn normalize_form_item<'a>(
         *changed = true;
     }
     scope.pop();
-    let result = element.with_children(nodes);
+    let mut result = element.with_children(nodes);
+    if let Some(ext_info) = refresh_period {
+        *changed = true;
+        result = replace_child(&result, ext_info);
+    }
     if let Some(visibility) = override_visibility {
         *changed = true;
         return Ok(replace_child(&result, visibility));
     }
     Ok(result)
+}
+
+fn default_table_refresh_period(
+    scope: &[&XmlElement],
+    element: &XmlElement,
+) -> Result<Option<XmlElement>, EdtError> {
+    if scope.len() != 2
+        || element.name().raw() != "items"
+        || !has_edt_form_type(scope, element, "Table")
+    {
+        return Ok(None);
+    }
+    let Some(info) = child(element, "extInfo")? else {
+        return Ok(None);
+    };
+    let ext_scope = [scope[0], element, info];
+    if info.attributes().len() != 1
+        || !has_edt_form_type(&ext_scope, info, "DynamicListTableExtInfo")
+        || !info
+            .children()
+            .iter()
+            .all(|node| matches!(node, XmlNode::Text(text) if text.value().trim().is_empty()))
+    {
+        return Ok(None);
+    }
+    // The native readback of this empty EDT table extension stores a zero
+    // refresh period. An explicit period keeps the ordinary typed route.
+    Ok(Some(info.with_children(vec![XmlNode::Element(value(
+        "autoRefreshPeriod",
+        "0",
+    )?)])))
 }
 
 fn column_uses_default_access(
@@ -470,6 +513,28 @@ fn legacy_calls(current_root: &XmlElement, base_root: &XmlElement) -> Result<Xml
 #[cfg(test)]
 mod normalization_tests {
     use super::*;
+
+    #[test]
+    fn an_empty_dynamic_table_extension_stores_a_zero_refresh_period() {
+        let source = format!(
+            r#"<form:Form xmlns:form="{EDT_FORM}" xmlns:xsi="{XSI}">
+                 <items xsi:type="form:Table"><name>List</name><id>1</id><extInfo xsi:type="form:DynamicListTableExtInfo"/></items>
+                 <items xsi:type="form:Table"><name>OtherList</name><id>2</id><extInfo xsi:type="form:DynamicListTableExtInfo"><autoRefreshPeriod>30</autoRefreshPeriod></extInfo></items>
+                 <items xsi:type="form:Table"><name>CustomList</name><id>3</id><extInfo xmlns:other="urn:custom" xsi:type="other:DynamicListTableExtInfo"/></items>
+               </form:Form>"#
+        );
+        let output = normalize_edt_form(source.as_bytes()).unwrap().unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
+        assert_eq!(
+            output
+                .matches("<autoRefreshPeriod>0</autoRefreshPeriod>")
+                .count(),
+            1
+        );
+        assert!(output.contains("<autoRefreshPeriod>30</autoRefreshPeriod>"));
+        assert!(output.contains("xsi:type=\"other:DynamicListTableExtInfo\"/>"));
+        assert!(normalize_edt_form(output.as_bytes()).unwrap().is_none());
+    }
 
     #[test]
     fn normalizes_only_the_explicit_roleless_field_flag() {

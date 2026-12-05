@@ -630,6 +630,9 @@ mod tests {
         let inherited = ibcmd_form_body::form_body::InheritedFormBindingRecords {
             attributes: main.trailing[0].clone(),
             commands: vec![("4".to_owned(), "Run".to_owned())],
+            excluded_commands: Default::default(),
+            tables: Default::default(),
+            choice_parameter_bindings: Default::default(),
         };
         let names = std::collections::BTreeMap::new();
         let collisions = std::collections::BTreeSet::new();
@@ -648,7 +651,7 @@ mod tests {
             None,
             None,
         )
-        .with_inherited_bindings(Some(&inherited));
+        .with_inherited_bindings(Some(&inherited), None);
         let Some(ibcmd_form_body::form_body::DetailedFormBodyExtraction::Emitted { xml, .. }) =
             ibcmd_form_body::form_body::extract_form_body_xml_from_body_detailed_timed(
                 &body, &context, None, None,

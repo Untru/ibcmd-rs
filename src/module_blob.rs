@@ -101,8 +101,10 @@ pub(crate) use ibcmd_form_writer::{
 
 mod help_pages;
 
-pub(crate) use help_pages::html_page_storage_bytes_with_attachments;
 pub use help_pages::{HtmlPageOwner, html_page_storage_bytes};
+pub(crate) use help_pages::{
+    help_html_source_input_equal, html_page_storage_bytes_with_attachments,
+};
 
 // The base-free writers of the command-interface family are
 // `ibcmd-metadata-blob`'s; the tests that own their source trees through the
