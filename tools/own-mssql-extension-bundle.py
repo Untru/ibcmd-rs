@@ -276,7 +276,15 @@ class Case(PG.Case):
             '-Database',self.own_db.name,'-ExpectedDbId',str(db_id),'-ExpectedDbDate',date,
             '-DataPath',self.db_identity[0]/'data.mdf','-LogPath',self.db_identity[0]/'log.ldf',
             '-Offset',str(offset),'-GraphSha',self.transfer['sha'],'-Profile',self.profile],
-            stdin=base64.b64encode(self.transfer['data']),own=True,hash_only=True)
+            stdin=base64.b64encode(self.transfer['data']),own=True,hash_only=True,accepted=None)
+        # Preserve an actionable, non-content-bearing diagnostic from the
+        # helper without persisting SQL parameters or the raw graph.
+        if actual.returncode:
+            location=re.search(rb':(\d+)\s+char:\d+',actual.stderr)
+            self.receipt['seed_failure']={'exit':actual.returncode,
+                'script_line':int(location.group(1)) if location else None}
+            self.record()
+            raise RuntimeError('graph seed helper refused; hashed diagnostic and source line retained')
         require(actual.stdout.decode('utf-8').strip()=='registry=3 cas=9 rowversion=server-owned' and not actual.stderr,'seed receipt differs')
         seeded=self.capture('seeded')
         self.receipt['seed_proof']=verify_seed(initial,seeded,projected); self.receipt['seed_offset']=offset; self.record()

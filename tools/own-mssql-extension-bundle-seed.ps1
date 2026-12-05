@@ -13,7 +13,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 if ($Database -cnotmatch '^ibcmd_rs_autonomy_817_[0-9a-f]{8}$' -or $ExpectedDbId -le 4 -or
-    $ExpectedDbDate -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?$' -or
+    $ExpectedDbDate -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?$' -or
     $Offset -notin @(0,2000) -or $GraphSha -cnotmatch '^[0-9a-f]{64}$' -or
     $Profile -notin @('8.3.27.2214','8.5.1.1529')) { throw 'Unexpected projection binding' }
 $id=$Database.Substring($Database.Length-8)
