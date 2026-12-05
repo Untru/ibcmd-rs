@@ -347,15 +347,9 @@ impl BorrowedDescriptors {
             .copied()
             .filter(|path| path.starts_with("Roles/") && path.ends_with("/Rights.rights"))
         {
-            let mut bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
-            if bytes.ends_with(b"</Rights>")
-                && bytes.windows(2).filter(|pair| *pair == b"\r\n").count()
-                    == bytes.iter().filter(|byte| **byte == b'\n').count()
-            {
-                // The role reader expects the framing CRLF after the closing tag.
-                // It still validates the entire rights document.
-                bytes.extend_from_slice(b"\r\n");
-                result.staged_inputs.insert(path.to_owned(), bytes);
+            let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
+            if let Some(normalized) = normalize_role_rights(&bytes) {
+                result.staged_inputs.insert(path.to_owned(), normalized);
             }
         }
         for path in paths
@@ -473,6 +467,55 @@ impl BorrowedDescriptors {
         }
         Ok(())
     }
+}
+
+fn normalize_role_rights(bytes: &[u8]) -> Option<Vec<u8>> {
+    let source = std::str::from_utf8(bytes).ok()?;
+    if source.matches("\r\n").count() != source.matches('\n').count() {
+        return None;
+    }
+    let needs_final_crlf = source.ends_with("</Rights>");
+    let mut changed = needs_final_crlf;
+    let mut output = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        if let Some(block) = expand_compact_rights_object(line) {
+            output.push_str(&block);
+            changed = true;
+        } else {
+            output.push_str(line);
+        }
+    }
+    if needs_final_crlf {
+        output.push_str("\r\n");
+    }
+    changed.then(|| output.into_bytes())
+}
+
+// Rights.rights can mix multiline objects with compact objects containing
+// simple boolean rights. Keep order and literal values, and let the main
+// reader validate the whole rights file, including restrictions.
+fn expand_compact_rights_object(line: &str) -> Option<String> {
+    let object = line
+        .strip_prefix("\t<object><name>")?
+        .strip_suffix("</object>\r\n")?;
+    let (name, mut rights) = object.split_once("</name>")?;
+    if name.is_empty() || name.contains(['<', '\r']) {
+        return None;
+    }
+    let mut result = format!("\t<object>\r\n\t\t<name>{name}</name>\r\n");
+    while !rights.is_empty() {
+        let (name, value) = rights
+            .strip_prefix("<right><name>")?
+            .split_once("</name><value>")?;
+        let (value, tail) = value.split_once("</value></right>")?;
+        if name.is_empty() || name.contains(['<', '\r']) || !matches!(value, "true" | "false") {
+            return None;
+        }
+        result.push_str(&format!("\t\t<right>\r\n\t\t\t<name>{name}</name>\r\n\t\t\t<value>{value}</value>\r\n\t\t</right>\r\n"));
+        rights = tail;
+    }
+    result.push_str("\t</object>\r\n");
+    Some(result)
 }
 
 impl Descriptor {
