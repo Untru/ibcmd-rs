@@ -34,7 +34,12 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_cf::export::{
     StorageExportDisposition, StorageExportEntryReport, StorageExportPlan, StorageExportReport,
 };
-use ibcmd_core::storage::StorageImage;
+use ibcmd_core::{
+    limits::ResourceLimits,
+    source_policy::SourceOperationPolicy,
+    storage::{StorageBuildError, StorageImage},
+};
+use ibcmd_schema::extension_registry::{CONFIGINFO_STORAGE_NAME, ExtensionCreationProfile};
 use sha1::{Digest, Sha1};
 
 use super::{
@@ -810,27 +815,110 @@ pub fn export_extension_entries_with_base_to_source(
     source_version: InfobaseConfigSourceVersion,
     base_provider: Option<BaseIndexProvider>,
 ) -> Result<StorageImageSourceExportReport> {
+    export_extension_entries_with_base_to_source_policy(
+        source_profile,
+        entries,
+        output_dir,
+        overwrite,
+        source_version,
+        base_provider,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+fn source_check() -> Result<(), StorageBuildError> {
+    ibcmd_cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+}
+
+fn checked_unpack(packed: &[u8], policy: SourceOperationPolicy) -> Result<Vec<u8>> {
+    if policy == SourceOperationPolicy::Bounded {
+        return inflate_raw_deflate(packed);
+    }
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    Ok(
+        PayloadDecoder::with_policy(ResourceLimits::for_input_bytes(packed.len() as u64), policy)
+            .decode_with_check(PayloadEncoding::RawDeflate, packed, &mut source_check)?
+            .into_bytes(),
+    )
+}
+
+fn packed_sha1(packed: &[u8], policy: SourceOperationPolicy) -> Result<[u8; 20]> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(Sha1::digest(packed).into());
+    }
+    let mut hash = Sha1::new();
+    for chunk in packed.chunks(8192) {
+        source_check()?;
+        hash.update(chunk);
+    }
+    source_check()?;
+    Ok(hash.finalize().into())
+}
+
+/// The exact modern contextual CFE compiler uses this Source entry point.
+/// Admission is still a complete standalone manifest and packed-content
+/// validation, not authority to stage or activate a database extension.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn export_extension_entries_with_base_to_source_policy(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    base_provider: Option<BaseIndexProvider>,
+    policy: SourceOperationPolicy,
+) -> Result<StorageImageSourceExportReport> {
     use std::collections::BTreeSet;
     let physical_entries = entries.len();
     let mut names = BTreeMap::new();
+    let mut folded = BTreeSet::new();
     for (name, payload) in &entries {
+        if policy == SourceOperationPolicy::Source {
+            source_check()?;
+            use ibcmd_restructure::service_cache::configuration_rows::{ROOT, VERSION, VERSIONS};
+            let normalized = name.trim_end_matches(' ').to_lowercase();
+            ensure!(
+                folded.insert(normalized.clone())
+                    && (normalized != CONFIGINFO_STORAGE_NAME || name == CONFIGINFO_STORAGE_NAME)
+                    && ![ROOT, VERSION, VERSIONS].contains(&normalized.as_str()),
+                "aliased or mixed Source CFE service/content name {name}"
+            );
+        }
         if names.insert(name.as_str(), payload.as_slice()).is_some() {
             bail!("duplicate CFE storage entry {name}");
         }
     }
     let configinfo = names
-        .get("configinfo")
+        .get(CONFIGINFO_STORAGE_NAME)
         .context("CFE configinfo is missing")?;
     let configinfo_bytes = configinfo.len();
-    let manifest = crate::mssql_extension_stage::validate_container_configinfo_manifest(
-        &ibcmd_module_blob::inflate_raw(configinfo)?,
-    )
-    .context("CFE configinfo manifest")?;
+    let manifest = if policy == SourceOperationPolicy::Source {
+        let plain = checked_unpack(configinfo, policy)?;
+        let manifest = crate::mssql_extension_stage::validate_configinfo_manifest_for_admission(
+            &plain,
+            &mut || source_check().map_err(|error| error.to_string()),
+        )
+        .context("CFE configinfo manifest")?;
+        let profile = ExtensionCreationProfile::from_storage_format(manifest.storage_format)
+            .context("unclassified Source CFE storage profile")?;
+        ensure!(
+            !manifest.identity.configuration_id.is_nil()
+                && profile.xml_dialect() == source_version.as_str(),
+            "Source CFE profile or configuration identity mismatch"
+        );
+        manifest
+    } else {
+        crate::mssql_extension_stage::validate_container_configinfo_manifest(
+            &ibcmd_module_blob::inflate_raw(configinfo)?,
+        )
+        .context("CFE configinfo manifest")?
+    };
     let root_name = manifest.identity.configuration_id.hyphenated().to_string();
     let root_payload = names.get(root_name.as_str()).with_context(|| {
         format!("CFE manifest maps missing row {root_name} (configuration root)")
     })?;
-    let root = normalize_row(root_payload)
+    let root = normalize_row(root_payload, policy)
         .context("CFE configuration root descriptor")?
         .context("CFE configuration root has no adopted header")?;
     if !root.is_root {
@@ -838,23 +926,38 @@ pub fn export_extension_entries_with_base_to_source(
     }
     let mut mapped = BTreeSet::new();
     for entry in &manifest.entries {
+        if policy == SourceOperationPolicy::Source {
+            source_check()?;
+        }
         let payload = names
             .get(entry.logical_name.as_str())
             .with_context(|| format!("CFE manifest maps missing row {}", entry.logical_name))?;
-        if <[u8; 20]>::from(Sha1::digest(payload)) != entry.packed_sha1 {
+        if packed_sha1(payload, policy)? != entry.packed_sha1 {
             bail!("CFE manifest SHA-1 differs for {}", entry.logical_name);
+        }
+        if policy == SourceOperationPolicy::Source {
+            use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+            PayloadDecoder::with_policy(
+                ResourceLimits::for_input_bytes(payload.len() as u64),
+                policy,
+            )
+            .verify_with_check(
+                PayloadEncoding::RawDeflate,
+                payload,
+                &mut source_check,
+            )?;
         }
         mapped.insert(entry.logical_name.as_str());
     }
     for name in names.keys() {
-        if *name != "configinfo" && !mapped.contains(name) {
+        if *name != CONFIGINFO_STORAGE_NAME && !mapped.contains(name) {
             bail!("CFE storage row {name} is absent from configinfo");
         }
     }
     drop(names);
     let records = entries
         .into_iter()
-        .filter(|(name, _)| name != "configinfo")
+        .filter(|(name, _)| name != CONFIGINFO_STORAGE_NAME)
         .map(|(name, payload)| {
             (
                 DirectStorageExportRecord {
@@ -876,7 +979,7 @@ pub fn export_extension_entries_with_base_to_source(
         source_version,
         base_provider,
         false,
-        ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
+        policy,
     )?;
     report
         .storage
@@ -933,12 +1036,12 @@ fn export_extension_records_to_source(
     for (record, payload) in source_records {
         packed_sha1.insert(
             record.logical_name.to_owned(),
-            <[u8; 20]>::from(Sha1::digest(&payload)),
+            self::packed_sha1(&payload, source_policy)?,
         );
         let packed_bytes = payload.len();
         let mut bytes = payload;
         if !record.logical_name.contains('.') {
-            match normalize_row(&bytes) {
+            match normalize_row(&bytes, source_policy) {
                 Ok(Some(normalized)) => {
                     adopted_rows.insert(record.logical_name.to_owned(), normalized.adopted.len());
                     if normalized.is_root {
@@ -949,6 +1052,14 @@ fn export_extension_records_to_source(
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    if source_policy == SourceOperationPolicy::Source {
+                        source_check()?;
+                        // Source admission and strict stream failures are
+                        // terminal; do not continue after an interrupted read.
+                        if error.downcast_ref::<StorageBuildError>().is_some() {
+                            return Err(error);
+                        }
+                    }
                     refused.push(StorageExportEntryReport::failed_packed(
                         record.logical_name,
                         record.logical_key,
@@ -983,7 +1094,9 @@ fn export_extension_records_to_source(
     for entry in &refused {
         packed_sha1.remove(&entry.logical_name);
     }
-    write_lab_normalized_rows(&rows)?;
+    if source_policy == SourceOperationPolicy::Bounded {
+        write_lab_normalized_rows(&rows)?;
+    }
 
     let guard = activate(
         ExtensionContext::new(adopted)
@@ -1041,10 +1154,22 @@ fn export_extension_records_to_source(
             ));
         }
         if entry.disposition == StorageExportDisposition::Supported
-            && let Err(error) = adjust_form_files(output_dir, entry, &context, &original_payloads)
-                .and_then(|()| {
-                    adjust_predefined_files(output_dir, entry, &context, &original_payloads)
-                })
+            && let Err(error) = adjust_form_files(
+                output_dir,
+                entry,
+                &context,
+                &original_payloads,
+                source_policy,
+            )
+            .and_then(|()| {
+                adjust_predefined_files(
+                    output_dir,
+                    entry,
+                    &context,
+                    &original_payloads,
+                    source_policy,
+                )
+            })
         {
             fail_outputs(output_dir, entry, error);
             continue;
@@ -1054,7 +1179,7 @@ fn export_extension_records_to_source(
         {
             continue;
         }
-        if let Err(error) = project_outputs(output_dir, entry, &context) {
+        if let Err(error) = project_outputs(output_dir, entry, &context, source_policy) {
             fail_outputs(output_dir, entry, error);
         }
     }
@@ -1236,9 +1361,11 @@ struct NormalizedRow {
     is_root: bool,
 }
 
-fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
-    let Ok(plain) = inflate_raw_deflate(packed) else {
-        return Ok(None);
+fn normalize_row(packed: &[u8], policy: SourceOperationPolicy) -> Result<Option<NormalizedRow>> {
+    let plain = match checked_unpack(packed, policy) {
+        Ok(plain) => plain,
+        Err(error) if policy == SourceOperationPolicy::Source => return Err(error),
+        Err(_) => return Ok(None),
     };
     let Ok(text) = String::from_utf8(plain) else {
         return Ok(None);
@@ -1247,12 +1374,27 @@ fn normalize_row(packed: &[u8]) -> Result<Option<NormalizedRow>> {
         Some(rest) => ("\u{feff}", rest),
         None => ("", text.as_str()),
     };
-    let normalized = normalize_descriptor(body)?;
+    let mut normalized = normalize_descriptor(body)?;
     if normalized.adopted.is_empty() {
         return Ok(None);
     }
     let is_root = normalized.text.trim_start().starts_with("{2,");
-    let packed = ibcmd_module_blob::deflate_raw(format!("{bom}{}", normalized.text).as_bytes())?;
+    let packed = if policy == SourceOperationPolicy::Source {
+        if !bom.is_empty() {
+            normalized.text.try_reserve(bom.len()).map_err(|error| {
+                StorageBuildError::AllocationFailed {
+                    resource: "extension normalized descriptor",
+                    reason: error.to_string(),
+                }
+            })?;
+            normalized.text.insert_str(0, bom);
+        }
+        ibcmd_module_blob::deflate_raw_checked(normalized.text.as_bytes(), &mut || {
+            source_check().map_err(Into::into)
+        })?
+    } else {
+        ibcmd_module_blob::deflate_raw(format!("{bom}{}", normalized.text).as_bytes())?
+    };
     Ok(Some(NormalizedRow {
         packed,
         adopted: normalized.adopted,
@@ -1295,6 +1437,7 @@ fn adjust_predefined_files(
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
     packed_rows: &BTreeMap<String, Vec<u8>>,
+    policy: SourceOperationPolicy,
 ) -> Result<()> {
     let Some(uuid) = entry.logical_name.strip_suffix(".1c") else {
         return Ok(());
@@ -1305,7 +1448,7 @@ fn adjust_predefined_files(
     let packed = packed_rows
         .get(&entry.logical_name)
         .context("the adopted predefined items row is missing")?;
-    let plain = inflate_raw_deflate(packed)?;
+    let plain = checked_unpack(packed, policy)?;
     let text = String::from_utf8(plain).context("predefined items row is not UTF-8")?;
     let states = ibcmd_dump_readers::extension::predefined::states(&text)?;
     for output in &entry.outputs {
@@ -1314,7 +1457,7 @@ fn adjust_predefined_files(
         }
         let path = output_dir.join(output);
         let xml =
-            std::fs::read_to_string(&path).with_context(|| format!("failed to read {output}"))?;
+            read_output_text(&path, policy).with_context(|| format!("failed to read {output}"))?;
         let projected = ibcmd_dump_readers::extension::predefined::rewrite(&xml, &states)?;
         std::fs::write(&path, projected.as_bytes())
             .with_context(|| format!("failed to write {output}"))?;
@@ -1334,6 +1477,7 @@ fn adjust_form_files(
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
     packed_rows: &BTreeMap<String, Vec<u8>>,
+    policy: SourceOperationPolicy,
 ) -> Result<()> {
     let adopted = entry
         .logical_name
@@ -1348,8 +1492,8 @@ fn adjust_form_files(
             continue;
         }
         let path = output_dir.join(output);
-        let bytes = std::fs::read(&path).with_context(|| format!("failed to read {output}"))?;
-        let text = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
+        let text =
+            read_output_text(&path, policy).with_context(|| format!("failed to read {output}"))?;
         let mut adjusted = text.clone();
         if let Some(upgraded) = form::upgrade_items(&adjusted) {
             adjusted = upgraded;
@@ -1358,8 +1502,13 @@ fn adjust_form_files(
             let packed = packed_rows
                 .get(&entry.logical_name)
                 .context("the adopted form's storage body is missing")?;
-            let body = ibcmd_metadata_blob::parse_form_body_blob(packed)
-                .context("the adopted form's storage body is not readable")?;
+            let body = if policy == SourceOperationPolicy::Source {
+                let plain = String::from_utf8(checked_unpack(packed, policy)?)?;
+                ibcmd_form_body::parse_form_body_plain(&plain)
+            } else {
+                ibcmd_metadata_blob::parse_form_body_blob(packed)
+            }
+            .context("the adopted form's storage body is not readable")?;
             form::check_call_types(&adjusted, &body.layout)?;
         }
         if old_root && !adjusted.contains("dcssch:") {
@@ -1396,14 +1545,15 @@ fn project_outputs(
     output_dir: &Path,
     entry: &StorageExportEntryReport,
     context: &ExtensionContext,
+    policy: SourceOperationPolicy,
 ) -> Result<()> {
     for output in &entry.outputs {
         if !output.ends_with(".xml") {
             continue;
         }
         let path = output_dir.join(output);
-        let bytes = std::fs::read(&path).with_context(|| format!("failed to read {output}"))?;
-        let text = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
+        let text =
+            read_output_text(&path, policy).with_context(|| format!("failed to read {output}"))?;
         if !text.contains("<MetaDataObject") {
             continue;
         }
@@ -1415,6 +1565,16 @@ fn project_outputs(
         }
     }
     Ok(())
+}
+
+fn read_output_text(path: &Path, policy: SourceOperationPolicy) -> Result<String> {
+    if policy == SourceOperationPolicy::Source {
+        Ok(String::from_utf8(
+            ibcmd_xml::source_tree::read_regular_source_bytes_checked(path, &mut source_check)?,
+        )?)
+    } else {
+        Ok(std::fs::read_to_string(path)?)
+    }
 }
 
 #[cfg(test)]

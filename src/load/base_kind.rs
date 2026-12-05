@@ -1,9 +1,9 @@
-//! Positive admission of the ordinary main-CF Source route.
+//! Positive admission of the ordinary CF and contextual CFE Source routes.
 //!
 //! The destination suffix and the source's size do not identify the base.
 //! Inspect the archive index and only its root, named Configuration descriptor,
-//! version and versions payloads. CFE, external and unclassified research
-//! carriers keep the existing compatibility route.
+//! version and versions payloads, or the contextual CFE's typed manifest.
+//! Legacy CFE, external and unclassified research carriers keep their old route.
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_core::{
@@ -14,6 +14,7 @@ use ibcmd_restructure::{
     configuration_service::{parse_root_plain, parse_version_plain, validate_cf_versions_plain},
     service_cache::configuration_rows::{ROOT, VERSION, VERSIONS},
 };
+use ibcmd_schema::extension_registry::{CONFIGINFO_STORAGE_NAME, ExtensionCreationProfile};
 use ibcmd_v8::reader::{ContainerIndex, StreamingReader};
 use std::{
     fs,
@@ -29,6 +30,63 @@ pub(super) fn is_main(path: &Path) -> Result<bool> {
     let limits = ResourceLimits::for_input_bytes(file.metadata()?.len());
     is_main_checked(file, limits, &mut super::source_policy_check)
         .with_context(|| format!("failed to read base `{}`", path.display()))
+}
+
+pub(super) fn contextual_cfe_policy(
+    path: &Path,
+    version: crate::legacy_version::InfobaseConfigSourceVersion,
+) -> Result<SourceOperationPolicy> {
+    let source = fs::File::open(path)?;
+    let limits = ResourceLimits::for_input_bytes(source.metadata()?.len());
+    contextual_cfe_policy_checked(source, limits, version, &mut super::source_policy_check)
+        .with_context(|| format!("failed to admit contextual CFE `{}`", path.display()))
+}
+
+fn contextual_cfe_policy_checked<R: Read + Seek>(
+    source: R,
+    limits: ResourceLimits,
+    version: crate::legacy_version::InfobaseConfigSourceVersion,
+    check: &mut Check<'_>,
+) -> Result<SourceOperationPolicy> {
+    let mut reader =
+        StreamingReader::open_with_policy(source, limits, SourceOperationPolicy::Source, check)?;
+    let index = reader.index();
+    let selected = unique_entry(index, CONFIGINFO_STORAGE_NAME, check)?
+        .context("--base-source requires a CFE with configinfo")?;
+    ensure!(
+        index.entries[selected].name == CONFIGINFO_STORAGE_NAME,
+        "noncanonical CFE manifest row name"
+    );
+    for entry in &index.entries {
+        check()?;
+        ensure!(
+            ![ROOT, VERSION, VERSIONS, "copyinfo"]
+                .iter()
+                .any(|service| service.eq_ignore_ascii_case(entry.name.trim_end_matches(' '))),
+            "mixed CF/external and CFE service rows"
+        );
+    }
+    let packed = reader
+        .read_entry_data_checked(selected, check)?
+        .context("CFE manifest has no payload")?;
+    let plain = super::source_overlay::unpack(&packed, check)?;
+    let manifest = crate::mssql_extension_stage::validate_container_configinfo_manifest(&plain)?;
+    check()?;
+    let Some(profile) = ExtensionCreationProfile::from_storage_format(manifest.storage_format)
+    else {
+        // Older, positively classified standalone carriers retain their
+        // existing compatibility exporter and compiler, not Source staging.
+        return Ok(SourceOperationPolicy::Bounded);
+    };
+    ensure!(
+        !manifest.identity.configuration_id.is_nil(),
+        "nil contextual CFE root"
+    );
+    ensure!(
+        profile.xml_dialect() == version.as_str(),
+        "requested XML dialect differs from the contextual CFE profile"
+    );
+    Ok(SourceOperationPolicy::Source)
 }
 
 pub(super) fn unique_entry(

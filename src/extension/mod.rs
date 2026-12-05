@@ -23,6 +23,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use ibcmd_cf::archive::PackedCfArchive;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 
 use crate::{
     legacy_version::InfobaseConfigSourceVersion,
@@ -74,6 +75,24 @@ pub(crate) fn export_packed_cf_archive_with_reference_index(
     source_version: InfobaseConfigSourceVersion,
     base: Option<&mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<StorageImageSourceExportReport> {
+    export_packed_cf_archive_with_reference_index_policy(
+        archive,
+        output_dir,
+        overwrite,
+        source_version,
+        base,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+pub(crate) fn export_packed_cf_archive_with_reference_index_policy(
+    archive: PackedCfArchive,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    base: Option<&mssql_dump::extension::ResolvedIndexes>,
+    policy: SourceOperationPolicy,
+) -> Result<StorageImageSourceExportReport> {
     if !is_extension(&archive) {
         if base.is_some() {
             anyhow::bail!("--base-source is only supported for extension (.cfe) export");
@@ -86,7 +105,7 @@ pub(crate) fn export_packed_cf_archive_with_reference_index(
         );
     }
     let (_, source_profile, entries) = archive.into_parts();
-    mssql_dump::extension::export_extension_entries_with_base_to_source(
+    mssql_dump::extension::export_extension_entries_with_base_to_source_policy(
         source_profile.as_str(),
         entries
             .into_iter()
@@ -96,6 +115,7 @@ pub(crate) fn export_packed_cf_archive_with_reference_index(
         overwrite,
         source_version,
         base.map(base_context::provider),
+        policy,
     )
 }
 

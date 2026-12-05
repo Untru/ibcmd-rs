@@ -218,6 +218,37 @@ fn source_versions_checked<R: Read + Seek>(
     };
     let mut reader =
         StreamingReader::open_with_policy(source, limits, SourceOperationPolicy::Source, check)?;
+    let configinfo = ibcmd_schema::extension_registry::CONFIGINFO_STORAGE_NAME;
+    if let Some(selected) = super::base_kind::unique_entry(reader.index(), configinfo, check)? {
+        use ibcmd_mssql_extensions::cas::{CasGraphError, CasManifest};
+        let packed = reader
+            .read_entry_data_checked(selected, check)?
+            .context("contextual CFE configinfo has absent data")?;
+        let manifest = CasManifest::decode_for_admission(&packed, &mut || {
+            check().map_err(|error| CasGraphError::Interrupted(error.to_string()))
+        })?;
+        let names = reader
+            .index()
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .filter(|name| *name != configinfo)
+            .collect::<BTreeSet<_>>();
+        anyhow::ensure!(
+            reader.index().entries.len() == names.len() + 1
+                && names.iter().copied().eq(manifest
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.logical_name.as_str())),
+            "contextual CFE configinfo does not cover the exact archive inventory"
+        );
+        let mut versions = BTreeMap::new();
+        for entry in manifest.entries() {
+            check()?;
+            versions.insert(entry.logical_name.clone(), entry.content_hash.to_hex());
+        }
+        return Ok(versions);
+    }
     let selected = super::base_kind::unique_entry(reader.index(), VERSIONS, check)?
         .context("ordinary Source CF has no versions row")?;
     let packed = reader

@@ -550,7 +550,7 @@ pub(crate) fn write_edit(
     )
 }
 
-fn write_edit_with_policy(
+pub(super) fn write_edit_with_policy(
     archive: &CfArchive,
     mut rows: BTreeMap<String, Vec<u8>>,
     dropped: &BTreeSet<String>,
@@ -923,7 +923,7 @@ fn reserved_cfe_service_row(name: &str) -> bool {
         .any(|key| key.eq_ignore_ascii_case(name.trim_end_matches(' ')))
 }
 
-fn source_cfe_inventory<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<bool> {
+pub(super) fn source_cfe_inventory<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<bool> {
     use anyhow::{bail, ensure};
     let mut has_cfe = false;
     let mut has_main = false;

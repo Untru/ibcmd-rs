@@ -31,6 +31,7 @@ use ibcmd_core::{
 };
 
 mod base_kind;
+mod cfe_worker;
 pub(crate) mod compiled;
 mod external;
 mod identity_moves;
@@ -464,12 +465,13 @@ fn export_base_with_policy(
     )
     .with_context(|| format!("failed to read base `{}`", base.display()))?;
     if main.is_some() {
-        return crate::extension::export_packed_cf_archive_with_reference_index(
+        return crate::extension::export_packed_cf_archive_with_reference_index_policy(
             archive,
             output_dir,
             true,
             source_version,
             main,
+            policy,
         );
     }
     if let Some(report) =
@@ -543,15 +545,9 @@ fn verify_loaded(
     external: bool,
     policy: SourceOperationPolicy,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    scratch_parent: Option<&Path>,
 ) -> std::result::Result<BTreeMap<String, String>, LoadError> {
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "ibcmd-load-verify-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    )));
+    let scratch = Scratch::new(scratch_parent, "ibcmd-load-verify")?;
     let exported = export_base_with_policy(output, &scratch.0, source_version, policy, main)
         .context("failed to export the loaded file")?;
     if main.is_some() && (exported.storage.failed != 0 || exported.storage.opaque != 0) {
@@ -578,7 +574,15 @@ fn verify_loaded(
                     }
                 }))
     };
-    let (tree, back) = (relative_files(edited)?, relative_files(&scratch.0)?);
+    let contextual_source = main.is_some() && policy == SourceOperationPolicy::Source;
+    let file_paths = |root: &Path| {
+        if contextual_source {
+            cfe_worker::checked_file_paths(root)
+        } else {
+            relative_files(root)
+        }
+    };
+    let (tree, back) = (file_paths(edited)?, file_paths(&scratch.0)?);
     let role_source =
         ibcmd_metadata_blob::role_rights_writer::SourceTreeRoleRightsSource::new(edited);
     let read = |path: &Path| -> Result<Vec<u8>> {
@@ -667,7 +671,26 @@ fn verify_loaded(
 
 /// The base's scratch export, removed when dropped -- on a panic too (it
 /// used to stay in %TEMP% whenever the load did not return).
-struct Scratch(std::path::PathBuf);
+struct Scratch(
+    std::path::PathBuf,
+    Option<crate::source_oracle::FileIdentity>,
+);
+
+impl Scratch {
+    fn new(parent: Option<&Path>, prefix: &str) -> Result<Self> {
+        let root = parent
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = root.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        if parent.is_some() {
+            fs::create_dir(&path)?;
+            let identity = cfe_worker::directory_identity(&path)?;
+            Ok(Self(path, Some(identity)))
+        } else {
+            Ok(Self(path, None))
+        }
+    }
+}
 
 impl std::ops::Deref for Scratch {
     type Target = Path;
@@ -679,7 +702,13 @@ impl std::ops::Deref for Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(identity) = &self.1 {
+            // The private CFE worker stage will account for any retained
+            // path and refuse publication/cleanup on an unbound descendant.
+            let _ = cfe_worker::remove_owned_export_dir(&self.0, identity);
+        } else {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -748,6 +777,7 @@ pub fn load_onto_base(
         SourceOperationPolicy::Bounded,
         false,
         None,
+        None,
     )
 }
 
@@ -762,6 +792,10 @@ pub(crate) fn load_public_onto_base(
     main_source: Option<&Path>,
 ) -> std::result::Result<LoadReport, LoadError> {
     if let Some(source) = main_source {
+        let policy = base_kind::contextual_cfe_policy(base, source_version)?;
+        if policy == SourceOperationPolicy::Source {
+            return cfe_worker::load(edited, base, output, source_version, source);
+        }
         // Read the main reference index once for both exports and compilation.
         crate::extension::base_context::require_separate_destination(source, output)?;
         let main = crate::extension::base_context::read(source, source_version)?;
@@ -770,9 +804,10 @@ pub(crate) fn load_public_onto_base(
             base,
             output,
             source_version,
-            SourceOperationPolicy::Bounded,
+            policy,
             false,
             Some(&main),
+            None,
         );
     }
     if base_kind::is_main(base)? {
@@ -788,6 +823,22 @@ pub(crate) fn load_public_onto_base(
     }
 }
 
+/// Compile one exact modern contextual CFE with a caller-owned immutable
+/// main reference projection. The offline compiler retains process-local
+/// state: call in an isolated process per genuinely changed peer, not in a
+/// loop over independent graphs. `verify_context` must recheck the captured
+/// main preimage before any candidate can be published.
+pub(crate) fn load_cfe_source_with_reference_index(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    version: InfobaseConfigSourceVersion,
+    main: &crate::mssql_dump::extension::ResolvedIndexes,
+    verify_context: impl FnOnce() -> Result<()>,
+) -> std::result::Result<LoadReport, LoadError> {
+    cfe_worker::load_with_index(edited, base, output, version, main, verify_context)
+}
+
 /// The normal database adapter already bound the main configuration identity
 /// to its CONFIG rows. Do not reclassify those rows as an external EPF/ERF.
 pub(crate) fn load_main_onto_base(
@@ -797,7 +848,16 @@ pub(crate) fn load_main_onto_base(
     source_version: InfobaseConfigSourceVersion,
     policy: SourceOperationPolicy,
 ) -> std::result::Result<LoadReport, LoadError> {
-    load_onto_base_inner(edited, base, output, source_version, policy, true, None)
+    load_onto_base_inner(
+        edited,
+        base,
+        output,
+        source_version,
+        policy,
+        true,
+        None,
+        None,
+    )
 }
 
 fn load_onto_base_inner(
@@ -808,6 +868,7 @@ fn load_onto_base_inner(
     policy: SourceOperationPolicy,
     main_only: bool,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    scratch_parent: Option<&Path>,
 ) -> std::result::Result<LoadReport, LoadError> {
     if index::update_interrupted(edited) {
         return Err(LoadError::Failed(anyhow::anyhow!(
@@ -859,7 +920,7 @@ fn load_onto_base_inner(
         )
     } else {
         (
-            export_and_diff(base, edited, source_version, policy, main)?,
+            export_and_diff(base, edited, source_version, policy, main, scratch_parent)?,
             "full",
         )
     };
@@ -900,6 +961,7 @@ fn load_onto_base_inner(
                 false,
                 policy,
                 main,
+                scratch_parent,
             )
         {
             let _ = fs::remove_file(output);
@@ -940,6 +1002,7 @@ fn load_onto_base_inner(
                 external,
                 policy,
                 main,
+                scratch_parent,
             ) {
                 Ok(keys) => compiled_keys = Some(keys),
                 Err(error) => {
@@ -1002,15 +1065,9 @@ fn export_and_diff(
     source_version: InfobaseConfigSourceVersion,
     policy: SourceOperationPolicy,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    scratch_parent: Option<&Path>,
 ) -> std::result::Result<BaseTreeComparison, LoadError> {
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "ibcmd-load-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    )));
+    let scratch = Scratch::new(scratch_parent, "ibcmd-load")?;
     let result = (|| {
         let report = export_base_with_policy(base, &scratch, source_version, policy, main)?;
         if main.is_some() && (report.storage.failed != 0 || report.storage.opaque != 0) {
@@ -1018,7 +1075,40 @@ fn export_and_diff(
                 "the supplied CFE cannot be exported completely with its main-configuration reference context"
             );
         }
-        let diff = diff_trees(&scratch, edited)?;
+        let diff = if main.is_some() && policy == SourceOperationPolicy::Source {
+            let old = cfe_worker::checked_file_paths(&scratch)?;
+            let new = cfe_worker::checked_file_paths(edited)?;
+            let mut diff = TreeDiff::default();
+            for path in old
+                .intersection(&new)
+                .filter(|path| *path != CONFIG_DUMP_INFO)
+            {
+                let read = |root: &Path| {
+                    ibcmd_xml::source_tree::read_regular_source_bytes_checked(
+                        &root.join(path),
+                        &mut source_policy_check,
+                    )
+                };
+                if read(&scratch)? != read(edited)? {
+                    diff.changed.push(path.clone());
+                }
+            }
+            // A database XML export can carry derived dump info; standalone
+            // CFE export deliberately does not. It is not an authored edit.
+            diff.added = new
+                .difference(&old)
+                .filter(|path| *path != CONFIG_DUMP_INFO)
+                .cloned()
+                .collect();
+            diff.removed = old
+                .difference(&new)
+                .filter(|path| *path != CONFIG_DUMP_INFO)
+                .cloned()
+                .collect();
+            diff
+        } else {
+            diff_trees(&scratch, edited)?
+        };
         let mut base_versions = config_versions(&scratch.join(CONFIG_DUMP_INFO));
         // Native CFE file export has no ConfigDumpInfo. The archive still
         // records the same entry versions in its configinfo manifest.
@@ -1208,6 +1298,57 @@ fn load_plan(
     };
     codec.base_has_versions = has("versions");
     if policy == SourceOperationPolicy::Source {
+        if compiled::source_cfe_inventory(
+            archive
+                .image()
+                .entries()
+                .iter()
+                .map(|entry| entry.logical_key().as_str()),
+        )? {
+            // Source CFE has no versions service row. Compile every selected
+            // frame directly against the checked original packed storage and
+            // update its complete configinfo mapping in one final archive.
+            // Never publish a temporary archive with stale digests.
+            if codec.source_text.len() != plan.edits.len() {
+                return Err(anyhow::anyhow!("ambiguous module/form storage edit").into());
+            }
+            let mut rows = BTreeMap::new();
+            for entry in archive.image().entries() {
+                source_policy_check().map_err(anyhow::Error::from)?;
+                let key = entry.logical_key().as_str();
+                let Some(text) = codec.source_text.remove(key) else {
+                    continue;
+                };
+                let packed = if codec.modules.contains_key(key) && !codec.forms.contains_key(key) {
+                    source_overlay::pack_module_plain(
+                        entry.unpacked_payload(),
+                        text,
+                        &mut source_policy_check,
+                    )?
+                } else if codec.forms.contains_key(key) && !codec.modules.contains_key(key) {
+                    source_overlay::pack_form_plain(
+                        entry.unpacked_payload(),
+                        &text,
+                        &mut source_policy_check,
+                    )?
+                } else {
+                    return Err(anyhow::anyhow!("ambiguous Source CFE frame owner {key}").into());
+                };
+                rows.insert(key.to_owned(), packed);
+            }
+            if !codec.source_text.is_empty() {
+                return Err(anyhow::anyhow!("Source CFE edit lacks its active base row").into());
+            }
+            compiled::write_edit_with_policy(
+                &archive,
+                rows,
+                &BTreeSet::new(),
+                output,
+                limits,
+                policy,
+            )?;
+            return Ok(());
+        }
         if !codec.base_has_versions {
             return Err(anyhow::anyhow!("main source overlay has no versions row").into());
         }
@@ -1753,7 +1894,7 @@ mod tests {
         fs::create_dir_all(dir.join("a")).unwrap();
         let guarded = dir.clone();
         let outcome = std::panic::catch_unwind(move || {
-            let _scratch = Scratch(guarded);
+            let _scratch = Scratch(guarded, None);
             panic!("mid-load");
         });
         assert!(outcome.is_err());
