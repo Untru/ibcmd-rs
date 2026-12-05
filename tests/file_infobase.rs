@@ -1058,19 +1058,16 @@ fn public_file_spreadsheet_import_and_export_accept_complete_large_source() {
                 "--force".into(),
             ])
         };
-        let verify_export = |output: &Path, expected: &[u8], active: bool| {
+        let verify_export = |output: &Path, expected: &[u8]| {
             let before = fs::read(base.join("1Cv8.1CD")).unwrap();
-            let mut args = vec![
+            let args = vec![
                 "infobase".into(),
                 "config".into(),
                 "export".into(),
                 db_path(&base),
                 platform_arg.clone(),
+                output.as_os_str().to_owned(),
             ];
-            if active {
-                args.push("--db".into());
-            }
-            args.push(output.as_os_str().to_owned());
             ok(&run_without_platform(&args));
             assert_eq!(fs::read(base.join("1Cv8.1CD")).unwrap(), before);
             let mut actual = files(output);
@@ -1082,6 +1079,13 @@ fn public_file_spreadsheet_import_and_export_accept_complete_large_source() {
         };
         let baseline = large_spreadsheet_xml(false);
         let edited = large_spreadsheet_xml(true);
+        let active_rows = || {
+            ibcmd_filedb::FileDb::open(&base)
+                .unwrap()
+                .config_rows("CONFIG")
+                .unwrap()
+        };
+        let mut baseline_active = None;
         for (index, expected) in [&baseline, &edited].into_iter().enumerate() {
             fs::write(&body, expected).unwrap();
             // This is the verified public command; no verification-off switch.
@@ -1117,12 +1121,21 @@ fn public_file_spreadsheet_import_and_export_accept_complete_large_source() {
                 ibcmd_rs::mssql_dump::try_extract_moxel_spreadsheet_xml(&packed, &BTreeMap::new())
                     .unwrap_err();
             assert_eq!(bounded.code(), "mxl.decoder.binary-container");
-            verify_export(&dir.join(format!("staged-{index}")), expected, false);
+            verify_export(&dir.join(format!("staged-{index}")), expected);
             if index == 1 {
-                verify_export(&dir.join("retained-active"), &baseline, true);
+                // The default source export reads the effective staged view.
+                // Bind the actual active CONFIG separately, including every
+                // packed row/header; --db is a config save option, not export.
+                assert!(
+                    Some(active_rows()) == baseline_active,
+                    "editing the stage changed the earlier active CONFIG"
+                );
             }
             ok(&apply());
-            verify_export(&dir.join(format!("applied-{index}")), expected, true);
+            verify_export(&dir.join(format!("applied-{index}")), expected);
+            if index == 0 {
+                baseline_active = Some(active_rows());
+            }
         }
     }
 }

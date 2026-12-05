@@ -54,11 +54,14 @@ checks count, pair order of the first generation, UUID syntax, duplicate
 names, full consumption and UUID little-endian generation rendering.
 The effective view uses the selected physical row query. That legacy
 File reader folds the completed stage even without `--main-configuration`;
-it is **not** an active-only reader. The active view is obtained instead
-through public `config save --db` and `cf extract versions`, which retain
-the stored packed bytes (`write_rows_cf_with_policy`) and produce the exact
-selected raw and plain payloads. Their complete DEFLATE must agree.
-The active CDI and raw versions are unchanged during staging; the body
+it is **not** an active-only reader. The active configuration is instead
+attested through public `config save --db` and `cf extract versions`, which
+retain the stored packed bytes (`write_rows_cf_with_policy`) and produce
+the exact selected raw and plain payloads. Their complete DEFLATE must agree.
+The complete deterministic active CF and its raw versions must be identical
+before and during staging; the separate Rust integration test also compares
+every actual active CONFIG row and header. There is no `--db` export flag.
+The body
 generation alone must advance, all three unrelated source generations must
 remain exact, published versions must equal the staged versions, and the
 recovered CDI and stored versions bytes must equal the settled originals.

@@ -386,11 +386,11 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         require(read_tree(folder, check_dir(folder)) == expected, 'authored import source changed')
         config(label, database, ['config', 'import'], folder, mutation=True)
 
-    def check_export(label, database, source, edited, active=False):
+    def check_export(label, database, source, edited):
         unchanged = image(database)
         output = work / label
         expect_new(output)
-        config(label, database, ['config', 'export'], *(['--db'] if active else []), output)
+        config(label, database, ['config', 'export'], output)
         remember_dir(output)
         actual = read_tree(output, dirs[output])
         require('ConfigDumpInfo.xml' in actual, 'ConfigDumpInfo missing')
@@ -398,7 +398,7 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         require(all(not (node.text or '').strip() and not (node.tail or '').strip() for node in xml_tree(info).iter()),
                 'unexpected CDI text')
         ids, versions = OWN.dump_info(info, profile)
-        packed = versions_for_view(label + '-versions', database, active)
+        packed = raw_selected(label + '-versions', database, 'versions')
         raw_versions = parse_versions(inflate_complete(packed, 64 * 1024))
         bind_cdi(ids, versions, expected_ids(source), raw_versions)
         proof = verify_sources(actual, source, edited)
@@ -445,9 +445,7 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         require(image(database) == unchanged, 'raw read modified target image')
         return bytes(packed)
 
-    def versions_for_view(label, database, active):
-        if not active:
-            return raw_selected(label, database, 'versions')
+    def active_archive(label, database):
         # config save --db binds the active-only File snapshot. The save
         # writer retains the stored packed payloads verbatim, and cf extract
         # returns the exact packed and unpacked bytes of the selected entry.
@@ -466,7 +464,11 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         require(inflate_complete(files['packed.bin'], 64 * 1024) == files['unpacked.bin'], 'extracted packed and plain versions disagree')
         check_file(archive)
         require(SQL.fixture.sha(archive) == archive_sha and image(database) == unchanged, 'active version read changed source')
-        return files['packed.bin']
+        parse_versions(files['unpacked.bin'])
+        proof = {'archive_sha256': archive_sha, 'raw_versions_sha256': digest(files['packed.bin'])}
+        case['proofs'][label] = proof
+        save()
+        return proof
 
     def check_raw(label, database, edited):
         result = verify_raw(raw_selected(label, database, IDENTITY + '.0'), edited)
@@ -500,17 +502,20 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         config('initial-apply', db, ['config', 'apply'], '--dynamic=disable', '--force', mutation=True)
         baseline_cdi = check_export('baseline-export', db, old, False)
         baseline_raw = check_raw('baseline-raw', db, False)
+        baseline_active = active_archive('baseline-active', db)
+        require(baseline_active['raw_versions_sha256'] == case['proofs']['baseline-export']['raw_versions_sha256'],
+                'baseline stored versions differ from effective export')
         file = db / '1Cv8.1CD'
         import_source('edit-import', db, edit, changed)
         staged_image = image(db)
         staged = staged_image[1]
         staged_cdi = check_export('staged-export', db, changed, True)
         verify_version_delta(baseline_cdi[1], staged_cdi[1])
-        require(check_export('staged-active-export', db, old, False, active=True) == baseline_cdi, 'active changed during staging')
-        require(case['proofs']['staged-active-export']['dump_info_sha256'] == case['proofs']['baseline-export']['dump_info_sha256'],
-                'active metadata versions changed during staging')
-        require(case['proofs']['staged-active-export']['raw_versions_sha256'] == case['proofs']['baseline-export']['raw_versions_sha256'],
-                'active raw versions changed during staging')
+        # config export is the effective view; --db is a config save option.
+        # The deterministic complete active CF and its independently parsed
+        # versions are exact without decoding a large body through a bounded
+        # diagnostic extraction command.
+        require(active_archive('staged-active', db) == baseline_active, 'active configuration changed during staging')
         require(image(db) == staged_image, 'stage export modified database')
         config('edit-apply', db, ['config', 'apply'], '--dynamic=disable', '--force', mutation=True)
         backup = db / '1Cv8.1CD.ibcmd-rs.bak'

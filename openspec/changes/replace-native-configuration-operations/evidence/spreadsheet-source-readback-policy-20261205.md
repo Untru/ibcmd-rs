@@ -85,3 +85,26 @@ versus staged readback and retained single-cell modification. Finally rerun
 the reviewed own-only File harness both profiles against a fresh clean
 sealed build. The actual full lifecycle and broader large format families
 remain unclaimed until those receipts and required gates are green.
+
+## Integrated additional boundary
+
+The failing-first public Rust regression reproduced the exact initial
+import ratio error with no ConfigSave write (`67a554eff`). After the
+source verification/export correction, the same regression passed import
+and export but encountered the separate `invalid common resource body`
+strict decoder during actual apply. The owner-bound resource validator
+now uses the strict Source decoder as well (the same strict header/BOM,
+trailer and MOXCEL grammar; no new dependency or relaxed bounded API).
+The generated large-body compiler test already passed both strict and
+compatible Source decode plus bounded, malformed/trailing and cancellation
+controls. The apply planner has no mid-payload cancellation callback in
+this existing resource validation; no such capability is claimed.
+
+The subsequent public test advanced beyond the first apply and discovered
+an incorrect test-only command selector, `config export --db`. That flag
+belongs to `config save`, while source export reads the effective view.
+The regression now verifies public staged/applied exports and separately
+checks the complete actual active CONFIG row/header census during the
+edit. The reviewed Python runner attests the complete active CF archive
+and raw versions across staging instead of using the invalid flag. Actual
+both-profile result remains pending until rerun.
