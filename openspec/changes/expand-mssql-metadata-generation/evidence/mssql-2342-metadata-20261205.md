@@ -148,6 +148,38 @@ Compressed streams were distinct. This control measured SQL publication.
 Candidate dev SHA-256
 `54b2c2e4b36abc73e5d31efea545b6603f855e6427cde02a4cae9403128f07e8`.
 
+## Selected configuration module sources on 8.3.27.2342
+
+The public `mssql-apply-source-change --mode=online` command applied
+`Ext/ManagedApplicationModule.bsl` and then
+`Ext/ExternalConnectionModule.bsl` on the same isolated MSSQL
+16.0.1220.3 BSP 3.1.11.309 copy. It verified the local RAS process, its
+bound agent and the exact physical SQL registration. A request using
+the same registration with a different SQL database name failed
+before staging.
+
+The source custody check admitted independently held source files.
+The SQL transaction locked an empty `ConfigSave`, captured all four
+rows as written, and handed that image to the ONLINE publication
+checks. The selected storage bodies used the configuration's contained
+module-group UUID with suffixes `.6` and `.5`, respectively. SQL
+readback matched each published alias to the SHA-256 of exactly one
+compiled body and found an empty `ConfigSave` after both runs. The
+second run used the first run's new generation as its old generation.
+Both produced recovery artifacts. The runs took 839.502 and 843.967
+seconds wall-clock. The first and second SQL stage writes took 505
+and 487 ms.
+
+Candidate `278989ae8854e607f49f5c32acc52e65cb08eb4d` built with
+`cargo build --locked --profile iter --no-default-features`.
+Binary SHA-256
+`7cf4ff3aa30e85fc4e457cc52acc6ee5d5476e663db99eec9f14a3486c38afde`.
+Report SHA-256 values were
+`d829f193fd9382e734d422e07b131ee1c3e4091904b214f94a450f4d51ec991e` and
+`3f18d2bb0acaa040898c8987d3dfaa5394826c3ac7a41337693012764e163c0f`.
+The 1,018 root-library tests passed, with seven ignored. The source
+control used an idle database through both publications.
+
 ## ERP УХ bot and integration modules
 
 The native 8.3.27.2342 import selected three existing module files from
@@ -241,6 +273,22 @@ and the 14 ordinary preimages for version and body reads remained
 byte-identical. The CLI proved cold shutdown with zero remaining
 private listeners. The aggregate JSON receipt SHA-256 is
 `46858cf1341cf695d8ba40e6abcc8c888dbc13ff18eda9bf620d17ef6f0d8747`.
+
+The repeat built from `a194d1f8c646e508998183857bca601355e5a9c2` had
+binary SHA-256
+`3b4a3634572892d2e1b12964cb156f1b73587ab564ea8a3003874018fc7169c7`.
+The isolated 8.3.27.2342 warm-up showed hardware license records for
+the thin client and the server worker in separate RAC inventories.
+The same thin client and RAC session read A on all 531 samples. A
+fresh thin client read B on all three samples while the original
+client recorded 14 overlapping A samples. There were no mixed or
+failed samples. The worker changed from PID 66200 to 90508 and the
+old session's server calls grew from 117 to 533. The 16 published
+rows and the 14 retained ordinary rows again matched their SHA-256
+preimages. Both clients exited normally, the CLI exited with code 0,
+and zero private ports were listening. The aggregate JSON receipt
+SHA-256 is
+`727bae1bb7196f482814a21294b4408872c71396f02c3470583ccba4e4441c52`.
 
 ### Historical in-place publication and native control
 
