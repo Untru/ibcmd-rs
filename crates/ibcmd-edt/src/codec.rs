@@ -1599,7 +1599,9 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                 None
             } else if path.len() == 1 {
                 Some(("{}autoTitle", "false"))
-            } else if name == "{}items" && matches!(edt_control, Some("FormField" | "FormGroup")) {
+            } else if name == "{}items"
+                && matches!(edt_control, Some("FormField" | "FormGroup" | "Table"))
+            {
                 Some(("{}visible", "false"))
             } else if name == "{}items" && edt_control == Some("Button") {
                 Some(("{}representation", "Text"))
