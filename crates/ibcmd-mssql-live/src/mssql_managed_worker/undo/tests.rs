@@ -792,6 +792,41 @@ fn actual_builtin_capture_uses_one_locked_full_query_and_refuses_unknown_or_dupl
 }
 
 #[test]
+fn guarded_undo_capture_accepts_native_total_sizes_only_for_complete_part_groups() {
+    let mut first = row("multipart", b"first");
+    let mut second = row("multipart", b"second");
+    first.data_size = 11;
+    second.data_size = 11;
+    second.part_no = 1;
+    let first = parse_row(captured_row(0, &first)).unwrap();
+    let second = parse_row(captured_row(0, &second)).unwrap();
+    let capture = |second: MainStorageRow| {
+        Rows::from([
+            (("multipart".to_owned(), 0), first.clone()),
+            (("multipart".to_owned(), second.part_no), second),
+        ])
+    };
+    assert!(verify_capture_parts(&capture(second.clone())).is_ok());
+    assert!(verify_capture_parts(&Rows::from([(("multipart".into(), 0), first.clone())])).is_err());
+    for changed in [
+        MainStorageRow {
+            part_no: 2,
+            ..second.clone()
+        },
+        MainStorageRow {
+            data_size: 12,
+            ..second.clone()
+        },
+        MainStorageRow {
+            binary_data: b"short".to_vec(),
+            ..second
+        },
+    ] {
+        assert!(verify_capture_parts(&capture(changed)).is_err());
+    }
+}
+
+#[test]
 fn guarded_online_preflight_rejects_an_unmeasured_engine_before_the_session_guard() {
     let calls = std::sync::Arc::new(Mutex::new(vec![]));
     let sql = SqlExec::with_client(
@@ -919,7 +954,7 @@ fn capture_bounds_reserve_complete_rows_before_payload_clone_without_large_alloc
     // Actual row parsing still accepts the exact borrowed small binary and
     // refuses inconsistent metadata before cloning it into MainStorageRow.
     let mut sql_row = captured_row(0, &row("body", b"abc"));
-    sql_row.values[6] = SqlValue::Int(4);
+    sql_row.values[6] = SqlValue::Int(2);
     assert!(parse_row(sql_row).is_err());
 }
 

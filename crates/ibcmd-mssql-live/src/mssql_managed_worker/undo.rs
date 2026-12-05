@@ -146,7 +146,7 @@ fn reserve_capture_budget(rows: usize, bytes: usize, incoming: usize) -> Result<
 fn validate_row_size(bytes: usize, data_size: u64) -> Result<()> {
     ensure!(bytes <= MAX_ROW_BYTES, "undo capture row exceeds bounds");
     ensure!(
-        data_size == bytes as u64,
+        (bytes as u64..=MAX_BYTES as u64).contains(&data_size),
         "unsupported undo physical row size"
     );
     Ok(())
@@ -228,7 +228,7 @@ impl CapturedImage {
         for table in TABLES {
             // Both aggregate and streaming budgets apply; neither observes an
             // unrelated query's headers and then adopts later binary bytes.
-            writeln!(sql, "IF EXISTS(SELECT 1 FROM dbo.[{table}] WITH(UPDLOCK,HOLDLOCK) WHERE DATALENGTH(BinaryData)>{MAX_ROW_BYTES} OR DataSize<>DATALENGTH(BinaryData)) THROW 57560,'undo capture row exceeds bounds',1; SELECT @UndoCaptureRows=@UndoCaptureRows+COUNT_BIG(*),@UndoCaptureBytes=@UndoCaptureBytes+COALESCE(SUM(CONVERT(decimal(38,0),DATALENGTH(BinaryData))),0) FROM dbo.[{table}] WITH(UPDLOCK,HOLDLOCK);\n").unwrap();
+            writeln!(sql, "IF EXISTS(SELECT 1 FROM dbo.[{table}] WITH(UPDLOCK,HOLDLOCK) WHERE DATALENGTH(BinaryData)>{MAX_ROW_BYTES} OR DataSize<DATALENGTH(BinaryData)) THROW 57560,'undo capture row exceeds bounds',1; SELECT @UndoCaptureRows=@UndoCaptureRows+COUNT_BIG(*),@UndoCaptureBytes=@UndoCaptureBytes+COALESCE(SUM(CONVERT(decimal(38,0),DATALENGTH(BinaryData))),0) FROM dbo.[{table}] WITH(UPDLOCK,HOLDLOCK);\n").unwrap();
         }
         writeln!(sql,"IF @UndoCaptureRows>{MAX_ROWS} OR @UndoCaptureBytes>{MAX_BYTES} THROW 57560,'undo capture exceeds total bounds',1;").unwrap();
         for (index, table) in TABLES.iter().enumerate() {
@@ -252,6 +252,9 @@ impl CapturedImage {
             );
             Ok(())
         })?;
+        for rows in &result.tables {
+            verify_capture_parts(rows)?;
+        }
         Ok(result)
     }
 
@@ -951,9 +954,7 @@ fn parse_row(row: SqlRow) -> Result<MainStorageRow> {
         !r.file_name.is_empty()
             && r.file_name.encode_utf16().count() <= 128
             && !r.file_name.chars().any(char::is_control)
-            && r.part_no >= 0
-            && r.data_size == r.binary_data.len() as u64
-            && r.binary_data.len() <= MAX_ROW_BYTES,
+            && r.part_no >= 0,
         "unsupported undo physical row"
     );
     for date in [&r.creation, &r.modified] {
@@ -967,6 +968,33 @@ fn parse_row(row: SqlRow) -> Result<MainStorageRow> {
     }
     Ok(r)
 }
+
+fn verify_capture_parts(rows: &Rows) -> Result<()> {
+    // Native multipart rows repeat the complete size in every header.
+    // Compare the exact headers and part hashes independently in the SQL guards.
+    let mut parts = rows.values().peekable();
+    while let Some(first) = parts.next() {
+        ensure!(first.part_no == 0, "undo object has no initial part");
+        let mut bytes = first.binary_data.len() as u64;
+        let mut next_index = 1;
+        while let Some(part) = parts.next_if(|part| part.file_name == first.file_name) {
+            ensure!(
+                part.part_no == next_index && part.data_size == first.data_size,
+                "undo object has inconsistent part headers"
+            );
+            bytes = bytes
+                .checked_add(part.binary_data.len() as u64)
+                .context("undo object size overflow")?;
+            next_index += 1;
+        }
+        ensure!(
+            bytes == first.data_size,
+            "undo object size differs from its parts"
+        );
+    }
+    Ok(())
+}
+
 fn expected_rows<S: SqlOutput + ?Sized>(sql: &mut S, name: &str, rows: &Rows) -> Result<()> {
     writeln!(
         sql,
