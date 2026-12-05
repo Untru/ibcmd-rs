@@ -36,14 +36,22 @@ entries and allocate above the maximum.
   retired entries after the measured subsequent allocation, not before it.
   Preserve the global header and all unrelated entries. Do not infer the
   broader no-addition or same-UUID reintroduction policy from the measured
-  two-Catalog sequence alone.
-- Pass the set of newly allocated and previously retired numbers being
-  evicted to the executor. Check the complete actual locked physical table
+  two-Catalog sequence alone. In particular, evicting a historical maximum
+  while allocating into a lower vacancy must not publish unsupported new
+  trailing header slack; preserve the already-proved chart reservations
+  only. The general native lifetime of an upper-tail retirement remains an
+  open measurement and implementation obligation.
+- Pass all newly allocated and previously retired numbers to the executor,
+  even if the latter remain in DBNames on a deletion-only publication;
+  also pass the retiring number-to-owner binding. Check the actual physical table
   column inventory, not just the logical DBSchema. Decode the exact decimal
   `_Fld` number before any type-specific suffix (so `Fld55` cannot be
   confused with `Fld550`). File checks its held descriptor; PostgreSQL reads
   the locked physical relation catalog; both SQL Server renderers assert
-  vacancy before rebuilding. Any conflict must refuse publication.
+  vacancy and ownership before rebuilding. Any conflict must refuse
+  publication. An explicit exact-profile deletion retains that policy on
+  all backend paths, and the direct Document/Node removal requires typed
+  old-field resolution and a complete staged deleted census on both profiles.
 - Independently bind both retained owner descriptors. For a registration-free
   ExchangePlan, compare the exact unchanged owner shape and ordered byte
   representation of every retained member, permitting only the proven

@@ -182,6 +182,39 @@ fn exact_1529_uses_the_reserved_catalog_slots_before_advancing_the_header() {
     assert!(result.vacant_field_numbers.is_empty());
     assert_eq!(result.objects[0].removals.len(), 1);
     assert_eq!(result.objects[0].removals[0].number, 55);
+    let owner = format!("_{}", result.objects[0].object);
+    assert_eq!(result.retiring_field_owners.get(&55), Some(&owner));
+    assert!(
+        result
+            .require_vacant_field_columns([(owner.as_str(), "_Fld55")])
+            .is_ok()
+    );
+    assert!(
+        result
+            .require_vacant_field_columns([("unrelated", "_Fld55")])
+            .is_err()
+    );
+    let second_retirement = stage([vec![1003], vec![]]);
+    let mut more = published(&input, &result, &removed, &second_retirement);
+    more.staged.deleted = Some(
+        ibcmd_restructure_engine::restructure::names::deflate(
+            format!("\u{feff}1,\"{}\",1", Uuid::from_u128(1002)).as_bytes(),
+        )
+        .unwrap(),
+    );
+    let more = advance(&more, NameAllocation::Platform85_1529);
+    assert_eq!(
+        more.vacant_field_numbers,
+        std::collections::BTreeSet::from([55])
+    );
+    assert!(
+        more.require_vacant_field_columns([(owner.as_str(), "_Fld55")])
+            .is_err()
+    );
+    assert!(
+        more.require_vacant_field_columns([("unrelated", "_Fld56")])
+            .is_err()
+    );
     let third = stage([vec![1003], vec![1002, 1004]]);
     let input = published(&input, &result, &removed, &third);
     let result = advance(&input, NameAllocation::Platform85_1529);

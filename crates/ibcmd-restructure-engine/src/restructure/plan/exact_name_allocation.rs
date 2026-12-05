@@ -30,6 +30,7 @@ pub(super) struct ReusableNames {
     allocated: bool,
     cursor: u64,
     ceiling: u64,
+    known_trailing: bool,
 }
 
 impl ReusableNames {
@@ -224,6 +225,7 @@ impl ReusableNames {
             allocated: false,
             cursor: first_application,
             ceiling: names.max,
+            known_trailing,
         })
     }
 
@@ -307,7 +309,9 @@ impl ReusableNames {
     /// after a subsequent allocation. Current removals remain in the ledger.
     pub(super) fn finish(&self, running: &mut Running) -> Result<BTreeSet<u64>> {
         if !self.allocated || self.previously_retired.is_empty() {
-            return Ok(BTreeSet::new());
+            // Although the names remain allocated, their physical columns
+            // must still be absent before publishing another generation.
+            return Ok(self.previously_retired.clone());
         }
         let before = running.names_after.entries.len();
         running.names_after.entries.retain(|entry| {
@@ -316,6 +320,21 @@ impl ReusableNames {
         ensure!(
             before - running.names_after.entries.len() == self.previously_retired.len(),
             "1529 retired name census changed during allocation"
+        );
+        // Evicting a historical allocation at the upper bound while using
+        // a lower free number must not publish new, unmeasured header slack.
+        // The only admitted trailing reservation is the same measured chart
+        // reservation that was already proved on the preimage.
+        ensure!(
+            running
+                .names_after
+                .entries
+                .iter()
+                .map(|entry| entry.number)
+                .max()
+                == Some(running.names_after.max)
+                || (self.known_trailing && running.names_after.max == self.ceiling),
+            "1529 historical eviction would create an unproven trailing allocation gap"
         );
         Ok(self.previously_retired.clone())
     }

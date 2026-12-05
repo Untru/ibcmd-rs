@@ -912,6 +912,51 @@ fn retained_document_retirement_requires_exact_deleted_census_on_both_profiles()
             assert_eq!(fs::read(&backup_path).unwrap(), backup);
         }
         stage_with_deleted(&scratch, source(&[]), &[&identity]);
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let names = DbNames::parse_row(
+            &db.config_rows("PARAMS")
+                .unwrap()
+                .into_iter()
+                .find(|row| row.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        drop(db);
+        let number = names.number_of(&identity, "Fld").unwrap();
+        let ghost = ibcmd_filedb::TableDefinition {
+            name: "RETIREMENTCONTROL".into(),
+            fields: vec![ibcmd_filedb::Field {
+                name: format!("_FLD{number}RREF"),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            }],
+            indexes: vec![],
+        };
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &ghost,
+                rows: &[vec![Cell::Binary(vec![7; 16])]],
+            }])
+            .unwrap();
+        let before = fs::read(&image).unwrap();
+        let backup = fs::read(&backup_path).unwrap();
+        let error =
+            file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("retiring field number"),
+            "{profile:?}: {error:#}"
+        );
+        assert_eq!(fs::read(&image).unwrap(), before);
+        assert_eq!(fs::read(&backup_path).unwrap(), backup);
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Drop { table: &ghost.name }])
+            .unwrap();
         let result = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
             .unwrap_or_else(|error| panic!("{profile:?} complete Document retirement: {error:#}"));
         assert_eq!(result.restructured_tables, 1);

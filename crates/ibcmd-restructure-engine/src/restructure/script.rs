@@ -209,7 +209,7 @@ impl Plan {
                 &mut sql,
                 &condition,
                 code::SCHEMA_DRIFTED,
-                "a proposed vacant field number exists in a physical table",
+                "a proposed vacant field number exists or a retiring field number has an unrelated physical owner",
             );
         }
         assert_that(

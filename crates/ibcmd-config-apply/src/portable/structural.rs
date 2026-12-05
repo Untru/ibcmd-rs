@@ -357,15 +357,15 @@ pub(super) fn decide(
     facts.require_source(source, binding)?;
     let conservative = conservative(source)?;
     let input = inputs(source, facts)?;
-    // Exact-build numbering is relevant when the structural transition adds
-    // ledger identities. The same typed planner still handles transitions
-    // that do not allocate names; unsupported new-name scopes are refused
-    // by the exact allocator before publication.
+    // Exact-build numbering also governs retirement, even when no new
+    // identity is allocated. The typed planner must verify the complete
+    // ledger and keep historical names occupied on deletion-only stages.
     use crate::apply_check::s1::{S1Operation, classify};
     let name_allocation = if classify(check).operations.iter().any(|operation| {
         matches!(
             operation,
             S1Operation::AddAttribute { .. }
+                | S1Operation::DeleteAttribute { .. }
                 | S1Operation::AddObject { .. }
                 | S1Operation::AddTabularSection { .. }
                 | S1Operation::AddSectionAttribute { .. }

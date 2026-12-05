@@ -72,7 +72,7 @@ pub(super) fn require_vacant_field_columns(
     connection: &mut PgConnection,
     plan: &crate::restructure::plan::Plan,
 ) -> Result<()> {
-    if plan.vacant_field_numbers.is_empty() {
+    if !plan.requires_field_column_census() {
         return Ok(());
     }
     query_on(

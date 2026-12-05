@@ -343,9 +343,13 @@ pub struct Plan {
     pub old_names_sha256: String,
     pub method: Method,
     pub name_allocation: NameAllocation,
-    /// Newly allocated and evicted historical field numbers that must be
+    /// Newly allocated and previously historical field numbers that must be
     /// absent from every actual physical relation before publication.
     pub vacant_field_numbers: BTreeSet<u64>,
+    /// An actively retired field may occur only in its verified owner table
+    /// before publication. Its physical remnants must not become a future
+    /// historical allocation in an unrelated relation.
+    pub retiring_field_owners: BTreeMap<u64, String>,
     /// The derived caches rewritten with the plan.
     pub caches: Vec<CacheUpdate>,
 }
@@ -463,13 +467,17 @@ impl ObjectPlan {
 }
 
 impl Plan {
+    pub fn requires_field_column_census(&self) -> bool {
+        !self.vacant_field_numbers.is_empty() || !self.retiring_field_owners.is_empty()
+    }
+
     /// The backend supplies its complete, held physical column inventory.
     /// Logical DBSchema absence alone does not authorize number reuse.
     pub fn require_vacant_field_columns<'a>(
         &self,
         columns: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<()> {
-        if self.vacant_field_numbers.is_empty() {
+        if !self.requires_field_column_census() {
             return Ok(());
         }
         for (table, column) in columns {
@@ -478,6 +486,12 @@ impl Plan {
                     !self.vacant_field_numbers.contains(&number),
                     "physical relation {table} still contains {column} for vacant field number {number}"
                 );
+                if let Some(owner) = self.retiring_field_owners.get(&number) {
+                    anyhow::ensure!(
+                        table.eq_ignore_ascii_case(owner),
+                        "physical relation {table} contains {column} for retiring field number {number} owned by {owner}"
+                    );
+                }
             }
         }
         Ok(())
@@ -486,24 +500,36 @@ impl Plan {
     /// The same vacancy check against SQL Server's actual held table catalog,
     /// including unrelated relations. Used by both SQL renderers.
     pub(super) fn occupied_field_condition(&self) -> Option<String> {
-        if self.vacant_field_numbers.is_empty() {
+        if !self.requires_field_column_census() {
             return None;
         }
         let prefix = format!(
             "_{}",
             ibcmd_restructure::names::ATTRIBUTE_FIELD_KIND.to_ascii_lowercase()
         );
-        let numbers = self
-            .vacant_field_numbers
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
+        let mut conflicts = Vec::new();
+        if !self.vacant_field_numbers.is_empty() {
+            let numbers = self
+                .vacant_field_numbers
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            conflicts.push(format!("g.field_number IN ({numbers})"));
+        }
+        for (number, owner) in &self.retiring_field_owners {
+            let owner = owner.to_ascii_lowercase().replace('\'', "''");
+            conflicts.push(format!(
+                "(g.field_number={number} AND LOWER(t.name)<>N'{owner}')"
+            ));
+        }
+        let conflicts = conflicts.join(" OR ");
         Some(format!(
             "EXISTS (SELECT 1 FROM sys.columns c JOIN sys.tables t ON t.object_id=c.object_id \
              CROSS APPLY (VALUES (SUBSTRING(c.name,{start},LEN(c.name)))) f(tail) \
+             CROSS APPLY (VALUES (TRY_CONVERT(bigint,LEFT(f.tail,PATINDEX(N'%[^0-9]%',f.tail+N'X')-1)))) g(field_number) \
              WHERE t.schema_id=SCHEMA_ID(N'dbo') AND LEFT(LOWER(c.name),{length})=N'{prefix}' \
-             AND TRY_CONVERT(bigint,LEFT(f.tail,PATINDEX(N'%[^0-9]%',f.tail+N'X')-1)) IN ({numbers}))",
+             AND ({conflicts}))",
             start = prefix.len() + 1,
             length = prefix.len(),
         ))
@@ -726,7 +752,7 @@ fn check_deleted(image: &StagedImage, removed: &BTreeSet<String>) -> Result<()> 
     Ok(())
 }
 
-/// The exact-build and retained Node membership routes additionally require
+/// The exact-build and retained Document/Node membership routes require
 /// the complete inline deletion census. A matching descriptor alone cannot
 /// authorize retiring a number whose staged deletion is missing or aliased.
 fn check_complete_deleted(image: &StagedImage, removed: &BTreeSet<String>) -> Result<()> {
@@ -1174,7 +1200,10 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     }
     if options.name_allocation == NameAllocation::Platform85_1529
         || prepared.iter().any(|item| {
-            item.old.kind() == ObjectKind::ExchangePlan && !item.change.removed.is_empty()
+            matches!(
+                item.old.kind(),
+                ObjectKind::Document | ObjectKind::ExchangePlan
+            ) && !item.change.removed.is_empty()
         })
     {
         check_complete_deleted(&inputs.staged, &removed_everywhere)?;
@@ -1330,6 +1359,18 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     } else {
         BTreeSet::new()
     };
+    let mut retiring_field_owners = BTreeMap::new();
+    for object in &objects {
+        for removal in &object.removals {
+            anyhow::ensure!(
+                retiring_field_owners
+                    .insert(removal.number, format!("_{}", object.object))
+                    .is_none(),
+                "duplicate physical retirement allocation {}",
+                removal.number
+            );
+        }
+    }
     let new_names_text = running.names_after.to_text();
     let new_names_row = deflate(&new_names_text)?;
     let version = options
@@ -1443,6 +1484,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         method: options.method,
         name_allocation: options.name_allocation,
         vacant_field_numbers,
+        retiring_field_owners,
         caches,
     })
 }
@@ -1550,7 +1592,9 @@ fn plan_object(
         // A retired reference column must be the physical field described
         // by the stored metadata, not merely a field with the same number.
         let typed = stored.references.types(attribute);
-        let types = if reusable.is_some() || kind == ObjectKind::ExchangePlan {
+        let types = if reusable.is_some()
+            || matches!(kind, ObjectKind::Document | ObjectKind::ExchangePlan)
+        {
             Some(typed?)
         } else {
             typed.ok()
@@ -2746,9 +2790,10 @@ impl Plan {
         if let Some(condition) = self.occupied_field_condition() {
             push(
                 Phase::Guard,
-                "vacant field numbers are absent from SQL Server's physical catalog".to_owned(),
+                "vacant and retiring field numbers agree with SQL Server's physical catalog"
+                    .to_owned(),
                 format!(
-                    "IF {condition} THROW 51000, 'A proposed vacant field number exists in a physical table', 1;"
+                    "IF {condition} THROW 51000, 'A proposed vacant field number exists or a retiring field number has an unrelated physical owner', 1;"
                 ),
                 Vec::new(),
                 None,
