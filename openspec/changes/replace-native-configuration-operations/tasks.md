@@ -84,6 +84,9 @@ The items below refine tasks 3–6 and 8; completing a storage primitive does
 not complete its parent task. The full File/PostgreSQL/MSSQL cycle remains
 the acceptance target. Apply `subagent-dev` to independent implementations
 and `verify-change` / `review-change` to each integrated increment.
+Use [the complete root inventory and parallel integration matrix](parallel-acceptance-matrix.md)
+to avoid duplicate work and to bind evidence to the exact backend, profile,
+operation, fixture pin and candidate; this does not replace the tasks below.
 
 - [x] 3a. In `crates/ibcmd-config-apply/src/`, model an uninitialized active
   configuration explicitly, retaining complete row preconditions. Test an

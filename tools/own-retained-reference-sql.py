@@ -237,21 +237,21 @@ class Case(PG.Case):
                                        'unrelated_catalog_and_rows_exact': True, 'xdto_exact': True}
         self.record()
 
-    def restore_backup(self, backup):
+    def restore_backup(self, backup, *, prefix='restore'):
         db = self.own_db
-        self.custody('restore-custody', db)
+        self.custody(prefix+'-custody', db)
         require(backup.resolve(strict=True).parent == db.directory.resolve(strict=True) and backup.stat().st_size > 0, 'unowned backup')
         OWN.path_identity(backup)
         escaped = str(backup).replace("'", "''")
         # Bind the newly created backup to exactly the owned database and
         # both of its verified physical files before replacing the test DB.
-        files = self.ms('backup-file-identities', f"SET NOCOUNT ON; SELECT b.physical_name FROM msdb.dbo.backupset s JOIN msdb.dbo.backupmediafamily m ON m.media_set_id=s.media_set_id JOIN msdb.dbo.backupfile b ON b.backup_set_id=s.backup_set_id WHERE s.database_name=N'{db.name}' AND m.physical_device_name=N'{escaped}' AND b.file_type IN('D','L') ORDER BY b.file_type;").splitlines()
+        files = self.ms(prefix+'-backup-file-identities', f"SET NOCOUNT ON; SELECT b.physical_name FROM msdb.dbo.backupset s JOIN msdb.dbo.backupmediafamily m ON m.media_set_id=s.media_set_id JOIN msdb.dbo.backupfile b ON b.backup_set_id=s.backup_set_id WHERE s.database_name=N'{db.name}' AND m.physical_device_name=N'{escaped}' AND b.file_type IN('D','L') ORDER BY b.file_type;").splitlines()
         require({os.path.normcase(str(Path(name.strip()).resolve())) for name in files} ==
                 {os.path.normcase(str((db.directory/name).resolve())) for name in ('data.mdf','log.ldf')} and len(files)==2,
                 'backup does not bind the exact owned files')
-        self.ms('verify-backup', f"RESTORE VERIFYONLY FROM DISK=N'{escaped}';")
-        require(self.ms('restore-no-clients', f"SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sys.dm_exec_sessions WHERE is_user_process=1 AND database_id=DB_ID(N'{db.name}');") == '0', 'owned database has active sessions')
-        self.ms('restore', f"RESTORE DATABASE [{db.name}] FROM DISK=N'{escaped}' WITH REPLACE, RECOVERY;")
+        self.ms(prefix+'-verify-backup', f"RESTORE VERIFYONLY FROM DISK=N'{escaped}';")
+        require(self.ms(prefix+'-no-clients', f"SET NOCOUNT ON; SELECT COUNT_BIG(*) FROM sys.dm_exec_sessions WHERE is_user_process=1 AND database_id=DB_ID(N'{db.name}');") == '0', 'owned database has active sessions')
+        self.ms(prefix, f"RESTORE DATABASE [{db.name}] FROM DISK=N'{escaped}' WITH REPLACE, RECOVERY;")
 
     def run_case(self):
         db = self.own_db

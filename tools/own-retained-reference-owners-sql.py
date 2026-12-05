@@ -28,13 +28,13 @@ OWNERS = (
 )
 
 
-def edit_source(profile, source):
+def edit_source(profile, source, specs=OWNERS):
     public = REPO / f'tests/fixtures/1c-fixtures/coverage/{profile}/combined/native'
     donor = (public/'Catalogs/CovBindingProducts.xml').read_bytes()
     blocks = re.findall(rb'<Attribute uuid="70c725c6-f28c-5078-aa6a-9abe0eac6aae">.*?</Attribute>', donor, re.S)
     require(len(blocks)==1, 'attribute public donor differs')
     result = dict(source)
-    for _, path, _, name, identity, target in OWNERS:
+    for _, path, _, name, identity, target in specs:
         original = source[path]
         eol = b'\r\n' if b'\r\n' in original else b'\n'
         attr = blocks[0].replace(b'\r\n', b'\n').replace(b'\n', eol)
@@ -42,9 +42,20 @@ def edit_source(profile, source):
         attr = HELPER.replace(attr,'<Name>UnitOfMeasure</Name>',f'<Name>{name}</Name>','new attribute name')
         attr = HELPER.replace(attr,'cfg:CatalogRef.CovBindingUnits','cfg:'+target,'reference target')
         attr = re.sub(rb'(?m)^\s*<Use>ForItem</Use>\r?\n', b'', attr)
-        require(b'<Use>' not in attr and original.count(b'<ChildObjects/>')==1, 'plain owner donor framing differs')
-        result[path] = original.replace(b'<ChildObjects/>', b'<ChildObjects>'+eol+b'\t\t\t'+attr+eol+b'\t\t</ChildObjects>')
+        require(b'<Use>' not in attr and str(identity).encode('ascii') not in original, 'plain owner donor framing or identity differs')
+        if original.count(b'<ChildObjects/>')==1:
+            result[path] = original.replace(b'<ChildObjects/>', b'<ChildObjects>'+eol+b'\t\t\t'+attr+eol+b'\t\t</ChildObjects>')
+        else:
+            close=eol+b'\t\t</ChildObjects>'
+            require(original.count(close)==1 and original.count(b'<ChildObjects>')==1,'existing own field collection differs')
+            result[path]=original.replace(close,eol+b'\t\t\t'+attr+close)
     return result
+
+
+def subsequent_specs(sequence):
+    require(sequence in (1,2),'invalid controlled subsequent allocation')
+    return tuple((kind,path,allocation,name+'Next'+str(sequence),uuid.UUID(int=0x87503000+sequence*16+index),target)
+                 for index,(kind,path,allocation,name,_,target) in enumerate(OWNERS))
 
 
 def xdto(snapshot, kind):
@@ -64,6 +75,35 @@ def other_catalog(catalog, tables):
 
 
 class Case(REF.Case):
+    def cleanup(self):
+        db=self.own_db
+        usage={'name':db.name,'backend':self.backend,'free_before':shutil.disk_usage(LAB).free}
+        try:
+            if db.created:
+                self.custody('size-before-cleanup-custody',db,cleanup=True)
+                if self.backend=='mssql':
+                    size=self.ms('size-before-cleanup',f"SET NOCOUNT ON; SELECT CONVERT(varchar(30),SUM(CONVERT(bigint,size))*8192) FROM sys.master_files WHERE database_id=DB_ID(N'{db.name}');",cleanup=True)
+                    usage['directory']=str(db.directory)
+                else:
+                    size=self.pg('size-before-cleanup','postgres',f"SELECT pg_database_size('{db.name}');",cleanup=True)
+                usage['database_bytes']=int(size)
+            else:
+                usage['database_bytes']=0
+        except Exception as error:
+            usage['measurement_error']=str(error)
+            self.receipt['success']=False
+        finally:
+            self.receipt['cleanup']['database_usage']=usage
+            try:
+                self.record()
+            finally:
+                try:
+                    super().cleanup()
+                finally:
+                    usage['free_after']=shutil.disk_usage(LAB).free
+                    usage['status']=self.receipt['cleanup'].get('candidate','absence not verified')
+                    self.record()
+
     def seed_owners(self, doc, node):
         require(re.fullmatch(r'_document\d+',doc,re.I) and re.fullmatch(r'_node\d+',node,re.I),'unbound seed tables')
         db=self.own_db
@@ -96,7 +136,7 @@ class Case(REF.Case):
             return sorted(SQL.canonical(entry) for entry in entries if entry['indexname']!=primary)
         return sorted(SQL.canonical({k:v for k,v in entry.items() if k!='id' and not(entry.get('primary') and k=='name')}) for entry in entries)
 
-    def verify_published(self,before,after,tables,pk_before,source):
+    def verify_published(self,before,after,tables,pk_before,source,specs=OWNERS,retired=(),label='publication'):
         require(SQL.stage_empty(after),'ConfigSave remains after publication')
         delta=SQL.differences(before,after)
         hosts={t.lower() for t in tables.values()}
@@ -104,11 +144,12 @@ class Case(REF.Case):
         require(other_catalog(before['catalog'],hosts)==other_catalog(after['catalog'],hosts),'unrelated physical catalog changed')
         old_max,old_entries,holes=REF.allocation_rows(before)
         new_max,new_entries,_=REF.allocation_rows(after)
-        numbers=((holes if self.profile=='8.5.1.1529' else [])+list(range(old_max+1,old_max+3)))[:2]
-        expected=[(str(spec[4]),'Fld',num) for spec,num in zip(OWNERS,numbers,strict=True)]
-        require(set(new_entries)==set(old_entries)|set(expected) and new_max==max(old_max,*numbers),'owner global allocation differs')
+        numbers=((holes if self.profile=='8.5.1.1529' else [])+list(range(old_max+1,old_max+len(specs)+1)))[:len(specs)]
+        expected=[(str(spec[4]),'Fld',num) for spec,num in zip(specs,numbers,strict=True)]
+        require(set(retired)<=set(old_entries) and not set(numbers)&{entry[2] for entry in retired},'historical number prematurely reused')
+        require(set(new_entries)==((set(old_entries)-set(retired))|set(expected)) and new_max==max(old_max,*numbers),'owner global allocation differs')
         proof={}
-        for (kind,path,_,name,identity,target),number in zip(OWNERS,numbers,strict=True):
+        for (kind,path,_,name,identity,target),number in zip(specs,numbers,strict=True):
             table=tables[kind]
             prev=sorted(REF.rows(before,table),key=lambda row: row['_number' if kind=='Document' else '_code'])
             current=sorted(REF.rows(after,table),key=lambda row: row['_number' if kind=='Document' else '_code'])
@@ -126,7 +167,7 @@ class Case(REF.Case):
             require(len(new_columns)==1 and [c for c in new_def['columns'] if c[key].lower()!=col]==old_def['columns'],'old owner column definitions differ')
             c=new_columns[0]
             require((c['type'].lower()=='binary' and c['max_length']==16 and not c['nullable']) if self.backend=='mssql' else (c['udt_name']=='bytea' and c['is_nullable']=='NO'),'invalid physical owner field')
-            pk_after=self.owner_primary('edited-pk-'+kind,table)
+            pk_after=self.owner_primary(label+'-pk-'+kind,table)
             require(self.owner_indexes(old_def['indexes'],table,pk_before[kind])==self.owner_indexes(new_def['indexes'],table,pk_after),'owner secondary indexes differ')
             prop=xdto(after,kind).get(name,{})
             require(prop.get('type','').split(':')[-1]==target and 'lowerBound' not in prop,'owner XDTO property differs')
@@ -134,8 +175,9 @@ class Case(REF.Case):
             registry=SQL.registry_plain(after).decode('utf-8-sig')
             require(len(re.findall(re.escape(str(identity))+r',\s*'+re.escape(str(owner))+r',\s*\d+,\s*"'+re.escape(name)+r'"',registry,re.I))==1,'registry attribute is not bound to exact owner')
             proof[kind]={'rows':len(current),'allocation':number,'empty_reference':True,'xdto_and_registry':True}
-        self.receipt['publication']=proof
+        self.receipt[label]=proof
         self.record()
+        return proof
 
     def retire_fields(self, source, original_ids, tables, artifacts):
         """Exercise the inverse on the very same populated owned database."""
@@ -208,6 +250,102 @@ class Case(REF.Case):
         self.exact('retirement-recovered-stage',staged,self.capture('retirement-recovered'))
         self.receipt.update(retirement=retired,exact_retirement_source=True,exact_retirement_recovery=True)
         self.record()
+        return staged
+
+    def verify_vacant_guard(self, staged, before):
+        """A vacant logical number must not alias an actual unrelated field."""
+        require(self.profile=='8.5.1.1529','collision cohort must use the exact reusable-name profile')
+        db=self.own_db
+        maximum,_,holes=REF.allocation_rows(before)
+        number=(holes or [maximum+1])[0]
+        relation='autonomy817_field_collision'
+        column='_fld'+str(number)+'rref'
+        require(not any(name.lower()==relation for name in staged['tables']) and re.fullmatch(r'_fld[0-9]+rref',column),'collision control is not uniquely owned')
+        created=False
+        try:
+            self.custody('collision-create-custody',db)
+            if self.backend=='mssql':
+                self.ms('collision-create',f'CREATE TABLE [{db.name}].dbo.[{relation}] ([{column}] binary(16) NOT NULL);')
+            else:
+                self.pg('collision-create',db.name,f'CREATE TABLE public."{relation}" ("{column}" bytea NOT NULL);')
+            created=True
+            corrupted=self.capture('collision-staged')
+            require(any(name.lower()==relation for name in corrupted['tables']),'collision table absent')
+            backup=db.directory/'collision.bak' if self.backend=='mssql' else None
+            options=['--recovery-backup='+str(backup)] if backup else []
+            result=self.config('collision-refusal',db,'config','apply','--dynamic=disable','--force',*options,accepted=None)
+            require(result.returncode!=0,'physical field collision was accepted')
+            diagnostic=(result.stdout+result.stderr).decode('utf-8','replace').lower()
+            require(('vacant field number' in diagnostic),'refusal did not reach physical vacancy guard')
+            self.exact('collision-refusal-unchanged',corrupted,self.capture('collision-refused'))
+        finally:
+            if created:
+                self.custody('collision-drop-custody',db)
+                if self.backend=='mssql':
+                    self.ms('collision-drop',f'DROP TABLE [{db.name}].dbo.[{relation}];')
+                else:
+                    self.pg('collision-drop',db.name,f'DROP TABLE public."{relation}";')
+                self.exact('collision-cleanup-exact',staged,self.capture('collision-cleaned'))
+        self.receipt['physical_collision']={'number':number,'refused':True,'exact_preimage':True,'relation_removed':True}
+        self.record()
+
+    def delayed_reallocation(self, source, original_ids, tables, artifacts, staged):
+        """After actual deletion recovery, exercise allocate/evict/reuse in one DB."""
+        db=self.own_db
+        old_retired={(str(identity),'Fld',self.receipt['publication'][kind]['allocation']) for kind,_,_,_,identity,_ in OWNERS}
+        # Recovery restored the exact staged removal. Reapply it before
+        # attempting any new field allocation; the original values are still
+        # present in the recovered preimage until this publication.
+        reapply_backup=db.directory/'retirement-reapply.bak' if self.backend=='mssql' else None
+        self.structural_apply('retirement-reapply',staged,reapply_backup)
+        current=self.capture('retirement-reapplied')
+        require(SQL.stage_empty(current) and old_retired<=set(REF.allocation_rows(current)[1]),'replayed retirement lost historical ledger')
+        current_source=source
+        current_ids=original_ids
+        for sequence in (1,2):
+            label='reallocation-'+str(sequence)
+            specs=subsequent_specs(sequence)
+            pk={kind:self.owner_primary(label+'-pk-before-'+kind,table) for kind,table in tables.items()}
+            edited=edit_source(self.profile,current_source,specs)
+            authored=self.run/(label+'-source')
+            REF.write_tree(authored,edited)
+            self.import_source(label+'-import',authored)
+            staged=self.capture(label+'-staged')
+            self.stage_change(label+'-only-stage',current,staged)
+            backup=db.directory/(label+'.bak') if self.backend=='mssql' else None
+            previous=set(artifacts.iterdir()) if artifacts.is_dir() else set()
+            self.structural_apply(label+'-apply',staged,backup)
+            artifact=None
+            if not backup:
+                created=set(artifacts.iterdir())-previous
+                require(len(created)==1,'missing sole subsequent generation recovery artifact')
+                artifact=next(iter(created))
+            after=self.capture(label+'-applied')
+            retire=old_retired if sequence==1 and self.profile=='8.5.1.1529' else ()
+            proof=self.verify_published(current,after,tables,pk,current_source,specs,retire,label)
+            if sequence==2:
+                allocated={fact['allocation'] for fact in proof.values()}
+                retired_numbers={entry[2] for entry in old_retired}
+                require(allocated==retired_numbers if self.profile=='8.5.1.1529' else not allocated&retired_numbers,'delayed reuse/append-only behavior differs')
+            out=self.run/(label+'-export')
+            self.export(label+'-export',out)
+            require(REF.source_tree(out)==edited,'subsequent canonical owner XML differs')
+            ids,_=OWN.dump_info((out/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+            added={kind+'.CovTemplate.Attribute.'+name:str(identity) for kind,_,_,name,identity,_ in specs}
+            require(all(ids.get(k)==v for k,v in current_ids.items()) and set(ids)-set(current_ids)==set(added) and all(ids[k][0]==v for k,v in added.items()),'subsequent metadata identity differs')
+            self.apply(label+'-repeat',after)
+            self.exact(label+'-repeat-exact',after,self.capture(label+'-repeated'))
+            if sequence==2:
+                if backup:
+                    self.restore_backup(backup,prefix='reallocation-final')
+                else:
+                    self.recover(label+'-restore-generation',artifact)
+                self.exact(label+'-recovered',staged,self.capture(label+'-recovered-stage'))
+            current=after
+            current_source=edited
+            current_ids=ids
+        self.receipt.update(delayed_allocation=True,exact_delayed_recovery=True)
+        self.record()
 
     def run_case(self):
         db=self.own_db
@@ -231,6 +369,8 @@ class Case(REF.Case):
         self.import_source('edit-import',updated)
         staged=self.capture('edit-staged')
         self.stage_change('only-stage',before,staged)
+        if self.args.retire_fields and self.profile=='8.5.1.1529':
+            self.verify_vacant_guard(staged,before)
         backup=db.directory/'preimage.bak' if self.backend=='mssql' else None
         artifacts=self.run/'candidate-data/config-apply-recovery'
         previous=set(artifacts.iterdir()) if artifacts.is_dir() else set()
@@ -253,7 +393,8 @@ class Case(REF.Case):
         self.apply('repeat',after)
         self.exact('repeat-exact',after,self.capture('repeated'))
         if self.args.retire_fields:
-            self.retire_fields(source,old_ids,tables,artifacts)
+            retirement_stage=self.retire_fields(source,old_ids,tables,artifacts)
+            self.delayed_reallocation(source,old_ids,tables,artifacts,retirement_stage)
         else:
             if backup:
                 self.restore_backup(backup)
@@ -269,7 +410,7 @@ def main():
     p.add_argument('--binary',required=True,type=Path);p.add_argument('--binary-sha256',required=True);p.add_argument('--commit',required=True)
     p.add_argument('--backend',choices=('mssql','postgres','all'),default='all');p.add_argument('--profile',action='append',choices=REF.PROFILES)
     p.add_argument('--sqlcmd',type=Path,default=shutil.which('sqlcmd'));p.add_argument('--execute',action='store_true');p.add_argument('--confirm-owned-targets',action='store_true')
-    p.add_argument('--retire-fields',action='store_true',help='seed and remove the added own reference fields, verify exact recovery of the removal')
+    p.add_argument('--retire-fields',action='store_true',help='seed and retire own reference fields; check delayed allocation, physical collisions and exact recovery')
     args=p.parse_args()
     require(__debug__ and os.name=='nt' and LAB.resolve(strict=True).drive.upper()=='F:','owned F lab required')
     args.binary=args.binary.resolve(strict=True)
