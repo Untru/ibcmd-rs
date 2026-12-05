@@ -1040,18 +1040,33 @@ fn reject_unmodeled_type_uses<'a>(
     references: &[String],
     exempt_descriptors: &[Uuid],
 ) -> Result<()> {
-    for (name, payload) in entries {
+    let entries: BTreeMap<_, _> = entries.into_iter().collect();
+    for (&name, &payload) in &entries {
         let Ok(id) = Uuid::parse_str(name) else {
             continue;
         };
-        if exempt_descriptors.contains(&id) {
-            continue;
+        let descriptor = String::from_utf8(inflate(payload)?)?;
+        if !exempt_descriptors.contains(&id) {
+            let text = descriptor.to_ascii_lowercase();
+            anyhow::ensure!(
+                references.iter().all(|reference| !text.contains(reference)),
+                "{label} uses the defined type in unmodeled descriptor {name}"
+            );
         }
-        let text = String::from_utf8(inflate(payload)?)?.to_ascii_lowercase();
-        anyhow::ensure!(
-            references.iter().all(|reference| !text.contains(reference)),
-            "{label} uses the defined type in unmodeled descriptor {name}"
-        );
+
+        let body_name = format!("{name}.0");
+        if let Some(body) = entries.get(body_name.as_str())
+            && ibcmd_dump::mssql_dump::is_managed_form_descriptor(&descriptor, name)
+                .with_context(|| format!("{label} cannot classify form body {body_name}"))?
+        {
+            let plain = String::from_utf8(inflate(body)?)?;
+            let uses_type = ibcmd_form_body::managed_form_uses_type(&plain, references)
+                .with_context(|| format!("{label} cannot scan form body {body_name}"))?;
+            anyhow::ensure!(
+                !uses_type,
+                "{label} uses the defined type in unmodeled form body {body_name}"
+            );
+        }
     }
     Ok(())
 }
@@ -1069,9 +1084,7 @@ fn check_other_extensions_for(
     selected: [u8; 16],
     references: &[String],
 ) -> Result<Vec<ExtensionRegistrySnapshot>> {
-    use crate::mssql_dump::cas::{
-        CasHash, MssqlStorageTable, fetch_cas_storage_image_with_manifest,
-    };
+    use ibcmd_dump::mssql_dump::cas::{CasHash, fetch_sql_cas_dependency_image};
 
     let mut snapshots = Vec::new();
     for extension in crate::mssql_extensions::list_extensions_on(sql, database)?.extensions {
@@ -1082,13 +1095,7 @@ fn check_other_extensions_for(
         // A registry entry can be enabled before its first CAS publication.
         // Keep it in the snapshot guard even when there is no graph to read.
         if extension.active && root.as_bytes().iter().any(|byte| *byte != 0) {
-            let (image, _) = fetch_cas_storage_image_with_manifest(
-                sql,
-                database,
-                MssqlStorageTable::ConfigCas,
-                root,
-            )
-            .with_context(|| {
+            let image = fetch_sql_cas_dependency_image(sql, database, root).with_context(|| {
                 format!(
                     "cannot check type dependencies in active extension {:?}",
                     extension.name
@@ -2543,6 +2550,46 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains(&register));
+    }
+
+    #[test]
+    fn retained_register_cannot_hide_a_managed_form_using_the_same_defined_type() {
+        let type_id = Uuid::from_u128(1);
+        let register_id = Uuid::from_u128(3);
+        let form_id = Uuid::from_u128(4);
+        let register = register_id.to_string();
+        let form = form_id.to_string();
+        let body = format!("{form}.0");
+        let template = format!("{}.0", Uuid::from_u128(5));
+        let stored_register = format!(r##"{{"Pattern",{{"#",{type_id}}}}}"##);
+        let form_descriptor = format!(
+            r##"{{1,{{12,{{3,{{1,0,{form_id}}},"ExampleForm",{{0}},"",0,0,00000000-0000-0000-0000-000000000000,0}},0,1,{{2,{{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,1}},{{"#",1708fdaa-cbce-4289-b373-07a5a74bee91,2}}}}}},0}}"##
+        );
+        let form_body = format!(r##"{{4,{{49,{{"Pattern",{{"#",{type_id}}}}}}},""}}"##);
+        let stored_register =
+            crate::restructure::names::deflate(stored_register.as_bytes()).unwrap();
+        let form_descriptor =
+            crate::restructure::names::deflate(form_descriptor.as_bytes()).unwrap();
+        let form_body = crate::restructure::names::deflate(form_body.as_bytes()).unwrap();
+        let template_body = crate::restructure::names::deflate(&[0xfe, 0x98]).unwrap();
+        let references = [type_id.to_string()];
+        let unrelated = [
+            (template.as_str(), template_body.as_slice()),
+            (register.as_str(), stored_register.as_slice()),
+        ];
+        reject_unmodeled_type_uses("selected extension", unrelated, &references, &[register_id])
+            .unwrap();
+        let error = reject_unmodeled_type_uses(
+            "selected extension",
+            unrelated.into_iter().chain([
+                (body.as_str(), form_body.as_slice()),
+                (form.as_str(), form_descriptor.as_slice()),
+            ]),
+            &references,
+            &[register_id],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(&body));
     }
 
     #[test]

@@ -306,6 +306,21 @@ pub(super) fn parse_declared_form_type(text: &str, uuid: &str) -> Option<Declare
     }
 }
 
+/// Identifies a descriptor with managed-form storage. A form descriptor with a
+/// body and an unsupported declaration cannot participate in a type-update proof.
+pub fn is_managed_form_descriptor(text: &str, uuid: &str) -> Result<bool> {
+    match parse_declared_form_type(text, uuid) {
+        Some(DeclaredFormType::Managed) => Ok(true),
+        Some(DeclaredFormType::Ordinary) => bail!("unmodeled ordinary-form body"),
+        None if is_form_metadata_text(text, uuid)
+            || is_direct_code14_form_metadata_text(text, uuid) =>
+        {
+            bail!("form body has no recognized declaration")
+        }
+        None => Ok(false),
+    }
+}
+
 pub(super) fn parse_form_metadata_properties_from_text(
     text: &str,
     kind: &str,

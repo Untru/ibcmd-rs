@@ -1087,6 +1087,7 @@ pub use refs::constant_row_always_used;
 pub(crate) use source_assets::declare_palette_namespace_beside_style;
 mod eds_export;
 mod forms;
+pub use forms::is_managed_form_descriptor;
 pub mod help_audit;
 pub mod incremental;
 pub mod interface_audit;
