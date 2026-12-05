@@ -203,6 +203,132 @@ fn replace_fixture_source(source: &SourceTree, path: &str, bytes: &[u8]) -> Proj
 }
 
 #[test]
+fn edt_extension_adoption_refuses_unhandled_form_and_type_descriptors() {
+    let fixture = extension_adoption_fixture();
+    let project = fixture.join("edt");
+    let source = read_xml_source(&project, ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(project.join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            concat!(
+                "<commonForms>CommonForm.InheritedPanel</commonForms>",
+                "<definedTypes>DefinedType.InheritedText</definedTypes>",
+                "</mdclass:Configuration>"
+            ),
+        );
+    let updated = replace_fixture_source(&source, config_path, config.as_bytes());
+    let form =
+        read_xml_source(fixture.join("adopted-common-form"), ReaderLimits::default()).unwrap();
+    let defined = read_xml_source(
+        fixture.join("adopted-defined-type"),
+        ReaderLimits::default(),
+    )
+    .unwrap();
+    let added = form.entries().iter().chain(defined.entries()).map(|entry| {
+        entry
+            .with_path(SourcePath::new(format!("src/{}", entry.path())).unwrap())
+            .unwrap()
+    });
+    let entries = updated.tree().entries().iter().cloned().chain(added);
+    let input = Project::from_tree(SourceTree::new(entries.collect()).unwrap()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let installed = temp.path().join("edt");
+    publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+    for error in [
+        edt_to_xml(&input, &options()).unwrap_err(),
+        read_directory_source(&installed)
+            .unwrap()
+            .edt_to_xml(&options())
+            .unwrap_err(),
+    ] {
+        let diagnostic = error.to_string();
+        for name in ["InheritedPanel", "InheritedText"] {
+            assert!(
+                diagnostic
+                    .lines()
+                    .any(|line| line.contains(name) && line.contains("objectBelonging")),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn edt_extension_adoption_retains_functional_option_controls() {
+    let fixture = extension_adoption_fixture();
+    let project = fixture.join("edt");
+    let source = read_xml_source(&project, ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(project.join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            concat!(
+                "<functionalOptions>FunctionalOption.CheckedOption</functionalOptions>",
+                "<functionalOptions>FunctionalOption.ExtendedOption</functionalOptions>",
+                "</mdclass:Configuration>"
+            ),
+        );
+    let updated = replace_fixture_source(&source, config_path, config.as_bytes());
+    let mut entries = updated.tree().entries().to_vec();
+    let mut expected = Vec::new();
+    for name in ["CheckedOption", "ExtendedOption"] {
+        let input = std::fs::read(fixture.join(format!("functional-options/{name}.mdo"))).unwrap();
+        let path = SourcePath::new(format!("src/FunctionalOptions/{name}/{name}.mdo")).unwrap();
+        entries.push(SourceEntry::from_bytes(path, input).unwrap());
+        let output = std::fs::read(fixture.join(format!("functional-options/{name}.xml"))).unwrap();
+        let path = SourcePath::new(format!("FunctionalOptions/{name}.xml")).unwrap();
+        expected.push(SourceEntry::from_bytes(path, output).unwrap());
+    }
+    let expected = SourceTree::new(expected).unwrap();
+    let input = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let installed = temp.path().join("edt");
+    publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+    let directory = read_directory_source(&installed)
+        .unwrap()
+        .edt_to_xml(&options())
+        .unwrap();
+    for tree in [
+        edt_to_xml(&input, &options()).unwrap().tree,
+        read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap(),
+    ] {
+        let selected = tree
+            .entries()
+            .iter()
+            .filter(|entry| entry.path().as_str().starts_with("FunctionalOptions/"))
+            .cloned()
+            .collect();
+        assert_adoption_fixture(&SourceTree::new(selected).unwrap(), &expected);
+    }
+    let extended =
+        include_str!("fixtures/extension-adoption/functional-options/ExtendedOption.mdo");
+    let empty =
+        include_str!("fixtures/extension-adoption/functional-options/empty-content.edt.xml");
+    let invalid = extended.replace("<content>DataProcessor.ProbeClient</content>", empty.trim());
+    let path = "src/FunctionalOptions/ExtendedOption/ExtendedOption.mdo";
+    let invalid = replace_fixture_source(input.tree(), path, invalid.as_bytes());
+    let invalid_dir = temp.path().join("invalid");
+    publish_new_with_limits(invalid.tree(), &invalid_dir, ReaderLimits::default()).unwrap();
+    for error in [
+        edt_to_xml(&invalid, &options()).unwrap_err(),
+        read_directory_source(&invalid_dir)
+            .unwrap()
+            .edt_to_xml(&options())
+            .unwrap_err(),
+    ] {
+        assert!(
+            error
+                .to_string()
+                .contains("invalid adopted functional option content reference"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn edt_extension_adoption_retains_populated_default_roles() {
     let fixture = extension_adoption_fixture();
     let source = read_xml_source(fixture.join("edt"), ReaderLimits::default()).unwrap();

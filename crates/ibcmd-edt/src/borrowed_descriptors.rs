@@ -9,12 +9,17 @@ use crate::{
 };
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 const MDCLASS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass";
 const EXTENSION: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass/extension";
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 const CORE: &str = "http://g5.1c.ru/v8/dt/mcore";
+const XR: &str = "http://v8.1c.ru/8.3/xcf/readable";
 
 struct Shape {
     kind: &'static str,
@@ -22,7 +27,7 @@ struct Shape {
     checked: Option<(&'static str, &'static str)>,
 }
 
-const SHAPES: [Shape; 3] = [
+const SHAPES: [Shape; 4] = [
     Shape {
         kind: "CommandGroup",
         directory: "CommandGroups",
@@ -32,6 +37,11 @@ const SHAPES: [Shape; 3] = [
         kind: "CommonPicture",
         directory: "CommonPictures",
         checked: None,
+    },
+    Shape {
+        kind: "FunctionalOption",
+        directory: "FunctionalOptions",
+        checked: Some(("location", "Location")),
     },
     Shape {
         kind: "StyleItem",
@@ -51,6 +61,7 @@ struct Descriptor {
     own: ObjectUuid,
     base: ObjectUuid,
     input: Vec<u8>,
+    extended_content: bool,
 }
 
 impl BorrowedDescriptors {
@@ -158,7 +169,7 @@ impl Descriptor {
         }
         let controls = controls
             .ok_or_else(|| EdtError::new("adopted descriptor is missing extension controls"))?;
-        Self::validate_controls(shape, root, controls)?;
+        let extended_content = Self::validate_controls(shape, root, controls)?;
         if shape.kind == "CommandGroup" {
             let category = child(root, "category")?.map(leaf_text).transpose()?;
             match category.as_deref() {
@@ -174,13 +185,16 @@ impl Descriptor {
             }
         }
         let sparse = remove_child(&remove_child(root, "extension"), "objectBelonging");
+        let retained = if extended_content {
+            Some("content")
+        } else {
+            shape.checked.map(|(edt, _)| edt)
+        };
         for node in sparse.children() {
             if let XmlNode::Element(field) = node {
                 require_unqualified_element(&[root], field)?;
                 if !matches!(field.name().raw(), "name" | "comment")
-                    && shape
-                        .checked
-                        .is_none_or(|(edt, _)| field.name().raw() != edt)
+                    && Some(field.name().raw()) != retained
                 {
                     return Err(EdtError::new(format!(
                         "unsupported adopted descriptor property {}",
@@ -199,6 +213,38 @@ impl Descriptor {
             .cloned()
             .collect();
         let mut nodes = sparse.children().to_vec();
+        if extended_content {
+            let mut content = BTreeSet::new();
+            for node in sparse.children() {
+                if let XmlNode::Element(field) = node
+                    && field.name().raw() == "content"
+                {
+                    let reference = leaf_text(field)?;
+                    if reference.trim().is_empty()
+                        || reference.trim() != reference
+                        || !content.insert(reference)
+                    {
+                        return Err(EdtError::new(
+                            "invalid adopted functional option content reference",
+                        ));
+                    }
+                }
+            }
+            if content.is_empty() {
+                return Err(EdtError::new("extended functional option has no content"));
+            }
+            // The inherited location is absent in EDT for this shape. The
+            // ordinary codec requires a location; this empty slot is projected
+            // away again when writing the adopted descriptor.
+            nodes.push(XmlNode::Element(value("location", "")?));
+        } else if shape.kind == "FunctionalOption" {
+            let location = required_text(root, "location")?;
+            if location.trim().is_empty() || location.trim() != location {
+                return Err(EdtError::new(
+                    "adopted functional option has an invalid location",
+                ));
+            }
+        }
         if shape.kind == "StyleItem" {
             // The ordinary codec requires a value even when an adopted style
             // controls only its type. Value is removed from the Designer projection.
@@ -228,6 +274,7 @@ impl Descriptor {
             own,
             base,
             input,
+            extended_content,
         }))
     }
 
@@ -235,7 +282,7 @@ impl Descriptor {
         shape: &Shape,
         root: &XmlElement,
         controls: &XmlElement,
-    ) -> Result<(), EdtError> {
+    ) -> Result<bool, EdtError> {
         require_unqualified_element(&[root], controls)?;
         let frames = [root, controls];
         let mut attrs = controls
@@ -256,6 +303,7 @@ impl Descriptor {
         }
         let mut binding_checked = false;
         let mut property_checked = false;
+        let mut extended_content = false;
         for node in controls.children() {
             let field = match node {
                 XmlNode::Element(field) => field,
@@ -268,6 +316,15 @@ impl Descriptor {
             };
             require_unqualified_element(&frames, field)?;
             let name = field.name().raw();
+            if shape.kind == "FunctionalOption" && name == "content" {
+                if extended_content || leaf_text(field)? != "Extended" {
+                    return Err(EdtError::new(
+                        "invalid adopted functional option content state",
+                    ));
+                }
+                extended_content = true;
+                continue;
+            }
             let checked = if name == "extendedConfigurationObject" {
                 &mut binding_checked
             } else if shape.checked.is_some_and(|(edt, _)| name == edt) {
@@ -284,12 +341,12 @@ impl Descriptor {
             }
             *checked = true;
         }
-        if !binding_checked || property_checked != shape.checked.is_some() {
+        if !binding_checked || property_checked != (shape.checked.is_some() && !extended_content) {
             return Err(EdtError::new(
                 "adopted descriptor is missing a checked property",
             ));
         }
-        Ok(())
+        Ok(extended_content)
     }
 
     fn designer(&self, bytes: &[u8]) -> Result<Vec<u8>, EdtError> {
@@ -309,7 +366,11 @@ impl Descriptor {
             ));
         }
         let mut sparse = properties.clone();
-        let retained = self.shape.checked.map(|(_, xml)| xml);
+        let retained = if self.extended_content {
+            Some("Content")
+        } else {
+            self.shape.checked.map(|(_, xml)| xml)
+        };
         for node in properties.children() {
             if let XmlNode::Element(field) = node
                 && !matches!(field.name().raw(), "Name" | "Comment")
@@ -332,7 +393,29 @@ impl Descriptor {
             sparse = sparse.with_children(nodes);
         }
         let object = replace_child(object, sparse);
-        let object = if child(&object, "InternalInfo")?.is_none() {
+        let object = if self.extended_content {
+            if namespace(&[root, &object], Some("xr")) != Some(XR) {
+                return Err(EdtError::new(
+                    "generated functional option lacks its state namespace",
+                ));
+            }
+            let state = format!(
+                "<InternalInfo xmlns:xr=\"{XR}\">\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>Content</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>\r\n\t\t\t</xr:PropertyState>\r\n\t\t</InternalInfo>"
+            );
+            let state = XmlReader::from_slice(state.as_bytes()).map_err(EdtError::source)?;
+            let state = XmlElement::new(state.root().name().clone())
+                .with_children(state.root().children().to_vec());
+            if let Some(info) = child(&object, "InternalInfo")? {
+                if !info.children().is_empty() {
+                    return Err(EdtError::new(
+                        "unexpected generated functional option state",
+                    ));
+                }
+                replace_child(&object, state)
+            } else {
+                insert_before(&object, "Properties", state)?
+            }
+        } else if child(&object, "InternalInfo")?.is_none() {
             let info = XmlReader::from_slice(b"<InternalInfo/>").map_err(EdtError::source)?;
             insert_before(&object, "Properties", info.root().clone())?
         } else {
