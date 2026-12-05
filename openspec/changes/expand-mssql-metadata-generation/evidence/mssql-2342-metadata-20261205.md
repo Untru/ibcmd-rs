@@ -396,3 +396,34 @@ The receipt SHA-256 is
 `10b445b88b5fc05f1760d0a1785566cdeec64baec7c90f7bc3370b7d47d22ed0`.
 The pool inventory SHA-256 is
 `c27a8e8fe732d5cf11c12928463695a5e83dcf975d299fffa42da110d8b167bb`.
+
+## Protected source companion refusal
+
+The public 8.3.27.2342 `mssql-apply-source-change` command selected
+`Ext/ManagedApplicationModule.bsl` on the isolated database used for the
+two earlier ONLINE source publications. An independent process held a
+writable handle to the companion `Configuration.xml`. The command exited 1
+with Windows sharing error 32. The file hash and complete Config and
+ConfigSave manifests matched their initial values. No recovery artifact
+was created. The private RAS and agent listeners closed after the control.
+This exercised the compiled-source custody refusal with a real writable
+handle on Windows.
+
+The binary was the same `ec0f66933` release used for successful ONLINE
+rollback. The refusal receipt SHA-256 is
+`b1aa070f32483982e3e96de84f45ae020fe51ec183f68652b6fb15e1ea5811d1`.
+
+## Extension source boundary on 8.3.27.2342
+
+The same release returned exit 1 for the ONLINE source change to
+`CovCombined.Cov_ActivationForm` because the exact 8.3.27.2342 profile
+lacks `mssql.extension.write`. A sentinel RAC executable path confirmed
+that the capability check runs before RAC is invoked. Independent SQL
+readback on the preserved extension-control database matched the physical
+keys, declared sizes and payload hashes in Config, ConfigSave, ConfigCAS,
+ConfigCASSave and Params.
+
+The [native form oracle](../../direct-mssql-online-activation/evidence/extension/form-publication-83272342.md)
+records a successful publication of this form. Candidate extension write
+parity remains open. The refusal receipt SHA-256 is
+`ca6e34d0b16e88bef01c520b9b8be5ec52adbbc301c156c785f350656e616059`.
