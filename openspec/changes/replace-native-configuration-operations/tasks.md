@@ -35,6 +35,7 @@
   and profile-specific positive/negative tests without backend changes.
 - [ ] 7. Inventory and implement remaining native command families and options;
   a recorded unsupported command remains open acceptance work.
+  [Current command contracts and exact remaining evidence](evidence/task7-command-contracts-20261205.md).
 - [x] 7-extension-export-pg. Implement named full active-image
   PostgreSQL extension export using the shared CAS/source codecs, one
   protected registry/content/base generation and atomic output. Prove both
