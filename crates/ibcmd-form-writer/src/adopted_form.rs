@@ -13,7 +13,31 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+use ibcmd_form_schema::{FORM_EVENT_CALL_TYPE_ATTRIBUTE, FORM_EVENT_ELEMENT};
 use ibcmd_metadata_source::MetadataSource;
+use ibcmd_xml::{AttributeKind, XmlElement, XmlNode};
+
+fn form_events(root: &XmlElement) -> impl Iterator<Item = &XmlElement> {
+    let mut pending = vec![root];
+    std::iter::from_fn(move || {
+        let node = pending.pop()?;
+        pending.extend(node.children().iter().filter_map(|child| match child {
+            XmlNode::Element(element) => Some(element),
+            _ => None,
+        }));
+        Some(node)
+    })
+    .filter(|node| node.name().local() == FORM_EVENT_ELEMENT)
+}
+
+fn has_event_interceptors(root: &XmlElement) -> bool {
+    form_events(root).any(|node| {
+        node.attributes().iter().any(|attribute| {
+            matches!(attribute.kind(), AttributeKind::Ordinary(name)
+                if name.local() == FORM_EVENT_CALL_TYPE_ATTRIBUTE)
+        })
+    })
+}
 
 /// Split a direct BaseForm into a complete Form document of its own. Byte
 /// spans keep every inherited namespace and source string intact; the base's
@@ -124,24 +148,7 @@ pub fn compile_adopted_form_body_base_free(
     let split = split_form_base_xml(xml)?;
     if split.is_none() {
         let document = ibcmd_xml::XmlReader::from_slice(form_xml)?;
-        let mut nodes = vec![document.root()];
-        let mut has_interceptor = false;
-        while let Some(node) = nodes.pop() {
-            if node.name().local() == "Event"
-                && node.attributes().iter().any(|attr| {
-                    matches!(attr.kind(),
-                    ibcmd_xml::AttributeKind::Ordinary(name) if name.local() == "callType")
-                })
-            {
-                has_interceptor = true;
-                break;
-            }
-            nodes.extend(node.children().iter().filter_map(|child| match child {
-                ibcmd_xml::XmlNode::Element(element) => Some(element),
-                _ => None,
-            }));
-        }
-        if !has_interceptor {
+        if !has_event_interceptors(document.root()) {
             return Ok(None);
         }
     }
@@ -249,26 +256,20 @@ pub fn without_adoption(
 ) -> Result<(String, std::collections::BTreeMap<String, Bindings>)> {
     let document = ibcmd_xml::XmlReader::from_slice(xml.as_bytes())
         .context("adopted Form.xml is malformed")?;
-    let mut pending = vec![document.root()];
-    let mut handlers = BTreeSet::new();
-    while let Some(node) = pending.pop() {
-        if node.name().local() == "Event" {
+    let handlers: BTreeSet<_> = form_events(document.root())
+        .map(|node| {
             let handler: String = node
                 .children()
                 .iter()
                 .filter_map(|child| match child {
-                    ibcmd_xml::XmlNode::Text(text) => Some(text.value()),
-                    ibcmd_xml::XmlNode::CData(text) => Some(text.value()),
+                    XmlNode::Text(text) => Some(text.value()),
+                    XmlNode::CData(text) => Some(text.value()),
                     _ => None,
                 })
                 .collect();
-            handlers.insert(handler.trim().to_owned());
-        }
-        pending.extend(node.children().iter().filter_map(|child| match child {
-            ibcmd_xml::XmlNode::Element(element) => Some(element),
-            _ => None,
-        }));
-    }
+            handler.trim().to_owned()
+        })
+        .collect();
     let split = split_form_base_xml(xml)?;
     let has_base = split.is_some();
     let mut reader = quick_xml::Reader::from_str(xml);
@@ -336,16 +337,8 @@ pub fn without_adoption(
     // A differently spelled/prefixed Events container must not bypass the
     // folding pass and silently compile an interceptor as Before.
     let rewritten = ibcmd_xml::XmlReader::from_slice(out.as_bytes())?;
-    let mut pending = vec![rewritten.root()];
-    while let Some(node) = pending.pop() {
-        if node.name().local() == "Event" && node.attributes().iter().any(|attribute|
-            matches!(attribute.kind(), ibcmd_xml::AttributeKind::Ordinary(name) if name.local() == "callType")) {
-            bail!("unsupported Events XML spelling leaves an uncompiled interceptor");
-        }
-        pending.extend(node.children().iter().filter_map(|child| match child {
-            ibcmd_xml::XmlNode::Element(element) => Some(element),
-            _ => None,
-        }));
+    if has_event_interceptors(rewritten.root()) {
+        bail!("unsupported Events XML spelling leaves an uncompiled interceptor");
     }
     Ok((out, stand_ins))
 }
