@@ -40,6 +40,9 @@
   all active local extensions, complete/atomic publication on File, PostgreSQL
   and MSSQL, both exact profiles; empty, corrupt, collisions and nonmutation
   tests. Exact native bundle format remains separate. [Design](design-extension-bundle.md).
+  [Own live matrix](evidence/task7-bundle-and-separators-20261205.md):
+  File/PG complete populated controls on both profiles; MSSQL empty on
+  both, populated setup blocked by host policy and not proven.
 - [ ] 7-extension-bundle-import. Implement complete preflight and atomic
   batch import on all three backends and both profiles, repeat and recovery;
   not independent named commits. [Design](design-extension-bundle.md).
@@ -48,6 +51,9 @@
   read-only admission, exact metadata identity and refusal tests. Native
   stdout serialization and wider state acceptance remain separate.
   [Design](design-data-separation-list.md).
+  [Own live matrix](evidence/task7-bundle-and-separators-20261205.md):
+  four populated File controls, empty PG/MSSQL on both profiles; populated
+  SQL and exact native output still unproven.
 - [x] 7-extension-export-pg. Implement named full active-image
   PostgreSQL extension export using the shared CAS/source codecs, one
   protected registry/content/base generation and atomic output. Prove both

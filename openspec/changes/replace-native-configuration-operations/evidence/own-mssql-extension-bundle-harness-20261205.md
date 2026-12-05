@@ -83,4 +83,11 @@ test free-space samples in bytes: C 39,522,963,456 → 39,523,065,856;
 E 344,125,968,384 → 344,117,354,496; F 261,815,595,008 unchanged. Other
 parallel agents use the shared disks. Bytecode caches absent; only the
 source worktree and producer's explicitly retained tiny artifacts remain.
-Actual live receipts are pending the authorized sealed test slot.
+Follow-up: 6/6 offline tests, including transfer identity and a separate
+`--empty-only` mode that requires no graph and never invokes the seed helper.
+The two populated 27 attempts stopped at a host authorization restriction
+in the test setup PowerShell file; all databases and scratch were removed.
+Do not change execution policy or use an alternative route to execute the
+blocked helper. The independent empty-only controls passed on both profiles
+using only own-created empty databases. See the
+[sealed matrix and receipts](task7-bundle-and-separators-20261205.md).

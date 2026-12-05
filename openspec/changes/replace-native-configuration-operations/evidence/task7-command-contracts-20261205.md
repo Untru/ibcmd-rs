@@ -21,7 +21,7 @@ The current audit is in [native-dependency-audit](../../../../docs/apply/native-
 - `config data-separation list` now reads declarations, not tenant values.
   It lists only the names of separating common attributes from the protected
   active main configuration. The exact File independent/simultaneous
-  witnesses and genuinely empty PostgreSQL controls passed on both builds;
+  witnesses and genuinely empty PostgreSQL and MSSQL controls passed on both builds;
   populated SQL scenarios and native stdout byte parity remain open.
 - The local extension registry query has a confirmed PostgreSQL snapshot
   throughout each query and before stdout. The failing-first CLI wire test
@@ -53,9 +53,9 @@ establishes grammar, but not successful or unsuccessful result bytes. SHA-256:
 
 | Route | Available building blocks | Still required for exact acceptance |
 |---|---|---|
-| `config export all-extensions` | Shared atomic directory publication, held complete registry/CAS/base readers for File/PG/MSSQL | Exact native bundle directory/file/manifest/empty/error contract and archive semantics; unsupported generations and wider registry modes. Own File/PG live controls pass; verify MSSQL independently. |
+| `config export all-extensions` | Shared atomic directory publication, held complete registry/CAS/base readers for File/PG/MSSQL | Exact native bundle directory/file/manifest/empty/error contract and archive semantics; unsupported generations and wider registry modes. Own File/PG populated and MSSQL empty controls pass; populated MSSQL setup is blocked and replay remains open. |
 | `config import all-extensions` | Named MSSQL compiler and independent fixture graphs | Exact bundle, existing/new registry, `--no-check`, validation/error and no-partial-publication behavior; one atomic batch across File/PG/MSSQL. A sequence of separate per-extension commits is insufficient. |
-| `config data-separation list` | Own protected declarative inventory; four frozen Independent/Simultaneous File CommonAttribute cases pass on 27/85; empty PG database controls pass | Actual native leaf stdout, ordering, quoting and scope; populated SQL proof; wider separating configurations and physical schema publication are separate. |
+| `config data-separation list` | Own protected declarative inventory; four frozen Independent/Simultaneous File CommonAttribute cases pass on 27/85; empty PG/MSSQL database controls pass | Actual native leaf stdout, ordering, quoting and scope; populated SQL proof; wider separating configurations and physical schema publication are separate. |
 | `config extension create/delete` | Measured default descriptor graphs on both builds/all purposes | Independently confirmed ordinary unsigned lifecycle, atomic registry and CAS publication/deletion and unrelated data preservation; no fabricated opaque descriptors. |
 | Extension queries | Measured Windows local active registry and File staged replay, PG mixed wire controls | Actual native mixed/prepared SQL captures, Linux output and remaining supported registry modes. |
 | Other families | CLI grammar and explicit unsupported routes | `dump`, `restore`, `clear`, `replicate`, support/sign, remote/server/session and remaining options; each needs its own observed contract and protected implementation. |
