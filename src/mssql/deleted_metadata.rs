@@ -185,109 +185,158 @@ pub(super) fn live_inline_deletions(
     physical_deleted: &[String],
     whole: bool,
 ) -> Result<BTreeSet<String>> {
-    crate::mssql_dump::with_database_table(sql, database, |table| {
-        let names = table.names()?;
-        if names.is_empty() {
-            return Ok(BTreeSet::new());
+    let ids = crate::mssql_dump::with_database_table(sql, database, |table| {
+        table_inline_deletions(table, staged, physical_deleted, whole)
+    })?;
+    if !ids.is_empty() {
+        require_no_physical_ids(sql, database, &ids)?;
+    }
+    Ok(ids)
+}
+
+/// A rows-directory script has an actual offline preimage, but no live
+/// snapshot whose locks can protect a metadata retirement. Detect rather
+/// than emit an incomplete or unbound executable retirement script.
+pub(super) fn refuse_offline_inline_deletions(
+    dir: &std::path::Path,
+    staged: &BTreeMap<String, &[u8]>,
+    physical_deleted: &[String],
+) -> Result<()> {
+    let ids = crate::mssql_dump::with_rows_dir_table(dir, |table| {
+        table_inline_deletions(table, staged, physical_deleted, false)
+    })?;
+    require_offline_empty(ids)
+}
+
+fn require_offline_empty(ids: BTreeSet<String>) -> Result<()> {
+    ensure!(
+        ids.is_empty(),
+        "inline metadata retirement requires a guarded live staging target; offline script refused"
+    );
+    Ok(())
+}
+
+fn table_inline_deletions(
+    table: &crate::mssql_dump::ConfigTable<'_>,
+    staged: &BTreeMap<String, &[u8]>,
+    physical_deleted: &[String],
+    whole: bool,
+) -> Result<BTreeSet<String>> {
+    let names = table.names()?;
+    if names.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let exact = |needed: BTreeSet<String>| -> Result<Graph> {
+        let mut found = Graph::new();
+        for (name, bytes) in table.rows(&needed)? {
+            ensure!(
+                found.insert(name.to_ascii_lowercase(), bytes).is_none(),
+                "ambiguous physical metadata descriptor identity"
+            );
         }
-        let exact = |needed: BTreeSet<String>| -> Result<Graph> {
-            let mut found = Graph::new();
-            for (name, bytes) in table.rows(&needed)? {
+        ensure!(
+            found.keys().cloned().collect::<BTreeSet<_>>() == needed,
+            "active metadata descriptor census is incomplete"
+        );
+        Ok(found)
+    };
+    let mut old = exact(BTreeSet::from(["root".into()]))?;
+    let configuration = root_identity(&old["root"])?;
+    if whole
+        && root_identity(staged.get("root").context("complete stage has no root")?)?
+            != configuration
+    {
+        return Ok(BTreeSet::new());
+    }
+    old.extend(exact(BTreeSet::from([configuration.clone()]))?);
+    let active_owners = declarations(&configuration, &old[&configuration])?;
+    old.extend(exact(
+        active_owners
+            .iter()
+            .filter(|(_, kind)| retained_own_attribute_kind(kind))
+            .map(|(name, _)| name.clone())
+            .collect(),
+    )?);
+    let candidate = candidate_inline_deletions(&old, staged, physical_deleted, whole)?;
+    if candidate.is_empty() {
+        return Ok(candidate);
+    }
+    // An inline identity must not be a physical row name. Keep the
+    // effective-name census and guard the raw physical table as well.
+    ensure!(
+        !physical_identity_conflicts(
+            &candidate,
+            names
+                .iter()
+                .chain(staged.keys())
+                .chain(physical_deleted.iter())
+                .map(String::as_str)
+        )?,
+        "inline retirement conflicts with a physical Config or prepared row identity"
+    );
+    if !whole {
+        let new_descriptor = staged
+            .get(&configuration)
+            .copied()
+            .unwrap_or(&old[&configuration]);
+        let mut frontier = declarations(&configuration, new_descriptor)?
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut seen = BTreeSet::new();
+        // Fetch by declaration level, not by physical row-name guess.
+        // No metadata body data is duplicated to establish this census.
+        while !frontier.is_empty() {
+            let needed = frontier
+                .iter()
+                .map(|(name, _)| name)
+                .filter(|name| !staged.contains_key(*name) && !old.contains_key(*name))
+                .cloned()
+                .collect();
+            old.extend(exact(needed)?);
+            let mut next = Vec::new();
+            for (name, kind) in frontier {
                 ensure!(
-                    found.insert(name.to_ascii_lowercase(), bytes).is_none(),
-                    "ambiguous physical metadata descriptor identity"
+                    seen.insert(name.clone()),
+                    "ambiguous postimage metadata ownership"
+                );
+                let bytes = staged
+                    .get(&name)
+                    .copied()
+                    .or_else(|| old.get(&name).map(Vec::as_slice))
+                    .context("owned postimage descriptor is missing")?;
+                next.extend(
+                    retirement_postimage_owned_descriptors(&kind, bytes)?
+                        .into_iter()
+                        .map(|(kind, id)| (id, kind)),
                 );
             }
-            ensure!(
-                found.keys().cloned().collect::<BTreeSet<_>>() == needed,
-                "active metadata descriptor census is incomplete"
-            );
-            Ok(found)
-        };
-        let mut old = exact(BTreeSet::from(["root".into()]))?;
-        let configuration = root_identity(&old["root"])?;
-        if whole
-            && root_identity(staged.get("root").context("complete stage has no root")?)?
-                != configuration
-        {
-            return Ok(BTreeSet::new());
+            frontier = next;
         }
-        old.extend(exact(BTreeSet::from([configuration.clone()]))?);
-        let active_owners = declarations(&configuration, &old[&configuration])?;
-        old.extend(exact(
-            active_owners
-                .iter()
-                .filter(|(_, kind)| retained_own_attribute_kind(kind))
-                .map(|(name, _)| name.clone())
-                .collect(),
-        )?);
-        let candidate = candidate_inline_deletions(&old, staged, physical_deleted, whole)?;
-        if candidate.is_empty() {
-            return Ok(candidate);
-        }
-        // An inline identity must not be a physical row name. Keep the
-        // effective-name census and guard the raw physical table as well.
-        ensure!(
-            !physical_identity_conflicts(
-                &candidate,
-                names
-                    .iter()
-                    .chain(staged.keys())
-                    .chain(physical_deleted.iter())
-                    .map(String::as_str)
-            )?,
-            "inline retirement conflicts with a physical Config or prepared row identity"
-        );
-        if !whole {
-            let new_descriptor = staged
-                .get(&configuration)
-                .copied()
-                .unwrap_or(&old[&configuration]);
-            let mut frontier = declarations(&configuration, new_descriptor)?
-                .into_iter()
-                .collect::<Vec<_>>();
-            let mut seen = BTreeSet::new();
-            // Fetch by declaration level, not by physical row-name guess.
-            // No metadata body data is duplicated to establish this census.
-            while !frontier.is_empty() {
-                let needed = frontier
-                    .iter()
-                    .map(|(name, _)| name)
-                    .filter(|name| !staged.contains_key(*name) && !old.contains_key(*name))
-                    .cloned()
-                    .collect();
-                old.extend(exact(needed)?);
-                let mut next = Vec::new();
-                for (name, kind) in frontier {
-                    ensure!(
-                        seen.insert(name.clone()),
-                        "ambiguous postimage metadata ownership"
-                    );
-                    let bytes = staged
-                        .get(&name)
-                        .copied()
-                        .or_else(|| old.get(&name).map(Vec::as_slice))
-                        .context("owned postimage descriptor is missing")?;
-                    next.extend(
-                        retirement_postimage_owned_descriptors(&kind, bytes)?
-                            .into_iter()
-                            .map(|(kind, id)| (id, kind)),
-                    );
-                }
-                frontier = next;
-            }
-        }
-        let final_ids = prepared_inline_deletions(&old, staged, physical_deleted, whole)?;
-        ensure!(
-            final_ids == candidate,
-            "inline retirement census changed between metadata projections"
-        );
-        require_no_physical_ids(sql, database, &final_ids)?;
-        Ok(final_ids)
-    })
+    }
+    let final_ids = prepared_inline_deletions(&old, staged, physical_deleted, whole)?;
+    ensure!(
+        final_ids == candidate,
+        "inline retirement census changed between metadata projections"
+    );
+    Ok(final_ids)
 }
 
 fn require_no_physical_ids(sql: &SqlExec, database: &str, ids: &BTreeSet<String>) -> Result<()> {
+    let ids = physical_identities(ids)?;
+    walk_raw_physical_names(sql, database, |name| {
+        ensure!(
+            !physical_name_identity(name).is_some_and(|id| ids.contains(&id)),
+            "inline retirement conflicts with a stored physical Config row identity"
+        );
+        Ok(())
+    })
+}
+
+fn walk_raw_physical_names(
+    sql: &SqlExec,
+    database: &str,
+    mut each: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
     // The active logical view can hide an older alias. Check the actual
     // physical names, all PartNo values, not just the part-zero prefetch.
     // Read no payload: SQL equality on an exact dashed UUID misses both
@@ -299,14 +348,9 @@ fn require_no_physical_ids(sql: &SqlExec, database: &str, ids: &BTreeSet<String>
     match sql.backend() {
         SqlBackend::Client(client) => {
             super::ensure_online("check inline metadata retirement physical row identities")?;
-            let ids = physical_identities(ids)?;
             client.read_rows(&query, &[], &mut |mut row| {
                 let name = row.take_text(0)?;
-                ensure!(
-                    !physical_name_identity(&name).is_some_and(|id| ids.contains(&id)),
-                    "inline retirement conflicts with a stored physical Config row identity"
-                );
-                Ok(())
+                each(&name)
             })?;
         }
         SqlBackend::Tools(_) => {
@@ -320,17 +364,48 @@ fn require_no_physical_ids(sql: &SqlExec, database: &str, ids: &BTreeSet<String>
                 "check inline metadata retirement physical row identities",
             )? {
                 let rows: Vec<PhysicalName> = serde_json::from_str(&reply)?;
-                ensure!(
-                    !physical_identity_conflicts(
-                        ids,
-                        rows.iter().map(|row| row.file_name.as_str())
-                    )?,
-                    "inline retirement conflicts with a stored physical Config row identity"
-                );
+                for row in rows {
+                    each(&row.file_name)?;
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Complete live replacement: every physical row absent from the staged
+/// names needs its flag-0 omission beside any inline flag-1 retirement.
+/// Collapse identical multipart names, but never ambiguous spellings.
+pub(super) fn live_whole_stage_physical_deletions(
+    sql: &SqlExec,
+    database: &str,
+    staged: &BTreeMap<String, &[u8]>,
+) -> Result<Vec<String>> {
+    let mut raw = BTreeMap::new();
+    walk_raw_physical_names(sql, database, |name| insert_physical_name(&mut raw, name))?;
+    Ok(physical_omissions(raw, staged))
+}
+
+fn insert_physical_name(raw: &mut BTreeMap<String, String>, name: &str) -> Result<()> {
+    let canonical = name.to_ascii_lowercase();
+    if let Some(prior) = raw.get(&canonical) {
+        ensure!(
+            prior == name,
+            "ambiguous case spelling of physical Config rows"
+        );
+    } else {
+        raw.insert(canonical, name.to_owned());
+    }
+    Ok(())
+}
+
+fn physical_omissions(
+    raw: BTreeMap<String, String>,
+    staged: &BTreeMap<String, &[u8]>,
+) -> Vec<String> {
+    raw.into_iter()
+        .filter_map(|(canonical, name)| (!staged.contains_key(&canonical)).then_some(name))
+        .collect()
 }
 
 #[cfg(test)]
@@ -521,5 +596,60 @@ mod tests {
         assert!(prepared_inline_deletions(&old, &staged_asset, &[], false).is_err());
         whole.remove(OWNER);
         assert!(prepared_inline_deletions(&old, &whole, &[], true).is_err());
+    }
+
+    #[test]
+    fn live_whole_replacement_combines_physical_asset_omissions_with_inline_retirements() {
+        let old = active();
+        let reduced = without_owned(include_bytes!(
+            "../../tests/fixtures/native-evidence/restructure/catalog-reference20-old.deflate"
+        ));
+        let mut whole = old
+            .iter()
+            .map(|(name, blob)| (name.clone(), blob.as_slice()))
+            .collect::<BTreeMap<_, _>>();
+        whole.insert(OWNER.into(), reduced.as_slice());
+        let retained = format!("{OWNER}.1");
+        let omitted = format!("{OWNER}.2");
+        whole.insert(retained.clone(), b"retained asset");
+        let mut names = BTreeMap::new();
+        for name in old.keys().cloned().chain([
+            retained.to_ascii_uppercase(),
+            omitted.clone(),
+            omitted.clone(),
+        ]) {
+            insert_physical_name(&mut names, &name).unwrap();
+        }
+        assert!(insert_physical_name(&mut names, &retained).is_err());
+        let physical = physical_omissions(names, &whole);
+        assert_eq!(physical, [omitted.clone()]);
+        let metadata = prepared_inline_deletions(&old, &whole, &physical, true).unwrap();
+        let deleted = ibcmd_module_blob::deleted_row_with_metadata(&physical, &metadata).unwrap();
+        assert_eq!(
+            ibcmd_module_blob::parse_deleted_plain(&inflate_complete_row(&deleted).unwrap())
+                .unwrap()
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([(omitted, 0), (ATTRIBUTE.into(), 1)])
+        );
+    }
+
+    #[test]
+    fn offline_planner_detects_retirement_and_refuses_unbound_script() {
+        let old = active()
+            .into_iter()
+            .map(|(name, blob)| (name, Arc::new(blob)))
+            .collect::<BTreeMap<_, _>>();
+        let reduced = without_owned(include_bytes!(
+            "../../tests/fixtures/native-evidence/restructure/catalog-reference20-old.deflate"
+        ));
+        let patch = BTreeMap::from([(OWNER.to_string(), reduced.as_slice())]);
+        crate::mssql_dump::with_memory_rows_table(&old, |table| {
+            let ids = table_inline_deletions(table, &patch, &[], false)?;
+            assert_eq!(ids, BTreeSet::from([ATTRIBUTE.to_owned()]));
+            assert!(require_offline_empty(ids).is_err());
+            require_offline_empty(table_inline_deletions(table, &BTreeMap::new(), &[], false)?)
+        })
+        .unwrap();
     }
 }

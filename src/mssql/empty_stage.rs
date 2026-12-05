@@ -1920,19 +1920,30 @@ pub(super) fn stage_source_objects_base_free(
         } else {
             if snapshot.is_none() {
                 inline_snapshot = Some(super::import_guard::capture_snapshot(sql, &args.database)?);
-                let checked = super::deleted_metadata::live_inline_deletions(
-                    sql,
-                    &args.database,
-                    &staged,
-                    &[],
-                    true,
-                )?;
-                anyhow::ensure!(
-                    checked == deleted,
-                    "inline metadata deletion preimage changed during preparation"
-                );
             }
-            Some(ibcmd_module_blob::deleted_row_with_metadata(&[], &deleted)?)
+            // Whole replacement must not publish only the inline half of
+            // a mixed deletion. The exact raw Config names (including old
+            // assets and dynamic aliases) and the inline census are both
+            // bound to the same target snapshot protecting the stage.
+            let physical = super::deleted_metadata::live_whole_stage_physical_deletions(
+                sql,
+                &args.database,
+                &staged,
+            )?;
+            let checked = super::deleted_metadata::live_inline_deletions(
+                sql,
+                &args.database,
+                &staged,
+                &physical,
+                true,
+            )?;
+            anyhow::ensure!(
+                checked == deleted,
+                "inline metadata deletion preimage changed during preparation"
+            );
+            Some(ibcmd_module_blob::deleted_row_with_metadata(
+                &physical, &deleted,
+            )?)
         }
     } else {
         None

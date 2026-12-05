@@ -4007,7 +4007,11 @@ fn stage_source_objects_patch(
         .unwrap_or_else(|| MetadataSourceContext::new(args.source_root.clone()));
     // `--script-only` with the base rows in files reaches no database at all
     // (and needs no login).
-    let offline = args.script_only && std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").is_some();
+    let offline_dir = args
+        .script_only
+        .then(|| std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from))
+        .flatten();
+    let offline = offline_dir.is_some();
     let sql = if offline {
         OFFLINE_STAGE.store(true, std::sync::atomic::Ordering::Relaxed);
         SqlExec::detached("an offline --script-only stage reaches no database")
@@ -4016,6 +4020,16 @@ fn stage_source_objects_patch(
     } else {
         source_stage_sql(args)?
     };
+    // A diagnostic/other live bulk caller may not enter via PreparedImport.
+    // Bind the target before any override comparison, prefetch or descriptor
+    // compilation. Only the final inline-deletion route adopts this extra
+    // guard; stages without retirements keep their existing publication.
+    let inline_snapshot =
+        if !offline && snapshot.is_none() && !args.per_row && !metadata_xmls.is_empty() {
+            Some(import_guard::capture_snapshot(&sql, &args.database)?)
+        } else {
+            None
+        };
     install_always_used_constants_source(&sql, &args.database, Some(&args.source_root));
     // What the target's rows cannot carry is built from the tree: the
     // objects it lacks, the descriptors that differ, the removals
@@ -4104,7 +4118,6 @@ fn stage_source_objects_patch(
     }
     let all_metadata_xmls = metadata_xmls;
     let all_common_module_xmls = common_module_xmls;
-    let mut inline_snapshot = None;
     let (
         metadata_objects,
         common_modules,
@@ -4112,6 +4125,7 @@ fn stage_source_objects_patch(
         common_module_count,
         patched_versions,
         additions,
+        has_inline_retirement,
         overrides,
         verification,
     ) = loop {
@@ -4357,16 +4371,13 @@ fn stage_source_objects_patch(
             patched_versions.output_sha256 = hex_sha256(&patched_versions.blob);
         }
         let mut inline_deleted = BTreeSet::new();
-        if !offline
-            && metadata_objects.iter().any(|object| {
-                use ibcmd_metadata_model::metadata_model::metadata_kind::{
-                    CONFIGURATION_KIND, retained_own_attribute_kind,
-                };
-                !object.metadata_blob.is_empty()
-                    && (object.kind == CONFIGURATION_KIND
-                        || retained_own_attribute_kind(&object.kind))
-            })
-        {
+        if metadata_objects.iter().any(|object| {
+            use ibcmd_metadata_model::metadata_model::metadata_kind::{
+                CONFIGURATION_KIND, retained_own_attribute_kind,
+            };
+            !object.metadata_blob.is_empty()
+                && (object.kind == CONFIGURATION_KIND || retained_own_attribute_kind(&object.kind))
+        }) {
             let no_additions = StageAdditions::default();
             let prepared = bulk_stage_rows(
                 &metadata_objects,
@@ -4378,32 +4389,26 @@ fn stage_source_objects_patch(
             let staged = deleted_metadata::staged_rows(
                 prepared.iter().map(|row| (row.file_name, row.blob)),
             )?;
-            inline_deleted = deleted_metadata::live_inline_deletions(
-                &sql,
-                &args.database,
-                &staged,
-                &removal.deleted,
-                false,
-            )?;
+            if let Some(dir) = &offline_dir {
+                deleted_metadata::refuse_offline_inline_deletions(dir, &staged, &removal.deleted)?;
+            } else {
+                inline_deleted = deleted_metadata::live_inline_deletions(
+                    &sql,
+                    &args.database,
+                    &staged,
+                    &removal.deleted,
+                    false,
+                )?;
+            }
             if !inline_deleted.is_empty() {
                 anyhow::ensure!(
                     !args.per_row,
                     "inline metadata retirement requires the guarded bulk staging route"
                 );
-                if snapshot.is_none() && inline_snapshot.is_none() {
-                    inline_snapshot = Some(import_guard::capture_snapshot(&sql, &args.database)?);
-                    let checked = deleted_metadata::live_inline_deletions(
-                        &sql,
-                        &args.database,
-                        &staged,
-                        &removal.deleted,
-                        false,
-                    )?;
-                    anyhow::ensure!(
-                        checked == inline_deleted,
-                        "inline metadata deletion preimage changed during preparation"
-                    );
-                }
+                anyhow::ensure!(
+                    snapshot.is_some() || inline_snapshot.is_some(),
+                    "inline metadata retirement lacks a target snapshot from before compilation"
+                );
             }
         }
         let additions = StageAdditions {
@@ -4496,6 +4501,7 @@ fn stage_source_objects_patch(
             common_module_count,
             patched_versions,
             additions,
+            !inline_deleted.is_empty(),
             overrides,
             verification,
         );
@@ -4525,7 +4531,7 @@ fn stage_source_objects_patch(
             &common_modules,
             &patched_versions.blob,
             &additions,
-            snapshot.or(inline_snapshot.as_ref()),
+            snapshot.or(inline_snapshot.as_ref().filter(|_| has_inline_retirement)),
         )?;
         if !args.script_only {
             after = storage_table_stats(&sql, &args.database, "ConfigSave")?;
