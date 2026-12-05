@@ -435,7 +435,7 @@ pub fn infobase_help(program: &str) -> String {
         существовать) и назвать его в отчете. Без этого параметра или
         --i-have-a-backup такая реструктуризация не выполняется: отказ, код
         возврата 1. Изменения, которые применение не выполняет само,
-        по-прежнему отправляются на штатный config apply
+        отклоняются явно; штатный ibcmd вместо них не запускается
 
     --i-have-a-backup
         (apply) Подтвердить, что резервная копия базы у вас есть; это
@@ -525,6 +525,7 @@ mod tests {
         let help = infobase_help("ibcmd");
         assert!(help.contains("Сохранить завершённый активный локальный образ расширения"));
         assert!(!help.contains("параметр save --extension"));
+        assert!(!help.contains("по-прежнему отправляются на штатный config apply"));
         for command in [
             "ibcmd infobase dump",
             "ibcmd infobase config import all-extensions",
