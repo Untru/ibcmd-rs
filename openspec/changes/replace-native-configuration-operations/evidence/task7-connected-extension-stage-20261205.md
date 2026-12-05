@@ -93,10 +93,41 @@ temporary directory was verified absent; final inspection also removed
 the known empty check directory. One shared compilation target
 (3,563,441,811 bytes) and both superseded, hash-verified binaries
 (145,155,584 and 143,974,912 bytes) were removed and absence verified
-immediately after the final seal was available. Only the latest tested
-145,199,616-byte binary, compact logs and exact manifests are retained.
+immediately after the corresponding seal was available. Compact logs and
+exact manifests are retained.
 Target retirement receipt SHA-256
 `2dee6a2d850900f0d83d74a119825c6c162427aae9009cc4f1cf686752ba5ae8`.
+
+## Synchronization with master and final regression
+
+The fetched master `76e22a30a5df6aa545ffe45afe5b526677a1a8da` contains
+the concurrent owned-type and childless-adoption changes (#849/#850).
+The single textual CAS conflict is resolved in merge commit
+`18dd5ad7eb9de348a96d085b95b6d190eae15876`. The upstream legacy SQL
+dependency inspection is carried into the extracted CAS crate as an explicit
+read-only mode, with shared checked Source parsing/inflation and with the
+general/File/staging/activation guards unchanged. The initially selected
+negative-control format 80314 was already an evidenced normal format;
+the test-only correction uses unknown 80315. Final merged source
+`8047dbb7e988c0290d505ecf33705d3bb8b17941`: 38 CAS/stage library tests,
+14 dump CAS tests, 36 root restructure/staging tests and the real two-peer
+File 27 CLI regression all passed, as did strict Clippy of the affected
+CAS/export crates and the physical policy guard.
+
+The exact merged test executable, dirty=false, SHA-256
+`9c8d533de2e1c93b1aa1dc0fe415b4898964521021f6a97afe1305bb1e13e464`,
+145,534,976 bytes, passed the *same* independently frozen File 85 live
+control. Both no-ops exact, two root version edits staged successfully,
+active registry unchanged, original backup exact, prepared repeat refused
+without mutation, original fixture unchanged. Receipt SHA-256
+`f947f5a138987def60146965999c17b5f826acf3bf41f88c1854aa681a5be099`.
+Its 7,080,478-byte disposable case was removed. The merge verification
+target (3,232,902,627 bytes) and prior 145,199,616-byte sealed binary were
+removed, verified absent. Merge cleanup receipt SHA-256
+`947787bd2000d30cbc27aaf2990fe46ecb00c6528c07212fd5bc0dc18739d61c`.
+Only the merged sealed binary remains; neither build target nor any
+disposable fixture/output directory remains. No merge to master or full
+release acceptance is claimed.
 
 ## Remaining acceptance
 
