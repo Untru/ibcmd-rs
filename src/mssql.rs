@@ -378,6 +378,9 @@ pub struct MssqlActivateStagedMainReport {
     /// Internally created lifetime only; absent on generic endpoint commands.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub managed_worker: Option<serde_json::Value>,
+    /// Resolution chosen while the original managed ONLINE owner was retained.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guarded_online_undo: Option<&'static str>,
     /// What the live gate found before the promotion (#409 F-9, F-10): the log backup chain, the tail directory, the sessions whose
     /// work the switch interrupts. Only for the `live` mode on the built-in SQL client.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -977,22 +980,15 @@ pub fn activate_staged_main(
     if crate::mssql_managed_worker::cli::selects_fresh(&args.managed_worker)? {
         return crate::mssql_managed_worker::cli::activate(args);
     }
+    if args.managed_observe_thin_client {
+        bail!("thin-client observation requires a fresh managed worker");
+    }
     if args.live_compact_recovery && !args.live_checkpoint {
         bail!("--live-compact-recovery requires --live-checkpoint");
     }
-    if args.live_checkpoint && !matches!(args.mode, MssqlMainActivationModeArg::Live) {
-        bail!("--live-checkpoint requires --mode live");
-    }
-
     // The declared policy is checked before any external process starts, so an
     // unsupported build never reaches rac, sqlcmd, or the source tree.
-    args.platform_profile.require_main_write_supported()?;
-    if args.live_checkpoint
-        && args.platform_profile
-            != crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2214
-    {
-        bail!("live continuation checkpoint is measured on platform-8.3.27.2214 only");
-    }
+    require_staged_main_capability(args, None)?;
 
     if args.interrupt_sessions && !matches!(args.mode, MssqlMainActivationModeArg::Live) {
         bail!("--interrupt-sessions is only valid for live activation");
@@ -1023,6 +1019,54 @@ pub fn activate_staged_main(
     activate_staged_main_verified(args, profile_verification)
 }
 
+fn require_staged_main_capability(
+    args: &MssqlActivateStagedMainArgs,
+    managed: Option<&crate::mssql_managed_worker::NativeManagedWorker>,
+) -> Result<()> {
+    if args.retain_for_undo {
+        if args.managed_observe_thin_client {
+            bail!("guarded ONLINE undo cannot observe a WORKER handoff");
+        }
+        if managed.is_none()
+            || args.mode != MssqlMainActivationModeArg::Online
+            || args.platform_profile
+                != crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342
+            || args.dry_run
+            || args.live_checkpoint
+            || args.live_compact_recovery
+            || args.sqlcmd.is_some()
+            || args.bcp_executable.is_some()
+            || args.interrupt_sessions
+            || args.tail_log_output.is_some()
+        {
+            bail!("guarded ONLINE undo requires the fresh managed 2342 owner and built-in SQL");
+        }
+        return Ok(());
+    }
+    if managed.is_some() {
+        if args.mode != MssqlMainActivationModeArg::Worker
+            || args.live_checkpoint
+            || args.live_compact_recovery
+            || args.sqlcmd.is_some()
+            || args.bcp_executable.is_some()
+            || args.interrupt_sessions
+        {
+            bail!("managed staged main activation requires worker mode and built-in SQL");
+        }
+        return args
+            .platform_profile
+            .require_managed_staged_main_worker_supported();
+    }
+    if args.live_checkpoint {
+        if !matches!(args.mode, MssqlMainActivationModeArg::Live) {
+            bail!("--live-checkpoint requires --mode live");
+        }
+        args.platform_profile.require_live_checkpoint_supported()
+    } else {
+        args.platform_profile.require_main_write_supported()
+    }
+}
+
 /// [`activate_staged_main`] for a caller that has verified the platform
 /// profile of this same target already (`apply_source_change`), so the two
 /// rac calls and the SQL probe run once per command (#409 F-6).
@@ -1039,7 +1083,9 @@ pub(crate) fn activate_staged_main_managed(
     args: &MssqlActivateStagedMainArgs,
     session: &mut crate::mssql_managed_worker::NativeManagedWorker,
 ) -> Result<MssqlActivateStagedMainReport> {
+    require_staged_main_capability(args, Some(session))?;
     session.require_activation_target(&args.managed_target())?;
+    session.observe_thin_client_before_plan()?;
     let profile = session.verify_target_profile(
         args.platform_profile,
         crate::mssql_platform_profile::MssqlNativeProfileVerificationOptions {
@@ -1078,7 +1124,23 @@ fn activate_staged_main_verified_inner(
     mut managed: Option<&mut crate::mssql_managed_worker::NativeManagedWorker>,
     source_preimages: Option<&crate::mssql_config_apply::dynamic::SourceOwnerPreimages>,
 ) -> Result<MssqlActivateStagedMainReport> {
-    args.platform_profile.require_main_write_supported()?;
+    require_staged_main_capability(args, managed.as_deref())?;
+    let managed_2342 = managed.is_some()
+        && args.platform_profile
+            == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342;
+    if let Some(session) = managed.as_deref_mut().filter(|_| managed_2342) {
+        if !profile_verification.physical_database_binding_verified
+            || profile_verification.verified_platform_profile != args.platform_profile.id()
+            || profile_verification.claimed_platform_profile != args.platform_profile.id()
+            || Some(profile_verification.verified_cluster_id) != args.cluster_id
+            || Some(profile_verification.verified_infobase_id) != args.infobase_id
+        {
+            bail!(
+                "managed staged main activation requires verified physical SQL layout and exact owned target"
+            );
+        }
+        session.require_activation_target(&args.managed_target())?;
+    }
     if args.interrupt_sessions && !matches!(args.mode, MssqlMainActivationModeArg::Live) {
         bail!("--interrupt-sessions is only valid for live activation");
     }
@@ -1100,9 +1162,16 @@ fn activate_staged_main_verified_inner(
         &args.sql_pwd_env,
         args.sqlcmd_trust_cert,
     )?;
-    if args.live_checkpoint {
-        crate::mssql_live_continue::preflight_backend(&sql, &args.database)?;
-    }
+    let live_sql_version = args
+        .live_checkpoint
+        .then(|| {
+            crate::mssql_live_continue::preflight_backend(
+                &sql,
+                &args.database,
+                args.platform_profile,
+            )
+        })
+        .transpose()?;
     let inputs = read_activation_inputs(
         &crate::mssql_dump::StoredActivationRows,
         &sql,
@@ -1144,6 +1213,11 @@ fn activate_staged_main_verified_inner(
     )
     .map_err(anyhow::Error::new)?
     .with_profile_verification(&profile_verification);
+    if args.managed_observe_thin_client && plan.is_no_op() {
+        bail!(
+            "managed thin-client observation requires an ordinary publication and worker handoff"
+        );
+    }
     if mode == MainActivationMode::Live
         && !plan.is_no_op()
         && !profile_verification.physical_database_binding_verified
@@ -1184,6 +1258,15 @@ fn activate_staged_main_verified_inner(
         plan.with_precondition_sql(original.precondition_sql(&args.database)?)
     } else {
         plan
+    };
+    let (plan, online_undo) = if args.retain_for_undo {
+        let session = managed
+            .as_deref_mut()
+            .context("missing guarded ONLINE owner")?;
+        let (plan, undo) = session.prepare_online_undo(&sql, plan)?;
+        (plan, Some(undo))
+    } else {
+        (plan, None)
     };
     if matches!(args.mode, MssqlMainActivationModeArg::Live)
         && args
@@ -1235,6 +1318,10 @@ fn activate_staged_main_verified_inner(
         args.live_checkpoint,
         &mut rendered,
     );
+    if managed_2342 {
+        rendered.sql =
+            crate::mssql_live_continue::guard_pending_live(&args.database, &rendered.sql);
+    }
     let worker_options = if matches!(args.mode, MssqlMainActivationModeArg::Worker)
         && !plan.is_no_op()
         && managed.is_none()
@@ -1277,14 +1364,16 @@ fn activate_staged_main_verified_inner(
     )?;
 
     let live_artifact_path = recovery.with_extension("live.json");
-    let live_artifact = if args.live_checkpoint && !plan.is_no_op() {
+    let live_artifact = if let Some(sql_engine_version) =
+        live_sql_version.filter(|_| !plan.is_no_op())
+    {
         let SqlBackend::Client(client) = sql.backend() else {
             bail!("live phase splitting requires the built-in SQL client; --sqlcmd is refused");
         };
         let identity = crate::mssql_live_continue::identity(client, &args.database)?;
         let artifact = crate::mssql_live_continue::LiveArtifact {
             format: 1,
-            sql_engine_version: crate::mssql_live_continue::LIVE_SQL_VERSION.to_owned(),
+            sql_engine_version,
             verified_platform_profile: profile_verification.verified_platform_profile.clone(),
             storage_schema_sha256: profile_verification.storage_schema_sha256.clone(),
             operation: uuid::Uuid::from_slice(
@@ -1310,12 +1399,13 @@ fn activate_staged_main_verified_inner(
             uuid::Uuid::parse_str(&artifact.identity.database_guid)?
         );
         rendered.sql = format!(
-            "USE [master]; IF CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))<>N'17.0.1135.8' THROW 57261,'live continuation is measured on SQL Server 17.0.1135.8 only',1; DECLARE @LivePhaseLock int; EXEC @LivePhaseLock=sys.sp_getapplock @Resource=N'{resource}',@LockMode='Exclusive',@LockOwner='Session',@LockTimeout=0; IF @LivePhaseLock<0 THROW 57260,'live switch is already running',1; BEGIN TRY\n{}\nUSE [master]; EXEC sys.sp_releaseapplock @Resource=N'{resource}',@LockOwner='Session'; END TRY BEGIN CATCH USE [master]; EXEC sys.sp_releaseapplock @Resource=N'{resource}',@LockOwner='Session'; THROW; END CATCH;",
-            rendered.sql
+            "USE [master]; IF CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))<>N'{}' THROW 57261,'live continuation SQL Server version changed',1; DECLARE @LivePhaseLock int; EXEC @LivePhaseLock=sys.sp_getapplock @Resource=N'{resource}',@LockMode='Exclusive',@LockOwner='Session',@LockTimeout=0; IF @LivePhaseLock<0 THROW 57260,'live switch is already running',1; BEGIN TRY\n{}\nUSE [master]; EXEC sys.sp_releaseapplock @Resource=N'{resource}',@LockOwner='Session'; END TRY BEGIN CATCH USE [master]; EXEC sys.sp_releaseapplock @Resource=N'{resource}',@LockOwner='Session'; THROW; END CATCH;",
+            artifact.sql_engine_version, rendered.sql
         );
         let pending = crate::mssql_live_continue::pending_operation_query(&args.database);
+        let fork_guard = crate::mssql_live_continue::checkpoint_fork_guard(&args.database);
         let guarded = format!(
-            "IF NOT EXISTS(SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57262,'live phase 1 database identity changed',1; IF EXISTS({pending}) THROW 57269,'an earlier live cycle 1 is unfinished; continue it before another activation',1;",
+            "IF NOT EXISTS(SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57262,'live phase 1 database identity changed',1; IF EXISTS({pending}) THROW 57269,'an earlier live cycle 1 is unfinished; continue it before another activation',1; {fork_guard}",
             args.database.replace('\'', "''"),
             artifact.identity.database_guid,
             artifact.identity.family_guid,
@@ -1334,12 +1424,23 @@ fn activate_staged_main_verified_inner(
     let mut live_continuation = None;
     let mut worker_switch = None;
     let mut managed_worker = None;
+    let mut guarded_online_undo = None;
     if !args.dry_run {
         let worker_plan = worker_options
             .as_ref()
             .map(crate::mssql_worker_switch::prepare_dedicated_worker)
             .transpose()?;
-        if let Some(session) = managed.as_deref_mut().filter(|_| !plan.is_no_op()) {
+        if let Some(undo) = online_undo {
+            let session = managed
+                .as_deref_mut()
+                .context("missing guarded ONLINE owner")?;
+            guarded_online_undo = Some(session.publish_and_resolve_online(
+                &sql,
+                undo,
+                || run_sql_file(&sql, &script),
+                crate::mssql_managed_worker::cli::choose_online_undo,
+            )?);
+        } else if let Some(session) = managed.as_deref_mut().filter(|_| !plan.is_no_op()) {
             // SQL stage was already physically captured by the activation plan.
             // This dispatch journals publication uncertainty and preserves a
             // confirmed COMMIT even when worker handoff cannot be proved.
@@ -1414,6 +1515,7 @@ fn activate_staged_main_verified_inner(
         live_continuation,
         worker_switch,
         managed_worker,
+        guarded_online_undo,
         config_apply: None,
         live_gate,
     })
@@ -1498,6 +1600,7 @@ fn activate_by_config_apply(
         live_continuation: None,
         worker_switch: None,
         managed_worker: None,
+        guarded_online_undo: None,
         config_apply: Some(applied),
         live_gate: None,
     })
@@ -3318,13 +3421,14 @@ pub fn stage_common_module(args: &MssqlStageCommonModuleArgs) -> Result<StageCom
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql(
-        args.sqlcmd.as_deref(),
+    let sql = stage_sql_with_certificate_policy(
+        args.backend.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
+        args.backend.trust_server_certificate,
     )?;
     let report = stage_common_module_specs(
         &sql,
@@ -3365,13 +3469,14 @@ pub fn stage_common_modules(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql(
-        args.sqlcmd.as_deref(),
+    let sql = stage_sql_with_certificate_policy(
+        args.backend.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
+        args.backend.trust_server_certificate,
     )?;
     let specs = parse_common_module_specs(&args.modules)?;
     stage_common_module_specs(
@@ -3397,13 +3502,14 @@ pub fn stage_common_module_metadata(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql(
-        args.sqlcmd.as_deref(),
+    let sql = stage_sql_with_certificate_policy(
+        args.backend.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
+        args.backend.trust_server_certificate,
     )?;
 
     let module_id = normalize_uuid_arg(&args.module_id)?;
@@ -3483,13 +3589,14 @@ pub fn stage_common_module_object(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql(
-        args.sqlcmd.as_deref(),
+    let sql = stage_sql_with_certificate_policy(
+        args.backend.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
+        args.backend.trust_server_certificate,
     )?;
     let prepared = prepare_common_module_object_stage(
         &sql,
@@ -3559,13 +3666,14 @@ pub fn stage_common_module_objects(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql(
-        args.sqlcmd.as_deref(),
+    let sql = stage_sql_with_certificate_policy(
+        args.backend.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
+        args.backend.trust_server_certificate,
     )?;
 
     let prepared = parallel::install(|| {
@@ -3603,13 +3711,14 @@ pub fn stage_metadata_objects(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     );
-    let sql = stage_sql(
-        args.sqlcmd.as_deref(),
+    let sql = stage_sql_with_certificate_policy(
+        args.backend.sqlcmd.as_deref(),
         None,
         &args.server,
         args.sql_user.as_deref(),
         sql_password.as_deref(),
         &args.sql_pwd_env,
+        args.backend.trust_server_certificate,
     )?;
 
     install_always_used_constants_source(&sql, &args.database, args.source_root.as_deref());
@@ -3696,7 +3805,7 @@ pub fn stage_source_metadata_objects(
         database: args.database.clone(),
         xmls,
         source_root: Some(args.source_root.clone()),
-        sqlcmd: args.sqlcmd.clone(),
+        backend: args.backend.clone(),
         replace_config_save: args.replace_config_save,
         allow_non_lab: args.allow_non_lab,
         script_output: args.script_output.clone(),
@@ -3722,7 +3831,7 @@ pub fn stage_source_common_module_objects(
         sql_pwd_env: args.sql_pwd_env.clone(),
         database: args.database.clone(),
         xmls,
-        sqlcmd: args.sqlcmd.clone(),
+        backend: args.backend.clone(),
         replace_config_save: args.replace_config_save,
         allow_non_lab: args.allow_non_lab,
         script_output: args.script_output.clone(),
@@ -4473,7 +4582,7 @@ pub fn stage_exchange_plan_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4486,7 +4595,7 @@ fn integrated_single_xml_metadata_stage_args(
     database: &str,
     xml: &Path,
     source_root: Option<PathBuf>,
-    sqlcmd: Option<&Path>,
+    backend: &crate::cli::StageSqlOptions,
     replace_config_save: bool,
     allow_non_lab: bool,
     script_output: Option<PathBuf>,
@@ -4499,7 +4608,7 @@ fn integrated_single_xml_metadata_stage_args(
         database: database.to_string(),
         xmls: vec![xml.to_path_buf()],
         source_root,
-        sqlcmd: sqlcmd.map(Path::to_path_buf),
+        backend: backend.clone(),
         replace_config_save,
         allow_non_lab,
         script_output,
@@ -4589,7 +4698,7 @@ pub fn stage_business_process_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4605,7 +4714,7 @@ pub fn stage_document_journal_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4621,7 +4730,7 @@ pub fn stage_report_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4637,7 +4746,7 @@ pub fn stage_data_processor_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4653,7 +4762,7 @@ pub fn stage_catalog_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4669,7 +4778,7 @@ pub fn stage_information_register_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4685,7 +4794,7 @@ pub fn stage_scheduled_job_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4701,7 +4810,7 @@ pub fn stage_xdtopackage_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4715,7 +4824,7 @@ pub fn stage_role_object(args: &MssqlStageRoleObjectArgs) -> Result<StageMetadat
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4731,7 +4840,7 @@ pub fn stage_constant_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4747,7 +4856,7 @@ pub fn stage_defined_type_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4763,7 +4872,7 @@ pub fn stage_session_parameter_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4779,7 +4888,7 @@ pub fn stage_settings_storage_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4795,7 +4904,7 @@ pub fn stage_functional_option_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4811,7 +4920,7 @@ pub fn stage_functional_options_parameter_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4827,7 +4936,7 @@ pub fn stage_event_subscription_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4843,7 +4952,7 @@ pub fn stage_http_service_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4859,7 +4968,7 @@ pub fn stage_web_service_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4875,7 +4984,7 @@ pub fn stage_common_attribute_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4891,7 +5000,7 @@ pub fn stage_language_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4907,7 +5016,7 @@ pub fn stage_style_item_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4923,7 +5032,7 @@ macro_rules! passthrough_metadata_stage {
                 &args.database,
                 &args.xml,
                 args.source_root.clone(),
-                args.sqlcmd.as_deref(),
+                &args.backend,
                 args.replace_config_save,
                 args.allow_non_lab,
                 args.script_output.clone(),
@@ -4952,7 +5061,7 @@ pub fn stage_task_object(args: &MssqlStageTaskObjectArgs) -> Result<StageMetadat
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4968,7 +5077,7 @@ pub fn stage_subsystem_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4984,7 +5093,7 @@ pub fn stage_command_group_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -4998,7 +5107,7 @@ pub fn stage_enum_object(args: &MssqlStageEnumObjectArgs) -> Result<StageMetadat
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5014,7 +5123,7 @@ pub fn stage_document_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5030,7 +5139,7 @@ pub fn stage_filter_criteria_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5046,7 +5155,7 @@ pub fn stage_accounting_register_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5062,7 +5171,7 @@ pub fn stage_accumulation_register_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5078,7 +5187,7 @@ pub fn stage_calculation_register_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5094,7 +5203,7 @@ pub fn stage_chart_of_characteristic_types_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5110,7 +5219,7 @@ pub fn stage_chart_of_accounts_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5126,7 +5235,7 @@ pub fn stage_chart_of_calculation_types_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5142,7 +5251,7 @@ pub fn stage_chart_of_calculation_registers_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5158,7 +5267,7 @@ pub fn stage_common_command_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5174,7 +5283,7 @@ pub fn stage_common_form_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5190,7 +5299,7 @@ pub fn stage_common_picture_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -5206,7 +5315,7 @@ pub fn stage_common_template_object(
         &args.database,
         &args.xml,
         args.source_root.clone(),
-        args.sqlcmd.as_deref(),
+        &args.backend,
         args.replace_config_save,
         args.allow_non_lab,
         args.script_output.clone(),
@@ -8770,18 +8879,6 @@ pub(crate) fn source_stage_sql(args: &MssqlStageSourceObjectsArgs) -> Result<Sql
     )
 }
 
-/// Diagnostic staging commands retain the explicit 0.2 `sqlcmd -C` policy.
-fn stage_sql(
-    sqlcmd: Option<&Path>,
-    bcp: Option<&Path>,
-    server: &str,
-    user: Option<&str>,
-    password: Option<&str>,
-    password_env: &str,
-) -> Result<SqlExec> {
-    stage_sql_with_certificate_policy(sqlcmd, bcp, server, user, password, password_env, true)
-}
-
 fn stage_sql_with_certificate_policy(
     sqlcmd: Option<&Path>,
     bcp: Option<&Path>,
@@ -9584,19 +9681,21 @@ fn build_stage_source_objects_sql(
     }
 
     for (index, object) in metadata_objects.iter().enumerate() {
-        let metadata_blob_hex = sql_hex(&object.metadata_blob);
-        let error_number = 55001 + index;
-        sql.push_str(&format!(
-            "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
+        if !object.metadata_blob.is_empty() {
+            let metadata_blob_hex = sql_hex(&object.metadata_blob);
+            let error_number = 55001 + index;
+            sql.push_str(&format!(
+                "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
              SELECT N'{object_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {metadata_blob_len}, 0x{metadata_blob_hex}, PartNo\n\
              FROM Config\n\
              WHERE FileName = N'{object_id}' AND PartNo = 0;\n\
              IF @@ROWCOUNT <> 1 THROW {error_number}, 'Expected to insert metadata object row into ConfigSave', 1;\n",
-            object_id = quote_string(&object.object_id),
-            metadata_blob_len = object.metadata_blob.len(),
-            metadata_blob_hex = metadata_blob_hex,
-            error_number = error_number,
-        ));
+                object_id = quote_string(&object.object_id),
+                metadata_blob_len = object.metadata_blob.len(),
+                metadata_blob_hex = metadata_blob_hex,
+                error_number = error_number,
+            ));
+        }
         for (body_index, body) in object.body_rows.iter().enumerate() {
             let body_error_number = 55501 + index * 10 + body_index;
             push_insert_metadata_body_row_sql(&mut sql, body, body_error_number, index, body_index);
@@ -9604,22 +9703,24 @@ fn build_stage_source_objects_sql(
     }
 
     for (index, module) in common_modules.iter().enumerate() {
-        let metadata_blob_hex = sql_hex(&module.metadata_blob);
-        let module_blob_hex = sql_hex(&module.module_blob);
         let metadata_error = 56001 + index * 2;
-        let body_error = metadata_error + 1;
-        sql.push_str(&format!(
-            "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
+        if module.stages_metadata_row() {
+            let metadata_blob_hex = sql_hex(&module.metadata_blob);
+            sql.push_str(&format!(
+                "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
              SELECT N'{module_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {metadata_blob_len}, 0x{metadata_blob_hex}, PartNo\n\
              FROM Config\n\
              WHERE FileName = N'{module_id}' AND PartNo = 0;\n\
              IF @@ROWCOUNT <> 1 THROW {metadata_error}, 'Expected to insert common module metadata row into ConfigSave', 1;\n",
-            module_id = quote_string(&module.module_id),
-            metadata_blob_len = module.metadata_blob.len(),
-            metadata_blob_hex = metadata_blob_hex,
-            metadata_error = metadata_error,
-        ));
+                module_id = quote_string(&module.module_id),
+                metadata_blob_len = module.metadata_blob.len(),
+                metadata_blob_hex = metadata_blob_hex,
+                metadata_error = metadata_error,
+            ));
+        }
         if module.has_module_body {
+            let module_blob_hex = sql_hex(&module.module_blob);
+            let body_error = metadata_error + 1;
             sql.push_str(&format!(
                 "INSERT INTO ConfigSave (FileName, Creation, Modified, Attributes, DataSize, BinaryData, PartNo)\n\
                  SELECT N'{module_body_id}', DATEADD(year, 2000, SYSUTCDATETIME()), DATEADD(year, 2000, SYSUTCDATETIME()), Attributes, {module_blob_len}, 0x{module_blob_hex}, PartNo\n\
@@ -10162,7 +10263,8 @@ fn build_source_stage_batches_within(
         current_bytes += item_bytes;
         match item {
             SourceStageItem::Metadata(object) => {
-                current.row_count += 1 + object.body_rows.len();
+                current.row_count +=
+                    usize::from(!object.metadata_blob.is_empty()) + object.body_rows.len();
                 current.metadata_objects.push(object);
             }
             SourceStageItem::CommonModule(module) => {
@@ -10780,6 +10882,8 @@ mod tests {
     fn runtime_profile_verification_fails_before_main_stage_read() {
         let args = MssqlActivateStagedMainArgs {
             managed_worker: Default::default(),
+            managed_observe_thin_client: false,
+            retain_for_undo: false,
             live_checkpoint: false,
             live_compact_recovery: false,
             platform_profile: MssqlNativePlatformProfile::Platform8_5_1_1150,
@@ -11371,6 +11475,22 @@ mod tests {
             ["u1.0"]
         );
 
+        let batches = build_source_stage_batches(vec![staged], vec![], 500);
+        let batch = &batches[0];
+        let report = &source_stage_batch_reports(&batches)[0];
+        assert_eq!(report.expected_total_rows, 4);
+        let script = super::build_stage_source_objects_sql(
+            "test",
+            &batch.metadata_objects,
+            &[],
+            b"versions",
+            true,
+            true,
+            report.expected_total_rows,
+        );
+        assert!(!script.contains("SELECT N'u1'"));
+        assert!(script.contains("u1.0"));
+
         // Nothing differs: nothing is left.
         let mut delta = delta_stage::Delta::for_test(&[], &[], &[]);
         let mut unchanged = object();
@@ -11408,6 +11528,17 @@ mod tests {
         assert!(delta.trim_module(root, &mut edited, &HashSet::new(), &none));
         assert_eq!(edited.row_ids(), ["m1.0"]);
         assert_eq!(edited.row_count(), 1);
+        let script = super::build_stage_source_objects_sql(
+            "test",
+            &[],
+            &[edited],
+            b"versions",
+            true,
+            true,
+            4,
+        );
+        assert!(!script.contains("SELECT N'm1'"));
+        assert!(script.contains("SELECT N'm1.0'"));
 
         let mut delta = delta_stage::Delta::for_test(&["commonmodules/m.xml"], &[], &[]);
         let mut renamed = module();
@@ -18100,12 +18231,6 @@ mod tests {
                 }
             }
         }
-        // Other staging commands retain their explicit legacy trust policy.
-        assert!(
-            super::stage_sql(None, None, "must-not-connect", None, None, "MUST_NOT_READ")
-                .unwrap()
-                .trust_server_certificate()
-        );
     }
 
     #[test]

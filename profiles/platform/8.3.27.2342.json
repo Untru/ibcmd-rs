@@ -3,12 +3,23 @@
   "id": "platform-8.3.27.2342",
   "status": "experimental",
   "platform_build": "8.3.27.2342",
+  "storage_profile": "storage:mssql-config-configsave",
+  "capabilities": {
+    "mssql.live.checkpoint": "supported",
+    "mssql.main.worker.staged-activation": "supported"
+  },
+  "fingerprints": {
+    "mssql.ibversion": "7|80313",
+    "mssql.config-schema.sha256": "49ab07a8ddb8c87ae1bdc47b1b5342dc2341dbf99cc777ede57ad8ec539bc0a3"
+  },
   "constants": {
     "platform.xml_format": "2.20",
     "platform.form_layout": "8.3"
   },
   "evidence": [
     "tests/fixtures/coverage/8.3.27.2342/commonforms/baseline.json",
-    "openspec/changes/evidence-bound-platform-profiles/evidence/postgres-dropin-20261124.md"
+    "openspec/changes/evidence-bound-platform-profiles/evidence/postgres-dropin-20261124.md",
+    "docs/apply/evidence/issue409-live-current.md",
+    "docs/apply/evidence/issue409-live-sql16.md"
   ]
 }

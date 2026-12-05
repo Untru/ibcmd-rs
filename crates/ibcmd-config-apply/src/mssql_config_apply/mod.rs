@@ -193,7 +193,8 @@ pub struct ConfigApplyOptions {
 fn xml_version_of(profile: MssqlNativePlatformProfile) -> Option<&'static str> {
     match profile {
         MssqlNativePlatformProfile::Platform8_3_27_1989
-        | MssqlNativePlatformProfile::Platform8_3_27_2214 => Some("2.20"),
+        | MssqlNativePlatformProfile::Platform8_3_27_2214
+        | MssqlNativePlatformProfile::Platform8_3_27_2342 => Some("2.20"),
         MssqlNativePlatformProfile::Platform8_5_1_1150 => Some("2.21"),
     }
 }

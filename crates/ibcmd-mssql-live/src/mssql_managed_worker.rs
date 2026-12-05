@@ -24,9 +24,13 @@ mod native;
 #[allow(dead_code)]
 pub(crate) mod undo;
 #[doc(hidden)]
-pub use native::{Creation, CreatorOptions, NativeRuntime, create};
+pub use native::retained_diagnostic;
+#[doc(hidden)]
+pub use native::{Creation, CreatorOptions, NativeRuntime, create, create_with_startup_budget};
 #[doc(hidden)]
 pub type NativeManagedWorker = ManagedWorker<native::NativeRuntime>;
+#[doc(hidden)]
+pub use undo::OnlineUndo;
 #[cfg(test)]
 mod tests;
 
@@ -64,7 +68,28 @@ pub(crate) trait OwnedRuntime {
     fn observe(&mut self) -> Result<Observation>;
     fn register(&mut self) -> Result<Uuid>;
     fn load(&mut self, infobase: Uuid) -> Result<()>;
-    fn turn_off(&mut self, worker_id: Uuid, identity: &ProcessIdentity) -> Result<()>;
+    fn turn_off(&mut self, postcommit: &Observation) -> Result<()>;
+    fn wait_for_replacement(
+        &mut self,
+        _original: &(Uuid, ProcessIdentity),
+        journal: &Journal,
+    ) -> Result<Observation> {
+        journal.require_original()?;
+        self.observe()
+    }
+    fn observe_thin_client_before_commit(
+        &mut self,
+        _worker: &(Uuid, ProcessIdentity),
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn observe_thin_client_after_handoff(
+        &mut self,
+        _worker: &(Uuid, ProcessIdentity),
+        _journal: &mut Journal,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn stop_owned(&mut self, _journal: &mut Journal) -> Result<()> {
         bail!("owned cold shutdown is unsupported by this runtime")
     }
@@ -100,6 +125,7 @@ pub struct Journal {
     path: PathBuf,
     length: u64,
     sequence: u64,
+    last_event: Option<&'static str>,
     nonce: Uuid,
     failed: bool,
 }
@@ -126,6 +152,7 @@ impl Journal {
             path: path.to_owned(),
             length: 0,
             sequence: 0,
+            last_event: None,
             nonce,
             failed: false,
         })
@@ -143,7 +170,13 @@ impl Journal {
         self.nonce
     }
 
-    fn append(&mut self, event: &str, value: impl Serialize) -> Result<()> {
+    /// Name of the last fully written record. Its payload stays private.
+    #[doc(hidden)]
+    pub fn last_event(&self) -> Option<&'static str> {
+        self.last_event
+    }
+
+    fn append(&mut self, event: &'static str, value: impl Serialize) -> Result<()> {
         if self.failed {
             bail!("managed journal already unproved");
         }
@@ -168,6 +201,7 @@ impl Journal {
                 .length
                 .checked_add(bytes.len() as u64 + 1)
                 .context("journal byte count overflow")?;
+            self.last_event = Some(event);
             Ok(())
         })();
         if result.is_err() {
@@ -276,12 +310,19 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
     }
 
     fn checked_observation(&mut self) -> Result<Observation> {
+        self.check_observation(|runtime, _| runtime.observe())
+    }
+
+    fn check_observation(
+        &mut self,
+        observe: impl FnOnce(&mut R, &Journal) -> Result<Observation>,
+    ) -> Result<Observation> {
         if self.tainted || self.journal.failed || self.stopped {
             bail!("managed lifetime already unproved; retained journal requires recovery");
         }
         let result = (|| -> Result<Observation> {
             self.journal.require_original()?;
-            let o = self.runtime.observe()?;
+            let o = observe(&mut self.runtime, &self.journal)?;
             if o.binding != self.binding
                 || !o.password_only_admins_exact
                 || !o.authenticated_inventory_exact
@@ -359,17 +400,29 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
         Ok(())
     }
 
+    // A worker can outlive a removed registration. Its presence alone cannot
+    // authorize a switch or establish which infobase a replacement serves.
+    fn checked_target_observation(&mut self) -> Result<Observation> {
+        let observation = self.checked_observation()?;
+        self.require_target_observation(&observation)?;
+        Ok(observation)
+    }
+
+    fn require_target_observation(&self, observation: &Observation) -> Result<()> {
+        let target = BTreeSet::from([self.binding.infobase]);
+        if !self.registered
+            || self.ever_loaded != target
+            || observation.registrations != target
+            || observation.loaded != target
+        {
+            bail!("sole managed target registration and retained load intent required");
+        }
+        Ok(())
+    }
+
     #[doc(hidden)]
     pub fn prepare(&mut self) -> Result<ProcessIdentity> {
-        let o = self.checked_observation()?;
-        if !self.registered
-            || self.ever_loaded != BTreeSet::from([self.binding.infobase])
-            || o.registrations != BTreeSet::from([self.binding.infobase])
-        {
-            bail!(
-                "sole managed target registration and retained load intent required before stage"
-            );
-        }
+        let o = self.checked_target_observation()?;
         let current = o
             .worker
             .context("sole owned working process required before stage")?;
@@ -455,31 +508,43 @@ impl<R: OwnedRuntime> ManagedWorker<R> {
             if self.prepare()? != original {
                 bail!("worker changed before commit");
             }
+            self.runtime
+                .observe_thin_client_before_commit(&(original_id, original.clone()))?;
             self.journal.append("commit_intent", &original)?;
             state = PublicationState::CommitUnproved;
             commit()?;
             state = PublicationState::Committed;
             self.journal.append("commit_confirmed", &original)?;
-            let o = self.checked_observation()?;
-            let (worker_id, current) = o.worker.context("working process missing after commit")?;
-            if current != original || worker_id != original_id {
+            let o = self.checked_target_observation()?;
+            let (worker_id, current) = o
+                .worker
+                .as_ref()
+                .context("working process missing after commit")?;
+            if current != &original || *worker_id != original_id {
                 bail!("worker changed after commit; handoff unproved");
             }
             self.journal
                 .append("handoff_intent", (&original, worker_id.to_string()))?;
-            self.runtime.turn_off(worker_id, &original)?;
+            self.runtime.turn_off(&o)?;
             self.journal
                 .append("handoff_command_confirmed", &original)?;
             // Successful RAC exit is not proof of a replacement process.
-            let replacement = self.checked_observation()?;
+            let original_worker = (*worker_id, original.clone());
+            let replacement = self.check_observation(|runtime, journal| {
+                runtime.wait_for_replacement(&original_worker, journal)
+            })?;
+            self.require_target_observation(&replacement)?;
             let (replacement_id, replacement_worker) =
                 replacement.worker.context("replacement process missing")?;
-            if replacement_worker == original || replacement_id == worker_id {
+            if replacement_worker == original || replacement_id == *worker_id {
                 bail!("handoff command returned but replacement not proved");
             }
             self.journal
                 .append("replacement_confirmed", &replacement_worker)?;
-            self.admitted_worker = Some((replacement_id, replacement_worker));
+            let replacement = (replacement_id, replacement_worker);
+            self.runtime
+                .observe_thin_client_after_handoff(&replacement, &mut self.journal)?;
+            self.admitted_worker = Some(replacement);
             Ok(())
         })();
         if let Err(error) = result {
@@ -571,6 +636,8 @@ impl<R: OwnedRuntime> ColdSession<'_, R> {
 pub struct ManagedTarget<'a> {
     /// The command's activation mode is `worker`.
     pub worker_mode: bool,
+    /// Dedicated initial ONLINE publication with an in-process undo decision.
+    pub guarded_online_undo: bool,
     /// The command names a `sqlcmd` executable.
     pub sqlcmd: bool,
     /// The command names a `bcp` executable.
@@ -589,6 +656,7 @@ impl NativeManagedWorker {
     #[doc(hidden)]
     pub fn require_source_target(&mut self, target: &ManagedTarget<'_>) -> Result<()> {
         if !target.worker_mode
+            || target.guarded_online_undo
             || target.sqlcmd
             || target.bcp_executable
             || target.extension
@@ -617,7 +685,7 @@ impl NativeManagedWorker {
     /// not name.
     #[doc(hidden)]
     pub fn require_activation_target(&mut self, target: &ManagedTarget<'_>) -> Result<()> {
-        if !target.worker_mode
+        if target.worker_mode == target.guarded_online_undo
             || target.sqlcmd
             || target.bcp_executable
             || target.database != self.binding.database

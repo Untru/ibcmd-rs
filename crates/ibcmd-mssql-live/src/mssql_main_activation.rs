@@ -249,6 +249,39 @@ impl MainActivationPlan {
         &self.recovery
     }
 
+    pub(crate) fn initial_online_postimages(
+        &self,
+        stamp: &str,
+    ) -> Result<(Vec<MainStorageRow>, [MainStorageRow; 2]), MainActivationError> {
+        if self.mode != MainActivationMode::Online
+            || self.no_op
+            || !self.dynamic_history.is_empty()
+            || self.config_marker.is_some()
+            || self.params_marker.is_some()
+            || self.parity_sql.is_some()
+        {
+            return Err(MainActivationError::SafetyGate(
+                "guarded ONLINE undo requires an initial ordinary publication".to_owned(),
+            ));
+        }
+        let generation = self.new_generation.hyphenated().to_string();
+        let mut published = self.staged_rows.clone();
+        for row in &mut published {
+            row.file_name = published_file_name(self.mode, &row.file_name, &generation);
+        }
+        let (config, params) = next_dynamic_marker_payloads(self);
+        let marker = |bytes: Vec<u8>| MainStorageRow {
+            file_name: "DynamicallyUpdated".to_owned(),
+            part_no: 0,
+            creation: stamp.to_owned(),
+            modified: stamp.to_owned(),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            binary_data: bytes,
+        };
+        Ok((published, [marker(config), marker(params)]))
+    }
+
     /// The dynamic generations the database holds before this publication, oldest first.
     pub fn dynamic_history(&self) -> &[Uuid] {
         &self.dynamic_history
