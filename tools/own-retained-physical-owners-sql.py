@@ -1594,6 +1594,36 @@ class Case(OWNER.Case):
               else self.run/'tmp/ibcmd-rs/config-apply-recovery')
         return root,set(root.iterdir()) if root.is_dir() else set()
 
+    def checked_pg_artifact_paths(self):
+        root=self.run/'candidate-data/config-apply-recovery'
+        try:
+            self.require_case_identity()
+            # Prove the ancestors even when the expected direct directory
+            # is absent; an intermediate reparse must not fake emptiness.
+            self.cleanup_root(root)
+            if absent(root):
+                return root,set()
+            require(OWN.path_identity(root)[0]==root and root.is_dir(),
+                    'unresolved PostgreSQL recovery directory identity')
+            return root,set(root.iterdir())
+        except Exception as error:
+            self.block_pg_artifact(root,error)
+            raise
+
+    def block_pg_artifact_census(self,root,unexpected,reason):
+        error=RuntimeError(reason)
+        # Record the containing root first: even a failure persisting an
+        # individual path must stop the outer cleanup reaching this scope.
+        self.block_pg_artifact(root,error)
+        for artifact in sorted(unexpected-{root}):
+            self.block_pg_artifact(artifact,error)
+        raise error
+
+    def require_pg_artifact_census(self,root,expected,actual):
+        if actual!=expected:
+            self.block_pg_artifact_census(root,actual^expected,
+                'unexpected PostgreSQL recovery artifact census')
+
     def inspect_pg_artifact(self,artifact):
         require(self.backend=='postgres' and self.own_db.created,'unowned PostgreSQL recovery target')
         root=self.run/'candidate-data/config-apply-recovery'
@@ -1611,7 +1641,9 @@ class Case(OWNER.Case):
         return {'artifact':artifact,'parent_identity':parent,'identity':identity,'details':details,'namespace':namespace}
 
     def bind_pg_artifact(self,label,artifacts):
-        require(len(artifacts)==1,'missing sole retained generation recovery artifact')
+        if len(artifacts)!=1:
+            self.block_pg_artifact_census(self.run/'candidate-data/config-apply-recovery',artifacts,
+                'missing sole retained generation recovery artifact')
         artifact=next(iter(artifacts))
         try:
             bound=self.inspect_pg_artifact(artifact)
@@ -1656,7 +1688,28 @@ class Case(OWNER.Case):
 
     def clean_pg_artifact(self,label,bound):
         self.verify_pg_artifact(bound)
-        self.clean_owned(label,bound['artifact'],source=True)
+        artifact=bound['artifact']
+        details=bound['details']
+        entry={'path':str(artifact),'bytes':details['bytes'],'free_before':shutil.disk_usage(LAB).free,
+               'evidence_hashes':details['evidence_hashes'],'status':'planned'}
+        self.receipt.setdefault('cycle_cleanup',{})[label]=entry
+        self.record()
+        try:
+            self.call(label+'-idle',[SQL.PS,'-NoProfile','-NonInteractive','-Command',
+                      OWN.scratch_process_guard_script([bound['identity'][0]])],cleanup=True)
+            # Recheck the original parent, artifact and every content hash
+            # after the process guard. Never mint a fresh deletion identity.
+            self.verify_pg_artifact(bound)
+            OWN.remove_verified_scratch(artifact,bound['parent_identity'],bound['identity'])
+            require(absent(artifact),'bound PostgreSQL artifact absence not verified')
+            entry['status']='removed; verified absence'
+        except Exception as error:
+            entry.update(status='blocked',error=str(error))
+            self.block_pg_artifact(artifact,error,details['bytes'])
+            raise
+        finally:
+            entry['free_after']=shutil.disk_usage(LAB).free
+            self.record()
 
     def finalize_pg_generation(self,label,bound,after):
         require(self.backend=='postgres','PostgreSQL finalization on a different backend')
@@ -1687,11 +1740,17 @@ class Case(OWNER.Case):
         if adding and owner==REGISTER and attr==REGISTER_ADDITION:
             self.companion_drift(label+'-key-drift',staged,tables[REGISTER[0]])
         backup=self.own_db.directory/(label+'.bak') if self.backend=='mssql' else None
-        root,prior=self.artifact_paths()
-        self.structural_apply(label+'-apply',staged,backup)
-        artifacts=set(root.iterdir())-prior if root.is_dir() else set()
         if self.backend=='postgres':
+            root,prior=self.checked_pg_artifact_paths()
+            self.require_pg_artifact_census(root,set(),prior)
+        else:
+            root,prior=self.artifact_paths()
+        self.structural_apply(label+'-apply',staged,backup)
+        if self.backend=='postgres':
+            _,artifacts=self.checked_pg_artifact_paths()
             current_pg=self.bind_pg_artifact(label+'-initial-artifact',artifacts)
+        else:
+            artifacts=set(root.iterdir())-prior if root.is_dir() else set()
         after=self.capture(label+'-applied')
         number=self.verify_transition(label+'-verified',before,staged,after,owner,attr,source,target,tables,pk_before,adding)
         ids_after=self.verify_export(label,target,ids,owner,attr,adding,after)
@@ -1714,24 +1773,34 @@ class Case(OWNER.Case):
                 artifacts.remove(current_pg['artifact'])
             # A resumed stage must itself publish correct data and schema.
             replay_backup=self.own_db.directory/(label+'-replay.bak') if backup else None
-            root,existing=self.artifact_paths()
+            if self.backend=='postgres':
+                root,existing=self.checked_pg_artifact_paths()
+                self.require_pg_artifact_census(root,set(),existing)
+            else:
+                root,existing=self.artifact_paths()
             self.structural_apply(label+'-replay',staged,replay_backup)
+            if self.backend=='postgres':
+                # Bind immediately; capture/verification/export may refuse.
+                _,replay_artifacts=self.checked_pg_artifact_paths()
+                current_pg=self.bind_pg_artifact(label+'-replay-artifact',replay_artifacts)
+                artifacts |= replay_artifacts
             replay=self.capture(label+'-replayed')
             actual_number=self.verify_transition(label+'-replay-verified',before,staged,replay,owner,attr,source,target,tables,pk_before,adding)
             require(actual_number==number,'recovery replay allocated a different field')
             require(self.verify_export(label+'-replay',target,ids,owner,attr,adding,replay)==ids_after,
                     'replay changed configuration identities')
             after=replay
-            replay_artifacts=set(root.iterdir())-existing if root.is_dir() else set()
-            if self.backend=='postgres':
-                current_pg=self.bind_pg_artifact(label+'-replay-artifact',replay_artifacts)
-            artifacts |= replay_artifacts
+            if self.backend=='mssql':
+                artifacts |= set(root.iterdir())-existing if root.is_dir() else set()
             if replay_backup:
                 self.clean_owned(label+'-replay-backup-cleanup',replay_backup)
         if backup:
             self.clean_owned(label+'-backup-cleanup',backup)
         if self.backend=='postgres':
-            require(artifacts=={current_pg['artifact']},'unexpected PostgreSQL artifact census before finalization')
+            expected={current_pg['artifact']}
+            self.require_pg_artifact_census(root,expected,artifacts)
+            _,observed=self.checked_pg_artifact_paths()
+            self.require_pg_artifact_census(root,expected,observed)
             self.finalize_pg_generation(label+'-finalize',current_pg,after)
         else:
             for index,artifact in enumerate(sorted(artifacts)):

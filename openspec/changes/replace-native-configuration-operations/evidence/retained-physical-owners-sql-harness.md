@@ -59,6 +59,14 @@ observed public snapshot is exactly unchanged and the unique retained
 namespace is absent, then deletes the unchanged local artifact. This is an
 explicit required lifecycle, not an assertion that unchecked successor chains
 are supported. MSSQL retains its separate verified backup/restore lifecycle.
+Both first and replay publications bind the sole artifact immediately on
+success, before snapshot or source verification. An absent/extra/changed
+artifact census records a blocked recovery root and any unexpected paths so
+the enclosing cleanup cannot delete ambiguous evidence. After the process
+guard, the artifact deletion rechecks its original parent/directory identity
+and every original content hash; it never replaces that identity with a new
+one. A failed check remains a blocked exact cleanup, including for the final
+containing-directory pass.
 
 On the sealed build `b958f5af57670f8aa6c01e89a2a8640b858504c5`, the first
 PostgreSQL 8.3.27.2214 ChartOfCharacteristicTypes full add/recover/replay
@@ -102,12 +110,14 @@ blocks mutation or deletion, rather than trusting the reusable name alone.
 
 Static checks (2026-12-05): Python AST parse, exact pinned source
 generation and reversible independent edits on 8.3.27.2214 and 8.5.1.1529,
-`python -B tools/test-own-retained-physical-owners-sql.py` (31 passed,
+`python -B tools/test-own-retained-physical-owners-sql.py` (34 passed,
 including negative mutations of XDTO, registry, ConfigDumpInfo, unrelated
 service payloads, field mapping, PostgreSQL column definition and
 permission-error absence, serialized schema/idle state, SQL database identity
 and lab path custody, bound PostgreSQL artifact/name/OID/namespace differences,
-and refusal paths that cannot reach artifact cleanup).
+and refusal paths that cannot reach artifact cleanup, including ambiguous
+artifact counts, changed post-guard identities/hashes and replay binding
+before a subsequent failed snapshot).
 Live PASS requires the sealed run's actual per-backend/profile receipts
 and cleanup verification, recorded separately below.
 

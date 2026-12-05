@@ -262,6 +262,94 @@ class Controls(unittest.TestCase):
         case.clean_owned.assert_not_called()
         self.assertEqual(case.receipt['cycle_cleanup']['pg-artifact-custody-only-current']['status'],'blocked')
 
+    def test_ambiguous_pg_artifact_census_blocks_containing_root_and_every_path(self):
+        case=object.__new__(RUNNER.Case)
+        case.backend='postgres'
+        case.run=Path('synthetic-case').absolute()
+        root=case.run/'candidate-data/config-apply-recovery'
+        one,two=root/'first',root/'second'
+        case.record=Mock()
+        case.inspect_pg_artifact=Mock()
+        for paths in (set(),{one,two}):
+            case.receipt={}
+            with self.assertRaises(RuntimeError):
+                case.bind_pg_artifact('ambiguous',paths)
+            blocked={Path(row['path']) for row in case.receipt['cycle_cleanup'].values() if row['status']=='blocked'}
+            self.assertEqual(blocked,paths|{root})
+        case.inspect_pg_artifact.assert_not_called()
+        case.receipt={}
+        with self.assertRaises(RuntimeError):
+            case.require_pg_artifact_census(root,{one},{one,two})
+        blocked={Path(row['path']) for row in case.receipt['cycle_cleanup'].values() if row['status']=='blocked'}
+        self.assertEqual(blocked,{two,root})
+
+    def test_pg_cleanup_rechecks_saved_exact_binding_after_process_guard(self):
+        case=object.__new__(RUNNER.Case)
+        case.backend='postgres'
+        root=Path('synthetic-case').absolute()/'candidate-data/config-apply-recovery'
+        target=root/'current'
+        bound={'artifact':target,'parent_identity':(root,7,8),'identity':(target,7,9),
+               'details':{'files':1,'bytes':14,'evidence_hashes':{'manifest.json':'expected'}}}
+        case.record=Mock()
+        case.call=Mock()
+        case.receipt={}
+        case.clean_owned=Mock()
+        for changed in ({**bound,'identity':(target,7,99)},
+                        {**bound,'parent_identity':(root,7,99)},
+                        {**bound,'details':{**bound['details'],'evidence_hashes':{'manifest.json':'changed'}}}):
+            case.receipt={}
+            case.inspect_pg_artifact=Mock(side_effect=[bound,changed])
+            with patch.object(RUNNER.shutil,'disk_usage',return_value=Mock(free=100)), \
+                 patch.object(RUNNER.OWN,'remove_verified_scratch') as remove:
+                with self.assertRaisesRegex(RuntimeError,'artifact changed'):
+                    case.clean_pg_artifact('cleanup',bound)
+                remove.assert_not_called()
+            case.clean_owned.assert_not_called()
+            self.assertEqual(case.receipt['cycle_cleanup']['pg-artifact-custody-current']['status'],'blocked')
+        case.receipt={}
+        case.inspect_pg_artifact=Mock(side_effect=[bound,bound])
+        with patch.object(RUNNER.shutil,'disk_usage',return_value=Mock(free=100)), \
+             patch.object(RUNNER.OWN,'remove_verified_scratch') as remove, \
+             patch.object(RUNNER,'absent',return_value=True):
+            case.clean_pg_artifact('cleanup',bound)
+            remove.assert_called_once_with(target,bound['parent_identity'],bound['identity'])
+        self.assertEqual(case.receipt['cycle_cleanup']['cleanup']['status'],'removed; verified absence')
+
+    def test_replay_artifact_is_bound_before_refused_snapshot(self):
+        case=object.__new__(RUNNER.Case)
+        case.backend='postgres'
+        case.args=Mock(recovery_scope='all')
+        case.run=Path('synthetic-case').absolute()
+        root=case.run/'candidate-data/config-apply-recovery'
+        original,replay=root/'original',root/'replay'
+        events=[]
+        case.checked_pg_artifact_paths=Mock(side_effect=[(root,set()),(root,{original}),(root,set()),(root,{replay})])
+        case.bind_pg_artifact=Mock(side_effect=lambda label,paths:events.append(('bind',label,paths)) or {'artifact':next(iter(paths))})
+        case.primary=Mock()
+        case.import_source=Mock()
+        case.stage_change=Mock()
+        case.clean_owned=Mock()
+        case.structural_apply=Mock(side_effect=lambda label,*args:events.append(('apply',label)))
+        case.verify_transition=Mock(return_value=17)
+        case.verify_export=Mock(return_value='exact-source')
+        case.apply=Mock()
+        case.exact=Mock()
+        case.verify_pg_artifact=Mock()
+        case.require_pg_namespace=Mock()
+        case.recover=Mock()
+        case.clean_pg_artifact=Mock()
+        def capture(label):
+            events.append(('capture',label))
+            if label=='test-replayed':
+                raise RuntimeError('snapshot refused')
+            return label
+        case.capture=Mock(side_effect=capture)
+        owner=RUNNER.OWNERS[0]
+        with patch.object(RUNNER.REF,'write_tree'):
+            with self.assertRaisesRegex(RuntimeError,'snapshot refused'):
+                case.transition('test',{}, {},'prior',owner,RUNNER.ATTRIBUTES[0],{owner[0]:'_chrc40'},'before',True)
+        self.assertEqual(events[-3:],[('apply','test-replay'),('bind','test-replay-artifact',{replay}),('capture','test-replayed')])
+
     def test_finalize_proves_current_public_snapshot_and_namespace_before_cleanup(self):
         case=object.__new__(RUNNER.Case)
         case.backend='postgres'
