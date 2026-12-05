@@ -132,6 +132,35 @@ fields, rows and indexes.
   or process/task inverse graph differs, or an unsupported physical member is present
 - **THEN** the planner refuses before publication and leaves the base unchanged
 
+### Requirement: Retained independent information registers publish own Attribute membership
+
+An independent nonperiodic InformationRegister with no history, totals,
+unrepresented member collections, master dimensions or separately indexed
+members SHALL use the shared typed rebuild for its own unindexed Attribute
+membership. Its complete root and generated-type graph, nil-type NamesTables
+owner binding, DBNames allocations, registry records and XDTO family SHALL
+be bound to the declared metadata. The register's dimension key and resource
+fields SHALL be retained without any descriptor or storage change.
+
+#### Scenario: An ordinary retained information register acquires or loses own Attributes
+
+- **GIVEN** the locked ordinary register table has the complete typed old dimension, resource and Attribute census, and exact physical key and indexes
+- **WHEN** the stage changes only the register's own unindexed Attribute membership and the exact deletion census agrees
+- **THEN** publication SHALL use the verified old and target table definitions, preserve every dimension, resource and surviving Attribute value and allocation, give newly added fields their typed empty values, and retire only the declared removed fields
+- **AND** the registry's complete owner/member census and the exact Record, RecordSet and RecordKey XDTO block SHALL agree with the staged descriptor; repeat and recovery SHALL preserve the verified preimage on each backend and supported profile
+
+#### Scenario: Exact 1529 register allocation starts from a complete live ledger
+
+- **GIVEN** a register-target membership edit on the explicit 1529 profile and a complete conflict-free ledger of active represented ordinary register and reference-owner allocations, with no historical retired Fld entries
+- **WHEN** the planner binds the new or removed unindexed string or direct-reference field
+- **THEN** it SHALL allocate within the proved global ledger and preserve retired names at the removal boundary
+- **AND** any already retired Fld entry SHALL refuse until the register-specific subsequent historical lifetime is established; an unrelated direct-owner edit SHALL retain its prior reference-ledger admission, and 27 append-only admission SHALL remain unchanged
+
+#### Scenario: An information register preimage exceeds the represented ordinary scope
+
+- **WHEN** periodicity, subordinate recording, data history, totals, a master or indexed member, a separate form/command/template collection, an unrepresented common-attribute scope, a changed dimension/resource or surviving-Attribute descriptor, an invalid ledger or source key differs from the supported transition
+- **THEN** publication SHALL refuse before mutating the database or replacing its previous recovery image
+
 ### Requirement: Retire retained own fields without prematurely recycling names
 
 The typed structural planner SHALL distinguish removal of a live field from

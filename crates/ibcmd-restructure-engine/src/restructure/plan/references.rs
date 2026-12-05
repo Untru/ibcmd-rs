@@ -863,7 +863,7 @@ impl<'a> References<'a> {
 
     /// Prove the complete retained primary-reference ledger, rather than
     /// inferring vacant global numbers from an absent DBNames entry alone.
-    pub(super) fn reference_ledger(&self) -> Result<ReferenceLedger> {
+    pub(super) fn reference_ledger(&self, register_scope: bool) -> Result<ReferenceLedger> {
         let (declarations, registers, post_constants_reservations, active_or_staged_identities) = {
             let mut context = self.context.borrow_mut();
             if context.is_none() {
@@ -876,7 +876,7 @@ impl<'a> References<'a> {
             let mut characteristic_charts = 0;
             let mut accounts = 0;
             for (kind, objects) in &active.root.children {
-                if kind == information::KIND {
+                if register_scope && kind == information::KIND {
                     for owner in objects {
                         registers.push(RetainedInformationRegister::parse(
                             &active.descriptor(wire_id(owner)?)?,

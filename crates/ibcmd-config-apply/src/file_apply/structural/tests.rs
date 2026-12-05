@@ -1118,6 +1118,7 @@ fn retained_document_retirement_requires_exact_deleted_census_on_both_profiles()
 #[test]
 fn retained_information_register_own_attributes_preserve_keys_and_values() {
     use crate::restructure::plan::NameAllocation;
+    use ibcmd_restructure::brace::{Brace, parse_row_strict};
     use ibcmd_restructure::schema::information_register_layout as layout;
     const TARGETS: &[ReferenceTarget] =
         &[("InformationRegister", "InformationRegisters", "CovTemplate")];
@@ -1201,6 +1202,53 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             )
         };
         let (pre_names, table, original, _, _, _) = inspect();
+        let register_id = &pre_names
+            .entries
+            .iter()
+            .find(|entry| entry.kind == layout::TABLE_KIND)
+            .unwrap()
+            .uuid;
+        let descriptor = source(&stable);
+        let tree = parse_row_strict(
+            &crate::restructure::names::inflate(&descriptor[register_id]).unwrap(),
+        )
+        .unwrap();
+        use crate::restructure::object::RetainedInformationRegister;
+        assert!(RetainedInformationRegister::parse(&tree).is_ok());
+        // Exercise the retained planner's exact scope independently of the
+        // initial-publication and generic S1 classifiers.
+        for slot in [
+            layout::PERIODICITY_SLOT,
+            layout::WRITE_MODE_SLOT,
+            layout::ENABLE_TOTALS_SLICE_FIRST_SLOT,
+            layout::ENABLE_TOTALS_SLICE_LAST_SLOT,
+            layout::DATA_HISTORY_SLOT,
+        ] {
+            let mut changed = tree.clone();
+            changed.as_list_mut().unwrap()[1].as_list_mut().unwrap()[slot] = Brace::num(1);
+            let error = RetainedInformationRegister::parse(&changed).unwrap_err();
+            assert!(
+                format!("{error:#}")
+                    .contains("independent nonperiodic storage without history or totals")
+            );
+        }
+        for class in [layout::FORM_CLASS, layout::COMMAND_CLASS] {
+            let mut changed = tree.clone();
+            let group = changed
+                .as_list_mut()
+                .unwrap()
+                .iter_mut()
+                .find_map(|node| {
+                    let items = node.as_list_mut()?;
+                    (items.first().and_then(Brace::as_atom) == Some(class)).then_some(items)
+                })
+                .unwrap();
+            assert_eq!(group.len(), 2);
+            group[1] = Brace::num(1);
+            group.push(Brace::List(vec![]));
+            let error = RetainedInformationRegister::parse(&changed).unwrap_err();
+            assert!(format!("{error:#}").contains("separate unrepresented member collection"));
+        }
         assert_eq!(original.fields.len(), 2);
         let rows = vec![
             vec![
@@ -1343,6 +1391,69 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             0
         );
         assert_eq!(inspect().3, final_rows);
+        if policy == NameAllocation::Platform85_1529 {
+            let new_id = uuid::Uuid::from_u128(0x8170_4004).to_string();
+            let new = member(&new_id, "AfterRetirement");
+            stage(&scratch, source(&format!("{stable}{new}")));
+            let before = fs::read(&image).unwrap();
+            let backup_before = fs::read(&backup).unwrap();
+            let error = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap_err();
+            assert!(
+                format!("{error:#}")
+                    .contains("register historical name lifetime requires independent measurement")
+            );
+            assert_eq!(fs::read(&image).unwrap(), before);
+            assert_eq!(fs::read(&backup).unwrap(), backup_before);
+        }
+    }
+}
+
+#[test]
+fn unrelated_catalog_own_field_keeps_existing_register_ledger_admission() {
+    use crate::restructure::plan::NameAllocation;
+    const TARGETS: &[ReferenceTarget] =
+        &[("InformationRegister", "InformationRegisters", "CovTemplate")];
+    let attribute = ATTRIBUTE
+        .replace(
+            "9ce70b7a-323a-4aee-b905-14c77f7acba5",
+            &uuid::Uuid::from_u128(0x8170_4005).to_string(),
+        )
+        .replace("StableText", "IndependentCatalogText");
+    for (profile, policy) in [
+        (BootstrapProfile::Platform83, NameAllocation::AppendOnly),
+        (
+            BootstrapProfile::Platform85,
+            NameAllocation::Platform85_1529,
+        ),
+    ] {
+        let scratch = fixture();
+        let source =
+            |extra: &str| rows_with_reference_targets(&scratch, profile, 12, extra, false, TARGETS);
+        stage(&scratch, source(""));
+        file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        let image = scratch.0.join("1Cv8.1CD");
+        let backup = ibcmd_filedb::backup_file(&scratch.0);
+        stage(&scratch, source(&attribute));
+        let before = fs::read(&image).unwrap();
+        let backup_before = fs::read(&backup).unwrap();
+        let applied = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy);
+        if policy == NameAllocation::Platform85_1529 {
+            // Before independent-register admission this non-reference
+            // table was unbound in the 1529 reference-owner ledger. Do not
+            // grant new cross-family allocation authority implicitly.
+            let error = applied.unwrap_err();
+            let error = format!("{error:#}");
+            assert!(
+                error.contains("unbound application allocation")
+                    || error.contains("historical DBNames identity still belongs to the active or staged metadata graph"),
+                "unexpected refusal: {error}"
+            );
+            assert_eq!(fs::read(&image).unwrap(), before);
+            assert_eq!(fs::read(&backup).unwrap(), backup_before);
+        } else {
+            assert_eq!(applied.unwrap().restructured_tables, 1);
+        }
     }
 }
 

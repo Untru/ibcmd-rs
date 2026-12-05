@@ -106,7 +106,13 @@ impl ReusableNames {
         }
         // Historical retirement needs the complete metadata graph even for
         // a plain Catalog whose changed field is a primitive string.
-        let reference_ledger = references.reference_ledger()?;
+        // A newly measured register-target edit does not extend the
+        // admission of an unrelated reference-owner stage. Those stages
+        // retain their existing complete reference-family ledger contract.
+        let register_scope = prepared
+            .iter()
+            .any(|item| item.old.kind() == ObjectKind::InformationRegister);
+        let reference_ledger = references.reference_ledger(register_scope)?;
         let mut occupied = BTreeSet::new();
         let mut previously_retired = BTreeSet::new();
         let mut identities = BTreeSet::new();

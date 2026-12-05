@@ -165,6 +165,13 @@ operation, fixture pin and candidate; this does not replace the tasks below.
   proves populated File engine controls, both File CLI lifecycles and four
   populated SQL lifecycles with exact source, repeat and recovery; broader
   owner changes and SQL refusal coverage remain open.
+  - [ ] Retained ordinary independent nonperiodic InformationRegister own
+    Attribute membership: preserve dimensions, resources, surviving values
+    and keys, and bind the complete registry/XDTO and allocation census.
+    Qualify populated File/PG/MSSQL add/remove, repeat and recovery on both
+    exact profiles. The 1529 initial-live-ledger route excludes historical
+    retired Fld entries and does not widen unrelated direct-owner admission;
+    subsequent register retirement/reuse and mixed families remain open.
 - [ ] 3b2b4. Complete own-field retirement for represented retained owners,
   preserve the removal-stage ledger and qualify delayed historical DBNames
   cleanup/reuse in explicit 1529, keeping append-only 27 unchanged. Prove
