@@ -15,7 +15,8 @@ pub use ibcmd_platform_spec::platform::{
     CONSTANT_DEFAULT_BUTTON_IMPORTANCE, CONSTANT_FEATURE_PREFIX, CONSTANT_FORM_LAYOUT,
     CONSTANT_XML_FORMAT, FEATURE_PALETTE_COLORS, FormLayout, PLATFORM_FLAG_HELP, Platform,
     PlatformFeature, PlatformSpec, XmlFormat, export_writes_default_button_importance,
-    feature_uuid, for_xml_version, known, note_export_platform, parse, parse_flag,
+    feature_uuid, for_native_profile, for_xml_version, known, note_export_platform, parse,
+    parse_flag,
 };
 
 pub(crate) use ibcmd_platform_spec::platform::{clear_export_platform, of_xml_dialect};

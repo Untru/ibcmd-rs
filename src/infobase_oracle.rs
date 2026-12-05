@@ -156,7 +156,8 @@ pub fn roundtrip_config(
         &args.password_env,
     )?;
 
-    let ibcmd = crate::dump_sources::resolve_ibcmd(args.ibcmd.as_deref())?;
+    let ibcmd =
+        crate::dump_sources::resolve_ibcmd(args.ibcmd.as_deref(), config.legacy_source_version()?)?;
     let work_root = absolute_path(&args.work_dir)?;
     fs::create_dir_all(&work_root)
         .with_context(|| format!("failed to create {}", work_root.display()))?;

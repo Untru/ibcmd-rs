@@ -216,6 +216,7 @@ fn native_profiles_and_live_activation_come_from_the_same_declarations() {
     for native in MssqlNativePlatformProfile::value_variants() {
         let build = native.id().strip_prefix("platform-").unwrap();
         let spec = parse(build).unwrap();
+        assert_eq!(for_native_profile(*native).unwrap(), spec, "{build}");
         assert_eq!(spec.native_profile(), Some(*native), "{build}");
         assert_eq!(
             spec.live_activation(),

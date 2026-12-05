@@ -284,11 +284,7 @@ fn profile_xml(
     explicit_xml: bool,
     source_version: &mut InfobaseConfigSourceVersion,
 ) -> Result<()> {
-    let build = profile
-        .id()
-        .strip_prefix("platform-")
-        .unwrap_or(profile.id());
-    let profile_platform = crate::platform::parse(build)?;
+    let profile_platform = crate::platform::for_native_profile(profile)?;
     match platform {
         Some(platform) => {
             if platform != profile_platform && platform != profile_platform.release_spec()? {

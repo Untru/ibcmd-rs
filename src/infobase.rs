@@ -16,6 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use clap::ValueEnum;
 use ibcmd_core::version::{PlatformBuild, XmlDialect};
 use serde::Serialize;
 use serde_json::Value;
@@ -1466,10 +1467,19 @@ fn settings_xml_dialect(settings: &Option<Value>) -> Result<Option<XmlDialect>> 
     let Some(value) = value else {
         return Ok(None);
     };
-    if let Some(selector) = parse_legacy_source_selector(&value) {
+    let value = value.trim();
+    if let Ok(selector) = InfobaseConfigSourceVersion::from_str(value, true) {
         return Ok(Some(selector.version_axes().xml_dialect().clone()));
     }
-    XmlDialect::parse(value.trim())
+    // Older settings also used exact build names as XML selectors.
+    if value.starts_with("8.") && value.split('.').count() == 4 {
+        let platform = crate::platform::parse(value)
+            .with_context(|| format!("platform-shaped XML selector `{value}` in settings"))?;
+        return Ok(Some(
+            platform.xml_version().version_axes().xml_dialect().clone(),
+        ));
+    }
+    XmlDialect::parse(value)
         .map(Some)
         .map_err(|error| anyhow!("invalid XML dialect `{value}` in settings: {error}"))
 }
@@ -1500,17 +1510,6 @@ pub(crate) fn settings_string_at(settings: &Option<Value>, path: &[&str]) -> Opt
 fn parse_format(value: &str) -> Option<InfobaseConfigFormat> {
     match value.trim().to_ascii_lowercase().as_str() {
         "xml" | "ibcmd-xml" | "source-tree" => Some(InfobaseConfigFormat::Xml),
-        _ => None,
-    }
-}
-
-fn parse_legacy_source_selector(value: &str) -> Option<InfobaseConfigSourceVersion> {
-    let normalized = value.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "2.20" | "20" | "8.3" | "8.3.27" => Some(InfobaseConfigSourceVersion::V2_20),
-        "2.21" | "21" | "8.5" | "8.5.1" => Some(InfobaseConfigSourceVersion::V2_21),
-        _ if normalized.starts_with("8.3.27.") => Some(InfobaseConfigSourceVersion::V2_20),
-        _ if normalized.starts_with("8.5.1.") => Some(InfobaseConfigSourceVersion::V2_21),
         _ => None,
     }
 }
@@ -1696,6 +1695,20 @@ mod tests {
             settings_value(&settings, "dbms-base"),
             Some("servicedesk".to_string())
         );
+    }
+
+    #[test]
+    fn exact_build_xml_selectors_require_a_known_dialect() {
+        for (build, xml) in [("8.3.27.2342", "2.20"), ("8.5.1.1150", "2.21")] {
+            let settings = Some(serde_json::json!({ "source-version": build }));
+            let adapter = resolve_legacy_adapter(&settings, None).unwrap();
+            assert_eq!(adapter.xml_dialect().to_string(), xml);
+            assert_eq!(adapter.version_axes().platform_build(), None);
+        }
+        for build in ["8.3.27.9999", "8.5.1.unknown", "8.3.24.1819"] {
+            let settings = Some(serde_json::json!({ "source-version": build }));
+            assert!(resolve_legacy_adapter(&settings, None).is_err(), "{build}");
+        }
     }
 
     #[test]

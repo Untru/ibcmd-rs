@@ -212,13 +212,10 @@ pub struct ConfigApplyOptions {
 }
 
 /// The XML dialect the restructure check decodes descriptors with.
-fn xml_version_of(profile: MssqlNativePlatformProfile) -> Option<&'static str> {
-    match profile {
-        MssqlNativePlatformProfile::Platform8_3_27_1989
-        | MssqlNativePlatformProfile::Platform8_3_27_2214 => Some("2.20"),
-        MssqlNativePlatformProfile::Platform8_5_1_1150
-        | MssqlNativePlatformProfile::Platform8_5_1_1529 => Some("2.21"),
-    }
+fn xml_version_of(profile: MssqlNativePlatformProfile) -> Result<&'static str> {
+    Ok(ibcmd_platform_spec::platform::for_native_profile(profile)?
+        .xml_version()
+        .as_str())
 }
 
 /// The ONE place that picks the structural gate. Callers that need another
@@ -234,7 +231,7 @@ pub fn structural_gate<'a>(
     Ok(match options.gate {
         GateChoice::ApplyCheck => Box::new(ApplyCheckGate::new(
             sql,
-            xml_version_of(options.platform_profile),
+            Some(xml_version_of(options.platform_profile)?),
         )),
         GateChoice::Conservative => Box::new(options.conservative_gate()),
     })
@@ -258,12 +255,10 @@ fn restructure_gate<'a>(
     if options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1529 {
         plan_options.name_allocation = crate::restructure::plan::NameAllocation::Platform85_1529;
     }
+    let xml_version = Some(xml_version_of(options.platform_profile)?);
     match kind {
         AllowRestructure::S1 => Ok(Box::new(gate::FirstThen::new(
-            Box::new(ApplyCheckGate::new(
-                sql,
-                xml_version_of(options.platform_profile),
-            )),
+            Box::new(ApplyCheckGate::new(sql, xml_version)),
             Box::new(
                 crate::restructure::s1::S1Gate::new(
                     sql,
@@ -271,7 +266,7 @@ fn restructure_gate<'a>(
                     plan_options,
                     options.read_adoptions,
                 )
-                .xml_version(xml_version_of(options.platform_profile))
+                .xml_version(xml_version)
                 .size_limit(options.restructure_limit.clone()),
             ),
         ))),
@@ -1639,7 +1634,7 @@ pub fn plan_with_gate(
         let check = crate::apply_check::check_staged(
             sql,
             database,
-            xml_version_of(options.platform_profile),
+            Some(xml_version_of(options.platform_profile)?),
         )?;
         anyhow::ensure!(
             check.is_conclusive()
@@ -1674,7 +1669,7 @@ pub fn plan_with_gate(
         let check = crate::apply_check::check_staged(
             sql,
             database,
-            xml_version_of(options.platform_profile),
+            Some(xml_version_of(options.platform_profile)?),
         )?;
         if crate::portable::retained_leaf_candidate(&check)
             || crate::portable::registry_membership_candidate(&check)

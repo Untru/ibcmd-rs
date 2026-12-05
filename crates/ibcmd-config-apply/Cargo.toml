@@ -33,6 +33,7 @@ ibcmd-module-blob = { path = "../ibcmd-module-blob" }
 ibcmd-mssql-live = { path = "../ibcmd-mssql-live" }
 # Portable registry/configinfo/CAS readers shared with the existing adapters.
 ibcmd-mssql-extensions = { path = "../ibcmd-mssql-extensions" }
+ibcmd-platform-spec = { path = "../ibcmd-platform-spec" }
 # The restructuring engine S1's gate plans and runs.
 ibcmd-restructure-engine = { path = "../ibcmd-restructure-engine" }
 # Portable service-record validation shared by all backend planners.
