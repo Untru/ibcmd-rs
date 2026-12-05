@@ -294,7 +294,7 @@ class Controls(unittest.TestCase):
             return {'filename':name,'partno':0,'datasize':len(data),'attributes':0,
                     'binarydata':{'binary':base64.b64encode(data).decode()}}
         def epoch(offset):
-            entries=','.join(f'"{name}",{uuid.UUID(int=offset+i)}' for i,name in enumerate(sorted(RUNNER.CACHE_NAMES)))
+            entries=','.join(f'"{name}",{uuid.UUID(int=offset+i)}' for i,name in enumerate(RUNNER.CACHE_ORDER))
             return f'{{0,16,{entries}}}'.encode()
         old_params=[stored(RUNNER.NAMES_TABLES,b'complete bytes'),
                     stored('dbnames',b'prior'),stored('dbnamesversion-dbnames',f'{{0,{uuid.UUID(int=71)}}}'.encode()),
@@ -315,6 +315,22 @@ class Controls(unittest.TestCase):
             mutated['tables'][table]=[row for row in mutated['tables'][table] if row['filename']!=name]+[stored(name,b'corruption')]
             with self.assertRaises(RuntimeError):
                 RUNNER.service_delta(before,staged,mutated,owner,source)
+
+    def test_epoch_census_rejects_wrong_service_identity_and_order_with_compact_diagnostics(self):
+        canonical='cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si'
+        typo='cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8f.si'
+        self.assertIn(canonical,RUNNER.CACHE_ORDER)
+        def wire(names):
+            entries=','.join(f'"{name}",{uuid.UUID(int=100+i)}' for i,name in enumerate(names))
+            return f'{{0,16,{entries}}}'.encode()
+        self.assertEqual(len(RUNNER.epoch_map(wire(RUNNER.CACHE_ORDER))),16)
+        facts={}
+        with self.assertRaises(RuntimeError):
+            RUNNER.epoch_map(wire([typo if name==canonical else name for name in RUNNER.CACHE_ORDER]),facts)
+        self.assertEqual(facts['missing'],[canonical])
+        self.assertEqual(facts['unexpected'],[typo])
+        with self.assertRaises(RuntimeError):
+            RUNNER.epoch_map(wire(tuple(reversed(RUNNER.CACHE_ORDER))))
 
 
 if __name__=='__main__':

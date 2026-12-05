@@ -62,16 +62,18 @@ OWNER_CLASSES = dict(zip((o[0] for o in OWNERS),(
 LAST_STANDARD = dict(zip((o[0] for o in OWNERS),(
     'PredefinedDataName','PredefinedDataName','PredefinedDataName','Started','Executed'),strict=True))
 XDTO_NS = '{http://v8.1c.ru/8.1/xdto}'
-CACHE_NAMES = {
+# Exact bootstrap CACHE_ORDER from ibcmd-restructure/service_cache.rs.
+CACHE_ORDER = (
     '0b698dcd-501d-42d9-892d-5a9157bc996a.si','c4629235-4823-4320-b8b5-1d08f4c6d612.si',
     SQL.REGISTRY,'215d232c-9c9e-4f7c-8a87-142cd3797264.si',
     '2203278d-ef4f-4f68-98f1-feb257d53ecc.si','c40aafd6-c889-4225-807a-851d0bc5bc97.si',
     '42ed49cc-765d-4314-bc2d-af425af7bf13.si','59274b8d-4447-4bf4-9d29-bfa099a1de37f.si',
     NAMES_TABLES,'c77bc206-5935-48ea-b32e-508a572d94f4.si',
-    'cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8f.si','e05c0074-0404-4b7a-835e-9cacd405960e.si',
+    'cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si','e05c0074-0404-4b7a-835e-9cacd405960e.si',
     PG.XDTO,'facbfffe-feb2-4d30-8930-a557b185e5c4.si',
     'fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si','fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si',
-}
+)
+CACHE_NAMES = frozenset(CACHE_ORDER)
 
 
 def path_for(owner):
@@ -525,11 +527,16 @@ def cdi_delta(before,after,owner,attr,adding,snapshot):
     check_cdi_bindings(after,snapshot)
 
 
-def epoch_map(data):
+def epoch_map(data,diagnostics=None):
     root=HELPER.brace_tree(data)
     require(atom(root[0])=='0' and len(root)==2+2*int(atom(root[1])),'invalid service epoch')
     pairs=[(name.lower(),uuid.UUID(atom(value))) for name,value in zip(root[2::2],root[3::2],strict=True)]
-    require(len(pairs)==16 and {name for name,_ in pairs}==CACHE_NAMES
+    names=[name for name,_ in pairs]
+    if diagnostics is not None:
+        diagnostics.update(ordered_names=names,missing=sorted(CACHE_NAMES-set(names)),
+                           unexpected=sorted(set(names)-CACHE_NAMES),distinct_versions=len({v for _,v in pairs}),
+                           nil_versions=sum(not v.int for _,v in pairs))
+    require(tuple(names)==CACHE_ORDER
             and len(set(value for _,value in pairs))==16 and all(value.int for _,value in pairs),'service epoch census differs')
     return pairs
 
@@ -548,7 +555,7 @@ def mobile_delta(before,after):
             and new[0].int and new[0] not in old and new[1:]==old[:capacity-1],'unrelated mobile version changed')
 
 
-def service_delta(before,staged,after,owner,source):
+def service_delta(before,staged,after,owner,source,epoch_receipt=None):
     old,stage,new=map(SQL.service_payloads,(before,staged,after))
     require(old['config']==stage['config'] and old['params']==stage['params'] and old['files']==stage['files'],
             'staging changed active service payloads')
@@ -566,8 +573,18 @@ def service_delta(before,staged,after,owner,source):
     require({SQL.REGISTRY,PG.XDTO,'siversions','dbnamesversion-dbnames'}<=param_changes<=permitted,
             'unexpected Params payload changes')
     require(service_data(before,'params',NAMES_TABLES)==service_data(after,'params',NAMES_TABLES),'NamesTables stored bytes changed')
-    pre,post=(epoch_map(service_data(snapshot,'params','siversions')) for snapshot in (before,after))
-    require([n for n,_ in pre]==[n for n,_ in post] and not ({v for _,v in pre}&{v for _,v in post}),'service epoch not exactly renewed')
+    def checked_epoch(side,snapshot):
+        facts={}
+        try:
+            return epoch_map(service_data(snapshot,'params','siversions'),facts)
+        finally:
+            if epoch_receipt is not None:
+                epoch_receipt(side,facts)
+    pre,post=(checked_epoch(side,snapshot) for side,snapshot in (('before',before),('after',after)))
+    renewed=not ({v for _,v in pre}&{v for _,v in post})
+    if epoch_receipt is not None:
+        epoch_receipt('renewal',{'same_order':[n for n,_ in pre]==[n for n,_ in post],'disjoint_generations':renewed})
+    require([n for n,_ in pre]==[n for n,_ in post] and renewed,'service epoch not exactly renewed')
     name_versions=[HELPER.brace_tree(service_data(snapshot,'params','dbnamesversion-dbnames')) for snapshot in (before,after)]
     require(all(len(v)==2 and atom(v[0])=='0' and uuid.UUID(atom(v[1])).int for v in name_versions)
             and name_versions[0]!=name_versions[1],'DBNames generation did not renew')
@@ -1134,7 +1151,10 @@ class Case(OWNER.Case):
                     self.index_semantics(new_def['indexes'],table,primary_after),'retained index semantics differ')
         xdto_delta(xdto_xml(before),xdto_xml(after),owner,attr,owner_attributes(source,owner),adding)
         registry_delta(SQL.registry_plain(before),SQL.registry_plain(after),owner,attr,source,target,adding)
-        service=service_delta(before,staged,after,owner,source)
+        def epoch_receipt(side,facts):
+            self.receipt[label+'-epoch-'+side]=facts
+            self.record()
+        service=service_delta(before,staged,after,owner,source,epoch_receipt)
         stored_schema=stored_schema_delta(before,after,main,tables['Catalog'],number,adding)
         # Unchanged companion data and indexes are included in complete
         # unrelated snapshots, also explicitly assert the expected row census.
