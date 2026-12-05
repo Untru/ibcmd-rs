@@ -70,3 +70,18 @@ impl ReadBudget {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_read_counters_have_no_compatibility_quota_and_keep_cancellation() {
+        let mut source = ReadBudget::source(|| Ok(()));
+        assert!(!source.is_bounded());
+        source.object(64 * 1024 * 1024 + 1).unwrap();
+        source.record(64 * 1024 * 1024 + 1).unwrap();
+        let mut cancelled = ReadBudget::source(|| Err(Error::Refused("cancelled source".into())));
+        assert!(matches!(cancelled.object(1), Err(Error::Refused(message)) if message == "cancelled source"));
+    }
+}

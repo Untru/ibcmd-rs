@@ -236,4 +236,38 @@ mod tests {
                 .starts_with("file:configcas-root:")
         );
     }
+
+    #[test]
+    fn active_file_cas_dialect_requires_the_exact_proven_profile() {
+        use InfobaseConfigSourceVersion as V;
+        for (format, expected) in [(80327, V::V2_20), (80501, V::V2_21)] {
+            assert_eq!(active_dialect(format, None).unwrap(), expected);
+            assert_eq!(active_dialect(format, Some(expected)).unwrap(), expected);
+            let wrong = if expected == V::V2_20 { V::V2_21 } else { V::V2_20 };
+            assert!(active_dialect(format, Some(wrong)).is_err());
+        }
+        for format in [80324, 80500, 80502] {
+            assert!(active_dialect(format, None).is_err());
+        }
+    }
+
+    #[test]
+    fn active_file_graph_validates_both_profiles_and_exact_file_origin() {
+        use InfobaseConfigSourceVersion as V;
+        for (format, version) in [(80327, V::V2_20), (80501, V::V2_21)] {
+            let content = crate::module_blob::deflate_raw(b"clean-room payload").unwrap();
+            let hash = CasHash::for_packed_bytes(&content);
+            let id = "00000000-0000-0000-0000-000000000001";
+            let text = format!("{{0,{{216,0,{{{format},0}}}}}},\r\n{{2,{id},}},\r\n{{1,\"{id}\",{}}}", crate::module_blob::encode_base64(hash.as_bytes()));
+            let packed = crate::module_blob::deflate_raw(text.as_bytes()).unwrap();
+            let root = CasHash::for_packed_bytes(&packed);
+            let mut active = BTreeMap::from([(root, packed), (hash, content)]);
+            let (observed, image) = active_file_image(root, &active, Some(version)).unwrap();
+            assert_eq!(observed, version);
+            assert_eq!(image.source_profile().unwrap().as_str(), "storage:file-configcas");
+            assert!(image.entries()[0].origin().provenance().as_str().starts_with("file:configcas-root:"));
+            active.remove(&hash);
+            assert!(active_file_image(root, &active, Some(version)).is_err());
+        }
+    }
 }
