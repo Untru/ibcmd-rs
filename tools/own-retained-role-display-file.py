@@ -48,6 +48,28 @@ def metadata_replay(before, after, profile, expected='Role.ProbeViewer'):
     return {'identities': len(original), 'identity_sha256': OWN.identity_digest(original), 'changed_generations': changed}
 
 
+def optional_rights_metadata_replay(before, after, profile, added):
+    """Only the exact target-bound Rights identity may appear/disappear."""
+    name = 'Role.ProbeViewer.Rights'
+    owner = 'Role.ProbeViewer'
+    original, old_versions = OWN.dump_info((before / 'ConfigDumpInfo.xml').read_bytes(), profile)
+    observed, new_versions = OWN.dump_info((after / 'ConfigDumpInfo.xml').read_bytes(), profile)
+    present, absent = (observed, original) if added else (original, observed)
+    SQL.require(owner in present and owner in absent and name in present and name not in absent,
+                'unexpected optional Rights identity state')
+    # Rights is a top-level ConfigVersions entry for the exact Role .0 row,
+    # not an independently declared child metadata object.
+    SQL.require(present[name] == (present[owner][0] + '.0', present[owner][1], True),
+                'optional Rights identity is not bound to its Role')
+    SQL.require({key: value for key, value in present.items() if key != name} == absent,
+                'unrelated ConfigDumpInfo identities differ')
+    SQL.require({key: value for key, value in old_versions.items() if key != name} ==
+                {key: value for key, value in new_versions.items() if key != name},
+                'unrelated ConfigDumpInfo generations differ')
+    return {'identities': len(observed), 'identity_sha256': OWN.identity_digest(observed),
+            'rights_added': added, 'rights_identity': present[name][0]}
+
+
 def revoke_synthetic_catalog_rights(data):
     """Change only the two explicit grants of the disposable viewer fixture."""
     ns = '{http://v8.1c.ru/8.2/roles}'

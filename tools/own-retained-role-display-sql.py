@@ -30,6 +30,8 @@ OWN, SQL, LAB = FILE.OWN, FILE.SQL, FILE.LAB
 require = SQL.require
 CLUSTERS = {'8.3.27.2214': (2545, 2541), '8.5.1.1529': (4545, 4541)}
 SECURITY = {'v8users', 'v8userpwdplcs', 'v8usersmatkeys', '_usersworkhistory'}
+OPTIONAL_RIGHTS = {'rights-remove', 'rights-add'}
+PERMISSION_EDITS = OPTIONAL_RIGHTS | {'rights-revoke'}
 
 
 def fields(output):
@@ -142,7 +144,7 @@ class Case(OWN.OwnCase):
         log = self.temp / 'assigned-role-runtime.log'
         self.runtime_attempted = True
         parameter = ('Provision:' + self.admin_secret + ':' + self.viewer_secret
-                     if self.args.edit_kind == 'rights-revoke' else self.admin_secret)
+                     if self.args.edit_kind in PERMISSION_EDITS else self.admin_secret)
         try:
             result = subprocess.run([str(self.runtime), 'ENTERPRISE', '/S',
                                      f'localhost:{self.agent_port}\\{db.name}', '/DisableStartupMessages',
@@ -296,10 +298,15 @@ class Case(OWN.OwnCase):
             for old, new in replacements:
                 data = SQL.fixture.replace_bytes_once(data, old.encode('utf-8'), new.encode('utf-8'))
             path.write_bytes(data)
-        rights = self.args.edit_kind == 'rights-revoke'
+        optional = self.args.edit_kind in OPTIONAL_RIGHTS
+        initially_absent = self.args.edit_kind == 'rights-add'
+        rights = self.args.edit_kind in PERMISSION_EDITS
+        allowed = RUNTIME.optional_catalog_probe(baseline) if optional else None
+        if initially_absent:
+            (baseline / FILE.RIGHTS).unlink()
         if rights:
             RUNTIME.write_generated_module(app, RUNTIME.APP)
-            combined = RUNTIME.MODULE.replace(
+            combined = (RUNTIME.optional_module() if optional else RUNTIME.MODULE).replace(
                 'Функция ПроверитьНазначенияРолей(ПарольЧитателя) Экспорт',
                 'Функция ПроверитьНазначенияРолей(ПараметрПаролей) Экспорт\n'
                 '\tПароли = СтрРазделить(ПараметрПаролей, ":");\n'
@@ -334,17 +341,25 @@ class Case(OWN.OwnCase):
         self.config('initial-apply', db, 'config', 'apply', '--dynamic=disable', '--force')
         self.provision()
         if rights:
-            self.verify_viewer('initial', RUNTIME.ALLOW_MARKER)
+            self.verify_viewer('initial', RUNTIME.DENY_MARKER if initially_absent else RUNTIME.ALLOW_MARKER)
         original = self.run / 'original-export'; self.export('own-baseline-export', original)
         require(FILE.source(original) == FILE.source(baseline), 'own SQL baseline source differs')
         before = self.private_capture('assigned-baseline')
         require(before[1]['v8users'][0] >= 2, 'runtime did not create assigned users')
         edit = self.run / 'edited'; shutil.copytree(original, edit)
         role = edit / (FILE.RIGHTS if rights else FILE.ROLE)
-        allowed = role.read_bytes()
-        if rights:
+        if optional:
+            if initially_absent:
+                role.parent.mkdir(parents=True, exist_ok=True)
+                role.write_bytes(allowed)
+            else:
+                require(role.read_bytes() == allowed, 'optional Rights baseline differs')
+                role.unlink()
+        elif rights:
+            allowed = role.read_bytes()
             role.write_bytes(FILE.revoke_synthetic_catalog_rights(allowed))
         else:
+            allowed = role.read_bytes()
             role.write_bytes(SQL.fixture.replace_bytes_once(allowed, b'<Comment/>', b'<Comment>Retained role metadata control</Comment>'))
         self.receipt['directions'] = []
         prior = original
@@ -362,19 +377,23 @@ class Case(OWN.OwnCase):
                     'Role apply changed user/application data or retained stage')
             output = self.run / (direction + '-export'); self.export(direction + '-export', output)
             expected, actual = FILE.source(selected), FILE.source(output)
-            if rights and direction == 'forward':
+            if rights and not optional and direction == 'forward':
                 canonical = FILE.expected_canonical_revocation(allowed)
                 require((output / FILE.RIGHTS).read_bytes() == canonical and
                         {k: v for k, v in expected.items() if k != FILE.RIGHTS} ==
                         {k: v for k, v in actual.items() if k != FILE.RIGHTS}, 'canonical retained Rights differs')
             else:
                 require(expected == actual, 'Role source roundtrip differs')
-            metadata = FILE.metadata_replay(prior, output, self.profile,
-                                            'Role.ProbeViewer.Rights' if rights else 'Role.ProbeViewer')
+            target_absent = (not initially_absent) if direction == 'forward' else initially_absent
+            if optional:
+                metadata = FILE.optional_rights_metadata_replay(prior, output, self.profile, added=not target_absent)
+            else:
+                metadata = FILE.metadata_replay(prior, output, self.profile,
+                                                'Role.ProbeViewer.Rights' if rights else 'Role.ProbeViewer')
             self.config(direction + '-repeat', db, 'config', 'apply', '--dynamic=disable', '--force')
             require(applied == self.private_capture(direction + '-repeated'), 'no-stage repeat changed database')
             if rights:
-                self.verify_viewer(direction, RUNTIME.DENY_MARKER if direction == 'forward' else RUNTIME.ALLOW_MARKER)
+                self.verify_viewer(direction, RUNTIME.DENY_MARKER if target_absent else RUNTIME.ALLOW_MARKER)
             self.receipt['directions'].append({'direction': direction, 'source_exact': True,
                 'metadata': metadata, 'nonservice_exact': True, 'repeat_exact': True})
             self.record()
@@ -392,11 +411,14 @@ def main():
     parser.add_argument('--backend', choices=('mssql', 'postgres', 'all'), default='all')
     parser.add_argument('--profile', action='append', choices=tuple(CLUSTERS))
     parser.add_argument('--mode', action='append', choices=('isolated', 'distributed'))
-    parser.add_argument('--edit-kind', choices=('description', 'rights-revoke'), default='description')
+    parser.add_argument('--edit-kind', choices=('description', 'rights-revoke', 'rights-remove', 'rights-add'), default='description')
     parser.add_argument('--sqlcmd', type=Path, default=shutil.which('sqlcmd'))
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
     args = parser.parse_args()
+    if args.edit_kind in OPTIONAL_RIGHTS:
+        require(not args.mode or args.mode == ['isolated'], 'optional Rights controls require isolated synthetic bases')
+        args.mode = ['isolated']
     require(__debug__ and os.name == 'nt' and LAB.resolve(strict=True).drive.upper() == 'F:', 'owned Windows F lab required')
     args.binary = args.binary.resolve(strict=True)
     require(args.binary.name == 'ibcmd-rs.exe' and SQL.fixture.sha(args.binary) == args.binary_sha256.lower(), 'sealed candidate required')

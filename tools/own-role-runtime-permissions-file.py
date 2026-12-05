@@ -12,10 +12,12 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
 import uuid
+import xml.etree.ElementTree as ET
 
 
 SPEC = importlib.util.spec_from_file_location('role_display_file', Path(__file__).with_name('own-retained-role-display-file.py'))
@@ -91,6 +93,69 @@ MODULE = '''Функция ПроверитьНазначенияРолей(Па
 КонецФункции'''
 
 
+def optional_catalog_probe(source):
+    """Split the generated viewer into session and catalog roles, with no overlap.
+
+    The ordinary reader keeps client access even when ProbeViewer.Rights is
+    absent. Only ProbeViewer may grant the two measured catalog permissions.
+    """
+    rights = source / FILE.RIGHTS
+    original = rights.read_bytes()
+    session = FILE.expected_canonical_revocation(original)
+    ns = '{http://v8.1c.ru/8.2/roles}'
+    blocks = list(re.finditer(rb'(?m)^[ \t]*<object>[\s\S]*?^[ \t]*</object>\r?\n?', original))
+    root = ET.fromstring(original)
+    SQL.require(len(blocks) == len(root.findall(ns + 'object')), 'unexpected Rights object representation')
+    catalog = original
+    for block in reversed(blocks):
+        if b'<name>Catalog.CovTemplate</name>' not in block.group():
+            catalog = catalog[:block.start()] + catalog[block.end():]
+    SQL.require([obj.findtext(ns + 'name') for obj in ET.fromstring(catalog).findall(ns + 'object')] == ['Catalog.CovTemplate'],
+                'catalog role includes unrelated rights')
+    SQL.require(FILE.expected_canonical_revocation(catalog) != catalog, 'missing catalog grants')
+    descriptor = (source / FILE.ROLE).read_bytes()
+    md = '{http://v8.1c.ru/8.3/MDClasses}'
+    node = ET.fromstring(descriptor).find(md + 'Role')
+    SQL.require(node is not None and node.find(md + 'Properties').findtext(md + 'Name') == 'ProbeViewer', 'unexpected fixture role')
+    old_id = uuid.UUID(node.attrib['uuid'])
+    session_id = uuid.uuid5(old_id, 'independent-client-access')
+    session_descriptor = SQL.fixture.replace_bytes_once(descriptor, str(old_id).encode('ascii'), str(session_id).encode('ascii'))
+    session_descriptor = SQL.fixture.replace_bytes_once(session_descriptor, b'<Name>ProbeViewer</Name>', b'<Name>ProbeSession</Name>')
+    configuration = source / 'Configuration.xml'
+    config_bytes = configuration.read_bytes()
+    # Preserve the existing order and indentation; append only the new
+    # synthetic role to the known viewer membership line.
+    lines = re.findall(rb'(?m)^[ \t]+<Role>ProbeViewer</Role>\r?\n', config_bytes)
+    SQL.require(len(lines) == 1 and b'ProbeSession' not in config_bytes, 'ambiguous synthetic role membership')
+    configuration.write_bytes(SQL.fixture.replace_bytes_once(config_bytes, lines[0], lines[0] + lines[0].replace(b'ProbeViewer', b'ProbeSession')))
+    destination = source / 'Roles/ProbeSession.xml'
+    session_path = source / 'Roles/ProbeSession/Ext/Rights.xml'
+    SQL.require(not destination.exists() and not session_path.parent.parent.exists(), 'synthetic session role already exists')
+    session_path.parent.mkdir(parents=True)
+    destination.write_bytes(session_descriptor)
+    session_path.write_bytes(session)
+    rights.write_bytes(catalog)
+    return catalog
+
+
+def optional_module():
+    module = MODULE
+    edits = (
+        ('И Не Администратор.Роли.Содержит(Метаданные.Роли.ProbeViewer)',
+         'И Не Администратор.Роли.Содержит(Метаданные.Роли.ProbeViewer)\n\t\tИ Не Администратор.Роли.Содержит(Метаданные.Роли.ProbeSession)'),
+        ('И Читатель.Роли.Содержит(Метаданные.Роли.ProbeViewer)',
+         'И Читатель.Роли.Содержит(Метаданные.Роли.ProbeViewer)\n\t\tИ Читатель.Роли.Содержит(Метаданные.Роли.ProbeSession)'),
+        ('Пользователь.Роли.Добавить(Роль);',
+         'Пользователь.Роли.Добавить(Роль);\n\tЕсли Имя = "ProbeReader" Тогда\n\t\tПользователь.Роли.Добавить(Метаданные.Роли.ProbeSession);\n\tКонецЕсли;'),
+        ('Если Не РольДоступна("ProbeViewer") Или РольДоступна("ProbeOperator") Тогда',
+         'Если Не РольДоступна("ProbeViewer") Или Не РольДоступна("ProbeSession") Или РольДоступна("ProbeOperator") Тогда'),
+    )
+    for old, new in edits:
+        SQL.require(module.count(old) == 1, 'unexpected synthetic module shape')
+        module = module.replace(old, new)
+    return module
+
+
 def write_generated_module(path, text):
     previous = path.read_bytes()
     bom = b'\xef\xbb\xbf' if previous.startswith(b'\xef\xbb\xbf') else b''
@@ -111,7 +176,8 @@ def run_case(args, root, control, initially_revoked):
     scratch_identity = OWN.path_identity(scratch)
     runtime = Path(f'C:/Program Files/1cv8/{profile}/bin/1cv8.exe').resolve(strict=True)
     SQL.require(runtime.parent.parent.name == profile, 'wrong runtime path')
-    receipt = {'profile': profile, 'initially_revoked': initially_revoked, 'retained_edit': args.retained_edit, 'frozen_sha256': frozen_sha,
+    receipt = {'profile': profile, 'initially_revoked': initially_revoked, 'retained_edit': args.retained_edit,
+               'optional_body_edit': args.optional_body_edit, 'frozen_sha256': frozen_sha,
                'runtime_sha256': SQL.fixture.sha(runtime), 'steps': [], 'runtime_observations': [],
                'native_source_invocations': 0, 'success': False}
     record = lambda: SQL.save(folder / 'manifest.json', receipt)
@@ -175,13 +241,17 @@ def run_case(args, root, control, initially_revoked):
                                   '--platform=' + profile, '--data=' + str(scratch / 'candidate-data'), source])
         SQL.require(SQL.fixture.sha(frozen_copy) == SQL.fixture.sha(seed) == frozen_sha, 'seed changed')
         write_generated_module(source / 'Ext/ManagedApplicationModule.bsl', APP)
-        write_generated_module(source / 'CommonModules/CovHandlers/Ext/Module.bsl', MODULE)
-        allowed_rights = (source / FILE.RIGHTS).read_bytes()
+        write_generated_module(source / 'CommonModules/CovHandlers/Ext/Module.bsl', optional_module() if args.optional_body_edit else MODULE)
+        allowed_rights = optional_catalog_probe(source) if args.optional_body_edit else (source / FILE.RIGHTS).read_bytes()
         expected_rights = allowed_rights
         if initially_revoked:
             path = source / FILE.RIGHTS
-            path.write_bytes(FILE.revoke_synthetic_catalog_rights(expected_rights))
-            expected_rights = FILE.expected_canonical_revocation(expected_rights)
+            if args.optional_body_edit:
+                path.unlink()
+                expected_rights = None
+            else:
+                path.write_bytes(FILE.revoke_synthetic_catalog_rights(expected_rights))
+                expected_rights = FILE.expected_canonical_revocation(expected_rights)
         receipt['source_hashes'] = FILE.source(source)
         record()
         db = scratch / 'db'; db.mkdir()
@@ -193,7 +263,8 @@ def run_case(args, root, control, initially_revoked):
         candidate('export', ['infobase', 'config', 'export', *common, output])
         observed = FILE.source(output)
         expected = FILE.source(source)
-        SQL.require((output / FILE.RIGHTS).read_bytes() == expected_rights and
+        observed_rights = (output / FILE.RIGHTS).read_bytes() if (output / FILE.RIGHTS).is_file() else None
+        SQL.require(observed_rights == expected_rights and
                     {name: digest for name, digest in observed.items() if name != FILE.RIGHTS} ==
                     {name: digest for name, digest in expected.items() if name != FILE.RIGHTS},
                     'published Rights or unrelated source differs from the measured projection')
@@ -208,9 +279,18 @@ def run_case(args, root, control, initially_revoked):
             for label, revoked in (('forward', not initially_revoked), ('inverse', initially_revoked)):
                 selected = scratch / (label + '-source')
                 shutil.copytree(baseline, selected)
-                authored = FILE.revoke_synthetic_catalog_rights(allowed_rights) if revoked else allowed_rights
-                canonical = FILE.expected_canonical_revocation(allowed_rights) if revoked else allowed_rights
-                (selected / FILE.RIGHTS).write_bytes(authored)
+                if args.optional_body_edit:
+                    path = selected / FILE.RIGHTS
+                    if revoked:
+                        path.unlink()
+                    else:
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        path.write_bytes(allowed_rights)
+                    canonical = None if revoked else allowed_rights
+                else:
+                    authored = FILE.revoke_synthetic_catalog_rights(allowed_rights) if revoked else allowed_rights
+                    canonical = FILE.expected_canonical_revocation(allowed_rights) if revoked else allowed_rights
+                    (selected / FILE.RIGHTS).write_bytes(authored)
                 before = scratch / (label + '-before.1CD')
                 shutil.copyfile(image, before)
                 candidate(label + '-import', ['infobase', 'config', 'import', *common, selected])
@@ -226,11 +306,15 @@ def run_case(args, root, control, initially_revoked):
                 current = scratch / (label + '-export')
                 candidate(label + '-export', ['infobase', 'config', 'export', *common, current])
                 expected, actual = FILE.source(selected), FILE.source(current)
-                SQL.require((current / FILE.RIGHTS).read_bytes() == canonical and
+                observed_rights = (current / FILE.RIGHTS).read_bytes() if (current / FILE.RIGHTS).is_file() else None
+                SQL.require(observed_rights == canonical and
                             {name: digest for name, digest in actual.items() if name != FILE.RIGHTS} ==
                             {name: digest for name, digest in expected.items() if name != FILE.RIGHTS},
                             label + ' retained source differs')
-                census = FILE.metadata_replay(baseline, current, profile, 'Role.ProbeViewer.Rights')
+                if args.optional_body_edit:
+                    census = FILE.optional_rights_metadata_replay(baseline, current, profile, added=not revoked)
+                else:
+                    census = FILE.metadata_replay(baseline, current, profile, 'Role.ProbeViewer.Rights')
                 applied_sha = SQL.fixture.sha(image)
                 candidate(label + '-repeat', ['infobase', 'config', 'apply', *common, '--dynamic=disable', '--force'])
                 SQL.require(SQL.fixture.sha(image) == applied_sha, label + ' repeat changed the image')
@@ -258,7 +342,8 @@ def run_case(args, root, control, initially_revoked):
         except Exception as error:
             receipt.update(success=False, cleanup_error=str(error).replace(password, '<redacted>'))
         record()
-    return {'profile': profile, 'initially_revoked': initially_revoked, 'retained_edit': args.retained_edit, 'success': receipt['success'],
+    return {'profile': profile, 'initially_revoked': initially_revoked, 'retained_edit': args.retained_edit,
+            'optional_body_edit': args.optional_body_edit, 'success': receipt['success'],
             'error': receipt.get('error'), 'observations': receipt['runtime_observations'],
             'cleanup': receipt.get('cleanup'), 'receipt_sha256': SQL.fixture.sha(folder / 'manifest.json')}
 
@@ -269,12 +354,15 @@ def main():
     parser.add_argument('--binary-sha256', required=True)
     parser.add_argument('--commit', required=True)
     parser.add_argument('--profile', action='append', choices=SQL.fixture.PROFILES)
-    parser.add_argument('--retained-edit', action='store_true', help='Change and restore Rights in the populated synthetic database')
+    edit = parser.add_mutually_exclusive_group()
+    edit.add_argument('--retained-edit', action='store_true', help='Change and restore Rights in the populated synthetic database')
+    edit.add_argument('--optional-body-edit', action='store_true', help='Remove/add and restore the Rights body of an assigned retained Role')
     parser.add_argument('--compare', type=Path, help='Counts-only preserved-data comparator (required for --retained-edit)')
     parser.add_argument('--compare-sha256')
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
     args = parser.parse_args()
+    args.retained_edit = args.retained_edit or args.optional_body_edit
     SQL.require(__debug__ and os.name == 'nt' and LAB.resolve(strict=True).drive.upper() == 'F:', 'owned F lab required')
     args.binary = args.binary.resolve(strict=True)
     SQL.require(args.binary.name == 'ibcmd-rs.exe' and SQL.fixture.sha(args.binary) == args.binary_sha256.lower(), 'sealed candidate required')

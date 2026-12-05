@@ -3230,6 +3230,7 @@ mod tests {
                 1 => role_fixture::role_without_body_stage(profile),
                 2 => role_fixture::role_stage(profile),
                 3 => role_fixture::role_stage_for_membership(profile, true, true, true),
+                4 => role_fixture::role_stage_for_membership(profile, true, false, true),
                 _ => unreachable!(),
             };
             for (from, to) in [
@@ -3241,6 +3242,12 @@ mod tests {
                 (3, 2),
                 (3, 0),
                 (0, 3),
+                (3, 4),
+                (4, 3),
+                (1, 3),
+                (3, 1),
+                (2, 4),
+                (4, 2),
             ] {
                 let body = stage(to).row;
                 let (mut source, added, removed) = role_transition(profile, stage(from), stage(to));
@@ -3262,15 +3269,27 @@ mod tests {
                     .unwrap_or_else(|err| panic!("{profile:?} {from}->{to}: {err:#}"))
                     .expect("role projection");
                 assert!(proof.role_lifecycle);
-                let preserves_assignments = matches!((from, to), (1, 2) | (2, 1));
+                let preserves_assignments = matches!((from, to), (1, 2) | (2, 1) | (3, 4) | (4, 3));
                 assert_eq!(proof.preserves_role_assignments, preserves_assignments);
+                if preserves_assignments {
+                    let mut projection =
+                        crate::portable::project_root_registry_stage(&source, profile).unwrap();
+                    assert!(projection.preserves_role_assignments());
+                    let expected_added = std::mem::take(&mut projection.added_rows);
+                    let expected_removed = std::mem::take(&mut projection.removed_rows);
+                    assert!(!projection.preserves_role_assignments());
+                    projection.added_rows = expected_added;
+                    projection.removed_rows = expected_removed;
+                    projection.added_rows.insert("unbound-row".into());
+                    assert!(!projection.preserves_role_assignments());
+                }
                 assert_eq!(proof.added_rows, added);
                 assert_eq!(
                     proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
                     removed
                 );
                 assert_eq!(proof.removed_parts, removed.len());
-                assert_eq!(proof.role_default_root.is_some(), (from == 3) != (to == 3));
+                assert_eq!(proof.role_default_root.is_some(), (from >= 3) != (to >= 3));
                 assert_eq!(
                     proof.optional_leaf_bodies.contains(&body),
                     added.contains(&body)
@@ -3336,9 +3355,12 @@ mod tests {
                         assert!(!plan.output().active.iter().any(|row| &row.name == name));
                     }
                 } else {
+                    let error = assigned
+                        .err()
+                        .expect("unclassified occupied Role lifecycle admitted");
                     assert!(
-                        assigned.is_err(),
-                        "unclassified occupied Role lifecycle admitted"
+                        format!("{error:#}")
+                            .contains("requires the separate assigned-user security transition")
                     );
                 }
                 let empty = RoleSecurityCensus::read(|_, _| Ok(0)).unwrap();

@@ -17,6 +17,9 @@ spec.loader.exec_module(own)
 role_spec = importlib.util.spec_from_file_location('own_role_display', Path(__file__).with_name('own-retained-role-display-file.py'))
 role_display = importlib.util.module_from_spec(role_spec)
 role_spec.loader.exec_module(role_display)
+runtime_spec = importlib.util.spec_from_file_location('own_role_runtime', Path(__file__).with_name('own-role-runtime-permissions-file.py'))
+role_runtime = importlib.util.module_from_spec(runtime_spec)
+runtime_spec.loader.exec_module(role_runtime)
 check_spec = importlib.util.spec_from_file_location('own_config_check', Path(__file__).with_name('own-config-check-sql.py'))
 config_check = importlib.util.module_from_spec(check_spec)
 check_spec.loader.exec_module(config_check)
@@ -327,6 +330,54 @@ class RoleDisplayReceiptTests(unittest.TestCase):
             (after / 'ConfigDumpInfo.xml').write_bytes(config_dump(CONFIGURATION.replace('a' * 40, 'd' * 40) + role))
             with self.assertRaises(RuntimeError):
                 role_display.metadata_replay(before, after, profile)
+
+    def test_optional_rights_metadata_requires_only_the_owner_bound_body(self):
+        with tempfile.TemporaryDirectory(prefix='own-optional-role-metadata-') as directory:
+            root = Path(directory)
+            before, after = root / 'before', root / 'after'
+            before.mkdir()
+            after.mkdir()
+            role_id = '00000000-0000-0000-0000-000000000003'
+            role = f'<Metadata name="Role.ProbeViewer" id="{role_id}" configVersion="' + 'b' * 40 + '"/>'
+            body = f'<Metadata name="Role.ProbeViewer.Rights" id="{role_id}.0" configVersion="' + 'c' * 40 + '"/>'
+            (before / 'ConfigDumpInfo.xml').write_bytes(config_dump(CONFIGURATION + role))
+            (after / 'ConfigDumpInfo.xml').write_bytes(config_dump(CONFIGURATION + role + body))
+            profile = own.SQL.fixture.PROFILES[0]
+            self.assertEqual(role_display.optional_rights_metadata_replay(before, after, profile, True)['rights_identity'], role_id + '.0')
+            self.assertFalse(role_display.optional_rights_metadata_replay(after, before, profile, False)['rights_added'])
+            (after / 'ConfigDumpInfo.xml').write_bytes(config_dump(CONFIGURATION + role + body.replace('.0"', '.1"')))
+            with self.assertRaises(RuntimeError):
+                role_display.optional_rights_metadata_replay(before, after, profile, True)
+            (after / 'ConfigDumpInfo.xml').write_bytes(config_dump(CONFIGURATION.replace('a' * 40, 'd' * 40) + role + body))
+            with self.assertRaises(RuntimeError):
+                role_display.optional_rights_metadata_replay(before, after, profile, True)
+
+    def test_optional_body_probe_keeps_session_access_independent(self):
+        with tempfile.TemporaryDirectory(prefix='own-optional-role-source-') as directory:
+            source = Path(directory)
+            role_id = '00000000-0000-4000-8000-000000000003'
+            (source / role_display.RIGHTS).parent.mkdir(parents=True)
+            (source / role_display.ROLE).write_bytes((
+                f'<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Role uuid="{role_id}">'
+                '<Properties><Name>ProbeViewer</Name><Synonym/><Comment/></Properties></Role></MetaDataObject>'
+            ).encode())
+            (source / 'Configuration.xml').write_bytes(b'<ChildObjects>\n\t<Role>ProbeViewer</Role>\n</ChildObjects>')
+            root = b'<Rights xmlns="http://v8.1c.ru/8.2/roles">\r\n\t<setForNewObjects>false</setForNewObjects>\r\n'
+            session = (b'\t<object>\r\n\t\t<name>Configuration.Probe</name>\r\n'
+                       b'\t\t<right><name>ThinClient</name><value>true</value></right>\r\n\t</object>\r\n')
+            catalog = (b'\t<object>\r\n\t\t<name>Catalog.CovTemplate</name>\r\n'
+                       b'\t\t<right><name>Read</name><value>true</value></right>\r\n'
+                       b'\t\t<right><name>View</name><value>true</value></right>\r\n\t</object>\r\n')
+            (source / role_display.RIGHTS).write_bytes(root + session + catalog + b'</Rights>')
+            expected = role_runtime.optional_catalog_probe(source)
+            self.assertEqual(expected, root + catalog + b'</Rights>')
+            self.assertEqual((source / role_display.RIGHTS).read_bytes(), expected)
+            self.assertEqual((source / 'Roles/ProbeSession/Ext/Rights.xml').read_bytes(), root + session + b'</Rights>')
+            self.assertIn(b'<Role>ProbeSession</Role>', (source / 'Configuration.xml').read_bytes())
+            self.assertNotIn(role_id.encode(), (source / 'Roles/ProbeSession.xml').read_bytes())
+            self.assertIn('Пользователь.Роли.Добавить(Метаданные.Роли.ProbeSession)', role_runtime.optional_module())
+            with self.assertRaises(RuntimeError):
+                role_runtime.optional_catalog_probe(source)
 
 
 if __name__ == '__main__':
