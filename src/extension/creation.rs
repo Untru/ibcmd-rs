@@ -283,7 +283,10 @@ mod tests {
                 for row in manifest.entries() {
                     let entry = entries[row.logical_name.as_str()];
                     assert_eq!(entry.packed_payload(), physical[&row.content_hash]);
-                    assert_eq!(entry.raw_header(), row.content_hash.as_bytes());
+                    // The CAS adapter owns the digest as storage attributes;
+                    // it has no separate on-disk container element header.
+                    assert_eq!(entry.attributes(), row.content_hash.as_bytes());
+                    assert!(entry.raw_header().is_empty());
                 }
                 assert_eq!(
                     Sha256Digest::for_bytes(
