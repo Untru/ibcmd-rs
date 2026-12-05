@@ -16,12 +16,18 @@ use ibcmd_core::{
     artifact::StorageProfileId,
     storage::{StorageImage, StorageOrigin, StorageProvenance},
 };
-use ibcmd_filedb::{ConfigRow, FileDb};
-use ibcmd_mssql_extensions::registry::{NativeRegistryEntry, all_local_active_roots};
+use ibcmd_filedb::{ConfigRow, ExtensionRegistryRow, FileDb};
+use ibcmd_mssql_extensions::{
+    cas::validate_content_bytes,
+    registry::{
+        NativeRegistryEntry, all_local_active_roots, named_local_active_root,
+        validate_native_registry_inventory,
+    },
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt, fs,
-    path::{Path, PathBuf},
+    fmt,
+    path::Path,
 };
 
 #[derive(Debug)]
@@ -32,13 +38,6 @@ impl fmt::Display for MissingExtension {
     }
 }
 impl std::error::Error for MissingExtension {}
-
-struct Stage(PathBuf);
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 fn read_rows(db: &mut FileDb, table: &str) -> Result<Vec<ConfigRow>> {
     Ok(db.config_rows(table)?)
@@ -57,36 +56,124 @@ pub(crate) fn export(
     db_path: &Path,
     name: &str,
     output: &Path,
-    version: InfobaseConfigSourceVersion,
-) -> Result<StorageImageSourceExportReport> {
-    if version == InfobaseConfigSourceVersion::V2_21 {
-        return export_named_active(db_path, name, output, version);
-    }
-    ensure!(
-        version == InfobaseConfigSourceVersion::V2_20,
-        "unclassified File source dialect"
+    requested: Option<InfobaseConfigSourceVersion>,
+) -> Result<(StorageImageSourceExportReport, InfobaseConfigSourceVersion)> {
+    // Bind the lexical destination before any reads, then retain this one
+    // held File descriptor through rendering AND the final atomic rename.
+    let mut held = None;
+    let result = atomic_output(
+        output,
+        || {
+            let mut db = open_active_source(db_path)?;
+            let version = match requested {
+                Some(version) => version,
+                None => infer_named_dialect(&mut db, name)?,
+            };
+            let captured = match version {
+                InfobaseConfigSourceVersion::V2_20 => capture_named_27(&mut db, name)?,
+                InfobaseConfigSourceVersion::V2_21 => capture_named_active(&mut db, name, version)?,
+            };
+            held = Some(db);
+            Ok((version, captured))
+        },
+        |(version, (image, base)), payload| {
+            let mut report = render_image(&image, payload, version, base)?;
+            report.output_dir = std::path::absolute(output)?;
+            Ok((report, version))
+        },
     );
-    let mut db = FileDb::open(db_path)?;
-    let registry = db.extension_registry()?;
+    drop(held);
+    result
+}
+
+fn legacy_selected_row<'a>(
+    registry: &'a [ExtensionRegistryRow],
+    name: &str,
+) -> Result<&'a ExtensionRegistryRow> {
+    validate_native_registry_inventory(&typed_inventory(registry)?)?;
+    let mut folded = BTreeSet::new();
+    ensure!(
+        registry
+            .iter()
+            .all(|row| folded.insert(row.name.trim_end_matches(' ').to_lowercase())),
+        "ambiguous extension registry name"
+    );
     // Native 8.3.27 accepts Cyrillic case changes and trailing ASCII spaces;
     // it does not require the caller to reproduce the stored spelling.
     let requested = name.trim_end_matches(' ').to_lowercase();
-    let mut matches = registry
+    let selected = registry
         .iter()
-        .filter(|row| row.name.to_lowercase() == requested);
-    let selected = matches
-        .next()
+        .find(|row| row.name == name)
+        .or_else(|| {
+            registry
+                .iter()
+                .find(|row| row.name.to_lowercase() == requested)
+        })
         .ok_or_else(|| MissingExtension(name.into()))?;
-    if matches.next().is_some() {
-        bail!("extension name {name:?} is ambiguous");
+    ensure!(
+        selected.scope == 1 && !selected.used_in_distributed_infobase,
+        "unclassified nonlocal selected extension"
+    );
+    Ok(selected)
+}
+
+/// Inference reads only the specified extension's effective manifest, not
+/// the main configuration or another extension's dialect. In particular a
+/// first 27 preparation can have no active digest yet.
+fn infer_named_dialect(db: &mut FileDb, name: &str) -> Result<InfobaseConfigSourceVersion> {
+    let registry = db.extension_registry_inventory_source()?;
+    let selected = legacy_selected_row(&registry, name)?;
+    let prefix = format!(
+        "{}__",
+        crate::mssql_extension_stage::extension_namespace_prefix(selected.physical_id)
+    );
+    let version = if db
+        .config_headers("CONFIGCASSAVE")?
+        .iter()
+        .any(|row| row.file_name.starts_with(&prefix))
+    {
+        let root = format!("{prefix}configinfo");
+        let rows = db.config_rows_named("CONFIGCASSAVE", &BTreeSet::from([root]))?;
+        let [row] = rows.as_slice() else {
+            bail!("the staged extension has no unique configinfo");
+        };
+        validate_part(row)?;
+        active_dialect(
+            CasManifest::decode_for_admission(&row.binary, &mut cas_check)?
+                .identity()
+                .storage_format,
+            None,
+        )?
+    } else {
+        let info =
+            crate::mssql_extensions::decode_file_extension_zipped_info(&selected.zipped_info)?;
+        let root = CasHash::parse_hex(&info.active_cas_root)?;
+        ensure!(
+            root.as_bytes() != &[0; 20],
+            "extension has no active configuration image"
+        );
+        let packed = read_selected_cas(db, &BTreeSet::from([root.to_hex()]))?
+            .remove(&root)
+            .context("File active extension CAS root is absent")?;
+        active_dialect(
+            CasManifest::decode_for_admission(&packed, &mut cas_check)?
+                .identity()
+                .storage_format,
+            None,
+        )?
+    };
+    if version == InfobaseConfigSourceVersion::V2_21 && selected.name != name {
+        return Err(MissingExtension(name.into()).into());
     }
-    let mut ids = BTreeSet::new();
-    if registry.iter().any(|row| !ids.insert(row.physical_id)) {
-        bail!("duplicate physical extension registry identity");
-    }
+    Ok(version)
+}
+
+fn capture_named_27(db: &mut FileDb, name: &str) -> Result<(StorageImage, BaseIndexProvider)> {
+    let registry = db.extension_registry_inventory_source()?;
+    let selected = legacy_selected_row(&registry, name)?;
     // A pending main configuration can change the base-reference indexes.
     // Its interaction with extension preparation has not been measured.
-    if !read_rows(&mut db, "CONFIGSAVE")?.is_empty() {
+    if !read_rows(db, "CONFIGSAVE")?.is_empty() {
         bail!("prepared main configuration is not supported for file extension export");
     }
     let info = crate::mssql_extensions::decode_file_extension_zipped_info(&selected.zipped_info)
@@ -96,7 +183,7 @@ pub(crate) fn export(
         crate::mssql_extension_stage::extension_namespace_prefix(selected.physical_id)
     );
     let mut active = BTreeMap::<CasHash, CasStorageRow>::new();
-    for row in read_rows(&mut db, "CONFIGCAS")? {
+    for row in read_rows(db, "CONFIGCAS")? {
         validate_part(&row)?;
         let hash = CasHash::parse_hex(&row.file_name)?;
         if active
@@ -108,7 +195,7 @@ pub(crate) fn export(
     }
     let mut staged = Vec::new();
     let mut names = BTreeSet::new();
-    for row in read_rows(&mut db, "CONFIGCASSAVE")? {
+    for row in read_rows(db, "CONFIGCASSAVE")? {
         let Some(logical) = row.file_name.strip_prefix(&prefix) else {
             continue;
         };
@@ -156,50 +243,9 @@ pub(crate) fn export(
         root
     };
     let image = resolve_file_cas_image(root, active.into_values().collect())?;
-    let base = crate::mssql_dump::file_extension_base_provider(&mut db, version)?;
-    let result = publish_named_image(&image, output, version, base);
-    // Keep db (and its read lock) alive through the named publication.
-    drop(db);
-    result
-}
-
-fn publish_named_image(
-    image: &StorageImage,
-    output: &Path,
-    version: InfobaseConfigSourceVersion,
-    base: BaseIndexProvider,
-) -> Result<StorageImageSourceExportReport> {
-    let stage = Stage(crate::mssql_extension_export::prepare_atomic_staging_root(
-        output,
-    )?);
-    let payload = stage.0.join("payload");
-    let mut report = crate::mssql_dump::extension::export_extension_image_to_source(
-        image,
-        &payload,
-        version,
-        Some(base),
-    )?;
-    if report.storage.failed != 0 || report.storage.opaque != 0 {
-        bail!(
-            "extension writer is incomplete: {} failed and {} opaque storage rows",
-            report.storage.failed,
-            report.storage.opaque
-        );
-    }
-    // Removing an existing empty directory is atomic with respect to its
-    // contents: a concurrent new file makes remove_dir fail, never gets deleted.
-    match fs::symlink_metadata(output) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => fs::remove_dir(output)?,
-        Ok(_) => bail!(
-            "refusing to replace non-directory or link {}",
-            output.display()
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    fs::rename(&payload, output)?;
-    report.output_dir = output.to_owned();
-    Ok(report)
+    let base =
+        crate::mssql_dump::file_extension_base_provider(db, InfobaseConfigSourceVersion::V2_20)?;
+    Ok((image, base))
 }
 
 fn open_active_source(db_path: &Path) -> Result<FileDb> {
@@ -279,13 +325,17 @@ fn settled(db: &mut FileDb) -> Result<()> {
 
 fn file_inventory(db: &mut FileDb) -> Result<Vec<NativeRegistryEntry>> {
     let rows = db.extension_registry_inventory_source()?;
+    typed_inventory(&rows)
+}
+
+fn typed_inventory(rows: &[ExtensionRegistryRow]) -> Result<Vec<NativeRegistryEntry>> {
     let mut entries = Vec::new();
     entries.try_reserve_exact(rows.len())?;
     for row in rows {
         crate::cancel::check()?;
         entries.push(NativeRegistryEntry::from_fields(
             row.physical_id,
-            row.name,
+            row.name.clone(),
             i64::from(row.order),
             i64::from(row.purpose),
             i64::from(row.scope),
@@ -302,8 +352,47 @@ fn cas_check() -> std::result::Result<(), crate::mssql_dump::cas::CasGraphError>
 }
 
 fn active_cas_rows(db: &mut FileDb) -> Result<BTreeMap<CasHash, Vec<u8>>> {
+    assemble_active_cas(read_rows(db, "CONFIGCAS")?)
+}
+
+/// Select exact carried names; an otherwise ignored case alias cannot make
+/// two physical names appear to be one admitted content-addressed row.
+fn read_selected_cas(
+    db: &mut FileDb,
+    names: &BTreeSet<String>,
+) -> Result<BTreeMap<CasHash, Vec<u8>>> {
+    if names.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    for row in db.config_headers("CONFIGCAS")? {
+        crate::cancel::check()?;
+        ensure!(
+            !names.contains(&row.file_name.to_ascii_lowercase()) || names.contains(&row.file_name),
+            "ambiguous selected File CAS row spelling"
+        );
+    }
+    assemble_active_cas(db.config_rows_named("CONFIGCAS", names)?)
+}
+
+fn selected_cas_graph(db: &mut FileDb, root: CasHash) -> Result<BTreeMap<CasHash, Vec<u8>>> {
+    let mut rows = read_selected_cas(db, &BTreeSet::from([root.to_hex()]))?;
+    let packed = rows
+        .get(&root)
+        .context("File active extension CAS root is absent")?;
+    let manifest = CasManifest::decode_for_admission(packed, &mut cas_check)?;
+    let names = manifest
+        .referenced_hashes()
+        .into_iter()
+        .filter(|hash| *hash != root)
+        .map(|hash| hash.to_hex())
+        .collect();
+    rows.extend(read_selected_cas(db, &names)?);
+    Ok(rows)
+}
+
+fn assemble_active_cas(physical: Vec<ConfigRow>) -> Result<BTreeMap<CasHash, Vec<u8>>> {
     let mut parts = BTreeMap::<CasHash, BTreeMap<u32, ConfigRow>>::new();
-    for row in read_rows(db, "CONFIGCAS")? {
+    for row in physical {
         crate::cancel::check()?;
         let hash = CasHash::parse_hex(&row.file_name)?;
         ensure!(
@@ -343,7 +432,7 @@ fn active_cas_rows(db: &mut FileDb) -> Result<BTreeMap<CasHash, Vec<u8>>> {
         );
         // Only reachable rows enter an image, but their physical addresses
         // must remain exact; no row is renamed or borrowed from another DB.
-        crate::mssql_dump::cas::validate_content_bytes(hash, &packed, &mut cas_check)?;
+        validate_content_bytes(hash, &packed, &mut cas_check)?;
         rows.insert(hash, packed);
     }
     Ok(rows)
@@ -375,7 +464,7 @@ fn active_file_image(
     let packed = active
         .get(&root)
         .context("File active extension CAS root is absent")?;
-    crate::mssql_dump::cas::validate_content_bytes(root, packed, &mut cas_check)?;
+    validate_content_bytes(root, packed, &mut cas_check)?;
     let manifest = CasManifest::decode_for_admission(packed, &mut cas_check)?;
     let version = active_dialect(manifest.identity().storage_format, requested)?;
     let mut reachable = manifest.referenced_hashes();
@@ -408,34 +497,21 @@ fn active_file_image(
     Ok((version, image))
 }
 
-fn export_named_active(
-    db_path: &Path,
+fn selected_active_root(entries: &[NativeRegistryEntry], name: &str) -> Result<CasHash> {
+    named_local_active_root(entries, name)?.ok_or_else(|| MissingExtension(name.into()).into())
+}
+
+fn capture_named_active(
+    db: &mut FileDb,
     name: &str,
-    output: &Path,
     version: InfobaseConfigSourceVersion,
-) -> Result<StorageImageSourceExportReport> {
-    let mut db = open_active_source(db_path)?;
-    settled(&mut db)?;
-    let roots = all_local_active_roots(&file_inventory(&mut db)?)?;
-    let root = roots
-        .iter()
-        .find(|(stored, _)| stored == name)
-        .map(|(_, root)| *root)
-        .ok_or_else(|| MissingExtension(name.into()))?;
-    let active = active_cas_rows(&mut db)?;
-    let (version, image) = active_file_image(root, &active, Some(version))?;
-    let base = crate::mssql_dump::file_extension_active_base_provider(&mut db)?;
-    let result = atomic_output(
-        output,
-        || Ok(()),
-        |(), payload| {
-            let mut report = render_image(&image, payload, version, base)?;
-            report.output_dir = output.to_owned();
-            Ok(report)
-        },
-    );
-    drop(db);
-    result
+) -> Result<(StorageImage, BaseIndexProvider)> {
+    settled(db)?;
+    let root = selected_active_root(&file_inventory(db)?, name)?;
+    let active = selected_cas_graph(db, root)?;
+    let (_, image) = active_file_image(root, &active, Some(version))?;
+    let base = crate::mssql_dump::file_extension_active_base_provider(db)?;
+    Ok((image, base))
 }
 
 pub(crate) fn export_all(
@@ -477,6 +553,7 @@ fn resolve_file_cas_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn named_active_selection_allows_an_unrelated_distributed_flag_but_not_ambiguous_inventory() {

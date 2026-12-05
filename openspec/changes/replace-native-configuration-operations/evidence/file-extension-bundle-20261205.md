@@ -46,6 +46,22 @@ provenance, missing or corrupted referenced CAS payloads, and preservation of
 the older 27-only CAS reader's profile refusal. Source File accounting and
 inventory tests retain cancellation and reject next-generation registry rows.
 
+The follow-up named-export review tightens output custody for both dialects:
+the caller's lexical path, including links in existing ancestors, is checked
+by the shared atomic publisher, without canonicalizing or creating the
+destination during a main-configuration platform probe. An implicit dialect
+is selected from the requested extension's own effective configinfo (the
+27 prepared configinfo when present, otherwise its active CAS manifest)
+under the same retained File descriptor. 27 prepared lookup and its measured
+case/trailing-space behavior remain separate. 85 named selection validates
+the complete typed registry but selects only one local extension; unrelated
+distributed-use flags alone do not exclude that selected local root. Its
+reachable CAS payloads are selected in bulk after the exact root, not read
+from unrelated extensions. New regressions cover implicit active/prepared
+27 fixture hashes, missing name without parent creation, Unix linked empty
+destination/ancestor, selected local root in a registry with an unrelated
+distributed-use flag, ambiguity and missing-name refusal.
+
 The implementation was prepared in an isolated source-only worktree.
 No new native, SQL, File-infobase or Cargo runs were performed, and no lab
 images or raw dumps were copied. The root integration target must compile
