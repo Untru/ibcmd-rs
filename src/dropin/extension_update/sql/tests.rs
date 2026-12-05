@@ -114,6 +114,7 @@ enum Scenario {
     BundleNonlocal,
     BundleEmpty,
     BundleCommitRollback,
+    BundleBadBase,
 }
 
 fn bundle_fixture(
@@ -334,7 +335,7 @@ impl SqlSession for MockMssql {
 
 #[test]
 fn mssql_precommit_rejects_drift_and_only_accepts_exact_postimage() {
-    let work = mssql_work("synthetic_test").unwrap();
+    let work = mssql_work("synthetic_test", true).unwrap();
     for relation in MSSQL_RELATIONS {
         assert!(work.contains(&format!("dbo.[{relation}]")));
     }
@@ -374,6 +375,207 @@ fn mssql_precommit_rejects_drift_and_only_accepts_exact_postimage() {
                 assert_eq!(session.rows[&[2; 16]], before[&[2; 16]]);
                 assert_eq!(session.rows[&[1; 16]].epoch, Epoch::Ms(3u64.to_be_bytes()));
             }
+        }
+    }
+}
+
+// Reuse the measured update mock's settled schema and CAS part reader, but
+// the bundle's registry and base reads are a separate, strictly read-only
+// contract. Unexpected queries, including any write, fail the mock.
+struct MockBundleMssql {
+    inner: MockMssql,
+    queries: Vec<String>,
+}
+impl SqlSession for MockBundleMssql {
+    fn read_rows(
+        &mut self,
+        q: &str,
+        params: &[SqlParam<'_>],
+        each: &mut dyn FnMut(SqlRow) -> Result<()>,
+    ) -> Result<()> {
+        use SqlValue::Int as I;
+        self.queries.push(q.to_owned());
+        assert!(
+            q.starts_with("SELECT"),
+            "unexpected MSSQL bundle mutation: {q}"
+        );
+        if q.starts_with("SELECT OBJECT_NAME(c.object_id)") && q.contains("'dbo.ConfigCAS'") {
+            for table in [
+                "Config",
+                "ConfigSave",
+                "ConfigCAS",
+                "ConfigCASSave",
+                "Params",
+            ] {
+                for (n, (name, kind, width, precision, scale)) in
+                    S::MSSQL_STORAGE_COLUMNS.iter().enumerate()
+                {
+                    each(sr(vec![
+                        text(table),
+                        I((n + 1) as i64),
+                        text(*name),
+                        text(*kind),
+                        I(
+                            if self.inner.scenario == Scenario::StorageCatalog
+                                && table == "ConfigCAS"
+                            {
+                                width + 1
+                            } else {
+                                *width
+                            },
+                        ),
+                        I(*precision),
+                        I(*scale),
+                        I(1),
+                    ]))?;
+                }
+            }
+        } else if q.starts_with("SELECT DISTINCT CONVERT(varbinary(256),FileName)") {
+            if self.inner.scenario == Scenario::BundleBadBase {
+                each(sr(vec![binary(
+                    "root"
+                        .encode_utf16()
+                        .flat_map(u16::to_le_bytes)
+                        .collect::<Vec<_>>(),
+                )]))?;
+            }
+        } else if q.starts_with("SELECT CONVERT(varbinary(256),FileName)") {
+            // The bad base advertises a descriptor row but has no matching
+            // physical parts. The complete census must not become empty.
+            assert_eq!(self.inner.scenario, Scenario::BundleBadBase);
+        } else if q.starts_with("SELECT CONVERT(varbinary(max),_IDRRef)") {
+            assert!(!q.contains("_UpdateTime") && !q.contains("_Version"));
+            for row in self.inner.rows.values() {
+                each(sr(vec![
+                    binary(row.id),
+                    text(&row.name),
+                    I(row.order),
+                    I(row.purpose),
+                    I(row.scope),
+                    binary([u8::from(row.distributed)]),
+                    binary(&row.blob),
+                    text(&row.master),
+                ]))?;
+            }
+        } else if q.starts_with("SELECT COUNT_BIG(*),COALESCE(MAX(DATALENGTH(_ExtName))")
+            || q.starts_with("SELECT COUNT_BIG(*), COALESCE(MAX(DATALENGTH(_ExtName))")
+        {
+            each(sr(vec![
+                I(self.inner.rows.len() as i64),
+                I(40),
+                I(200),
+                I(68),
+            ]))?;
+        } else {
+            self.inner.read_rows(q, params, each)?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn mssql_bundle_uses_only_one_held_read_session_and_all_local_peers() {
+    use crate::dropin::mssql_extension_bundle::read_bundle_for_test;
+    use crate::legacy_version::InfobaseConfigSourceVersion as V;
+    let work = mssql_work("synthetic_test", false).unwrap();
+    assert!(
+        work.contains("BEGIN TRANSACTION")
+            && work.contains("VIEW DEFINITION")
+            && work.contains("sys.security_predicates")
+    );
+    assert!(!work.contains("TABLOCKX") && !work.contains("UPDATE dbo."));
+    for relation in MSSQL_RELATIONS {
+        assert!(work.contains(&format!("dbo.[{relation}] WITH (TABLOCK,HOLDLOCK)")));
+    }
+    for (profile, version, other_version) in
+        [(80327, V::V2_20, V::V2_21), (80501, V::V2_21, V::V2_20)]
+    {
+        for (scenario, requested, valid, registered_count, image_count, cas_reads, base_reads) in [
+            (Scenario::BundleDistinct, Some(version), true, 2, 2, 4, 1),
+            (Scenario::BundleMixedDialect, None, true, 2, 2, 4, 1),
+            (
+                Scenario::BundleMixedDialect,
+                Some(version),
+                false,
+                2,
+                1,
+                4,
+                1,
+            ),
+            (Scenario::BundleLateMissing, None, false, 2, 1, 4, 1),
+            (Scenario::BundleNonlocal, None, false, 0, 0, 0, 0),
+            (Scenario::BundleEmpty, None, true, 0, 0, 0, 0),
+            (Scenario::BundleBadBase, None, false, 2, 0, 0, 1),
+            (Scenario::StorageCatalog, None, false, 0, 0, 0, 0),
+            (Scenario::Pending, None, false, 0, 0, 0, 0),
+        ] {
+            let (mut rows, cas) = bundle_fixture(profile, scenario);
+            for row in rows.values_mut() {
+                row.epoch = Epoch::Ms(2u64.to_be_bytes());
+            }
+            let before = rows.clone();
+            let mut session = MockBundleMssql {
+                inner: MockMssql {
+                    rows,
+                    cas,
+                    scenario,
+                    updated: false,
+                },
+                queries: Vec::new(),
+            };
+            let mut registered = Vec::new();
+            let mut images = Vec::new();
+            let result =
+                read_bundle_for_test(&mut session, requested, &mut registered, &mut images);
+            assert_eq!(result.is_ok(), valid, "{profile}/{scenario:?}: {result:?}");
+            assert_eq!(registered.len(), registered_count);
+            if registered_count != 0 {
+                assert_eq!(registered, ["CoverageProbe", "OtherProbe"]);
+            }
+            assert_eq!(images.len(), image_count);
+            if image_count != 0 {
+                assert_eq!(images[0], ("CoverageProbe".to_owned(), version, 1));
+            }
+            if image_count == 2 {
+                assert_eq!(
+                    images[1],
+                    (
+                        "OtherProbe".to_owned(),
+                        if scenario == Scenario::BundleMixedDialect {
+                            other_version
+                        } else {
+                            version
+                        },
+                        1
+                    )
+                );
+            }
+            assert_eq!(session.inner.rows, before);
+            assert!(!session.inner.updated);
+            assert_eq!(
+                session
+                    .queries
+                    .iter()
+                    .filter(|q| q.starts_with("SELECT CONVERT(nvarchar(max),FileName)"))
+                    .count(),
+                cas_reads
+            );
+            assert_eq!(
+                session
+                    .queries
+                    .iter()
+                    .filter(|q| q.starts_with("SELECT DISTINCT CONVERT(varbinary(256),FileName)"))
+                    .count(),
+                base_reads
+            );
+            assert!(
+                session
+                    .queries
+                    .iter()
+                    .filter(|q| q.starts_with("SELECT CONVERT(varbinary(max),_IDRRef)"))
+                    .count()
+                    <= 1
+            );
         }
     }
 }
