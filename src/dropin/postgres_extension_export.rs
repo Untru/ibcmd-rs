@@ -109,6 +109,31 @@ fn active_image(
     Ok((image, version))
 }
 
+pub(super) fn capture_active_archive(
+    target: &PgTarget,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<super::extension_save::ActiveArchive> {
+    with_pg_read_snapshot(target, |connection| {
+        protect_pg(connection, false)?;
+        require_pg_snapshot(connection)?;
+        storage_layout(connection)?;
+        require_pg_snapshot(connection)?;
+        pg_settled(connection)?;
+        require_pg_snapshot(connection)?;
+        let inventory = postgres_inventory(connection)?;
+        let root = named_local_active_root(&inventory, name)?
+            .ok_or_else(|| MissingExtension(name.into()))?;
+        let (_, rows) = read_active_cas_graph(root, |hash| {
+            require_pg_snapshot(connection)?;
+            let parts = pg_cas(connection, hash)?;
+            require_pg_snapshot(connection)?;
+            Ok(parts)
+        })?;
+        super::extension_save::archive_rows(root, rows, requested)
+    })
+}
+
 /// Read and render each registered peer under one protected PostgreSQL
 /// generation. The sink only stages output: this function returns success
 /// after the transaction owner confirms COMMIT, not after the last image.

@@ -645,19 +645,21 @@ fn save_starts_in_the_platforms_words_and_stops_at_the_connection() {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
     assert_eq!(report["ok"], false);
     assert_eq!(report["operation"], "infobase config save");
-    // `--extension` is the platform's, not served yet; a missing file is the
-    // command line's error
-    assert_refused(
-        &[
-            "infobase",
-            "config",
-            "save",
-            "--db-name=b",
-            "--extension=E",
-            "x.cf",
-        ],
-        "Параметр `--extension` команды `infobase config save` не поддерживается",
-    );
+    // The settled named CFE path is admitted, but refuses an occupied
+    // destination before connecting or changing that prior artifact.
+    let cfe = out.path().join("occupied.cfe");
+    fs::write(&cfe, b"prior CFE").unwrap();
+    let named = run(&[
+        "infobase",
+        "config",
+        "save",
+        "--db-name=b",
+        "--extension=E",
+        cfe.to_str().unwrap(),
+    ]);
+    assert!(!named.status.success());
+    assert!(String::from_utf8_lossy(&named.stderr).contains("save output already exists"));
+    assert_eq!(fs::read(&cfe).unwrap(), b"prior CFE");
     assert_malformed(
         &["infobase", "config", "save", "--db-name=b"],
         "Не указано значение параметра: путь к файлу конфигурации",

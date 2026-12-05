@@ -501,6 +501,23 @@ fn selected_active_root(entries: &[NativeRegistryEntry], name: &str) -> Result<C
     named_local_active_root(entries, name)?.ok_or_else(|| MissingExtension(name.into()).into())
 }
 
+pub(crate) fn capture_active_archive(
+    db_path: &Path,
+    name: &str,
+    requested: Option<InfobaseConfigSourceVersion>,
+) -> Result<crate::dropin::extension_save::ActiveArchive> {
+    let mut db = open_active_source(db_path)?;
+    settled(&mut db)?;
+    let root = selected_active_root(&file_inventory(&mut db)?, name)?;
+    let rows = selected_cas_graph(&mut db, root)?;
+    crate::dropin::extension_save::archive_rows(
+        root,
+        rows.into_iter()
+            .map(|(hash, packed)| CasStorageRow::new(hash, packed)),
+        requested,
+    )
+}
+
 fn capture_named_active(
     db: &mut FileDb,
     name: &str,

@@ -268,7 +268,7 @@ const IMPORT_FILES_OPTIONS: &[OptSpec] = &[
 ];
 
 /// `config save [--db] [--extension=<name>] <path>`: the native options (the
-/// issue's syntax, Untru/ibcmd-rs#352); `--extension` is refused by name.
+/// issue's syntax, Untru/ibcmd-rs#352); settled local extensions use CFE.
 const SAVE_OPTIONS: &[OptSpec] = &[
     flag(Opt::Db, &["db"], None),
     valued(Opt::Extension, &["extension"], Some('e')),
@@ -1629,10 +1629,10 @@ fn parse_generation_id(scan: &Scan) -> Result<Invocation, Refusal> {
 }
 
 fn local_main_read(scan: &Scan) -> Result<Common, Refusal> {
-    local_read(scan, false)
+    local_read(scan, false, false)
 }
 
-fn local_read(scan: &Scan, takes_path: bool) -> Result<Common, Refusal> {
+fn local_read(scan: &Scan, takes_path: bool, named_extension: bool) -> Result<Common, Refusal> {
     if let Some(error) = scan.error.clone() {
         return Err(error);
     }
@@ -1667,6 +1667,9 @@ fn local_read(scan: &Scan, takes_path: bool) -> Result<Common, Refusal> {
         Opt::ClntNotifData,
         Opt::WebsocketData,
     ] {
+        if named_extension && opt == Opt::Extension {
+            continue;
+        }
         if let Some(spelled) = scan.spelled(opt) {
             return Err(Refusal::UnsupportedOption {
                 option: spelled.to_string(),
@@ -1681,7 +1684,7 @@ fn local_read(scan: &Scan, takes_path: bool) -> Result<Common, Refusal> {
 }
 
 fn parse_all_extension_export(scan: &Scan) -> Result<Invocation, Refusal> {
-    let common = local_read(scan, true)?;
+    let common = local_read(scan, true, false)?;
     for opt in [
         Opt::Base,
         Opt::File,
@@ -1856,13 +1859,11 @@ fn parse_save(scan: &Scan) -> Result<Invocation, Refusal> {
             return Err(Refusal::UnsupportedServer(spelled.to_string()));
         }
     }
-    if let Some(spelled) = scan.spelled(Opt::Extension) {
-        return Err(Refusal::UnsupportedOption {
-            option: spelled.to_string(),
-            command: scan.command(),
-        });
-    }
-    let common = common(scan)?;
+    let common = if scan.has(Opt::Extension) {
+        local_read(scan, true, true)?
+    } else {
+        common(scan)?
+    };
     let path = match scan.arguments.as_slice() {
         [] => {
             return Err(Refusal::MissingValue(
@@ -3532,7 +3533,17 @@ mod tests {
             }
         }
         for option in ["--user=admin", "--remote=localhost", "--sqlcmd=unused"] {
-            assert!(parse(&["config", "save", "--db-name=b", "--extension=E", option, "out.cfe"]).is_err());
+            assert!(
+                parse(&[
+                    "config",
+                    "save",
+                    "--db-name=b",
+                    "--extension=E",
+                    option,
+                    "out.cfe"
+                ])
+                .is_err()
+            );
         }
         assert_eq!(
             parse(&["config", "save", "--db-name=b"]),

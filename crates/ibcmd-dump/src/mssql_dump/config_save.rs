@@ -56,7 +56,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use ibcmd_cf::bootstrap::{BootstrapCfProfile, publish_bootstrap_patch_new_with_policy};
+use ibcmd_cf::bootstrap::{
+    BootstrapCfProfile, BootstrapPublicationCustody,
+    publish_bootstrap_patch_new_guarded_with_policy, publish_bootstrap_patch_new_with_policy,
+};
 use ibcmd_core::artifact::StorageProfileId;
 use ibcmd_core::limits::ResourceLimits;
 use ibcmd_core::source_policy::SourceOperationPolicy;
@@ -592,6 +595,38 @@ pub fn write_rows_cf_with_policy(
     policy: SourceOperationPolicy,
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<RowsCf> {
+    write_rows_container(rows, output, overwrite, false, policy, check, None)
+}
+
+/// Publish a new CFE from an independently verified, complete packed CAS
+/// graph (including its original configinfo). Never replace an existing file.
+#[doc(hidden)]
+pub fn write_rows_cfe_with_policy(
+    rows: BTreeMap<String, Vec<u8>>,
+    output: &Path,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    custody: &mut dyn BootstrapPublicationCustody,
+) -> Result<RowsCf> {
+    write_rows_container(
+        rows,
+        output,
+        false,
+        true,
+        SourceOperationPolicy::Source,
+        check,
+        Some(custody),
+    )
+}
+
+fn write_rows_container(
+    rows: BTreeMap<String, Vec<u8>>,
+    output: &Path,
+    overwrite: bool,
+    extension: bool,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    custody: Option<&mut dyn BootstrapPublicationCustody>,
+) -> Result<RowsCf> {
     check()?;
     let elements = rows.len();
     let storage_word =
@@ -647,13 +682,22 @@ pub fn write_rows_cf_with_policy(
         // synthetic quota, but still validates and accounts for every entry.
         StoragePatch::from_owned_entries(entries, policy, check)?
     };
-    let profile = BootstrapCfProfile::new(
+    let mut profile = BootstrapCfProfile::new(
         Revision::Format15,
         storage_word,
         StorageProfileId::parse(STORAGE_PROFILE)?,
     );
+    if extension {
+        profile = profile.with_extension();
+    }
     let limits = ResourceLimits::for_input_bytes(packed_bytes);
-    let report = publish(patch, profile, output, limits, overwrite, policy, check)?;
+    let report = if let Some(custody) = custody {
+        publish_bootstrap_patch_new_guarded_with_policy(
+            patch, profile, output, limits, policy, check, custody,
+        )?
+    } else {
+        publish(patch, profile, output, limits, overwrite, policy, check)?
+    };
     Ok(RowsCf {
         elements,
         packed_bytes,

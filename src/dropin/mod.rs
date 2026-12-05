@@ -39,6 +39,7 @@ mod extension;
 pub(crate) mod extension_bundle;
 pub(crate) mod extension_output;
 mod extension_query;
+pub(crate) mod extension_save;
 mod extension_update;
 mod file_apply;
 mod generation_id;
@@ -912,6 +913,18 @@ fn run_save(mut request: SaveRequest) -> i32 {
     if let Err(message) = read_requested_password(&mut request.common) {
         SAVE.start();
         return SAVE.fail_with(&message, report.as_deref());
+    }
+    if request.common.extension.is_some() {
+        SAVE.start();
+        return match extension_save::save(&request) {
+            Ok(value) => {
+                let path = request.path.to_string_lossy();
+                #[cfg(windows)]
+                let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
+                SAVE.succeed_with_suffix(report.as_deref(), &value, format_args!(": {path}"))
+            }
+            Err(error) => SAVE.fail_with(&format!("{error:#}"), report.as_deref()),
+        };
     }
     let args = save_args(&request);
     SAVE.start();

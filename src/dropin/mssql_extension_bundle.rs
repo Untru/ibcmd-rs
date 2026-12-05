@@ -123,6 +123,33 @@ pub(crate) fn export_all(
     })
 }
 
+pub(super) fn capture_active_archive(
+    sql: &SqlExec,
+    database: &str,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<super::extension_save::ActiveArchive> {
+    let client = sql
+        .client()
+        .context("extension save requires the built-in SQL Server client")?;
+    let mut archive = None;
+    client.run_script_with_precommit(
+        &mssql_work(database, false)?,
+        ScriptVariables::Refuse,
+        &mut |session| {
+            storage_layout(session)?;
+            ms_settled(session)?;
+            let inventory = mssql_inventory(session)?;
+            let root = ibcmd_mssql_extensions::registry::named_local_active_root(&inventory, name)?
+                .ok_or_else(|| crate::file_extension_export::MissingExtension(name.into()))?;
+            let (_, rows) = read_active_cas_graph(root, |hash| ms_cas(session, hash))?;
+            archive = Some(super::extension_save::archive_rows(root, rows, requested)?);
+            Ok(())
+        },
+    )?;
+    archive.context("extension save did not capture a protected SQL generation")
+}
+
 #[cfg(test)]
 pub(super) fn read_bundle_for_test(
     session: &mut dyn SqlSession,
