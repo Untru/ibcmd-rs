@@ -563,15 +563,28 @@ impl XdtoModel {
         properties: &[String],
         keys: &[String],
     ) -> Result<()> {
+        let text = Self::information_register_block(name, periodic, recorder, properties, keys)?;
+        let at = self
+            .xml
+            .find("\t</package>")
+            .context("initial XDTO model has no package end")?;
+        self.xml.insert_str(at, &text);
+        Ok(())
+    }
+
+    /// One complete family block used by both initial and retained publication.
+    pub(crate) fn information_register_block(
+        name: &str,
+        periodic: bool,
+        recorder: Option<&str>,
+        properties: &[String],
+        keys: &[String],
+    ) -> Result<String> {
         ensure!(
             is_ncname(&format!("InformationRegisterRecord.{name}")),
             "invalid information register XDTO name"
         );
         let name = escape_xml_text(name);
-        let at = self
-            .xml
-            .find("\t</package>")
-            .context("initial XDTO model has no package end")?;
         let mut required = String::new();
         let mut optional = String::new();
         if let Some(recorder) = recorder {
@@ -598,8 +611,7 @@ impl XdtoModel {
             text.push_str(property);
         }
         text.push_str("\t\t</objectType>\r\n");
-        self.xml.insert_str(at, &text);
-        Ok(())
+        Ok(text)
     }
 
     pub(crate) fn append_initial_accumulation_register(

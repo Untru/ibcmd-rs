@@ -552,6 +552,22 @@ impl Plan {
             .filter(|table| !table.create)
     }
 
+    /// A register's dimension key cannot be recreated from an altered
+    /// physical index preimage. Its old columns and unchanged target key
+    /// were both bound to complete typed schema entries by the planner.
+    pub(super) fn register_source_relations(&self) -> impl Iterator<Item = PhysicalTable> + '_ {
+        self.objects
+            .iter()
+            .filter(|object| object.kind == ObjectKind::InformationRegister)
+            .flat_map(|object| object.tables.iter())
+            .filter(|table| !table.create)
+            .map(|table| {
+                let mut before = table.table.clone();
+                before.columns = table.old_columns.clone();
+                before
+            })
+    }
+
     /// Non-mutating application relation witnesses for retained owners.
     pub fn read_only_relations(&self) -> impl Iterator<Item = &PhysicalTable> {
         self.objects
@@ -1233,8 +1249,13 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
                     } else if let [family] = owner.as_slice()
                         && let Some(kind) = ObjectKind::retained_physical(family)
                     {
-                        crate::restructure::object::RetainedPhysicalOwner::parse(kind, &parsed)
-                            .map(ObjectFacts::RetainedPhysical)
+                        if kind == ObjectKind::InformationRegister {
+                            crate::restructure::object::RetainedInformationRegister::parse(&parsed)
+                                .map(ObjectFacts::RetainedInformationRegister)
+                        } else {
+                            crate::restructure::object::RetainedPhysicalOwner::parse(kind, &parsed)
+                                .map(ObjectFacts::RetainedPhysical)
+                        }
                     } else {
                         Err(original).with_context(|| {
                             format!(
@@ -1261,14 +1282,26 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             number,
         });
     }
-    let has_retained_physical = prepared
+    let has_retained_physical = prepared.iter().any(|item| {
+        matches!(
+            item.old,
+            ObjectFacts::RetainedPhysical(_) | ObjectFacts::RetainedInformationRegister(_)
+        )
+    });
+    let has_register = prepared
         .iter()
-        .any(|item| matches!(item.old, ObjectFacts::RetainedPhysical(_)));
+        .any(|item| item.old.kind() == ObjectKind::InformationRegister);
+    anyhow::ensure!(
+        !has_register
+            || (!options.skip_registry && !options.skip_xdto && options.method == Method::Rebuild),
+        "register own attribute publication requires complete typed rebuild and cache updates"
+    );
     anyhow::ensure!(
         created.is_empty() || !has_retained_physical,
         "mixed creation and retained physical-family allocation order has not been established"
     );
-    if options.name_allocation == NameAllocation::Platform85_1529
+    if has_register
+        || options.name_allocation == NameAllocation::Platform85_1529
         || prepared.iter().any(|item| {
             matches!(
                 item.old,
@@ -1440,7 +1473,11 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         );
         numbers
     } else {
-        BTreeSet::new()
+        objects
+            .iter()
+            .filter(|object| object.kind == ObjectKind::InformationRegister)
+            .flat_map(|object| object.additions.iter().map(|addition| addition.number))
+            .collect()
     };
     let mut retiring_field_owners = BTreeMap::new();
     for object in &objects {
@@ -1690,6 +1727,15 @@ fn plan_object(
         .with_context(|| format!("the stored DBSchema has no table {object}"))?;
     let old_view = stored.schema.view(old_position)?;
     let old_fields = old_view.fields()?;
+    if let ObjectFacts::RetainedInformationRegister(register) = &item.old {
+        stored.references.require_information_register(register)?;
+        let expected =
+            register.entry(stored.main_names, |member| stored.references.types(member))?;
+        anyhow::ensure!(
+            expected == stored.schema.tables()[old_position],
+            "register logical table differs from the complete typed preimage"
+        );
+    }
     if let ObjectFacts::ExchangePlan(node) = &item.old {
         stored.references.require_owner(
             &node.uuid,
@@ -1753,6 +1799,7 @@ fn plan_object(
                 ObjectFacts::Document(_)
                     | ObjectFacts::ExchangePlan(_)
                     | ObjectFacts::RetainedPhysical(_)
+                    | ObjectFacts::RetainedInformationRegister(_)
             ) {
             Some(typed?)
         } else {
@@ -1884,10 +1931,17 @@ fn plan_object(
                     })?
                     + 1
             }
-            None => fields_now
-                .iter()
-                .rposition(|candidate| kind.standard_fields().contains(&candidate.name.as_str()))
-                .map_or(0, |last| last + 1),
+            None => match new_facts {
+                ObjectFacts::RetainedInformationRegister(register) => {
+                    register.dimensions.len() + register.resources.len()
+                }
+                _ => fields_now
+                    .iter()
+                    .rposition(|candidate| {
+                        kind.standard_fields().contains(&candidate.name.as_str())
+                    })
+                    .map_or(0, |last| last + 1),
+            },
         };
         fields_now.insert(position, field.clone());
         additions.push(Addition {
@@ -2004,6 +2058,15 @@ fn plan_object(
     }
 
     let new_view = TableView::new(&entry)?;
+    if let ObjectFacts::RetainedInformationRegister(register) = new_facts {
+        let expected = register.entry(&running.names_after, |member| {
+            stored.references.types(member)
+        })?;
+        anyhow::ensure!(
+            expected == entry,
+            "register logical table differs from the complete typed target"
+        );
+    }
     let old_tables = physical_tables(&old_view)?;
     let new_tables = physical_tables(&new_view)?;
     let sources: Vec<_> = old_tables.iter().map(|table| table.name.as_str()).collect();
@@ -2450,6 +2513,28 @@ fn xdto_update(
         let mut count = 0usize;
         for (item, object) in prepared.iter().zip(objects) {
             let kind = item.new.kind();
+            if let (
+                ObjectFacts::RetainedInformationRegister(before),
+                ObjectFacts::RetainedInformationRegister(after),
+            ) = (&item.old, &item.new)
+            {
+                use crate::restructure::caches::xdto_types::XdtoModel;
+                use ibcmd_restructure::schema::information_register_layout as layout;
+                let block = |register: &crate::restructure::object::RetainedInformationRegister| -> Result<String> {
+                    let properties = register.members().map(|(_, member)| references.information_register_xdto_property(member, false)).collect::<Result<Vec<_>>>()?;
+                    let keys = register.dimensions.iter().map(|member| references.information_register_xdto_property(member, true)).collect::<Result<Vec<_>>>()?;
+                    XdtoModel::information_register_block(&register.name, false, None, &properties, &keys)
+                };
+                let types = [
+                    layout::RECORD_XDTO,
+                    layout::RECORD_SET_XDTO,
+                    layout::RECORD_KEY_XDTO,
+                ]
+                .map(|kind| format!("{kind}.{}", before.name));
+                model.replace_exact_type_block(&block(before)?, &block(after)?, &types)?;
+                count += object.additions.len() + object.removals.len();
+                continue;
+            }
             let type_name = format!("{}.{}", kind.xdto_object(), item.new.name());
             let attributes = item.new.attributes();
             for removal in &object.removals {
@@ -2535,6 +2620,11 @@ fn registry_update(
         .iter()
         .flat_map(|object| object.removals.iter().map(|removal| removal.uuid.clone()))
         .collect();
+    for item in prepared {
+        if let ObjectFacts::RetainedInformationRegister(register) = &item.old {
+            register.require_registry(&text, &configuration_uuid(&inputs.root_row)?)?;
+        }
+    }
     if !removed.is_empty() {
         let main = crate::si::parse(&text)
             .context("the object registry does not parse before retirement")?;
@@ -2564,6 +2654,11 @@ fn registry_update(
     let count: usize = added.iter().map(BTreeSet::len).sum();
     if count > 0 {
         updated = registry::add_attributes(&updated, &additions)?;
+    }
+    for item in prepared {
+        if let ObjectFacts::RetainedInformationRegister(register) = &item.new {
+            register.require_registry(&updated, &configuration_uuid(&inputs.root_row)?)?;
+        }
     }
     Ok(RowText {
         name: name.clone(),
@@ -2610,6 +2705,13 @@ fn check_object(old: &ObjectFacts, new: &ObjectFacts, change: &Change) -> Result
             true
         }
         (ObjectFacts::RetainedPhysical(before), ObjectFacts::RetainedPhysical(after)) => {
+            before.check_attribute_membership(after)?;
+            true
+        }
+        (
+            ObjectFacts::RetainedInformationRegister(before),
+            ObjectFacts::RetainedInformationRegister(after),
+        ) => {
             before.check_attribute_membership(after)?;
             true
         }
@@ -2987,6 +3089,15 @@ impl Plan {
                 Phase::Guard,
                 format!("verify the retained companion {}", relation.name),
                 crate::restructure::script::read_only_relation_guard(relation),
+                Vec::new(),
+                None,
+            );
+        }
+        for relation in self.register_source_relations() {
+            push(
+                Phase::Guard,
+                format!("verify source register key and fields {}", relation.name),
+                crate::restructure::script::read_only_relation_guard(&relation),
                 Vec::new(),
                 None,
             );

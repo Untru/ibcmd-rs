@@ -66,12 +66,33 @@ pub fn add_attributes(text: &[u8], objects: &[ObjectAdditions<'_>]) -> Result<Ve
             if pending.is_empty() {
                 return Ok(());
             }
-            let at = main.place(
-                object.owner,
-                kind,
-                previous.map(|attribute| attribute.uuid.as_str()),
-                next.map(|attribute| attribute.uuid.as_str()),
-            )?;
+            let at = if object.kind == ObjectKind::InformationRegister
+                && previous.is_none()
+                && next.is_none()
+            {
+                // Exact order from initial register publication. Even a
+                // first Attribute in a database has a retained Dimension
+                // anchor; the register's complete census was checked by the
+                // planner before and is checked again after the splice.
+                use ibcmd_restructure::schema::information_register_layout as layout;
+                let owner = main
+                    .index_of(object.owner)
+                    .context("register registry owner absent")?;
+                let dimension = main
+                    .kind_of_class(layout::DIMENSION_CLASS)
+                    .context("register registry dimension class absent")?;
+                main.children(owner)
+                    .into_iter()
+                    .find(|&child| main.records[child].kind == dimension)
+                    .context("register registry dimension anchor absent")?
+            } else {
+                main.place(
+                    object.owner,
+                    kind,
+                    previous.map(|attribute| attribute.uuid.as_str()),
+                    next.map(|attribute| attribute.uuid.as_str()),
+                )?
+            };
             let records = pending
                 .drain(..)
                 .map(|attribute| NewRecord {

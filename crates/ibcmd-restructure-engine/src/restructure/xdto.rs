@@ -160,6 +160,37 @@ impl Model {
     pub fn remove_property(&mut self, object_type: &str, name: &str) -> Result<()> {
         delete_property(&mut self.parts, object_type, name)
     }
+
+    /// Replace exactly one typed family block after attesting every one of
+    /// its old object types. In particular, a register RecordKey or RecordSet
+    /// drift cannot masquerade as an ordinary Record attribute addition.
+    pub(crate) fn replace_exact_type_block(
+        &mut self,
+        before: &str,
+        after: &str,
+        types: &[String],
+    ) -> Result<()> {
+        let xml = std::str::from_utf8(&self.parts.xml).context("XDTO model XML is not UTF-8")?;
+        for kind in types {
+            let tag = format!("<objectType name=\"{kind}\">");
+            anyhow::ensure!(
+                xml.matches(&tag).count() == 1,
+                "XDTO type {kind} is missing or ambiguous"
+            );
+        }
+        let mut matches = xml.match_indices(before);
+        let (at, _) = matches
+            .next()
+            .context("retained XDTO family preimage differs")?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "retained XDTO family preimage is ambiguous"
+        );
+        self.parts
+            .xml
+            .splice(at..at + before.len(), after.as_bytes().iter().copied());
+        Ok(())
+    }
 }
 
 fn delete_property(parts: &mut Parts, object_type: &str, name: &str) -> Result<()> {

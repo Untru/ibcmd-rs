@@ -56,6 +56,7 @@ impl ReusableNames {
                         ObjectFacts::Document(facts) => facts.data_history == 0,
                         ObjectFacts::ExchangePlan(_) => true,
                         ObjectFacts::RetainedPhysical(facts) => !facts.has_folder(),
+                        ObjectFacts::RetainedInformationRegister(_) => true,
                     }) && item.old.sections().is_empty()
                         && item.new.sections().is_empty()
                         && (!item.change.added.is_empty() || !item.change.removed.is_empty())
@@ -148,6 +149,14 @@ impl ReusableNames {
             application_tables == reference_ledger.tables
                 && fields == reference_ledger.fields.keys().copied().collect(),
             "1529 retained reference ledger is incomplete"
+        );
+        // The direct-reference retirement sequence does not establish the
+        // delayed historical eviction policy of an independent register.
+        // Accept only an initially live ledger for a register membership
+        // operation until the exact subsequent native sequence is measured.
+        ensure!(
+            previously_retired.is_empty() || !reference_ledger.has_information_register,
+            "1529 retained register historical name lifetime requires independent measurement"
         );
         let constants = names
             .number_of(

@@ -16,11 +16,13 @@ use uuid::Uuid;
 
 use super::Inputs;
 use crate::metadata_model::brace::{Brace, parse_row_strict};
-use crate::restructure::object::WorkflowShape;
+use crate::restructure::object::{RetainedInformationRegister, WorkflowShape};
 use crate::restructure::{
     caches::{
         facts::ObjectFacts,
-        names_tables::{Entry, NamesTables, NewTable, business_process_point_entry, kind_names},
+        names_tables::{
+            Entry, NamesTables, NewTable, TableRef, business_process_point_entry, kind_names,
+        },
         plan::rows,
         xdto_types::{RefNames, attribute_property},
     },
@@ -33,6 +35,7 @@ use crate::restructure::{
 use ibcmd_restructure::schema::{
     account_chart_layout, business_task_layout as process_layout, calculation_layout,
     characteristic_chart_layout, document_journal_layout,
+    information_register_layout as information,
 };
 
 fn wire_id(text: &str) -> Result<Uuid> {
@@ -107,6 +110,7 @@ struct DescriptorGraph<'a> {
     descriptors: BTreeMap<Uuid, &'a Vec<u8>>,
     root: ConfigurationServiceFacts,
     metadata: BTreeSet<Uuid>,
+    inline_owners: BTreeMap<Uuid, Option<Uuid>>,
     // None means an identity has more than one occurrence, even within one
     // owner. Never choose an arbitrary occurrence from an ambiguous graph.
     generated: BTreeMap<Uuid, Option<GeneratedPair>>,
@@ -146,6 +150,7 @@ impl<'a> DescriptorGraph<'a> {
         let mut metadata = descriptors.keys().copied().collect::<BTreeSet<_>>();
         metadata.insert(wire_id(&root.module_group_uuid)?);
         let mut generated = BTreeMap::new();
+        let mut inline_owners = BTreeMap::new();
         let mut pending = Vec::new();
         for (kind, objects) in &root.children {
             for object in objects {
@@ -170,7 +175,12 @@ impl<'a> DescriptorGraph<'a> {
                 "reference descriptor identity differs from root graph"
             );
             for (_, child) in names.children {
-                metadata.insert(wire_id(&child)?);
+                let child = wire_id(&child)?;
+                metadata.insert(child);
+                inline_owners
+                    .entry(child)
+                    .and_modify(|previous| *previous = None)
+                    .or_insert(Some(owner));
             }
             for name in names.types {
                 let pair = GeneratedPair {
@@ -203,6 +213,7 @@ impl<'a> DescriptorGraph<'a> {
             descriptors,
             root,
             metadata,
+            inline_owners,
             generated,
         })
     }
@@ -311,9 +322,184 @@ pub(super) struct ReferenceLedger {
     /// value/type identities. An absent physical field alone does not prove
     /// that its historical name is eligible for eviction.
     pub active_or_staged_identities: BTreeSet<Uuid>,
+    pub has_information_register: bool,
 }
 
 impl<'a> References<'a> {
+    /// Registers have no Ref identity column. Bind their own value table to
+    /// NamesTables' nil-type record and the complete declaration graph, never
+    /// reinterpret an arbitrary generated Record type as a reference.
+    pub(super) fn require_information_register(
+        &self,
+        register: &RetainedInformationRegister,
+    ) -> Result<()> {
+        let mut context = self.context.borrow_mut();
+        if context.is_none() {
+            *context = Some(ContextualNames::read(self.inputs)?);
+        }
+        let context = context.as_ref().expect("initialized above");
+        let owner = wire_id(&register.uuid)?;
+        let number = RetainedInformationRegister::allocation(
+            self.names,
+            &register.uuid,
+            information::TABLE_KIND,
+        )?;
+        let sql = format!("{}{number}", information::TABLE_KIND);
+        let entry = unique(
+            context
+                .tables
+                .entries
+                .iter()
+                .filter(|entry| Uuid::parse_str(&entry.object).ok() == Some(owner)),
+            "register NamesTables owner binding",
+        )?;
+        let expected = Entry {
+            name: format!("{}.{}", information::KIND, register.name),
+            russian_name: format!("{}.{}", information::RUSSIAN_KIND, register.name),
+            object: register.uuid.clone(),
+            a: 1,
+            b: 0,
+            table: Some(TableRef {
+                sql: sql.clone(),
+                number,
+                type_id: ibcmd_restructure::brace::NIL_UUID.into(),
+            }),
+        };
+        ensure!(
+            entry == &expected,
+            "register NamesTables allocation differs"
+        );
+        unique(
+            context.tables.entries.iter().filter(|entry| {
+                entry.table.as_ref().is_some_and(|table| {
+                    table.sql.eq_ignore_ascii_case(&sql) || table.number == number
+                })
+            }),
+            "register physical NamesTables binding",
+        )?;
+        let mut before_pairs = None;
+        for image in [&context.active, &context.staged] {
+            let group = unique(
+                image.root.children.iter().flat_map(|(kind, objects)| {
+                    objects.iter().filter_map(move |object| {
+                        (Uuid::parse_str(object).ok() == Some(owner)).then_some(kind)
+                    })
+                }),
+                "register root collection binding",
+            )?;
+            ensure!(
+                group == information::KIND,
+                "register owner is declared outside InformationRegister"
+            );
+            ensure!(
+                !image
+                    .root
+                    .children
+                    .iter()
+                    .any(|(kind, objects)| kind == information::COMMON_ATTRIBUTE_KIND
+                        && !objects.is_empty()),
+                "retained register common-attribute scope requires its own proof"
+            );
+            let tree = image.descriptor(owner)?;
+            let facts = RetainedInformationRegister::parse(&tree)?;
+            ensure!(
+                facts.uuid == register.uuid && facts.name == register.name,
+                "register descriptor identity differs"
+            );
+            for (_, member) in facts.members() {
+                let member = wire_id(&member.uuid)?;
+                ensure!(
+                    image.inline_owners.get(&member) == Some(&Some(owner))
+                        && !image.descriptors.contains_key(&member)
+                        && !image.generated.contains_key(&member),
+                    "register member has ambiguous metadata ownership"
+                );
+            }
+            let names = object_names(information::KIND, &tree)?;
+            ensure!(
+                names.types.len() == information::SOURCE_TYPE_SLOTS.len(),
+                "register generated type census differs"
+            );
+            let mut pairs = Vec::new();
+            for (generated, (category, _)) in names.types.iter().zip(information::SOURCE_TYPE_SLOTS)
+            {
+                ensure!(
+                    generated.category == *category,
+                    "register generated type order differs"
+                );
+                let pair = GeneratedPair {
+                    owner,
+                    type_id: wire_id(&generated.type_id)?,
+                    value_id: wire_id(&generated.value_id)?,
+                    category: generated.category.clone(),
+                };
+                ensure!(
+                    pair.type_id != pair.value_id,
+                    "register generated identity is aliased"
+                );
+                image.bind(&pair)?;
+                pairs.push(pair);
+            }
+            if let Some(before) = &before_pairs {
+                ensure!(before == &pairs, "register generated identities changed");
+            } else {
+                before_pairs = Some(pairs);
+            }
+            for (_, docs) in image
+                .root
+                .children
+                .iter()
+                .filter(|(kind, _)| kind == ibcmd_restructure::service_cache::DOCUMENT_KIND)
+            {
+                for document in docs {
+                    let facts = ObjectFacts::parse(
+                        ibcmd_restructure::service_cache::DOCUMENT_KIND,
+                        &image.descriptor(wire_id(document)?)?,
+                    )?;
+                    ensure!(
+                        !facts
+                            .references("RegisterRecords")?
+                            .iter()
+                            .any(|id| id.eq_ignore_ascii_case(&register.uuid)),
+                        "independent retained register has an unexpected recorder"
+                    );
+                }
+            }
+        }
+        let position = self
+            .schema
+            .position(&sql)
+            .context("register table is missing from DBSchema")?;
+        // The binding guard above establishes the complete declaration
+        // domain. The old relation is reconstructed in the planner using
+        // references.types, including direct references.
+        ensure!(
+            self.schema.view(position)?.number()? == number,
+            "register DBSchema allocation differs"
+        );
+        Ok(())
+    }
+
+    pub(super) fn information_register_xdto_property(
+        &self,
+        member: &AttributeFacts,
+        key: bool,
+    ) -> Result<String> {
+        self.types(member)?;
+        let mut context = self.context.borrow_mut();
+        if context.is_none() {
+            *context = Some(ContextualNames::read(self.inputs)?);
+        }
+        let context = context.as_ref().expect("initialized above");
+        let refs = RefNames::build(&context.tables);
+        crate::restructure::bootstrap::information_registers::register_property(
+            &member.name,
+            &member.pattern_node,
+            key,
+            &refs,
+        )
+    }
+
     pub(super) fn require_owner(
         &self,
         owner: &str,
@@ -678,7 +864,7 @@ impl<'a> References<'a> {
     /// Prove the complete retained primary-reference ledger, rather than
     /// inferring vacant global numbers from an absent DBNames entry alone.
     pub(super) fn reference_ledger(&self) -> Result<ReferenceLedger> {
-        let (declarations, post_constants_reservations, active_or_staged_identities) = {
+        let (declarations, registers, post_constants_reservations, active_or_staged_identities) = {
             let mut context = self.context.borrow_mut();
             if context.is_none() {
                 *context = Some(ContextualNames::read(self.inputs)?);
@@ -686,9 +872,18 @@ impl<'a> References<'a> {
             let context = context.as_ref().expect("initialized above");
             let active = &context.active;
             let mut declarations = Vec::new();
+            let mut registers = Vec::new();
             let mut characteristic_charts = 0;
             let mut accounts = 0;
             for (kind, objects) in &active.root.children {
+                if kind == information::KIND {
+                    for owner in objects {
+                        registers.push(RetainedInformationRegister::parse(
+                            &active.descriptor(wire_id(owner)?)?,
+                        )?);
+                    }
+                    continue;
+                }
                 if kind_names(kind).is_none() || kind == document_journal_layout::KIND {
                     continue;
                 }
@@ -742,13 +937,19 @@ impl<'a> References<'a> {
                 .chain(context.staged.generated.keys())
                 .copied()
                 .collect();
-            (declarations, u64::try_from(reserved)?, identities)
+            (
+                declarations,
+                registers,
+                u64::try_from(reserved)?,
+                identities,
+            )
         };
         let mut ledger = ReferenceLedger {
             tables: BTreeMap::new(),
             fields: BTreeMap::new(),
             post_constants_reservations,
             active_or_staged_identities,
+            has_information_register: !registers.is_empty(),
         };
         let mut field_identities = BTreeSet::new();
         for (owner, kind, reference, attributes, displacement) in declarations {
@@ -816,6 +1017,40 @@ impl<'a> References<'a> {
                 ensure!(
                     ledger.fields.insert(field.number, table.number).is_none(),
                     "duplicate reference ledger field"
+                );
+            }
+        }
+        for register in registers {
+            self.require_information_register(&register)?;
+            let number = RetainedInformationRegister::allocation(
+                self.names,
+                &register.uuid,
+                information::TABLE_KIND,
+            )?;
+            let sql = format!("{}{number}", information::TABLE_KIND);
+            let position = self
+                .schema
+                .position(&sql)
+                .context("register ledger table absent")?;
+            ensure!(
+                register.entry(self.names, |member| self.types(member))?
+                    == self.schema.tables()[position]
+                    && ledger.tables.insert(number, sql).is_none(),
+                "register ledger logical table differs from the typed projection"
+            );
+            for (_, member) in register.members() {
+                ensure!(
+                    field_identities.insert(wire_id(&member.uuid)?),
+                    "duplicate register ledger member identity"
+                );
+                let field = RetainedInformationRegister::allocation(
+                    self.names,
+                    &member.uuid,
+                    ibcmd_restructure::names::ATTRIBUTE_FIELD_KIND,
+                )?;
+                ensure!(
+                    ledger.fields.insert(field, number).is_none(),
+                    "duplicate register ledger member allocation"
                 );
             }
         }

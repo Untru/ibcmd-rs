@@ -3,6 +3,7 @@ pub const KIND: &str = "InformationRegister";
 pub const CLASS: &str = "13134201-f60b-11d5-a3c7-0050bae0a776";
 pub const RESOURCE_CLASS: &str = "13134202-f60b-11d5-a3c7-0050bae0a776";
 pub const DIMENSION_CLASS: &str = "13134203-f60b-11d5-a3c7-0050bae0a776";
+pub const FORM_CLASS: &str = "13134204-f60b-11d5-a3c7-0050bae0a776";
 pub const ATTRIBUTE_CLASS: &str = "a2207540-1400-11d6-a3c7-0050bae0a776";
 pub const COMMAND_CLASS: &str = "b44ba719-945c-445c-8aab-1088fa4df16e";
 pub const TABLE_KIND: &str = "InfoRg";
@@ -27,7 +28,39 @@ pub const NO_INDEX: &str = "DontIndex";
 pub const DEFAULT_BINARY_LOCATION: &str = "DontUse";
 pub const BINARY_PATTERN_TAG: &str = "R";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Retained owner revision shared by the two selected modern profiles.
+/// Earlier owner records omit these trailing properties and are not admitted.
+pub const OWNER_REVISION: i64 = 33;
+pub const OWNER_WIDTH: usize = 39;
+pub const HEADER_SLOT: usize = 15;
+pub const PERIODICITY_SLOT: usize = crate::information_register_policy::PERIODICITY_SLOT;
+pub const WRITE_MODE_SLOT: usize = crate::information_register_policy::WRITE_MODE_SLOT;
+pub const FORM_REFERENCE_SLOTS: &[usize] = &[
+    crate::owned_form_references::INFORMATION_DEFAULT_RECORD.slot,
+    crate::owned_form_references::INFORMATION_DEFAULT_LIST.slot,
+    crate::owned_form_references::INFORMATION_AUXILIARY_RECORD.slot,
+    crate::owned_form_references::INFORMATION_AUXILIARY_LIST.slot,
+];
+pub const USE_STANDARD_COMMANDS_SLOT: usize = 21;
+pub const INCLUDE_HELP_SLOT: usize = 22;
+pub const ENABLE_TOTALS_SLICE_LAST_SLOT: usize = 34;
+pub const ENABLE_TOTALS_SLICE_FIRST_SLOT: usize = 35;
+pub const DATA_HISTORY_SLOT: usize = 36;
+/// Exact wrapper revisions of own physical members, legacy then modern.
+pub const ATTRIBUTE_REVISIONS: (i64, i64) = (4, 5);
+pub const RESOURCE_REVISIONS: (i64, i64) = (7, 8);
+pub const DIMENSION_REVISIONS: (i64, i64) = (9, 10);
+pub const RECORD_XDTO: &str = "InformationRegisterRecord";
+pub const RECORD_SET_XDTO: &str = "InformationRegisterRecordSet";
+pub const RECORD_KEY_XDTO: &str = "InformationRegisterRecordKey";
+pub const COMMON_ATTRIBUTE_KIND: &str = "CommonAttribute";
+pub const REGISTRY_MEMBER_ORDER: &[MemberKind] = &[
+    MemberKind::Resource,
+    MemberKind::Attribute,
+    MemberKind::Dimension,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberKind {
     Dimension,
     Resource,
@@ -49,6 +82,14 @@ impl MemberKind {
             Self::Dimension => DIMENSION_CLASS,
             Self::Resource => RESOURCE_CLASS,
             Self::Attribute => ATTRIBUTE_CLASS,
+        }
+    }
+
+    pub fn xml(self) -> &'static str {
+        match self {
+            Self::Dimension => "Dimension",
+            Self::Resource => "Resource",
+            Self::Attribute => "Attribute",
         }
     }
 }

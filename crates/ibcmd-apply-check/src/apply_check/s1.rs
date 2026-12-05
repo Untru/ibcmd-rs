@@ -835,6 +835,7 @@ mod tests {
             "ChartOfCalculationTypes",
             "BusinessProcess",
             "Task",
+            "InformationRegister",
         ] {
             let object = format!("{kind}.X");
             for op in [ChangeOp::Added, ChangeOp::Removed] {
@@ -847,7 +848,13 @@ mod tests {
                 );
                 assert!(classify(&verdict(vec![own])).accepted(), "{kind}");
             }
-            for child in ["AccountingFlag", "AddressingAttribute", "TabularSection"] {
+            for child in [
+                "AccountingFlag",
+                "AddressingAttribute",
+                "TabularSection",
+                "Dimension",
+                "Resource",
+            ] {
                 let outside = reason(
                     RuleId::ColumnAddedOrDropped,
                     kind,
@@ -1211,6 +1218,7 @@ mod tests {
                 | "ChartOfCalculationTypes"
                 | "BusinessProcess"
                 | "Task"
+                | "InformationRegister"
         ) && rule == RuleId::ColumnAddedOrDropped
             && names.as_slice() == ["ChildObjects", "Attribute"]
             && matches!(op, Some(ChangeOp::Added | ChangeOp::Removed))
@@ -1380,8 +1388,8 @@ mod tests {
         }
         assert!(checked > 10_000, "{checked} combinations");
         // The established 14 Catalog/Document combinations plus two
-        // direct membership operations for each of six retained families.
-        assert_eq!(passed, 26, "of {checked} combinations");
+        // direct membership operations for each of seven retained families.
+        assert_eq!(passed, 28, "of {checked} combinations");
     }
 
     #[test]

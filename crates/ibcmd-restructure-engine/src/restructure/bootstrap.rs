@@ -36,7 +36,7 @@ pub use functional_options::{
     functional_option_content_changed, functional_option_transition_changes,
 };
 mod generated_types;
-mod information_registers;
+pub(crate) mod information_registers;
 mod nested_external_sources;
 mod nonpersistent;
 mod owned_descriptors;

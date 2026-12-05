@@ -47,7 +47,7 @@ use crate::{
 pub(super) const KIND: &str = l::KIND;
 use l::MemberKind;
 
-fn register_property(
+pub(crate) fn register_property(
     name: &str,
     pattern: &Brace,
     optional: bool,
@@ -368,11 +368,7 @@ impl InformationRegister {
             ),
         }];
         // Registry follows descriptor group order, not physical field order.
-        for kind in [
-            MemberKind::Resource,
-            MemberKind::Attribute,
-            MemberKind::Dimension,
-        ] {
+        for &kind in l::REGISTRY_MEMBER_ORDER {
             for child in self.members.iter().filter(|m| m.kind == kind) {
                 records.push(NewRecord {
                     uuid: child.header.uuid.clone(),

@@ -18,8 +18,11 @@ use crate::restructure::catalog::{
 use ibcmd_restructure::schema::{
     account_chart_layout as accounts, business_task_layout as workflow,
     calculation_layout as calculation, characteristic_chart_layout as characteristics,
+    information_register_layout as information,
 };
 
+mod retained_information_register;
+pub use retained_information_register::RetainedInformationRegister;
 mod retained_physical;
 pub use retained_physical::RetainedPhysicalOwner;
 pub(crate) use retained_physical::WorkflowShape;
@@ -35,6 +38,7 @@ pub enum ObjectKind {
     CalculationChart,
     BusinessProcess,
     Task,
+    InformationRegister,
 }
 
 impl ObjectKind {
@@ -49,6 +53,7 @@ impl ObjectKind {
             Self::CalculationChart => calculation::CHART_KIND,
             Self::BusinessProcess => workflow::BUSINESS_PROCESS,
             Self::Task => workflow::TASK,
+            Self::InformationRegister => information::KIND,
         }
     }
 
@@ -63,6 +68,7 @@ impl ObjectKind {
             Self::CalculationChart => calculation::CHART_TABLE,
             Self::BusinessProcess => workflow::PROCESS_TABLE,
             Self::Task => workflow::TASK_TABLE,
+            Self::InformationRegister => information::TABLE_KIND,
         }
     }
 
@@ -77,6 +83,7 @@ impl ObjectKind {
             Self::CalculationChart => "ChartOfCalculationTypesObject",
             Self::BusinessProcess => "BusinessProcessObject",
             Self::Task => "TaskObject",
+            Self::InformationRegister => information::RECORD_XDTO,
         }
     }
 
@@ -151,6 +158,9 @@ impl ObjectKind {
                 "RoutePoint",
                 "Executed",
             ],
+            // Dimensions and resources are owner-specific anchors, not
+            // standard fields. The register uses its separate typed block.
+            Self::InformationRegister => &[],
         }
     }
 
@@ -241,6 +251,7 @@ impl ObjectKind {
                 "Name",
                 "Executed",
             ],
+            Self::InformationRegister => &[],
         }
     }
 
@@ -254,6 +265,7 @@ impl ObjectKind {
             }
             Self::Catalog => ATTRIBUTES,
             Self::Document => DOCUMENT_ATTRIBUTES,
+            Self::InformationRegister => information::ATTRIBUTE_CLASS,
             _ => ibcmd_restructure::descriptor::layout(self.metadata_kind())
                 .expect("retained physical owner layout")
                 .collections
@@ -290,6 +302,7 @@ impl ObjectKind {
             calculation::CHART_KIND => Self::CalculationChart,
             workflow::BUSINESS_PROCESS => Self::BusinessProcess,
             workflow::TASK => Self::Task,
+            information::KIND => Self::InformationRegister,
             _ => return None,
         })
     }
@@ -547,6 +560,7 @@ pub enum ObjectFacts {
     Catalog(CatalogFacts),
     Document(DocumentFacts),
     RetainedPhysical(RetainedPhysicalOwner),
+    RetainedInformationRegister(RetainedInformationRegister),
 }
 
 impl ObjectFacts {
@@ -572,6 +586,7 @@ impl ObjectFacts {
             Self::Catalog(_) => ObjectKind::Catalog,
             Self::Document(_) => ObjectKind::Document,
             Self::RetainedPhysical(facts) => facts.kind,
+            Self::RetainedInformationRegister(_) => ObjectKind::InformationRegister,
         }
     }
 
@@ -581,6 +596,7 @@ impl ObjectFacts {
             Self::Catalog(facts) => &facts.uuid,
             Self::Document(facts) => &facts.uuid,
             Self::RetainedPhysical(facts) => &facts.uuid,
+            Self::RetainedInformationRegister(facts) => &facts.uuid,
         }
     }
 
@@ -590,6 +606,7 @@ impl ObjectFacts {
             Self::Catalog(facts) => &facts.name,
             Self::Document(facts) => &facts.name,
             Self::RetainedPhysical(facts) => &facts.name,
+            Self::RetainedInformationRegister(facts) => &facts.name,
         }
     }
 
@@ -599,6 +616,7 @@ impl ObjectFacts {
             Self::Catalog(facts) => &facts.attributes,
             Self::Document(facts) => &facts.attributes,
             Self::RetainedPhysical(facts) => &facts.attributes,
+            Self::RetainedInformationRegister(facts) => &facts.attributes,
         }
     }
 
@@ -608,6 +626,7 @@ impl ObjectFacts {
             Self::Catalog(facts) => &facts.sections,
             Self::Document(facts) => &facts.sections,
             Self::RetainedPhysical(_) => &[],
+            Self::RetainedInformationRegister(_) => &[],
         }
     }
 
@@ -617,6 +636,7 @@ impl ObjectFacts {
         match self {
             Self::ExchangePlan(_) => Vec::new(),
             Self::RetainedPhysical(_) => Vec::new(),
+            Self::RetainedInformationRegister(_) => Vec::new(),
             Self::Catalog(facts) => vec![
                 ("Hierarchical", i64::from(facts.hierarchical)),
                 ("HierarchyType", facts.hierarchy_type),
@@ -646,6 +666,7 @@ impl ObjectFacts {
         match self {
             Self::ExchangePlan(_) => {}
             Self::RetainedPhysical(_) => {}
+            Self::RetainedInformationRegister(_) => {}
             Self::Catalog(facts) => {
                 if facts.owners != 0 && own_attributes {
                     bail!(
@@ -676,6 +697,7 @@ impl ObjectFacts {
             Self::Catalog(_) => has_folder && matches!(attribute.usage, Some(0) | Some(1)),
             Self::Document(_) => false,
             Self::RetainedPhysical(facts) => facts.nullable(attribute, has_folder),
+            Self::RetainedInformationRegister(_) => false,
         }
     }
 }

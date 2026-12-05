@@ -388,6 +388,9 @@ impl Plan {
         for relation in self.read_only_relations() {
             sql.push_str(&read_only_relation_guard(relation));
         }
+        for relation in self.register_source_relations() {
+            sql.push_str(&read_only_relation_guard(&relation));
+        }
 
         writeln!(sql, "-- restructure: the new generation").unwrap();
         for table in self.tables() {

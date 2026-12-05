@@ -245,10 +245,8 @@ fn rows_with_owner_attributes_and_action_period(
                 );
             } else {
                 assert_eq!(descriptor.matches("</ChildObjects>").count(), 1);
-                descriptor = descriptor.replace(
-                    "</ChildObjects>",
-                    &format!("{attributes}</ChildObjects>"),
-                );
+                descriptor =
+                    descriptor.replace("</ChildObjects>", &format!("{attributes}</ChildObjects>"));
             }
         }
         files.push((source.join(&path), Arc::new(descriptor.into_bytes())));
@@ -1121,7 +1119,8 @@ fn retained_document_retirement_requires_exact_deleted_census_on_both_profiles()
 fn retained_information_register_own_attributes_preserve_keys_and_values() {
     use crate::restructure::plan::NameAllocation;
     use ibcmd_restructure::schema::information_register_layout as layout;
-    const TARGETS: &[ReferenceTarget] = &[("InformationRegister", "InformationRegisters", "CovTemplate")];
+    const TARGETS: &[ReferenceTarget] =
+        &[("InformationRegister", "InformationRegisters", "CovTemplate")];
     let resource_id = uuid::Uuid::from_u128(0x8170_4001).to_string();
     let stable_id = uuid::Uuid::from_u128(0x8170_4002).to_string();
     let extra_id = uuid::Uuid::from_u128(0x8170_4003).to_string();
@@ -1130,7 +1129,10 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             .replace("9ce70b7a-323a-4aee-b905-14c77f7acba5", id)
             .replace("StableText", name)
             .replace("<Use>ForItem</Use>", "")
-            .replace("</Properties>", "<BinaryDataStorageLocationUse>DontUse</BinaryDataStorageLocationUse></Properties>")
+            .replace(
+                "</Properties>",
+                "<BinaryDataStorageLocationUse>DontUse</BinaryDataStorageLocationUse></Properties>",
+            )
     };
     let resource = member(&resource_id, "StoredResource")
         .replace("<Attribute ", "<Resource ")
@@ -1139,12 +1141,23 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
     let extra = member(&extra_id, "NewRegisterText");
     for (profile, policy) in [
         (BootstrapProfile::Platform83, NameAllocation::AppendOnly),
-        (BootstrapProfile::Platform85, NameAllocation::Platform85_1529),
+        (
+            BootstrapProfile::Platform85,
+            NameAllocation::Platform85_1529,
+        ),
     ] {
         let scratch = fixture();
         let source = |attributes: &str| {
             let members = format!("{resource}{attributes}");
-            rows_with_owner_attributes(&scratch, profile, 12, "", false, TARGETS, &[(layout::KIND, &members)])
+            rows_with_owner_attributes(
+                &scratch,
+                profile,
+                12,
+                "",
+                false,
+                TARGETS,
+                &[(layout::KIND, &members)],
+            )
         };
         stage(&scratch, source(""));
         file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
@@ -1155,22 +1168,57 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             let params = db.config_rows("PARAMS").unwrap();
             let row = |name| &params.iter().find(|r| r.file_name == name).unwrap().binary;
             let names = DbNames::parse_row(row("DBNames")).unwrap();
-            let register = names.entries.iter().find(|entry| entry.kind == layout::TABLE_KIND).unwrap();
+            let register = names
+                .entries
+                .iter()
+                .find(|entry| entry.kind == layout::TABLE_KIND)
+                .unwrap();
             let table = format!("_{}{number}", layout::TABLE_KIND, number = register.number);
             let def = db.table(&table).unwrap().clone();
             let rows = db.rows(&table).unwrap();
             db.verify_table_indexes(&table).unwrap();
-            let registry = crate::mssql_config_apply::si::parse(&crate::restructure::names::inflate(row(crate::restructure::registry::REGISTRY_ROW)).unwrap()).unwrap();
-            let model = crate::restructure::xdto::Model::open(&crate::restructure::names::inflate(row(ibcmd_restructure::service_cache::rows::XDTO)).unwrap()).unwrap();
-            (names, table, def, rows, registry, String::from_utf8(model.xml().to_vec()).unwrap())
+            let registry = crate::mssql_config_apply::si::parse(
+                &crate::restructure::names::inflate(row(
+                    crate::restructure::registry::REGISTRY_ROW,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            let model = crate::restructure::xdto::Model::open(
+                &crate::restructure::names::inflate(row(
+                    ibcmd_restructure::service_cache::rows::XDTO,
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+            (
+                names,
+                table,
+                def,
+                rows,
+                registry,
+                String::from_utf8(model.xml().to_vec()).unwrap(),
+            )
         };
         let (pre_names, table, original, _, _, _) = inspect();
         assert_eq!(original.fields.len(), 2);
         let rows = vec![
-            vec![Cell::String("Key1".into()), Cell::String("Resource1".into())],
-            vec![Cell::String("Key2".into()), Cell::String("Resource2".into())],
+            vec![
+                Cell::String("Key1".into()),
+                Cell::String("Resource1".into()),
+            ],
+            vec![
+                Cell::String("Key2".into()),
+                Cell::String("Resource2".into()),
+            ],
         ];
-        open_for_write(&scratch.0).unwrap().mutate(&[Mutation::Rows { table: &table, rows: &rows }]).unwrap();
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Rows {
+                table: &table,
+                rows: &rows,
+            }])
+            .unwrap();
         // The first Attribute class does not follow the dimension in the registry,
         // although its field follows the dimension/resource in DBSchema.
         stage(&scratch, source(&stable));
@@ -1182,7 +1230,12 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
         let (names, _, def, mut stored, registry, xml) = inspect();
         assert_eq!(def.indexes, original.indexes);
         assert_eq!(&def.fields[..2], &original.fields);
-        assert!(pre_names.entries.iter().all(|entry| names.entries.contains(entry)));
+        assert!(
+            pre_names
+                .entries
+                .iter()
+                .all(|entry| names.entries.contains(entry))
+        );
         assert_eq!(def.fields.len(), 3);
         let stable_number = names.number_of(&stable_id, "Fld").unwrap();
         assert_eq!(def.fields[2].name, format!("_FLD{stable_number}"));
@@ -1191,13 +1244,33 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             assert_eq!(row[2], Cell::String(String::new()));
             row[2] = Cell::String("Retained".into());
         }
-        let owner = names.entries.iter().find(|entry| entry.kind == layout::TABLE_KIND).unwrap();
+        let owner = names
+            .entries
+            .iter()
+            .find(|entry| entry.kind == layout::TABLE_KIND)
+            .unwrap();
         let owner_index = registry.index_of(&owner.uuid).unwrap();
-        assert_eq!(registry.children(owner_index).iter().map(|i| registry.records[*i].name.as_str()).collect::<Vec<_>>(), ["StoredResource", "StableRegisterText", "CovDimension"]);
+        assert_eq!(
+            registry
+                .children(owner_index)
+                .iter()
+                .map(|i| registry.records[*i].name.as_str())
+                .collect::<Vec<_>>(),
+            ["StoredResource", "StableRegisterText", "CovDimension"]
+        );
         assert_eq!(xml.matches("name=\"StableRegisterText\"").count(), 1);
-        open_for_write(&scratch.0).unwrap().mutate(&[Mutation::Rows { table: &table, rows: &stored }]).unwrap();
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Rows {
+                table: &table,
+                rows: &stored,
+            }])
+            .unwrap();
         let combined = format!("{stable}{extra}");
-        let invalid = combined.replace("<Name>StableRegisterText</Name>", "<Name>ChangedText</Name>");
+        let invalid = combined.replace(
+            "<Name>StableRegisterText</Name>",
+            "<Name>ChangedText</Name>",
+        );
         stage(&scratch, source(&invalid));
         let before = fs::read(&image).unwrap();
         let backup_before = fs::read(&backup).unwrap();
@@ -1205,15 +1278,31 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
         assert_eq!(fs::read(&image).unwrap(), before);
         assert_eq!(fs::read(&backup).unwrap(), backup_before);
         stage(&scratch, source(&combined));
-        let mut drifted = ibcmd_filedb::TableDefinition { name: table.clone(), fields: def.fields.clone(), indexes: def.indexes.clone() };
+        let mut drifted = ibcmd_filedb::TableDefinition {
+            name: table.clone(),
+            fields: def.fields.clone(),
+            indexes: def.indexes.clone(),
+        };
         let original_def = drifted.clone();
         assert!(drifted.indexes.pop().is_some());
-        open_for_write(&scratch.0).unwrap().mutate(&[Mutation::Define { definition: &drifted, rows: &stored }]).unwrap();
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &drifted,
+                rows: &stored,
+            }])
+            .unwrap();
         let before = fs::read(&image).unwrap();
         assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
         assert_eq!(fs::read(&image).unwrap(), before);
         assert_eq!(fs::read(&backup).unwrap(), backup_before);
-        open_for_write(&scratch.0).unwrap().mutate(&[Mutation::Define { definition: &original_def, rows: &stored }]).unwrap();
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &original_def,
+                rows: &stored,
+            }])
+            .unwrap();
         file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
         let (names, _, def, mut after, _, _) = inspect();
         let extra_number = names.number_of(&extra_id, "Fld").unwrap();
@@ -1224,7 +1313,13 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
             assert_eq!(row[3], Cell::String(String::new()));
             row[3] = Cell::String("Discarded".into());
         }
-        open_for_write(&scratch.0).unwrap().mutate(&[Mutation::Rows { table: &table, rows: &after }]).unwrap();
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Rows {
+                table: &table,
+                rows: &after,
+            }])
+            .unwrap();
         stage(&scratch, source(&stable));
         let before = fs::read(&image).unwrap();
         assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
@@ -1241,7 +1336,12 @@ fn retained_information_register_own_attributes_preserve_keys_and_values() {
         assert!(registry.index_of(&extra_id).is_none());
         assert!(!xml.contains("name=\"NewRegisterText\""));
         stage(&scratch, source(&stable));
-        assert_eq!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap().restructured_tables, 0);
+        assert_eq!(
+            file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap()
+                .restructured_tables,
+            0
+        );
         assert_eq!(inspect().3, final_rows);
     }
 }
