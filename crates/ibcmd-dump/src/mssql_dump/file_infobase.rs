@@ -413,6 +413,103 @@ pub fn file_extension_base_provider(
     Ok(Arc::new(move || Some(indexes.clone())))
 }
 
+/// Complete settled main metadata graph for ordinary active extension export.
+/// The caller retains the same locked FileDb through bundle publication.
+/// Only descriptor/service payloads are read from CONFIG, and every logical
+/// row, physical part and reference graph used by the provider is checked.
+#[doc(hidden)]
+pub fn file_extension_active_base_provider(
+    db: &mut FileDb,
+) -> Result<super::extension::BaseIndexProvider> {
+    use super::config_check::{Part, assemble, descriptor_graph};
+    use ibcmd_restructure::{
+        configuration_service::{inflate_complete_row, parse_version_plain, parse_versions_plain},
+        service_cache::configuration_rows as service,
+    };
+    let mut names = BTreeSet::new();
+    let mut spellings = BTreeMap::new();
+    let mut parts = BTreeSet::new();
+    for row in db.config_headers("CONFIG")? {
+        crate::cancel::check()?;
+        ensure!(!row.file_name.is_empty(), "empty base Config name");
+        let folded = row.file_name.to_ascii_lowercase();
+        let spelling = spellings
+            .entry(folded)
+            .or_insert_with(|| row.file_name.clone());
+        ensure!(
+            spelling.as_str() == row.file_name.as_str()
+                && parts.insert((row.file_name.clone(), row.part_no)),
+            "ambiguous base Config row or physical part"
+        );
+        if !super::dynamic_generation::is_dynamic_generation_alias(&row.file_name) {
+            names.insert(row.file_name);
+        }
+    }
+    let folded = spellings.into_keys().collect::<BTreeSet<_>>();
+    super::config_save::validate_reset_inventory(&folded, &BTreeSet::new(), None)?;
+    if names.is_empty() {
+        ensure!(
+            folded.is_empty(),
+            "base Config contains only historical aliases"
+        );
+        return Ok(Arc::new(|| {
+            Some(super::extension::ResolvedIndexes::default())
+        }));
+    }
+    let selected = names
+        .iter()
+        .filter(|name| !name.contains('.'))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    ensure!(
+        !selected.is_empty(),
+        "base Config is missing its descriptor and service rows"
+    );
+    let physical = db.config_rows_named("CONFIG", &selected)?;
+    let mut selected_parts = Vec::new();
+    selected_parts.try_reserve_exact(physical.len())?;
+    for row in physical {
+        crate::cancel::check()?;
+        ensure!(
+            row.attributes == 0 && selected.contains(&row.file_name),
+            "unclassified base Config descriptor part"
+        );
+        selected_parts.push(Part::from(row));
+    }
+    let mut rows = assemble(selected_parts)?;
+    ensure!(
+        rows.keys().eq(selected.iter()),
+        "incomplete base Config row census"
+    );
+    let versions = rows
+        .get(service::VERSIONS)
+        .context("base Config has no versions row")?;
+    super::config_dump_info::validate_effective_inventory(versions, &names)?;
+    parse_versions_plain(&inflate_complete_row(versions)?)?;
+    parse_version_plain(&inflate_complete_row(
+        rows.get(service::VERSION)
+            .context("base Config has no version row")?,
+    )?)?;
+    let (base_version, ids) = descriptor_graph(&rows)?;
+    let mut descriptors = Vec::new();
+    descriptors.try_reserve_exact(ids.len())?;
+    for id in ids {
+        let bytes = rows.remove(&id).context("base descriptor is missing")?;
+        descriptors.push(super::config_row_from_binary(super::BinaryConfigRow {
+            file_name: id,
+            part_no: 0,
+            data_size: i64::try_from(bytes.len())?,
+            binary: bytes,
+        }));
+    }
+    ensure!(
+        !rows.keys().any(|name| uuid::Uuid::parse_str(name).is_ok()),
+        "base Config contains an unclassified standalone descriptor"
+    );
+    let indexes = super::extension::base_indexes_from_rows_checked(&descriptors, base_version)?;
+    Ok(Arc::new(move || Some(indexes.clone())))
+}
+
 fn file_extension_base_indexes(
     rows: &[super::ConfigRow],
     version: crate::legacy_version::InfobaseConfigSourceVersion,
