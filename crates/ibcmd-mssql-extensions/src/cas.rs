@@ -250,7 +250,8 @@ pub fn visit_file_cas<'a>(
 /// Validate every packed payload of a complete already-selected graph
 /// without retaining another materialized image. The batch planner owns
 /// the exact profile gate before calling this shared reader.
-pub(crate) fn verify_complete_cas_graph<'a>(
+#[doc(hidden)]
+pub fn verify_complete_cas_graph<'a>(
     root: CasHash,
     lookup: impl Fn(CasHash) -> Option<&'a [u8]>,
     check: &mut dyn FnMut() -> Result<(), CasGraphError>,

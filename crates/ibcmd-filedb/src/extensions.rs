@@ -55,6 +55,8 @@ pub struct ExtensionRegistryRow {
 pub struct ExtensionRegistryWriteEntry {
     pub entry: ExtensionRegistryRow,
     pub row_version: [u8; 16],
+    pub update_time: Timestamp,
+    pub master_node: String,
 }
 
 /// Complete physical registry preimage taken from the locked writer.
@@ -114,6 +116,24 @@ pub(crate) fn read_write_snapshot(
     collation: Collation,
 ) -> Result<ExtensionRegistryWriteSnapshot> {
     let entries = read_registry(pager, tables, true)?;
+    verify_write_snapshot(pager, tables, collation, entries)
+}
+
+pub(crate) fn read_write_snapshot_source(
+    pager: &mut Pager<'_>,
+    tables: &BTreeMap<String, Table>,
+    collation: Collation,
+) -> Result<ExtensionRegistryWriteSnapshot> {
+    let entries = read_registry_source(pager, tables)?;
+    verify_write_snapshot(pager, tables, collation, entries)
+}
+
+fn verify_write_snapshot(
+    pager: &mut Pager<'_>,
+    tables: &BTreeMap<String, Table>,
+    collation: Collation,
+    entries: Vec<ExtensionRegistryRow>,
+) -> Result<ExtensionRegistryWriteSnapshot> {
     // Both registries must have the native one unique physical identity
     // index. The current generic writer rewrites record order; refuse holes
     // rather than silently move unrelated native records.
@@ -160,12 +180,16 @@ pub(crate) fn read_write_snapshot(
         ));
     }
     let mut typed = Vec::new();
+    typed
+        .try_reserve_exact(entries.len())
+        .map_err(|_| corrupt("registry capture allocation failed"))?;
     for (entry, row) in entries.into_iter().zip(&rows) {
+        pager.check_read()?;
         let [
             Cell::Binary(id),
             Cell::Number(order),
             Cell::String(name),
-            Cell::DateTime(_),
+            Cell::DateTime(clock),
             Cell::Number(purpose),
             Cell::Number(scope),
             Cell::Binary(zipped),
@@ -190,6 +214,8 @@ pub(crate) fn read_write_snapshot(
         typed.push(ExtensionRegistryWriteEntry {
             entry,
             row_version: *version,
+            update_time: *clock,
+            master_node: master.clone(),
         });
     }
     Ok(ExtensionRegistryWriteSnapshot {

@@ -481,6 +481,20 @@ pub fn open_for_write(db_path: &Path) -> Result<WriteSession> {
     open_for_write_budget(db_path, None, &mut |_| Ok(()))
 }
 
+/// Owned source operation, retaining the same write lock, index and recovery
+/// guards with checked representable read accounting instead of fixed quotas.
+pub fn open_for_write_source(
+    db_path: &Path,
+    check: impl Fn() -> Result<()> + Send + Sync + 'static,
+) -> Result<WriteSession> {
+    check()?;
+    open_for_write_budget(
+        db_path,
+        Some(read_limits::ReadBudget::source(check)),
+        &mut |_| Ok(()),
+    )
+}
+
 /// Bounded write-session preflight. The identity guard receives the actual
 /// locked descriptor BEFORE parsing any database descriptors. The budget is
 /// cumulative across metadata, indexes, repeated row reads and copy verification.
@@ -598,6 +612,20 @@ impl WriteSession {
         read_rows(&mut pager, &self.tables, table, true)
     }
 
+    /// Exact named row payloads through the same locked writer descriptor.
+    pub fn config_rows_named(
+        &mut self,
+        table: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<Vec<ConfigRow>> {
+        let table = config_table(&self.tables, table)?;
+        let mut pager = self.pager(&self.file)?;
+        Ok(config::read_records_named(&mut pager, &table, names)?
+            .into_iter()
+            .map(|record| record.row)
+            .collect())
+    }
+
     /// General records read through the same descriptor that owns the write lock.
     pub fn rows(&mut self, table: &str) -> Result<Vec<Row>> {
         let table = self
@@ -611,6 +639,16 @@ impl WriteSession {
     /// physical row preimage, through this unchanged writer lock.
     pub fn extension_registry_write_snapshot(&mut self) -> Result<ExtensionRegistryWriteSnapshot> {
         extensions::read_write_snapshot(&mut self.pager(&self.file)?, &self.tables, self.collation)
+    }
+
+    /// Complete registry capture for an owned source staging operation; the
+    /// ordinary typed physical layout and index guards still apply.
+    pub fn extension_registry_stage_snapshot(&mut self) -> Result<ExtensionRegistryWriteSnapshot> {
+        extensions::read_write_snapshot_source(
+            &mut self.pager(&self.file)?,
+            &self.tables,
+            self.collation,
+        )
     }
 
     /// Validate existing general indexes through the descriptor holding the lock.

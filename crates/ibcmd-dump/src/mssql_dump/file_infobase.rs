@@ -421,6 +421,25 @@ pub fn file_extension_base_provider(
 pub fn file_extension_active_base_provider(
     db: &mut FileDb,
 ) -> Result<super::extension::BaseIndexProvider> {
+    file_extension_active_base_from_headers(db.config_headers("CONFIG")?, |names| {
+        Ok(db.config_rows_named("CONFIG", names)?)
+    })
+}
+
+/// Complete active base metadata from the descriptor holding the write lock.
+#[doc(hidden)]
+pub fn file_extension_active_base_provider_for_write(
+    db: &mut ibcmd_filedb::WriteSession,
+) -> Result<super::extension::BaseIndexProvider> {
+    file_extension_active_base_from_headers(db.config_headers("CONFIG")?, |names| {
+        Ok(db.config_rows_named("CONFIG", names)?)
+    })
+}
+
+fn file_extension_active_base_from_headers(
+    headers: Vec<ibcmd_filedb::ConfigRow>,
+    mut read_named: impl FnMut(&BTreeSet<String>) -> Result<Vec<ibcmd_filedb::ConfigRow>>,
+) -> Result<super::extension::BaseIndexProvider> {
     use super::config_check::{Part, assemble, descriptor_graph};
     use ibcmd_restructure::{
         configuration_service::{inflate_complete_row, parse_version_plain, parse_versions_plain},
@@ -429,7 +448,7 @@ pub fn file_extension_active_base_provider(
     let mut names = BTreeSet::new();
     let mut spellings = BTreeMap::new();
     let mut parts = BTreeSet::new();
-    for row in db.config_headers("CONFIG")? {
+    for row in headers {
         crate::cancel::check()?;
         ensure!(!row.file_name.is_empty(), "empty base Config name");
         let folded = row.file_name.to_ascii_lowercase();
@@ -465,7 +484,7 @@ pub fn file_extension_active_base_provider(
         !selected.is_empty(),
         "base Config is missing its descriptor and service rows"
     );
-    let physical = db.config_rows_named("CONFIG", &selected)?;
+    let physical = read_named(&selected)?;
     let mut selected_parts = Vec::new();
     selected_parts.try_reserve_exact(physical.len())?;
     for row in physical {

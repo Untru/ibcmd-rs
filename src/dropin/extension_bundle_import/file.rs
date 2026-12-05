@@ -1,5 +1,202 @@
 //! File backend for complete ordinary extension staging.
 
+use super::CapturedBundle;
+use anyhow::{Context, Result, ensure};
+use ibcmd_filedb::{ConfigRow, Mutation, ReplaceReport, Timestamp, WriteSession};
+use ibcmd_mssql_extensions::{
+    cas::{CasGraphError, CasManifest, CasStorageRow, verify_complete_cas_graph},
+    extension_bundle_stage::{
+        BundleBackend, BundleCapture, BundleMemberCapture, BundleStagePlan, RegistryClock,
+        RegistryEpoch,
+    },
+    registry::{NativeRegistryEntry, all_local_active_roots},
+};
+use ibcmd_schema::extension_registry::ExtensionCreationProfile;
+use std::path::Path;
+
+fn file_check() -> ibcmd_filedb::Result<()> {
+    crate::cancel::check().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
+}
+
+fn cas_check() -> std::result::Result<(), CasGraphError> {
+    crate::cancel::check().map_err(|error| CasGraphError::Interrupted(error.to_string()))
+}
+
+fn fingerprint(value: &str) -> Result<[u8; 32]> {
+    ensure!(
+        value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid File snapshot digest"
+    );
+    let mut digest = [0; 32];
+    for (i, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16)?;
+    }
+    Ok(digest)
+}
+
+fn owned_bytes(value: &[u8]) -> Result<Vec<u8>> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(value.len())?;
+    for chunk in value.chunks(1 << 20) {
+        crate::cancel::check()?;
+        copy.extend_from_slice(chunk);
+    }
+    Ok(copy)
+}
+
+/// One ordinary complete active state under the existing writer descriptor.
+/// The whole-file hash binds all physical bytes (including unreferenced CAS,
+/// base and application tables), not just logical member identities.
+fn capture_locked(
+    db: &mut WriteSession,
+    profile: ExtensionCreationProfile,
+    snapshot: &str,
+) -> Result<BundleCapture> {
+    crate::file_extension_export::settled(db)?;
+    let registry = db.extension_registry_stage_snapshot()?;
+    let mut inventory = Vec::new();
+    inventory.try_reserve_exact(registry.entries.len())?;
+    for typed in &registry.entries {
+        crate::cancel::check()?;
+        let row = &typed.entry;
+        inventory.push(NativeRegistryEntry::from_fields(
+            row.physical_id,
+            row.name.clone(),
+            i64::from(row.order),
+            i64::from(row.purpose),
+            i64::from(row.scope),
+            row.used_in_distributed_infobase,
+            &row.zipped_info,
+        )?);
+    }
+    let roots = all_local_active_roots(&inventory)?;
+    let cas = crate::file_extension_export::assemble_active_cas(db.config_rows("CONFIGCAS")?)?;
+    let mut members = Vec::new();
+    members.try_reserve_exact(registry.entries.len())?;
+    for (typed, (name, root)) in registry.entries.into_iter().zip(roots) {
+        crate::cancel::check()?;
+        let entry = typed.entry;
+        ensure!(entry.name == name, "File registry root ordering differs");
+        let manifest = CasManifest::decode_for_admission(
+            cas.get(&root).context("missing File active CAS root")?,
+            &mut cas_check,
+        )?;
+        ensure!(
+            ExtensionCreationProfile::from_storage_format(manifest.identity().storage_format)
+                == Some(profile),
+            "File active extension profile differs from explicit bundle profile"
+        );
+        verify_complete_cas_graph(
+            root,
+            |hash| cas.get(&hash).map(Vec::as_slice),
+            &mut cas_check,
+        )?;
+        let mut required = manifest.referenced_hashes();
+        required.insert(root);
+        let mut active_rows = Vec::new();
+        active_rows.try_reserve_exact(required.len())?;
+        for hash in required {
+            active_rows.push(CasStorageRow::new(
+                hash,
+                owned_bytes(cas.get(&hash).context("missing File active CAS content")?)?,
+            ));
+        }
+        members.push(BundleMemberCapture {
+            physical_id: entry.physical_id,
+            name: entry.name,
+            order: i64::from(entry.order),
+            purpose: i64::from(entry.purpose),
+            scope: i64::from(entry.scope),
+            distributed: entry.used_in_distributed_infobase,
+            epoch: RegistryEpoch::File {
+                row_version: typed.row_version,
+                record_counter: registry.record_counter,
+            },
+            update_time: RegistryClock::File(typed.update_time.0),
+            master_node: typed.master_node,
+            zipped_info: entry.zipped_info,
+            active_rows,
+        });
+    }
+    ensure!(
+        members.len() == inventory.len(),
+        "incomplete File registry capture"
+    );
+    let digest = fingerprint(snapshot)?;
+    Ok(BundleCapture {
+        backend: BundleBackend::File,
+        profile,
+        target_generation: digest,
+        base_generation: digest,
+        staged_rows: 0,
+        members,
+    })
+}
+
+pub(super) fn capture(path: &Path, profile: ExtensionCreationProfile) -> Result<CapturedBundle> {
+    let mut db = ibcmd_filedb::open_for_write_source(path, file_check)?;
+    let snapshot = db.snapshot()?;
+    let capture = capture_locked(&mut db, profile, &snapshot)?;
+    let base = crate::mssql_dump::file_extension_active_base_provider_for_write(&mut db)?;
+    ensure!(db.snapshot()? == snapshot, "File bundle capture changed");
+    Ok(CapturedBundle { capture, base })
+}
+
+/// Publish only the complete combined CONFIGCASSAVE postimage, never an
+/// individual namespace. No active CAS, registry, base or schema mutation.
+pub(super) fn publish(
+    path: &Path,
+    plan: &BundleStagePlan,
+    check_source: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<ReplaceReport>> {
+    ensure!(
+        plan.preimage().backend == BundleBackend::File,
+        "not a File bundle plan"
+    );
+    let mut db = ibcmd_filedb::open_for_write_source(path, file_check)?;
+    let snapshot = db.snapshot()?;
+    let actual = capture_locked(&mut db, plan.preimage().profile, &snapshot)?;
+    plan.verify_preimage(actual)?;
+    check_source()?;
+    let physical = plan.physical_rows();
+    if physical.len() == 0 {
+        ensure!(db.snapshot()? == snapshot, "File bundle preimage changed");
+        return Ok(None);
+    }
+    let now = Timestamp::now_local()?;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(physical.len())?;
+    for entry in physical {
+        crate::cancel::check()?;
+        ensure!(
+            entry.row.part_no == 0 && entry.row.attributes == 0,
+            "unmeasured File extension stage part layout"
+        );
+        rows.push(ConfigRow {
+            file_name: entry.file_name.to_owned(),
+            part_no: 0,
+            creation: now,
+            modified: now,
+            attributes: 0,
+            data_size: u64::try_from(entry.row.binary_data.len())?,
+            binary: owned_bytes(&entry.row.binary_data)?,
+        });
+    }
+    let reports = db.mutate_at_snapshot_guarded(
+        &snapshot,
+        &[Mutation::Config {
+            table: "CONFIGCASSAVE",
+            rows: &rows,
+        }],
+        |_| {
+            file_check()?;
+            check_source().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
+        },
+    )?;
+    let [report]: [ReplaceReport; 1] = reports.try_into().expect("one Config mutation");
+    Ok(Some(report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

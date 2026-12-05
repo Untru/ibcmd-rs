@@ -1071,7 +1071,8 @@ mod file_infobase;
 mod postgres_infobase;
 #[doc(hidden)]
 pub use file_infobase::{
-    FileInfobaseConfig, file_extension_active_base_provider, file_extension_base_provider,
+    FileInfobaseConfig, file_extension_active_base_provider,
+    file_extension_active_base_provider_for_write, file_extension_base_provider,
     file_infobase_config, file_infobase_effective, file_infobase_effective_selected,
 };
 pub use postgres_infobase::{PostgresExportSnapshot, postgres_extension_base_provider};

@@ -254,7 +254,33 @@ fn open_active_source(db_path: &Path) -> Result<FileDb> {
     })?)
 }
 
-fn settled(db: &mut FileDb) -> Result<()> {
+// Both capture paths must admit exactly the same settled state from the
+// descriptor holding their respective read or write lock.
+pub(crate) trait SettledExtensionFile {
+    fn config_headers(&mut self, table: &str) -> ibcmd_filedb::Result<Vec<ConfigRow>>;
+    fn rows(&mut self, table: &str) -> ibcmd_filedb::Result<Vec<ibcmd_filedb::Row>>;
+    fn table(&self, name: &str) -> Option<&ibcmd_filedb::Table>;
+}
+
+macro_rules! impl_settled_file {
+    ($ty:ty) => {
+        impl SettledExtensionFile for $ty {
+            fn config_headers(&mut self, table: &str) -> ibcmd_filedb::Result<Vec<ConfigRow>> {
+                <$ty>::config_headers(self, table)
+            }
+            fn rows(&mut self, table: &str) -> ibcmd_filedb::Result<Vec<ibcmd_filedb::Row>> {
+                <$ty>::rows(self, table)
+            }
+            fn table(&self, name: &str) -> Option<&ibcmd_filedb::Table> {
+                <$ty>::table(self, name)
+            }
+        }
+    };
+}
+impl_settled_file!(FileDb);
+impl_settled_file!(ibcmd_filedb::WriteSession);
+
+pub(crate) fn settled(db: &mut impl SettledExtensionFile) -> Result<()> {
     use ibcmd_filedb::Cell;
     for stage in ["CONFIGSAVE", "CONFIGCASSAVE"] {
         ensure!(
@@ -390,7 +416,7 @@ fn selected_cas_graph(db: &mut FileDb, root: CasHash) -> Result<BTreeMap<CasHash
     Ok(rows)
 }
 
-fn assemble_active_cas(physical: Vec<ConfigRow>) -> Result<BTreeMap<CasHash, Vec<u8>>> {
+pub(crate) fn assemble_active_cas(physical: Vec<ConfigRow>) -> Result<BTreeMap<CasHash, Vec<u8>>> {
     let mut parts = BTreeMap::<CasHash, BTreeMap<u32, ConfigRow>>::new();
     for row in physical {
         crate::cancel::check()?;
