@@ -422,6 +422,16 @@ fn fill_uncontrolled(e: &mut Element) {
         if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
             let defaults: &[(&str, &str)] = match e.name.as_str() {
                 "CommonModule" => &[("ReturnValuesReuse", "DontUse")],
+                "CommandGroup" => &[("Representation", "Auto")],
+                "CommonAttribute" => &[
+                    ("FullTextSearch", "Use"),
+                    ("DataSeparation", "DontUse"),
+                    ("AutoUse", "DontUse"),
+                    ("UsersSeparation", "DontUse"),
+                    ("AuthenticationSeparation", "DontUse"),
+                    ("SeparatedDataUse", "Independently"),
+                    ("ConfigurationExtensionsSeparation", "DontUse"),
+                ],
                 "CommonCommand" | "Command" => &[
                     ("Group", "0:00000000-0000-0000-0000-000000000000"),
                     ("Representation", "Auto"),
@@ -621,6 +631,35 @@ mod tests {
             assert!(!names.contains(forbidden));
         }
     }
+    #[test]
+    fn adopted_metadata_fills_uncontrolled_encoder_values() {
+        let input = r#"<MetaDataObject version="2.20">
+          <CommonAttribute><Properties><ObjectBelonging>Adopted</ObjectBelonging>
+          <FullTextSearch>DontUse</FullTextSearch></Properties></CommonAttribute>
+        </MetaDataObject>"#;
+        let doc = MetadataXml::parse(input.as_bytes()).unwrap();
+        let mut element = doc.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        let properties = element.child("Properties").unwrap();
+        assert_eq!(properties.child_text("FullTextSearch"), Some("DontUse"));
+        assert_eq!(properties.child_text("DataSeparation"), Some("DontUse"));
+        assert_eq!(
+            properties.child_text("SeparatedDataUse"),
+            Some("Independently")
+        );
+        let group = input.replace("CommonAttribute", "CommandGroup");
+        let doc = MetadataXml::parse(group.as_bytes()).unwrap();
+        let mut element = doc.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        assert_eq!(
+            element
+                .child("Properties")
+                .unwrap()
+                .child_text("Representation"),
+            Some("Auto")
+        );
+    }
+
     #[test]
     fn unknown_controlled_property_is_refused_instead_of_dropped() {
         let root = source_fixture();

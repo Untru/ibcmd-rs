@@ -3106,16 +3106,7 @@ fn native_root_property_bag(
         }
     };
     let mut bag: Vec<(&'static str, String)> = Vec::new();
-    // `<UseForFoldersAndItems>` is a catalog's (or a characteristic type
-    // chart's) form property: an adopted form spells it though its main
-    // attribute is the base configuration's form's, not its own.
-    let main_attribute_class =
-        if main_attribute_class.is_empty() && properties.use_for_folders_and_items.is_some() {
-            "cfg:CatalogObject"
-        } else {
-            main_attribute_class
-        };
-    match main_attribute_class {
+    match effective_form_attribute_class(properties, main_attribute_class) {
         "cfg:DynamicList" => {
             bag.push((
                 "1",
@@ -5725,6 +5716,7 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
     let mut height = 0u32;
     let mut vg_rows = 0u32;
     let mut width = None::<u32>;
+    let mut protection = None;
     let mut merges = Vec::new();
     let mut names = Vec::new();
     for (name, attributes, body) in elements {
@@ -5785,10 +5777,16 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
             }
             "format" => {
                 let text = child(body, "width").ok_or_else(refuse)?;
-                if body != format!("<width>{text}</width>") {
+                let width_xml = format!("<width>{text}</width>");
+                protection = match body.strip_prefix(&width_xml).ok_or_else(refuse)? {
+                    "" => None,
+                    "<protection>false</protection>" => Some(false),
+                    "<protection>true</protection>" => Some(true),
+                    _ => return Err(refuse()),
+                };
+                if width.replace(number(&text)?).is_some() {
                     return Err(refuse());
                 }
-                width = Some(number(&text)?);
             }
             _ => return Err(refuse()),
         }
@@ -5797,14 +5795,12 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
         return Err(refuse());
     }
     let filled = columns > 0 || height > 0 || !merges.is_empty() || !names.is_empty();
-    let english = matches!(language, Some(EmbeddedSpreadsheetLanguage::English));
+    let english = matches!(language, Some(EmbeddedSpreadsheetLanguage::English { .. }));
     let language = language
         .unwrap_or(EmbeddedSpreadsheetLanguage::PlatformDefault)
         .stored_record(filled);
-    let format = match width {
-        Some(width) => format!("{{128,{width}}}"),
-        None => "{0}".to_string(),
-    };
+    let format =
+        ibcmd_form_schema::embedded_spreadsheet::text_format(None, width, false, protection);
     let merges = if merges.is_empty() {
         "{0}".to_string()
     } else {
@@ -5829,7 +5825,7 @@ fn native_embedded_spreadsheet(form_text: &str, attribute: &str) -> Result<Strin
          1,0,0,0,0,0,2,{{3,3,{{-1}}}},{{3,3,{{-3}}}},0,0,0,\"\",0,\
          {{3,0,0,100,1,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,\"\",0,0,0,0,0,0,0}},{{0}},0,0,0,1,0,0,0}}}}}}"
     );
-    if english {
+    if english || protection.is_some() {
         embedded_spreadsheet::validate_cell_free_record(form_text, attribute, &record)?;
     }
     Ok(record)
@@ -6495,9 +6491,11 @@ fn format_native_form_body(
     )
     .ok_or_else(|| anyhow!("the form names an event the writer cannot place"))?;
 
+    let declared_class = form_main_attribute_class(properties);
+    let command_class = effective_form_attribute_class(properties, &declared_class);
     let command_set = format_form_command_set(
         &properties.command_set_excluded_commands,
-        &form_main_attribute_class(properties),
+        command_class,
         form_main_table_kind(properties).as_deref(),
     )?;
     let dynamic_lists = native_dynamic_list_field_maps(properties)?;
@@ -16270,6 +16268,24 @@ fn form_main_table_kind(properties: &FormXmlBodyProperties) -> Option<String> {
         .map(|table| table.split('.').next().unwrap_or(table).to_string())
 }
 
+/// The inherited main attribute can be absent from adopted form XML.
+fn effective_form_attribute_class<'a>(
+    properties: &FormXmlBodyProperties,
+    declared: &'a str,
+) -> &'a str {
+    if declared.is_empty()
+        && properties.auto_time.is_some()
+        && properties.use_posting_mode.is_some()
+        && properties.repost_on_write.is_some()
+    {
+        "cfg:DocumentObject"
+    } else if declared.is_empty() && properties.use_for_folders_and_items.is_some() {
+        "cfg:CatalogObject"
+    } else {
+        declared
+    }
+}
+
 /// The class of the form's main attribute, which several uuids are keyed by.
 fn form_main_attribute_class(properties: &FormXmlBodyProperties) -> String {
     properties
@@ -24271,6 +24287,36 @@ mod tests {
         r#"xmlns:xs="http://www.w3.org/2001/XMLSchema" "#,
         r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">"#,
     );
+
+    #[test]
+    fn source_only_adopted_document_form_resolves_excluded_deletion_mark() -> anyhow::Result<()> {
+        let form = format!(
+            "{FORM_XML_HEAD}<CommandSet><ExcludedCommand>SetDeletionMark</ExcludedCommand></CommandSet>\
+             <AutoTime>CurrentOrLast</AutoTime><UsePostingMode>Auto</UsePostingMode>\
+             <RepostOnWrite>true</RepostOnWrite><AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        let xml = form.replace(
+            "</Form>",
+            r#"<BaseForm><AutoCommandBar name="FormCommandBar" id="-1"/></BaseForm></Form>"#,
+        );
+        let body = super::compile_native_form_body_through(xml.as_bytes(), None, None, None)?;
+        let parsed = super::parse_form_body_plain(&body)?;
+        let ids = ibcmd_form_body::form_body::stored_form_root_excluded_command_ids(&parsed.layout)
+            .unwrap();
+        let expected =
+            ibcmd_form_native::form_standard_command_uuid("cfg:DocumentObject", "SetDeletionMark")
+                .unwrap();
+        assert_eq!(ids, vec![expected]);
+        let no_context = format!(
+            "{FORM_XML_HEAD}<CommandSet><ExcludedCommand>SetDeletionMark</ExcludedCommand></CommandSet>\
+             <AutoCommandBar name=\"FormCommandBar\" id=\"-1\"/></Form>"
+        );
+        assert!(
+            super::compile_native_form_body_through(no_context.as_bytes(), None, None, None)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn binary_form_attribute_qualifiers_preserve_values_and_mixed_types() -> anyhow::Result<()> {

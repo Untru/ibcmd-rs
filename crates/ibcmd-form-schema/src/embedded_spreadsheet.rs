@@ -37,7 +37,12 @@ pub fn text_cell(format: usize, localized: &str) -> String {
     format!("{{16,{format},{localized},0}}")
 }
 
-pub fn text_format(font: Option<usize>, width: Option<u32>, fill: bool) -> String {
+pub fn text_format(
+    font: Option<usize>,
+    width: Option<u32>,
+    fill: bool,
+    protection: Option<bool>,
+) -> String {
     let mut mask = 0;
     let mut values = Vec::new();
     if let Some(font) = font {
@@ -51,6 +56,10 @@ pub fn text_format(font: Option<usize>, width: Option<u32>, fill: bool) -> Strin
     if fill {
         mask |= 32768;
         values.push("0".to_string());
+    }
+    if let Some(protection) = protection {
+        mask |= 65536;
+        values.push(u8::from(!protection).to_string());
     }
     if values.is_empty() {
         "{0}".to_string()
@@ -145,8 +154,12 @@ mod tests {
             row(0, 0, &[(0, cell)]),
             ",0,0,1,0,{16,1,{1,1,{\"ru\",\"Coverage\"}},0}"
         );
-        assert_eq!(text_format(Some(0), None, true), "{32769,0,0}");
-        assert_eq!(text_format(None, Some(20), false), "{128,20}");
+        assert_eq!(text_format(Some(0), None, true, None), "{32769,0,0}");
+        assert_eq!(text_format(None, Some(20), false, None), "{128,20}");
+        assert_eq!(
+            text_format(None, Some(72), false, Some(false)),
+            "{65664,72,1}"
+        );
         assert_eq!(
             absolute_font("\"Arial\"", 100, false, false, false, false, 100),
             "{7,0,575,100,0,0,0,400,0,0,0,0,0,0,0,0,\"Arial\",1,100}"
@@ -154,7 +167,7 @@ mod tests {
     }
     #[test]
     fn text_document_matches_the_complete_native_saved_record() {
-        let formats = vec![text_format(Some(0), None, true)];
+        let formats = vec![text_format(Some(0), None, true, None)];
         let fonts = vec![absolute_font(
             "\"Arial\"",
             100,

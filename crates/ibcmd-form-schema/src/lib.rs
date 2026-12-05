@@ -10677,7 +10677,7 @@ mod form_layout_policy_tests {
 /// Language settings measured on embedded spreadsheets without cells.
 pub enum EmbeddedSpreadsheetLanguage {
     Empty,
-    English,
+    English { empty_description: bool },
     Russian,
     PlatformDefault,
 }
@@ -10689,7 +10689,10 @@ impl EmbeddedSpreadsheetLanguage {
         match self {
             Self::Empty => "{\"\",\"\",0,0,0}".into(),
             // Both native platforms store zero flags for English with or without a layout.
-            Self::English => "{\"en\",\"en\",0,1,\"en\",\"English\",\"English\",0}".into(),
+            Self::English { empty_description } => {
+                let description = if empty_description { "" } else { "English" };
+                format!("{{\"en\",\"en\",0,1,\"en\",\"English\",\"{description}\",0}}")
+            }
             Self::Russian => {
                 format!("{{\"ru\",\"ru\",1,1,\"ru\",\"Русский\",\"Русский\",{layout_flag}}}")
             }
@@ -10704,10 +10707,16 @@ impl EmbeddedSpreadsheetLanguage {
 pub fn embedded_spreadsheet_language_settings(body: &str) -> Option<EmbeddedSpreadsheetLanguage> {
     const RU: &str = "<currentLanguage>ru</currentLanguage><defaultLanguage>ru</defaultLanguage><languageInfo><id>ru</id><code>Русский</code><description>Русский</description></languageInfo>";
     const EN: &str = "<currentLanguage>en</currentLanguage><defaultLanguage>en</defaultLanguage><languageInfo><id>en</id><code>English</code><description>English</description></languageInfo>";
+    const EN_NO_DESCRIPTION: &str = "<currentLanguage>en</currentLanguage><defaultLanguage>en</defaultLanguage><languageInfo><id>en</id><code>English</code><description/></languageInfo>";
     const EMPTY_LANGUAGES: &str = "<currentLanguage/><defaultLanguage/>";
     match body {
         RU => Some(EmbeddedSpreadsheetLanguage::Russian),
-        EN => Some(EmbeddedSpreadsheetLanguage::English),
+        EN => Some(EmbeddedSpreadsheetLanguage::English {
+            empty_description: false,
+        }),
+        EN_NO_DESCRIPTION => Some(EmbeddedSpreadsheetLanguage::English {
+            empty_description: true,
+        }),
         EMPTY_LANGUAGES => Some(EmbeddedSpreadsheetLanguage::Empty),
         _ => None,
     }

@@ -52,6 +52,16 @@ fn embedded_spreadsheet_without_cells_preserves_native_english_settings() {
                  </mxl:area>
                </mxl:namedItem><mxl:format>"#,
         );
+    let protected_layout = xml
+        .replace("<mxl:description>English</mxl:description>", "<mxl:description/>")
+        .replace(
+            "<mxl:vgRows>0</mxl:vgRows>",
+            "<mxl:templateMode>true</mxl:templateMode><mxl:defaultFormatIndex>1</mxl:defaultFormatIndex>\
+             <mxl:vgRows>0</mxl:vgRows><mxl:format><mxl:width>72</mxl:width>\
+             <mxl:protection>false</mxl:protection></mxl:format>",
+        );
+    let compiled = native_embedded_spreadsheet(&protected_layout, "Sheet").unwrap();
+    assert!(compiled.contains(r#"{8,1,12,{"en","en",0,1,"en","English","",0},{65664,72,1}"#));
     for form in [xml, layout.as_str(), named.as_str()] {
         let compiled = native_embedded_spreadsheet(form, "Sheet").unwrap();
         let record = r#"{8,1,12,{"en","en",0,1,"en","English","English",0},"#;

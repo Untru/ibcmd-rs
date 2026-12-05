@@ -587,7 +587,7 @@ fn format(node: &Node, fonts: usize) -> Result<String> {
         Some(stored::TEXT_FILL) => true,
         _ => bail!("unsupported embedded format fillType"),
     };
-    Ok(stored::text_format(font, width, fill))
+    Ok(stored::text_format(font, width, fill, None))
 }
 
 fn font(node: &Node) -> Result<String> {
