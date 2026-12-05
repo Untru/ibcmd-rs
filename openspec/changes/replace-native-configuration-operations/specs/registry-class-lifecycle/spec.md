@@ -101,6 +101,14 @@ than treating Role metadata as harmless opaque copy rows.
 - **AND** a normally authenticated synthetic user assigned to that Role SHALL observe the new effective permissions on each supported backend and profile; the inverse edit SHALL restore the prior permissions while preserving the same security records
 - **AND** an unrecognized or changed security preimage SHALL cause refusal before publication
 
+#### Scenario: An assigned user's retained Role acquires or loses its optional Rights body
+
+- **GIVEN** a retained Role with unchanged UUID, name, descriptor, registry header, and default-role references, and a complete locked user-security census
+- **WHEN** exclusive apply stages the verified addition or removal of its optional Rights body, with no other physical row membership change
+- **THEN** publication SHALL consume only the exact typed body lifecycle and deletion census, without modifying user records, role assignments, or unrelated application data
+- **AND** an ordinarily authenticated synthetic principal having a separate retained client-access Role SHALL observe the resulting catalog permissions; restoring the body SHALL restore the previous permissions on each supported backend and profile
+- **AND** mixed Role membership, identity, default-reference, or unclassified security transitions SHALL still require their independent security admission
+
 ### Requirement: Shared root membership editing preserves unrelated registry records
 
 The registry writer SHALL bind additions and removals of root leaf records to

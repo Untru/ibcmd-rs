@@ -3262,7 +3262,8 @@ mod tests {
                     .unwrap_or_else(|err| panic!("{profile:?} {from}->{to}: {err:#}"))
                     .expect("role projection");
                 assert!(proof.role_lifecycle);
-                assert!(!proof.preserves_role_assignments);
+                let preserves_assignments = matches!((from, to), (1, 2) | (2, 1));
+                assert_eq!(proof.preserves_role_assignments, preserves_assignments);
                 assert_eq!(proof.added_rows, added);
                 assert_eq!(
                     proof.removed_rows.iter().cloned().collect::<BTreeSet<_>>(),
@@ -3322,7 +3323,21 @@ mod tests {
                     .clone()
                     .with_structural_facts(&source, facts.clone().with_role_security(occupied))
                     .unwrap();
-                assert!(plan_change(&source, &occupied, &stamp).is_err());
+                let assigned = plan_change(&source, &occupied, &stamp);
+                if preserves_assignments {
+                    let plan = assigned.expect("identity-stable optional Rights lifecycle");
+                    assert!(plan.output().staged.is_empty() && plan.created_tables().is_empty());
+                    assert_eq!(plan.output().published_schema, source.published_schema);
+                    assert_eq!(plan.output().schema_storage, source.schema_storage);
+                    for name in &added {
+                        assert!(plan.output().active.iter().any(|row| &row.name == name));
+                    }
+                    for name in &removed {
+                        assert!(!plan.output().active.iter().any(|row| &row.name == name));
+                    }
+                } else {
+                    assert!(assigned.is_err(), "unclassified occupied Role lifecycle admitted");
+                }
                 let empty = RoleSecurityCensus::read(|_, _| Ok(0)).unwrap();
                 let context = context
                     .with_structural_facts(&source, facts.with_role_security(empty))
