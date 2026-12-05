@@ -1,5 +1,10 @@
 # Online, live and worker activation of one main-configuration change: what each mode writes, who sees it and when
 
+Current WORKER publication keeps the original generation for connected RAC
+sessions and makes the new generation visible to fresh sessions. The tables
+and traces below describe the historical ordinary promotion. See the current
+[managed WORKER contract](managed-creator-cli.md).
+
 Issue [#344](https://github.com/Untru/ibcmd-rs/issues/344) ("Довести direct-mssql-online-activation: свидетельства,
 ревью, документация"), track "trace", milestone 0.5. OpenSpec changes `direct-mssql-online-activation` (tasks 1 and 7)
 and `add-mssql-live-generation-switch`. Companion of `native-apply-trace.md` (#336: what the *native* apply writes).

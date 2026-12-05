@@ -24,7 +24,9 @@ pub const MAX_PLAN_BYTES: usize = 32 * 1024 * 1024;
 // descriptors, and three service rows in one online generation (#345).
 pub const MAX_ROWS: usize = 509;
 const MAX_INFLATED_VERSIONS_BYTES: usize = 16 * 1024 * 1024;
-const SERVICE_NAMES: [&str; 3] = ["root", "version", "versions"];
+const ROOT_ROW: &str = "root";
+const VERSION_ROW: &str = "version";
+const SERVICE_NAMES: [&str; 3] = [ROOT_ROW, VERSION_ROW, "versions"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -698,7 +700,7 @@ pub fn prepare_main_activation_for(
     let (overwritten, retained) = snapshot.config_rows.iter().cloned().partition(|row| {
         !no_op
             && (!mode.publishes_dynamic_generation()
-                || matches!(row.file_name.as_str(), "root" | "version"))
+                || matches!(row.file_name.as_str(), ROOT_ROW | VERSION_ROW))
     });
     let recovery = MainActivationRecoverySnapshot {
         old_generation: old_generation.hyphenated().to_string(),

@@ -4,6 +4,8 @@ use serde::Serialize;
 const LOG_LIMIT: u64 = 256 * 1024;
 const READY: &str = "observer-ready.json";
 const COMPLETE: &str = "observer-complete.json";
+const MIXED_GENERATION: &[u8] = b" ERR Mixed markers ";
+const NEW_GENERATION: &[u8] = b" OK sentinel=2";
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 struct Client {
@@ -513,10 +515,10 @@ fn require_retained_generation(bytes: &[u8]) -> Result<()> {
         let row = row.strip_suffix(b"\r").unwrap_or(row);
         let row = row.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(row);
         if row
-            .windows(b" ERR Mixed markers ".len())
-            .any(|part| part == b" ERR Mixed markers ")
+            .windows(MIXED_GENERATION.len())
+            .any(|part| part == MIXED_GENERATION)
             || row
-                .strip_suffix(b" OK sentinel=2")
+                .strip_suffix(NEW_GENERATION)
                 .is_some_and(valid_poll_timestamp)
         {
             bail!("original thin client read a different or mixed generation");
