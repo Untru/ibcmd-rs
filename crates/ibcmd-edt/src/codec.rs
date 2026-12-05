@@ -1,5 +1,6 @@
 use crate::{
     Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project,
+    borrowed_common_modules::BorrowedCommonModules,
     borrowed_languages::{self, BorrowedLanguages},
     bounded, interfaces, provenance,
 };
@@ -183,6 +184,18 @@ pub(crate) fn project_designer_script_default(config: &mut Configuration) {
             .push((F_SCRIPT_VARIANT, PropertyValue::Enum(Token::new("English")))),
         _ => (),
     }
+}
+
+// These files describe the workspace and do not contribute Designer metadata.
+pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
+    matches!(
+        path,
+        "README.md"
+            | ".settings/com.e1c.langtool.v8.dt.prefs"
+            | ".settings/com.e1c.v8codestyle.autosort.prefs"
+            | ".settings/com.e1c.v8codestyle.bsl.prefs"
+            | ".settings/com.e1c.v8codestyle.prefs"
+    ) || (path.starts_with("docs/") && (path.ends_with(".md") || path.ends_with(".png")))
 }
 
 fn validate_controls(tree: &SourceTree) -> Result<Option<EclipseNature>, EdtError> {
@@ -826,6 +839,18 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         std::fs::write(edt_root.join(borrowed_languages::CONFIGURATION), bytes)
             .map_err(EdtError::source)?;
     }
+    let common_modules = if base.is_some() {
+        BorrowedCommonModules::read(
+            project
+                .entries()
+                .iter()
+                .filter_map(|entry| entry.path().as_str().strip_prefix("src/")),
+            &edt_root,
+        )?
+    } else {
+        BorrowedCommonModules::default()
+    };
+    common_modules.write_codec_input(&edt_root)?;
     let mut config = read_codec(Format::Edt, &edt_root, v)?;
     validate_project_root(base, nature, &config)?;
     let iface_files =
@@ -848,6 +873,8 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
                     && let Some(bytes) = &borrowed.codec_input
                 {
                     SourceEntry::from_bytes(path, bytes.clone()).map_err(EdtError::source)
+                } else if let Some(bytes) = common_modules.codec_input(p) {
+                    SourceEntry::from_bytes(path, bytes.to_vec()).map_err(EdtError::source)
                 } else {
                     e.with_path(path).map_err(EdtError::source)
                 }
@@ -873,7 +900,8 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
                 | ".project"
                 | ".settings/org.eclipse.core.resources.prefs"
                 | crate::TRANSLATION_STORAGES_PATH
-        ) && !e.path().as_str().starts_with(provenance::PREFIX)
+        ) && !is_workspace_auxiliary(e.path().as_str())
+            && !e.path().as_str().starts_with(provenance::PREFIX)
             && !interfaces::is_edt_interface_path(e.path().as_str())
         {
             return Err(EdtError::new(format!(
@@ -888,6 +916,11 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
     }
     let tree = match provenance::restore(project.tree(), o, &config)? {
         Some(original) => {
+            if base.is_some() {
+                return Err(EdtError::new(
+                    "retained Designer provenance is unsupported for EDT extensions",
+                ));
+            }
             // Payload and manifest are untrusted. Hashes alone cannot establish
             // that retained XML describes the EDT currently being converted.
             bounded::validate_tree(&original)?;
@@ -937,6 +970,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
                 render_with_interfaces(Format::Designer, &config, &destination, v, &iface_files)?;
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
+                common_modules.write_designer(&destination)?;
                 bounded::read_tree(&destination, large_limits())?
             } else {
                 rendered

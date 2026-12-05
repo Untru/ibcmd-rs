@@ -180,6 +180,36 @@ fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
     let controls = "<projectDescription><name>TranslationProbe</name><buildSpec><buildCommand><name>org.eclipse.xtext.ui.shared.xtextBuilder</name></buildCommand></buildSpec><natures><nature>com._1c.g5.v8.dt.core.V8ExtensionNature</nature><nature>org.eclipse.xtext.ui.shared.xtextNature</nature></natures></projectDescription>";
     std::fs::write(project.join(".project"), controls).unwrap();
 
+    std::fs::write(project.join("README.md"), "# Fixture project\n").unwrap();
+    std::fs::create_dir(project.join(".settings")).unwrap();
+    std::fs::create_dir(project.join("docs")).unwrap();
+    std::fs::write(
+        project.join(".settings/com.e1c.v8codestyle.bsl.prefs"),
+        "eclipse.preferences.version=1\n",
+    )
+    .unwrap();
+    std::fs::write(project.join("docs/guide.md"), "# Guide\n").unwrap();
+    let module_dir = project.join("src/CommonModules/ProbeModule");
+    std::fs::create_dir_all(&module_dir).unwrap();
+    let descriptor = module_dir.join("ProbeModule.mdo");
+    let module_source = r#"<mdclass:CommonModule xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:ext="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="11111111-1111-4111-8111-111111111111" extendedConfigurationObject="22222222-2222-4222-8222-222222222222">
+  <name>ProbeModule</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="ext:CommonModuleExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <module>Extended</module>
+    <server>Checked</server>
+    <externalConnection>Checked</externalConnection>
+    <clientOrdinaryApplication>Checked</clientOrdinaryApplication>
+  </extension>
+  <server>true</server>
+  <externalConnection>true</externalConnection>
+  <clientOrdinaryApplication>true</clientOrdinaryApplication>
+</mdclass:CommonModule>"#;
+    std::fs::write(&descriptor, module_source).unwrap();
+    let body = "Procedure Probe() Export\nEndProcedure\n";
+    std::fs::write(module_dir.join("Module.bsl"), body).unwrap();
+
     let input =
         Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
     let memory = edt_to_xml(&input, &options()).unwrap().tree;
@@ -191,6 +221,116 @@ fn bound_edt_language_projects_have_identical_memory_and_directory_outputs() {
         memory,
         read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap()
     );
+    let module = memory
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "CommonModules/ProbeModule.xml")
+        .unwrap();
+    assert!(
+        directory
+            .accounting
+            .iter()
+            .any(|entry| entry.path == "README.md")
+    );
+    assert!(
+        !memory
+            .entries()
+            .iter()
+            .any(|entry| entry.path().as_str() == "README.md")
+    );
+    let text = std::str::from_utf8(module.bytes()).unwrap();
+    for property in [
+        "<ObjectBelonging>Adopted</ObjectBelonging>",
+        "<ExtendedConfigurationObject>22222222-2222-4222-8222-222222222222</ExtendedConfigurationObject>",
+        "<Server>true</Server>",
+        "<ExternalConnection>true</ExternalConnection>",
+        "<ClientOrdinaryApplication>true</ClientOrdinaryApplication>",
+    ] {
+        assert!(text.contains(property), "{text}");
+    }
+    assert!(!text.contains("<Privileged>"));
+    assert!(!text.contains("<Global>"));
+    assert!(!text.contains("<Synonym"));
+    assert!(text.contains("<xr:Property>Module</xr:Property>"));
+    assert!(text.contains("<xr:State>Extended</xr:State>"));
+    assert!(!text.contains("<ReturnValuesReuse>"));
+    let module_bsl = memory
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "CommonModules/ProbeModule/Ext/Module.bsl")
+        .unwrap();
+    assert_eq!(
+        std::str::from_utf8(module_bsl.bytes())
+            .unwrap()
+            .trim_start_matches('\u{feff}')
+            .replace("\r\n", "\n"),
+        body
+    );
+
+    let inconsistent =
+        module_source.replace("<server>Checked</server>", "<server>Extended</server>");
+    std::fs::write(&descriptor, inconsistent).unwrap();
+    let input =
+        Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
+    assert!(
+        edt_to_xml(&input, &options())
+            .unwrap_err()
+            .to_string()
+            .contains("unsupported CommonModuleExtension value server")
+    );
+    let checked_reuse = module_source
+        .replace(
+            "</extension>",
+            "<returnValuesReuse>Checked</returnValuesReuse></extension>",
+        )
+        .replace(
+            "</mdclass:CommonModule>",
+            "<returnValuesReuse>DontUse</returnValuesReuse></mdclass:CommonModule>",
+        );
+    std::fs::write(&descriptor, checked_reuse).unwrap();
+    let input =
+        Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
+    let checked = edt_to_xml(&input, &options()).unwrap().tree;
+    let module = checked
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "CommonModules/ProbeModule.xml")
+        .unwrap();
+    assert!(
+        std::str::from_utf8(module.bytes())
+            .unwrap()
+            .contains("<ReturnValuesReuse>DontUse</ReturnValuesReuse>")
+    );
+
+    let implicit_module = module_source.replace("<module>Extended</module>", "");
+    std::fs::write(&descriptor, implicit_module).unwrap();
+    let input =
+        Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
+    let implicit = edt_to_xml(&input, &options()).unwrap().tree;
+    assert_eq!(implicit, memory);
+    std::fs::write(&descriptor, module_source).unwrap();
+    std::fs::remove_file(module_dir.join("Module.bsl")).unwrap();
+    let input =
+        Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
+    let empty = edt_to_xml(&input, &options()).unwrap().tree;
+    assert!(
+        !empty
+            .entries()
+            .iter()
+            .any(|entry| entry.path().as_str().ends_with("/Module.bsl"))
+    );
+    let empty_metadata = empty
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "CommonModules/ProbeModule.xml")
+        .unwrap();
+    assert!(
+        std::str::from_utf8(empty_metadata.bytes())
+            .unwrap()
+            .contains("<xr:Property>Module</xr:Property>")
+    );
+    std::fs::write(module_dir.join("Module.bsl"), body).unwrap();
+
     let Err(memory_reverse) = xml_to_edt(&memory, &options()) else {
         panic!("in-memory reverse conversion accepted an extension");
     };

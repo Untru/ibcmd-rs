@@ -20,7 +20,7 @@ pub(crate) struct BorrowedLanguages {
 
 struct LanguageBinding {
     own: ObjectUuid,
-    base: ObjectUuid,
+    base: Option<ObjectUuid>,
     has_synonym: bool,
 }
 
@@ -65,19 +65,14 @@ impl BorrowedLanguages {
             let adoption = attribute(language, "extendedConfigurationObject");
             let belonging = child(language, "objectBelonging")?;
             let extension = child(language, "extension")?;
-            let Some(base) = adoption else {
-                if belonging.is_some() || extension.is_some() {
-                    return Err(EdtError::new(
-                        "EDT adopted language is missing its base UUID",
-                    ));
-                }
+            if adoption.is_none() && belonging.is_none() && extension.is_none() {
                 nodes.push(node.clone());
                 continue;
-            };
+            }
 
             if belonging.map(leaf_text).transpose()?.as_deref() != Some("Adopted") {
                 return Err(EdtError::new(
-                    "EDT language with a base UUID must be Adopted",
+                    "EDT language with extension controls must be Adopted",
                 ));
             }
             validate_flags(
@@ -86,6 +81,7 @@ impl BorrowedLanguages {
                 extension.ok_or_else(|| {
                     EdtError::new("EDT adopted language is missing LanguageExtension flags")
                 })?,
+                adoption.is_some(),
             )?;
             let name = required_text(language, "name")?;
             if name.is_empty() {
@@ -95,13 +91,16 @@ impl BorrowedLanguages {
             let own = attribute(language, "uuid")
                 .ok_or_else(|| EdtError::new("EDT adopted language is missing @uuid"))?;
             let own = ObjectUuid::parse(own).map_err(EdtError::source)?;
-            let base = ObjectUuid::parse(base).map_err(EdtError::source)?;
+            let base = adoption
+                .map(ObjectUuid::parse)
+                .transpose()
+                .map_err(EdtError::source)?;
             let binding = LanguageBinding {
                 own,
                 base,
                 has_synonym: child(language, "synonym")?.is_some(),
             };
-            if own == base || result.bindings.insert(name, binding).is_some() {
+            if Some(own) == base || result.bindings.insert(name, binding).is_some() {
                 return Err(EdtError::new(
                     "duplicate or self-referential adopted language",
                 ));
@@ -165,11 +164,15 @@ impl BorrowedLanguages {
             };
             let properties =
                 insert_before(&properties, "Name", value("ObjectBelonging", "Adopted")?)?;
-            let properties = insert_before(
-                &properties,
-                "LanguageCode",
-                value("ExtendedConfigurationObject", &binding.base.to_string())?,
-            )?;
+            let properties = if let Some(base) = binding.base {
+                insert_before(
+                    &properties,
+                    "LanguageCode",
+                    value("ExtendedConfigurationObject", &base.to_string())?,
+                )?
+            } else {
+                properties
+            };
             let language = replace_child(language, properties);
             let language = if child(&language, "InternalInfo")?.is_none() {
                 let empty = XmlReader::from_slice(b"<InternalInfo/>").map_err(EdtError::source)?;
@@ -218,6 +221,7 @@ fn validate_flags(
     root: &XmlElement,
     language: &XmlElement,
     flags: &XmlElement,
+    has_base_uuid: bool,
 ) -> Result<(), EdtError> {
     let frames = [root, language, flags];
     let type_name = flags
@@ -252,8 +256,12 @@ fn validate_flags(
         }
     }
     if !valid_type
-        || elements != 2
-        || required_text(flags, "extendedConfigurationObject")? != "Checked"
+        || elements != 1 + usize::from(has_base_uuid)
+        || child(flags, "extendedConfigurationObject")?
+            .map(leaf_text)
+            .transpose()?
+            .as_deref()
+            != has_base_uuid.then_some("Checked")
         || required_text(flags, "languageCode")? != "Checked"
         || flags
             .attributes()
@@ -267,7 +275,7 @@ fn validate_flags(
     Ok(())
 }
 
-fn require_unqualified_element(
+pub(super) fn require_unqualified_element(
     ancestors: &[&XmlElement],
     element: &XmlElement,
 ) -> Result<(), EdtError> {
@@ -290,14 +298,17 @@ pub(super) fn namespace<'a>(frames: &[&'a XmlElement], prefix: Option<&str>) -> 
     })
 }
 
-fn attribute<'a>(element: &'a XmlElement, tag: &str) -> Option<&'a str> {
+pub(super) fn attribute<'a>(element: &'a XmlElement, tag: &str) -> Option<&'a str> {
     element.attributes().iter().find_map(|attr| {
         matches!(attr.kind(), AttributeKind::Ordinary(name) if name.raw() == tag)
             .then(|| attr.value())
     })
 }
 
-fn child<'a>(element: &'a XmlElement, tag: &str) -> Result<Option<&'a XmlElement>, EdtError> {
+pub(super) fn child<'a>(
+    element: &'a XmlElement,
+    tag: &str,
+) -> Result<Option<&'a XmlElement>, EdtError> {
     let mut matches = element.children().iter().filter_map(|node| match node {
         XmlNode::Element(child) if child.name().raw() == tag => Some(child),
         _ => None,
@@ -309,14 +320,14 @@ fn child<'a>(element: &'a XmlElement, tag: &str) -> Result<Option<&'a XmlElement
     Ok(first)
 }
 
-fn required_text(element: &XmlElement, tag: &str) -> Result<String, EdtError> {
+pub(super) fn required_text(element: &XmlElement, tag: &str) -> Result<String, EdtError> {
     leaf_text(
         child(element, tag)?
             .ok_or_else(|| EdtError::new(format!("missing language property {tag}")))?,
     )
 }
 
-fn leaf_text(element: &XmlElement) -> Result<String, EdtError> {
+pub(super) fn leaf_text(element: &XmlElement) -> Result<String, EdtError> {
     if element.attributes().iter().any(|attr| {
         !matches!(attr.kind(), AttributeKind::Namespace(None)) || !attr.value().is_empty()
     }) {
@@ -332,12 +343,12 @@ fn leaf_text(element: &XmlElement) -> Result<String, EdtError> {
     Ok(result)
 }
 
-fn value(tag: &str, text: &str) -> Result<XmlElement, EdtError> {
+pub(super) fn value(tag: &str, text: &str) -> Result<XmlElement, EdtError> {
     Ok(XmlElement::new(QName::new(tag).map_err(EdtError::source)?)
         .with_children(vec![XmlNode::Text(XmlText::new(text))]))
 }
 
-fn insert_before(
+pub(super) fn insert_before(
     parent: &XmlElement,
     following: &str,
     element: XmlElement,
@@ -360,7 +371,7 @@ fn insert_before(
     Ok(parent.with_children(nodes))
 }
 
-fn replace_child(parent: &XmlElement, replacement: XmlElement) -> XmlElement {
+pub(super) fn replace_child(parent: &XmlElement, replacement: XmlElement) -> XmlElement {
     let mut nodes = parent.children().to_vec();
     if let Some(node) = nodes
         .iter_mut()
@@ -371,7 +382,7 @@ fn replace_child(parent: &XmlElement, replacement: XmlElement) -> XmlElement {
     parent.with_children(nodes)
 }
 
-fn remove_child(parent: &XmlElement, name: &str) -> XmlElement {
+pub(super) fn remove_child(parent: &XmlElement, name: &str) -> XmlElement {
     let mut nodes = Vec::with_capacity(parent.children().len());
     for node in parent.children() {
         if matches!(node, XmlNode::Element(element) if element.name().raw() == name) {
@@ -385,7 +396,7 @@ fn remove_child(parent: &XmlElement, name: &str) -> XmlElement {
     parent.with_children(nodes)
 }
 
-fn serialize(document: &XmlDocument) -> Result<Vec<u8>, EdtError> {
+pub(super) fn serialize(document: &XmlDocument) -> Result<Vec<u8>, EdtError> {
     XmlWriter::to_vec_with_policy(
         document,
         LexicalPolicy::Preserve,
@@ -449,6 +460,40 @@ mod tests {
             "<ExtendedConfigurationObject>{BASE}</ExtendedConfigurationObject><LanguageCode>ru"
         )));
         assert!(emitted.contains(&format!("<Language uuid=\"{OWN}\">")));
+    }
+
+    #[test]
+    fn checked_adopted_language_can_omit_the_base_uuid() {
+        let source = edt()
+            .replace(&format!(r#" extendedConfigurationObject="{BASE}""#), "")
+            .replace(
+                "<extendedConfigurationObject>Checked</extendedConfigurationObject>",
+                "",
+            );
+        let result = BorrowedLanguages::read(source.as_bytes()).unwrap();
+        assert!(result.codec_input.is_some());
+
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir(temp.path().join("Languages")).unwrap();
+        fs::write(
+            temp.path().join("Configuration.xml"),
+            b"<MetaDataObject><Configuration><Properties><ObjectBelonging>Adopted</ObjectBelonging><Vendor/></Properties></Configuration></MetaDataObject>",
+        ).unwrap();
+        let language = temp.path().join("Languages/Russian.xml");
+        fs::write(
+            &language,
+            format!(r#"<MetaDataObject><Language uuid="{OWN}"><Properties><Name>Russian</Name><LanguageCode>ru</LanguageCode></Properties></Language></MetaDataObject>"#),
+        ).unwrap();
+        result.write_designer(temp.path()).unwrap();
+        let output = fs::read_to_string(language).unwrap();
+        assert!(output.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+        assert!(!output.contains("ExtendedConfigurationObject"));
+    }
+
+    #[test]
+    fn language_with_missing_uuid_still_rejects_a_checked_binding() {
+        let inconsistent = edt().replace(&format!(r#" extendedConfigurationObject="{BASE}""#), "");
+        assert!(BorrowedLanguages::read(inconsistent.as_bytes()).is_err());
     }
 
     #[test]
