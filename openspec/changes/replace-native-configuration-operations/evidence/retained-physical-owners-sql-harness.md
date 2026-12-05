@@ -19,6 +19,22 @@ optional Task anchor tests preserving a populated extant own field during
 another addition and retirement. An actual shape change of the inverse
 BusinessProcess point relation is a negative control.
 
+The XDTO attestation removes/inserts only the exact own property wire line
+at its measured position in the selected owner; every other XML byte and
+property name is preserved. The registry attestation projects the complete
+ordered records with class UUID bindings (not mutable numeric kind indices),
+validates first-use class ordering, and checks the exact authored synonym
+and flags. The stored NamesTables payload is byte-exact. The Config and
+Params payload changes are bounded to the staged promotion and the typed
+cache/epoch updates; the only admitted Files change is the exact measured
+mobile version prepend. ConfigDumpInfo checks the full metadata identity,
+parent and version-presence tuples and the stored generation's little-endian
+UUID encoding, including unchanged generations of unrelated metadata.
+Populating each test field assigns the two distinct existing Catalog
+identities by owned row identity and compares all other rows/cells and the
+catalog. MSSQL catalog verification covers the fields actually captured by
+the existing census helper; it does not claim unobserved physical facts.
+
 By default exact recovery and reapplication are checked for every
 transition. The explicitly smaller `--recovery-scope representative` scope
 instead checks calculation-chart addition and Task retirement recovery
@@ -41,6 +57,9 @@ broader enclosing directory.
 
 Static checks (2026-12-05): Python AST parse, exact pinned source
 generation and reversible independent edits on 8.3.27.2214 and 8.5.1.1529,
-`python -B tools/test-own-retained-physical-owners-sql.py` (4 passed).
+`python -B tools/test-own-retained-physical-owners-sql.py` (11 passed,
+including negative mutations of XDTO, registry, ConfigDumpInfo, unrelated
+service payloads, field mapping, PostgreSQL column definition and
+permission-error absence).
 No live SQL execution is asserted by this document. Live PASS requires
 the sealed run's actual per-backend/profile receipts and cleanup verification.

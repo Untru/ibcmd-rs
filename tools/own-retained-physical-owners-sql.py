@@ -17,6 +17,7 @@ import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
+import zlib
 
 sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location(
@@ -41,6 +42,33 @@ FIELD = re.compile(r'_[a-z][a-z0-9_]*', re.I)
 DONOR_ID = '70c725c6-f28c-5078-aa6a-9abe0eac6aae'
 TARGET = 'CatalogRef.CovTemplate'
 EMPTY_REFERENCE = bytes(16)
+NAMES_TABLES = 'a07b62f0-1f01-484a-93d9-d42764cedac0.si'
+CURRENT_CONFIG = 'http://v8.1c.ru/8.1/data/enterprise/current-config'
+ATTRIBUTE_CLASSES = dict(zip((o[0] for o in OWNERS),(
+    '31182525-9346-4595-81f8-6f91a72ebe06',
+    '6e65cbf5-daa8-4d8d-bef8-59723f4e5777',
+    '0dc22ad2-476a-4794-afae-cfa7ed251752',
+    '87c988de-ecbf-413b-87b0-b9516df05e28',
+    '8ddfb495-c5fc-46b9-bdc5-bcf58341bff0'),strict=True))
+OWNER_CLASSES = dict(zip((o[0] for o in OWNERS),(
+    '82a1b659-b220-4d94-a9bd-14d757b95a48',
+    '238e7e88-3c5f-48b2-8a3b-81ebbecb20ed',
+    '30b100d6-b29f-47ac-aec7-cb8ca8a54767',
+    'fcd3404e-1523-48ce-9bc0-ecdb822684a1',
+    '3e63355c-1378-4953-be9b-1deb5fb6bec5'),strict=True))
+LAST_STANDARD = dict(zip((o[0] for o in OWNERS),(
+    'PredefinedDataName','PredefinedDataName','PredefinedDataName','Started','Executed'),strict=True))
+XDTO_NS = '{http://v8.1c.ru/8.1/xdto}'
+CACHE_NAMES = {
+    '0b698dcd-501d-42d9-892d-5a9157bc996a.si','c4629235-4823-4320-b8b5-1d08f4c6d612.si',
+    SQL.REGISTRY,'215d232c-9c9e-4f7c-8a87-142cd3797264.si',
+    '2203278d-ef4f-4f68-98f1-feb257d53ecc.si','c40aafd6-c889-4225-807a-851d0bc5bc97.si',
+    '42ed49cc-765d-4314-bc2d-af425af7bf13.si','59274b8d-4447-4bf4-9d29-bfa099a1de37f.si',
+    NAMES_TABLES,'c77bc206-5935-48ea-b32e-508a572d94f4.si',
+    'cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8f.si','e05c0074-0404-4b7a-835e-9cacd405960e.si',
+    PG.XDTO,'facbfffe-feb2-4d30-8930-a557b185e5c4.si',
+    'fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si','fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si',
+}
 
 
 def path_for(owner):
@@ -115,15 +143,123 @@ def without_field(source, owner, attribute, original):
     return result
 
 
-def xdto(snapshot, owner):
+def xdto_xml(snapshot):
     wire = SQL.param_plain(snapshot, PG.XDTO).decode('utf-8-sig')
     prefix,suffix = '{2,1,\r\n{\r\n{#base64:', '}\r\n}\r\n}'
     require(wire.startswith(prefix) and wire.endswith(suffix), 'invalid XDTO wire envelope')
-    tree = ET.fromstring(base64.b64decode(wire[len(prefix):-len(suffix)].replace('\r\r\n',''), validate=True))
-    ns = '{http://v8.1c.ru/8.1/xdto}'
-    found = [el for el in tree.iter(ns+'objectType') if el.get('name') == owner[0]+'Object.'+owner[2]]
+    return base64.b64decode(wire[len(prefix):-len(suffix)].replace('\r\r\n',''), validate=True)
+
+
+def xdto_owner(xml,owner):
+    tree=ET.fromstring(xml)
+    for element in tree.iter(XDTO_NS+'objectType'):
+        properties=[p.get('name') for p in element.findall(XDTO_NS+'property')]
+        require(all(properties) and len(set(properties))==len(properties),'duplicate or unnamed XDTO property')
+    found = [el for el in tree.iter(XDTO_NS+'objectType') if el.get('name') == owner[0]+'Object.'+owner[2]]
     require(len(found) == 1, 'missing exact XDTO owner')
-    return {el.get('name'): el.attrib for el in found[0].findall(ns+'property')}
+    return [el.get('name') for el in found[0].findall(XDTO_NS+'property')]
+
+
+def owner_attributes(source,owner):
+    root=ET.fromstring(source[path_for(owner)])
+    local=lambda node:node.tag.rsplit('}',1)[-1]
+    require(len(root)==1 and local(root[0])==owner[0],'invalid owner XML')
+    children=[node for node in root[0] if local(node)=='ChildObjects']
+    require(len(children)==1,'missing owner ChildObjects')
+    result=[]
+    for child in children[0]:
+        require(local(child)=='Attribute','unexpected owner member')
+        props=[node for node in child if local(node)=='Properties']
+        require(len(props)==1,'invalid Attribute properties')
+        names=[node.text for node in props[0] if local(node)=='Name']
+        syn=[node for node in props[0] if local(node)=='Synonym']
+        require(len(names)==len(syn)==1,'missing Attribute name or synonym')
+        pairs=[]
+        for item in syn[0]:
+            fields={local(node):node.text or '' for node in item}
+            require(local(item)=='item' and set(fields)=={'lang','content'},'invalid synonym item')
+            pairs.append((fields['lang'],fields['content']))
+        result.append((names[0],str(uuid.UUID(child.get('uuid'))),pairs))
+    require(len({a[0] for a in result})==len(result) and len({a[1] for a in result})==len(result),'duplicate owner attribute')
+    return result
+
+
+def xdto_delta(before,after,owner,attr,before_members,adding):
+    old,new=xdto_owner(before,owner),xdto_owner(after,owner)
+    name=attr[0]
+    prior=[member[0] for member in before_members]
+    if adding:
+        anchor=prior[-1] if prior else LAST_STANDARD[owner[0]]
+        require(name not in old and anchor in old,'XDTO insertion anchor differs')
+        position=old.index(anchor)+1
+        require(new==old[:position]+[name]+old[position:],'XDTO property order or membership differs')
+        changed,expected=after,before
+    else:
+        require(prior and prior[-1]==name and name in old and new==[p for p in old if p!=name],
+                'XDTO retirement membership differs')
+        changed,expected=before,after
+    needle=('<objectType name="'+owner[0]+'Object.'+owner[2]+'">').encode()
+    require(changed.count(needle)==1,'owner XDTO block is ambiguous')
+    start=changed.index(needle)
+    end=changed.index(b'</objectType>',start)
+    block=changed[start:end]
+    line=(f'\t\t\t<property xmlns:d4p1="{CURRENT_CONFIG}" name="{name}" '
+          f'type="d4p1:{TARGET}"/>\r\n').encode()
+    require(block.count(line)==1,'new/retired XDTO property wire type, namespace or flags differ')
+    require(changed[:start]+block.replace(line,b'',1)+changed[end:]==expected,
+            'unrelated XDTO bytes changed')
+
+
+def atom(token):
+    require(isinstance(token,tuple) and len(token)==2 and token[0]=='atom','invalid brace atom')
+    return token[1]
+
+
+def registry_projection(data):
+    root=HELPER.brace_tree(data)
+    require(isinstance(root,list) and len(root)==3 and atom(root[0])=='4','invalid registry envelope')
+    classes,records=root[1:]
+    require(int(atom(classes[0]))==len(classes)-1 and int(atom(records[0]))*7==len(records)-1,'invalid registry census')
+    classes=[str(uuid.UUID(atom(kind))) for kind in classes[1:]]
+    require(len(set(classes))==len(classes),'duplicate registry class')
+    seen=set()
+    result=[]
+    for at in range(1,len(records),7):
+        identity,parent,kind,name,synonyms,f1,f2=records[at:at+7]
+        identity,parent=str(uuid.UUID(atom(identity))),str(uuid.UUID(atom(parent)))
+        kind=int(atom(kind))
+        require(0<=kind<len(classes) and identity not in seen and uuid.UUID(identity).int
+                and (uuid.UUID(parent).int==0 if not result else parent in seen),
+                'invalid registry identity/parent/class')
+        require(isinstance(name,str) and name,'invalid registry member name')
+        seen.add(identity)
+        result.append((identity,parent,classes[kind],name,synonyms,atom(f1),atom(f2)))
+    require(classes==list(dict.fromkeys(row[2] for row in result)),'registry class order is not first-use canonical')
+    return result
+
+
+def registry_delta(before,after,owner,attr,source,target,adding):
+    old,new=registry_projection(before),registry_projection(after)
+    parent=str(REF.metadata_id(source,owner[0],path_for(owner)))
+    root_id=str(REF.metadata_id(source,'Configuration','Configuration.xml'))
+    owners=[r for r in old if r[0]==parent]
+    require(len(owners)==1 and owners[0][1:4]==(root_id,OWNER_CLASSES[owner[0]],owner[2]),'registry owner binding differs')
+    descriptor=target if adding else source
+    members=owner_attributes(descriptor,owner)
+    selected=[m for m in members if m[0]==attr[0] and m[1]==str(attr[1])]
+    require(len(selected)==1 and members[-1]==selected[0],'registry member is not selected last own attribute')
+    expected=(str(attr[1]),parent,ATTRIBUTE_CLASSES[owner[0]],attr[0],
+              [('atom','1'),('atom',str(len(selected[0][2]))),*[list(pair) for pair in selected[0][2]]],'0','0')
+    if adding:
+        prior=owner_attributes(source,owner)
+        anchor=prior[-1][1] if prior else parent
+        positions=[i for i,row in enumerate(old) if row[0]==anchor]
+        require(len(positions)==1 and not any(row[0]==expected[0] for row in old),'registry insertion binding differs')
+        at=positions[0]+1
+        require(new==old[:at]+[expected]+old[at:],'complete registry addition projection differs')
+    else:
+        require(old.count(expected)==1 and new==[row for row in old if row!=expected],
+                'complete registry retirement projection differs')
 
 
 def field_column(number):
@@ -244,20 +380,295 @@ def cdi_key(owner, attribute):
     return owner[0]+'.'+owner[2]+'.Attribute.'+attribute[0]
 
 
+def service_data(snapshot,table,name,required=True):
+    rows=REF.rows(snapshot,REF.relation(snapshot,table))
+    parts=[]
+    for row in rows:
+        if row['filename'].lower()!=name.lower():
+            continue
+        value=row['binarydata']
+        if isinstance(value,dict):
+            data=base64.b64decode(value['binary'],validate=True)
+        else:
+            require(isinstance(value,str) and value.startswith('\\x'),'unknown bytea spelling')
+            data=bytes.fromhex(value[2:])
+        require(len(data)==row['datasize'],'service row size differs')
+        parts.append((row['partno'],data))
+    if not parts and not required:
+        return None
+    parts.sort()
+    require(parts and [n for n,_ in parts]==list(range(len(parts))),'incomplete service row')
+    return b''.join(data for _,data in parts)
+
+
+def inflate_complete(data):
+    decoder=zlib.decompressobj(-15)
+    value=decoder.decompress(data)+decoder.flush()
+    require(decoder.eof and not decoder.unused_data and not decoder.unconsumed_tail,'invalid complete service stream')
+    return value
+
+
+def configuration_versions(snapshot):
+    root=HELPER.brace_tree(inflate_complete(service_data(snapshot,'config','versions')))
+    require(atom(root[0])=='1' and len(root)%2==0 and int(atom(root[1]))<=((len(root)-2)//2),'invalid configuration versions census')
+    result={}
+    for name,value in zip(root[2::2],root[3::2],strict=True):
+        require(isinstance(name,str) and name.lower() not in result,'duplicate configuration version')
+        result[name.lower()]=uuid.UUID(atom(value)).bytes_le.hex()+'00000000'
+    require('' in result,'missing configuration generation')
+    return result
+
+
+def check_cdi_bindings(cdi,snapshot):
+    identities,versions=cdi
+    stored=configuration_versions(snapshot)
+    for name,(identity,_,versioned) in identities.items():
+        expected=stored.get(identity.lower()) if versioned else None
+        require((not versioned or expected is not None) and versions[name]==expected,
+                'ConfigDumpInfo generation is not its stored descriptor version')
+
+
+def cdi_delta(before,after,owner,attr,adding,snapshot):
+    ids,versions=before
+    next_ids,next_versions=after
+    key=cdi_key(owner,attr)
+    owner_key=owner[0]+'.'+owner[2]
+    expected=dict(ids)
+    if adding:
+        require(key not in expected,'unexpected existing CDI member')
+        expected[key]=(str(attr[1]),owner_key,False)
+    else:
+        require(expected.get(key)==(str(attr[1]),owner_key,False),'retired CDI member differs')
+        del expected[key]
+    require(next_ids==expected,'complete ConfigDumpInfo identity/parent/version-presence differs')
+    require(all(next_versions[name]==versions[name] for name in set(ids)&set(next_ids) if name!=owner_key),
+            'unrelated ConfigDumpInfo generation changed')
+    require(next_versions[owner_key]!=versions[owner_key] and next_versions[owner_key] is not None,
+            'changed owner generation did not advance')
+    check_cdi_bindings(after,snapshot)
+
+
+def epoch_map(data):
+    root=HELPER.brace_tree(data)
+    require(atom(root[0])=='0' and len(root)==2+2*int(atom(root[1])),'invalid service epoch')
+    pairs=[(name.lower(),uuid.UUID(atom(value))) for name,value in zip(root[2::2],root[3::2],strict=True)]
+    require(len(pairs)==16 and {name for name,_ in pairs}==CACHE_NAMES
+            and len(set(value for _,value in pairs))==16 and all(value.int for _,value in pairs),'service epoch census differs')
+    return pairs
+
+
+def mobile_delta(before,after):
+    def read(data):
+        fields=HELPER.brace_tree(data)
+        count=int(atom(fields[0]))
+        values=[uuid.UUID(atom(value)) for value in fields[1:]]
+        require(len(values)<=count<=1000,'invalid mobile version census')
+        return count,values
+    count,old=read(before)
+    new_count,new=read(after)
+    capacity=min(max(count,len(old)+1),1000)
+    require(new_count==capacity and len(new)==min(capacity,len(old)+1)
+            and new[0].int and new[0] not in old and new[1:]==old[:capacity-1],'unrelated mobile version changed')
+
+
+def service_delta(before,staged,after,owner,source):
+    old,stage,new=map(SQL.service_payloads,(before,staged,after))
+    require(old['config']==stage['config'] and old['params']==stage['params'] and old['files']==stage['files'],
+            'staging changed active service payloads')
+    promoted={key:value for key,value in stage['configsave'].items() if key[0]!='deleted'}
+    replaced={name for name,_ in stage['configsave']}
+    expected={key:value for key,value in old['config'].items() if key[0] not in replaced and key[0]!='deleted'}
+    expected.update(promoted)
+    require(new['config']==expected and not new['configsave'],'published Config is not the exact staged promotion')
+    identity=str(REF.metadata_id(source,owner[0],path_for(owner)))
+    changed={key[0] for key in expected.keys()|old['config'].keys() if expected.get(key)!=old['config'].get(key)}
+    require(identity in changed and changed<={identity,'root','version','versions'},'unrelated Config payload changed')
+    permitted={'dbnames','dbnamesversion-dbnames',SQL.REGISTRY,PG.XDTO,'siversions'}
+    param_changes={key[0] for key in old['params'].keys()|new['params'].keys()
+                   if old['params'].get(key)!=new['params'].get(key)}
+    require({SQL.REGISTRY,PG.XDTO,'siversions','dbnamesversion-dbnames'}<=param_changes<=permitted,
+            'unexpected Params payload changes')
+    require(service_data(before,'params',NAMES_TABLES)==service_data(after,'params',NAMES_TABLES),'NamesTables stored bytes changed')
+    pre,post=(epoch_map(service_data(snapshot,'params','siversions')) for snapshot in (before,after))
+    require([n for n,_ in pre]==[n for n,_ in post] and not ({v for _,v in pre}&{v for _,v in post}),'service epoch not exactly renewed')
+    name_versions=[HELPER.brace_tree(service_data(snapshot,'params','dbnamesversion-dbnames')) for snapshot in (before,after)]
+    require(all(len(v)==2 and atom(v[0])=='0' and uuid.UUID(atom(v[1])).int for v in name_versions)
+            and name_versions[0]!=name_versions[1],'DBNames generation did not renew')
+    file_changes={key[0] for key in old['files'].keys()|new['files'].keys()
+                  if old['files'].get(key)!=new['files'].get(key)}
+    require(file_changes<={'mobileversions.dat'},'unrelated Files payload changed')
+    old_mobile=service_data(before,'files','mobileversions.dat',required=False)
+    new_mobile=service_data(after,'files','mobileversions.dat',required=False)
+    require((old_mobile is None)==(new_mobile is None),'mobile versions presence changed')
+    if old_mobile is not None:
+        mobile_delta(old_mobile,new_mobile)
+    return {'config':sorted(changed),'params':sorted(param_changes),'files':sorted(file_changes)}
+
+
+def verify_reference_column(column,backend,expected_position):
+    if backend=='mssql':
+        require(column['type'].lower()=='binary' and column['max_length']==16 and not column['nullable']
+                and column['precision']==column['scale']==0,'invalid observed MSSQL reference column')
+    else:
+        require(column['data_type']=='bytea' and column['udt_name']=='bytea' and column['udt_schema']=='pg_catalog'
+                and column['is_nullable']=='NO' and column['column_default'] is None
+                and column['domain_schema'] is None and column['domain_name'] is None
+                and column['is_identity']=='NO' and column['is_generated']=='NEVER'
+                and column['generation_expression'] is None and column['ordinal_position']==expected_position,
+                'invalid PostgreSQL reference column definition or position')
+
+
+def sorted_record_map(snapshot,table):
+    rows=REF.rows(snapshot,table)
+    result={SQL.canonical(row['_idrref']):row for row in rows}
+    require(len(rows)==len(result)==2,'expected two distinct populated owner rows')
+    return result
+
+
+def bound_fill_values(snapshot,table,catalog,number,backend):
+    rows=sorted_record_map(snapshot,table)
+    targets=sorted_record_map(snapshot,catalog)
+    expected=[row_bytes(bytes([n])*16,backend) for n in (9,10)]
+    require(set(targets)=={SQL.canonical(value) for value in expected},'synthetic target Catalog reference identities differ')
+    column=field_column(number)
+    keys=sorted(rows)
+    if all(rows[key][column]==value for key,value in zip(keys,expected,strict=True)):
+        expected.reverse()
+    return dict(zip(keys,expected,strict=True))
+
+
+def verify_fill_delta(before,after,table,number,mapping,backend):
+    delta=SQL.differences(before,after)
+    require(delta['catalog_equal'] and {n.lower() for n in delta['tables_changed']}=={table.lower()},
+            'field population changed unrelated relations or catalog')
+    old,new=sorted_record_map(before,table),sorted_record_map(after,table)
+    require(set(old)==set(new)==set(mapping) and len(set(map(SQL.canonical,mapping.values())))==2,'field population identity mapping differs')
+    column=field_column(number)
+    for key in old:
+        a,b=old[key],new[key]
+        require(set(a)==set(b) and b[column]==mapping[key]
+                and all(b[k]==v for k,v in a.items() if k not in (column,'_version')),
+                'field population changed another retained cell or value mapping')
+        require(b['_version']!=a['_version'] if backend=='mssql' else b['_version']==a['_version'],
+                'field population rowversion mismatch')
+
+
+def absent(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    return False
+
+
 class Case(OWNER.Case):
+    def __init__(self,args,root,root_identity,backend,profile,source_hashes,peak):
+        # Construction is non-mutating. prepare() records the newly owned
+        # case identity immediately after mkdir, even if later work fails.
+        self.args,self.backend,self.profile=args,backend,profile
+        self.root_identity,self.peak=root_identity,peak
+        self.case='physical-owner-fields'
+        self.run=root/f'{backend}-{profile}-{self.case}'
+        self.temp=self.run/'tmp'
+        self.case_identity=None
+        self.db_identity=None
+        self.prepared=False
+        self.create_attempted=False
+        self.native_db,self.own_db=SQL.Owned(backend),SQL.Owned(backend)
+        self.source,self.target,self.entry,self.target_entry,self.donor,self.cache=REPO,REPO,{'source':source_hashes},{'source':source_hashes},None,None
+        self.native=args.binary
+        self.allowed_executables=frozenset(p.resolve(strict=True) for p in (args.binary,SQL.PG,SQL.PS,args.sqlcmd)
+                                           if p is not None and p.is_file())
+        self.env=dict(os.environ,TEMP=str(self.temp),TMP=str(self.temp),LANG='en_US.UTF-8',
+                      PGPORT=SQL.PG_PORT,PGCONNECTTIMEOUT='5',PGCLIENTENCODING='UTF8')
+        self.receipt={'backend':backend,'profile':profile,'case':self.case,'source_identities':source_hashes,
+                      'comparison_mode':'own_roundtrip','native_invocations':0,'steps':[],'snapshots':{},
+                      'cleanup':{},'reserve_bytes':SQL.RESERVE,'peak_bytes':peak,
+                      'free_before_case':shutil.disk_usage(LAB).free,
+                      'owned_targets':{'candidate':{'database':self.own_db.name,
+                        'directory':str(self.own_db.directory) if backend=='mssql' else None}}}
+
+    def prepare(self):
+        require(OWN.path_identity(self.run.parent)==self.root_identity
+                and self.root_identity[0].parent==OWN.path_identity(LAB)[0],'case escaped owned lab run')
+        require(absent(self.run) and absent(self.own_db.directory),'owned case path exists')
+        require(shutil.disk_usage(LAB).free>=SQL.RESERVE+self.peak,'case exceeds reserve plus peak')
+        self.run.mkdir()
+        self.case_identity=OWN.path_identity(self.run)
+        require(self.case_identity[0].parent==self.root_identity[0],'case identity escaped run')
+        self.temp.mkdir()
+        self.record()
+        self.prepared=True
+
+    def create(self,db):
+        require(self.prepared and OWN.path_identity(self.run)==self.case_identity
+                and OWN.path_identity(self.run.parent)==self.root_identity,'case identity changed before create')
+        require(shutil.disk_usage(LAB).free>=SQL.RESERVE+self.peak,'case creation exceeds reserve plus peak')
+        super().create(db)
+        if self.backend=='mssql':
+            self.db_identity=OWN.path_identity(db.directory)
+
+    def cleanup_partial(self,persist):
+        receipt={'case_path':str(self.run),'database':self.own_db.name,'database_created':False,
+                 'status':'not_created','free_before_cleanup':shutil.disk_usage(LAB).free}
+        try:
+            require(not self.prepared and not self.create_attempted,'partial cleanup cannot encompass a SQL operation')
+            if self.case_identity is None:
+                require(absent(self.run),'unproven partial case path retained')
+            else:
+                identity,details=OWN.scratch_inventory(self.run,self.root_identity)
+                require(identity==self.case_identity,'partial case identity changed')
+                receipt.update(status='planned',bytes=details['bytes'])
+                persist(receipt)
+                guard=subprocess.run([str(SQL.PS),'-NoProfile','-NonInteractive','-Command',
+                    OWN.scratch_process_guard_script([identity[0]])],stdin=subprocess.DEVNULL,
+                    capture_output=True,timeout=60,creationflags=subprocess.CREATE_NO_WINDOW)
+                require(guard.returncode==0,'partial case process guard refused')
+                OWN.remove_verified_scratch(self.run,self.root_identity,identity)
+                receipt['status']='removed_verified'
+        except Exception as error:
+            receipt.update(status='retained_blocked',error=str(error))
+            if 'bytes' not in receipt:
+                receipt.update(bytes=None,size_unverified='path custody not established')
+        finally:
+            receipt['free_after_cleanup']=shutil.disk_usage(LAB).free
+            persist(receipt)
+        return receipt['status'] in ('not_created','removed_verified')
+
+    def require_case_identity(self):
+        require(self.case_identity is not None and OWN.path_identity(self.run)==self.case_identity
+                and OWN.path_identity(self.run.parent)==self.root_identity,'saved owned case identity changed')
+
+    def record(self):
+        self.require_case_identity()
+        return super().record()
+
+    def cleanup_root(self,target):
+        self.require_case_identity()
+        roots=[self.case_identity]
+        if self.backend=='mssql' and not absent(self.own_db.directory):
+            require(self.db_identity is not None and OWN.path_identity(self.own_db.directory)==self.db_identity,
+                    'saved SQL directory identity unavailable or changed')
+            roots.append(self.db_identity)
+        normalized=target.absolute()
+        root=next((identity for identity in roots if normalized.is_relative_to(identity[0]) and normalized!=identity[0]),None)
+        require(root is not None,'unowned cleanup target')
+        cursor=normalized.parent
+        while cursor!=root[0]:
+            identity=OWN.path_identity(cursor)
+            require(identity[0]==cursor and identity[0].is_relative_to(root[0]),'nested cleanup path changed or escaped')
+            cursor=cursor.parent
+        return root
+
     def clean_owned(self, label, target, *, source=False):
-        if not target.exists():
-            require(not target.is_symlink(),'dangling cleanup link is not absence')
+        self.cleanup_root(target)
+        if absent(target):
             self.receipt.setdefault('cycle_cleanup',{})[label] = {
                 'path':str(target),'bytes':0,'status':'already absent; verified absence',
                 'free_after':shutil.disk_usage(LAB).free}
             self.record()
             return
         resolved = target.resolve(strict=True)
-        roots = [self.case_identity[0]]
-        if self.backend=='mssql' and self.own_db.directory.exists():
-            roots.append(self.own_db.directory.resolve(strict=True))
-        require(any(resolved.is_relative_to(root) and resolved!=root for root in roots), 'unowned cleanup target')
         parent = OWN.path_identity(target.parent)
         identity, details = OWN.scratch_inventory(target,parent,source=source)
         entry = {'path':str(resolved),'bytes':details['bytes'],'free_before':shutil.disk_usage(LAB).free,
@@ -277,6 +688,10 @@ class Case(OWNER.Case):
             self.record()
 
     def prune_scratch(self, *, retain_database=False):
+        self.require_case_identity()
+        if self.backend=='mssql' and not absent(self.own_db.directory):
+            require(self.db_identity is not None and OWN.path_identity(self.own_db.directory)==self.db_identity,
+                    'SQL scratch directory lacks original identity')
         blocked=[Path(entry['path']) for entry in self.receipt.get('cycle_cleanup',{}).values()
                  if entry['status']=='blocked']
         if not blocked:
@@ -287,7 +702,7 @@ class Case(OWNER.Case):
         receipt={'complete':False,'retained':{},'free_before':shutil.disk_usage(LAB).free}
         self.receipt['cleanup']['scratch']=receipt
         targets=[entry for entry in self.run.iterdir() if OWN.disposable_case_entry(entry)]
-        if self.backend=='mssql' and self.own_db.directory.exists() and not retain_database:
+        if self.backend=='mssql' and not absent(self.own_db.directory) and not retain_database:
             targets.extend(entry for entry in self.own_db.directory.iterdir() if entry.is_file()
                            and (entry.suffix.lower() in ('.json','.bak') or entry.name in ('data.mdf','log.ldf')))
         for index,target in enumerate(sorted(targets)):
@@ -362,22 +777,30 @@ class Case(OWNER.Case):
             return sorted(SQL.canonical(entry) for entry in entries if entry['indexname']!=primary)
         return OWNER.Case.owner_indexes(self,entries,table,primary)
 
-    def fill(self,label,table,number):
+    def fill(self,label,table,number,before,catalog):
         require(RELATION.fullmatch(table) and re.fullmatch(r'_fld\d+rref',field_column(number)),
                 'unbound populated field')
         self.custody(label+'-custody',self.own_db)
         field=ident(field_column(number),self.backend)
-        value=literal(bytes([9])*16,self.backend)
+        mapping=bound_fill_values(before,table,catalog,number,self.backend)
+        def binary_value(value):
+            return base64.b64decode(value['binary'],validate=True) if isinstance(value,dict) else bytes.fromhex(value[2:])
+        relation=(f'[{self.own_db.name}].dbo.' if self.backend=='mssql' else 'public.')+ident(table,self.backend)
+        ref=ident('_idrref',self.backend)
+        sql=' '.join(f'UPDATE {relation} SET {field}={literal(binary_value(value),self.backend)} '
+                     f'WHERE {ref}={literal(binary_value(json.loads(key)),self.backend)};'
+                     for key,value in mapping.items())
         if self.backend=='mssql':
-            self.ms(label,f'SET NOCOUNT ON; UPDATE [{self.own_db.name}].dbo.{ident(table,self.backend)} SET {field}={value};')
+            self.ms(label,'SET NOCOUNT ON; '+sql)
         else:
-            self.pg(label,self.own_db.name,f'UPDATE public.{ident(table,self.backend)} SET {field}={value};')
+            self.pg(label,self.own_db.name,sql)
         snapshot=self.capture(label+'-after')
-        require(all(row[field_column(number)]==row_bytes(bytes([9])*16,self.backend)
-                    for row in REF.rows(snapshot,table)),'field not populated before retirement')
+        verify_fill_delta(before,snapshot,table,number,mapping,self.backend)
+        self.receipt[label+'-proof']={'mapping':mapping,'rows':2,'only_selected_cells_changed':True}
+        self.record()
         return snapshot
 
-    def verify_transition(self,label,before,after,owner,attr,source,tables,pk_before,adding):
+    def verify_transition(self,label,before,staged,after,owner,attr,source,target,tables,pk_before,adding):
         require(SQL.stage_empty(after),'publication left ConfigSave')
         main=tables[owner[0]]
         touched=[main] + ([tables['LeadingCK'],tables['DisplacedCK']] if owner[0]=='ChartOfCalculationTypes' else [])
@@ -396,6 +819,9 @@ class Case(OWNER.Case):
         else:
             number=PG.allocation(before,attr[1],'Fld')
             require((max_before,old_entries,holes)==REF.allocation_rows(after),'retirement changed retained DBNames allocations')
+            expected_values={SQL.canonical(row['_idrref']) for row in REF.rows(before,tables['Catalog'])}
+            require({SQL.canonical(row[field_column(number)]) for row in REF.rows(before,main)}==expected_values
+                    and len(expected_values)==2,'retirement not populated with both bound Catalog references')
         column=field_column(number)
         for table in touched:
             old=REF.rows(before,table)
@@ -407,7 +833,7 @@ class Case(OWNER.Case):
                 for a,b in zip(old,new,strict=True):
                     require(set(b)==(set(a)|{column} if adding else set(a)-{column}),'owner column membership differs')
                     require((b[column]==row_bytes(EMPTY_REFERENCE,self.backend) if adding
-                             else a[column]==row_bytes(bytes([9])*16,self.backend)),'default/populated retired field differs')
+                             else SQL.canonical(a[column]) in expected_values),'default/populated retired field differs')
                     require(all(b[k]==v for k,v in a.items() if k not in (column,'_version')),
                             'retained owner cells changed')
                     require(b['_version']!=a['_version'] if self.backend=='mssql' else b['_version']==0,
@@ -424,50 +850,39 @@ class Case(OWNER.Case):
                 selected=[c for c in newer['columns'] if c[key].lower()==column]
                 require(len(selected)==1,'missing exact physical reference column')
                 c=selected[0]
-                require((c['type'].lower()=='binary' and c['max_length']==16 and not c['nullable']) if self.backend=='mssql'
-                        else (c['udt_name']=='bytea' and c['is_nullable']=='NO'),'added/retired reference storage differs')
+                require(newer['columns'][-1]==c,'field not in measured last own-field position')
+                verify_reference_column(c,self.backend,len(earlier['columns'])+1)
             else:
                 require(old_def['columns']==new_def['columns'],'calculation companion columns differ')
             primary_after=self.primary(label+'-pk-'+table.lower(),table)
             require(self.index_semantics(old_def['indexes'],table,pk_before[table])==
                     self.index_semantics(new_def['indexes'],table,primary_after),'retained index semantics differ')
-        properties=xdto(after,owner)
-        registry=SQL.registry_plain(after).decode('utf-8-sig')
-        if adding:
-            prop=properties.get(attr[0],{})
-            require(prop.get('type','').split(':')[-1]==TARGET and 'lowerBound' not in prop,'XDTO property differs')
-            parent=REF.metadata_id(source,owner[0],path_for(owner))
-            require(len(re.findall(re.escape(str(attr[1]))+r',\s*'+re.escape(str(parent))+r',\s*\d+,\s*"'+re.escape(attr[0])+r'"',registry,re.I))==1,
-                    'registry attribute is not bound to its declared owner')
-        else:
-            require(attr[0] not in properties and str(attr[1]).lower() not in registry.lower(),'retired registry/XDTO member remains')
+        xdto_delta(xdto_xml(before),xdto_xml(after),owner,attr,owner_attributes(source,owner),adding)
+        registry_delta(SQL.registry_plain(before),SQL.registry_plain(after),owner,attr,source,target,adding)
+        service=service_delta(before,staged,after,owner,source)
         # Unchanged companion data and indexes are included in complete
         # unrelated snapshots, also explicitly assert the expected row census.
         for kind in ('LeadingCK','DisplacedCK','Displacement','RoutePoints'):
             table=tables[kind]
             require(len(REF.rows(after,table))==2,'companion rows lost')
         self.receipt[label]={'field':str(attr[1]),'number':number,'adding':adding,'touched':touched,
-                             'rows':2,'unrelated_data_and_catalog_exact':True,'registry_xdto':True}
+                             'rows':2,'unrelated_data_and_observed_catalog_exact':True,
+                             'registry_xdto_exact_projection':True,'service_delta':service}
         self.record()
         return number
 
-    def verify_export(self,label,target,ids,owner,attr,adding):
+    def verify_export(self,label,target,cdi,owner,attr,adding,snapshot):
         out=self.run/(label+'-export')
         self.export(label+'-export',out)
         actual=REF.source_tree(out)
         require(actual==target,'canonical owner source differs from the independently prepared edit')
-        next_ids,_=OWN.dump_info((out/'ConfigDumpInfo.xml').read_bytes(),self.profile)
-        key=cdi_key(owner,attr)
-        if adding:
-            require(set(next_ids)-set(ids)=={key} and next_ids[key][0]==str(attr[1])
-                    and all(next_ids.get(k)==v for k,v in ids.items()),'ConfigDumpInfo addition differs')
-        else:
-            require(set(ids)-set(next_ids)=={key} and all(next_ids.get(k)==v for k,v in ids.items() if k!=key),
-                    'ConfigDumpInfo retirement differs')
-        self.receipt[label+'-source']={'source_sha256':HELPER.hashes(actual),'metadata_identities':len(next_ids),'exact':True}
+        next_cdi=OWN.dump_info((out/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+        cdi_delta(cdi,next_cdi,owner,attr,adding,snapshot)
+        self.receipt[label+'-source']={'source_sha256':HELPER.hashes(actual),'metadata_identities':len(next_cdi[0]),
+                                      'exact_identities_and_generations':True}
         self.record()
         self.clean_owned(label+'-export-cleanup',out,source=True)
-        return next_ids
+        return next_cdi
 
     def artifact_paths(self):
         root=self.run/'candidate-data/config-apply-recovery'
@@ -491,8 +906,8 @@ class Case(OWNER.Case):
         if self.backend=='postgres':
             require(len(artifacts)==1,'missing sole retained generation recovery artifact')
         after=self.capture(label+'-applied')
-        number=self.verify_transition(label+'-verified',before,after,owner,attr,source,tables,pk_before,adding)
-        ids_after=self.verify_export(label,target,ids,owner,attr,adding)
+        number=self.verify_transition(label+'-verified',before,staged,after,owner,attr,source,target,tables,pk_before,adding)
+        ids_after=self.verify_export(label,target,ids,owner,attr,adding,after)
         self.apply(label+'-repeat',after)
         self.exact(label+'-repeat-exact',after,self.capture(label+'-repeated'))
         recover=(self.args.recovery_scope=='all' or
@@ -509,9 +924,9 @@ class Case(OWNER.Case):
             root,existing=self.artifact_paths()
             self.structural_apply(label+'-replay',staged,replay_backup)
             replay=self.capture(label+'-replayed')
-            actual_number=self.verify_transition(label+'-replay-verified',before,replay,owner,attr,source,tables,pk_before,adding)
+            actual_number=self.verify_transition(label+'-replay-verified',before,staged,replay,owner,attr,source,target,tables,pk_before,adding)
             require(actual_number==number,'recovery replay allocated a different field')
-            require(self.verify_export(label+'-replay',target,ids,owner,attr,adding)==ids_after,
+            require(self.verify_export(label+'-replay',target,ids,owner,attr,adding,replay)==ids_after,
                     'replay changed configuration identities')
             after=replay
             artifacts |= set(root.iterdir())-existing if root.is_dir() else set()
@@ -576,8 +991,12 @@ class Case(OWNER.Case):
         original=self.run/'baseline-export'
         self.export('baseline-export',original)
         source=REF.source_tree(original)
-        ids,_=OWN.dump_info((original/'ConfigDumpInfo.xml').read_bytes(),self.profile)
-        original_ids=dict(ids)
+        ids=OWN.dump_info((original/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+        check_cdi_bindings(ids,initial)
+        original_ids=ids
+        registry_before=SQL.registry_plain(initial)
+        xdto_before=xdto_xml(initial)
+        names_before=service_data(initial,'params',NAMES_TABLES)
         original_source=dict(source)
         self.clean_owned('baseline-export-cleanup',original,source=True)
         _,initial_artifacts=self.artifact_paths()
@@ -596,18 +1015,25 @@ class Case(OWNER.Case):
                 current,ids,number=self.transition('add-task-anchor',source,anchor_target,ids,owner,ANCHOR,tables,current,True)
                 additions.append((owner,ANCHOR,source,number))
                 source=anchor_target
-                current=self.fill('populate-task-anchor',tables[owner[0]],number)
+                current=self.fill('populate-task-anchor',tables[owner[0]],number,current,tables['Catalog'])
             target=add_field(self.args.fixtures,self.profile,source,owner,attr)
             current,ids,number=self.transition('add-'+owner[0],source,target,ids,owner,attr,tables,current,True)
             additions.append((owner,attr,source,number))
             source=target
         for owner,attr,prior_source,number in reversed(additions):
             label='retire-task-anchor' if attr==ANCHOR else 'retire-'+owner[0]
-            current=self.fill(label+'-populate',tables[owner[0]],number)
+            current=self.fill(label+'-populate',tables[owner[0]],number,current,tables['Catalog'])
             target=without_field(source,owner,attr,prior_source)
             current,ids,_=self.transition(label,source,target,ids,owner,attr,tables,current,False)
             source=target
-        require(source==original_source and ids==original_ids, 'complete owner retirement did not restore original source/identity census')
+        require(source==original_source and ids[0]==original_ids[0], 'complete owner retirement did not restore original source/identity census')
+        owner_names={o[0]+'.'+o[2] for o in OWNERS}
+        require(all(ids[1][k]==v for k,v in original_ids[1].items() if k not in owner_names),'unrelated final CDI generation differs')
+        require(registry_projection(SQL.registry_plain(current))==registry_projection(registry_before)
+                and xdto_xml(current)==xdto_before and service_data(current,'params',NAMES_TABLES)==names_before,
+                'complete restored registry/XDTO/NamesTables differs')
+        self.receipt['restored_caches']={'registry_canonical_semantic_equal':True,
+            'registry_raw_equal':SQL.registry_plain(current)==registry_before,'xdto_xml_exact':True,'names_tables_raw_exact':True}
         self.receipt.update(success=True,native_invocations=0,owner_families=len(OWNERS),exact_source=True,
                             recovery_scope=self.args.recovery_scope,same_owner_anchor=self.args.same_owner)
         self.record()
@@ -667,7 +1093,8 @@ def main():
     profiles=args.profile or REF.PROFILES
     require(len(set(profiles))==len(profiles),'duplicate profile')
     plans={profile:HELPER.hashes(initial_source(args.fixtures,profile)) for profile in profiles}
-    eligible=shutil.disk_usage(LAB).free>=SQL.RESERVE+3*SQL.GIB
+    peak=3*SQL.GIB
+    eligible=shutil.disk_usage(LAB).free>=SQL.RESERVE+peak
     print(json.dumps({'cases':len(profiles)*len(backends),'owners':len(OWNERS),'native_invocations':0,
                       'eligible':eligible,'recovery_scope':args.recovery_scope}),flush=True)
     if not args.execute:
@@ -675,27 +1102,57 @@ def main():
     require(args.confirm_owned_targets and eligible,'owned confirmation and reserve required')
     root=LAB/('own-retained-physical-sql-'+uuid.uuid4().hex)
     root.mkdir()
+    root_identity=OWN.path_identity(root)
+    require(root_identity[0].parent==OWN.path_identity(LAB)[0],'run escaped owned lab root')
     print(root,flush=True)
     manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),
-              'fixture_commit':pin,'native_invocations':0,'recovery_scope':args.recovery_scope,'complete':False,'cases':[]}
+              'fixture_commit':pin,'native_invocations':0,'recovery_scope':args.recovery_scope,'complete':False,
+              'reserve_bytes':SQL.RESERVE,'peak_bytes':peak,'cases':[]}
     SQL.save(root/'manifest.json',manifest)
     for profile in profiles:
         for backend in backends:
-            require(shutil.disk_usage(LAB).free>=SQL.RESERVE+3*SQL.GIB,'next independent case exceeds reserve')
-            case=Case(args,root,backend,(profile,'physical-owner-fields',REPO,REPO,{'source':plans[profile]},
-                                         {'source':plans[profile]},None))
-            try:
-                case.run_case()
-            except Exception as error:
-                case.receipt.update(success=False,error=str(error))
-                case.record()
-            finally:
-                case.cleanup()
-            manifest['cases'].append({'profile':profile,'backend':backend,'success':case.receipt.get('success',False),
-                'error':case.receipt.get('error'),'cleanup':case.receipt['cleanup'],
-                'receipt_sha256':HELPER.sha(case.run/'manifest.json')})
+            entry={'backend':backend,'profile':profile,'success':False,
+                   'free_before_case':shutil.disk_usage(LAB).free,'peak_bytes':peak,'reserve_bytes':SQL.RESERVE}
+            manifest['cases'].append(entry)
             SQL.save(root/'manifest.json',manifest)
-            if not OWN.cleanup_complete(case.receipt):
+            case=None
+            cleanup_ok=False
+            interrupted=False
+            try:
+                require(entry['free_before_case']>=SQL.RESERVE+peak,'next independent case exceeds reserve')
+                case=Case(args,root,root_identity,backend,profile,plans[profile],peak)
+                entry['owned_targets']=case.receipt['owned_targets']
+                entry['case_path']=str(case.run)
+                SQL.save(root/'manifest.json',manifest)
+                case.prepare()
+                case.run_case()
+            except (Exception,KeyboardInterrupt) as error:
+                interrupted=isinstance(error,KeyboardInterrupt)
+                entry['error']=str(error) or type(error).__name__
+                if case is not None:
+                    case.receipt.update(success=False,error=entry['error'])
+                    if case.prepared:
+                        case.record()
+            finally:
+                try:
+                    if case is None:
+                        entry['cleanup']={'status':'no resources created'}
+                        cleanup_ok=True
+                    elif not case.prepared:
+                        def persist_partial(receipt):
+                            entry['cleanup']=receipt
+                            SQL.save(root/'manifest.json',manifest)
+                        cleanup_ok=case.cleanup_partial(persist_partial)
+                    else:
+                        case.cleanup()
+                        entry.update(success=case.receipt.get('success',False),cleanup=case.receipt['cleanup'],
+                                     receipt_sha256=HELPER.sha(case.run/'manifest.json'))
+                        cleanup_ok=OWN.cleanup_complete(case.receipt)
+                except Exception as error:
+                    entry.update(success=False,cleanup_error=str(error))
+                entry['free_after_case']=shutil.disk_usage(LAB).free
+                SQL.save(root/'manifest.json',manifest)
+            if not cleanup_ok or interrupted:
                 print('cleanup incomplete; stopping',root/'manifest.json',flush=True)
                 return 1
     manifest['complete']=True

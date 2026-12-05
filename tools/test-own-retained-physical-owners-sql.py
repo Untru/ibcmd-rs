@@ -1,8 +1,13 @@
 """In-memory checks for the own-only retained physical SQL matrix."""
 import importlib.util
+import base64
 from pathlib import Path
 import sys
 import unittest
+import uuid
+import zlib
+from copy import deepcopy
+from unittest.mock import Mock
 
 sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location(
@@ -82,6 +87,149 @@ class Controls(unittest.TestCase):
         right[0]['_name']='different'
         self.assertNotEqual(RUNNER.stable_rows(left,omit_version=True),
                             RUNNER.stable_rows(right,omit_version=True))
+
+    def test_entire_xdto_projection_refuses_wrong_namespace_order_duplicate_and_unrelated_change(self):
+        owner,attr=RUNNER.OWNERS[4],RUNNER.ATTRIBUTES[4]
+        before=(b'<model xmlns="http://v8.1c.ru/8.1/xdto"><objectType name="TaskObject.CovTask">\r\n'
+                b'\t\t\t<property name="Executed" type="xs:boolean"/>\r\n</objectType>'
+                b'<objectType name="Other"><property name="Preserved" type="xs:string"/></objectType></model>')
+        line=(f'\t\t\t<property xmlns:d4p1="{RUNNER.CURRENT_CONFIG}" name="{attr[0]}" '
+              f'type="d4p1:{RUNNER.TARGET}"/>\r\n').encode()
+        after=before.replace(b'</objectType>',line+b'</objectType>',1)
+        RUNNER.xdto_delta(before,after,owner,attr,[],True)
+        RUNNER.xdto_delta(after,before,owner,attr,[(attr[0],str(attr[1]),[])],False)
+        for bad in (after.replace(RUNNER.CURRENT_CONFIG.encode(),b'urn:wrong'),
+                    after.replace(b'Preserved',b'Replaced'),
+                    after.replace(line,line+line),
+                    before.replace(b'\t\t\t<property name="Executed"',line+b'\t\t\t<property name="Executed"',1)):
+            with self.assertRaises(RuntimeError):
+                RUNNER.xdto_delta(before,bad,owner,attr,[],True)
+
+    def test_complete_registry_projection_binds_member_class_and_preserves_other_rows(self):
+        owner,attr=RUNNER.OWNERS[4],RUNNER.ATTRIBUTES[4]
+        root_id,owner_id,sibling=(str(uuid.UUID(int=n)) for n in (1,2,3))
+        nil=str(uuid.UUID(int=0))
+        source={'Configuration.xml':f'<MetaDataObject><Configuration uuid="{root_id}"></Configuration></MetaDataObject>'.encode(),
+                RUNNER.path_for(owner):f'<MetaDataObject><Task uuid="{owner_id}"><ChildObjects/></Task></MetaDataObject>'.encode()}
+        inserted=f'<Attribute uuid="{attr[1]}"><Properties><Name>{attr[0]}</Name><Synonym/></Properties></Attribute>'
+        target=dict(source)
+        target[RUNNER.path_for(owner)]=target[RUNNER.path_for(owner)].replace(
+            b'<ChildObjects/>',f'<ChildObjects>{inserted}</ChildObjects>'.encode())
+        root_class='cf4abeab-37b2-11d4-940f-008048da11f9'
+        sibling_class='cf4abea6-37b2-11d4-940f-008048da11f9'
+        owner_class=RUNNER.OWNER_CLASSES[owner[0]]
+        attr_class=RUNNER.ATTRIBUTE_CLASSES[owner[0]]
+        def row(identity,parent,kind,name):
+            return f'{identity},{parent},{kind},"{name}",{{1,0}},0,0'
+        root=row(root_id,nil,0,'Configuration')
+        task=row(owner_id,root_id,1,owner[2])
+        old=(f'{{4,{{3,{root_class},{owner_class},{sibling_class}}},'
+             f'{{3,{root},{task},{row(sibling,root_id,2,"Catalog")}}}}}').encode()
+        new=(f'{{4,{{4,{root_class},{owner_class},{attr_class},{sibling_class}}},'
+             f'{{4,{root},{task},{row(attr[1],owner_id,2,attr[0])},{row(sibling,root_id,3,"Catalog")}}}}}').encode()
+        RUNNER.registry_delta(old,new,owner,attr,source,target,True)
+        RUNNER.registry_delta(new,old,owner,attr,target,source,False)
+        for bad in (new.replace(attr_class.encode(),RUNNER.ATTRIBUTE_CLASSES['ChartOfAccounts'].encode()),
+                    new.replace(b'"Catalog"',b'"OtherCatalog"'),
+                    new.replace(sibling.encode(),owner_id.encode())):
+            with self.assertRaises(RuntimeError):
+                RUNNER.registry_delta(old,bad,owner,attr,source,target,True)
+
+    def test_cdi_full_identity_and_stored_unrelated_generation(self):
+        owner,attr=RUNNER.OWNERS[4],RUNNER.ATTRIBUTES[4]
+        owner_name='Task.CovTask'
+        unrelated='Catalog.CovTemplate'
+        owner_id,other_id=(str(uuid.UUID(int=n)) for n in (4,5))
+        old,new,stable=(uuid.UUID(int=n) for n in (31,32,33))
+        generation=lambda value:value.bytes_le.hex()+'00000000'
+        identity={owner_name:(owner_id,None,True),unrelated:(other_id,None,True)}
+        previous=(identity,{owner_name:generation(old),unrelated:generation(stable)})
+        child=RUNNER.cdi_key(owner,attr)
+        after=(dict(identity,**{child:(str(attr[1]),owner_name,False)}),
+               {owner_name:generation(new),unrelated:generation(stable),child:None})
+        wire=f'{{1,3,"",{uuid.UUID(int=9)},"{owner_id}",{new},"{other_id}",{stable}}}'.encode()
+        encoder=zlib.compressobj(wbits=-15)
+        packed=encoder.compress(wire)+encoder.flush()
+        snapshot={'tables':{'config':[{'filename':'versions','partno':0,'datasize':len(packed),
+                    'binarydata':{'binary':base64.b64encode(packed).decode()}}]}}
+        RUNNER.cdi_delta(previous,after,owner,attr,True,snapshot)
+        for component,key,value in ((0,child,(str(attr[1]),unrelated,False)),
+                                    (0,child,(str(attr[1]),owner_name,True)),
+                                    (1,unrelated,generation(new)),(1,owner_name,generation(old))):
+            mutated=deepcopy(after)
+            mutated[component][key]=value
+            with self.assertRaises(RuntimeError):
+                RUNNER.cdi_delta(previous,mutated,owner,attr,True,snapshot)
+
+    def test_population_maps_distinct_real_references_and_refuses_any_other_cell_change(self):
+        table='_task57'; catalog='_reference60'; number=61
+        column=RUNNER.field_column(number)
+        values=lambda n:RUNNER.row_bytes(bytes([n])*16,'postgres')
+        before={'catalog':{'columns':[]},'tables':{
+            'config':[],'configsave':[],'params':[],'files':[],
+            table:[{'_idrref':values(i),'_version':0,column:values(0),'_name':str(i)} for i in (1,2)],
+            catalog:[{'_idrref':values(i)} for i in (9,10)]}}
+        mapping=RUNNER.bound_fill_values(before,table,catalog,number,'postgres')
+        after=deepcopy(before)
+        for row in after['tables'][table]:
+            row[column]=mapping[RUNNER.SQL.canonical(row['_idrref'])]
+        RUNNER.verify_fill_delta(before,after,table,number,mapping,'postgres')
+        for where,key,value in ((table,'_name','changed'),(table,column,values(0)),(catalog,'_idrref',values(11))):
+            mutated=deepcopy(after)
+            mutated['tables'][where][0][key]=value
+            with self.assertRaises(RuntimeError):
+                RUNNER.verify_fill_delta(before,mutated,table,number,mapping,'postgres')
+
+    def test_postgres_field_definition_has_no_default_domain_identity_or_generation(self):
+        column={'data_type':'bytea','udt_name':'bytea','udt_schema':'pg_catalog','is_nullable':'NO',
+                'column_default':None,'domain_schema':None,'domain_name':None,'is_identity':'NO',
+                'is_generated':'NEVER','generation_expression':None,'ordinal_position':11}
+        RUNNER.verify_reference_column(column,'postgres',11)
+        for key,value in (('column_default','arbitrary'),('domain_name','unexpected'),
+                          ('is_identity','YES'),('is_generated','ALWAYS'),('ordinal_position',10),
+                          ('is_nullable','YES'),('udt_schema','public')):
+            with self.assertRaises(RuntimeError):
+                RUNNER.verify_reference_column(dict(column,**{key:value}),'postgres',11)
+
+    def test_absence_requires_filenotfound_not_permission_failure(self):
+        path=Mock()
+        path.lstat.side_effect=FileNotFoundError
+        self.assertTrue(RUNNER.absent(path))
+        path.lstat.side_effect=PermissionError
+        with self.assertRaises(PermissionError):
+            RUNNER.absent(path)
+        path.lstat.side_effect=None
+        self.assertFalse(RUNNER.absent(path))
+
+    def test_service_promotion_rejects_unrelated_cache_and_descriptor_changes(self):
+        owner=RUNNER.OWNERS[4]
+        owner_id=str(uuid.UUID(int=8))
+        source={RUNNER.path_for(owner):f'<Task uuid="{owner_id}">'.encode()}
+        def stored(name,data):
+            return {'filename':name,'partno':0,'datasize':len(data),'attributes':0,
+                    'binarydata':{'binary':base64.b64encode(data).decode()}}
+        def epoch(offset):
+            entries=','.join(f'"{name}",{uuid.UUID(int=offset+i)}' for i,name in enumerate(sorted(RUNNER.CACHE_NAMES)))
+            return f'{{0,16,{entries}}}'.encode()
+        old_params=[stored(RUNNER.NAMES_TABLES,b'complete bytes'),
+                    stored('dbnames',b'prior'),stored('dbnamesversion-dbnames',f'{{0,{uuid.UUID(int=71)}}}'.encode()),
+                    stored('siversions',epoch(100)),stored(RUNNER.SQL.REGISTRY,b'old registry'),stored(RUNNER.PG.XDTO,b'old XDTO')]
+        new_params=[stored(RUNNER.NAMES_TABLES,b'complete bytes'),
+                    stored('dbnames',b'new'),stored('dbnamesversion-dbnames',f'{{0,{uuid.UUID(int=72)}}}'.encode()),
+                    stored('siversions',epoch(200)),stored(RUNNER.SQL.REGISTRY,b'new registry'),stored(RUNNER.PG.XDTO,b'new XDTO')]
+        before={'catalog':{},'tables':{'config':[stored(owner_id,b'old descriptor'),stored('versions',b'old versions')],
+                                       'configsave':[],'params':old_params,'files':[]}}
+        staged=deepcopy(before)
+        staged['tables']['configsave']=[stored(owner_id,b'new descriptor'),stored('versions',b'new versions'),stored('deleted',b'0')]
+        after=deepcopy(before)
+        after['tables']['config']=staged['tables']['configsave'][:2]
+        after['tables']['params']=new_params
+        RUNNER.service_delta(before,staged,after,owner,source)
+        for table,name in [('params',RUNNER.NAMES_TABLES),('params','unrelated'),('files','unrelated'),('config','unrelated')]:
+            mutated=deepcopy(after)
+            mutated['tables'][table]=[row for row in mutated['tables'][table] if row['filename']!=name]+[stored(name,b'corruption')]
+            with self.assertRaises(RuntimeError):
+                RUNNER.service_delta(before,staged,mutated,owner,source)
 
 
 if __name__=='__main__':
