@@ -335,3 +335,29 @@ SQL transaction. On the isolated copy the check refused a changed
 transaction preconditions rejected the row as drifted. After restoring
 the test row, the same stage was admitted again. The control exercised
 the admission and transaction assertions without publishing a generation.
+
+## Guarded ONLINE preflight and native multipart headers
+
+The public 8.3.27.2342 `--retain-for-undo` control used a separate restored
+BSP database on SQL Server 16.0.1220.3. The first run stopped before
+publication with the existing SQL 16.0.1000.6 admission. The second reached
+the broader capture on 16.0.1220.3. Its original capture guard also stopped
+before publication. Independent SQL snapshots matched all five storage
+tables after the second refusal. No generation marker or undo witness was
+created, and the isolated cluster had zero listening sockets after teardown.
+
+SQL showed 9,827 Config parts for 9,824 names. Two objects used multipart
+storage. The first had three physical parts of 10,000,000, 10,000,000 and
+2,349,292 bytes. Its three headers all declared 22,349,292 bytes. The second
+had two parts of 10,000,000 and 974,171 bytes, both declaring 10,974,171.
+All five tables passed an independent complete-part check. The capture now
+verifies contiguous part numbers, the repeated total and the sum of the
+physical byte lengths, while its SQL assertions compare both header and
+payload for every part.
+
+A separate public CLI invocation used a lab login without complete SQL
+session visibility. It returned error 57573 before creating a managed owner
+or opening any of its selected ports. The receipt SHA-256 is
+`65034e7d61658472d1d3f93018b942819f3c99a0e2d0d956684004568c479487`.
+The multipart inventory SHA-256 is
+`c3adfbe92fa7dfcdcc71f3e9384cc7b8026167526525433ed4577f6e08042ef4`.
