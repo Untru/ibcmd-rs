@@ -1,6 +1,7 @@
 """Offline regression for the pinned compact main fixture runner (#817)."""
 import copy
 import importlib.util
+import os
 import pathlib
 import sys
 import unittest
@@ -9,7 +10,7 @@ sys.dont_write_bytecode = True
 SPEC = importlib.util.spec_from_file_location('fixture_runner', pathlib.Path(__file__).with_name('own-task7-fixture-mssql.py'))
 RUN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(RUN)
-FIXTURES = pathlib.Path('E:/ibcmd-817-next-integrated-20261204/tests/fixtures/1c-fixtures')
+FIXTURES = pathlib.Path(os.environ.get('IBCMD_TASK7_TEST_FIXTURES', str(RUN.REPO/'tests/fixtures/1c-fixtures')))
 
 
 class FixtureTests(unittest.TestCase):
@@ -34,6 +35,11 @@ class FixtureTests(unittest.TestCase):
         changed = dict(source)
         path = 'Constants/CovAdoptedConstant.xml'
         changed[path] = changed[path].replace(b'<Name>CovAdoptedConstant</Name>', b'<Name>Changed</Name>')
+        with self.assertRaises(RuntimeError):
+            RUN.compare_source(source, changed)
+        changed = dict(source)
+        changed[path] = changed[path].replace(b'http://www.w3.org/2001/XMLSchema"', b'urn:other-schema"')
+        self.assertNotEqual(changed[path], source[path])
         with self.assertRaises(RuntimeError):
             RUN.compare_source(source, changed)
 

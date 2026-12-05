@@ -1,0 +1,52 @@
+# Compact own MSSQL main-fixture harness (#817)
+
+`tools/own-task7-fixture-mssql.py` uses the immutable `1c-fixtures` gitlink
+`0b42ad11c12cbeda47e11495a2dfcabd8171ac9f`. For each exact platform, the
+source is `coverage/<build>/extensions/combined-real-world/input/base`, the
+independently recorded compatible main configuration for the `CovCombined`
+extension. It contains eight XML files (35,864 bytes for 8.3.27.2214 and
+37,006 bytes for 8.5.1.1529), nine metadata identities including the register
+dimension, and no common-attribute data separator. Its separate unchanged
+extension source (`input/additions`) contains 55 files and is used only for
+the guarded import refusal, not as a fabricated extension registry seed.
+
+The existing reviewed/hash-pinned SQL physical custody helper creates each
+unique disposable database with explicit MDF/LDF paths on F. The candidate
+then initializes it with `infobase create` **without** a default-volume
+`--create-database` fallback, imports the pinned main source, applies and
+exports through ordinary own commands. The runner verifies the complete
+fixture source/identity census, XML semantics and raw byte match count and
+the independent physical `Config.versions` binding for the complete
+`ConfigDumpInfo` hierarchy. Each read operation uses the inherited full
+row/catalog proof. Empty separator/extension lists and bundles on this
+**nonempty main** are expected; occupied output, missing extension and
+unsupported extension creation/cluster-unbound imports/applies must refuse
+with the original snapshot intact. A repeated main apply must be unchanged.
+No new SQL script helper, seed, authorization/tenant/licensing modification,
+native invocation or scratch copy of the fixture repository is used.
+
+This is an own-only functional and negative-control harness, not proof of
+populated extension or separator lifecycle: the pinned combined fixture's
+`CovSeparatedDataUse_IndependentlyAndSimultaneously` actually declares
+`DataSeparation=DontUse`, and true initial separator service generation still
+refuses. Extension create is not implemented; ordinary named extension SQL
+writes require existing explicitly bound registry and cluster state; the
+8.5.1.1529 write route is not established. Those acceptance criteria remain
+open. Do not replace them with a copied or manually seeded registry.
+
+Use `python -B tools/own-task7-fixture-mssql.py --binary <sealed.exe>
+--binary-sha256 <sha> --commit <commit> --fixtures <pinned-fixtures>
+--sqlcmd <approved-sqlcmd.exe>` for a read-only dry run. After independent
+review, append `--execute --confirm-owned-targets`; optionally select one
+`--profile` per run. The per-case 40 GiB F / 23 GiB C reserve and 3 GiB peak
+guard, exact F physical custody, existing approved helper hashes and
+per-case receipt/cleanup checks are mandatory.
+
+Offline regression passes with
+`IBCMD_TASK7_TEST_FIXTURES=<pinned-fixtures> python -B tools/test-own-task7-fixture-mssql.py`:
+three tests, including missing/changed source and incorrect namespace, and
+missing/wrong ConfigDumpInfo parent/version-binding refusal. Dry-run with
+the exact sealed `5f08e9fb087900da42b22aad004b3e7d1522232f` candidate passed
+both fixture witnesses and helper hashes. No live SQL operation, new
+database, build, native invocation or F scratch was performed while preparing
+the harness.
