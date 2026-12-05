@@ -35,30 +35,55 @@ pub struct RootRegistryStageProjection {
 }
 
 impl RootRegistryStageProjection {
-    /// A retained Rights edit changes effective permissions but neither
-    /// Role identities nor stored user assignments. Other security
-    /// transitions retain their separate admission and recovery contract.
+    /// A retained Rights edit (including verified optional body membership)
+    /// changes effective permissions but neither Role identities nor stored
+    /// user assignments. Other security transitions retain their separate
+    /// admission and recovery contract.
     pub(crate) fn preserves_role_assignments(&self) -> bool {
         let registry = &self.registry;
-        self.added_rows.is_empty()
-            && self.removed_rows.is_empty()
-            && !self.palette_version_changed
-            && registry.added.is_empty()
-            && registry.removed.is_empty()
-            && registry.default_roles.is_none()
-            && !registry.root_nonmembership_changed
-            && !registry.functional_option_order_changed
-            && !registry.modified.is_empty()
-            && registry.modified.iter().all(|change| {
-                matches!(
-                    change.before.service,
-                    RootLeafService::RoleSecurity { has_body: true }
-                ) && change.before == change.after
-                    && change.before_name == change.after_name
-                    && !change.descriptor_changed
-                    && !change.registry_header_changed
-                    && change.body_changed
-            })
+        if self.palette_version_changed
+            || !registry.added.is_empty()
+            || !registry.removed.is_empty()
+            || registry.default_roles.is_some()
+            || registry.root_nonmembership_changed
+            || registry.functional_option_order_changed
+            || registry.modified.is_empty()
+        {
+            return false;
+        }
+        let mut added_bodies = BTreeSet::new();
+        let mut removed_bodies = BTreeSet::new();
+        for change in &registry.modified {
+            if change.before.uuid != change.after.uuid
+                || change.before.kind != change.after.kind
+                || change.before_name != change.after_name
+                || change.descriptor_changed
+                || change.registry_header_changed
+                || !change.body_changed
+                || !matches!(change.before.service, RootLeafService::RoleSecurity { .. })
+                || !matches!(change.after.service, RootLeafService::RoleSecurity { .. })
+            {
+                return false;
+            }
+            match (
+                change.before.service.optional_body(),
+                change.after.service.optional_body(),
+            ) {
+                (Some((old, false)), Some((new, true))) if old == new => {
+                    if !added_bodies.insert(format!("{}.{new}", change.after.uuid)) {
+                        return false;
+                    }
+                }
+                (Some((old, true)), Some((new, false))) if old == new => {
+                    if !removed_bodies.insert(format!("{}.{old}", change.before.uuid)) {
+                        return false;
+                    }
+                }
+                (Some((old, true)), Some((new, true))) if old == new => {}
+                _ => return false,
+            }
+        }
+        self.added_rows == added_bodies && self.removed_rows == removed_bodies
     }
 }
 

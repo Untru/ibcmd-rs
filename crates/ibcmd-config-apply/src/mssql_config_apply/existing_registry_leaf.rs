@@ -3336,7 +3336,10 @@ mod tests {
                         assert!(!plan.output().active.iter().any(|row| &row.name == name));
                     }
                 } else {
-                    assert!(assigned.is_err(), "unclassified occupied Role lifecycle admitted");
+                    assert!(
+                        assigned.is_err(),
+                        "unclassified occupied Role lifecycle admitted"
+                    );
                 }
                 let empty = RoleSecurityCensus::read(|_, _| Ok(0)).unwrap();
                 let context = context
