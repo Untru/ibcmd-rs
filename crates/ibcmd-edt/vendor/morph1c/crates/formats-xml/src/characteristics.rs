@@ -126,22 +126,39 @@ fn decode_edt_one(el: &Element) -> Result<Vec<PropertyValue>, String> {
         return Err("<characteristics> must have no attributes (§1.0)".into());
     }
     el.claim();
-    if el.children.len() != N_FIELDS {
+    let mut rec = Vec::with_capacity(N_FIELDS);
+    let mut pos = 0usize;
+    for i in 0..N_FIELDS {
+        let optional = i == 0 || i == 6;
+        match el.children.get(pos) {
+            Some(child) if child.local == EDT_TAGS[i] && child.prefix.is_empty() => {
+                rec.push(decode_field_edt(child, i)?);
+                pos += 1;
+            }
+            _ if optional => {
+                rec.push(PropertyValue::Str(String::new()));
+            }
+            Some(child) => {
+                return Err(format!(
+                    "<characteristics>: expected <{}> at #{i}, got <{}>",
+                    EDT_TAGS[i],
+                    qname(child)
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "<characteristics>: missing required leaf <{}> at #{i}",
+                    EDT_TAGS[i]
+                ));
+            }
+        }
+    }
+    if pos != el.children.len() {
         return Err(format!(
-            "<characteristics>: expected {N_FIELDS} leaves, found {}",
+            "<characteristics>: unexpected trailing leaf <{}> (found {} leaves)",
+            qname(&el.children[pos]),
             el.children.len()
         ));
-    }
-    let mut rec = Vec::with_capacity(N_FIELDS);
-    for (i, child) in el.children.iter().enumerate() {
-        if child.local != EDT_TAGS[i] || !child.prefix.is_empty() {
-            return Err(format!(
-                "<characteristics>: expected <{}> at #{i}, got <{}>",
-                EDT_TAGS[i],
-                qname(child)
-            ));
-        }
-        rec.push(decode_field_edt(child, i)?);
     }
     Ok(rec)
 }
@@ -164,13 +181,17 @@ pub fn claim_edt(root: &Element) {
     let _ = decode_edt(root);
 }
 
-/// Эмитировать EDT: один `<characteristics>` с 12 листами на связку.
+/// Эмитировать EDT: один `<characteristics>` на связку (опуская пустые
+/// `characteristicTypes`/#0 и `characteristicValues`/#6 как делает EDT).
 pub fn emit_edt(value: &PropertyValue) -> Result<Vec<OutElement>, String> {
     let records = unpack(value)?;
     let mut out = Vec::with_capacity(records.len());
     for rec in records {
         let mut el = OutElement::branch("", "characteristics");
         for (i, v) in rec.iter().enumerate() {
+            if (i == 0 || i == 6) && matches!(v, PropertyValue::Str(s) if s.is_empty()) {
+                continue;
+            }
             el.push(emit_field_edt(i, v)?);
         }
         out.push(el);

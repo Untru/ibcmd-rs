@@ -1,6 +1,12 @@
 //! usedMobileApplicationFunctionalities — nested список функциональностей мобильного приложения.
 
 use super::*;
+use morph1c_core::ir::value::Lang;
+
+/// Default (ordinal 0) literal of `RequiredMobileApplicationPermissionMessages`:
+/// EDT omits `<permission>` when equal to this value, while Designer writes it explicitly.
+const PERMISSION_MESSAGE_DEFAULT: &str = "Biometrics";
+const PERMISSION_MESSAGE_TAG: &str = "permissionMessage";
 
 // ============================================================================
 // usedMobileApplicationFunctionalities — nested список. EDT (sparse) и Designer (dense)
@@ -193,6 +199,149 @@ fn expand_mobile_functionalities(
         .collect())
 }
 
+fn decode_permission_message(
+    pm: &Element,
+    app_ns: &str,
+) -> Result<PropertyValue, String> {
+    if !pm.attrs.is_empty() || !pm.text.is_empty() {
+        return Err("<permissionMessage> must be attribute-less, no text".into());
+    }
+    pm.claim();
+    let mut permission: Option<String> = None;
+    let mut description: Vec<(Lang, String)> = Vec::new();
+    let mut seen_description = false;
+    for c in &pm.children {
+        if c.prefix != app_ns {
+            return Err(format!(
+                "<permissionMessage> child <{}> wrong ns",
+                qname(c)
+            ));
+        }
+        match c.local.as_str() {
+            "permission" => {
+                if permission.is_some() || seen_description {
+                    return Err(
+                        "<permissionMessage>/<permission> duplicated or out of order".into(),
+                    );
+                }
+                if !c.attrs.is_empty() || !c.children.is_empty() {
+                    return Err("<permissionMessage>/<permission> must be text leaf".into());
+                }
+                c.claim_with_text();
+                permission = Some(c.text.clone());
+            }
+            "description" => {
+                if !c.attrs.is_empty() || !c.text.is_empty() {
+                    return Err(
+                        "<permissionMessage>/<description> must be attribute-less, no text".into(),
+                    );
+                }
+                if app_ns == "app" {
+                    if seen_description {
+                        return Err(
+                            "Designer <app:permissionMessage> has duplicate <app:description>"
+                                .into(),
+                        );
+                    }
+                    c.claim();
+                    for item in &c.children {
+                        if item.local != "item" || item.prefix != "v8" {
+                            return Err(format!(
+                                "<app:description>: expected <v8:item>, got <{}>",
+                                qname(item)
+                            ));
+                        }
+                        if !item.attrs.is_empty() || !item.text.is_empty() {
+                            return Err("<v8:item> must be attribute-less, no text".into());
+                        }
+                        item.claim();
+                        let mut it = item.children.iter();
+                        let lang_el = match it.next() {
+                            Some(e) if e.local == "lang" && e.prefix == "v8" => e,
+                            Some(e) => {
+                                return Err(format!(
+                                    "<app:description>: expected <v8:lang>, got <{}>",
+                                    qname(e)
+                                ))
+                            }
+                            None => return Err("<app:description>: <v8:item> missing <v8:lang>".into()),
+                        };
+                        let content_el = match it.next() {
+                            Some(e) if e.local == "content" && e.prefix == "v8" => e,
+                            Some(e) => {
+                                return Err(format!(
+                                    "<app:description>: expected <v8:content>, got <{}>",
+                                    qname(e)
+                                ))
+                            }
+                            None => {
+                                return Err("<app:description>: <v8:item> missing <v8:content>".into())
+                            }
+                        };
+                        if let Some(extra) = it.next() {
+                            return Err(format!(
+                                "<app:description>: unexpected extra child <{}>",
+                                qname(extra)
+                            ));
+                        }
+                        lang_el.claim_with_text();
+                        content_el.claim_with_text();
+                        description.push((Lang::new(lang_el.text.clone()), content_el.text.clone()));
+                    }
+                } else {
+                    // EDT: sibling <description><key>lang</key><value>text</value></description>.
+                    c.claim();
+                    let mut it = c.children.iter();
+                    let key_el = match it.next() {
+                        Some(e) if e.local == "key" && e.prefix.is_empty() => e,
+                        Some(e) => {
+                            return Err(format!(
+                                "<description>: expected <key>, got <{}>",
+                                qname(e)
+                            ))
+                        }
+                        None => return Err("<description>: missing <key>".into()),
+                    };
+                    let val_el = match it.next() {
+                        Some(e) if e.local == "value" && e.prefix.is_empty() => e,
+                        Some(e) => {
+                            return Err(format!(
+                                "<description>: expected <value>, got <{}>",
+                                qname(e)
+                            ))
+                        }
+                        None => return Err("<description>: missing <value>".into()),
+                    };
+                    if let Some(extra) = it.next() {
+                        return Err(format!(
+                            "<description>: unexpected extra child <{}>",
+                            qname(extra)
+                        ));
+                    }
+                    key_el.claim_with_text();
+                    val_el.claim_with_text();
+                    description.push((Lang::new(key_el.text.clone()), val_el.text.clone()));
+                }
+                seen_description = true;
+            }
+            other => {
+                return Err(format!(
+                    "<permissionMessage>: unexpected child <{other}>"
+                ))
+            }
+        }
+    }
+    let perm_canon = match permission.as_deref() {
+        None | Some("") | Some(PERMISSION_MESSAGE_DEFAULT) => String::new(),
+        Some(other) => other.to_string(),
+    };
+    Ok(PropertyValue::List(vec![
+        PropertyValue::Str(PERMISSION_MESSAGE_TAG.to_string()),
+        PropertyValue::Str(perm_canon),
+        PropertyValue::Localized(description),
+    ]))
+}
+
 /// Декодировать `<…MobileApplicationFunctionalities>` (host claimed). `app_ns` — префикс
 /// внутренних тегов (`""` EDT / `"app"` Designer).
 pub fn decode_mobile_functionalities(
@@ -206,8 +355,22 @@ pub fn decode_mobile_functionalities(
         );
     }
     let mut rows: Vec<PropertyValue> = Vec::new();
+    let mut perm_rows: Vec<PropertyValue> = Vec::new();
     for f in &host.children {
-        if f.local != "functionality" || f.prefix != app_ns {
+        if f.prefix != app_ns {
+            return Decoded::Error(format!(
+                "MobileFunctionalities: unexpected child <{}>",
+                qname(f)
+            ));
+        }
+        if f.local == PERMISSION_MESSAGE_TAG {
+            match decode_permission_message(f, app_ns) {
+                Ok(pm) => perm_rows.push(pm),
+                Err(e) => return Decoded::Error(e),
+            }
+            continue;
+        }
+        if f.local != "functionality" || !perm_rows.is_empty() {
             return Decoded::Error(format!(
                 "MobileFunctionalities: expected <functionality>, got <{}>",
                 qname(f)
@@ -266,12 +429,15 @@ pub fn decode_mobile_functionalities(
     // обратная экспансия ОБЯЗАНА воспроизвести исходные dense-строки (полная таблица в
     // фиксированном порядке, явные имена). Иное — незасвидетельствованная форма, громко.
     if app_ns == "app" && !rows.is_empty() {
-        let sparse = match reduce_mobile_functionalities(&rows) {
+        let mut sparse = match reduce_mobile_functionalities(&rows) {
             Ok(s) => s,
             Err(e) => return Decoded::Error(e),
         };
         match expand_mobile_functionalities(&sparse, version) {
-            Ok(re) if re == rows => return Decoded::Present(PropertyValue::List(sparse)),
+            Ok(re) if re == rows => {
+                sparse.extend(perm_rows);
+                return Decoded::Present(PropertyValue::List(sparse));
+            }
             Ok(_) => {
                 return Decoded::Error(
                     "Designer mobile-functionality list does not match the witnessed dense \
@@ -283,12 +449,69 @@ pub fn decode_mobile_functionalities(
             Err(e) => return Decoded::Error(e),
         }
     }
+    rows.extend(perm_rows);
     Decoded::Present(PropertyValue::List(rows))
 }
 
 /// Claim `<…MobileApplicationFunctionalities>` (host claimed; claim внутренности).
 pub fn claim_mobile_functionalities(host: &Element, app_ns: &str, version: FormatVersion) {
     let _ = decode_mobile_functionalities(host, app_ns, version);
+}
+
+fn emit_permission_message(
+    app_ns: &str,
+    cells: &[PropertyValue],
+) -> Result<OutElement, String> {
+    let perm = match &cells[1] {
+        PropertyValue::Str(s) => s.as_str(),
+        other => {
+            return Err(format!(
+                "permissionMessage permission must be Str, got {:?}",
+                other.kind()
+            ))
+        }
+    };
+    let desc = match &cells[2] {
+        PropertyValue::Localized(pairs) => pairs,
+        other => {
+            return Err(format!(
+                "permissionMessage description must be Localized, got {:?}",
+                other.kind()
+            ))
+        }
+    };
+    let mut pm = OutElement::branch(app_ns, PERMISSION_MESSAGE_TAG);
+    if app_ns == "app" {
+        let perm_name = if perm.is_empty() {
+            PERMISSION_MESSAGE_DEFAULT
+        } else {
+            perm
+        };
+        pm.push(OutElement::leaf(app_ns, "permission", perm_name.to_string()));
+        if desc.is_empty() {
+            pm.push(OutElement::self_closing(app_ns, "description"));
+        } else {
+            let mut d = OutElement::branch(app_ns, "description");
+            for (lang, text) in desc {
+                let mut item = OutElement::branch("v8", "item");
+                item.push(OutElement::leaf("v8", "lang", lang.as_str().to_string()));
+                item.push(OutElement::leaf("v8", "content", text.clone()));
+                d.push(item);
+            }
+            pm.push(d);
+        }
+    } else {
+        if !perm.is_empty() && perm != PERMISSION_MESSAGE_DEFAULT {
+            pm.push(OutElement::leaf("", "permission", perm.to_string()));
+        }
+        for (lang, text) in desc {
+            let mut d = OutElement::branch("", "description");
+            d.push(OutElement::leaf("", "key", lang.as_str().to_string()));
+            d.push(OutElement::leaf("", "value", text.clone()));
+            pm.push(d);
+        }
+    }
+    Ok(pm)
 }
 
 /// Эмитировать `<…MobileApplicationFunctionalities>` (host-тег/ns — из локуса; внутренний
@@ -300,7 +523,7 @@ pub fn emit_mobile_functionalities(
     value: &PropertyValue,
     version: FormatVersion,
 ) -> Result<OutElement, String> {
-    let rows = match value {
+    let all_rows = match value {
         PropertyValue::List(l) => l,
         other => {
             return Err(format!(
@@ -309,20 +532,9 @@ pub fn emit_mobile_functionalities(
             ))
         }
     };
-    // Designer (app_ns="app"): канонический sparse → полный dense-список по таблице
-    // (обратная операция decode-редукции; см. модульный комментарий секции).
-    let expanded;
-    let rows = if app_ns == "app" && !rows.is_empty() {
-        expanded = expand_mobile_functionalities(rows, version)?;
-        &expanded
-    } else {
-        rows
-    };
-    if rows.is_empty() {
-        return Ok(OutElement::self_closing(ns, tag));
-    }
-    let mut host = OutElement::branch(ns, tag);
-    for row in rows {
+    let mut func_rows: Vec<PropertyValue> = Vec::new();
+    let mut perm_rows: Vec<&[PropertyValue]> = Vec::new();
+    for row in all_rows {
         let cells = match row {
             PropertyValue::List(c) => c,
             other => {
@@ -332,12 +544,41 @@ pub fn emit_mobile_functionalities(
                 ))
             }
         };
-        if cells.len() != 2 {
+        if cells.len() == 3
+            && matches!(&cells[0], PropertyValue::Str(t) if t == PERMISSION_MESSAGE_TAG)
+        {
+            perm_rows.push(cells.as_slice());
+        } else if cells.len() == 2 {
+            if !perm_rows.is_empty() {
+                return Err(
+                    "MobileFunctionalities functionality row cannot follow permissionMessage"
+                        .into(),
+                );
+            }
+            func_rows.push(row.clone());
+        } else {
             return Err(format!(
-                "MobileFunctionalities row must be [name, use], got {}",
+                "MobileFunctionalities row must be [name, use] or [permissionMessage, perm, desc], got {}",
                 cells.len()
             ));
         }
+    }
+    // Designer (app_ns="app"): канонический sparse → полный dense-список по таблице
+    // (обратная операция decode-редукции; см. модульный комментарий секции).
+    let rows = if app_ns == "app" && !func_rows.is_empty() {
+        expand_mobile_functionalities(&func_rows, version)?
+    } else {
+        func_rows
+    };
+    if rows.is_empty() && perm_rows.is_empty() {
+        return Ok(OutElement::self_closing(ns, tag));
+    }
+    let mut host = OutElement::branch(ns, tag);
+    for row in &rows {
+        let cells = match row {
+            PropertyValue::List(c) => c,
+            _ => unreachable!("validated above"),
+        };
         let name = match &cells[0] {
             PropertyValue::Str(s) => s,
             other => {
@@ -366,6 +607,9 @@ pub fn emit_mobile_functionalities(
             if use_val { "true" } else { "false" },
         ));
         host.push(f);
+    }
+    for pm in perm_rows {
+        host.push(emit_permission_message(app_ns, pm)?);
     }
     Ok(host)
 }

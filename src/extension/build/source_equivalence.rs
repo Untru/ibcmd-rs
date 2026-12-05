@@ -1,0 +1,684 @@
+//! Narrow, native-proven equivalence for CFE bootstrap's export proof (#577).
+//!
+//! The native round trip may change the QName spelling of a type reference,
+//! write a proven external type as TypeId, or supply a missing independent
+//! register dimension's TypeReductionMode, or restore the evidenced defaults
+//! of enum and catalog standard attributes. Compare every other byte, rather
+//! than canonicalizing the entire XML document.
+
+use crate::mssql_dump::extension::ResolvedIndexes;
+use quick_xml::{
+    NsReader,
+    events::Event,
+    name::{QName, ResolveResult},
+};
+use std::ops::Range;
+
+const MD: &[u8] = b"http://v8.1c.ru/8.3/MDClasses";
+const CORE: &[u8] = b"http://v8.1c.ru/8.1/data/core";
+const CURRENT: &[u8] = b"http://v8.1c.ru/8.1/data/enterprise/current-config";
+const XR: &[u8] = b"http://v8.1c.ru/8.3/xcf/readable";
+
+struct Node {
+    namespace: Vec<u8>,
+    name: Vec<u8>,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    start: usize,
+    open_end: usize,
+    close_start: usize,
+    end: usize,
+    attrs: Vec<(Vec<u8>, Vec<u8>)>,
+    qname_is_current: bool,
+}
+
+impl Node {
+    fn is(&self, namespace: &[u8], name: &[u8]) -> bool {
+        self.namespace == namespace && self.name == name
+    }
+
+    fn span(&self) -> Range<usize> {
+        self.start..self.end
+    }
+}
+
+struct Document<'a> {
+    bytes: &'a [u8],
+    nodes: Vec<Node>,
+}
+
+impl<'a> Document<'a> {
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let body = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let offset = bytes.len() - body.len();
+        let mut reader = NsReader::from_reader(body);
+        let mut stack = Vec::<usize>::new();
+        let mut nodes = Vec::<Node>::new();
+        let mut roots = 0;
+        loop {
+            let start = offset + usize::try_from(reader.buffer_position()).ok()?;
+            let event = reader.read_event().ok()?;
+            let end = offset + usize::try_from(reader.buffer_position()).ok()?;
+            let empty = matches!(&event, Event::Empty(_));
+            match event {
+                Event::Start(element) | Event::Empty(element) => {
+                    let (namespace, local) = reader.resolve_element(element.name());
+                    let namespace = match namespace {
+                        ResolveResult::Bound(namespace) => namespace.as_ref().to_vec(),
+                        ResolveResult::Unbound => Vec::new(),
+                        ResolveResult::Unknown(_) => return None,
+                    };
+                    let parent = stack.last().copied();
+                    let id = nodes.len();
+                    if let Some(parent) = parent {
+                        nodes[parent].children.push(id);
+                    } else {
+                        roots += 1;
+                    }
+                    let attrs = element
+                        .attributes()
+                        .map(|attribute| {
+                            let attribute = attribute.ok()?;
+                            Some((attribute.key.as_ref().to_vec(), attribute.value.to_vec()))
+                        })
+                        .collect::<Option<Vec<_>>>()?;
+                    nodes.push(Node {
+                        namespace,
+                        name: local.as_ref().to_vec(),
+                        parent,
+                        children: Vec::new(),
+                        start,
+                        open_end: end,
+                        close_start: end,
+                        end,
+                        attrs,
+                        qname_is_current: false,
+                    });
+                    if !empty {
+                        stack.push(id);
+                    }
+                    if stack.len() > 128 || nodes.len() > 1_000_000 {
+                        return None;
+                    }
+                }
+                Event::End(_) => {
+                    let id = stack.pop()?;
+                    let node = &mut nodes[id];
+                    node.close_start = start;
+                    node.end = end;
+                    // The QName is the *value*, and its prefix has precisely the
+                    // scope at this scalar's closing tag (before the next event).
+                    if node.is(CORE, b"Type") && node.children.is_empty() {
+                        let raw = bytes.get(node.open_end..node.close_start)?;
+                        let (namespace, _) = reader.resolve_attribute(QName(raw));
+                        node.qname_is_current = matches!(namespace, ResolveResult::Bound(uri) if uri.as_ref() == CURRENT);
+                    }
+                }
+                Event::Eof => break,
+                Event::DocType(_) => return None,
+                _ => {}
+            }
+        }
+        if !stack.is_empty() || roots != 1 || !nodes.first()?.is(MD, b"MetaDataObject") {
+            return None;
+        }
+        Some(Self { bytes, nodes })
+    }
+
+    fn parent(&self, node: &Node) -> Option<&Node> {
+        node.parent.map(|id| &self.nodes[id])
+    }
+
+    fn types(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.iter().filter(|node| {
+            node.is(MD, b"Type") && self.parent(node).is_some_and(|p| p.is(MD, b"Properties"))
+        })
+    }
+
+    fn dimensions(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.iter().filter(|node| {
+            if !node.is(MD, b"Properties") {
+                return false;
+            }
+            let Some(dimension) = self.parent(node).filter(|p| p.is(MD, b"Dimension")) else {
+                return false;
+            };
+            let Some(children) = self.parent(dimension).filter(|p| p.is(MD, b"ChildObjects"))
+            else {
+                return false;
+            };
+            self.parent(children)
+                .is_some_and(|p| p.is(MD, b"InformationRegister") && p.parent == Some(0))
+        })
+    }
+
+    fn reference_standard_attributes(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.iter().filter(|node| {
+            if !node.is(XR, b"StandardAttribute") || node.attrs.len() != 1 {
+                return false;
+            }
+            if node.attrs[0].0 != b"name" {
+                return false;
+            }
+            let Some(attributes) = self
+                .parent(node)
+                .filter(|p| p.is(MD, b"StandardAttributes"))
+            else {
+                return false;
+            };
+            let Some(properties) = self.parent(attributes).filter(|p| p.is(MD, b"Properties"))
+            else {
+                return false;
+            };
+            self.parent(properties).is_some_and(|p| {
+                p.parent == Some(0)
+                    && ((p.is(MD, b"Enum")
+                        && matches!(node.attrs[0].1.as_slice(), b"Ref" | b"Order"))
+                        || (p.is(MD, b"Catalog")
+                            && matches!(
+                                node.attrs[0].1.as_slice(),
+                                b"PredefinedDataName"
+                                    | b"Predefined"
+                                    | b"Ref"
+                                    | b"DeletionMark"
+                                    | b"IsFolder"
+                                    | b"Owner"
+                                    | b"Parent"
+                                    | b"Description"
+                                    | b"Code"
+                            )))
+            })
+        })
+    }
+
+    /// A single type scalar and only whitespace around it. Do not absorb a
+    /// qualifier, a second type, a comment or any other content.
+    fn scalar(&self, wrapper: &Node) -> Option<&Node> {
+        let [id] = wrapper.children.as_slice() else {
+            return None;
+        };
+        let scalar = &self.nodes[*id];
+        if !wrapper.attrs.is_empty()
+            || !scalar.children.is_empty()
+            || !self.bytes[wrapper.open_end..scalar.start]
+                .iter()
+                .all(u8::is_ascii_whitespace)
+            || !self.bytes[scalar.end..wrapper.close_start]
+                .iter()
+                .all(u8::is_ascii_whitespace)
+        {
+            return None;
+        }
+        Some(scalar)
+    }
+
+    /// Read a plain QName with no attributes other than its own local binding.
+    /// The actual namespace is resolved, not guessed from the prefix text.
+    fn current_qname(&self, node: &Node) -> Option<(&'a str, &'a str)> {
+        if !node.is(CORE, b"Type") || !node.qname_is_current || !node.children.is_empty() {
+            return None;
+        }
+        let raw = std::str::from_utf8(&self.bytes[node.open_end..node.close_start]).ok()?;
+        let (prefix, name) = raw.split_once(':')?;
+        if prefix.is_empty()
+            || name.is_empty()
+            || raw.contains(['<', '>', '&', '"', '\''])
+            || raw.chars().any(char::is_whitespace)
+            || name.contains(':')
+        {
+            return None;
+        }
+        if !node.attrs.is_empty()
+            && (node.attrs.len() != 1
+                || node.attrs[0].0 != format!("xmlns:{prefix}").as_bytes()
+                || node.attrs[0].1 != CURRENT)
+        {
+            return None;
+        }
+        // Only the measured lexical wrapper is eligible. A changed element
+        // QName or extra lexical content in the tag is not a type-value edit.
+        let opening = if node.attrs.is_empty() {
+            "<v8:Type>".to_owned()
+        } else {
+            format!(
+                "<v8:Type xmlns:{prefix}=\"{}\">",
+                std::str::from_utf8(CURRENT).ok()?
+            )
+        };
+        if self.bytes[node.start..node.open_end] != *opening.as_bytes()
+            || self.bytes[node.close_start..node.end] != *b"</v8:Type>"
+        {
+            return None;
+        }
+        Some((prefix, name))
+    }
+
+    fn type_id(&self, node: &Node) -> Option<&'a str> {
+        if !node.is(CORE, b"TypeId")
+            || !node.attrs.is_empty()
+            || !node.children.is_empty()
+            || self.bytes[node.start..node.open_end] != *b"<v8:TypeId>"
+            || self.bytes[node.close_start..node.end] != *b"</v8:TypeId>"
+        {
+            return None;
+        }
+        let value = std::str::from_utf8(&self.bytes[node.open_end..node.close_start]).ok()?;
+        (uuid::Uuid::parse_str(value).ok()?.hyphenated().to_string() == value).then_some(value)
+    }
+
+    fn reduction_modes<'b>(&'b self, properties: &'b Node) -> impl Iterator<Item = &'b Node> + 'b {
+        properties
+            .children
+            .iter()
+            .map(|id| &self.nodes[*id])
+            .filter(|n| n.is(MD, b"TypeReductionMode"))
+    }
+
+    /// Remove only the default line actually added by the native writer.
+    /// Any additional whitespace or unrelated sibling remains in the compare.
+    fn reduction_default_span(&self, node: &Node) -> Option<Range<usize>> {
+        if &self.bytes[node.span()] != b"<TypeReductionMode>TransformValues</TypeReductionMode>" {
+            return None;
+        }
+        let mut start = node.start;
+        while start > 0 && self.bytes[start - 1] == b'\t' {
+            start -= 1;
+        }
+        if start > 0 && self.bytes[start - 1] == b'\n' {
+            start -= 1;
+            if start > 0 && self.bytes[start - 1] == b'\r' {
+                start -= 1;
+            }
+        } else {
+            start = node.start;
+        }
+        Some(start..node.end)
+    }
+}
+
+fn apply_replacements(bytes: &[u8], mut edits: Vec<(Range<usize>, &[u8])>) -> Option<Vec<u8>> {
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut result = Vec::with_capacity(bytes.len());
+    let mut copied = 0;
+    for (range, replacement) in edits {
+        result.extend_from_slice(bytes.get(copied..range.start)?);
+        result.extend_from_slice(replacement);
+        copied = range.end;
+    }
+    result.extend_from_slice(bytes.get(copied..)?);
+    Some(result)
+}
+
+pub(crate) fn native_normalization(
+    source: &[u8],
+    exported: &[u8],
+    base: Option<&ResolvedIndexes>,
+    has_own_type: impl Fn(&str) -> bool,
+) -> bool {
+    compare(source, exported, base, has_own_type).unwrap_or(false)
+}
+
+fn compare(
+    source: &[u8],
+    exported: &[u8],
+    base: Option<&ResolvedIndexes>,
+    has_own_type: impl Fn(&str) -> bool,
+) -> Option<bool> {
+    let input = Document::parse(source)?;
+    let output = Document::parse(exported)?;
+    let source_types = input.types().collect::<Vec<_>>();
+    let output_types = output.types().collect::<Vec<_>>();
+    if source_types.len() != output_types.len() {
+        return Some(false);
+    }
+    let mut source_edits = Vec::new();
+    for (left, right) in source_types.into_iter().zip(output_types) {
+        if source[left.span()] == exported[right.span()] {
+            continue;
+        }
+        if left.children.len() > 1 && left.children.len() == right.children.len() {
+            for (left_id, right_id) in left.children.iter().zip(&right.children) {
+                let left_scalar = &input.nodes[*left_id];
+                let right_scalar = &output.nodes[*right_id];
+                let Some((_, name)) = input.current_qname(left_scalar) else {
+                    continue;
+                };
+                let exact_base_binding = !has_own_type(name)
+                    && output.type_id(right_scalar).is_some_and(|id| {
+                        base.and_then(|index| index.type_index.get(id))
+                            .is_some_and(|value| value == &format!("cfg:{name}"))
+                    });
+                if exact_base_binding {
+                    source_edits.push((left_scalar.span(), &exported[right_scalar.span()]));
+                }
+            }
+            continue;
+        }
+        let (Some(left_scalar), Some(right_scalar)) = (input.scalar(left), output.scalar(right))
+        else {
+            continue;
+        };
+        // A formatting change of the wrapper is only admitted together with a
+        // proven change of the scalar's value representation.
+        if source[left.start..left.open_end] != exported[right.start..right.open_end]
+            || source[left.close_start..left.end] != exported[right.close_start..right.end]
+        {
+            continue;
+        }
+        let Some((prefix, name)) = input.current_qname(left_scalar) else {
+            continue;
+        };
+        let same_alias = prefix != "cfg"
+            && right_scalar.attrs.is_empty()
+            && output.current_qname(right_scalar) == Some(("cfg", name));
+        // The ordinary compiler resolves extension-owned types first. A base
+        // entry with a colliding name cannot prove the value of such a type.
+        let external_type = !has_own_type(name)
+            && output.type_id(right_scalar).is_some_and(|id| {
+                base.and_then(|b| b.type_index.get(id))
+                    .is_some_and(|value| value == &format!("cfg:{name}"))
+            });
+        if same_alias || external_type {
+            source_edits.push((left.span(), &exported[right.span()]));
+        }
+    }
+
+    let source_dimensions = input.dimensions().collect::<Vec<_>>();
+    let output_dimensions = output.dimensions().collect::<Vec<_>>();
+    if source_dimensions.len() != output_dimensions.len() {
+        return Some(false);
+    }
+    let mut output_edits = Vec::new();
+    for (left, right) in source_dimensions.into_iter().zip(output_dimensions) {
+        if input.reduction_modes(left).next().is_some() {
+            continue;
+        }
+        let mut modes = output.reduction_modes(right);
+        let Some(added) = modes.next() else {
+            continue;
+        };
+        // Native places the omitted default at the end of Properties.
+        if modes.next().is_none()
+            && right
+                .children
+                .last()
+                .is_some_and(|id| output.nodes[*id].start == added.start)
+        {
+            if let Some(span) = output.reduction_default_span(added) {
+                output_edits.push((span, &b""[..]));
+            }
+        }
+    }
+    let source_attributes = input.reference_standard_attributes().collect::<Vec<_>>();
+    let output_attributes = output.reference_standard_attributes().collect::<Vec<_>>();
+    if source_attributes.len() != output_attributes.len() {
+        return Some(false);
+    }
+    for (left, right) in source_attributes.into_iter().zip(output_attributes) {
+        if left.attrs != right.attrs {
+            return Some(false);
+        }
+        let modes = |doc: &Document<'_>, node: &Node| {
+            node.children
+                .iter()
+                .filter(|id| doc.nodes[**id].is(XR, b"TypeReductionMode"))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        if !modes(&input, left).is_empty() {
+            continue;
+        }
+        let ids = modes(&output, right);
+        if let [id] = ids.as_slice() {
+            let added = &output.nodes[*id];
+            let expected: &[u8] = if left.attrs[0].1 == b"Owner" {
+                b"<xr:TypeReductionMode>Deny</xr:TypeReductionMode>"
+            } else {
+                b"<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>"
+            };
+            if &exported[added.span()] == expected {
+                let mut start = added.start;
+                while start > 0 && exported[start - 1] == b'\t' {
+                    start -= 1;
+                }
+                if start > 0 && exported[start - 1] == b'\n' {
+                    start -= 1;
+                    if start > 0 && exported[start - 1] == b'\r' {
+                        start -= 1;
+                    }
+                } else {
+                    continue;
+                }
+                output_edits.push((start..added.end, &b""[..]));
+            }
+        }
+    }
+    if source_edits.is_empty() && output_edits.is_empty() {
+        return Some(false);
+    }
+    Some(apply_replacements(source, source_edits)? == apply_replacements(exported, output_edits)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn native_normalization(
+        source: &[u8],
+        exported: &[u8],
+        base: Option<&ResolvedIndexes>,
+    ) -> bool {
+        super::native_normalization(source, exported, base, |_| false)
+    }
+
+    fn doc(body: &str) -> Vec<u8> {
+        format!("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<MetaDataObject xmlns=\"{}\" xmlns:v8=\"{}\" xmlns:cfg=\"{}\" version=\"2.20\">{body}</MetaDataObject>", std::str::from_utf8(MD).unwrap(), std::str::from_utf8(CORE).unwrap(), std::str::from_utf8(CURRENT).unwrap()).into_bytes()
+    }
+
+    const ALIAS: &str = "<Type><v8:Type xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d5p1:CatalogRef.Sample</v8:Type></Type>";
+    const CANONICAL: &str = "<Type>\r\n\t\t<v8:Type>cfg:CatalogRef.Sample</v8:Type>\r\n\t</Type>";
+
+    fn descriptor(typ: &str, other: &str) -> Vec<u8> {
+        doc(&format!(
+            "<Document><Properties><Name>Sample</Name>{typ}{other}</Properties></Document>"
+        ))
+    }
+
+    #[test]
+    fn only_the_resolved_qname_alias_is_equivalent() {
+        let native = descriptor(CANONICAL, "<Comment/>");
+        assert!(native_normalization(
+            &descriptor(ALIAS, "<Comment/>"),
+            &native,
+            None
+        ));
+        for invalid in [
+            ALIAS.replace("current-config", "other-config"),
+            ALIAS.replace("CatalogRef.Sample", "CatalogRef.Other"),
+            ALIAS.replace("<v8:Type ", "<v8:Type extra=\"value\" "),
+            ALIAS.replace("</v8:Type>", "<!--content--></v8:Type>"),
+            CANONICAL.replace("\r\n", ""),
+        ] {
+            assert!(
+                !native_normalization(&descriptor(&invalid, "<Comment/>"), &native, None),
+                "{invalid}"
+            );
+        }
+        assert!(!native_normalization(
+            &descriptor(ALIAS, "<Comment>Changed</Comment>"),
+            &native,
+            None
+        ));
+        assert!(!native_normalization(
+            &descriptor(ALIAS, "<FillValue>Other</FillValue>"),
+            &descriptor(CANONICAL, "<FillValue/>"),
+            None
+        ));
+    }
+
+    #[test]
+    fn external_type_id_in_union_requires_exact_binding() {
+        const ID: &str = "2981d426-0b45-5f62-88a6-e4bf7df69119";
+        let source = descriptor(
+            "<Type><v8:Type>xs:string</v8:Type><v8:Type>cfg:CatalogRef.Sample</v8:Type></Type>",
+            "<Comment/>",
+        );
+        let output = descriptor(
+            &format!("<Type><v8:Type>xs:string</v8:Type><v8:TypeId>{ID}</v8:TypeId></Type>"),
+            "<Comment/>",
+        );
+        let base = ResolvedIndexes {
+            type_index: [(ID.to_owned(), "cfg:CatalogRef.Sample".to_owned())].into(),
+            ..ResolvedIndexes::default()
+        };
+        assert!(native_normalization(&source, &output, Some(&base)));
+        assert!(!native_normalization(&source, &output, None));
+    }
+
+    #[test]
+    fn external_type_id_requires_the_exact_main_configuration_binding() {
+        const ID: &str = "2981d426-0b45-5f62-88a6-e4bf7df69119";
+        let source = descriptor(
+            "<Type><v8:Type>cfg:CatalogRef.Sample</v8:Type></Type>",
+            "<Comment/>",
+        );
+        let output = descriptor(
+            &format!("<Type>\r\n\t\t<v8:TypeId>{ID}</v8:TypeId>\r\n\t</Type>"),
+            "<Comment/>",
+        );
+        let mut base = ResolvedIndexes {
+            type_index: [(ID.to_owned(), "cfg:CatalogRef.Sample".to_owned())].into(),
+            ..ResolvedIndexes::default()
+        };
+        assert!(native_normalization(&source, &output, Some(&base)));
+        assert!(!super::native_normalization(
+            &source,
+            &output,
+            Some(&base),
+            |name| name == "CatalogRef.Sample"
+        ));
+        assert!(!native_normalization(&source, &output, None));
+        base.type_index
+            .insert(ID.to_owned(), "cfg:EnumRef.Sample".to_owned());
+        assert!(!native_normalization(&source, &output, Some(&base)));
+    }
+
+    #[test]
+    fn only_a_missing_dimension_default_may_be_inserted() {
+        let register = |mode: &str, other: &str| {
+            doc(&format!(
+                "<InformationRegister><ChildObjects><Dimension><Properties><Name>D</Name>\r\n\t\t\t<Comment/>{mode}{other}\r\n\t\t</Properties></Dimension></ChildObjects></InformationRegister>"
+            ))
+        };
+        let default = "\r\n\t\t\t<TypeReductionMode>TransformValues</TypeReductionMode>";
+        let native = register(default, "");
+        assert!(native_normalization(&register("", ""), &native, None));
+        assert!(!native_normalization(
+            &register("<TypeReductionMode/>", ""),
+            &native,
+            None
+        ));
+        assert!(!native_normalization(
+            &register(
+                "<TypeReductionMode>DontTransformValues</TypeReductionMode>",
+                ""
+            ),
+            &native,
+            None
+        ));
+        assert!(!native_normalization(
+            &register("", "<Extra/>"),
+            &native,
+            None
+        ));
+        assert!(!native_normalization(
+            &register("", ""),
+            &register(default, "<Extra/>"),
+            None
+        ));
+        assert!(!native_normalization(
+            &register("", ""),
+            &register(default, default),
+            None
+        ));
+        let resource = |mode: &str| {
+            doc(&format!(
+                "<InformationRegister><ChildObjects><Resource><Properties><Name>R</Name>{mode}</Properties></Resource></ChildObjects></InformationRegister>"
+            ))
+        };
+        assert!(!native_normalization(
+            &resource(""),
+            &resource(default),
+            None
+        ));
+    }
+
+    #[test]
+    fn saved_native_witnesses_preserve_every_unrelated_byte() {
+        use crate::legacy_version::InfobaseConfigSourceVersion::{V2_20, V2_21};
+        let coverage = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/1c-fixtures/coverage");
+        for (build, version) in [
+            ("8.3.27.2214", V2_20),
+            ("8.5.1.1150", V2_21),
+            ("8.5.1.1529", V2_21),
+        ] {
+            let set = coverage.join(build).join("extensions/combined-real-world");
+            let base =
+                crate::extension::base_context::read(&set.join("input/base"), version).unwrap();
+            let read_pair = |name: &str| {
+                (
+                    std::fs::read(set.join("input/additions").join(name)).unwrap(),
+                    std::fs::read(set.join("native/CovCombined").join(name)).unwrap(),
+                )
+            };
+
+            let (raw, native) = read_pair("Documents/Cov_AliasDocument.xml");
+            let locate = |bytes: &[u8], prefix: &str| {
+                let document = Document::parse(bytes).unwrap();
+                let wrapper = document
+                    .types()
+                    .find(|node| {
+                        document
+                            .scalar(node)
+                            .and_then(|scalar| document.current_qname(scalar))
+                            == Some((prefix, "CatalogRef.CovAdoptedType"))
+                    })
+                    .unwrap();
+                wrapper.span()
+            };
+            // Start from the native canonical document, then copy only the
+            // witnessed alias wrapper into it. The raw generated input also
+            // differed in FillValue: this unrelated change must still fail.
+            let edited = apply_replacements(
+                &native,
+                vec![(locate(&native, "cfg"), &raw[locate(&raw, "d5p1")])],
+            )
+            .unwrap();
+            assert!(
+                native_normalization(&edited, &native, Some(&base)),
+                "{build}: QName alias"
+            );
+            assert!(
+                !native_normalization(&raw, &native, Some(&base)),
+                "{build}: unrelated FillValue"
+            );
+
+            let (raw, native) = read_pair("InformationRegisters/Cov_ReductionMissing.xml");
+            assert!(
+                native_normalization(&raw, &native, Some(&base)),
+                "{build}: missing default"
+            );
+
+            let (raw, native) = read_pair("Catalogs/Cov_ExternalRefs.xml");
+            assert!(
+                native_normalization(&raw, &native, Some(&base)),
+                "{build}: external types"
+            );
+            assert!(
+                !native_normalization(&raw, &native, None),
+                "{build}: no reference context"
+            );
+        }
+    }
+}

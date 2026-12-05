@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ibcmd_1c_text::{encode_base64, format_1c_string as quoted};
+use ibcmd_1c_vocab::{palette, style_item, web_color, windows_color};
 
 /// The namespace every form *item* id lives in.
 ///
@@ -89,81 +90,24 @@ pub fn format_native_color(
         return Some(format!("{{3,0,{{{}}}}}", (blue << 16) | (green << 8) | red));
     }
     if let Some(name) = value.strip_prefix("web:") {
-        let code = WEB_COLOR_CODES
-            .iter()
-            .find_map(|(candidate, code)| (*candidate == name).then_some(*code))?;
+        let code = web_color::by_name(name)?;
         return Some(format!("{{3,2,{{{code}}}}}"));
     }
     // `pal:<name>`, a platform 8.5 palette colour: space 4 with kind 5, the
-    // index the 2.21 exporter names (`layout_8_5_1::palette_color_name_8_5_1`).
+    // index the 2.21 spelling names (`ibcmd_1c_vocab::spellings::palette`).
     if let Some(name) = value.strip_prefix("pal:") {
-        let index = PALETTE_COLORS_8_5_1
-            .iter()
-            .find_map(|(candidate, index)| (*candidate == name).then_some(*index))?;
-        return Some(format!("{{4,4,{{{index}}},5}}"));
+        return palette::encode_native_record(name);
     }
     if let Some(name) = value.strip_prefix("win:") {
-        let code = WINDOWS_COLOR_CODES
-            .iter()
-            .find_map(|(candidate, code)| (*candidate == name).then_some(*code))?;
+        let code = windows_color::by_name(name)?;
         return Some(format!("{{3,1,{{{code}}}}}"));
     }
     let name = value.strip_prefix("style:")?;
-    if let Some(code) = PLATFORM_STYLE_COLOR_CODES
-        .iter()
-        .find_map(|(candidate, code)| (*candidate == name).then_some(*code))
-    {
+    if let Some(code) = style_item::color_by_name(name).map(|item| item.code) {
         return Some(format!("{{3,3,{{{code}}}}}"));
     }
     style_item_uuid(name).map(|uuid| format!("{{3,3,{{0,{uuid}}}}}"))
 }
-
-/// The platform 8.5 palette, by the index a colour tuple stores.
-pub const PALETTE_COLORS_8_5_1: &[(&str, u8)] = &[
-    ("FirstBrand", 0),
-    ("SecondBrand", 1),
-    ("Red", 2),
-    ("Orange", 3),
-    ("Yellow", 4),
-    ("Green", 5),
-    ("LightBlue", 6),
-    ("Blue", 7),
-    ("Gray", 15),
-];
-
-/// The codes the platform's own style colours carry, as the corpus spells
-/// them.
-pub const PLATFORM_STYLE_COLOR_CODES: &[(&str, &str)] = &[
-    ("AccentColor", "-46"),
-    ("ActivityColor", "-44"),
-    ("AuxiliaryNavigationColor", "-43"),
-    ("BorderColor", "-22"),
-    ("ButtonBackColor", "-7"),
-    ("ButtonBorderColor", "-34"),
-    ("ButtonTextColor", "-21"),
-    ("ControlBorder", "-18"),
-    ("FieldAlternativeBackColor", "-13"),
-    ("FieldBackColor", "-10"),
-    ("FieldSelectedTextColor", "-15"),
-    ("FieldSelectionBackColor", "-14"),
-    ("FieldTextColor", "-11"),
-    ("FormBackColor", "-1"),
-    ("FormTextColor", "-3"),
-    ("ImportantColor", "-47"),
-    ("NavigationColor", "-42"),
-    ("NegativeTextColor", "-17"),
-    ("ReportGroup1BackColor", "-26"),
-    ("ReportGroup2BackColor", "-27"),
-    ("ReportHeaderBackColor", "-25"),
-    ("ReportLineColor", "-28"),
-    ("SpecialTextColor", "-16"),
-    ("TableFooterBackColor", "-37"),
-    ("TableFooterTextColor", "-38"),
-    ("TableHeaderBackColor", "-35"),
-    ("TableHeaderTextColor", "-36"),
-    ("ToolTipBackColor", "-23"),
-    ("ToolTipTextColor", "-24"),
-];
 
 /// A `<Shortcut>` as a body stores it: `{0,<virtual-key code>,<modifiers>}`,
 /// Shift 4, Ctrl 8 and Alt 16 summed. The inverse of the reader's table,
@@ -231,203 +175,6 @@ pub fn format_native_shortcut(text: &str) -> Option<String> {
     }
     Some(format!("{{0,{code},{mask}}}"))
 }
-
-/// The web colours, with the index a body stores: the ones measured on form
-/// items, and the rest of the table the exporter reads the index back with.
-pub const WEB_COLOR_CODES: &[(&str, &str)] = &[
-    ("AliceBlue", "1"),
-    ("Beige", "6"),
-    ("Black", "8"),
-    ("Blue", "10"),
-    ("Brown", "12"),
-    ("CadetBlue", "14"),
-    ("CornFlowerBlue", "18"),
-    ("Cream", "20"),
-    ("Crimson", "21"),
-    ("DarkBlue", "23"),
-    ("DarkGray", "26"),
-    ("DarkGreen", "27"),
-    ("DarkOliveGreen", "30"),
-    ("DarkOrange", "31"),
-    ("DarkRed", "33"),
-    ("DarkSlateGray", "37"),
-    ("DeepSkyBlue", "41"),
-    ("DimGray", "42"),
-    ("DodgerBlue", "43"),
-    ("FireBrick", "44"),
-    ("FloralWhite", "45"),
-    ("ForestGreen", "46"),
-    ("Gainsboro", "48"),
-    ("GhostWhite", "49"),
-    ("Gold", "50"),
-    ("Goldenrod", "51"),
-    ("Gray", "52"),
-    ("Green", "53"),
-    ("HoneyDew", "55"),
-    ("IndianRed", "57"),
-    ("Lavender", "61"),
-    ("LavenderBlush", "62"),
-    ("LemonChiffon", "64"),
-    ("LightBlue", "65"),
-    ("LightCoral", "66"),
-    ("LightCyan", "67"),
-    ("LightGoldenRod", "68"),
-    ("LightGoldenRodYellow", "69"),
-    ("LightGray", "71"),
-    ("LightGreen", "70"),
-    ("LightPink", "72"),
-    ("LightSalmon", "73"),
-    ("LightSkyBlue", "75"),
-    ("LightSlateGray", "77"),
-    ("LightSteelBlue", "78"),
-    ("LightYellow", "79"),
-    ("Lime", "80"),
-    ("LimeGreen", "81"),
-    ("Linen", "82"),
-    ("Maroon", "84"),
-    ("MediumBlue", "86"),
-    ("MediumGray", "87"),
-    ("MediumGreen", "88"),
-    ("MediumSeaGreen", "91"),
-    ("MintCream", "97"),
-    ("MistyRose", "98"),
-    ("Moccasin", "99"),
-    ("NavajoWhite", "100"),
-    ("Orange", "105"),
-    ("OrangeRed", "106"),
-    ("PaleGreen", "109"),
-    ("PaleTurquoise", "110"),
-    ("PapayaWhip", "112"),
-    ("Pink", "115"),
-    ("PowderBlue", "117"),
-    ("Red", "119"),
-    ("RosyBrown", "120"),
-    ("RoyalBlue", "121"),
-    ("SaddleBrown", "122"),
-    // 1C:Документооборот `Documents/Отсутствие/Forms/ФормаДокумента`
-    // `ЗаместителиТекст` holds `{3,2,{125}}` and the platform writes
-    // `web:Seagreen` (the exporter's `form_control_web_color_name`).
-    ("Seagreen", "125"),
-    ("Salmon", "123"),
-    ("SandyBrown", "124"),
-    ("Sienna", "127"),
-    ("Silver", "128"),
-    ("SkyBlue", "129"),
-    ("SlateBlue", "130"),
-    ("SlateGray", "131"),
-    ("Snow", "132"),
-    ("SteelBlue", "134"),
-    ("Tomato", "138"),
-    ("Violet", "140"),
-    ("VioletRed", "141"),
-    ("White", "143"),
-    ("WhiteSmoke", "144"),
-    ("Yellow", "145"),
-    ("AntiqueWhite", "2"),
-    ("Aqua", "3"),
-    ("Aquamarine", "4"),
-    ("Azure", "5"),
-    ("Bisque", "7"),
-    ("BlanchedAlmond", "9"),
-    ("BlueViolet", "11"),
-    ("Brown", "12"),
-    ("BurlyWood", "13"),
-    ("Chartreuse", "15"),
-    ("Chocolate", "16"),
-    ("Coral", "17"),
-    ("CornFlowerBlue", "18"),
-    ("CornSilk", "19"),
-    ("Cyan", "22"),
-    ("DarkCyan", "24"),
-    ("DarkGoldenRod", "25"),
-    ("DarkKhaki", "28"),
-    ("DarkMagenta", "29"),
-    ("DarkOrchid", "32"),
-    ("DarkSalmon", "34"),
-    ("DarkSeaGreen", "35"),
-    ("DarkSlateBlue", "36"),
-    ("DarkTurquoise", "38"),
-    ("DarkViolet", "39"),
-    ("DeepPink", "40"),
-    ("Fuchsia", "47"),
-    ("GreenYellow", "54"),
-    ("HotPink", "56"),
-    ("Indigo", "58"),
-    ("Ivory", "59"),
-    ("Khaki", "60"),
-    ("LawnGreen", "63"),
-    ("LightSeaGreen", "74"),
-    ("LightSlateBlue", "76"),
-    ("Magenta", "83"),
-    ("MediumAquaMarine", "85"),
-    ("MediumOrchid", "89"),
-    ("MediumPurple", "90"),
-    ("MediumSlateBlue", "92"),
-    ("MediumSpringGreen", "93"),
-    ("MediumTurquoise", "94"),
-    ("MediumVioletRed", "95"),
-    ("MidnightBlue", "96"),
-    ("Navy", "101"),
-    ("OldLace", "102"),
-    ("Olive", "103"),
-    ("Olivedrab", "104"),
-    ("Orchid", "107"),
-    ("PaleGoldenrod", "108"),
-    ("PaleVioletRed", "111"),
-    ("PeachPuff", "113"),
-    ("Peru", "114"),
-    ("Plum", "116"),
-    ("Purple", "118"),
-    ("SandyBrown", "124"),
-    ("SeaShell", "126"),
-    ("SpringGreen", "133"),
-    ("Tan", "135"),
-    ("Teal", "136"),
-    ("Thistle", "137"),
-    ("Turquoise", "139"),
-    ("Wheat", "142"),
-    ("YellowGreen", "146"),
-];
-
-/// The Windows system colours the corpus names, with the index a body stores
-/// under `{3,1,{n}}` -- the ones the form exporter reads back.
-pub const WINDOWS_COLOR_CODES: &[(&str, &str)] = &[
-    ("ActiveTitleBar", "2"),
-    ("ButtonDarkShadow", "21"),
-    ("ButtonText", "18"),
-    ("DisabledText", "17"),
-    ("InactiveBorder", "11"),
-    ("MenuBar", "4"),
-    ("ScrollBar", "0"),
-    ("ToolTip", "24"),
-    // 1C:Документооборот `CommonForms/РедактированиеТабличногоДокумента`
-    // `ИмяОбласти` holds `{3,1,{5}}` and the platform writes
-    // `win:WindowBackground` (the exporter's `form_control_window_color_name`).
-    ("WindowBackground", "5"),
-    ("MiddleGradientInactiveCaption", "-2"),
-    ("MiddleGradientActiveCaption", "-1"),
-    ("Desktop", "1"),
-    ("InactiveTitleBar", "3"),
-    ("WindowFrame", "6"),
-    ("MenuItemText", "7"),
-    ("WindowText", "8"),
-    ("ActiveTitleBarText", "9"),
-    ("ActiveBorder", "10"),
-    ("InactiveBorder", "11"),
-    ("ApplicationWorkspace", "12"),
-    ("Highlight", "13"),
-    ("HighlightText", "14"),
-    ("ButtonFace", "15"),
-    ("ButtonShadow", "16"),
-    ("InactiveTitleBarText", "19"),
-    ("ButtonHighlight", "20"),
-    ("ButtonLightShadow", "22"),
-    ("ToolTipText", "23"),
-    ("ToolTip", "24"),
-    ("HotLight", "26"),
-    ("GradientActiveCaption", "27"),
-    ("GradientInactiveCaption", "28"),
-];
 
 /// One `<Event>` of an item, as the source names it.
 #[derive(Clone, Copy, Debug)]
@@ -1679,11 +1426,8 @@ pub fn format_native_font(
         }
         ("2", Some(reference)) => {
             let name = reference.strip_prefix("style:")?;
-            match PLATFORM_STYLE_FONT_CODES
-                .iter()
-                .find(|(candidate, _)| *candidate == name)
-            {
-                Some((_, code)) => Some(format!("{{{code}}}")),
+            match style_item::font_by_name(name) {
+                Some(item) => Some(format!("{{{}}}", item.code)),
                 None => Some(format!("{{0,{}}}", style_item_uuid(name)?)),
             }
         }
@@ -1811,29 +1555,6 @@ fn native_font_flag(value: &str) -> Option<bool> {
         _ => None,
     }
 }
-
-/// The five platform fonts a `style:` reference can name, which no
-/// `StyleItems\<name>.xml` declares. Their codes are a table of their own --
-/// none of them collides with [`PLATFORM_STYLE_COLOR_CODES`].
-pub const PLATFORM_STYLE_FONT_CODES: &[(&str, &str)] = &[
-    ("ExtraLargeTextFont", "-33"),
-    ("LargeTextFont", "-32"),
-    ("NormalTextFont", "-31"),
-    ("SmallTextFont", "-30"),
-    ("TextFont", "-20"),
-    // Platform 8.5 style fonts: 8.5.1.1150 BSP pairs each code with its name
-    // on every item and style item that carries exactly one.
-    ("TitleLevel2", "-59"),
-    ("TitleLevel1", "-48"),
-    ("TitleLevel3", "-50"),
-    ("TitleLevel4", "-51"),
-    ("TitleLevel5", "-52"),
-    ("TextLevel1", "-53"),
-    ("TextLevel2", "-54"),
-    ("TextLevel3", "-55"),
-    ("SubtitleLevel1", "-56"),
-    ("SubtitleLevel2", "-57"),
-];
 
 /// The `{12,…}` record of an item's `<ExtendedTooltip>`, as the platform
 /// stores it when the tooltip carries nothing but its own name.
@@ -4285,6 +4006,8 @@ const ITEM_STANDARD_COMMAND_UUIDS: &[(&str, bool, &str, &str)] = &[
         "d96b0c03-b209-4d01-a3fc-17a14f873b64",
     ),
     ("Table", false, "DeselectAll", TABLE_DESELECT_ALL_UUID),
+    // Native 8.5 Coverage stores the same exclusion on a DynamicList table.
+    ("Table", true, "DeselectAll", TABLE_DESELECT_ALL_UUID),
     (
         "Table",
         false,
@@ -6868,21 +6591,10 @@ pub fn format_decoration_item(decoration: &NativeDecorationItem<'_>) -> Option<S
 /// and stores `{3,1,{-18},1,1,0}` -- a six-member tuple of a different shape
 /// entirely -- are refused by the caller rather than written with width 1.
 pub fn format_native_control_border(style: Option<&str>, width: &str) -> Option<String> {
-    let code = root_code(
-        style,
-        &[
-            ("WithoutBorder", "0"),
-            ("Single", "1"),
-            ("Embossed", "2"),
-            ("Indented", "3"),
-            ("Underline", "4"),
-            ("Overline", "7"),
-            ("DoubleUnderline", "5"),
-            ("Rounded", "6"),
-            ("Double", "200"),
-        ],
-        "0",
-    )?;
+    let code = match style {
+        None => "0".to_string(),
+        Some(style) => ibcmd_1c_vocab::border::control_border_code(style)?.to_string(),
+    };
     Some(format!(
         "{{3,0,{{0}},{code},{width},0,{DEFAULT_APPEARANCE_UUID}}}"
     ))
@@ -7696,6 +7408,9 @@ pub fn format_form_value_list_element_type(type_pattern: &str) -> String {
     format!("{{0,1,\"ElementType\",{{\"#\",{FORM_TYPE_DESCRIPTION_TYPE_UUID},{type_pattern}}}}}")
 }
 
+/// The stored call type of a primary `ChangeAndValidate` command action.
+pub const CHANGE_AND_VALIDATE_ACTION_CODE: &str = "3";
+
 /// A form command, as the body stores it.
 ///
 /// Nineteen members, told apart from an attribute by the namespace in its id
@@ -7725,6 +7440,8 @@ pub struct NativeFormCommand<'a> {
     pub picture: &'a str,
     /// `<Action>`: the procedure the command runs.
     pub action: &'a str,
+    pub extra_actions: &'a [String],
+    pub primary_action_change_and_validate: bool,
     /// `<Representation>`: `Text`, `Picture`, `TextPicture` or `Auto`.
     pub representation: Option<&'a str>,
     pub modifies_saved_data: bool,
@@ -7747,6 +7464,8 @@ impl Default for NativeFormCommand<'_> {
             picture_index: "{0,0,0}",
             picture: "{4,0,{0},\"\",-1,-1,1,0,\"\"}",
             action: "",
+            extra_actions: &[],
+            primary_action_change_and_validate: false,
             representation: None,
             modifies_saved_data: false,
             functional_options: "{0,0}",
@@ -7778,9 +7497,23 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         &[("Use", "0"), ("DontUse", "1"), ("Auto", "2")],
         "2",
     )?;
+    let extra_actions: String = command
+        .extra_actions
+        .iter()
+        .map(|handler| format!(",{},1", quoted(handler)))
+        .collect();
+    let bindings = command.extra_actions.len() + 1;
+    let primary_action_call_type = if command.primary_action_change_and_validate {
+        if command.action.is_empty() || !command.extra_actions.is_empty() {
+            return None;
+        }
+        CHANGE_AND_VALIDATE_ACTION_CODE
+    } else {
+        "0"
+    };
     Some(format!(
         "{{9,{{{id},{ns}}},{name},{title},{tooltip},{use_always},{picture_index},{picture},\
-         {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},1,0,0,\
+         {action},{representation},{modifies},0,{options},{row_use_early},{fourteenth},{bindings},{primary_action_call_type}{extra_actions},0,\
          {row_use_late}}}",
         id = command.id,
         ns = FORM_COMMAND_NAMESPACE_UUID,
@@ -7795,6 +7528,40 @@ pub fn format_form_command(command: &NativeFormCommand<'_>) -> Option<String> {
         options = command.functional_options,
         fourteenth = command.fourteenth,
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn writes_the_primary_and_later_form_command_actions() {
+    let record = format_form_command(&NativeFormCommand {
+        action: "RunHandler",
+        extra_actions: &["AfterHandler".to_owned()],
+        ..NativeFormCommand::default()
+    })
+    .expect("primary and later action bindings");
+    assert!(record.contains(r#""RunHandler",3,0,0,"#));
+    assert!(record.ends_with(r#",2,0,"AfterHandler",1,0,2}"#));
+}
+
+#[cfg(test)]
+#[test]
+fn writes_change_and_validate_in_the_primary_call_type_slot() {
+    let command = NativeFormCommand {
+        action: "RunHandler",
+        representation: Some("Text"),
+        primary_action_change_and_validate: true,
+        ..NativeFormCommand::default()
+    };
+    let record = format_form_command(&command).unwrap();
+    assert!(record.contains(r#""RunHandler",0,0,0,"#));
+    assert!(record.ends_with(",{0,0},1,0,1,3,0,2}"));
+    assert!(
+        format_form_command(&NativeFormCommand {
+            action: "",
+            ..command
+        })
+        .is_none()
+    );
 }
 
 /// The `{0,…}` record of a form parameter.
@@ -10368,6 +10135,10 @@ mod tests {
         assert_eq!(
             table_item_standard_command_uuid("Table", false, Some("Rows"), "DeselectAll"),
             Some("03022d03-1986-4dc4-93c2-03d995332357")
+        );
+        assert_eq!(
+            table_item_standard_command_uuid("Table", true, Some("Rows"), "DeselectAll"),
+            Some(TABLE_DESELECT_ALL_UUID)
         );
         assert_eq!(
             table_item_standard_command_uuid("Table", false, Some("Rows"), "AddAutoSelectedField"),

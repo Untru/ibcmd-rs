@@ -199,6 +199,15 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
             }
             // served, and it needs no path: it starts, and stops at the
             // connection (a user without a password never reaches the server)
+            NodeKind::Create => {
+                args.push("--db-user=sa");
+                let output =
+                    assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
+                assert_eq!(
+                    text(&output.stdout),
+                    "[INFO] Создание информационной базы...\n"
+                );
+            }
             NodeKind::Apply => {
                 args.push("--db-user=sa");
                 let output =

@@ -16,6 +16,50 @@ use ibcmd_core::value::CanonicalText;
 use super::*;
 
 #[test]
+fn review_profile_omission_preserves_table_command_ownership() {
+    let bindings = BTreeMap::new();
+    for (command, uuid) in [
+        ("DeselectAll", ibcmd_form_native::TABLE_DESELECT_ALL_UUID),
+        (
+            FormTableSchema::CLEAR_MARKS_COMMAND,
+            "daf40cdf-c477-48c5-9627-57d5450e1f3d",
+        ),
+    ] {
+        let mut item = opaque_radio_for_settings_test();
+        item.tag = "Table";
+        item.id = "17".to_owned();
+        item.name = "Rows".to_owned();
+        item.child_items.clear();
+        item.command_set_excluded_commands = vec![command];
+        let mut items = vec![item];
+        retain_form_table_list_owned_commands(&mut items, &[], &bindings, None);
+        let mut ownership = BTreeMap::new();
+        collect_form_table_command_ownership(&items, &[], &bindings, &mut ownership);
+        assert!(!form_table_owns_button_standard_command(
+            command,
+            uuid,
+            &ownership["17"]
+        ));
+
+        let mut button = items[0].clone();
+        button.tag = "Button";
+        button.command_record = Some(format!("{{17,{uuid}}}"));
+        button.command_name = Some(format!("Form.Item.Rows.StandardCommand.{command}"));
+        let mut buttons = vec![button];
+        withhold_form_button_commands_the_table_lacks(&mut buttons, &ownership);
+        assert_eq!(buttons[0].command_name, Some(format!("17:{uuid}")));
+
+        let mut modern = items.clone();
+        retain_form_table_profile_commands(&mut buttons, "xml-2.20", &[], &bindings);
+        assert_eq!(buttons[0].command_set_excluded_commands, [command]);
+        retain_form_table_profile_commands(&mut modern, "xml-2.21", &[], &bindings);
+        assert_eq!(modern[0].command_set_excluded_commands, [command]);
+        retain_form_table_profile_commands(&mut items, "xml-2.20", &[], &bindings);
+        assert!(items[0].command_set_excluded_commands.is_empty());
+    }
+}
+
+#[test]
 fn implicit_table_row_filter_respects_present_values_and_bag_bounds() {
     let mut fields = vec!["0"; 55];
     let filter = |fields: &[&str], implicit| {
@@ -4483,6 +4527,8 @@ fn formatter_spells_the_call_type_the_model_carries() {
         picture_transparent_pixel: None,
         shortcut: None,
         action: "КомандаВыполнить".to_string(),
+        extra_actions: Vec::new(),
+        primary_action_change_and_validate: false,
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,
@@ -4529,6 +4575,23 @@ fn formatter_spells_the_call_type_the_model_carries() {
 }
 
 #[test]
+fn adopted_primary_command_action_uses_call_type_from_slot_sixteen() {
+    let prefix = r#"{9,{10,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,1,"#;
+    let adoption = crate::form_extension::FormAdoption {
+        call_types: Default::default(),
+        command_call_type: Some("Before"),
+        base_form: None,
+    };
+    for (suffix, expected) in [("3,0,1}", "ChangeAndValidate"), ("0,0,1}", "Before")] {
+        let command = parse_form_command(&format!("{prefix}{suffix}"), &BTreeMap::new()).unwrap();
+        let mut commands = [command];
+        adoption.mark(&mut [], None, &mut [], &mut commands);
+        assert_eq!(commands[0].call_type, Some(expected));
+        assert_eq!(commands[0].representation, None);
+    }
+}
+
+#[test]
 fn formatter_emits_form_command_children_in_native_order() {
     let commands = [FormCommand {
         use_rights: None,
@@ -4543,6 +4606,8 @@ fn formatter_emits_form_command_children_in_native_order() {
         picture_transparent_pixel: None,
         shortcut: None,
         action: "ЗаписатьИЗакрытьВыполнить".to_string(),
+        extra_actions: Vec::new(),
+        primary_action_change_and_validate: false,
         representation: Some("TextPicture"),
         functional_options: vec!["FunctionalOption.ИспользоватьФункцию".to_string()],
         modifies_saved_data: Some(true),
@@ -9358,6 +9423,37 @@ fn extracts_a_form_command_whose_only_action_is_a_later_binding() {
     assert!(command.picture_ref.is_none());
 }
 
+#[test]
+fn extracts_primary_and_later_form_command_actions() {
+    let command = parse_form_command(
+        r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,2,0,"AfterHandler",1,0,2}"#,
+        &BTreeMap::new(),
+    )
+    .expect("primary and later action bindings");
+    assert_eq!(command.action, "RunHandler");
+    assert_eq!(command.extra_actions, ["AfterHandler"]);
+}
+
+#[test]
+fn promotes_the_first_later_action_and_keeps_the_remaining_bindings() {
+    let command = parse_form_command(
+        r#"{9,{5,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"",3,0,0,{0,0},1,0,3,0,"FirstHandler",1,"SecondHandler",1,0,2}"#,
+        &BTreeMap::new(),
+    )
+    .expect("later action bindings");
+    assert_eq!(command.action, "FirstHandler");
+    assert_eq!(command.extra_actions, ["SecondHandler"]);
+}
+
+#[test]
+fn extracts_deselect_all_from_a_native_table_exclusion() {
+    let fields = ["{2,03022d03-1986-4dc4-93c2-03d995332357,51c99108-107c-43e1-8918-e48835bf2495}"];
+    assert_eq!(
+        parse_form_table_command_set_excluded_commands(&fields),
+        ["DeselectAll", "SelectAll"]
+    );
+}
+
 /// One event of one item can be bound more than once, and every binding is
 /// written, each behind the head binding of its own event.
 ///
@@ -12393,6 +12489,8 @@ fn extracts_table_service_child_items_from_layout_fields() {
         picture_transparent_pixel: None,
         shortcut: None,
         action: String::new(),
+        extra_actions: Vec::new(),
+        primary_action_change_and_validate: false,
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,
@@ -13473,8 +13571,9 @@ fn reads_every_form_control_colour_space_the_platform_writes() {
         ("{3,1,{17}}", Some("win:DisabledText")),
         ("{3,1,{18}}", Some("win:ButtonText")),
         ("{3,2,{42}}", Some("web:DimGray")),
-        // 31 is the index the shared style palette reads as `DarkGreen`, a name
-        // it already gives 27; the platform's form export writes `DarkOrange`.
+        // 31 is `DarkOrange` and 27 is `DarkGreen`: the shared table used to
+        // give 31 the same `DarkGreen` as 27, and the platform's form export
+        // corrected it.
         ("{3,2,{31}}", Some("web:DarkOrange")),
         ("{3,2,{100}}", Some("web:NavajoWhite")),
         ("{3,2,{119}}", Some("web:Red")),
@@ -21242,8 +21341,10 @@ fn strict_wrapper55_table_with_bag_records_for_test(pairs: usize, extra: &str) -
 fn settings_table_view_mode_and_named_item_detailed_representation_come_from_the_counted_bag() {
     for (ordinal, expected) in [("0", "All"), ("1", "QuickAccess")] {
         let item = strict_wrapper55_table_with_bag_records_for_test(
-            2,
-            &format!(r##"3,{{"#",c04ead79-749a-4981-915e-6fcb144f44e4,{ordinal}}},4,{{"B",0}},"##),
+            3,
+            &format!(
+                r##"3,{{"#",c04ead79-749a-4981-915e-6fcb144f44e4,{ordinal}}},4,{{"B",0}},13,{{"U"}},"##
+            ),
         );
         assert_eq!(item.table_settings_view_mode, Some(expected));
         assert_eq!(
@@ -21258,6 +21359,10 @@ fn settings_table_view_mode_and_named_item_detailed_representation_come_from_the
         // `ViewMode` before `SettingsNamedItemDetailedRepresentation`, and both
         // after the scalar properties they share the element with.
         assert!(at_view_mode < at_detailed, "{xml}");
+        assert!(
+            at_detailed < xml.find(r#"<RowFilter xsi:nil="true"/>"#).unwrap(),
+            "{xml}"
+        );
         assert!(
             xml.find("<AllowGettingCurrentRowURL>true</AllowGettingCurrentRowURL>")
                 .unwrap()
@@ -27066,4 +27171,26 @@ fn quoted_hidden_group_does_not_hide_real_form_items() {
         with_unidentified_form_items_numbered(&source),
         Some(expected)
     );
+}
+#[test]
+fn catalog_data_paths_keep_unresolved_twins_and_translate_object_attributes() {
+    let pairs = form_dynamic_list_std_attribute_pairs("Catalog").unwrap();
+    let mut items = [
+        FormChildItem {
+            data_path: Some("~Список.Code~Список.Код".to_owned()),
+            ..Default::default()
+        },
+        FormChildItem {
+            data_path: Some("Объект.Наименование".to_owned()),
+            ..Default::default()
+        },
+    ];
+    translate_form_standard_attribute_data_paths(&mut items, pairs, false);
+    assert_eq!(
+        items[0].data_path.as_deref(),
+        Some("~Список.Code~Список.Код")
+    );
+    assert_eq!(items[1].data_path.as_deref(), Some("Объект.Description"));
+    translate_form_standard_attribute_data_paths(&mut items, pairs, true);
+    assert_eq!(items[0].data_path.as_deref(), Some("Список.Code"));
 }

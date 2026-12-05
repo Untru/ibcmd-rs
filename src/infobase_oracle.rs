@@ -200,6 +200,7 @@ pub fn roundtrip_config(
             password: infobase_password.clone(),
             password_env: args.password_env.clone(),
             sqlcmd: args.sqlcmd.clone(),
+            trust_server_certificate: false,
             extension: None,
             overwrite: args.overwrite,
             count_files: true,
@@ -236,6 +237,7 @@ pub fn roundtrip_config(
         password: infobase_password.clone(),
         password_env: args.password_env.clone(),
         sqlcmd: args.sqlcmd.clone(),
+        trust_server_certificate: false,
         replace_config_save: true,
         allow_non_lab: args.allow_non_lab,
         batch_size: args.batch_size,
@@ -247,6 +249,7 @@ pub fn roundtrip_config(
         stage_mode: InfobaseImportStageMode::Patch,
         // A research sweep measures what the stage does; it is not refused.
         verify: InfobaseImportVerify::Off,
+        edt_source_profile: None,
         source_dir: baseline_dir.clone(),
     })?;
 
@@ -392,6 +395,7 @@ pub fn sweep_config(args: &InfobaseConfigSweepArgs) -> Result<InfobaseConfigSwee
             password: args.password.clone(),
             password_env: args.password_env.clone(),
             sqlcmd: args.sqlcmd.clone(),
+            trust_server_certificate: false,
             extension: None,
             overwrite: args.overwrite,
             count_files: true,

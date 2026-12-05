@@ -7,7 +7,7 @@
   1. creates and starts the XE session ibcmd_rs_04_<Track>_<n> (statement,
      batch, RPC, user transaction and error events of the database, with
      session id, transaction id and a global event sequence number; target:
-     event files under C:\temp\ibcmd_rs_04\<Track>\);
+     event files under the capture output or explicit -XelDirectory);
   2. runs the command (a script block, or -Exe with -ArgumentList) and saves
      its output to command.log;
   3. stops and drops the session, exports the raw events to events.xml.gz;
@@ -40,7 +40,10 @@ param(
     [string[]]$ArgumentList = @(),
     [string]$OutDir = '',
     [string]$Server = 'localhost',
-    # session name ibcmd_rs_04_<Track>_<n>, event files in C:\temp\ibcmd_rs_04\<Track>\
+    [string]$SqlUser = '',
+    [string]$SqlPasswordEnv = 'IBCMD_DB_PSW',
+    [switch]$TrustServerCertificate,
+    # session name ibcmd_rs_04_<Track>_<n>
     [string]$Track = 'trace',
     [int]$Number = 0,
     # also record sql_statement_completed (each statement inside a batch)
@@ -49,6 +52,9 @@ param(
     [switch]$AllDatabases,
     # a raw XE predicate that replaces the database filter
     [string]$Predicate = '',
+    [ValidateRange(0, 2147483647)][int]$ClientProcessId = 0,
+    # Server-local output path, default: <OutDir>\xel.
+    [string]$XelDirectory = '',
     # statements longer than this are cut in events.tsv.gz (their length is kept)
     [int]$MaxStatementKB = 1024,
     [switch]$KeepXel,
@@ -70,10 +76,11 @@ $ErrorActionPreference = 'Stop'
 
 if ($Track -notmatch '^[a-z0-9]+$') { throw "-Track must match ^[a-z0-9]+$ (got '$Track')" }
 $prefix = "ibcmd_rs_04_${Track}_"
-$xelDir = "C:\temp\ibcmd_rs_04\$Track"
+Assert-TraceScope -ClientProcessId $ClientProcessId -AllDatabases:$AllDatabases -Predicate $Predicate
+$xelDir = $XelDirectory
 
 $session = $null
-$master = Open-Sql -Server $Server -Database master
+$master = Open-Sql -Server $Server -Database master -SqlUser $SqlUser -SqlPasswordEnv $SqlPasswordEnv -TrustServerCertificate:$TrustServerCertificate
 try {
     if ($Cleanup) {
         $stale = Invoke-SqlRows $master "SELECT name FROM sys.server_event_sessions WHERE name LIKE N'$prefix%'"
@@ -92,8 +99,11 @@ try {
     $dbId = Invoke-SqlScalar $master 'SELECT DB_ID(@n)' @{ '@n' = $Database }
     if ($null -eq $dbId) { throw "database '$Database' not found on $Server" }
     if (-not $OutDir) { $OutDir = Join-Path (Get-Location) ('trace-{0}-{1}' -f $Tag, (Get-Date -Format 'yyyyMMdd-HHmmss')) }
-    New-Item -ItemType Directory -Force -Path $OutDir, $xelDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
     $OutDir = (Resolve-Path -LiteralPath $OutDir).Path
+    if (-not $xelDir) { $xelDir = Join-Path $OutDir 'xel' }
+    New-Item -ItemType Directory -Force -Path $xelDir | Out-Null
+    $xelDir = (Resolve-Path -LiteralPath $xelDir).Path
 
     # Session name: the first free ibcmd_rs_04_<track>_<n>.
     if ($Number -le 0) {
@@ -106,8 +116,8 @@ try {
     if ($exists -gt 0) { throw "event session $session exists already; run with -Cleanup or pick -Number" }
 
     # Which events, with which filter.
-    $dbFilter = if ($Predicate) { $Predicate } elseif ($AllDatabases) { 'sqlserver.is_system = 0' } else { "sqlserver.database_id = $dbId" }
-    $actions = 'package0.event_sequence, sqlserver.session_id, sqlserver.transaction_id, sqlserver.client_app_name, sqlserver.database_name'
+    $dbFilter = Get-TracePredicate -DatabaseId $dbId -ClientProcessId $ClientProcessId -AllDatabases:$AllDatabases -Predicate $Predicate
+    $actions = 'package0.event_sequence, sqlserver.session_id, sqlserver.transaction_id, sqlserver.client_app_name, sqlserver.database_name, sqlserver.client_pid'
     $events = @(
         "ADD EVENT sqlserver.rpc_completed (ACTION ($actions) WHERE $dbFilter)",
         "ADD EVENT sqlserver.sql_batch_completed (ACTION ($actions) WHERE $dbFilter)",
@@ -123,16 +133,17 @@ try {
     # a time stamp in the file name: files left by an earlier run with the same session name are never read
     $xelBase = Join-Path $xelDir ('{0}_{1}.xel' -f $session, (Get-Date -Format 'yyyyMMddHHmmss'))
     $xelPrefix = [System.IO.Path]::GetFileNameWithoutExtension($xelBase)
+    $xelLiteral = $xelBase.Replace("'", "''")
     $create = "CREATE EVENT SESSION [$session] ON SERVER`n" + ($events -join ",`n") + @"
 
-ADD TARGET package0.event_file (SET filename = N'$xelBase', max_file_size = 256, max_rollover_files = 64)
+ADD TARGET package0.event_file (SET filename = N'$xelLiteral', max_file_size = 256, max_rollover_files = 64)
 WITH (MAX_MEMORY = 128 MB, MAX_EVENT_SIZE = 128 MB, EVENT_RETENTION_MODE = ALLOW_SINGLE_EVENT_LOSS,
       MAX_DISPATCH_LATENCY = 1 SECONDS, TRACK_CAUSALITY = OFF, STARTUP_STATE = OFF)
 "@
     Set-Content -LiteralPath (Join-Path $OutDir 'session.sql') -Value $create -Encoding UTF8
 
     $sqlVersion = Invoke-SqlScalar $master 'SELECT @@VERSION'
-    $startedUtc = $null; $endedUtc = $null; $observed = $null; $dropStats = $null; $eventCount = 0
+    $startedUtc = $null; $endedUtc = $null; $observed = $null; $dropStats = $null; $eventCount = 0; $stopConfirmed = $false
     Invoke-SqlNonQuery $master $create
     try {
         Invoke-SqlNonQuery $master "ALTER EVENT SESSION [$session] ON SERVER STATE = START"
@@ -145,7 +156,9 @@ WITH (MAX_MEMORY = 128 MB, MAX_EVENT_SIZE = 128 MB, EVENT_RETENTION_MODE = ALLOW
         $ds = Invoke-SqlRows $master "SELECT dropped_event_count, dropped_buffer_count, largest_event_dropped_size, total_bytes_generated FROM sys.dm_xe_sessions WHERE name = N'$session'"
         if ($ds.Count -gt 0) { $dropStats = $ds[0] }
     } finally {
-        try { Invoke-SqlNonQuery $master "ALTER EVENT SESSION [$session] ON SERVER STATE = STOP" } catch { Write-Log "stop failed: $_" }
+        Invoke-SqlNonQuery $master "ALTER EVENT SESSION [$session] ON SERVER STATE = STOP"
+        $stopConfirmed = (Invoke-SqlScalar $master "SELECT COUNT(*) FROM sys.dm_xe_sessions WHERE name = N'$session'") -eq 0
+        if (-not $stopConfirmed) { throw "XE session $session did not stop" }
     }
 
     # Export the raw events (they are in the files after STOP) to events.xml.gz.
@@ -165,6 +178,9 @@ WITH (MAX_MEMORY = 128 MB, MAX_EVENT_SIZE = 128 MB, EVENT_RETENTION_MODE = ALLOW
         sql_version      = ($sqlVersion -split "`n")[0].Trim()
         session          = $session
         predicate        = $dbFilter
+        client_process_id = if ($ClientProcessId -gt 0) { $ClientProcessId } else { $null }
+        xel_directory    = $xelDir
+        stop_confirmed   = $stopConfirmed
         include_statements = [bool]$IncludeStatements
         started_utc      = $startedUtc.ToString('o')
         ended_utc        = $endedUtc.ToString('o')

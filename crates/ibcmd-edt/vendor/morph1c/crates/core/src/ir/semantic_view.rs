@@ -43,9 +43,10 @@ impl Serialize for ConfigurationRoster<'_> {
             if name.is_empty()
                 || kind == "Configuration"
                 || kind.contains('.')
-                // Language is the existing inline Configuration child; it has
-                // no standalone metadata spec registration.
-                || (kind != "Language" && crate::spec::registry::spec_for(kind).is_none())
+                // Language and Interface are Configuration-level sidecar/verbatim
+                // children without standalone metadata spec registration.
+                || (!matches!(kind.as_str(), "Language" | "Interface")
+                    && crate::spec::registry::spec_for(kind).is_none())
             {
                 return Err(serde::ser::Error::custom(
                     "Configuration roster has an unknown kind or empty name",
@@ -145,6 +146,9 @@ impl Serialize for Object<'_> {
         }
         if obj.flowchart.is_some() {
             state.serialize_field("flowchart", &obj.flowchart)?;
+        }
+        if !obj.flowchart_resources.is_empty() {
+            state.serialize_field("flowchart_resources", &obj.flowchart_resources)?;
         }
         if obj.command_interface.is_some() {
             state.serialize_field("command_interface", &obj.command_interface)?;

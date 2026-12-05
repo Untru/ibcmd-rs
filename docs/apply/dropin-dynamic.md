@@ -27,8 +27,9 @@ still required before expanding or closing #347. That first-wave checkpoint did 
 implement pending-overlay import -> force -> repeat or Params `.si` collection.
 The measured bounded extension is described below; active-session acceptance remains open.
 The profile change adds only `mssql.config.apply.dynamic`:
-8.3.27.2214 supported; exact 8.5.1.1150 now admits only the initial existing
-CommonModule cohort described below. Existing 0.4 capabilities stay as released.
+8.3.27.2214 supported; exact 8.5.1.1150 initially admitted the existing
+CommonModule cohort described below. Current admission also includes the separately
+measured initial module-only CommonForm cohort. Existing 0.4 capabilities stay as released.
 
 ## Exact 8.5.1.1150 — initial CommonModule generation
 
@@ -42,10 +43,15 @@ pending history, markers, deletion list or aliases, and its three touched
 registrations must retain the measured NULL-message/existing-file-list shape.
 All row, history, registration and stage guards run before publication.
 
-Other 8.5 builds, repeated generations, forms, extensions, structural changes,
+The subsequent [CommonForm native/own evidence](evidence/platform85/initial-common-form-2026-10-01.md)
+admits the same initial five-row stage for a module-only edit of an existing
+managed CommonForm with the measured V4/layout59 container; the complete inflated
+nonmodule tuple must remain unchanged. Other 8.5 builds, repeated generations,
+nested forms, other form parts, dynamic extension publication, structural changes,
 SI collection and standalone ONLINE/LIVE/WORKER activation remain unsupported.
-`--dynamic=force` remains explicit; `auto`, `prompt` and `disable` keep their
-exclusive semantics. SQL-only commands verify storage against the declared
+`--dynamic=force` remains explicit; `auto`, `disable` and noninteractive `prompt`
+use the exclusive route (interactive `prompt` has the guarded choice below).
+SQL-only commands verify storage against the declared
 profile; the exact executable build remains the caller's claim. Native/session
 acceptance used independently verified 8.5.1.1150 binaries in a fresh private
 cluster. Old sessions retaining A and new sessions reading B do not prove

@@ -27,14 +27,14 @@ use serde::Serialize;
 
 use super::stage_timing;
 use super::{
-    BASE_FREE_MISSING_ROW, BulkStageRow, GeneratedBlobReport, MetadataBodyFamily,
+    BASE_FREE_MISSING_ROW, BulkStageRow, GeneratedBlobReport, MetadataBodyFamily, PreparedImport,
     StageSourceObjectsReport, StagedMetadataBodyReport, StagedMetadataObjectReport,
     StorageTableManifest, build_bulk_stage_prepare_sql, bulk_stage_paths,
     bulk_stage_rows_file_needed, bulk_stage_table_name, command_interface_body_suffix,
     infer_common_module_text_path, mssql_compile_axes_from_metadata_xml, pack_module_body_source,
-    prepare_metadata_body_family, quote_ident, require_non_lab_confirmation,
-    resolve_sqlcmd_password, run_bulk_stage, source_module_body_path,
-    source_xml_version_from_bytes, stage_sql, storage_table_stats, write_bulk_stage_rows,
+    prepare_metadata_body_family, quote_ident, require_non_lab_confirmation, run_bulk_stage,
+    source_module_body_path, source_xml_version_from_bytes, storage_table_stats,
+    write_bulk_stage_rows,
 };
 use crate::cli::MssqlStageSourceObjectsArgs;
 use crate::compiler::families::assets::SourceAssetRegistry;
@@ -656,14 +656,21 @@ impl EmptyStage {
 /// base-free, against the whole tree's context: objects a container does not
 /// have yet (`offline_compile`, `cf load` of an added object). Each object
 /// carries its own detached SQL context; other calls retain their base rows.
-pub(crate) fn prepare_empty_objects(
+pub(crate) fn prepare_empty_objects_with_base(
     root: &Path,
     selected: &[PathBuf],
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<Vec<EmptyStageObject>> {
     let walked = source_listing::walk(root);
     let paths = descriptor_xmls_of(root, &walked.files);
     let files = read_descriptor_xmls(&paths)?;
-    let context = EmptyStageContext::new(root, None, &files, walked.listing)?;
+    let mut context = EmptyStageContext::new(root, None, &files, walked.listing)?;
+    if let Some(base) = base {
+        if !context.extension {
+            bail!("a main-configuration reference context is only for extensions");
+        }
+        crate::extension::base_context::install_descriptor(&mut context.descriptors, base)?;
+    }
     drop(files);
     Ok(selected
         .iter()
@@ -672,6 +679,14 @@ pub(crate) fn prepare_empty_objects(
 }
 
 pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<EmptyStage> {
+    prepare_empty_stage_with_base(root, version, None)
+}
+
+pub(crate) fn prepare_empty_stage_with_base(
+    root: &Path,
+    version: Option<&str>,
+    base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+) -> Result<EmptyStage> {
     stage_timing::reset_from_env();
     let setup = stage_timing::start();
     let walked = source_listing::walk(root);
@@ -681,7 +696,13 @@ pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<
     let files = read_descriptor_xmls(&paths)?;
     stage_timing::record(setup, "setup: descriptor reads", "", "");
     let setup = stage_timing::start();
-    let context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    if let Some(base) = base {
+        if !context.extension {
+            bail!("a main-configuration reference context is only for extensions");
+        }
+        crate::extension::base_context::install_descriptor(&mut context.descriptors, base)?;
+    }
     drop(files);
     stage_timing::record(setup, "setup: context", "", "");
     let started = std::time::Instant::now();
@@ -696,13 +717,9 @@ pub(crate) fn prepare_empty_stage(root: &Path, version: Option<&str>) -> Result<
             stage_timing::report(started.elapsed(), parallel::io_bound_worker_count())
         );
     }
-    let stubs = stub_rows(
-        &context,
-        &objects
-            .iter()
-            .flat_map(|object| object.rows.iter().map(|row| row.file_name.as_str()))
-            .collect(),
-    )?;
+    // Native `ibcmd config import` does not synthesize deleted-part stub rows
+    // from `ConfigDumpInfo.xml` when no XML file exists on disk.
+    let stubs = StubRows::default();
     let names = objects
         .iter()
         .flat_map(|object| object.rows.iter().map(|row| row.file_name.clone()))
@@ -1643,19 +1660,25 @@ pub fn empty_stage_summary(report: &EmptyStageAuditReport) -> String {
 /// ConfigSave through the bulk path, with no read of the target's Config.
 pub(super) fn stage_source_objects_base_free(
     args: &MssqlStageSourceObjectsArgs,
+    sql_override: Option<crate::sql::SqlExec>,
+    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
 ) -> Result<StageSourceObjectsReport> {
-    stage_base_free(args, false)
+    stage_base_free(args, false, sql_override, snapshot)
 }
 
 pub(crate) fn stage_existing_base_free(
     args: &MssqlStageSourceObjectsArgs,
+    prepared: PreparedImport,
 ) -> Result<StageSourceObjectsReport> {
-    stage_base_free(args, true)
+    let PreparedImport { sql, snapshot } = prepared;
+    stage_base_free(args, true, Some(sql), Some(&snapshot))
 }
 
 fn stage_base_free(
     args: &MssqlStageSourceObjectsArgs,
     retain_neutral: bool,
+    sql_override: Option<SqlExec>,
+    snapshot: Option<&ibcmd_sql::mssql_import::ImportSnapshot>,
 ) -> Result<StageSourceObjectsReport> {
     require_non_lab_confirmation(args.allow_non_lab, "source tree staging")?;
     if !args.replace_config_save {
@@ -1717,20 +1740,10 @@ fn stage_base_free(
     // a missing password stops the stage before any file is written.
     let sql = if args.script_only {
         None
+    } else if let Some(sql) = sql_override {
+        Some(sql)
     } else {
-        let sql_password = resolve_sqlcmd_password(
-            args.sql_user.as_deref(),
-            args.sql_pwd.as_deref(),
-            &args.sql_pwd_env,
-        );
-        Some(stage_sql(
-            args.sqlcmd.as_deref(),
-            args.bcp_executable.as_deref(),
-            &args.server,
-            args.sql_user.as_deref(),
-            sql_password.as_deref(),
-            &args.sql_pwd_env,
-        )?)
+        Some(super::source_stage_sql(args)?)
     };
     let retained = match &sql {
         Some(sql) if retain_neutral => neutral::retain(&mut stage, sql, &args.database)?,
@@ -1782,14 +1795,15 @@ fn stage_base_free(
     }
     fs::write(&prepare_path, build_bulk_stage_prepare_sql(&table))
         .with_context(|| format!("failed to write {}", prepare_path.display()))?;
+    let statements = base_free_bulk_stage_sql(
+        &args.database,
+        &table,
+        super::bulk_stage_part_count(&bulk),
+        &retained,
+    );
     fs::write(
         &apply_path,
-        base_free_bulk_stage_sql(
-            &args.database,
-            &table,
-            super::bulk_stage_part_count(&bulk),
-            &retained,
-        ),
+        super::import_guard::protect(snapshot, &args.database, &table, &bulk, statements)?,
     )
     .with_context(|| format!("failed to write {}", apply_path.display()))?;
 
@@ -2231,5 +2245,32 @@ mod tests {
         assert!(!sql.contains("dbo.Config "));
         assert!(!sql.contains("dbo.Config\n"));
         assert!(sql.contains("DELETE FROM dbo.ConfigSave"));
+    }
+
+    #[test]
+    fn prepared_base_free_checks_retained_rows_before_replacing_the_stage() {
+        let hash = "A".repeat(64);
+        let snapshot = ibcmd_sql::mssql_import::ImportSnapshot::parse(&format!(
+            "IBCMD_IMPORT|11111111-1111-4111-8111-111111111111|1|{hash}|0|{hash}|0|{hash}|1"
+        ))
+        .unwrap();
+        let rows = ["root", "version", "versions"].map(|file_name| BulkStageRow {
+            file_name,
+            requires_config_row: false,
+            blob: b"test row",
+        });
+        let statements = base_free_bulk_stage_sql("db", "stage", rows.len(), &["root".to_owned()]);
+        let sql =
+            super::super::import_guard::protect(Some(&snapshot), "db", "stage", &rows, statements)
+                .unwrap();
+        let expected = [
+            "THROW 55191",
+            "THROW 55192",
+            "THROW 55006",
+            "DELETE FROM dbo.ConfigSave",
+            "THROW 55193",
+        ];
+        let positions = expected.map(|statement| sql.find(statement).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

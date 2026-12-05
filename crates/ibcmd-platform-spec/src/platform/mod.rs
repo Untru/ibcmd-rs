@@ -300,6 +300,10 @@ impl PlatformSpec {
 
 static EXPORT_DEFAULT_BUTTON_IMPORTANCE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+// The unprofiled XML 2.21 API retains its existing current-readable behavior.
+// An explicit build or release replaces it from that platform's own policy.
+static EXPORT_READABLE_EMPTY_DCS_PICTURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
 
 /// Records the platform an export command runs for, once, at its start: the
 /// writers of the XML spell a few things by the build (the XML format alone
@@ -307,6 +311,10 @@ static EXPORT_DEFAULT_BUTTON_IMPORTANCE: std::sync::atomic::AtomicBool =
 /// release, the export keeps the spelling of the oldest build the registry
 /// knows for the format.
 pub fn note_export_platform(platform: PlatformSpec) {
+    EXPORT_READABLE_EMPTY_DCS_PICTURE.store(
+        platform.entry.platform.writes_readable_empty_dcs_picture(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     EXPORT_DEFAULT_BUTTON_IMPORTANCE.store(
         platform.writes_default_button_importance(),
         std::sync::atomic::Ordering::Relaxed,
@@ -317,6 +325,13 @@ pub fn note_export_platform(platform: PlatformSpec) {
 #[doc(hidden)]
 pub fn clear_export_platform() {
     EXPORT_DEFAULT_BUTTON_IMPORTANCE.store(false, std::sync::atomic::Ordering::Relaxed);
+    EXPORT_READABLE_EMPTY_DCS_PICTURE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The selected build's empty DCS picture spelling; an unprofiled export
+/// retains the historical readable XML 2.21 behavior.
+pub fn export_writes_readable_empty_dcs_picture() -> bool {
+    EXPORT_READABLE_EMPTY_DCS_PICTURE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// See [`PlatformSpec::writes_default_button_importance`], for the platform

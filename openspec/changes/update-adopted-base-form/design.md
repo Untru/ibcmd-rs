@@ -1,0 +1,7 @@
+# Design
+
+The existing adopted-form overlay compiles the extension-owned form body while copying the previously stored inherited base-form body. That is safe for edits restricted to extension-owned controls and events, but it cannot apply a change to `BaseForm`. The round-trip guard detects the difference and refuses to publish it.
+
+The supported route must distinguish unchanged and changed inherited snapshots semantically and preserve the current byte-preserving path for unchanged snapshots. For a changed inherited snapshot, first establish the exact native storage transition for the target profile and full main-configuration context. Derive form and field identities from metadata; do not dispatch on an application form name. Preserve existing opaque or unmanaged form information and require complete independent round-trip validation. Refuse unknown body variants and any unverified loss before writing.
+
+The public adopted-form fixture exercises event preservation and demonstrates the refusal for an edited inherited event. It does not by itself prove that an arbitrary inherited snapshot or native physical state can be reconstructed safely. The real configuration additionally contains inherited commands, nested control events and dynamic lists; create an independent clean-room variant with those shapes and add it to the combined coverage configuration before changing production behavior. Source import and export must use ibcmd-rs.

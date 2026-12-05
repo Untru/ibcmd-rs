@@ -28,6 +28,11 @@
     "CovModernUsualGroupTitleLevel2",
     "CovModernUsualGroupTitleLevel4",
     "CovModernVerticalSingle",
-    "configuration"
+    "configuration",
+    "CovModernInputPictureExternalUser",
+    "CovModernPictureAppearanceUpArrowGray",
+    "CovModernPictureDontNotify",
+    "CovModernPictureStartVideoconference",
+    "CovModernPictureGrayedAll"
   ]
 }
