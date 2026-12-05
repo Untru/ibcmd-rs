@@ -728,6 +728,11 @@ fn form_source_roundtrip_matches(
                 expected = Cow::Owned(projected);
             }
             if let Some(projected) =
+                source_defaults::project_inherited_form_row_pictures(&expected, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+            if let Some(projected) =
                 source_defaults::project_form_bound_write_events(&expected, actual, &main)
             {
                 expected = Cow::Owned(projected);
@@ -846,7 +851,7 @@ mod tests {
             element
                 .path(&["Properties", "Value"])
                 .map(|x| x.text.as_str()),
-            Some("#000000")
+            Some("web:Black")
         );
     }
 

@@ -16,7 +16,7 @@ fn declares_namespace(node: &XmlElement) -> bool {
         .any(|attribute| matches!(attribute.kind(), AttributeKind::Namespace(_)))
 }
 
-fn has_native_type_prefixes(root: &XmlElement) -> bool {
+pub(super) fn has_native_type_prefixes(root: &XmlElement) -> bool {
     [
         ("v8", "http://v8.1c.ru/8.1/data/core"),
         ("cfg", "http://v8.1c.ru/8.1/data/enterprise/current-config"),
@@ -30,7 +30,7 @@ fn has_native_type_prefixes(root: &XmlElement) -> bool {
     })
 }
 
-fn field<'a>(node: &'a XmlElement, name: &str) -> Option<Option<&'a XmlElement>> {
+pub(super) fn field<'a>(node: &'a XmlElement, name: &str) -> Option<Option<&'a XmlElement>> {
     let mut candidates = elements(node).filter(|child| child.name().local() == name);
     let Some(element) = candidates.next() else {
         return Some(None);
@@ -39,14 +39,14 @@ fn field<'a>(node: &'a XmlElement, name: &str) -> Option<Option<&'a XmlElement>>
         .then_some(Some(element))
 }
 
-fn data_path(node: &XmlElement) -> Option<Option<&str>> {
+pub(super) fn data_path(node: &XmlElement) -> Option<Option<&str>> {
     match field(node, DATA_PATH)? {
         Some(_) => scalar(node, DATA_PATH).map(Some),
         None => Some(None),
     }
 }
 
-fn attributes(root: &XmlElement) -> Option<Vec<(&str, i64, &XmlElement)>> {
+pub(super) fn attributes(root: &XmlElement) -> Option<Vec<(&str, i64, &XmlElement)>> {
     let Some(collection) = field(root, "Attributes")? else {
         return Some(Vec::new());
     };
@@ -68,7 +68,7 @@ fn attributes(root: &XmlElement) -> Option<Vec<(&str, i64, &XmlElement)>> {
         .collect()
 }
 
-fn is_dynamic_list(attribute: &XmlElement) -> bool {
+pub(super) fn is_dynamic_list(attribute: &XmlElement) -> bool {
     field(attribute, "Type").flatten().is_some_and(|types| {
         let mut contents = elements(types);
         !declares_namespace(types)
@@ -296,6 +296,35 @@ mod tests {
             project(&unsupported, &parent)
                 .unwrap()
                 .contains("Documents.Status")
+        );
+    }
+
+    #[test]
+    fn a_duplicate_ancestor_makes_an_otherwise_unique_control_unusable() {
+        let wrap = |body: &str| {
+            body.replace(
+                "<ChildItems><Table",
+                "<ChildItems><UsualGroup name=\"Container\" id=\"9\"><ChildItems><Table",
+            )
+            .replace(
+                "</Table></ChildItems>",
+                "</Table></ChildItems></UsualGroup></ChildItems>",
+            )
+        };
+        let parent = format!("{FORM}{}", wrap(MAIN));
+        let source = format!("{FORM}{}", wrap(ADOPTED));
+        let duplicate = source.replacen(
+            "</UsualGroup>",
+            "</UsualGroup><UsualGroup name=\"Container\" id=\"9\"/>",
+            1,
+        );
+        assert!(
+            project_inherited_form_dynamic_list_paths(source.as_bytes(), parent.as_bytes())
+                .is_some()
+        );
+        assert!(
+            project_inherited_form_dynamic_list_paths(duplicate.as_bytes(), parent.as_bytes())
+                .is_none()
         );
     }
 }

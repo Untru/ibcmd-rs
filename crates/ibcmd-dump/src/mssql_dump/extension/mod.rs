@@ -1746,7 +1746,20 @@ fn adjust_form_files(
     let adopted = entry
         .logical_name
         .strip_suffix(".0")
-        .is_some_and(|uuid| context.adopted(uuid).is_some());
+        .and_then(|uuid| context.adopted(uuid));
+    let inherited_tables = adopted
+        .and_then(|header| {
+            let base = context.base_indexes()?;
+            let uuid = header.extended_object.as_ref().unwrap_or(&header.uuid);
+            base.form_sources.get(uuid)
+        })
+        .map(|source| {
+            let bytes = std::fs::read(source).with_context(|| {
+                format!("failed to read main form tables from {}", source.display())
+            })?;
+            ibcmd_form_writer::inherited_form_table_bindings(&bytes)
+        })
+        .transpose()?;
     let old_root = context
         .compatibility()
         .is_some_and(|compatibility| compatibility < FIRST_COMPATIBILITY_WITH_SCHEMA_NAMESPACE);
@@ -1759,10 +1772,10 @@ fn adjust_form_files(
         let bytes = std::fs::read(&path).with_context(|| format!("failed to read {output}"))?;
         let text = String::from_utf8(bytes).with_context(|| format!("{output} is not UTF-8"))?;
         let mut adjusted = text.clone();
-        if let Some(upgraded) = form::upgrade_items(&adjusted) {
+        if let Some(upgraded) = form::upgrade_items(&adjusted, inherited_tables.as_ref()) {
             adjusted = upgraded;
         }
-        if adopted {
+        if adopted.is_some() {
             let packed = packed_rows
                 .get(&entry.logical_name)
                 .context("the adopted form's storage body is missing")?;

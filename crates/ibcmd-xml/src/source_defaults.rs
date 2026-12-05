@@ -5,6 +5,8 @@ use crate::{Attribute, AttributeKind, QName, XmlElement, XmlNode, XmlReader};
 
 mod adopted_form_commands;
 mod adopted_form_data_paths;
+mod adopted_form_row_pictures;
+pub use adopted_form_row_pictures::project_inherited_form_row_pictures;
 mod form_choice_lists;
 pub use form_choice_lists::project_choice_list_readback;
 mod structural_forms;

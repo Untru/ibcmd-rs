@@ -7349,6 +7349,16 @@ pub fn inherited_form_binding_records(
     })
 }
 
+/// Read the identities and bindings of the main form's unambiguous tables.
+pub fn inherited_form_table_bindings(
+    form_xml: &[u8],
+) -> Result<BTreeMap<String, ibcmd_form_body::form_body::InheritedFormTable>> {
+    validate_form_xml_document(form_xml)?;
+    Ok(inherited_form_tables(&parse_form_xml_body_properties(
+        form_xml,
+    )?))
+}
+
 fn inherited_form_tables(
     properties: &FormXmlBodyProperties,
 ) -> BTreeMap<String, ibcmd_form_body::form_body::InheritedFormTable> {
@@ -24774,8 +24784,11 @@ pub fn pack_native_adopted_form_with_bindings(
         form_xml,
         inherited_xml,
     );
+    let form_xml = inherited_paths.as_deref().unwrap_or(form_xml);
+    let row_pictures =
+        ibcmd_xml::source_defaults::project_inherited_form_row_pictures(form_xml, inherited_xml);
     let body = crate::adopted_form::compile_adopted_form_body_with_inherited(
-        inherited_paths.as_deref().unwrap_or(form_xml),
+        row_pictures.as_deref().unwrap_or(form_xml),
         module_text,
         source,
         items_root,

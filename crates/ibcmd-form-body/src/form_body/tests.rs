@@ -27461,7 +27461,13 @@ fn adopted_choice_links_resolve_exact_table_columns_before_layout_aliases() {
         read(&indexes)[0].data_path(),
         "Items.ARAPDetails.CurrentData.ExpenseItem"
     );
-    inherit_choice_parameter_current_data_paths(&mut indexes, &bindings, &[]);
+    inherit_choice_parameter_current_data_paths(
+        &mut indexes,
+        &bindings,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
     let links = read(&indexes);
     assert_eq!(
         links[0].data_path(),
@@ -27478,10 +27484,102 @@ fn adopted_choice_links_resolve_exact_table_columns_before_layout_aliases() {
     indexes
         .table_binding_by_id
         .insert("38".to_owned(), "{1,{1}}".to_owned());
-    inherit_choice_parameter_current_data_paths(&mut indexes, &bindings, &[]);
+    inherit_choice_parameter_current_data_paths(
+        &mut indexes,
+        &bindings,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
     let paths = &indexes
         .owner_scoped_bindings
         .inherited_choice_parameter_paths;
     assert!(paths.additional.is_empty());
     assert!(paths.declared.is_empty());
+}
+
+#[test]
+fn live_choice_links_require_the_exact_inherited_metadata_table_binding() {
+    let table_id = "25".to_owned();
+    let table_name = "ARAPDetails".to_owned();
+    let inherited = InheritedFormBindingRecords {
+        attributes: String::new(),
+        commands: Vec::new(),
+        excluded_commands: Default::default(),
+        tables: [(
+            table_id.clone(),
+            InheritedFormTable {
+                name: table_name.clone(),
+                data_path: Some("Object.ARAPDetails".to_owned()),
+                dynamic_list: false,
+                excluded_commands: Default::default(),
+            },
+        )]
+        .into(),
+        choice_parameter_bindings: [(
+            table_id.clone(),
+            InheritedFormChoiceParameterBindings {
+                attribute_id: "1".to_owned(),
+                attribute_name: "Object".to_owned(),
+                declared_columns: Default::default(),
+                additional_columns: [("91".to_owned(), "VATTaxation".to_owned())].into(),
+            },
+        )]
+        .into(),
+    };
+    let object_type = "cfg:DocumentObject.BankAccountIssue".to_owned();
+    let owner = FormAttributeMetadataOwner {
+        name: "Object".to_owned(),
+        type_references: vec![object_type.clone()],
+        exact_single_type_reference: Some(object_type),
+        has_dynamic_list_settings: false,
+        main_table: None,
+        manual_query: false,
+        additional_columns: Vec::new(),
+    };
+    let attribute_owners = [("1".to_owned(), owner.clone()), ("2".to_owned(), owner)].into();
+    let details = "ab2b4e73-8dc2-4506-995b-60a7baebb5de";
+    let instructions = "6dd8951f-bb5d-4428-bd80-0263c871fae5";
+    let refs = [
+        (
+            details.to_owned(),
+            "Document.BankAccountIssue.TabularSection.ARAPDetails".to_owned(),
+        ),
+        (
+            instructions.to_owned(),
+            "Document.BankAccountIssue.TabularSection.InstructionsForBank".to_owned(),
+        ),
+    ]
+    .into();
+    for (raw_path, inherited_path) in [
+        (format!("{{2,{{1}},{{0,{details}}}}}"), true),
+        (format!("{{2,{{1}},{{0,{instructions}}}}}"), false),
+        (
+            "{2,{1},{0,10000000-0000-4000-8000-000000000001}}".to_owned(),
+            false,
+        ),
+        (
+            format!("{{3,{{1}},{{0,{instructions}}},{{0,{details}}}}}"),
+            false,
+        ),
+        (format!("{{2,{{1}},{{1,{details}}}}}"), false),
+        (format!("{{2,{{2}},{{0,{details}}}}}"), false),
+    ] {
+        let mut indexes = FormChildItemIndexes {
+            table_name_by_id: [(table_id.clone(), table_name.clone())].into(),
+            table_binding_by_id: [(table_id.clone(), raw_path.clone())].into(),
+            ..Default::default()
+        };
+        inherit_choice_parameter_current_data_paths(
+            &mut indexes,
+            &inherited,
+            &[],
+            &attribute_owners,
+            &refs,
+        );
+        let paths = &indexes
+            .owner_scoped_bindings
+            .inherited_choice_parameter_paths;
+        assert_eq!(!paths.additional.is_empty(), inherited_path, "{raw_path}");
+    }
 }

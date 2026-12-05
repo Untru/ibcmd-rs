@@ -775,6 +775,8 @@ fn extract_form_body_xml_from_body_detailed_single(
             &mut child_item_indexes,
             inherited,
             &attributes[..own_attribute_count],
+            &form_attribute_metadata_owners_by_id(&attributes),
+            context.object_refs,
         );
     }
     let mut auto_command_bar = extract_form_auto_command_bar(
@@ -12923,6 +12925,8 @@ fn inherit_choice_parameter_current_data_paths(
     indexes: &mut FormChildItemIndexes,
     inherited: &InheritedFormBindingRecords,
     own_attributes: &[FormAttribute],
+    attribute_owners: &BTreeMap<String, FormAttributeMetadataOwner>,
+    object_refs: &BTreeMap<String, String>,
 ) {
     let paths = &mut indexes
         .owner_scoped_bindings
@@ -12931,14 +12935,29 @@ fn inherit_choice_parameter_current_data_paths(
         let Some(table) = inherited.tables.get(table_id) else {
             continue;
         };
-        // A sparse adopted snapshot names the same table but carries no
-        // binding on it. Never borrow a declaration for an explicit own
-        // binding, an own attribute of the same identity or a different item.
+        // A sparse snapshot may omit the path or repeat the main form's
+        // exact metadata member. An independently rebound table stays local.
+        let matches_parent = indexes.table_binding_by_id.get(table_id).is_some_and(|chain| {
+            if ibcmd_form_schema::is_empty_form_data_path(chain) {
+                return true;
+            }
+            let Some((attribute_id, key)) = parse_form_table_binding(chain) else {
+                return false;
+            };
+            let marker = key
+                .split_once('|')
+                .and_then(|(kind, _)| kind.parse::<u64>().ok());
+            attribute_id == binding.attribute_id
+                && marker == Some(0)
+                && form_table_uuid_binding_key(&key).is_some()
+                && matches!(
+                    resolve_form_owner_scoped_metadata_data_path_status(chain, attribute_owners, object_refs),
+                    FormMetadataDataPathResolution::Resolved(path)
+                        if table.data_path.as_deref() == Some(path.as_str())
+                )
+        });
         if indexes.table_name_by_id.get(table_id) != Some(&table.name)
-            || !indexes
-                .table_binding_by_id
-                .get(table_id)
-                .is_some_and(|chain| ibcmd_form_schema::is_empty_form_data_path(chain))
+            || !matches_parent
             || own_attributes.iter().any(|attribute| {
                 attribute.id == binding.attribute_id || attribute.name == binding.attribute_name
             })

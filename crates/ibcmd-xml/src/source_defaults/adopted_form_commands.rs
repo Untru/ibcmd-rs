@@ -87,10 +87,21 @@ pub(super) fn matching_control<'scope, 'xml>(
     controls: &'scope [Control<'xml>],
     wanted: &Control<'_>,
 ) -> Option<&'scope Control<'xml>> {
-    let &(_, id, name) = wanted.path.last()?;
+    let &(_, id, _) = wanted.path.last()?;
     if id <= 0 {
         return None;
     }
+    let candidate = unique_control_at_path(controls, &wanted.path)?;
+    (1..wanted.path.len())
+        .all(|depth| unique_control_at_path(controls, &wanted.path[..depth]).is_some())
+        .then_some(candidate)
+}
+
+fn unique_control_at_path<'scope, 'xml>(
+    controls: &'scope [Control<'xml>],
+    path: &[ItemIdentity<'_>],
+) -> Option<&'scope Control<'xml>> {
+    let &(_, id, name) = path.last()?;
     let mut candidates = controls.iter().filter(|candidate| {
         candidate
             .path
@@ -98,7 +109,7 @@ pub(super) fn matching_control<'scope, 'xml>(
             .is_some_and(|&(_, other_id, other_name)| other_id == id || other_name == name)
     });
     let candidate = candidates.next()?;
-    (candidates.next().is_none() && candidate.path == wanted.path).then_some(candidate)
+    (candidates.next().is_none() && candidate.path == path).then_some(candidate)
 }
 
 fn commands(root: &XmlElement) -> Option<Vec<(&str, i64)>> {
