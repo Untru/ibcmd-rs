@@ -23,6 +23,7 @@ pub(crate) mod export;
 pub mod parts;
 
 use anyhow::{Result, anyhow};
+use ibcmd_schema::metadata_kind as kind_name;
 
 use self::parts::{Obj, restore_crlf};
 use super::brace::Brace;
@@ -49,7 +50,16 @@ pub fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'static str)
                 .filter_map(|(class, role)| match role {
                     Coll::Forms => Some((*class, "Form")),
                     Coll::Templates => Some((*class, "Template")),
-                    Coll::Commands(_) if kind == ibcmd_schema::metadata_kind::CATALOG_KIND => {
+                    Coll::Commands(_)
+                        if matches!(
+                            kind,
+                            kind_name::CATALOG_KIND
+                                | kind_name::DOCUMENT_KIND
+                                | kind_name::REPORT_KIND
+                                | kind_name::DATA_PROCESSOR_KIND
+                                | kind_name::TASK_KIND
+                        ) =>
+                    {
                         Some((*class, ibcmd_schema::metadata_kind::COMMAND_KIND))
                     }
                     _ => None,
@@ -63,11 +73,16 @@ pub fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'static str)
 /// A command's descriptor lives inside its typed parent's collection.
 #[doc(hidden)]
 pub fn owned_command_id<'a>(parent_kind: &str, class: &str, item: &'a Brace) -> Option<&'a str> {
-    let (_, Coll::Commands(wrapper)) = layout(parent_kind)?
-        .collections
-        .iter()
-        .find(|(id, _)| *id == class)?
-    else {
+    let wrapper = if let Some(layout) = layout(parent_kind) {
+        let (_, Coll::Commands(wrapper)) =
+            layout.collections.iter().find(|(id, _)| *id == class)?
+        else {
+            return None;
+        };
+        *wrapper
+    } else if super::registers::owned_command_collection(parent_kind) == Some(class) {
+        CommandWrapper::Bare
+    } else {
         return None;
     };
     let [inner, tail] = item.as_list()? else {

@@ -271,9 +271,9 @@ fn public_programmatic_args_cannot_adopt_an_endpoint() {
 #[test]
 fn public_source_rejects_unsupported_cohort_before_creation() {
     for path in [
-        "InformationRegisters/Unknown/Ext/RecordSetModule.bsl",
+        "InformationRegisters/Unknown/Ext/ObjectModule.bsl",
         "Constants/Unknown/Ext/ObjectModule.bsl",
-        "Catalogs/Unknown/Forms/Card/Ext/Form.xml",
+        "FilterCriteria/Unknown/Forms/Card/Ext/Form.xml",
     ] {
         let mut args = source();
         args.source_path = path.into();
@@ -293,7 +293,9 @@ fn fresh_source_uses_current_measured_module_form_and_template_cohorts() {
         "CommonModules/Probe/Ext/Module.bsl",
         "CommonForms/Probe/Ext/Form.xml",
         "Catalogs/Probe/Ext/ObjectModule.bsl",
+        "Catalogs/Probe/Forms/Card/Ext/Form.xml",
         "InformationRegisters/Probe/Ext/ManagerModule.bsl",
+        "InformationRegisters/Probe/Ext/RecordSetModule.bsl",
         "DataProcessors/Probe/Templates/Page/Ext/Template.xml",
         "Reports/Probe/Templates/Main/Ext/Template.xml",
         "ExchangePlans/Probe/Templates/Text/Ext/Template.txt",

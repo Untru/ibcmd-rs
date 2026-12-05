@@ -116,6 +116,14 @@ const JOURNAL_FORMS: &str = "ec81ad10-ca07-11d5-b9a5-0050bae0a95d";
 
 const SEQUENCE_DIMENSIONS: &str = "437488c0-35e2-11d6-a3c7-0050bae0a776";
 
+pub(crate) fn owned_command_collection(kind: &str) -> Option<&'static str> {
+    match kind {
+        ibcmd_schema::metadata_storage_facts::INFORMATION_REGISTER_KIND => Some(IR_COMMANDS),
+        ibcmd_schema::metadata_kind::DOCUMENT_JOURNAL_KIND => Some(JOURNAL_COMMANDS),
+        _ => None,
+    }
+}
+
 /// Existing canonical collection classes for body-owning register families.
 pub(crate) fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'static str)>> {
     let form = match kind {
@@ -127,6 +135,9 @@ pub(crate) fn owned_body_classes(kind: &str) -> Option<Vec<(&'static str, &'stat
         _ => return None,
     };
     let mut classes = vec![(form, "Form"), (TEMPLATES, "Template")];
+    if let Some(command) = owned_command_collection(kind) {
+        classes.push((command, ibcmd_schema::metadata_kind::COMMAND_KIND));
+    }
     if kind == ibcmd_schema::metadata_kind::CALCULATION_REGISTER_KIND {
         classes.push((
             CALC_RECALCULATIONS,

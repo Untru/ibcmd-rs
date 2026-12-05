@@ -49,7 +49,12 @@ const RECORD_SET_MODULE_KINDS: &[&str] = &[
     kind_name::SEQUENCE_KIND,
 ];
 
-const SERVICE_MODULE_KINDS: &[&str] = &[kind_name::HTTP_SERVICE_KIND, kind_name::WEB_SERVICE_KIND];
+const SERVICE_MODULE_KINDS: &[&str] = &[
+    kind_name::HTTP_SERVICE_KIND,
+    kind_name::WEB_SERVICE_KIND,
+    kind_name::BOT_KIND,
+    kind_name::INTEGRATION_SERVICE_KIND,
+];
 
 const FORM_PARENTS: &[&str] = &[
     "Catalog",
@@ -337,8 +342,10 @@ impl Owners {
         }
         let route = SourceAssetRegistry.route_by_suffix(kind, suffix)?;
         match route.role() {
-            SourceAssetRole::ManagedApplicationModule
+            SourceAssetRole::OrdinaryApplicationModule
+            | SourceAssetRole::ManagedApplicationModule
             | SourceAssetRole::ExternalConnectionModule
+            | SourceAssetRole::SessionModule
                 if self.configuration_module_group.as_deref() == Some(uuid) =>
             {
                 Some(BodyRole::Module)
@@ -894,6 +901,8 @@ mod tests {
             ("CommonCommand", "2", "0"),
             ("HTTPService", "0", "1"),
             ("WebService", "0", "1"),
+            ("Bot", "1", "0"),
+            ("IntegrationService", "0", "1"),
             ("Sequence", "0", "1"),
         ] {
             let owners: Owners = HashMap::from([(PARENT.to_owned(), kind)]).into();
@@ -911,7 +920,7 @@ mod tests {
             assert_eq!(owners.role(PARENT, help), Some(BodyRole::UnchangedHelp));
         }
 
-        let unmeasured: Owners = HashMap::from([(PARENT.to_owned(), "Bot")]).into();
+        let unmeasured: Owners = HashMap::from([(PARENT.to_owned(), "WebSocketClient")]).into();
         assert!(!unmeasured.admits(PARENT));
         assert_eq!(unmeasured.role(PARENT, "0"), None);
     }
@@ -929,13 +938,11 @@ mod tests {
             .unwrap();
         assert!(owners.admits(PARENT));
         assert!(owners.admits(OTHER));
-        for suffix in ["5", "6"] {
+        for suffix in ["0", "5", "6", "7"] {
             assert_eq!(owners.role(OTHER, suffix), Some(BodyRole::Module));
             assert_eq!(owners.role(PARENT, suffix), None);
         }
-        for suffix in ["0", "3", "7"] {
-            assert_eq!(owners.role(OTHER, suffix), None);
-        }
+        assert_eq!(owners.role(OTHER, "3"), None);
     }
 
     #[test]

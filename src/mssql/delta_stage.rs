@@ -461,22 +461,28 @@ impl Delta {
         let (prefix, ext, modules) = if unit == "configuration.xml" {
             use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
             let modules = [
+                SourceAssetRole::OrdinaryApplicationModule,
                 SourceAssetRole::ExternalConnectionModule,
                 SourceAssetRole::ManagedApplicationModule,
+                SourceAssetRole::SessionModule,
             ]
+            .into_iter()
             .map(|role| {
                 SourceAssetRegistry
                     .route("Configuration", role)
                     .expect("registered application module")
                     .relative_path()
                     .to_ascii_lowercase()
-            });
+            })
+            .collect::<Vec<_>>();
             ("ext/".to_owned(), "ext".to_owned(), modules)
         } else {
             let folder = unit.strip_suffix(".xml")?;
             let ext = format!("{folder}/ext");
-            let modules =
-                ["objectmodule.bsl", "managermodule.bsl"].map(|file| format!("{ext}/{file}"));
+            let modules = ["objectmodule.bsl", "managermodule.bsl"]
+                .into_iter()
+                .map(|file| format!("{ext}/{file}"))
+                .collect();
             (format!("{folder}/"), ext, modules)
         };
         let mut found = false;
@@ -779,6 +785,41 @@ mod tests {
                 .map(|row| row.body_id.as_str())
                 .collect::<Vec<_>>(),
             ["owner.1", "owner.3"]
+        );
+    }
+
+    #[test]
+    fn ordinary_and_session_module_edits_leave_other_configuration_bodies_in_place() {
+        let root = Path::new("R");
+        let mut object = module_object();
+        object.kind = "Configuration".to_owned();
+        object.xml = root.join("Configuration.xml");
+        for (row, file) in object.body_rows.iter_mut().zip([
+            "OrdinaryApplicationModule.bsl",
+            "ManagedApplicationModule.bsl",
+            "Help.xml",
+            "SessionModule.bsl",
+        ]) {
+            row.path = root.join("Ext").join(file);
+        }
+        let mut delta = delta(
+            &[
+                "ext/ordinaryapplicationmodule.bsl",
+                "ext/sessionmodule.bsl",
+                "catalogs/other/ext/managermodule.bsl",
+            ],
+            &[],
+            &[],
+        );
+        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update));
+        assert!(object.metadata_blob.is_empty());
+        assert_eq!(
+            object
+                .body_rows
+                .iter()
+                .map(|row| row.body_id.as_str())
+                .collect::<Vec<_>>(),
+            ["owner.0", "owner.3"]
         );
     }
 

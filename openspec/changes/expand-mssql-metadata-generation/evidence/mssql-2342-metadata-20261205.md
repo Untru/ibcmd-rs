@@ -124,3 +124,54 @@ Both tail-log sets have checksums and meet at the same LSN. SQL Server ended
 counts and SHA-256 digests, `ConfigSave` was empty, and there were no online
 aliases or markers. The new hardware-licensed client read all six updated
 values. This checkpoint ran with the target idle through publication.
+
+## Additional command and configuration modules
+
+Two isolated BSP 3.1.11.309 databases on SQL Server 17.0.1155.3 started
+from the same backup with 9,829 rows in `Config` and an empty stage. The
+input changed eight existing module bodies: commands of a data processor,
+document journal, document, information register, report, and task, plus
+the Configuration ordinary application and session modules. Native partial
+import staged 18 rows. Native `config apply --dynamic=force` created the
+generation in 18,608 ms, consumed the stage and published eight matching
+body aliases.
+
+The candidate used ordinary full-tree import and verified all 12,182 paths.
+It staged eight bodies plus `root`, `version` and `versions`, retaining the
+unselected configuration siblings. The previous binary refused those same
+11 rows without changing any stage digest. The new public dynamic apply
+completed in 10,622 ms and consumed the stage. For each of the eight
+aliases, the complete `info` element and the BSL after line-ending and BOM
+normalization matched both the native comparison and the requested source.
+Compressed streams were distinct. This control measured SQL publication.
+
+Candidate dev SHA-256
+`54b2c2e4b36abc73e5d31efea545b6603f855e6427cde02a4cae9403128f07e8`.
+
+## ERP УХ bot and integration modules
+
+The native 8.3.27.2342 import selected three existing module files from
+ERP УХ 3.3.5.1. It staged nine rows on SQL Server 17.0.1155.3. Each native
+V8 body kept its `info` element and contained the modified BSL. The same
+candidate restored the checksummed staged backup
+`134282c45db101928f3cc75d2e8aad808390dad3dd8ed629d244fac55f08f85f`, verified
+the three active and staged body digests, then executed public dynamic
+apply in 124,548 ms. All three aliases exactly matched the native staged
+compressed bytes and `ConfigSave` was empty. This control used native
+staging and measured publication of the bot `.1` and integration `.0`
+roles.
+
+## Managed WORKER with a polling BSP client
+
+The combined candidate with the scheduler census fix in PR #834 ran on
+8.3.27.2342 and SQL Server 16.0.1220.3. The client kept PID 48392 and RAC
+session `662b41d5-cd7d-453e-84e8-bff1aae33b1c` as worker PID 76948 was
+replaced by 35232. Server calls advanced from 113 to 517. The CLI proved
+the original client's normal exit and cold shutdown. All 16 ordinary
+rows matched the stage digests, `ConfigSave` and online overlays were
+empty, and the private ports had zero remaining listeners.
+
+The polling control recorded 381 old samples, 42 mixed `AAAAAB` samples
+between SQL commit and worker replacement, and 78 new samples. The last
+marker reads the graphical template; the first five read module code. The
+mixed samples fail the generation-consistency control for this cohort.

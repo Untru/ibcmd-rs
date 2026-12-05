@@ -1834,6 +1834,8 @@ mod tests {
             "CommonTemplates/Attachment/Ext/Template.bin",
             "Catalogs/Goods/Forms/Card/Ext/Form.xml",
             "InformationRegisters/Balance/Ext/RecordSetModule.bsl",
+            "Sequences/Balance/Ext/RecordSetModule.bsl",
+            "AccountingRegisters/Balance/Ext/ManagerModule.bsl",
         ] {
             require_supported_main_source_path(
                 path,
@@ -1862,8 +1864,8 @@ mod tests {
         }
         for path in [
             "FilterCriteria/Goods/Forms/Card/Ext/Form.xml",
-            "Sequences/Balance/Ext/RecordSetModule.bsl",
-            "AccountingRegisters/Balance/Ext/ManagerModule.bsl",
+            "FilterCriteria/Goods/Ext/ManagerModule.bsl",
+            "Sequences/Balance/Ext/ObjectModule.bsl",
         ] {
             assert!(
                 require_supported_main_source_path(
