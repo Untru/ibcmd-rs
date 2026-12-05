@@ -159,6 +159,42 @@ pub fn named_local_active_root(
     Ok(Some(root))
 }
 
+/// Complete settled local extension bundle. Admit the entire registry before
+/// the caller starts reading CAS images or constructing output. An inactive
+/// use flag does not omit its stored active image. Preserve the registry's
+/// exact names and order; never silently drop an unsupported member.
+pub fn all_local_active_roots(
+    entries: &[NativeRegistryEntry],
+) -> Result<Vec<(String, CasHash)>, RegistryInventoryError> {
+    validate_native_registry_inventory(entries)?;
+    let mut folded = BTreeSet::new();
+    let mut roots = Vec::new();
+    roots.try_reserve_exact(entries.len()).map_err(|_| {
+        RegistryInventoryError::Invalid("cannot allocate complete extension bundle inventory")
+    })?;
+    for entry in entries {
+        if !folded.insert(entry.name.trim_end_matches(' ').to_lowercase()) {
+            return Err(RegistryInventoryError::Invalid(
+                "ambiguous extension registry name",
+            ));
+        }
+        if entry.scope != 1 || entry.distributed {
+            return Err(RegistryInventoryError::Invalid(
+                "unclassified nonlocal extension in bundle",
+            ));
+        }
+        let root = CasHash::parse_hex(&entry.info.active_cas_root)
+            .map_err(|_| RegistryInventoryError::Invalid("invalid active digest"))?;
+        if root.as_bytes() == &[0; 20] {
+            return Err(RegistryInventoryError::Invalid(
+                "extension has no active configuration image",
+            ));
+        }
+        roots.push((entry.name.clone(), root));
+    }
+    Ok(roots)
+}
+
 /// `None` means the requested exact name is absent. An empty list is
 /// `Some("")`. Validate the entire input before rendering any visible bytes.
 pub fn render_native_registry(

@@ -1,6 +1,9 @@
 //! Named export of one settled local extension from a protected PG snapshot.
 use super::{
-    extension_query::{pg_number, pg_text, postgres_inventory},
+    extension_bundle::{ExtensionBundleReport, write_bundle},
+    extension_query::{
+        pg_number, pg_text, postgres_inventory, require_pg_snapshot, with_pg_read_snapshot,
+    },
     extension_update::{
         read_active_cas_graph,
         sql::{pg_cas, pg_settled, protect_pg},
@@ -20,7 +23,8 @@ use ibcmd_core::{
     storage::{StorageImage, StorageOrigin, StorageProvenance},
 };
 use ibcmd_mssql_extensions::{
-    cas::resolve_cas_storage_image_with_origin, registry::named_local_active_root,
+    cas::{CasHash, resolve_cas_storage_image_with_origin},
+    registry::{all_local_active_roots, named_local_active_root},
 };
 use ibcmd_xml::source_tree::rename_directory_new;
 use std::{
@@ -80,13 +84,7 @@ fn capture(
     let inventory = postgres_inventory(connection)?;
     let root =
         named_local_active_root(&inventory, name)?.ok_or_else(|| MissingExtension(name.into()))?;
-    let (format, rows) = read_active_cas_graph(root, |hash| pg_cas(connection, hash))?;
-    let version = dialect(format, requested)?;
-    let origin = StorageOrigin::new(
-        StorageProfileId::parse("storage:postgres-configcas")?,
-        StorageProvenance::new(&format!("postgres:configcas-root:{root}"))?,
-    );
-    let image = resolve_cas_storage_image_with_origin(root, rows, origin)?;
+    let (image, version) = active_image(connection, root, requested)?;
     let base = crate::mssql_dump::postgres_extension_base_provider(connection)?;
     crate::cancel::check()?;
     Ok(Captured {
@@ -94,6 +92,106 @@ fn capture(
         base,
         version,
     })
+}
+
+fn active_image(
+    connection: &mut PgConnection,
+    root: CasHash,
+    requested: Option<Version>,
+) -> Result<(StorageImage, Version)> {
+    let (format, rows) = read_active_cas_graph(root, |hash| {
+        require_pg_snapshot(connection)?;
+        let parts = pg_cas(connection, hash)?;
+        require_pg_snapshot(connection)?;
+        Ok(parts)
+    })?;
+    let version = dialect(format, requested)?;
+    let origin = StorageOrigin::new(
+        StorageProfileId::parse("storage:postgres-configcas")?,
+        StorageProvenance::new(&format!("postgres:configcas-root:{root}"))?,
+    );
+    let image = resolve_cas_storage_image_with_origin(root, rows, origin)?;
+    crate::cancel::check()?;
+    Ok((image, version))
+}
+
+/// Read and render each registered peer under one protected PostgreSQL
+/// generation. The sink only stages output: this function returns success
+/// after the transaction owner confirms COMMIT, not after the last image.
+fn read_all<S>(
+    target: &PgTarget,
+    requested: Option<Version>,
+    sink: &mut S,
+    register: impl FnOnce(&mut S, &[(String, CasHash)]) -> Result<()>,
+    mut write: impl FnMut(&mut S, &str, &StorageImage, Version, BaseIndexProvider) -> Result<()>,
+) -> Result<()> {
+    with_pg_read_snapshot(target, |connection| {
+        protect_pg(connection, false)?;
+        require_pg_snapshot(connection)?;
+        storage_layout(connection)?;
+        require_pg_snapshot(connection)?;
+        pg_settled(connection)?;
+        require_pg_snapshot(connection)?;
+        let inventory = postgres_inventory(connection)?;
+        let roots = all_local_active_roots(&inventory)?;
+        // Authorize the whole exact directory census before the first image
+        // can be written. An empty inventory is a complete empty bundle.
+        register(sink, &roots)?;
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let base = crate::mssql_dump::postgres_extension_base_provider(connection)?;
+        require_pg_snapshot(connection)?;
+        for (name, root) in roots {
+            crate::cancel::check()?;
+            let (image, version) = active_image(connection, root, requested)
+                .with_context(|| format!("failed to read extension {name:?}"))?;
+            write(sink, &name, &image, version, base.clone())
+                .with_context(|| format!("failed to write extension {name:?}"))?;
+            require_pg_snapshot(connection)?;
+        }
+        crate::cancel::check()?;
+        Ok(())
+    })
+}
+
+pub(crate) fn export_all(
+    target: &PgTarget,
+    output: &Path,
+    requested: Option<Version>,
+) -> Result<ExtensionBundleReport> {
+    write_bundle(output, |writer| {
+        read_all(
+            target,
+            requested,
+            writer,
+            |writer, roots| writer.register_names(roots.iter().map(|(name, _)| name.as_str())),
+            |writer, name, image, version, base| writer.write_image(name, image, version, base),
+        )
+    })
+}
+
+#[cfg(test)]
+pub(super) fn read_bundle_for_wire_test(
+    target: &PgTarget,
+    requested: Option<Version>,
+    registered: &mut Vec<String>,
+    images: &mut Vec<(String, Version, usize)>,
+) -> Result<()> {
+    read_all(
+        target,
+        requested,
+        &mut (registered, images),
+        |sink, roots| {
+            sink.0.extend(roots.iter().map(|(name, _)| name.clone()));
+            Ok(())
+        },
+        |sink, name, image, version, _| {
+            sink.1
+                .push((name.to_owned(), version, image.entries().len()));
+            Ok(())
+        },
+    )
 }
 
 fn snapshot(target: &PgTarget, name: &str, requested: Option<Version>) -> Result<Captured> {

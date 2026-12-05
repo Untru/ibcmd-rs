@@ -194,8 +194,31 @@ pub(super) fn mssql_layout(session: &mut dyn SqlSession) -> Result<()> {
 }
 
 fn postgres(target: &PgTarget) -> Result<Vec<NativeRegistryEntry>> {
+    with_pg_read_snapshot(target, |connection| {
+        pg_snapshot_query(
+            connection,
+            "SET LOCAL search_path=pg_catalog,public",
+            &mut |_| Ok(()),
+        )?;
+        pg_snapshot_query(connection, "SET LOCAL row_security=off", &mut |_| Ok(()))?;
+        pg_snapshot_query(
+            connection,
+            "LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE",
+            &mut |_| Ok(()),
+        )?;
+        postgres_inventory(connection)
+    })
+}
+
+/// Keep one dedicated read-only PostgreSQL transaction for an entire source
+/// capture. The producer may stage private filesystem output, but the caller
+/// may publish it only after this function confirms COMMIT.
+pub(super) fn with_pg_read_snapshot<T>(
+    target: &PgTarget,
+    capture: impl FnOnce(&mut PgConnection) -> Result<T>,
+) -> Result<T> {
     PgClient::new(target.clone()).with_session(|connection| {
-        let result = (|| -> Result<Vec<NativeRegistryEntry>> {
+        let result = (|| -> Result<T> {
             ensure!(
                 connection.transaction_status() == Some(TransactionStatus::Idle),
                 "PostgreSQL registry session is not initially idle"
@@ -206,21 +229,10 @@ fn postgres(target: &PgTarget) -> Result<Vec<NativeRegistryEntry>> {
                 "BEGIN",
                 TransactionStatus::InTransaction,
             )?;
-            pg_snapshot_query(
-                connection,
-                "SET LOCAL search_path=pg_catalog,public",
-                &mut |_| Ok(()),
-            )?;
-            pg_snapshot_query(connection, "SET LOCAL row_security=off", &mut |_| Ok(()))?;
-            pg_snapshot_query(
-                connection,
-                "LOCK TABLE public._extensionsinfo, public._extensionsinfongs IN ACCESS SHARE MODE",
-                &mut |_| Ok(()),
-            )?;
-            let rows = postgres_inventory(connection)?;
+            let captured = capture(connection)?;
             require_pg_snapshot(connection)?;
             pg_transaction_command(connection, "COMMIT", "COMMIT", TransactionStatus::Idle)?;
-            Ok(rows)
+            Ok(captured)
         })();
         result.map_err(|error| abort_pg_snapshot(connection, error))
     })
@@ -273,7 +285,7 @@ fn pg_transaction_command(
     Ok(())
 }
 
-fn require_pg_snapshot(connection: &PgConnection) -> Result<()> {
+pub(super) fn require_pg_snapshot(connection: &PgConnection) -> Result<()> {
     ensure!(
         connection.transaction_status() == Some(TransactionStatus::InTransaction),
         "PostgreSQL lost its extension registry snapshot"
