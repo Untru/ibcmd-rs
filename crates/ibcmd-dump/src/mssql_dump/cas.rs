@@ -171,8 +171,10 @@ impl CasManifest {
         let text = std::str::from_utf8(&plain).map_err(|error| {
             CasGraphError::InvalidManifest(format!("manifest is not UTF-8: {error}"))
         })?;
-        let decoded = crate::mssql_extension_stage::validate_configinfo_manifest(text.as_bytes())
-            .map_err(|error| CasGraphError::InvalidManifest(error.to_string()))?;
+        let decoded = crate::mssql_extension_stage::validate_read_only_sql_configinfo_manifest(
+            text.as_bytes(),
+        )
+        .map_err(|error| CasGraphError::InvalidManifest(error.to_string()))?;
         let mut names = BTreeSet::new();
         let mut entries = Vec::with_capacity(decoded.entries.len());
         for item in decoded.entries {
