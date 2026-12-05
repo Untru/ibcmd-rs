@@ -15,7 +15,8 @@ if ($Database -notmatch '^ibcmd_rs_05_trace_[a-z0-9_]+$') { throw "trace-track l
 $env:DDL_LOCK_TRACK = 'trace'
 . 'F:\ibcmd\lab\04\restructure\tools\native_lock.ps1'
 $k = 'F:\ibcmd\lab\05\s1g\kit'
-$dir = "F:\ibcmd\lab\05\s1g\n\$Case"
+$caseRoot = if ($env:IBCMD_RS_S1G_CASE_DIR) { $env:IBCMD_RS_S1G_CASE_DIR } else { 'F:\ibcmd\lab\05\s1g\n' }
+$dir = Join-Path $caseRoot $Case
 $ibcmd = 'C:\Program Files\1cv8\8.3.27.2214\bin\ibcmd.exe'
 $data = "$k\ibdata\$Database"
 New-Item -ItemType Directory -Force $data, "$k\logs", "$k\out" | Out-Null

@@ -142,6 +142,43 @@ fn assert_structure(sql: &mut String, table: &PhysicalTable, suffix: &str) {
     );
 }
 
+/// A predefined-state heap is copied with its platform-owned columns and rows.
+/// Refuse physical catalog entries and storage options that a drop and
+/// recreate using `create_table_sql` would discard or change.
+pub(super) fn guard_predefined_state(sql: &mut String, table: &PhysicalTable) {
+    assert_structure(sql, table, "");
+    let object = format!("OBJECT_ID(N'dbo.{}', N'U')", table.name);
+    assert_that(
+        sql,
+        &format!(
+            "EXISTS (SELECT 1 FROM sys.objects WHERE parent_object_id = {object}) OR \
+             EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = {object} AND index_id > 0) OR \
+             EXISTS (SELECT 1 FROM sys.columns WHERE object_id = {object} AND \
+               (is_identity = 1 OR is_computed = 1 OR default_object_id <> 0 OR rule_object_id <> 0 OR \
+                is_sparse = 1 OR is_column_set = 1 OR is_filestream = 1 OR \
+                (collation_name IS NOT NULL AND collation_name <> CONVERT(sysname, DATABASEPROPERTYEX(DB_NAME(), 'Collation'))))) OR \
+             NOT EXISTS (SELECT 1 FROM sys.indexes i JOIN sys.filegroups f ON f.data_space_id = i.data_space_id \
+               WHERE i.object_id = {object} AND i.index_id = 0 AND f.is_default = 1) OR \
+             EXISTS (SELECT 1 FROM sys.partitions WHERE object_id = {object} AND \
+               (data_compression <> 0 OR partition_number <> 1)) OR \
+             EXISTS (SELECT 1 FROM sys.stats WHERE object_id = {object} AND user_created = 1) OR \
+             EXISTS (SELECT 1 FROM sys.tables t WHERE t.object_id = {object} AND \
+               (is_tracked_by_cdc = 1 OR lock_escalation <> 1 OR large_value_types_out_of_row = 1 OR \
+                text_in_row_limit <> 0 OR is_memory_optimized = 1 OR is_filetable = 1 OR temporal_type <> 0 OR \
+                ISNULL(filestream_data_space_id, 0) <> 0 OR \
+                (lob_data_space_id <> 0 AND NOT EXISTS (SELECT 1 FROM sys.filegroups f \
+                  WHERE f.data_space_id = t.lob_data_space_id AND f.is_default = 1)))) OR \
+             EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 1 AND major_id = {object}) OR \
+             EXISTS (SELECT 1 FROM sys.database_permissions WHERE class = 1 AND major_id = {object})"
+        ),
+        code::STRUCTURE,
+        &format!(
+            "{} has unsupported dependent schema entries or storage options",
+            table.name
+        ),
+    );
+}
+
 /// T-SQL that assigns to `@ext_<which>` the fingerprint of everything the extensions keep (S1-I,
 /// `restructure::extensions::fingerprint` in T-SQL): the `SchemaStorage` rows but the main one, the
 /// `Params` rows `DBNames*-Ext-*`, count and checksum of `_ExtensionsInfo`, `_ExtensionsRestruct` and
@@ -251,6 +288,9 @@ impl Plan {
                 code::TABLE_STATE,
                 &format!("the table {name} is missing or {name}NG is left over"),
             );
+            if table.copies_predefined_state() {
+                guard_predefined_state(&mut sql, &table.table);
+            }
         }
 
         writeln!(sql, "-- restructure: the new generation").unwrap();
