@@ -240,7 +240,9 @@ fn file_header(row: &ibcmd_filedb::ConfigRow) -> Header {
 }
 
 fn file(path: &Path) -> Result<Vec<String>> {
-    let mut db = ibcmd_filedb::FileDb::open(path)?;
+    let mut db = ibcmd_filedb::FileDb::open_source(path, || {
+        crate::cancel::check().map_err(|error| ibcmd_filedb::Error::Refused(error.to_string()))
+    })?;
     let active = db
         .config_headers("CONFIG")?
         .iter()
@@ -462,13 +464,14 @@ fn ms_header(row: &crate::sql::SqlRow) -> Result<Header> {
 }
 fn ms_layout(session: &mut dyn SqlSession) -> Result<()> {
     let mut seen = BTreeSet::new();
-    session.read_rows("SELECT t.name,c.column_id,c.name,TYPE_NAME(c.system_type_id),CONVERT(bigint,c.max_length),CONVERT(bigint,c.scale),CASE WHEN c.is_nullable=0 AND c.is_computed=0 AND c.is_identity=0 AND c.user_type_id=c.system_type_id THEN 1 ELSE 0 END FROM sys.tables t JOIN sys.columns c ON c.object_id=t.object_id WHERE t.object_id IN (OBJECT_ID(N'dbo.Config',N'U'),OBJECT_ID(N'dbo.ConfigSave',N'U'))", &[], &mut |row| {
-        ensure!(row.values.len() == 7, "invalid SQL Server Config catalog result");
+    session.read_rows("SELECT t.name,c.column_id,c.name,ty.name,CONVERT(bigint,c.max_length),CONVERT(bigint,c.precision),CONVERT(bigint,c.scale),CASE WHEN c.is_nullable=0 AND c.is_computed=0 AND c.is_identity=0 AND c.is_sparse=0 AND c.is_column_set=0 AND c.is_rowguidcol=0 AND c.is_hidden=0 AND c.is_filestream=0 AND c.generated_always_type=0 AND c.user_type_id=c.system_type_id AND ty.is_user_defined=0 THEN 1 ELSE 0 END FROM sys.tables t JOIN sys.columns c ON c.object_id=t.object_id JOIN sys.types ty ON ty.user_type_id=c.user_type_id WHERE t.object_id IN (OBJECT_ID(N'dbo.Config',N'U'),OBJECT_ID(N'dbo.ConfigSave',N'U'))", &[], &mut |row| {
+        ensure!(row.values.len() == 8, "invalid SQL Server Config catalog result");
         let table = row.text(0)?;
         let ordinal = usize::try_from(row.i64(1)?)?;
         ensure!(matches!(table,"Config"|"ConfigSave") && seen.insert((table.to_owned(),ordinal)), "ambiguous SQL Server Config catalog");
-        let (name, ty, width) = ordinal.checked_sub(1).and_then(|i| Layout::MSSQL_STORAGE_COLUMNS.get(i)).context("extra SQL Server Config column")?;
-        ensure!(row.text(2)? == *name && row.text(3)? == *ty && width.is_none_or(|n| row.i64(4).is_ok_and(|v| v == n)) && row.i64(5)? == 0 && row.i64(6)? == 1, "unclassified SQL Server Config column");
+        let expected = ordinal.checked_sub(1).and_then(|i| Layout::MSSQL_STORAGE_COLUMNS.get(i)).context("extra SQL Server Config column")?;
+        ensure!(expected == &(row.text(2)?, row.text(3)?, row.i64(4)?, row.i64(5)?, row.i64(6)?)
+            && row.i64(7)? == 1, "unclassified SQL Server Config column");
         Ok(())
     })?;
     ensure!(

@@ -1,5 +1,5 @@
 //! Complete own extension directory bundle output, shared by physical readers.
-use super::extension_output::atomic_output;
+use super::extension_output::atomic_output_verified;
 use crate::{
     legacy_version::InfobaseConfigSourceVersion as Version,
     mssql_dump::{StorageImageSourceExportReport, extension::BaseIndexProvider},
@@ -350,6 +350,7 @@ impl BundleWriter {
         let mut seen = BTreeSet::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
+            crate::infobase::export_commands::validate_unlinked_path(&entry.path())?;
             let name = entry
                 .file_name()
                 .into_string()
@@ -371,24 +372,12 @@ impl BundleWriter {
                 );
                 continue;
             }
-            // A renderer's own partial files may be cleaned after an error,
-            // but a link or special file is never an admitted source asset.
-            let mut directories = vec![entry.path()];
-            while let Some(directory) = directories.pop() {
-                for child in fs::read_dir(&directory)? {
-                    let child = child?;
-                    let kind = child.file_type()?;
-                    crate::infobase::export_commands::validate_unlinked_path(&child.path())?;
-                    ensure!(
-                        kind.is_file() || kind.is_dir(),
-                        "unclassified bundle output entry"
-                    );
-                    if kind.is_dir() {
-                        directories.try_reserve(1)?;
-                        directories.push(child.path());
-                    }
-                }
-            }
+            // Without the complete renderer report, the identity of the
+            // directory is known but the ownership of its contents is not.
+            ensure!(
+                fs::read_dir(entry.path())?.next().transpose()?.is_none(),
+                "incomplete extension source has unbound contents"
+            );
         }
         ensure!(
             seen.iter().eq(self.created.keys()),
@@ -397,10 +386,16 @@ impl BundleWriter {
         Ok(())
     }
 
-    fn finish(self) -> Result<Vec<ExtensionBundleEntry>> {
-        let expected = self.expected.context("extension bundle has no inventory")?;
-        ensure!(self.completed == expected, "extension bundle is incomplete");
-        Ok(self.entries)
+    fn finish(self) -> Result<Self> {
+        let expected = self
+            .expected
+            .as_ref()
+            .context("extension bundle has no inventory")?;
+        ensure!(
+            &self.completed == expected,
+            "extension bundle is incomplete"
+        );
+        Ok(self)
     }
 }
 
@@ -409,7 +404,7 @@ pub(crate) fn write_bundle(
     producer: impl FnOnce(&mut BundleWriter) -> Result<()>,
 ) -> Result<ExtensionBundleReport> {
     let output = std::path::absolute(output)?;
-    let extensions = atomic_output(
+    let completed = atomic_output_verified(
         &output,
         || Ok(()),
         |(), payload| {
@@ -427,10 +422,11 @@ pub(crate) fn write_bundle(
             produced?;
             writer.finish()
         },
+        |writer| writer.check_custody(true).context(UnboundBundleTree),
     )?;
     Ok(ExtensionBundleReport {
         output_dir: output,
-        extensions,
+        extensions: completed.entries,
     })
 }
 

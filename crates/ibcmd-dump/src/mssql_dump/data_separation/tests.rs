@@ -459,14 +459,17 @@ impl SqlSession for MockMs {
         };
         if query.starts_with("SELECT t.name,c.column_id") {
             for table in ["Config", "ConfigSave"] {
-                for (n, (name, ty, width)) in Layout::MSSQL_STORAGE_COLUMNS.iter().enumerate() {
+                for (n, (name, ty, width, precision, scale)) in
+                    Layout::MSSQL_STORAGE_COLUMNS.iter().enumerate()
+                {
                     emit(vec![
                         text(table),
                         V::Int((n + 1) as i64),
                         text(name),
                         text(ty),
-                        V::Int(width.unwrap_or(8)),
-                        V::Int(0),
+                        V::Int(*width),
+                        V::Int(*precision),
+                        V::Int(*scale),
                         V::Int(
                             if self.scenario == Scenario::WrongColumn && *name == "BinaryData" {
                                 0

@@ -303,6 +303,15 @@ pub(crate) fn atomic_output<P, T>(
     prepare: impl FnOnce() -> Result<P>,
     render: impl FnOnce(P, &Path) -> Result<T>,
 ) -> Result<T> {
+    atomic_output_verified(output, prepare, render, |_| Ok(()))
+}
+
+pub(super) fn atomic_output_verified<P, T>(
+    output: &Path,
+    prepare: impl FnOnce() -> Result<P>,
+    render: impl FnOnce(P, &Path) -> Result<T>,
+    verify: impl FnOnce(&T) -> Result<()>,
+) -> Result<T> {
     let output = std::path::absolute(output)?;
     let output = output.as_path();
     let expected = destination(output)?;
@@ -389,6 +398,28 @@ pub(crate) fn atomic_output<P, T>(
                 .unwrap_or(&nearest_identity)
             && file_identity(&open_parent_guard(parent)?)? == parent_identity,
         "extension export output parent identity changed"
+    );
+    if let Err(error) = verify(&result) {
+        if error
+            .downcast_ref::<super::extension_bundle::UnboundBundleTree>()
+            .is_some()
+        {
+            stage.preserve = true;
+            return Err(error.context(format!(
+                "extension output stage preserved at {}",
+                stage.path.display()
+            )));
+        }
+        return Err(error);
+    }
+    // The verifier may have streamed a large complete source tree. On Unix,
+    // a held directory descriptor does not pin the path against rename.
+    parents.require_owned()?;
+    validate_unlinked_path(output)?;
+    ensure!(
+        directory_identity(nearest)? == nearest_identity
+            && directory_identity(parent)? == parent_identity,
+        "extension output ancestor changed during final verification"
     );
     publish(&mut stage, &payload, &payload_identity, output, expected)?;
     parents.keep = true;
