@@ -304,6 +304,10 @@ fn rows_with_owner_attributes(
 }
 
 fn stage(scratch: &Scratch, rows: BTreeMap<String, Vec<u8>>) {
+    stage_with_deleted(scratch, rows, &[]);
+}
+
+fn stage_with_deleted(scratch: &Scratch, rows: BTreeMap<String, Vec<u8>>, removed: &[&str]) {
     let mut rows = rows
         .into_iter()
         .map(|(file_name, binary)| ConfigRow {
@@ -316,7 +320,11 @@ fn stage(scratch: &Scratch, rows: BTreeMap<String, Vec<u8>>) {
             binary,
         })
         .collect::<Vec<_>>();
-    let deleted = deflate("\u{feff}0".as_bytes()).unwrap();
+    let mut deleted = format!("\u{feff}{}", removed.len());
+    for id in removed {
+        deleted.push_str(&format!(",\"{id}\",1"));
+    }
+    let deleted = deflate(deleted.as_bytes()).unwrap();
     rows.push(ConfigRow {
         file_name: "deleted".into(),
         part_no: 0,
@@ -469,6 +477,212 @@ fn exact_1529_file_apply_publishes_the_reserved_name_and_repeat() {
     }
 }
 
+#[test]
+fn exact_1529_retired_field_is_reusable_only_after_the_next_allocation() {
+    verify_catalog_retirement(
+        BootstrapProfile::Platform85,
+        crate::restructure::plan::NameAllocation::Platform85_1529,
+    );
+}
+
+#[test]
+fn platform83_retired_fields_remain_append_only() {
+    verify_catalog_retirement(
+        BootstrapProfile::Platform83,
+        crate::restructure::plan::NameAllocation::AppendOnly,
+    );
+}
+
+fn verify_catalog_retirement(
+    profile: BootstrapProfile,
+    policy: crate::restructure::plan::NameAllocation,
+) {
+    let scratch = fixture();
+    stage(&scratch, rows_with_target(&scratch, profile, 0, "", true));
+    file_apply::apply(&scratch.0, Some(profile)).unwrap();
+    let ids = (0..5)
+        .map(|i| uuid::Uuid::from_u128(0x8750_3100 + i).to_string())
+        .collect::<Vec<_>>();
+    let attributes = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            ATTRIBUTE
+                .replace("9ce70b7a-323a-4aee-b905-14c77f7acba5", id)
+                .replace(
+                    "<Name>StableText</Name>",
+                    &format!("<Name>Retirement{i}</Name>"),
+                )
+        })
+        .collect::<Vec<_>>();
+    let image = scratch.0.join("1Cv8.1CD");
+    let names = || {
+        DbNames::parse_row(
+            &FileDb::open(&scratch.0)
+                .unwrap()
+                .config_rows("PARAMS")
+                .unwrap()
+                .into_iter()
+                .find(|row| row.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap()
+    };
+    let publish = |members: &[usize], removed: &[&str]| {
+        let source = members
+            .iter()
+            .map(|&i| attributes[i].as_str())
+            .collect::<String>();
+        stage_with_deleted(
+            &scratch,
+            rows_with_target(&scratch, profile, 0, &source, true),
+            removed,
+        );
+        let preimage = fs::read(&image).unwrap();
+        let report = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+            .unwrap_or_else(|error| panic!("members={members:?}, removed={removed:?}: {error:#}"));
+        assert_eq!(report.restructured_tables, 1);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            preimage
+        );
+        let settled = fs::read(&image).unwrap();
+        assert!(
+            file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy,)
+                .unwrap()
+                .nothing_to_apply
+        );
+        assert_eq!(fs::read(&image).unwrap(), settled);
+        names()
+    };
+
+    let initial_max = names().max;
+    let reusable = policy == crate::restructure::plan::NameAllocation::Platform85_1529;
+    let expected = if reusable {
+        assert_eq!(initial_max, 57);
+        [55, 56, 58, 59, 55]
+    } else {
+        [
+            initial_max + 1,
+            initial_max + 2,
+            initial_max + 3,
+            initial_max + 4,
+            initial_max + 5,
+        ]
+    };
+    let physical = |index: usize| format!("_FLD{}", expected[index]);
+    assert_eq!(
+        publish(&[0], &[]).number_of(&ids[0], "Fld"),
+        Some(expected[0])
+    );
+    assert_eq!(
+        publish(&[0, 1], &[]).number_of(&ids[1], "Fld"),
+        Some(expected[1])
+    );
+    let live = publish(&[0, 1, 2], &[]);
+    assert_eq!(live.number_of(&ids[2], "Fld"), Some(expected[2]));
+    assert_eq!(live.max, expected[2]);
+
+    let db = FileDb::open(&scratch.0).unwrap();
+    let host = db
+        .tables()
+        .find(|table| table.fields.iter().any(|f| f.name == physical(0)))
+        .unwrap()
+        .clone();
+    let row = host
+        .fields
+        .iter()
+        .map(|field| match field.kind {
+            FieldKind::Binary => Cell::Binary(vec![
+                if field.name == "_IDRREF" { 4 } else { 0 };
+                field.length as usize
+            ]),
+            FieldKind::RowVersion => Cell::RowVersion([0; 16]),
+            FieldKind::Bool => Cell::Bool(false),
+            FieldKind::VarString => Cell::String(
+                if field.name == physical(0) {
+                    "retired"
+                } else {
+                    "keep"
+                }
+                .into(),
+            ),
+            ref kind => panic!("unexpected Catalog column type {kind:?}"),
+        })
+        .collect::<Vec<_>>();
+    drop(db);
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Rows {
+            table: &host.name,
+            rows: &[row],
+        }])
+        .unwrap();
+    let record = || {
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let fields = db.table(&host.name).unwrap().fields.clone();
+        let row = db.rows(&host.name).unwrap().remove(0);
+        db.verify_table_indexes(&host.name).unwrap();
+        fields
+            .into_iter()
+            .zip(row)
+            .filter(|(f, _)| f.kind != FieldKind::RowVersion)
+            .map(|(f, value)| (f.name, value))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut preserved = record();
+    assert_eq!(
+        preserved.remove(&physical(0)),
+        Some(Cell::String("retired".into()))
+    );
+    let removed = publish(&[1, 2], &[&ids[0]]);
+    assert_eq!(
+        removed, live,
+        "retirement itself must retain the historical name"
+    );
+    assert_eq!(record(), preserved);
+
+    let next = publish(&[1, 2, 3], &[]);
+    assert_eq!(next.number_of(&ids[3], "Fld"), Some(expected[3]));
+    assert_eq!(next.max, expected[3]);
+    assert_eq!(
+        next.number_of(&ids[0], "Fld"),
+        (!reusable).then_some(expected[0])
+    );
+    preserved.insert(physical(3), Cell::String(String::new()));
+    assert_eq!(record(), preserved);
+
+    let reused = publish(&[1, 2, 3, 4], &[]);
+    assert_eq!(reused.number_of(&ids[4], "Fld"), Some(expected[4]));
+    assert_eq!(reused.max, expected[3].max(expected[4]));
+    preserved.insert(physical(4), Cell::String(String::new()));
+    assert_eq!(
+        record(),
+        preserved,
+        "reused field must receive its empty default, never a retired value"
+    );
+    for index in 1..=3 {
+        assert_eq!(reused.number_of(&ids[index], "Fld"), Some(expected[index]));
+    }
+    // An unrelated deletion identity is not a license to retire a live name.
+    let bogus = uuid::Uuid::from_u128(0x8750_3199).to_string();
+    let source = attributes[2..].concat();
+    stage_with_deleted(
+        &scratch,
+        rows_with_target(&scratch, profile, 0, &source, true),
+        &[&bogus],
+    );
+    let preimage = fs::read(&image).unwrap();
+    let backup = fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap();
+    assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
+    assert_eq!(fs::read(&image).unwrap(), preimage);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        backup
+    );
+}
+
 fn staged_with_target(
     profile: BootstrapProfile,
     include_target: bool,
@@ -591,6 +805,15 @@ fn populated_reference_additions_preserve_registrationless_exchange_plan() {
 
 #[test]
 fn populated_document_and_exchange_plan_own_reference_attributes() {
+    verify_populated_document_and_exchange_plan_fields(false);
+}
+
+#[test]
+fn populated_document_and_exchange_plan_remove_own_reference_attributes() {
+    verify_populated_document_and_exchange_plan_fields(true);
+}
+
+fn verify_populated_document_and_exchange_plan_fields(verify_removal: bool) {
     use crate::restructure::plan::NameAllocation;
     let targets = EXTRA_REFERENCE_TARGETS
         .iter()
@@ -797,6 +1020,112 @@ fn populated_document_and_exchange_plan_own_reference_attributes() {
         assert_eq!(
             fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
             before
+        );
+        let applied = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        assert!(
+            file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+                .unwrap()
+                .nothing_to_apply
+        );
+        assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), applied);
+
+        if !verify_removal {
+            continue;
+        }
+        // Do not remove only empty columns: give each retired field a real
+        // reference value, then verify all original cells and indexes survive.
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let populated = old
+            .iter()
+            .zip(&ids)
+            .map(|((prior, _), id)| {
+                let field = format!("_FLD{}RREF", names_after.number_of(id, "Fld").unwrap());
+                let position = db
+                    .table(&prior.name)
+                    .unwrap()
+                    .fields
+                    .iter()
+                    .position(|f| f.name == field)
+                    .unwrap();
+                let mut rows = db.rows(&prior.name).unwrap();
+                for row in &mut rows {
+                    row[position] = Cell::Binary(vec![9; 16]);
+                }
+                (prior.name.clone(), rows)
+            })
+            .collect::<Vec<_>>();
+        drop(db);
+        let writes = populated
+            .iter()
+            .map(|(name, rows)| Mutation::Rows { table: name, rows })
+            .collect::<Vec<_>>();
+        open_for_write(&scratch.0).unwrap().mutate(&writes).unwrap();
+        stage_with_deleted(
+            &scratch,
+            rows_with_owner_attributes(&scratch, profile, 12, "", false, &targets, &[]),
+            &[ids[0].as_str(), ids[1].as_str()],
+        );
+        let before_removal = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+        let removed = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+            .unwrap_or_else(|error| panic!("{profile:?} own field retirement: {error:#}"));
+        assert_eq!(removed.restructured_tables, 2);
+        let mut db = FileDb::open(&scratch.0).unwrap();
+        let params = db.config_rows("PARAMS").unwrap();
+        let retired_names = DbNames::parse_row(
+            &params
+                .iter()
+                .find(|r| r.file_name == "DBNames")
+                .unwrap()
+                .binary,
+        )
+        .unwrap();
+        assert_eq!(
+            retired_names, names_after,
+            "the deletion apply must retain historical numbers"
+        );
+        let plain = |name: &str| {
+            crate::restructure::names::inflate(
+                &params.iter().find(|r| r.file_name == name).unwrap().binary,
+            )
+            .unwrap()
+        };
+        let registry = crate::mssql_config_apply::si::parse(&plain(
+            crate::restructure::registry::REGISTRY_ROW,
+        ))
+        .unwrap();
+        let model = crate::restructure::xdto::Model::open(&plain(
+            ibcmd_restructure::service_cache::rows::XDTO,
+        ))
+        .unwrap();
+        let xml = std::str::from_utf8(model.xml()).unwrap();
+        for (id, name) in ids.iter().zip(["DocumentRefField", "NodeRefField"]) {
+            assert!(registry.index_of(id).is_none());
+            assert!(
+                !xml.contains(&crate::restructure::caches::xdto_types::reference_property(
+                    name,
+                    "CatalogRef.CovTemplate",
+                    false
+                ))
+            );
+        }
+        for (prior, rows) in &old {
+            let actual = db.table(&prior.name).unwrap().clone();
+            assert_eq!(actual.fields, prior.fields);
+            let current = db.rows(&prior.name).unwrap();
+            assert_eq!(current.len(), rows.len());
+            for (before, after) in rows.iter().zip(&current) {
+                for (field, (before, after)) in prior.fields.iter().zip(before.iter().zip(after)) {
+                    if field.kind != FieldKind::RowVersion {
+                        assert_eq!(before, after, "{} {}", prior.name, field.name);
+                    }
+                }
+            }
+            db.verify_table_indexes(&prior.name).unwrap();
+        }
+        drop(db);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+            before_removal
         );
         let applied = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
         assert!(

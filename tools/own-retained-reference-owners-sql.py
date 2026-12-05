@@ -137,6 +137,78 @@ class Case(REF.Case):
         self.receipt['publication']=proof
         self.record()
 
+    def retire_fields(self, source, original_ids, tables, artifacts):
+        """Exercise the inverse on the very same populated owned database."""
+        db=self.own_db
+        proof=self.receipt['publication']
+        for kind,_,_,_,_,_ in OWNERS:
+            table=tables[kind]
+            number=proof[kind]['allocation']
+            column='_fld'+str(number)+'rref'
+            require(re.fullmatch(r'_(?:document|node)\d+',table,re.I) and re.fullmatch(r'_fld\d+rref',column),'unbound retirement target')
+            self.custody('populate-retire-'+kind+'-custody',db)
+            if self.backend=='mssql':
+                self.ms('populate-retire-'+kind,f"SET NOCOUNT ON; UPDATE [{db.name}].dbo.[{table}] SET [{column}]=0x"+'09'*16+';')
+            else:
+                self.pg('populate-retire-'+kind,db.name,f'UPDATE public."{table}" SET "{column}"=decode(repeat(\'09\',16),\'hex\');')
+        before=self.capture('retirement-before')
+        pk={kind:self.owner_primary('retirement-pk-before-'+kind,table) for kind,table in tables.items()}
+        authored=self.run/'retirement-source'
+        REF.write_tree(authored,source)
+        self.import_source('retirement-import',authored)
+        staged=self.capture('retirement-staged')
+        self.stage_change('retirement-only-stage',before,staged)
+        backup=db.directory/'retirement.bak' if self.backend=='mssql' else None
+        previous=set(artifacts.iterdir()) if artifacts.is_dir() else set()
+        self.structural_apply('retirement-apply',staged,backup)
+        artifact=None
+        if not backup:
+            created=set(artifacts.iterdir())-previous
+            require(len(created)==1,'missing sole retirement recovery artifact')
+            artifact=next(iter(created))
+        after=self.capture('retirement-applied')
+        require(SQL.stage_empty(after),'retirement left ConfigSave')
+        hosts={table.lower() for table in tables.values()}
+        delta=SQL.differences(before,after)
+        require({name.lower() for name in delta['nonservice_tables_changed']}<=hosts|{'dbschema','schemastorage'},'retirement changed unrelated data')
+        require(other_catalog(before['catalog'],hosts)==other_catalog(after['catalog'],hosts),'retirement changed unrelated physical catalog')
+        require(REF.allocation_rows(before)==REF.allocation_rows(after),'removal apply must retain DBNames allocations')
+        registry=SQL.registry_plain(after).decode('utf-8-sig')
+        retired={}
+        for kind,_,_,name,identity,target in OWNERS:
+            table=tables[kind];column='_fld'+str(proof[kind]['allocation'])+'rref'
+            sortkey='_number' if kind=='Document' else '_code'
+            old=sorted(REF.rows(before,table),key=lambda row:row[sortkey])
+            new=sorted(REF.rows(after,table),key=lambda row:row[sortkey])
+            nonempty={'binary':base64.b64encode(bytes([9])*16).decode('ascii')} if self.backend=='mssql' else '\\x'+'09'*16
+            require(len(old)==len(new)==2,'retirement lost populated owner records')
+            for prior,current in zip(old,new,strict=True):
+                require(prior[column]==nonempty,'retired field was not populated')
+                require(set(current)==set(prior)-{column} and all(current[k]==v for k,v in prior.items() if k not in (column,'_version')),'retirement changed retained owner values')
+                require(current['_version']!=prior['_version'] if self.backend=='mssql' else current['_version']==0,'retirement rowversion policy differs')
+            old_def=REF.catalog_for(before['catalog'],table,True)
+            new_def=REF.catalog_for(after['catalog'],table,True)
+            key='column' if self.backend=='mssql' else 'column_name'
+            require([c for c in old_def['columns'] if c[key].lower()!=column]==new_def['columns'],'retirement changed retained column definitions')
+            pk_after=self.owner_primary('retirement-pk-after-'+kind,table)
+            require(self.owner_indexes(old_def['indexes'],table,pk[kind])==self.owner_indexes(new_def['indexes'],table,pk_after),'retirement changed owner indexes')
+            require(name not in xdto(after,kind) and str(identity).lower() not in registry.lower(),'retired property or registry identity remains')
+            retired[kind]={'rows':len(new),'allocation':proof[kind]['allocation'],'nonempty_before':True,'cache_removed':True}
+        out=self.run/'retirement-export'
+        self.export('retirement-export',out)
+        require(REF.source_tree(out)==source,'retired owner canonical source differs')
+        ids,_=OWN.dump_info((out/'ConfigDumpInfo.xml').read_bytes(),self.profile)
+        require(ids==original_ids,'retirement changed retained metadata identities')
+        self.apply('retirement-repeat',after)
+        self.exact('retirement-repeat-exact',after,self.capture('retirement-repeated'))
+        if backup:
+            self.restore_backup(backup)
+        else:
+            self.recover('retirement-restore-generation',artifact)
+        self.exact('retirement-recovered-stage',staged,self.capture('retirement-recovered'))
+        self.receipt.update(retirement=retired,exact_retirement_source=True,exact_retirement_recovery=True)
+        self.record()
+
     def run_case(self):
         db=self.own_db
         authored=self.run/'initial-source'
@@ -180,11 +252,14 @@ class Case(REF.Case):
         require(set(new_ids)-set(old_ids)==set(added) and all(new_ids[k][0]==v for k,v in added.items()),'new owner identities differ')
         self.apply('repeat',after)
         self.exact('repeat-exact',after,self.capture('repeated'))
-        if backup:
-            self.restore_backup(backup)
+        if self.args.retire_fields:
+            self.retire_fields(source,old_ids,tables,artifacts)
         else:
-            self.recover('restore-generation',artifact)
-        self.exact('recovered-stage',staged,self.capture('recovered'))
+            if backup:
+                self.restore_backup(backup)
+            else:
+                self.recover('restore-generation',artifact)
+            self.exact('recovered-stage',staged,self.capture('recovered'))
         self.receipt.update(success=True,native_invocations=0,exact_source=True,exact_recovery=True)
         self.record()
 
@@ -194,6 +269,7 @@ def main():
     p.add_argument('--binary',required=True,type=Path);p.add_argument('--binary-sha256',required=True);p.add_argument('--commit',required=True)
     p.add_argument('--backend',choices=('mssql','postgres','all'),default='all');p.add_argument('--profile',action='append',choices=REF.PROFILES)
     p.add_argument('--sqlcmd',type=Path,default=shutil.which('sqlcmd'));p.add_argument('--execute',action='store_true');p.add_argument('--confirm-owned-targets',action='store_true')
+    p.add_argument('--retire-fields',action='store_true',help='seed and remove the added own reference fields, verify exact recovery of the removal')
     args=p.parse_args()
     require(__debug__ and os.name=='nt' and LAB.resolve(strict=True).drive.upper()=='F:','owned F lab required')
     args.binary=args.binary.resolve(strict=True)
@@ -218,7 +294,7 @@ def main():
     if not args.execute:return 0
     require(args.confirm_owned_targets and eligible,'owned confirmation and reserve required')
     root=LAB/('own-reference-owners-sql-'+uuid.uuid4().hex);root.mkdir();print(root,flush=True)
-    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'fixture_commit':pin[2],'native_invocations':0,'complete':False,'cases':[]};SQL.save(root/'manifest.json',manifest)
+    manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),'fixture_commit':pin[2],'native_invocations':0,'scope':'owner-retirement' if args.retire_fields else 'owner-addition','complete':False,'cases':[]};SQL.save(root/'manifest.json',manifest)
     for profile in profiles:
         for backend in backends:
             case=Case(args,root,backend,(profile,'owner-fields',REPO,REPO,{'source':plans[profile]},{'source':plans[profile]},None))

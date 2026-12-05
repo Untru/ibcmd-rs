@@ -162,6 +162,12 @@ and `verify-change` / `review-change` to each integrated increment.
   proves populated File engine controls, both File CLI lifecycles and four
   populated SQL lifecycles with exact source, repeat and recovery; broader
   owner changes and SQL refusal coverage remain open.
+- [ ] 3b2b4. Complete own-field retirement for represented retained owners,
+  preserve the removal-stage ledger and qualify delayed historical DBNames
+  cleanup/reuse in explicit 1529, keeping append-only 27 unchanged. Prove
+  populated deletion, later allocation, exact caches, repeat and recovery
+  across all six backend/profile routes, with corrupt-census refusal.
+  See [retirement design](design-retained-field-retirement.md).
 - [x] 5a. In `crates/ibcmd-restructure/src/`, render PostgreSQL DDL from the
   existing typed physical table model, without translating T-SQL. Test
   every represented column/index type, quoting, defaults and unsupported

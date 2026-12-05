@@ -93,6 +93,26 @@ def run_case(args, root, root_identity, profile, manifest, editor, declarations)
         settled = HELPER.sha(file)
         invoke('repeat', database, 'config', 'apply', '--dynamic=disable', '--force')
         require(HELPER.sha(file) == settled, 'File repeat changed database')
+        expected_recovery = edited
+        if args.retire_fields:
+            # The removal preimage (including a populated-stage backup in
+            # the engine tests) becomes the recovery target for this cohort.
+            retire = work / 'retirement-source'
+            REF.write_tree(retire, baseline)
+            invoke('retirement-import', database, 'config', 'import', retire)
+            staged = HELPER.sha(file)
+            invoke('retirement-apply', database, 'config', 'apply', '--dynamic=disable', '--force')
+            require(HELPER.sha(backup) == staged, 'File retirement backup differs from staged preimage')
+            retirement_out = work / 'retirement-export'
+            invoke('retirement-export', database, 'config', 'export', retirement_out)
+            require(REF.source_tree(retirement_out) == baseline, 'retired File owner source differs')
+            retired_ids, _ = OWN.dump_info((retirement_out/'ConfigDumpInfo.xml').read_bytes(), profile)
+            require(retired_ids == before_ids, 'File retirement changed retained metadata identities')
+            settled = HELPER.sha(file)
+            invoke('retirement-repeat', database, 'config', 'apply', '--dynamic=disable', '--force')
+            require(HELPER.sha(file) == settled, 'File retirement repeat changed database')
+            expected_recovery = baseline
+            case['retired_reference_attributes'] = len(declarations)
         restored = work / 'restored'
         restored.mkdir()
         restore_file = restored / file.name
@@ -102,7 +122,7 @@ def run_case(args, root, root_identity, profile, manifest, editor, declarations)
         invoke('restored-reapply', restored, 'config', 'apply', '--dynamic=disable', '--force')
         recovery_out = work / 'recovered-out'
         invoke('restored-export', restored, 'config', 'export', recovery_out)
-        require(REF.source_tree(recovery_out) == edited, 'restored File reapply differs')
+        require(REF.source_tree(recovery_out) == expected_recovery, 'restored File reapply differs')
         case.update(success=True, exact_export=True, exact_backup=True, byte_exact_repeat=True,
                     exact_restored_reapply=True, new_reference_attributes=len(declarations),
                     staged_sha256=staged, settled_sha256=settled)
@@ -139,7 +159,9 @@ def main():
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--confirm-owned-targets', action='store_true')
     parser.add_argument('--owner-fields', action='store_true', help='composed retained Document and ExchangePlan own field cohort')
+    parser.add_argument('--retire-fields', action='store_true', help='verify removal and recovery after the owner-field addition')
     args = parser.parse_args()
+    require(not args.retire_fields or args.owner_fields, 'retirement cohort requires --owner-fields')
     require(__debug__ and os.name=='nt' and LAB.resolve(strict=True).drive.upper()=='F:', 'owned F lab required')
     args.binary = args.binary.resolve(strict=True)
     require(args.binary.name=='ibcmd-rs.exe' and HELPER.sha(args.binary)==args.binary_sha256.lower(), 'sealed candidate differs')
@@ -168,7 +190,7 @@ def main():
     require(identity[0].parent == LAB.resolve(strict=True), 'File run escaped lab')
     manifest = {'build_info': build, 'binary_sha256': args.binary_sha256.lower(), 'fixture_commit': fixture[2],
                 'runner_sha256': HELPER.sha(Path(__file__)), 'source_runner_sha256': HELPER.sha(Path(REF.__file__)),
-                'cases': [], 'scope': 'owner-fields' if args.owner_fields else 'catalog-target-families', 'native_invocations': 0, 'complete': False}
+                'cases': [], 'scope': 'owner-retirement' if args.retire_fields else ('owner-fields' if args.owner_fields else 'catalog-target-families'), 'native_invocations': 0, 'complete': False}
     for profile in REF.PROFILES:
         if not run_case(args, root, identity, profile, manifest,editor,declarations):
             print('case refused or cleanup incomplete', root/'manifest.json', flush=True)

@@ -785,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_exchange_plan_admission_is_only_top_level_own_attribute_additions() {
+    fn ordinary_exchange_plan_admission_is_only_top_level_own_attribute_membership() {
         let build = |op| {
             reason(
                 RuleId::ColumnAddedOrDropped,
@@ -799,6 +799,11 @@ mod tests {
         assert!(accepted.accepted());
         assert!(
             matches!(&accepted.operations[..],[S1Operation::AddAttribute{object,..}] if object.kind==EXCHANGE_PLAN_KIND)
+        );
+        let removed = classify(&verdict(vec![build(ChangeOp::Removed)]));
+        assert!(removed.accepted());
+        assert!(
+            matches!(&removed.operations[..], [S1Operation::DeleteAttribute{object,..}] if object.kind==EXCHANGE_PLAN_KIND)
         );
         let mut nested = build(ChangeOp::Added);
         nested.object = "ExchangePlan.X.Form.F".into();
@@ -814,7 +819,7 @@ mod tests {
             ],
             Some(ChangeOp::Added),
         );
-        for rejected in [build(ChangeOp::Removed), nested, section] {
+        for rejected in [nested, section] {
             assert!(!classify(&verdict(vec![rejected])).accepted());
         }
     }

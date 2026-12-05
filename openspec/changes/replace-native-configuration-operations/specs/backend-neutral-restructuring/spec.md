@@ -112,6 +112,33 @@ allocation independently of the storage backend.
 - **WHEN** the owner has a changed registration identity, distributed registration, an unproved field allocation, an inconsistent descriptor or another unrepresented structural change
 - **THEN** the backend SHALL refuse before publication without replacing the staged preimage or the previous recovery state
 
+### Requirement: Retire retained own fields without prematurely recycling names
+
+The typed structural planner SHALL distinguish removal of a live field from
+cleanup of a previously retired name. The exact-build name policy SHALL
+use the proved complete active metadata/physical census and preserve all
+unrelated identities, data and caches across the transition.
+
+#### Scenario: A populated retained Document or ordinary ExchangePlan loses an own field
+
+- **GIVEN** the retained owner and its original field identity are bound to the complete descriptors, physical schema, name ledger and derived caches, and any ExchangePlan owner has the proved registration-free Node namespace
+- **WHEN** the own-field membership is reduced with a matching staged deletion and no unrelated owner or member changes
+- **THEN** the common plan SHALL remove that physical column and its member cache entries, preserving all other fields, records, indexes and owner identities
+- **AND** the removal publication SHALL retain the field's historical name allocation according to the measured profile, with exact source, no-op repeat and recoverable preimage on all three storage backends
+
+#### Scenario: Exact 1529 allocates before cleaning earlier retired names
+
+- **GIVEN** an explicit 8.5.1.1529 ordinary retained-field stage and a complete conflict-free ledger containing a previously retired Fld entry, with neither an active metadata identity nor a physical field using it
+- **WHEN** the measured subsequent own-field addition allocates its number
+- **THEN** the planner SHALL treat every preexisting entry as occupied during allocation, including the earlier retired entry
+- **AND** only after allocation SHALL it remove the eligible earlier retired entry from the published ledger, leaving new retirements, unrelated entries and the applicable allocation header intact
+- **AND** a subsequent stage may reuse that now-free number with the new field's correct default, while the 27 append-only profile continues to allocate above its header
+
+#### Scenario: Retirement conflicts with a live allocation
+
+- **WHEN** a purported retired name instead binds to an active descriptor, existing field, conflicting physical position or unmatched deleted-list identity, or the census is incomplete
+- **THEN** the planner SHALL refuse before publication, without making that number available or changing the staged image or existing recovery state
+
 ### Requirement: Defined type expansion has no invented nesting ceiling
 
 The common typed pattern lowerer SHALL traverse declared defined-type
