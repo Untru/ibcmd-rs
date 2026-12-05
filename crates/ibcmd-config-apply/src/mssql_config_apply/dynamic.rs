@@ -73,6 +73,10 @@ pub struct SourceOwnerPreimages {
     groups: Vec<SourcePreimageGroup>,
 }
 
+// The full source export reads the descriptor inventory, including objects
+// unrelated to the selected body. Its bound is independent of the owner graph.
+const MAX_SOURCE_PREIMAGE_ROWS: usize = 8192;
+
 #[derive(Debug, Clone)]
 struct SourcePreimageGroup {
     table: &'static str,
@@ -142,7 +146,7 @@ impl SourceOwnerPreimages {
             ("Params", "FileName = N'DynamicallyUpdated'".to_owned()),
         ] {
             let rows = read_source_preimage_rows(client, &db, table, &filter)?;
-            budget.reserve(&rows)?;
+            budget.reserve_for(&rows, MAX_SOURCE_PREIMAGE_ROWS)?;
             let mut originals = Vec::new();
             for row in &rows {
                 originals.push(dynamic_overlay::read_bound_blob(client, &db, table, row)?);
@@ -254,11 +258,11 @@ fn read_source_preimage_rows(
         client,
         &format!(
             "SELECT TOP ({}) {ROW_COLUMNS} FROM {db}.dbo.{table} WHERE {filter} ORDER BY FileName, PartNo",
-            dynamic_metadata::MAX_GRAPH_ROWS + 1
+            MAX_SOURCE_PREIMAGE_ROWS + 1
         ),
     )?;
     let mut budget = GraphBudget::default();
-    budget.reserve(&rows)?;
+    budget.reserve_for(&rows, MAX_SOURCE_PREIMAGE_ROWS)?;
     let mut seen = HashSet::new();
     for row in &rows {
         if row.part != 0
@@ -831,6 +835,10 @@ struct GraphBudget {
 
 impl GraphBudget {
     fn reserve(&mut self, metas: &[RowMeta]) -> Result<()> {
+        self.reserve_for(metas, dynamic_metadata::MAX_GRAPH_ROWS)
+    }
+
+    fn reserve_for(&mut self, metas: &[RowMeta], row_limit: usize) -> Result<()> {
         let rows = self
             .rows
             .checked_add(metas.len())
@@ -842,7 +850,9 @@ impl GraphBudget {
                 .checked_add(size)
                 .ok_or_else(|| anyhow!("graph size overflow"))?;
         }
-        ensure_graph_size(rows, compressed)?;
+        if rows > row_limit || compressed > dynamic_metadata::MAX_GRAPH_BYTES {
+            bail!("dynamic owner graph exceeds its independent row/byte budget");
+        }
         self.rows = rows;
         self.compressed = compressed;
         Ok(())
@@ -2445,10 +2455,7 @@ mod tests {
 
     #[test]
     fn source_dependency_full_capture_row_boundary_refuses_before_ordinary_blob() {
-        for total in [
-            dynamic_metadata::MAX_GRAPH_ROWS,
-            dynamic_metadata::MAX_GRAPH_ROWS + 1,
-        ] {
+        for total in [MAX_SOURCE_PREIMAGE_ROWS, MAX_SOURCE_PREIMAGE_ROWS + 1] {
             let client = source_dependency_fixture();
             let mut rows = client.rows.lock().unwrap();
             for index in rows.len()..total {
@@ -2458,7 +2465,7 @@ mod tests {
             drop(rows);
             let result =
                 SourceOwnerPreimages::capture_client(&client, "lab", &source_dependency_names());
-            if total == dynamic_metadata::MAX_GRAPH_ROWS {
+            if total == MAX_SOURCE_PREIMAGE_ROWS {
                 let proof = result.unwrap();
                 assert_eq!(proof.groups[0].rows.len(), total);
                 assert_eq!(
