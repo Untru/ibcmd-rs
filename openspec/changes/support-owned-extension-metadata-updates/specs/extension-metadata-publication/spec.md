@@ -24,6 +24,13 @@ The updater SHALL migrate an existing base catalogue queue and publish its new r
 
 The updater SHALL resolve a new adopted descriptor to the active main configuration and include any measured storage or service changes in the same publication transaction.
 
+#### Scenario: An extension first adopts a catalogue or enumeration without adding data
+
+- **GIVEN** a matching active base descriptor and a childless adoption with inherited storage and no property overrides
+- **WHEN** the extension update is published
+- **THEN** the extension service identity map records the adopted and base identities in both directions
+- **AND** the publication leaves the schema, data, and DBNames allocations unchanged, including when the extension has no DBNames namespace
+
 #### Scenario: An extension adopts metadata and adds its own fields
 
 - **GIVEN** matching base descriptors and a verified mapping for an added persistent field

@@ -529,6 +529,7 @@ struct Transition {
     defined_type: Option<DefinedTypeChange>,
     owned_types: Vec<owned_types::Change>,
     catalogue_registration: Option<RegistrationChange>,
+    childless_adoptions: Vec<ChildlessAdoption>,
 }
 
 impl Transition {
@@ -537,6 +538,7 @@ impl Transition {
             && self.defined_type.is_none()
             && self.owned_types.is_empty()
             && self.catalogue_registration.is_none()
+            && self.childless_adoptions.is_empty()
     }
 }
 
@@ -681,12 +683,16 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                 if let Some(o) = old.iter().find(|o| o.uuid == n.uuid) {
                     validate_object_update(o, n)?;
                 } else {
-                    if n.adopted()?
-                        || !matches!(
-                            n.kind.as_str(),
-                            "Catalog" | "InformationRegister" | "ScheduledJob"
-                        )
-                    {
+                    if n.adopted()? {
+                        changed
+                            .childless_adoptions
+                            .push(ChildlessAdoption::classify(n, path)?);
+                        continue;
+                    }
+                    if !matches!(
+                        n.kind.as_str(),
+                        "Catalog" | "InformationRegister" | "ScheduledJob"
+                    ) {
                         bail!("new {} is not a measured own data object", n.label());
                     }
                     validate_new(n)?;
@@ -719,6 +725,75 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
         bail!("extension schema update has an unmodeled changed path: {path}");
     }
     Ok(changed)
+}
+
+struct ChildlessAdoption {
+    adopted: Uuid,
+    base: Uuid,
+    logical_name: String,
+    table_kind: String,
+    path: String,
+}
+
+struct ChildlessAdoptionProof {
+    metadata_fingerprint: Vec<u8>,
+}
+
+fn prove_childless_adoptions(
+    changes: &[ChildlessAdoption],
+    sql: &SqlExec,
+    database: &str,
+    version: crate::cli::InfobaseConfigSourceVersion,
+) -> Result<ChildlessAdoptionProof> {
+    let metadata_fingerprint = main_metadata_fingerprint(sql, database)?;
+    let index = crate::mssql_dump::extension::base_index_provider(sql, database, version)()
+        .context("cannot read base identities for adopted metadata")?;
+    for change in changes {
+        anyhow::ensure!(
+            index.object_refs.get(&change.base.to_string()) == Some(&change.logical_name),
+            "{}: active base metadata does not match identity {}",
+            change.path,
+            change.base
+        );
+    }
+    anyhow::ensure!(
+        main_metadata_fingerprint(sql, database)? == metadata_fingerprint,
+        "main metadata changed during adoption resolution"
+    );
+    Ok(ChildlessAdoptionProof {
+        metadata_fingerprint,
+    })
+}
+
+impl ChildlessAdoption {
+    fn classify(object: &Object, path: &str) -> Result<Self> {
+        let props = object.properties()?;
+        anyhow::ensure!(
+            matches!(object.kind.as_str(), "Catalog" | "Enum")
+                && object.children().is_empty()
+                && props.children.iter().all(|child| matches!(
+                    child.name.as_str(),
+                    "ObjectBelonging" | "ExtendedConfigurationObject" | "Name" | "Comment"
+                )),
+            "{path}: adoption with fields, forms or overridden properties has no measured route"
+        );
+        let adopted = Uuid::parse_str(&object.uuid)?;
+        let base = props
+            .child_text("ExtendedConfigurationObject")
+            .context("adopted object has no base metadata identity")
+            .and_then(|id| Uuid::parse_str(id).context("invalid base metadata identity"))?;
+        anyhow::ensure!(
+            !adopted.is_nil() && !base.is_nil() && adopted != base,
+            "{path}: adoption requires two distinct non-empty identities"
+        );
+        Ok(Self {
+            adopted,
+            base,
+            logical_name: object.label(),
+            table_kind: object.table_kind().into(),
+            path: path.into(),
+        })
+    }
 }
 
 fn validate_new(n: &Object) -> Result<()> {
@@ -1911,6 +1986,20 @@ pub(crate) fn prepare(
                     read_registration_context(change, sql, database, version)
                 })
                 .transpose()?;
+            let childless_adoptions = if transition.childless_adoptions.is_empty() {
+                None
+            } else {
+                anyhow::ensure!(
+                    profile == MssqlNativePlatformProfile::Platform8_3_27_2214,
+                    "initial childless adoption is measured only on platform 8.3.27.2214"
+                );
+                Some(prove_childless_adoptions(
+                    &transition.childless_adoptions,
+                    sql,
+                    database,
+                    version,
+                )?)
+            };
             let plan = plan_with_main_context(
                 &base,
                 &next,
@@ -1922,6 +2011,7 @@ pub(crate) fn prepare(
                     adopted_type: main.as_ref(),
                     owned_types: owned.as_ref(),
                     registration: registration.as_ref(),
+                    childless_adoptions: childless_adoptions.as_ref(),
                 },
             )?;
             if let Some(admission) = plan.as_ref().and_then(|plan| plan.admission_sql.as_ref()) {
@@ -1967,6 +2057,7 @@ struct PlanningContext<'a> {
     adopted_type: Option<&'a MainTypeContext>,
     owned_types: Option<&'a owned_types::Proof>,
     registration: Option<&'a RegistrationContext>,
+    childless_adoptions: Option<&'a ChildlessAdoptionProof>,
 }
 
 fn plan_with_main_context(
@@ -1984,6 +2075,20 @@ fn plan_with_main_context(
     let transition = classify(base, next, &old, &new)?;
     if transition.is_empty() {
         return Ok(None);
+    }
+    if !transition.childless_adoptions.is_empty() {
+        anyhow::ensure!(
+            transition.objects.is_empty()
+                && transition.defined_type.is_none()
+                && transition.owned_types.is_empty()
+                && transition.catalogue_registration.is_none(),
+            "publishing initial childless adoptions together with a schema change requires a composed plan"
+        );
+        let proof = context
+            .childless_adoptions
+            .context("initial childless adoption requires matching active base metadata")?;
+        return plan_childless_adoptions(&transition.childless_adoptions, extension_id, s, proof)
+            .map(Some);
     }
     let changed: BTreeSet<_> = transition.objects.into_iter().collect();
     if s.schemas
@@ -2402,11 +2507,228 @@ fn plan_with_main_context(
     }))
 }
 
+fn plan_childless_adoptions(
+    changes: &[ChildlessAdoption],
+    extension_id: [u8; 16],
+    state: &ExtensionRestructureState,
+    proof: &ChildlessAdoptionProof,
+) -> Result<ExtensionRestructurePlan> {
+    anyhow::ensure!(
+        state.schemas.iter().all(|row| {
+            row.status == 100 && row.created == EMPTY_GENERATION && row.dropped == EMPTY_GENERATION
+        }),
+        "initial childless adoption requires idle schema generations"
+    );
+    let main = state
+        .schemas
+        .iter()
+        .find(|row| row.id == 0)
+        .context("main schema is absent")?;
+    let extension = state
+        .schemas
+        .iter()
+        .find(|row| row.id == 1)
+        .context("extension schema is absent")?;
+    let base_names = DbNames::parse_row(&param(state, "DBNames")?.data)?;
+    let base_schema = DbSchema::parse(&main.current)?;
+    let scope = ServiceScope::from_schemas(&state.schemas, extension_id)?;
+    let namespace = extension_namespace_prefix(extension_id);
+    let registry = Uuid::parse_str(&namespace)?;
+    let identity_id = registry.to_bytes_le();
+    let existing_rows: Vec<_> = state
+        .services
+        .iter()
+        .filter(|(key, ..)| key.as_slice() == identity_id)
+        .collect();
+    let existing = match existing_rows.as_slice() {
+        [] => None,
+        [(.., payload, 0, 0)] => Some(payload.as_slice()),
+        _ => bail!("initial childless adoption found an ambiguous registry service row"),
+    };
+    let mut identity = match existing {
+        Some(payload) => IdentityMap::parse(payload)?,
+        None => IdentityMap::empty(),
+    };
+    for change in changes {
+        let table = base_names
+            .number_of(&change.base.to_string(), &change.table_kind)
+            .with_context(|| format!("{}: base metadata has no allocated table", change.path))?;
+        base_schema.named(&format!("{}{table}", change.table_kind))?;
+        identity
+            .add_adoption(change.adopted, change.base)
+            .with_context(|| format!("{}: cannot add adoption", change.path))?;
+    }
+    let mut sql = guard_state(state, &scope);
+    writeln!(
+        sql,
+        "DECLARE @AdoptionsMainFingerprint varbinary(32)=({}); IF @AdoptionsMainFingerprint IS NULL OR @AdoptionsMainFingerprint<>0x{} THROW 57500,N'Main metadata changed before adoption publication',1;",
+        main_metadata_fingerprint_sql(true),
+        hex_upper(&proof.metadata_fingerprint)
+    )?;
+    publish_service(
+        &mut sql,
+        &scope,
+        identity_id,
+        0,
+        existing,
+        &identity.to_bytes(),
+    );
+    assert_hash(
+        &mut sql,
+        "SchemaStorage",
+        "SchemaID=1 AND Status=100",
+        "CurrentSchema",
+        &extension.current,
+        "",
+    );
+    // A code-only extension can have no DBNames row. This transition never
+    // writes a namespace or a version row for it.
+    let target_name = format!("DBNames-Ext-{namespace}");
+    let after_names = state
+        .params
+        .iter()
+        .find(|p| p.name == target_name)
+        .map(|p| p.data.clone())
+        .unwrap_or_default();
+    let after_system_names = param(state, "DBNames-Ext-1")?.data.clone();
+    Ok(ExtensionRestructurePlan {
+        sql,
+        admission_sql: None,
+        objects: changes.iter().map(|change| change.path.clone()).collect(),
+        tables: vec!["_ExtensionsRestruct".to_owned()],
+        after_schema: extension.current.clone(),
+        after_names,
+        after_system_names,
+        after_scheduled_jobs: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const WIDENED_ADOPTED_TYPE: &[u8] =
         include_bytes!("../tests/fixtures/external/adopted/widened/DefinedTypes/Владелец.xml");
+
+    #[test]
+    fn classifies_childless_adoptions_as_identity_changes_without_data_objects() {
+        for (family, kind) in [("Catalogs", "Catalog"), ("Enums", "Enum")] {
+            let active = Scratch::new().unwrap();
+            let proposed = Scratch::new().unwrap();
+            let adopted = Uuid::from_u128(1).to_string();
+            let base = Uuid::from_u128(2);
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind} uuid="{adopted}"><Properties>
+                    <ObjectBelonging>Adopted</ObjectBelonging><Name>Commodity</Name><Comment/>
+                    <ExtendedConfigurationObject>{base}</ExtendedConfigurationObject>
+                    </Properties><ChildObjects/></{kind}></MetaDataObject>"#
+            );
+            let metadata = MetadataXml::parse(xml.as_bytes()).unwrap();
+            let object = Object {
+                family: family.into(),
+                kind: kind.into(),
+                uuid: adopted,
+                name: "Commodity".into(),
+                element: metadata.object().unwrap().clone(),
+                row: Brace::num(0),
+            };
+            std::fs::create_dir(proposed.0.join(family)).unwrap();
+            std::fs::write(proposed.0.join(family).join("Commodity.xml"), xml).unwrap();
+
+            let transition = classify(&active.0, &proposed.0, &[], &[object]).unwrap();
+            assert!(!transition.is_empty());
+            assert!(transition.objects.is_empty());
+        }
+    }
+
+    #[test]
+    fn childless_adoption_publishes_only_the_identity_map_without_allocating_names() {
+        let change = ChildlessAdoption {
+            adopted: Uuid::from_u128(1),
+            base: Uuid::from_u128(2),
+            logical_name: "Catalog.Commodity".into(),
+            table_kind: "Reference".into(),
+            path: "Catalogs/Commodity.xml".into(),
+        };
+        let registry = Uuid::from_u128(3);
+        let extension_id = registry.to_bytes_le();
+        let mut schemas = context_schema(vec![]);
+        let mut tables = DbSchema::parse(&schemas[0].current)
+            .unwrap()
+            .tables()
+            .to_vec();
+        tables.push(Brace::List(vec![
+            Brace::str("Reference70"),
+            Brace::str("N"),
+            Brace::num(70),
+            Brace::str(""),
+            list(vec![]),
+            list(vec![]),
+            list(vec![]),
+            Brace::num(1),
+            Brace::str("R"),
+            list(vec![]),
+            list(vec![]),
+            Brace::str(""),
+            Brace::num(0),
+            Brace::num(0),
+        ]));
+        schemas[0].current = DbSchema::from_tables(tables).to_text();
+        let unchanged = DbSchema::empty().to_text();
+        schemas.push(Schema {
+            id: 1,
+            status: 100,
+            current: unchanged.clone(),
+            created: EMPTY_GENERATION.to_vec(),
+            dropped: EMPTY_GENERATION.to_vec(),
+        });
+        let mut names = DbNames {
+            max: 0,
+            entries: vec![],
+        };
+        let system = names.to_row().unwrap();
+        names
+            .append(&change.base.to_string(), &change.table_kind, 70)
+            .unwrap();
+        let param = |name: &str, data: Vec<u8>| Param {
+            name: name.into(),
+            size: data.len() as i64,
+            part: 0,
+            data,
+        };
+        let state = ExtensionRestructureState {
+            schemas,
+            params: vec![
+                param("DBNames", names.to_row().unwrap()),
+                param("DBNames-Ext-1", system.clone()),
+            ],
+            services: vec![],
+        };
+        let mut expected_map = IdentityMap::empty();
+        expected_map
+            .add_adoption(change.adopted, change.base)
+            .unwrap();
+        let plan = plan_childless_adoptions(
+            &[change],
+            extension_id,
+            &state,
+            &ChildlessAdoptionProof {
+                metadata_fingerprint: vec![7; 32],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(plan.touched_tables(), ["_ExtensionsRestruct"]);
+        assert_eq!(plan.after_schema, unchanged);
+        assert_eq!(plan.after_system_names, system);
+        assert!(plan.after_names.is_empty());
+        assert!(plan.phase_sql().contains("INSERT dbo._ExtensionsRestruct"));
+        assert!(
+            plan.phase_sql()
+                .contains(&hex_upper(&expected_map.to_bytes()))
+        );
+        assert!(!plan.phase_sql().contains("UPDATE dbo.SchemaStorage"));
+        assert!(!plan.phase_sql().contains("UPDATE dbo.Params"));
+    }
 
     #[test]
     fn retained_owned_defined_type_admits_one_inserted_external_member() {
