@@ -375,6 +375,14 @@ pub fn infobase_help(program: &str) -> String {
                 --db
                     Выгрузить конфигурацию базы данных
 
+                --extension=<name> | -e <name>
+                    Сохранить завершённый активный локальный образ расширения
+                    в новый .cfe, сохранив исходный CAS-манифест и все строки.
+                    Проверены File и PostgreSQL на 8.3.27 и 8.5.1.
+                    Наполненный MSSQL пока не принят. В завершённом состоянии
+                    выбор с --db или без него одинаков. Существующий файл
+                    не перезаписывается.
+
                 <path>
                     путь к файлу конфигурации
 
@@ -455,7 +463,6 @@ pub fn infobase_help(program: &str) -> String {
         параметры export --file, --archive; --base и --sync с --extension
         параметр import --out; --extension у import files и config load
         параметр apply --sqlcmd для основной конфигурации
-        параметр save --extension
         общие параметры --pid, --remote
         режимы {modes}
 
@@ -516,6 +523,8 @@ mod tests {
     #[test]
     fn the_help_names_every_refused_command_and_no_platform_path() {
         let help = infobase_help("ibcmd");
+        assert!(help.contains("Сохранить завершённый активный локальный образ расширения"));
+        assert!(!help.contains("параметр save --extension"));
         for command in [
             "ibcmd infobase dump",
             "ibcmd infobase config import all-extensions",

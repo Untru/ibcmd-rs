@@ -46,11 +46,17 @@
 - [ ] 7-extension-bundle-import. Implement complete preflight and atomic
   batch import on all three backends and both profiles, repeat and recovery;
   not independent named commits. [Design](design-extension-bundle.md).
+  The complete pure plan binds all existing peers, captured generations and
+  one checked stage postimage (7/7 tests); [preflight design](design-extension-bundle-preflight.md).
+  Physical batch publication and isolated Source compilation remain open.
 - [ ] 7-extension-save. Save the complete admitted settled local extension
   graph as a standalone verified CFE on File/PostgreSQL/MSSQL and both
   profiles. Preserve the original packed manifest and all logical payloads;
   compare complete graph, refusal and nonmutation; wider prepared and
   exact native container semantics remain separate. [Design](design-extension-save.md).
+  [Sealed File/PG CFE graph replay and fixture MSSQL](evidence/task7-fixture-cfe-continuation-20261205.md):
+  fourteen positive File/PG saves on both profiles, complete packed graph;
+  populated MSSQL and wider state scope remain open.
 - [ ] 7-data-separation-list. Implement the documented declarative separator
   name inventory on all three backends and both profiles, with protected
   read-only admission, exact metadata identity and refusal tests. Native
@@ -102,6 +108,9 @@
   [Owned lifecycle oracle plan](evidence/extension-lifecycle-oracle-plan-20261203.md)
   binds the 36 exact backend/profile/purpose probe cases; actual native
   acceptance and production lifecycle publication remain open.
+  The reusable authored unsigned graph now has complete six-profile/purpose
+  descriptor/source tests. [Fixture/ordinary identity audit](evidence/task7-fixture-cfe-continuation-20261205.md)
+  distinguishes verified artifact creation from persistent registration.
 - [ ] 7-extension-update. Implement measured local active-registry flag and
   named security-profile mutations, exact native physical epoch transitions,
   atomic File/PG/MSSQL protection and precommit readback. Prove current and
