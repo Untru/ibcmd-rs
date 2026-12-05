@@ -58,6 +58,21 @@ fn write_pairs(pairs: &[(Uuid, Uuid)]) -> Brace {
     counted(entries, pairs.len())
 }
 
+fn parse_ids(node: &Brace, collection: &str) -> Result<Vec<Uuid>> {
+    let values = parse_counted(node, 1)?
+        .iter()
+        .map(parse_id)
+        .collect::<Result<Vec<_>>>()?;
+    if values.iter().collect::<BTreeSet<_>>().len() != values.len() {
+        bail!("duplicate {collection} in extension identity map");
+    }
+    Ok(values)
+}
+
+fn write_ids(ids: &[Uuid]) -> Brace {
+    counted(ids.iter().map(Brace::atom).collect(), ids.len())
+}
+
 fn empty() -> Brace {
     brace_list![Brace::num(0)]
 }
@@ -66,7 +81,8 @@ fn empty() -> Brace {
 pub struct IdentityMap {
     adopted_to_base: Vec<(Uuid, Uuid)>,
     base_to_adopted: Vec<(Uuid, Uuid)>,
-    expanded_types: BTreeSet<Uuid>,
+    expanded_types: Vec<Uuid>,
+    retained_metadata: Vec<Uuid>,
 }
 
 impl IdentityMap {
@@ -74,7 +90,8 @@ impl IdentityMap {
         Self {
             adopted_to_base: Vec::new(),
             base_to_adopted: Vec::new(),
-            expanded_types: BTreeSet::new(),
+            expanded_types: Vec::new(),
+            retained_metadata: Vec::new(),
         }
     }
 
@@ -88,10 +105,10 @@ impl IdentityMap {
             bail!("unknown extension identity map class");
         }
         let root = parse_row(payload.as_bytes())?;
-        let Some([forward, reverse, types, tail @ ..]) = root.as_list() else {
+        let Some([forward, reverse, types, retained, tail @ ..]) = root.as_list() else {
             bail!("incomplete extension identity map");
         };
-        if tail != [empty(), empty(), empty(), empty()] {
+        if tail != [empty(), empty(), empty()] {
             bail!("unmodeled extension identity map sections");
         }
         let adopted_to_base = pairs(forward)?;
@@ -119,18 +136,11 @@ impl IdentityMap {
         {
             bail!("ambiguous or non-invertible extension identity map");
         }
-        let types = parse_counted(types, 1)?;
-        let expanded_types = types
-            .iter()
-            .map(parse_id)
-            .collect::<Result<BTreeSet<_>>>()?;
-        if expanded_types.len() != types.len() {
-            bail!("duplicate expanded type in extension identity map");
-        }
         Ok(Self {
             adopted_to_base,
             base_to_adopted,
-            expanded_types,
+            expanded_types: parse_ids(types, "expanded type")?,
+            retained_metadata: parse_ids(retained, "retained metadata identity")?,
         })
     }
 
@@ -140,6 +150,7 @@ impl IdentityMap {
 
     pub fn matches_childless_adoptions(&self, expected: &[(Uuid, Uuid)]) -> bool {
         self.expanded_types.is_empty()
+            && self.retained_metadata.is_empty()
             && self.adopted_to_base.len() == expected.len()
             && self
                 .adopted_to_base
@@ -151,6 +162,9 @@ impl IdentityMap {
         checked_id(adopted)?;
         checked_id(base)?;
         if adopted == base
+            || [adopted, base]
+                .iter()
+                .any(|id| self.retained_metadata.contains(id))
             || self
                 .adopted_to_base
                 .iter()
@@ -169,7 +183,7 @@ impl IdentityMap {
             bail!("adopted defined type already has a generated service identity");
         }
         self.add_adoption(adopted, base)?;
-        self.expanded_types.insert(generated_type);
+        self.expanded_types.push(generated_type);
         Ok(())
     }
 
@@ -179,11 +193,8 @@ impl IdentityMap {
             &brace_list![
                 write_pairs(&self.adopted_to_base),
                 write_pairs(&self.base_to_adopted),
-                counted(
-                    self.expanded_types.iter().map(Brace::atom).collect(),
-                    self.expanded_types.len()
-                ),
-                empty(),
+                write_ids(&self.expanded_types),
+                write_ids(&self.retained_metadata),
                 empty(),
                 empty(),
                 empty()
@@ -427,7 +438,86 @@ mod tests {
         let read = IdentityMap::parse(&map.to_bytes()).unwrap();
         assert_eq!(read.adopted_to_base, [(a, b), (adopted, base)]);
         assert_eq!(read.base_to_adopted, [(b, a), (base, adopted)]);
-        assert_eq!(read.expanded_types, BTreeSet::from([generated_type]));
+        assert_eq!(read.expanded_types, [generated_type]);
+    }
+
+    #[test]
+    fn initial_adoption_preserves_the_existing_metadata_references() {
+        let adopted = Uuid::from_u128(1);
+        let base = Uuid::from_u128(2);
+        let types = [Uuid::from_u128(6), Uuid::from_u128(5)];
+        let retained = Uuid::from_u128(8);
+        let references = [retained, adopted];
+        let original = encode(
+            Layout::IDENTITY_MAP,
+            &brace_list![
+                write_pairs(&[(adopted, base)]),
+                write_pairs(&[(base, adopted)]),
+                counted(types.iter().map(Brace::atom).collect(), types.len()),
+                counted(
+                    references.iter().map(Brace::atom).collect(),
+                    references.len()
+                ),
+                empty(),
+                empty(),
+                empty()
+            ],
+        );
+        let mut map = IdentityMap::parse(&original).unwrap();
+        assert_eq!(map.to_bytes(), original);
+        let new_adopted = Uuid::from_u128(3);
+        let new_base = Uuid::from_u128(4);
+        assert!(map.add_adoption(new_adopted, retained).is_err());
+        map.add_adoption(new_adopted, new_base).unwrap();
+        let updated = map.to_bytes();
+        let reparsed = IdentityMap::parse(&updated).unwrap();
+        assert_eq!(
+            reparsed.adopted_to_base,
+            [(adopted, base), (new_adopted, new_base)]
+        );
+        assert_eq!(
+            reparsed.base_to_adopted,
+            [(base, adopted), (new_base, new_adopted)]
+        );
+        let (_class, updated_body) = std::str::from_utf8(&updated)
+            .unwrap()
+            .split_once(",\r\n")
+            .unwrap();
+        let (_, original_body) = std::str::from_utf8(&original)
+            .unwrap()
+            .split_once(",\r\n")
+            .unwrap();
+        assert_eq!(
+            parse_row(updated_body.as_bytes())
+                .unwrap()
+                .as_list()
+                .unwrap()[2..],
+            parse_row(original_body.as_bytes())
+                .unwrap()
+                .as_list()
+                .unwrap()[2..]
+        );
+    }
+
+    #[test]
+    fn identity_map_rejects_repeated_metadata_and_unmeasured_sections() {
+        let retained = Uuid::from_u128(1);
+        let payload = |references: &[Uuid], remainder: Brace| {
+            encode(
+                Layout::IDENTITY_MAP,
+                &brace_list![
+                    empty(),
+                    empty(),
+                    empty(),
+                    write_ids(references),
+                    remainder,
+                    empty(),
+                    empty()
+                ],
+            )
+        };
+        assert!(IdentityMap::parse(&payload(&[retained, retained], empty())).is_err());
+        assert!(IdentityMap::parse(&payload(&[retained], write_ids(&[retained]))).is_err());
     }
 
     #[test]
