@@ -1,0 +1,37 @@
+## ADDED Requirements
+
+### Requirement: Publish measured additive changes to an extension-owned type
+
+The updater SHALL preserve the identity of an extension-owned defined type while adding a base catalogue member when each storage and event dependency can be validated for the selected platform.
+
+#### Scenario: A stored reference and a registration event use two retained types
+
+- **GIVEN** a retained register with an existing multi-type dimension and a subscription whose source uses a separate retained object type
+- **WHEN** the reference and object of the same base catalogue are added to those types
+- **THEN** existing values remain accessible, the register accepts the new reference and the subscription observes the new catalogue object after activation
+
+### Requirement: Preserve catalogue registration when an exchange plan adds a member
+
+The updater SHALL migrate an existing base catalogue queue and publish its new routing atomically when the catalogue becomes a member of a retained extension-owned exchange plan with a verified queue layout.
+
+#### Scenario: A catalogue with queued records is added to the plan
+
+- **GIVEN** a populated catalogue queue with measured fields and keys and a proven registration mapping for the selected extension
+- **WHEN** the membership update is activated
+- **THEN** the routed table contains the original rows and accepts registrations through the updated plan
+
+### Requirement: Publish additions that adopt base descriptors
+
+The updater SHALL resolve a new adopted descriptor to the active main configuration and include any measured storage or service changes in the same publication transaction.
+
+#### Scenario: An extension adopts metadata and adds its own fields
+
+- **GIVEN** matching base descriptors and a verified mapping for an added persistent field
+- **WHEN** the extension update is staged and published
+- **THEN** inherited fields use the expected mapping, the added field is usable, and prior data remains accessible
+
+#### Scenario: A dependency lacks a proven mapping
+
+- **GIVEN** a proposed adoption or type addition with an ambiguous identity or unsupported dependency
+- **WHEN** staging is requested
+- **THEN** the updater reports the affected descriptor and leaves both the staged and active images untouched

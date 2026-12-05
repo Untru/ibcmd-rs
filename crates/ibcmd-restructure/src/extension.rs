@@ -3,10 +3,11 @@
 use crate::brace::Brace;
 use crate::names::DbNames;
 use crate::schema::{
-    Column, DbSchema, PhysicalTable, SqlType, TableView, create_index_sql, create_table_sql,
-    physical_tables,
+    Column, DbSchema, FieldEntry, IndexEntry, PhysicalTable, SqlType, TableView, TypeEntry,
+    create_index_sql, create_table_sql, physical_tables,
 };
 use anyhow::{Context, Result, bail};
+use ibcmd_schema::extension_schema::ExtensionCatalogRegistrationLayout as RegistrationLayout;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -155,23 +156,23 @@ pub struct SchemaPlan {
 }
 
 impl SchemaPlan {
-    /// Plan the first X1 routing of independent base registers. The caller must
+    /// Plan the first X1 routing of supported base tables. The caller must
     /// change service routing in the same transaction as this plan's SQL.
     pub fn build_with_base_relocations(
         before: &[u8],
         changes: &[TableChange],
         base: &[u8],
-        registers: &[&str],
+        base_tables: &[&str],
     ) -> Result<Self> {
         let mut plan = Self::build(before, changes)?;
-        if registers.is_empty() {
+        if base_tables.is_empty() {
             return Ok(plan);
         }
         let base = DbSchema::parse(base)?;
         let mut extension = DbSchema::parse(&plan.after)?;
-        for &name in registers {
+        for &name in base_tables {
             if extension.position(name).is_some() {
-                bail!("base register {name} already has an extension schema entry");
+                bail!("base table {name} already has an extension schema entry");
             }
             let mut entries = base.tables().iter().filter(|entry| {
                 entry
@@ -187,20 +188,10 @@ impl SchemaPlan {
                 bail!("main schema contains multiple entries for {name}");
             }
             let view = TableView::new(entry)?;
-            let is_register = name.strip_prefix("InfoRg").is_some_and(|number| {
-                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-            });
-            if !is_register
-                || view.kind() != "N"
-                || !view.owner_name().is_empty()
-                || !view.separators_a()?.is_empty()
-                || !view.separators_b()?.is_empty()
-            {
-                bail!("base table {name} is outside the supported independent register layout");
-            }
+            validate_base_relocation(&view)?;
             let physical = physical_tables(&view)?;
             let [table] = physical.as_slice() else {
-                bail!("base register {name} has subtables");
+                bail!("base table {name} has subtables");
             };
             validate_addition(None, table)?;
             if !table
@@ -208,7 +199,7 @@ impl SchemaPlan {
                 .iter()
                 .any(|index| index.unique && !index.columns.is_empty())
             {
-                bail!("base register {name} has no modeled unique key");
+                bail!("base table {name} has no modeled unique key");
             }
             plan.tables.push(TablePlan {
                 before: Some(table.clone()),
@@ -308,6 +299,80 @@ fn safe_identifier(value: &str) -> Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
         bail!("unsafe generated SQL identifier {value:?}");
+    }
+    Ok(())
+}
+
+fn numbered_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|number| {
+        !number.starts_with('0')
+            && !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
+fn validate_base_relocation(view: &TableView<'_>) -> Result<()> {
+    let name = view.name();
+    if view.kind() != "N" || !view.owner_name().is_empty() {
+        bail!("base relocation requires a top-level table: {name}");
+    }
+    if numbered_name(name, RegistrationLayout::TABLE_KIND) {
+        validate_catalog_registration(view)
+    } else if numbered_name(name, "InfoRg")
+        && view.separators_a()?.is_empty()
+        && view.separators_b()?.is_empty()
+    {
+        Ok(())
+    } else {
+        bail!("base table {name} is outside the supported independent register layout");
+    }
+}
+
+fn validate_catalog_registration(view: &TableView<'_>) -> Result<()> {
+    let separators = view.separators_a()?;
+    let [separator] = separators.as_slice() else {
+        bail!("catalogue registration requires the measured single separator");
+    };
+    if view.separators_b()? != separators || !numbered_name(separator, "Fld") {
+        bail!("catalogue registration separators do not match");
+    }
+    let fields = view.fields()?;
+    let [node, message, owner, area] = fields.as_slice() else {
+        bail!("unexpected fields in catalogue change registration");
+    };
+    let [reference] = owner.types.as_slice() else {
+        bail!("catalogue change registration lacks a single owner reference");
+    };
+    if !numbered_name(&reference.reference, "Reference")
+        || *node != FieldEntry::new("Node", false, vec![TypeEntry::new("R", 0, 0, "", 4)])
+        || *message != FieldEntry::new("MessageNo", true, vec![TypeEntry::new("N", 10, 0, "", 0)])
+        || *owner
+            != FieldEntry::new(
+                "ID",
+                false,
+                vec![TypeEntry::new("R", 0, 0, &reference.reference, 3)],
+            )
+        || *area != FieldEntry::new(separator, false, vec![TypeEntry::new("N", 7, 0, "", 0)])
+    {
+        bail!("catalogue change-registration fields differ from the measured layout");
+    }
+    let indexes = view.indexes()?;
+    let expected = [
+        IndexEntry {
+            name: "ByNodeMsg".into(),
+            unique: true,
+            fields: ["Node", "MessageNo", "ID"].map(String::from).to_vec(),
+            clustered: false,
+        },
+        IndexEntry {
+            name: "ByDataKey".into(),
+            unique: true,
+            fields: ["ID", "Node"].map(String::from).to_vec(),
+            clustered: true,
+        },
+    ];
+    if indexes != expected {
+        bail!("catalogue change-registration indexes differ from the measured layout");
     }
     Ok(())
 }
@@ -758,6 +823,64 @@ mod tests {
             SchemaPlan::build_with_base_relocations(&empty, &[], &duplicate_base, &["InfoRg1"])
                 .is_err()
         );
+    }
+
+    const SEPARATED_CATALOG_QUEUE: &[u8] = br#"{"ReferenceChngR7","N",7,"",
+{4,
+{"Node",0,{1,{"R",0,0,"",4}},"",0},
+{"MessageNo",1,{1,{"N",10,0,"",0}},"",0},
+{"ID",0,{1,{"R",0,0,"Reference19",3}},"",0},
+{"Fld31",0,{1,{"N",7,0,"",0}},"",0}
+},
+{0},
+{2,
+{"ByNodeMsg",1,{3,"Node","MessageNo","ID"},0,0,0,{0},0,0},
+{"ByDataKey",1,{2,"ID","Node"},1,0,0,{0},0,0}
+},1,"R",{1,{{1,"Fld31"}}},{1,{{1,"Fld31"}}},"",0,0}"#;
+
+    #[test]
+    fn first_catalog_queue_relocation_preserves_registration_keys_and_separation() {
+        let queue = crate::brace::parse_row(SEPARATED_CATALOG_QUEUE).unwrap();
+        let base = DbSchema::from_tables(vec![queue.clone()]).to_text();
+        let empty = DbSchema::empty().to_text();
+        let plan =
+            SchemaPlan::build_with_base_relocations(&empty, &[], &base, &["ReferenceChngR7"])
+                .unwrap();
+
+        assert_eq!(DbSchema::parse(&plan.after).unwrap().tables(), &[queue]);
+        assert_eq!(
+            plan.tables[0].touched_table_names().collect::<Vec<_>>(),
+            ["_ReferenceChngR7", "_ReferenceChngR7X1"]
+        );
+        let sql = plan.ddl().unwrap();
+        assert!(sql.contains("INDEX _ReferenceChngR7_1X1"));
+        assert!(sql.contains("INDEX _ReferenceChngR7_2X1"));
+        for column in ["_Fld31", "_NodeTRef", "_NodeRRef", "_MessageNo", "_IDRRef"] {
+            assert!(sql.contains(&format!("[{column}]")));
+        }
+        assert!(
+            sql.find("Extension data copy contents differ").unwrap()
+                < sql.find("DELETE FROM dbo._ReferenceChngR7;").unwrap()
+        );
+        assert!(!sql.contains("DROP TABLE"));
+    }
+
+    #[test]
+    fn first_catalog_queue_relocation_refuses_unmodeled_key_or_storage() {
+        let source = std::str::from_utf8(SEPARATED_CATALOG_QUEUE).unwrap();
+        let empty = DbSchema::empty().to_text();
+        for candidate in [
+            source.replace(r#""ByDataKey",1"#, r#""ByDataKey",0"#),
+            source.replace(r#"{"R",0,0,"",4}"#, r#"{"R",0,0,"Reference19",3}"#),
+            source.replacen(r#"{1,{{1,"Fld31"}}}"#, "{0}", 1),
+        ] {
+            let entry = crate::brace::parse_row(candidate.as_bytes()).unwrap();
+            let base = DbSchema::from_tables(vec![entry]).to_text();
+            assert!(
+                SchemaPlan::build_with_base_relocations(&empty, &[], &base, &["ReferenceChngR7"],)
+                    .is_err()
+            );
+        }
     }
 
     #[test]
