@@ -465,6 +465,11 @@ fn fill_uncontrolled(e: &mut Element) {
                     text: "Color".into(),
                     ..Default::default()
                 });
+                p.children.push(Element {
+                    name: "Value".into(),
+                    text: "#000000".into(),
+                    ..Default::default()
+                });
             }
             if matches!(
                 e.name.as_str(),

@@ -20,9 +20,13 @@ pub const MAX_ROW_BYTES: usize = 16 * 1024 * 1024;
 #[doc(hidden)]
 pub const MAX_PLAN_BYTES: usize = 32 * 1024 * 1024;
 #[doc(hidden)]
-pub const MAX_ROWS: usize = 128;
+// Native 8.3.27.2342 published 253 existing module bodies, their 253 unchanged
+// descriptors, and three service rows in one online generation (#345).
+pub const MAX_ROWS: usize = 509;
 const MAX_INFLATED_VERSIONS_BYTES: usize = 16 * 1024 * 1024;
-const SERVICE_NAMES: [&str; 3] = ["root", "version", "versions"];
+const ROOT_ROW: &str = "root";
+const VERSION_ROW: &str = "version";
+const SERVICE_NAMES: [&str; 3] = [ROOT_ROW, VERSION_ROW, "versions"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -35,9 +39,15 @@ pub enum MainActivationMode {
     /// checkpoint renderer splits cycle 1/continue and accepts idle RAS sessions only.
     /// Warm client-side code still needs restart; neither route promises zero errors.
     Live,
-    /// Publish ordinary rows while sessions are connected. The caller must
-    /// hand the dedicated 1C worker process off after the SQL commit.
+    /// Publish a new generation and hand the dedicated 1C worker process off.
+    /// Retained sessions keep their original generation.
     Worker,
+}
+
+impl MainActivationMode {
+    fn publishes_dynamic_generation(self) -> bool {
+        matches!(self, Self::Online | Self::Worker)
+    }
 }
 
 /// Who carries out a promotion (#408 step 2, `docs/apply/online-activation.md` 6.6).
@@ -68,6 +78,16 @@ impl MainActivationExecutor {
     /// config apply does, and only for `exclusive`), so that a promotion does not lose them.
     pub fn folds_online_generations(self, mode: MainActivationMode) -> bool {
         self == Self::ConfigApply && mode == MainActivationMode::Exclusive
+    }
+
+    fn require_compatible_mode(self, mode: MainActivationMode) -> Result<(), MainActivationError> {
+        if self == Self::ConfigApply && mode != MainActivationMode::Exclusive {
+            return Err(MainActivationError::SafetyGate(format!(
+                "the {} mode is not carried out by the config apply",
+                mode_name(mode)
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -249,6 +269,39 @@ impl MainActivationPlan {
         &self.recovery
     }
 
+    pub(crate) fn initial_online_postimages(
+        &self,
+        stamp: &str,
+    ) -> Result<(Vec<MainStorageRow>, [MainStorageRow; 2]), MainActivationError> {
+        if self.mode != MainActivationMode::Online
+            || self.no_op
+            || !self.dynamic_history.is_empty()
+            || self.config_marker.is_some()
+            || self.params_marker.is_some()
+            || self.parity_sql.is_some()
+        {
+            return Err(MainActivationError::SafetyGate(
+                "guarded ONLINE undo requires an initial ordinary publication".to_owned(),
+            ));
+        }
+        let generation = self.new_generation.hyphenated().to_string();
+        let mut published = self.staged_rows.clone();
+        for row in &mut published {
+            row.file_name = published_file_name(self.mode, &row.file_name, &generation);
+        }
+        let (config, params) = next_dynamic_marker_payloads(self);
+        let marker = |bytes: Vec<u8>| MainStorageRow {
+            file_name: "DynamicallyUpdated".to_owned(),
+            part_no: 0,
+            creation: stamp.to_owned(),
+            modified: stamp.to_owned(),
+            attributes: 0,
+            data_size: bytes.len() as u64,
+            binary_data: bytes,
+        };
+        Ok((published, [marker(config), marker(params)]))
+    }
+
     /// The dynamic generations the database holds before this publication, oldest first.
     pub fn dynamic_history(&self) -> &[Uuid] {
         &self.dynamic_history
@@ -304,12 +357,18 @@ impl MainActivationPlan {
         self
     }
 
-    /// Internal, validated assertions executed under the same serializable transaction and row
+    /// Append validated assertions executed under the same serializable transaction and row
     /// locks as publication, after the exact stage/markers and before even no-op consumption.
     /// This hook is for CAS assertions, not writes or user-supplied SQL.
     #[doc(hidden)]
     pub fn with_precondition_sql(mut self, sql: String) -> Self {
-        self.precondition_sql = Some(sql).filter(|sql| !sql.trim().is_empty());
+        if !sql.trim().is_empty() {
+            let preconditions = self.precondition_sql.get_or_insert_with(String::new);
+            if !preconditions.is_empty() && !preconditions.ends_with('\n') {
+                preconditions.push('\n');
+            }
+            preconditions.push_str(&sql);
+        }
         self
     }
 
@@ -364,12 +423,11 @@ impl MainActivationPlan {
                 .map(|row| row.binary_data.len())
                 .sum(),
             no_op: self.no_op,
-            online_protocol_verified: self.mode == MainActivationMode::Online,
-            existing_sessions_retain_generation: self.mode == MainActivationMode::Online,
+            online_protocol_verified: self.mode.publishes_dynamic_generation(),
+            existing_sessions_retain_generation: self.mode.publishes_dynamic_generation(),
             live_session_switch_expected: !self.no_op
-                && (self.mode == MainActivationMode::Worker
-                    || (self.mode == MainActivationMode::Live
-                        && self.physical_database_binding_verified)),
+                && self.mode == MainActivationMode::Live
+                && self.physical_database_binding_verified,
             requires_empty_actual_sql_sessions: !self.no_op
                 && ((self.mode == MainActivationMode::Exclusive
                     && self.own_ras_processes.is_empty())
@@ -377,12 +435,12 @@ impl MainActivationPlan {
                         && !self.physical_database_binding_verified)),
             requires_tail_log_artifact: self.mode == MainActivationMode::Live && !self.no_op,
             recovery_token: hex(&Sha256::digest(recovery_json)),
-            dynamic_aliases: if self.mode == MainActivationMode::Online && !self.no_op {
+            dynamic_aliases: if self.mode.publishes_dynamic_generation() && !self.no_op {
                 self.alias_rows()
             } else {
                 Vec::new()
             },
-            dynamic_markers: if self.mode == MainActivationMode::Online && !self.no_op {
+            dynamic_markers: if self.mode.publishes_dynamic_generation() && !self.no_op {
                 vec![
                     "Config.DynamicallyUpdated".to_owned(),
                     "Params.DynamicallyUpdated".to_owned(),
@@ -407,7 +465,7 @@ impl MainActivationPlan {
                 || self.executor == MainActivationExecutor::ConfigApply
             {
                 Vec::new()
-            } else if self.mode == MainActivationMode::Online {
+            } else if self.mode.publishes_dynamic_generation() {
                 vec![
                     "Config.DynamicallyUpdated: written".to_owned(),
                     "Params.DynamicallyUpdated: written".to_owned(),
@@ -541,12 +599,7 @@ pub fn prepare_main_activation_for(
     allowed_non_structural_targets: &[String],
     allow_non_lab: bool,
 ) -> Result<MainActivationPlan, MainActivationError> {
-    if executor == MainActivationExecutor::ConfigApply && mode != MainActivationMode::Exclusive {
-        return Err(MainActivationError::SafetyGate(format!(
-            "the {} mode is not carried out by the config apply",
-            mode_name(mode)
-        )));
-    }
+    executor.require_compatible_mode(mode)?;
     if !allow_non_lab {
         return Err(MainActivationError::SafetyGate(
             "--allow-non-lab acknowledgement is required".to_owned(),
@@ -641,11 +694,19 @@ pub fn prepare_main_activation_for(
             "changed payload reuses the active generation UUID".to_owned(),
         ));
     }
+    if mode == MainActivationMode::Worker
+        && !no_op
+        && (new_generation == ordinary_generation || dynamic_history.contains(&new_generation))
+    {
+        return Err(MainActivationError::Versions(
+            "WORKER stage reuses an existing generation UUID".to_owned(),
+        ));
+    }
 
     let (overwritten, retained) = snapshot.config_rows.iter().cloned().partition(|row| {
         !no_op
-            && (mode != MainActivationMode::Online
-                || matches!(row.file_name.as_str(), "root" | "version"))
+            && (!mode.publishes_dynamic_generation()
+                || matches!(row.file_name.as_str(), ROOT_ROW | VERSION_ROW))
     });
     let recovery = MainActivationRecoverySnapshot {
         old_generation: old_generation.hyphenated().to_string(),
@@ -706,7 +767,7 @@ fn check_publication_state(
     // is written. The config apply folds the aliases as the native apply does (step 2), so the
     // promotion it carries out (`exclusive`) is not refused.
     if changes
-        && mode != MainActivationMode::Online
+        && !mode.publishes_dynamic_generation()
         && !executor.folds_online_generations(mode)
         && (config_marker.is_some() || params_marker.is_some())
     {
@@ -743,6 +804,7 @@ pub fn preflight_publication(
     config_marker: Option<&MainStorageRow>,
     params_marker: Option<&MainStorageRow>,
 ) -> Result<(), MainActivationError> {
+    executor.require_compatible_mode(mode)?;
     validate_rows("Config", std::slice::from_ref(ordinary_versions), false)?;
     validate_optional_marker("Config", config_marker)?;
     validate_optional_marker("Params", params_marker)?;
@@ -922,8 +984,11 @@ fn render_main_activation_sql_internal(
             sql.push('\n');
         }
     }
-    if !plan.no_op && plan.mode != MainActivationMode::Online {
+    if !plan.no_op && !plan.mode.publishes_dynamic_generation() {
         render_online_history_assertion(&mut sql, plan.mode, 57208);
+    }
+    if !plan.no_op && plan.mode == MainActivationMode::Worker && plan.dynamic_history.is_empty() {
+        writeln!(sql, "IF EXISTS (SELECT 1 FROM dbo.Config WITH (HOLDLOCK) WHERE FileName LIKE N'%[_]dynupdate[_]%') THROW 57208, 'WORKER initial generation has unbound aliases', 1;").unwrap();
     }
 
     if plan.no_op {
@@ -957,10 +1022,10 @@ fn render_main_activation_sql_internal(
     }
     match plan.mode {
         MainActivationMode::Exclusive => render_ordinary_transition(&mut sql, plan, true),
-        MainActivationMode::Online => render_online_transition(&mut sql, plan),
-        MainActivationMode::Live | MainActivationMode::Worker => {
-            render_ordinary_transition(&mut sql, plan, false)
+        MainActivationMode::Online | MainActivationMode::Worker => {
+            render_online_transition(&mut sql, plan)
         }
+        MainActivationMode::Live => render_ordinary_transition(&mut sql, plan, false),
     }
     if plan.mode == MainActivationMode::Online
         && let Some(parity) = &plan.parity_sql
@@ -1068,11 +1133,8 @@ fn render_online_transition(sql: &mut String, plan: &MainActivationPlan) {
     let generation = plan.new_generation.hyphenated().to_string();
     for row in &plan.staged_rows {
         let source = quote_string(&row.file_name);
-        let destination = quote_string(&published_file_name(
-            MainActivationMode::Online,
-            &row.file_name,
-            &generation,
-        ));
+        let destination =
+            quote_string(&published_file_name(plan.mode, &row.file_name, &generation));
         if matches!(row.file_name.as_str(), "root" | "version") {
             writeln!(
                 sql,
@@ -1216,7 +1278,7 @@ fn render_postconditions(sql: &mut String, plan: &MainActivationPlan) {
         .collect::<Vec<_>>();
     render_expected_table(sql, "ExpectedPublished", &published);
     render_selected_assertion(sql, "Config", "ExpectedPublished", 57222);
-    if plan.mode == MainActivationMode::Online {
+    if plan.mode.publishes_dynamic_generation() {
         let (config_payload, params_payload) = next_dynamic_marker_payloads(plan);
         writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.Config WHERE FileName=N'DynamicallyUpdated' AND PartNo=0 AND CONVERT(bigint,DataSize)={} AND HASHBYTES('SHA2_256',BinaryData)=0x{}) <> 1 THROW 57223, 'Config.DynamicallyUpdated postcondition failed', 1;", config_payload.len(), hex(&Sha256::digest(&config_payload))).unwrap();
         writeln!(sql, "IF (SELECT COUNT_BIG(*) FROM dbo.Params WHERE FileName=N'DynamicallyUpdated' AND PartNo=0 AND CONVERT(bigint,DataSize)={} AND HASHBYTES('SHA2_256',BinaryData)=0x{}) <> 1 THROW 57224, 'Params.DynamicallyUpdated postcondition failed', 1;", params_payload.len(), hex(&Sha256::digest(&params_payload))).unwrap();
@@ -1602,7 +1664,7 @@ fn marker_fields(blob: &[u8]) -> Result<Vec<&str>, MainActivationError> {
 /// `root` and `version`, writes `versions` and every body under its
 /// `_dynupdate_<generation>` alias; the other modes write the ordinary name.
 fn published_file_name(mode: MainActivationMode, file_name: &str, generation: &str) -> String {
-    if mode != MainActivationMode::Online {
+    if !mode.publishes_dynamic_generation() {
         return file_name.to_owned();
     }
     match file_name {
@@ -1719,11 +1781,10 @@ mod tests {
     }
 
     #[test]
-    fn complete_129_row_body_cohort_remains_refused_until_native_measurement() {
-        // A structurally valid body-only cohort, with every original preimage
-        // and all three service rows. Its small byte size must not silently
-        // promote an unmeasured >128 publication to runtime support (#345).
-        for count in [128, 129] {
+    fn stage_admission_enforces_the_measured_row_limit_in_every_mode() {
+        // All ordinary rows exist and the byte budget fits at either count.
+        // The row bound applies independently to the publication and recovery.
+        for count in [MAX_ROWS, MAX_ROWS + 1] {
             for mode in [
                 MainActivationMode::Online,
                 MainActivationMode::Exclusive,
@@ -1761,11 +1822,11 @@ mod tests {
                     &allowed,
                     true,
                 );
-                if count == 128 {
+                if count == MAX_ROWS {
                     assert_eq!(result.unwrap().dry_run_report().staged_rows, count);
                 } else {
                     assert!(matches!(result, Err(MainActivationError::Limit(ref detail))
-                        if detail.contains("129 staged rows exceeds 128")));
+                        if detail.contains(&format!("{count} staged rows exceeds {MAX_ROWS}"))));
                 }
             }
         }
@@ -1868,8 +1929,7 @@ mod tests {
         // transaction the postconditions and the commit close
         assert!(upsert < at && at < consumed, "{upsert} {at} {consumed}");
         assert!(at < sql.find("COMMIT TRANSACTION;").unwrap());
-        // only the online publication takes it: the ordinary ones fold the overlay away and
-        // replace rows in place, which is the exclusive apply's script
+        // The parity payload belongs to the standalone dynamic apply path.
         for mode in [
             MainActivationMode::Exclusive,
             MainActivationMode::Live,
@@ -1980,6 +2040,7 @@ mod tests {
         .unwrap()
         .with_consumed_stage_rows(vec![row("deleted", b"0".to_vec())])
         .with_precondition_sql("IF EXISTS (SELECT 1 FROM dbo.Params WITH (UPDLOCK, HOLDLOCK) WHERE FileName=N'stale-si') THROW 57305, 'pending service drifted', 1;".to_owned())
+        .with_precondition_sql("-- additional undo precondition".to_owned())
         .with_parity_sql("UPDATE dbo.Files SET BinaryData=0x01; -- must not run".to_owned())
         .with_platform_timestamps("DECLARE @now datetime2(6) = SYSDATETIME();".to_owned());
         assert!(plan.is_no_op());
@@ -1988,9 +2049,11 @@ mod tests {
         assert!(sql.contains("DELETE FROM dbo.ConfigSave;"));
         assert!(sql.contains("IF @@ROWCOUNT <> 6 THROW 57205"));
         let guard = sql.find("pending service drifted").unwrap();
+        let next_guard = sql.find("-- additional undo precondition").unwrap();
         assert!(sql.find("BEGIN TRANSACTION").unwrap() < guard);
         assert!(sql.find("THROW 57204").unwrap() < guard);
-        assert!(guard < sql.find("DELETE FROM dbo.ConfigSave;").unwrap());
+        assert!(guard < next_guard);
+        assert!(next_guard < sql.find("DELETE FROM dbo.ConfigSave;").unwrap());
         assert!(!sql.contains("must not run"));
         assert!(!sql.contains("DECLARE @now"));
         assert!(!sql.contains("INSERT dbo.Config"));
@@ -2268,11 +2331,7 @@ mod tests {
     fn preflight_refuses_an_ordinary_mode_on_a_database_with_online_generations() {
         let ordinary = row("versions", versions(OLD));
         let (config, params) = markers(OLD, &[NEW]);
-        for mode in [
-            MainActivationMode::Exclusive,
-            MainActivationMode::Live,
-            MainActivationMode::Worker,
-        ] {
+        for mode in [MainActivationMode::Exclusive, MainActivationMode::Live] {
             let error = preflight_publication(
                 MainActivationExecutor::Script,
                 mode,
@@ -2289,16 +2348,18 @@ mod tests {
             preflight_publication(MainActivationExecutor::Script, mode, &ordinary, None, None)
                 .unwrap();
         }
-        preflight_publication(
-            MainActivationExecutor::Script,
-            MainActivationMode::Online,
-            &ordinary,
-            Some(&config),
-            Some(&params),
-        )
-        .unwrap();
+        for mode in [MainActivationMode::Online, MainActivationMode::Worker] {
+            preflight_publication(
+                MainActivationExecutor::Script,
+                mode,
+                &ordinary,
+                Some(&config),
+                Some(&params),
+            )
+            .unwrap();
+        }
         // The config apply folds the generations: it is asked for the exclusive mode, and only for that one
-        // (#408 step 2). The live and worker modes keep refusing whatever executor is named.
+        // (#408 step 2). LIVE and WORKER use their own script executors.
         preflight_publication(
             MainActivationExecutor::ConfigApply,
             MainActivationMode::Exclusive,
@@ -2477,7 +2538,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_promotes_ordinary_rows_without_database_recovery() {
+    fn worker_retains_ordinary_bodies_and_publishes_dynamic_aliases() {
         let script =
             render_main_activation_sql("lab", &fixture(MainActivationMode::Worker), None).unwrap();
         assert!(
@@ -2493,7 +2554,26 @@ mod tests {
         assert!(!script.sql.contains("SET SINGLE_USER"));
         assert!(!script.sql.contains("BACKUP LOG"));
         assert!(!script.sql.contains("RESTORE DATABASE"));
-        assert!(script.report.live_session_switch_expected);
+        assert!(script.report.existing_sessions_retain_generation);
+        assert!(!script.report.live_session_switch_expected);
+        assert_eq!(script.report.dynamic_markers.len(), 2);
+        assert!(
+            script
+                .report
+                .dynamic_aliases
+                .iter()
+                .any(|name| name == &format!("{BODY}_dynupdate_{NEW}.0"))
+        );
+        assert!(!script.sql.contains(&format!(
+            "DELETE FROM dbo.Config WHERE FileName=N'{BODY}.0'"
+        )));
+        assert!(
+            script
+                .recovery
+                .retained_config_rows
+                .iter()
+                .any(|row| row.file_name == format!("{BODY}.0"))
+        );
         assert!(!script.report.requires_tail_log_artifact);
     }
 
@@ -2860,7 +2940,7 @@ mod tests {
     const EVIDENCE_G1: &str = "4832dd20-0b9e-45e3-a3e7-095525bf9b3f";
     const EVIDENCE_G2: &str = "96eee589-ca6c-4269-8b14-1ca1ee9b69ed";
 
-    /// The promotion the script of this module would carry out (`--sqlcmd`, live, worker).
+    /// The promotion the script of this module would carry out.
     fn database_with_online_generations(
         mode: MainActivationMode,
         staged_is_noop: bool,
@@ -2911,15 +2991,11 @@ mod tests {
 
     #[test]
     fn ordinary_promotion_refuses_a_database_with_online_generations() {
-        // The script of this module (the `--sqlcmd` exclusive route, live, worker) refuses it, as step 1 of #408
-        // made it. #408 / F-4: exclusive, live and worker deleted both markers and left the
+        // The `--sqlcmd` exclusive route and LIVE refuse it, as step 1 of #408
+        // made them. Ordinary promotions delete the markers and leave the
         // `_dynupdate_` rows behind, so the earlier online changes vanished (measured on a
         // session: the original module text and no function of the second generation).
-        for mode in [
-            MainActivationMode::Exclusive,
-            MainActivationMode::Live,
-            MainActivationMode::Worker,
-        ] {
+        for mode in [MainActivationMode::Exclusive, MainActivationMode::Live] {
             let error = database_with_online_generations(mode, false).unwrap_err();
             let MainActivationError::SafetyGate(message) = &error else {
                 panic!("{mode:?}: expected a safety-gate refusal, got {error}");
@@ -2976,6 +3052,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn worker_extends_existing_history_and_rejects_reuse_of_the_ordinary_generation() {
+        let worker = database_with_online_generations(MainActivationMode::Worker, false).unwrap();
+        let script = render_main_activation_sql("lab", &worker, None).unwrap();
+        assert_eq!(worker.old_generation().to_string(), EVIDENCE_G2);
+        assert!(script.sql.contains(&hex(&utf8_bom(&format!(
+            "{{1,3,{EVIDENCE_G1},{EVIDENCE_G2},{NEW}}}"
+        )))));
+        assert!(
+            !script
+                .sql
+                .contains("WORKER initial generation has unbound aliases")
+        );
+        let noop = database_with_online_generations(MainActivationMode::Worker, true).unwrap_err();
+        assert!(
+            noop.to_string()
+                .contains("reuses an existing generation UUID")
+        );
+    }
+
     // #408 step 2 (docs/apply/online-activation.md, 6.6): the `exclusive` mode is handed to `mssql_config_apply`.
     //
     // The F-4 database of the #344 evidence (an ordinary generation and two online generations) and the
@@ -3006,12 +3102,7 @@ mod tests {
             render_main_activation_sql("lab", &plan, None).is_err(),
             "no script of this module carries an exclusive promotion out"
         );
-        for mode in [MainActivationMode::Live, MainActivationMode::Worker] {
-            assert!(
-                database_with_online_generations(mode, false).is_err(),
-                "{mode:?} keeps refusing on a database with online generations"
-            );
-        }
+        assert!(database_with_online_generations(MainActivationMode::Live, false).is_err());
         assert_eq!(
             database_with_online_generations(MainActivationMode::Online, false)
                 .unwrap()
@@ -3147,11 +3238,7 @@ mod tests {
     fn ordinary_promotion_checks_for_alias_rows_in_the_transaction_before_any_write() {
         // Alias rows that no marker names (orphans of an earlier promotion, a native leftover)
         // are found by the script itself, inside the serializable transaction.
-        for mode in [
-            MainActivationMode::Exclusive,
-            MainActivationMode::Live,
-            MainActivationMode::Worker,
-        ] {
+        for mode in [MainActivationMode::Exclusive, MainActivationMode::Live] {
             let tail = (mode == MainActivationMode::Live).then_some(r"C:\tail.trn");
             let script = render_main_activation_sql("lab", &fixture(mode), tail).unwrap();
             let check = script
@@ -3172,6 +3259,14 @@ mod tests {
             render_main_activation_sql("lab", &fixture(MainActivationMode::Online), None).unwrap();
         assert!(!online.sql.contains("57208"));
         assert!(!online.sql.contains("LIKE N'%[_]dynupdate[_]%'"));
+        let worker =
+            render_main_activation_sql("lab", &fixture(MainActivationMode::Worker), None).unwrap();
+        let guard = worker
+            .sql
+            .find("WORKER initial generation has unbound aliases")
+            .unwrap();
+        let write = worker.sql.find("DELETE FROM dbo.Config WHERE").unwrap();
+        assert!(guard < write);
     }
 
     #[test]

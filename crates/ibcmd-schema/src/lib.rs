@@ -20,6 +20,7 @@ pub mod external_data_source;
 pub mod external_data_source_children;
 pub mod external_named;
 pub mod form_source_defaults;
+pub mod graphical_scheme;
 pub mod interface;
 pub mod role_rights;
 pub mod spreadsheet_value_list;
@@ -19349,6 +19350,8 @@ pub mod metadata_storage_facts {
 /// Shared metadata child record shapes and standard-field registries.
 /// The SQL adapter owns byte parsing; these facts also serve metadata writers.
 pub mod metadata_child_storage_facts {
+    pub const FILTER_CRITERION_FORM_COLLECTION: &str = "00867c40-06b1-11d6-a3c7-0050bae0a776";
+
     /// Exact owner-family storage elements measured in native CF archives.
     pub fn additional_indexes_body_suffix(owner_kind: &str) -> Option<&'static str> {
         match owner_kind {

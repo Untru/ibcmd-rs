@@ -45,6 +45,8 @@ pub enum MssqlNativePlatformProfile {
     Platform8_3_27_1989,
     #[value(name = "platform-8.3.27.2214")]
     Platform8_3_27_2214,
+    #[value(name = "platform-8.3.27.2342")]
+    Platform8_3_27_2342,
     #[value(name = "platform-8.5.1.1150")]
     Platform8_5_1_1150,
 }
@@ -54,6 +56,7 @@ impl MssqlNativePlatformProfile {
         match self {
             Self::Platform8_3_27_1989 => "platform-8.3.27.1989",
             Self::Platform8_3_27_2214 => "platform-8.3.27.2214",
+            Self::Platform8_3_27_2342 => "platform-8.3.27.2342",
             Self::Platform8_5_1_1150 => "platform-8.5.1.1150",
         }
     }
@@ -92,6 +95,22 @@ impl MssqlNativePlatformProfile {
     /// Main writes require an evidenced activation protocol for the build.
     pub fn require_main_write_supported(self) -> Result<()> {
         self.require_capability(CAPABILITY_MAIN_WRITE)
+    }
+
+    /// Admits promotion of an already staged ordinary main configuration
+    /// through a freshly created managed worker lifetime.
+    pub fn require_managed_staged_main_worker_supported(self) -> Result<()> {
+        if self == Self::Platform8_3_27_2214 {
+            return self.require_main_write_supported();
+        }
+        self.require_capability("mssql.main.worker.staged-activation")
+    }
+
+    pub fn require_live_checkpoint_supported(self) -> Result<()> {
+        match self {
+            Self::Platform8_3_27_2214 => self.require_main_write_supported(),
+            _ => self.require_capability("mssql.live.checkpoint"),
+        }
     }
 
     /// The own exclusive apply requires that its end state was compared with
@@ -165,7 +184,10 @@ impl MssqlNativePlatformProfile {
     pub fn require_extension_storage_format(self, format: u32) -> Result<()> {
         let admitted = match self {
             Self::Platform8_5_1_1150 => [80_327, 80_501].contains(&format),
-            _ => [80_310, 80_314, 80_321, 80_324, 80_327].contains(&format),
+            Self::Platform8_3_27_2342 => false,
+            Self::Platform8_3_27_1989 | Self::Platform8_3_27_2214 => {
+                [80_310, 80_314, 80_321, 80_324, 80_327].contains(&format)
+            }
         };
         if admitted {
             Ok(())
@@ -287,12 +309,77 @@ fn redact_managed_secrets(value: &str, secrets: &[&str]) -> String {
         })
 }
 
+pub(crate) enum ManagedRegistrationEvidence<'a> {
+    Rac(&'a str),
+    #[cfg(windows)]
+    WorkingProcess(&'a ManagedPhysicalRegistration),
+}
+
+#[cfg(windows)]
+pub(crate) struct ManagedPhysicalRegistration {
+    pub name: String,
+    pub dbms: String,
+    pub server: String,
+    pub database: String,
+    pub scheduled_jobs_denied: bool,
+}
+
+#[cfg(windows)]
+impl ManagedPhysicalRegistration {
+    pub(crate) fn require_target(&self, server: &str, database: &str) -> Result<()> {
+        if !self.scheduled_jobs_denied
+            || self.name != database
+            || self.dbms != "MSSQLServer"
+            || !self.database.eq_ignore_ascii_case(database)
+            || normalized_sql_server(&self.server) != normalized_sql_server(server)
+        {
+            bail!("owned worker did not report the exact physical MSSQL infobase mapping");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn managed_worker_physical_mapping_requires_all_authenticated_fields() {
+    let mut registration = ManagedPhysicalRegistration {
+        name: "ManagedIB".into(),
+        dbms: "MSSQLServer".into(),
+        server: "tcp:127.0.0.1,14409".into(),
+        database: "managedib".into(),
+        scheduled_jobs_denied: true,
+    };
+    assert!(
+        registration
+            .require_target("127.0.0.1,14409", "ManagedIB")
+            .is_ok()
+    );
+    assert!(
+        registration
+            .require_target("127.0.0.1,14408", "ManagedIB")
+            .is_err()
+    );
+    registration.scheduled_jobs_denied = false;
+    assert!(
+        registration
+            .require_target("127.0.0.1,14409", "ManagedIB")
+            .is_err()
+    );
+    registration.scheduled_jobs_denied = true;
+    registration.database.clear();
+    assert!(
+        registration
+            .require_target("127.0.0.1,14409", "ManagedIB")
+            .is_err()
+    );
+}
+
 pub(crate) fn verify_mssql_native_profile_managed_observation(
     claimed: MssqlNativePlatformProfile,
     options: MssqlNativeProfileVerificationOptions<'_>,
     authentication: &ManagedRacReadAuth<'_>,
     agent_version: &str,
-    registration: &str,
+    registration: ManagedRegistrationEvidence<'_>,
 ) -> Result<MssqlNativeProfileVerification> {
     // Authenticated native diagnostics can echo both internal account names
     // and passwords. These remain owned-worker credentials, never required
@@ -315,12 +402,18 @@ pub(crate) fn verify_mssql_native_profile_managed_observation(
         let infobase_id = options
             .infobase_id
             .context("managed profile infobase UUID absent")?;
-        require_registered_database(
-            &parse_rac_blocks(registration),
-            &infobase_id.to_string(),
-            options.server,
-            options.database,
-        )?;
+        match registration {
+            ManagedRegistrationEvidence::Rac(raw) => require_registered_database(
+                &parse_rac_blocks(raw),
+                &infobase_id.to_string(),
+                options.server,
+                options.database,
+            )?,
+            #[cfg(windows)]
+            ManagedRegistrationEvidence::WorkingProcess(receipt) => {
+                receipt.require_target(options.server, options.database)?;
+            }
+        }
         let build = parse_rac_agent_build(agent_version)?;
         let probe = parse_probe(&run_probe(&options)?)?;
         verify_probe(
@@ -347,6 +440,18 @@ pub(crate) fn verify_mssql_native_profile_managed_observation(
 #[cfg(test)]
 mod managed_auth_tests {
     use super::*;
+
+    #[test]
+    fn identifying_2342_does_not_authorize_general_writes() -> Result<()> {
+        let profile = MssqlNativePlatformProfile::Platform8_3_27_2342;
+        let declaration = profile.effective_profile()?;
+        require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|80313")?;
+        assert!(require_declared_fingerprint(&declaration, FINGERPRINT_IB_VERSION, "7|0").is_err());
+        assert!(profile.require_main_write_supported().is_err());
+        assert!(profile.require_extension_write_supported().is_err());
+        assert!(profile.require_extension_storage_format(80_327).is_err());
+        Ok(())
+    }
 
     #[test]
     fn review_579_extension_formats_are_bound_to_the_exact_profile() {
@@ -1174,6 +1279,14 @@ pub fn verify_mssql_storage_profile(
     database: &str,
 ) -> Result<MssqlStorageVerification> {
     claimed.require_config_apply_supported()?;
+    observe_mssql_storage_profile(claimed, client, database)
+}
+
+pub(crate) fn observe_mssql_storage_profile(
+    claimed: MssqlNativePlatformProfile,
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+) -> Result<MssqlStorageVerification> {
     let db = format!("[{}]", database.replace(']', "]]"));
     let sql_text = format!(
         "SET NOCOUNT ON;

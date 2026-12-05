@@ -97,6 +97,10 @@ fn apply_source_change_inner(
         args.platform_profile.require_main_write_supported()?;
     }
     if args.extension.is_none() {
+        crate::mssql::require_main_activation_transport(
+            args.mode,
+            args.sqlcmd.is_some() || args.bcp_executable.is_some(),
+        )?;
         require_supported_main_source_cohort(args)?;
         preflight_tail_log(args)?;
         crate::mssql_main_activation::preflight_interrupt_sessions(
@@ -604,6 +608,8 @@ fn apply_source_change_inner(
         Some(serde_json::to_value(activate_main(
             &MssqlActivateStagedMainArgs {
                 managed_worker: Default::default(),
+                managed_observe_thin_client: false,
+                retain_for_undo: false,
                 live_checkpoint: false,
                 live_compact_recovery: false,
                 platform_profile: args.platform_profile,
@@ -855,7 +861,7 @@ fn require_supported_main_source_path(
         && (selected.ends_with("/Ext/Form.xml") || selected.ends_with("/Ext/Form/Module.bsl"));
     if !crate::mssql_source_change::measured_main_source_path(&selected) {
         bail!(
-            "main source path `{selected}` has no measured module/form/template owner-body cohort; nested forms and unmeasured roles require native lifetime evidence"
+            "main source path `{selected}` has no measured module/form/template owner-body cohort"
         );
     }
     if matches!(
@@ -1132,7 +1138,7 @@ fn overlay_original_bodies(
     selected: &str,
 ) -> Result<()> {
     let paths = source_closure_from_inventory(original.baseline(), selected)?;
-    if selected.contains("/Templates/") {
+    if crate::mssql_source_change::is_template_source_path(selected) {
         let active = HeldSourceRoot::open_source_operation(active_root, selected)?;
         if paths != source_closure_from_inventory(active.baseline(), selected)? {
             bail!(
@@ -1244,7 +1250,7 @@ fn source_closure_from_inventory(
     inventory: &SourceInventory,
     selected: &str,
 ) -> Result<Vec<String>> {
-    if selected.contains("/Templates/") {
+    if crate::mssql_source_change::is_template_source_path(selected) {
         return crate::mssql_source_change::source_body_closure_paths(inventory, selected)
             .map_err(anyhow::Error::new);
     }
@@ -1320,25 +1326,26 @@ fn selected_storage_file_names_with_originals(
             bail!("bounded apply of configuration-level modules is not yet supported");
         }
         let owner_relative_asset = components[ext_index..].join("/");
-        let suffix =
-            if family == "Template" && components.get(2).is_some_and(|part| part == "Templates") {
-                // The typed source closure already checked the native-measured
-                // parent/type pair, including HTML files below Ext/Template/.
-                ".0"
-            } else if matches!(
-                owner_relative_asset.as_str(),
-                "Ext/Form.xml" | "Ext/Form/Module.bsl"
-            ) && matches!(family.as_str(), "Form" | "CommonForm")
-            {
-                ".0"
-            } else {
-                registry
-                    .route_by_relative_path(&family, &owner_relative_asset)
-                    .ok_or_else(|| {
-                        anyhow!("no bounded storage route for {family}/{owner_relative_asset}")
-                    })?
-                    .suffix()
-            };
+        let suffix = if matches!(family.as_str(), "Template" | "CommonTemplate")
+            && crate::mssql_source_change::is_template_source_path(source_path)
+        {
+            // The typed source closure already checked the template kind,
+            // including HTML files below Ext/Template/.
+            ".0"
+        } else if matches!(
+            owner_relative_asset.as_str(),
+            "Ext/Form.xml" | "Ext/Form/Module.bsl"
+        ) && matches!(family.as_str(), "Form" | "CommonForm")
+        {
+            ".0"
+        } else {
+            registry
+                .route_by_relative_path(&family, &owner_relative_asset)
+                .ok_or_else(|| {
+                    anyhow!("no bounded storage route for {family}/{owner_relative_asset}")
+                })?
+                .suffix()
+        };
         selected.insert(owner_uuid.clone());
         selected.insert(format!("{owner_uuid}{suffix}"));
         // A nested asset (`Kind/Name/Forms/Form/Ext/...`) is placed by its
@@ -1615,7 +1622,7 @@ fn preflight_main_publication(args: &MssqlApplySourceChangeArgs) -> Result<()> {
     let params_marker =
         crate::mssql::exactly_one_optional_marker("Params", fetch("Params", &marker_name)?)?;
     // The exclusive mode is carried out by the config apply where the built-in SQL client is there, and that
-    // apply folds the rows of online generations (#408 step 2); the script of every other route refuses them.
+    // apply folds the rows of online generations (#408 step 2). ONLINE and WORKER extend their history.
     let executor = crate::mssql_main_activation::MainActivationExecutor::for_mode(
         activation_mode(args.mode),
         matches!(sql.backend(), crate::sql::SqlBackend::Client(_)),
@@ -1823,6 +1830,54 @@ mod tests {
     use crate::mssql_platform_profile::MssqlNativePlatformProfile;
 
     #[test]
+    fn both_main_commands_refuse_external_sql_before_ras_or_staging() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        let binding = Uuid::nil().to_string();
+        for mode in ["online", "live", "worker"] {
+            for command in ["mssql-apply-source-change", "mssql-activate-staged-main"] {
+                let mut argv = vec![
+                    "ibcmd-rs",
+                    command,
+                    "--platform-profile=platform-8.3.27.2214",
+                    "--database=transport-control",
+                    "--sqlcmd=unavailable-sqlcmd.exe",
+                    "--rac=unavailable-rac.exe",
+                    "--cluster-id",
+                    &binding,
+                    "--infobase-id",
+                    &binding,
+                    "--mode",
+                    mode,
+                    "--dry-run",
+                    "--allow-non-lab",
+                ];
+                if command == "mssql-apply-source-change" {
+                    argv.extend([
+                        "--source-root=unavailable-source-root",
+                        "--path=CommonModules/Example/Ext/Module.bsl",
+                    ]);
+                }
+                let error = match Cli::try_parse_from(argv).unwrap().command {
+                    Commands::MssqlApplySourceChange(args) => apply_source_change(&args).err(),
+                    Commands::MssqlActivateStagedMain(args) => {
+                        crate::mssql::activate_staged_main(&args).err()
+                    }
+                    _ => unreachable!(),
+                }
+                .expect("external tools are refused");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("require the built-in SQL client"),
+                    "{error:#}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn measured_owner_routes_require_full_reference_export_and_keep_85_gate() {
         for path in [
             "Catalogs/Goods/Ext/ObjectModule.bsl",
@@ -1830,6 +1885,11 @@ mod tests {
             "Reports/Sales/Templates/Table/Ext/Template.xml",
             "DataProcessors/Chat/Templates/Page/Ext/Template/ru.html",
             "ExchangePlans/Sync/Templates/Text/Ext/Template.txt",
+            "CommonTemplates/Attachment/Ext/Template.bin",
+            "Catalogs/Goods/Forms/Card/Ext/Form.xml",
+            "InformationRegisters/Balance/Ext/RecordSetModule.bsl",
+            "Sequences/Balance/Ext/RecordSetModule.bsl",
+            "AccountingRegisters/Balance/Ext/ManagerModule.bsl",
         ] {
             require_supported_main_source_path(
                 path,
@@ -1857,9 +1917,9 @@ mod tests {
             assert!(!requires_full_owner_export(path));
         }
         for path in [
-            "Catalogs/Goods/Forms/Card/Ext/Form.xml",
-            "InformationRegisters/Balance/Ext/RecordSetModule.bsl",
-            "AccountingRegisters/Balance/Ext/ManagerModule.bsl",
+            "FilterCriteria/Goods/Forms/Card/Ext/Form.xml",
+            "FilterCriteria/Goods/Ext/ManagerModule.bsl",
+            "Sequences/Balance/Ext/ObjectModule.bsl",
         ] {
             assert!(
                 require_supported_main_source_path(

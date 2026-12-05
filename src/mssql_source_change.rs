@@ -875,6 +875,9 @@ fn candidate_retention_paths(selected: &str) -> BTreeSet<String> {
         paths.insert(windows_path_key(&format!(
             "{template_dir}/Ext/Template.txt"
         )));
+        paths.insert(windows_path_key(&format!(
+            "{template_dir}/Ext/Template.bin"
+        )));
         // A trailing slash denotes a retained resource subtree, not a file.
         paths.insert(windows_path_key(&format!("{template_dir}/Ext/Template/")));
     }
@@ -959,11 +962,14 @@ fn classify_supported_body(
     let parts = path.split('/').collect::<Vec<_>>();
     if let Some(template_dir) = measured_template_dir(&parts) {
         let descriptor = format!("{template_dir}.xml");
-        require_existing(
-            inventory,
-            &format!("{}/{}.xml", parts[0], parts[1]),
-            "top-level metadata owner descriptor",
-        )?;
+        let is_common = parts[0] == "CommonTemplates";
+        if !is_common {
+            require_existing(
+                inventory,
+                &format!("{}/{}.xml", parts[0], parts[1]),
+                "top-level metadata owner descriptor",
+            )?;
+        }
         require_existing(inventory, &descriptor, "template descriptor")?;
         let file = inventory
             .file(&descriptor)?
@@ -973,28 +979,31 @@ fn classify_supported_body(
             .ok_or_else(|| SourceChangeError::UnverifiedSourceBytes(descriptor.clone()))?;
         let properties = crate::module_blob::parse_simple_metadata_xml_properties(xml)
             .map_err(|error| SourceChangeError::Io(error.to_string()))?;
+        use crate::compiler::bodies::template::TemplateKind;
         let kind = crate::module_blob::parse_template_type_from_xml(xml)
-            .map_err(|error| SourceChangeError::Io(error.to_string()))?;
-        let expected = match parts[0] {
-            "Reports" => "SpreadsheetDocument",
-            "DataProcessors" => "HTMLDocument",
-            "ExchangePlans" => "TextDocument",
-            _ => unreachable!("measured_template_dir restricts parent kinds"),
+            .map_err(|error| SourceChangeError::Io(error.to_string()))?
+            .and_then(|kind| TemplateKind::parse(&kind).ok())
+            .ok_or_else(|| SourceChangeError::UnsupportedSourcePath(path.to_owned()))?;
+        let measured_pair = match parts[0] {
+            "CommonTemplates" => true,
+            "Reports" => kind == TemplateKind::SpreadsheetDocument,
+            "DataProcessors" => kind == TemplateKind::HtmlDocument,
+            "ExchangePlans" => kind == TemplateKind::TextDocument,
+            "Catalogs" => kind == TemplateKind::DataCompositionSchema,
+            _ => false,
         };
-        if properties.kind != "Template" || kind.as_deref() != Some(expected) {
+        let descriptor_kind = if is_common {
+            "CommonTemplate"
+        } else {
+            "Template"
+        };
+        if properties.kind != descriptor_kind || !measured_pair {
             return Err(SourceChangeError::UnsupportedSourcePath(path.to_owned()));
         }
-        let body = format!(
-            "{template_dir}/Ext/Template.{}",
-            if expected == "TextDocument" {
-                "txt"
-            } else {
-                "xml"
-            }
-        );
+        let body = format!("{template_dir}/Ext/{}", kind.source_file());
         require_existing(inventory, &body, "template body")?;
         let mut source_paths = vec![inventory.file(&body)?.unwrap().path.clone()];
-        if expected == "HTMLDocument" {
+        if kind == TemplateKind::HtmlDocument {
             let prefix = windows_path_key(&format!("{template_dir}/Ext/Template/"));
             source_paths.extend(
                 inventory
@@ -1073,36 +1082,65 @@ fn classify_supported_body(
     })
 }
 
-/// Closed source projection of the three parent/type pairs measured by the
-/// native C1 control. Other template kinds and nested forms remain unmeasured.
 fn measured_template_dir(parts: &[&str]) -> Option<String> {
-    (parts.len() >= 6
-        && matches!(parts[0], "Reports" | "DataProcessors" | "ExchangePlans")
-        && parts[2] == "Templates"
-        && parts[4] == "Ext"
-        && (parts.len() == 6 && matches!(parts[5], "Template.xml" | "Template.txt")
-            || parts.len() >= 7 && parts[5] == "Template"))
-        .then(|| parts[..4].join("/"))
+    let owner_len = match parts {
+        ["CommonTemplates", _, "Ext", ..] => 2,
+        [
+            "Reports" | "DataProcessors" | "ExchangePlans" | "Catalogs",
+            _,
+            "Templates",
+            _,
+            "Ext",
+            ..,
+        ] => 4,
+        _ => return None,
+    };
+    match &parts[owner_len + 1..] {
+        ["Template.xml" | "Template.txt" | "Template.bin"] | ["Template", _, ..] => {
+            Some(parts[..owner_len].join("/"))
+        }
+        _ => None,
+    }
 }
 
-/// Source paths whose owner/body layouts have native lifetime evidence on
-/// 8.3.27.2214. This is an early route check, not ownership or codec admission.
+pub(crate) fn is_template_source_path(path: &str) -> bool {
+    measured_template_dir(&path.split('/').collect::<Vec<_>>()).is_some()
+}
+
+/// Source paths whose owner/body layouts have native publication evidence.
+/// This is an early route check, not ownership or codec admission.
 pub(crate) fn measured_main_source_path(path: &str) -> bool {
     let parts = path.split('/').collect::<Vec<_>>();
     if measured_template_dir(&parts).is_some() {
         return true;
     }
-    if managed_form_dir_len(&parts) == Some(2) {
-        return true;
+    if let Some(len) = managed_form_dir_len(&parts) {
+        return len == 2 || !matches!(parts[0], "Enums" | "FilterCriteria");
     }
     let Some((owner, file)) = generic_module_owner(&parts) else {
         return false;
     };
+    if matches!(owner, ["CalculationRegisters", _, "Recalculations", _]) {
+        return file == "RecordSetModule.bsl";
+    }
     let [collection, _] = owner else {
         return false;
     };
     match file {
-        "Module.bsl" => *collection == "CommonModules",
+        "Module.bsl" => matches!(
+            *collection,
+            "CommonModules" | "HTTPServices" | "WebServices"
+        ),
+        "ValueManagerModule.bsl" => *collection == "Constants",
+        "RecordSetModule.bsl" => matches!(
+            *collection,
+            "InformationRegisters"
+                | "AccumulationRegisters"
+                | "AccountingRegisters"
+                | "CalculationRegisters"
+                | "Sequences"
+        ),
+        "CommandModule.bsl" => *collection == "CommonCommands",
         "ObjectModule.bsl" => matches!(
             *collection,
             "Catalogs"
@@ -1134,6 +1172,8 @@ pub(crate) fn measured_main_source_path(path: &str) -> bool {
                 | "DocumentJournals"
                 | "InformationRegisters"
                 | "AccumulationRegisters"
+                | "AccountingRegisters"
+                | "CalculationRegisters"
         ),
         _ => false,
     }
@@ -1236,6 +1276,9 @@ fn module_owner_is_supported(owner: &[&str], file_name: &str) -> bool {
                 | "ManagedApplicationModule.bsl"
                 | "SessionModule.bsl"
         );
+    }
+    if matches!(owner, ["CalculationRegisters", _, "Recalculations", _]) {
+        return file_name == "RecordSetModule.bsl";
     }
     let (collection, is_top_level_owner, is_owned_command) = match owner {
         [collection, _name] => (Some(*collection), true, false),
@@ -2057,11 +2100,25 @@ mod tests {
         }
         assert_eq!(roles, 26);
         for selected in [
+            "Constants/Owner/Ext/ValueManagerModule.bsl",
+            "InformationRegisters/Owner/Ext/RecordSetModule.bsl",
+            "AccountingRegisters/Owner/Ext/RecordSetModule.bsl",
+            "AccountingRegisters/Owner/Ext/ManagerModule.bsl",
+            "CalculationRegisters/Owner/Ext/ManagerModule.bsl",
+            "CalculationRegisters/Owner/Recalculations/Result/Ext/RecordSetModule.bsl",
+            "Sequences/Owner/Ext/RecordSetModule.bsl",
+            "HTTPServices/Owner/Ext/Module.bsl",
+            "WebServices/Owner/Ext/Module.bsl",
+            "CommonCommands/Run/Ext/CommandModule.bsl",
+            "Catalogs/Owner/Forms/Card/Ext/Form.xml",
+        ] {
+            assert!(measured_main_source_path(selected), "{selected}");
+        }
+        for selected in [
             "Constants/Owner/Ext/ObjectModule.bsl",
             "FilterCriteria/Owner/Ext/ManagerModule.bsl",
-            "AccountingRegisters/Owner/Ext/ManagerModule.bsl",
-            "InformationRegisters/Owner/Ext/RecordSetModule.bsl",
-            "Catalogs/Owner/Forms/Card/Ext/Form.xml",
+            "CalculationRegisters/Owner/Recalculations/Result/Ext/ManagerModule.bsl",
+            "FilterCriteria/Owner/Forms/Card/Ext/Form.xml",
             "CommonModules/X/Extra/Ext/Module.bsl",
         ] {
             assert!(!measured_main_source_path(selected), "{selected}");
@@ -2114,6 +2171,7 @@ mod tests {
             ("Reports", "SpreadsheetDocument", "xml"),
             ("ExchangePlans", "TextDocument", "txt"),
             ("DataProcessors", "HTMLDocument", "xml"),
+            ("Catalogs", "DataCompositionSchema", "xml"),
         ] {
             let old = if suffix == "xml" {
                 "<document><value>old</value></document>"
@@ -2165,6 +2223,34 @@ mod tests {
                 Err(SourceChangeError::UnsupportedSourcePath(_))
             ));
         }
+    }
+
+    #[test]
+    fn common_template_type_binds_the_existing_source_extension() {
+        let body = "CommonTemplates/Main/Ext/Template.bin";
+        let inventory = |kind, bytes| {
+            SourceInventory::from_files(vec![
+                file("CommonTemplates/Main.xml", &format!(
+                    "<MetaDataObject><CommonTemplate uuid=\"00000000-0000-4000-8000-000000000001\"><Properties><Name>Main</Name><TemplateType>{kind}</TemplateType></Properties></CommonTemplate></MetaDataObject>"
+                )),
+                file(body, bytes),
+            ])
+            .unwrap()
+        };
+        let old = inventory("BinaryData", "before");
+        let new = inventory("BinaryData", "after");
+        assert_eq!(source_body_closure_paths(&old, body).unwrap(), [body]);
+        let plan = classify_source_change(
+            &old,
+            &new,
+            body,
+            ActivationTarget::Main,
+            ActivationMode::Online,
+        )
+        .unwrap();
+        assert_eq!(plan.changed_paths(), &[body]);
+        let unmeasured = inventory("ActiveDocument", "after");
+        assert!(source_body_closure_paths(&unmeasured, body).is_err());
     }
 
     #[test]
