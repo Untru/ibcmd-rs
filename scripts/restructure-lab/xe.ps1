@@ -60,7 +60,7 @@ function Get-DdlXeSessions {
 # output cap). Platform 8.3.27.2214 unless -Ibcmd/-User say otherwise. Returns the exit code; the platform's output
 # is in logs\native-apply-<tag>.out / .err.
 function Invoke-NativeApply([string]$Db, [string]$Dynamic = 'disable', [string]$Data = '', [int]$TimeoutSec = 3600,
-                            [string]$Ibcmd = 'C:\Program Files\1cv8\8.3.27.2214\bin\ibcmd.exe', [string]$Tag = '',
+                            [string]$Ibcmd = (Get-LabIbcmd '8327'), [string]$Tag = '',
                             [string]$User = 'Администратор') {
     if (-not $Data) { $Data = "$($script:LabRoot)\ibdata\$Db" }
     if (-not $Tag) { $Tag = $Db }

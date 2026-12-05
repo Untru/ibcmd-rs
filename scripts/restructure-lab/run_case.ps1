@@ -32,7 +32,7 @@ Step "xe started $xeName"
 $others = (Get-Process ibcmd -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id)" }) -join ","
 Step "other ibcmd processes before apply: [$others]"
 $t0 = Get-Date
-$ibcmd = if ($Platform -eq '85') { 'C:\Program Files\1cv8\8.5.1.1150\bin\ibcmd.exe' } else { 'C:\Program Files\1cv8\8.3.27.2214\bin\ibcmd.exe' }
+$ibcmd = Get-LabIbcmd $Platform
 $rc = Invoke-NativeApply -Db $Database -Dynamic $Dynamic -TimeoutSec 3000 -Ibcmd $ibcmd -User (Get-LabUser $Platform)
 $t1 = Get-Date
 Step ("native apply exit={0} wall={1:n1}s ({2:s} .. {3:s})" -f $rc, ($t1 - $t0).TotalSeconds, $t0, $t1)
