@@ -170,7 +170,7 @@ fn known_blocks(kind: &str) -> &'static [ExtensionBlock] {
 pub(crate) struct BorrowedDescriptors {
     descriptors: BTreeMap<String, Descriptor>,
     compounds: BTreeMap<String, (String, Compound)>,
-    form_inputs: BTreeMap<String, Vec<u8>>,
+    staged_inputs: BTreeMap<String, Vec<u8>>,
     adopted_compound_assets: BTreeSet<String>,
     base_forms: BTreeMap<String, FormBody>,
     common_form_calls: BTreeMap<String, Calls>,
@@ -231,7 +231,9 @@ impl BorrowedDescriptors {
                     let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
                     match Compound::read(family, name, &bytes, directory, &paths, root, version) {
                         Ok(Some(mut compound)) => {
-                            result.form_inputs.append(&mut compound.forms.staged_bodies);
+                            result
+                                .staged_inputs
+                                .append(&mut compound.forms.staged_bodies);
                             result
                                 .adopted_compound_assets
                                 .append(&mut compound.forms.consumed);
@@ -310,7 +312,7 @@ impl BorrowedDescriptors {
                             .map_err(|error| EdtError::new(format!("{form}: {error}")))?;
                         if calls.is_typed() {
                             result.common_form_calls.insert(form.clone(), calls);
-                            result.form_inputs.insert(form, body);
+                            result.staged_inputs.insert(form, body);
                         }
                     }
                 }
@@ -341,13 +343,29 @@ impl BorrowedDescriptors {
             return Err(EdtError::new(compound_errors.join("\n")));
         }
         for path in paths
+            .iter()
+            .copied()
+            .filter(|path| path.starts_with("Roles/") && path.ends_with("/Rights.rights"))
+        {
+            let mut bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
+            if bytes.ends_with(b"</Rights>")
+                && bytes.windows(2).filter(|pair| *pair == b"\r\n").count()
+                    == bytes.iter().filter(|byte| **byte == b'\n').count()
+            {
+                // The role reader expects the framing CRLF after the closing tag.
+                // It still validates the entire rights document.
+                bytes.extend_from_slice(b"\r\n");
+                result.staged_inputs.insert(path.to_owned(), bytes);
+            }
+        }
+        for path in paths
             .into_iter()
             .filter(|path| path.ends_with("/Form.form"))
         {
             if result.consumed_asset(path) {
                 continue;
             }
-            let bytes = match result.form_inputs.get(path) {
+            let bytes = match result.staged_inputs.get(path) {
                 Some(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
                 None => {
                     std::borrow::Cow::Owned(fs::read(root.join(path)).map_err(EdtError::source)?)
@@ -356,14 +374,14 @@ impl BorrowedDescriptors {
             if let Some(normalized) = borrowed_form::normalize_edt_form(&bytes)
                 .map_err(|error| EdtError::new(format!("{path}: {error}")))?
             {
-                result.form_inputs.insert(path.to_owned(), normalized);
+                result.staged_inputs.insert(path.to_owned(), normalized);
             }
         }
         Ok(result)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.descriptors.is_empty() && self.compounds.is_empty() && self.form_inputs.is_empty()
+        self.descriptors.is_empty() && self.compounds.is_empty() && self.staged_inputs.is_empty()
     }
 
     pub(crate) fn codec_input(&self, path: &str) -> Option<&[u8]> {
@@ -375,7 +393,7 @@ impl BorrowedDescriptors {
                     .get(path)
                     .map(|(_, entry)| entry.input.as_slice())
             })
-            .or_else(|| self.form_inputs.get(path).map(Vec::as_slice))
+            .or_else(|| self.staged_inputs.get(path).map(Vec::as_slice))
     }
 
     pub(crate) fn consumed_asset_paths(&self) -> impl Iterator<Item = &str> {
@@ -399,7 +417,7 @@ impl BorrowedDescriptors {
         for (path, (_, entry)) in &self.compounds {
             fs::write(root.join(path), &entry.input).map_err(EdtError::source)?;
         }
-        for (path, body) in &self.form_inputs {
+        for (path, body) in &self.staged_inputs {
             fs::write(root.join(path), body).map_err(EdtError::source)?;
         }
         for path in self.consumed_asset_paths() {

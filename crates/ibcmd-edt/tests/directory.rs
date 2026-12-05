@@ -754,6 +754,15 @@ fn edt_extension_adoption_retains_descriptor_assets() {
     );
     assert!(xml("Roles/InheritedRole.xml").contains("<xr:Property>Rights</xr:Property>"));
     assert!(xml("Roles/InheritedRole/Ext/Rights.xml").contains("<name>Administration</name>"));
+    let rights = std::fs::read(fixture.join("role-rights-no-final-newline.rights")).unwrap();
+    assert!(rights.ends_with(b"</Rights>"));
+    let rights_input = replace_fixture_source(
+        input.tree(),
+        "src/Roles/InheritedRole/Rights.rights",
+        &rights,
+    );
+    let rights_output = edt_to_xml(&rights_input, &options()).unwrap();
+    assert_adoption_fixture(&rights_output.tree, &memory.tree);
     assert!(!xml("Reports/InheritedBareReport.xml").contains("<xr:PropertyState>"));
     let report = xml("Reports/InheritedObjectReport.xml");
     assert!(report.contains("<xr:Property>ObjectModule</xr:Property>"));
