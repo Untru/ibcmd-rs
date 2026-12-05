@@ -42,6 +42,8 @@ use crate::restructure::schema::{DbSchema, FieldEntry, IndexEntry, TableView};
 use crate::restructure::storage::EMPTY_GENERATION;
 use crate::sql::SqlExec;
 
+mod owned_types;
+
 const TABLELESS: &[&str] = &[
     "DataProcessors",
     "CommonForms",
@@ -525,6 +527,7 @@ fn catalogue_registration_change(
 struct Transition {
     objects: Vec<String>,
     defined_type: Option<DefinedTypeChange>,
+    owned_types: Vec<owned_types::Change>,
     catalogue_registration: Option<RegistrationChange>,
 }
 
@@ -532,6 +535,7 @@ impl Transition {
     fn is_empty(&self) -> bool {
         self.objects.is_empty()
             && self.defined_type.is_none()
+            && self.owned_types.is_empty()
             && self.catalogue_registration.is_none()
     }
 }
@@ -612,10 +616,24 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
             continue;
         }
         if family == "DefinedTypes" && parts.len() == 2 && path.ends_with(".xml") {
-            let members = added_defined_type_members(left.as_deref(), right.as_deref())
-                .with_context(|| format!("unsupported defined type transition in {path}"))?;
             let xml = MetadataXml::parse(right.as_deref().context("defined type is absent")?)?;
             let defined_type = xml.object()?;
+            if defined_type
+                .path(&["Properties", "ObjectBelonging"])
+                .is_none_or(|property| property.text.trim() != "Adopted")
+            {
+                let before = MetadataXml::parse(left.as_deref().context(
+                    "creating a new extension-owned defined type has no measured route",
+                )?)?;
+                changed.owned_types.push(
+                    owned_types::classify(before.object()?, defined_type, path).with_context(
+                        || format!("unsupported owned defined type transition in {path}"),
+                    )?,
+                );
+                continue;
+            }
+            let members = added_defined_type_members(left.as_deref(), right.as_deref())
+                .with_context(|| format!("unsupported defined type transition in {path}"))?;
             let (base, proposed_members) = adopted_defined_type(defined_type)?;
             anyhow::ensure!(
                 members.len() == 1 && proposed_members.len() == 1 && changed.defined_type.is_none(),
@@ -1020,19 +1038,19 @@ fn reject_unmodeled_type_uses<'a>(
     label: &str,
     entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     references: &[String],
-    exempt_descriptor: Option<Uuid>,
+    exempt_descriptors: &[Uuid],
 ) -> Result<()> {
     for (name, payload) in entries {
         let Ok(id) = Uuid::parse_str(name) else {
             continue;
         };
-        if Some(id) == exempt_descriptor {
+        if exempt_descriptors.contains(&id) {
             continue;
         }
         let text = String::from_utf8(inflate(payload)?)?.to_ascii_lowercase();
         anyhow::ensure!(
             references.iter().all(|reference| !text.contains(reference)),
-            "{label} uses the base defined type in unmodeled descriptor {name}"
+            "{label} uses the defined type in unmodeled descriptor {name}"
         );
     }
     Ok(())
@@ -1045,36 +1063,42 @@ fn extension_descriptor_payloads(image: &StorageImage) -> impl Iterator<Item = (
         .map(|entry| (entry.logical_key().as_str(), entry.packed_payload()))
 }
 
-fn check_other_extensions(
+fn check_other_extensions_for(
     sql: &SqlExec,
     database: &str,
     selected: [u8; 16],
-    base: Uuid,
-    generated_type: Uuid,
+    references: &[String],
 ) -> Result<Vec<ExtensionRegistrySnapshot>> {
     use crate::mssql_dump::cas::{
         CasHash, MssqlStorageTable, fetch_cas_storage_image_with_manifest,
     };
 
-    let references = [base.to_string(), generated_type.to_string()];
     let mut snapshots = Vec::new();
     for extension in crate::mssql_extensions::list_extensions_on(sql, database)?.extensions {
         if extension.physical_registry_id == selected {
             continue;
         }
-        if extension.active {
-            let root = CasHash::parse_hex(&extension.active_cas_root)?;
+        let root = CasHash::parse_hex(&extension.active_cas_root)?;
+        // A registry entry can be enabled before its first CAS publication.
+        // Keep it in the snapshot guard even when there is no graph to read.
+        if extension.active && root.as_bytes().iter().any(|byte| *byte != 0) {
             let (image, _) = fetch_cas_storage_image_with_manifest(
                 sql,
                 database,
                 MssqlStorageTable::ConfigCas,
                 root,
-            )?;
+            )
+            .with_context(|| {
+                format!(
+                    "cannot check type dependencies in active extension {:?}",
+                    extension.name
+                )
+            })?;
             reject_unmodeled_type_uses(
                 &format!("active extension {:?}", extension.name),
                 extension_descriptor_payloads(&image),
-                &references,
-                None,
+                references,
+                &[],
             )?;
         }
         snapshots.push(ExtensionRegistrySnapshot {
@@ -1138,6 +1162,33 @@ fn assert_hash(
     extra: &str,
 ) {
     writeln!(sql,"IF (SELECT COUNT_BIG(*) FROM dbo.{table} WITH(UPDLOCK,HOLDLOCK) WHERE {predicate} AND DATALENGTH({column})={} AND HASHBYTES('SHA2_256',{column})=0x{} {extra})<>1 THROW 57500,N'Extension schema optimistic state changed',1;",data.len(),digest(data)).unwrap();
+}
+
+fn guard_type_dependencies(
+    phase: &mut String,
+    fingerprint_name: &str,
+    fingerprint: &[u8],
+    extension_id: [u8; 16],
+    other_extensions: &[ExtensionRegistrySnapshot],
+) {
+    writeln!(phase, "DECLARE @{fingerprint_name} varbinary(32)=({}); IF @{fingerprint_name} IS NULL OR @{fingerprint_name}<>0x{} THROW 57500,N'Main metadata changed before defined-type publication',1;",
+        main_metadata_fingerprint_sql(true), hex_upper(fingerprint)).unwrap();
+    writeln!(phase, "IF (SELECT COUNT_BIG(*) FROM dbo._ExtensionsInfo WITH(UPDLOCK,HOLDLOCK) WHERE _IDRRef<>0x{})<>{} THROW 57500,N'Other extension registry rows changed before defined-type publication',1;",
+        hex_upper(&extension_id), other_extensions.len()).unwrap();
+    for snapshot in other_extensions {
+        assert_hash(
+            phase,
+            "_ExtensionsInfo",
+            &format!(
+                "_IDRRef=0x{} AND _Version=0x{}",
+                hex_upper(&snapshot.extension_id),
+                hex_upper(&snapshot.version)
+            ),
+            "_ExtensionZippedInfo",
+            &snapshot.zipped_info,
+            "",
+        );
+    }
 }
 
 fn guard_state(s: &ExtensionRestructureState, scope: &ServiceScope) -> String {
@@ -1806,16 +1857,11 @@ pub(crate) fn prepare(
                         label,
                         extension_descriptor_payloads(image),
                         &references,
-                        Some(change.adopted),
+                        &[change.adopted],
                     )?;
                 }
-                let other_extensions = check_other_extensions(
-                    sql,
-                    database,
-                    extension_id,
-                    change.base,
-                    defined_type.generated_type,
-                )?;
+                let other_extensions =
+                    check_other_extensions_for(sql, database, extension_id, &references[..2])?;
                 Some(MainTypeContext {
                     defined_type,
                     metadata_fingerprint,
@@ -1823,6 +1869,29 @@ pub(crate) fn prepare(
                 })
             } else {
                 None
+            };
+            let owned = if transition.owned_types.is_empty() {
+                None
+            } else {
+                anyhow::ensure!(
+                    profile == MssqlNativePlatformProfile::Platform8_3_27_2214,
+                    "owned defined-type expansion is measured only on platform 8.3.27.2214"
+                );
+                Some(owned_types::read_proof(
+                    sql,
+                    database,
+                    owned_types::ProofInput {
+                        changes: &transition.owned_types,
+                        source: &base,
+                        proposed_source: &next,
+                        active,
+                        proposed: &proposed,
+                        objects: &old,
+                        state: &s,
+                        extension_id,
+                        version,
+                    },
+                )?)
             };
             let registration = transition
                 .catalogue_registration
@@ -1842,12 +1911,15 @@ pub(crate) fn prepare(
                 &proposed,
                 extension_id,
                 &s,
-                main.as_ref(),
-                registration.as_ref(),
+                PlanningContext {
+                    adopted_type: main.as_ref(),
+                    owned_types: owned.as_ref(),
+                    registration: registration.as_ref(),
+                },
             )?;
             if let Some(admission) = plan.as_ref().and_then(|plan| plan.admission_sql.as_ref()) {
                 sql.client()
-                    .context("defined-type preflight requires the built-in SQL client")?
+                    .context("extension schema preflight requires the built-in SQL client")?
                     .query_rows(
                         &format!(
                             "USE {}; SET NOCOUNT ON;\n{admission}",
@@ -1855,7 +1927,7 @@ pub(crate) fn prepare(
                         ),
                         &[],
                     )
-                    .context("defined-type physical preflight failed before staging")?;
+                    .context("extension schema physical preflight failed before staging")?;
             }
             Ok(plan)
         },
@@ -1872,7 +1944,22 @@ pub fn plan_from_source_trees(
     extension_id: [u8; 16],
     s: &ExtensionRestructureState,
 ) -> Result<Option<ExtensionRestructurePlan>> {
-    plan_with_main_context(base, next, active, proposed, extension_id, s, None, None)
+    plan_with_main_context(
+        base,
+        next,
+        active,
+        proposed,
+        extension_id,
+        s,
+        PlanningContext::default(),
+    )
+}
+
+#[derive(Default)]
+struct PlanningContext<'a> {
+    adopted_type: Option<&'a MainTypeContext>,
+    owned_types: Option<&'a owned_types::Proof>,
+    registration: Option<&'a RegistrationContext>,
 }
 
 fn plan_with_main_context(
@@ -1882,8 +1969,7 @@ fn plan_with_main_context(
     proposed: &StorageImage,
     extension_id: [u8; 16],
     s: &ExtensionRestructureState,
-    main: Option<&MainTypeContext>,
-    registration_context: Option<&RegistrationContext>,
+    context: PlanningContext<'_>,
 ) -> Result<Option<ExtensionRestructurePlan>> {
     crate::mssql_extension_tree_load::require_structural_root_correspondence(base, next)?;
     let old = objects(base, active)?;
@@ -1986,6 +2072,7 @@ fn plan_with_main_context(
         !(changes.is_empty() && deferred.is_empty() && enums.is_empty() && job_changes.is_empty());
     if !has_own_schema_changes
         && transition.defined_type.is_none()
+        && transition.owned_types.is_empty()
         && transition.catalogue_registration.is_none()
     {
         return Ok(None);
@@ -2020,34 +2107,48 @@ fn plan_with_main_context(
     let scope = ServiceScope::from_schemas(&s.schemas, extension_id)?;
     let mut phase = guard_state(&s, &scope);
     let routing = if let Some(change) = &transition.defined_type {
-        let main = main.context("defined type expansion requires the active main metadata")?;
+        let main = context
+            .adopted_type
+            .context("defined type expansion requires the active main metadata")?;
         let plan = type_routing(change, main, &new, &new_names, s, &scope)?;
         labels.push(change.path.clone());
-        writeln!(phase, "DECLARE @MainMetadataFingerprint varbinary(32)=({}); IF @MainMetadataFingerprint IS NULL OR @MainMetadataFingerprint<>0x{} THROW 57500,N'Main metadata changed before defined-type publication',1;",
-            main_metadata_fingerprint_sql(true), hex_upper(&main.metadata_fingerprint)).unwrap();
-        writeln!(phase, "IF (SELECT COUNT_BIG(*) FROM dbo._ExtensionsInfo WITH(UPDLOCK,HOLDLOCK) WHERE _IDRRef<>0x{})<>{} THROW 57500,N'Other extension registry rows changed before defined-type publication',1;",
-            hex_upper(&extension_id), main.other_extensions.len()).unwrap();
-        for snapshot in &main.other_extensions {
-            assert_hash(
-                &mut phase,
-                "_ExtensionsInfo",
-                &format!(
-                    "_IDRRef=0x{} AND _Version=0x{}",
-                    hex_upper(&snapshot.extension_id),
-                    hex_upper(&snapshot.version)
-                ),
-                "_ExtensionZippedInfo",
-                &snapshot.zipped_info,
-                "",
-            );
-        }
+        guard_type_dependencies(
+            &mut phase,
+            "AdoptedTypeMainFingerprint",
+            &main.metadata_fingerprint,
+            extension_id,
+            &main.other_extensions,
+        );
         Some(plan)
     } else {
         None
     };
+    let owned_preflight = if transition.owned_types.is_empty() {
+        None
+    } else {
+        let owned = context
+            .owned_types
+            .context("owned defined-type expansion requires dependency and storage proof")?;
+        labels.extend(
+            transition
+                .owned_types
+                .iter()
+                .map(|change| change.path.clone()),
+        );
+        guard_type_dependencies(
+            &mut phase,
+            "OwnedTypeMainFingerprint",
+            &owned.metadata_fingerprint,
+            extension_id,
+            &owned.other_extensions,
+        );
+        phase.push_str(&owned.preflight);
+        Some(owned.preflight.as_str())
+    };
     let registration = if let Some(change) = &transition.catalogue_registration {
-        let context =
-            registration_context.context("catalogue registration requires active base metadata")?;
+        let context = context
+            .registration
+            .context("catalogue registration requires active base metadata")?;
         let registry_id = Uuid::parse_str(&extension_namespace_prefix(extension_id))?;
         let registration = catalogue_registration_routing(
             change,
@@ -2073,7 +2174,7 @@ fn plan_with_main_context(
                 .map(|registration| registration.table.as_str()),
         )
         .collect();
-    let plan = if tables_to_relocate.is_empty() {
+    let mut plan = if tables_to_relocate.is_empty() {
         SchemaPlan::build(&schema.current, &changes)?
     } else {
         let main_schema = &s
@@ -2089,6 +2190,11 @@ fn plan_with_main_context(
             &tables_to_relocate,
         )?
     };
+    let owned_only =
+        owned_preflight.is_some() && !has_own_schema_changes && tables_to_relocate.is_empty();
+    if owned_only {
+        plan.after.clone_from(&schema.current);
+    }
     for (_, n) in &enums {
         let logical = format!(
             "Enum{}",
@@ -2258,7 +2364,10 @@ fn plan_with_main_context(
             );
         }
     }
-    writeln!(phase,"UPDATE dbo.SchemaStorage SET CurrentSchema=0x{},Status=100,NewGenCreated=0x{},NewGenDropped=0x{} WHERE SchemaID=1 AND Status=100 AND HASHBYTES('SHA2_256',CurrentSchema)=0x{}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension schema publication lost race',1;",hex_upper(&plan.after),hex_upper(EMPTY_GENERATION),hex_upper(EMPTY_GENERATION),digest(&schema.current)).unwrap();
+    if !owned_only {
+        writeln!(phase,"UPDATE dbo.SchemaStorage SET CurrentSchema=0x{},Status=100,NewGenCreated=0x{},NewGenDropped=0x{} WHERE SchemaID=1 AND Status=100 AND HASHBYTES('SHA2_256',CurrentSchema)=0x{}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension schema publication lost race',1;",hex_upper(&plan.after),hex_upper(EMPTY_GENERATION),hex_upper(EMPTY_GENERATION),digest(&schema.current)).unwrap();
+        tables.push("SchemaStorage".to_owned());
+    }
     assert_hash(
         &mut phase,
         "SchemaStorage",
@@ -2267,13 +2376,16 @@ fn plan_with_main_context(
         &plan.after,
         "",
     );
-    tables.push("SchemaStorage".to_owned());
     if after_scheduled_jobs.is_some() || routing.is_some() || registration.is_some() {
         tables.push("_ExtensionsRestruct".to_owned());
     }
     Ok(Some(ExtensionRestructurePlan {
         sql: phase,
-        admission_sql: (!tables_to_relocate.is_empty()).then(|| plan.preflight_sql()),
+        admission_sql: (owned_preflight.is_some() || !tables_to_relocate.is_empty()).then(|| {
+            let mut sql = owned_preflight.unwrap_or_default().to_owned();
+            sql.push_str(&plan.preflight_sql());
+            sql
+        }),
         objects: labels,
         tables,
         after_schema: plan.after,
@@ -2288,6 +2400,49 @@ mod tests {
     use super::*;
     const WIDENED_ADOPTED_TYPE: &[u8] =
         include_bytes!("../tests/fixtures/external/adopted/widened/DefinedTypes/Владелец.xml");
+
+    #[test]
+    fn retained_owned_defined_type_admits_one_inserted_external_member() {
+        let base = Scratch::new().unwrap();
+        let next = Scratch::new().unwrap();
+        let path = "DefinedTypes/StoredValue.xml";
+        let date = "<v8:Type>xs:dateTime</v8:Type>";
+        let kept = "<v8:Type>cfg:CatalogRef.Merchant</v8:Type>";
+        let added = "<v8:TypeId>44444444-3333-4000-8000-000000000001</v8:TypeId>";
+        let qualifier =
+            "<v8:DateQualifiers><v8:DateFractions>Date</v8:DateFractions></v8:DateQualifiers>";
+        let xml = |types: &str| {
+            format!(
+                r#"<MetaDataObject xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" version="2.20">
+            <DefinedType uuid="11111111-3333-4000-8000-000000000001"><InternalInfo>
+            <xr:GeneratedType name="DefinedType.StoredValue" category="DefinedType"><xr:TypeId>22222222-3333-4000-8000-000000000001</xr:TypeId><xr:ValueId>33333333-3333-4000-8000-000000000001</xr:ValueId></xr:GeneratedType>
+            </InternalInfo><Properties><Name>StoredValue</Name><Type>{types}</Type></Properties></DefinedType></MetaDataObject>"#
+            )
+        };
+        for root in [&base.0, &next.0] {
+            std::fs::create_dir(root.join("DefinedTypes")).unwrap();
+        }
+        std::fs::write(base.0.join(path), xml(&format!("{date}{kept}{qualifier}"))).unwrap();
+        let proposed = xml(&format!("{date}{added}{kept}{qualifier}"));
+        std::fs::write(next.0.join(path), &proposed).unwrap();
+        let change = classify(&base.0, &next.0, &[], &[]).unwrap();
+        assert!(!change.is_empty());
+        assert!(change.defined_type.is_none());
+
+        for invalid in [
+            xml(&format!("{kept}{added}{date}{qualifier}")),
+            xml(&format!("{date}{added}{qualifier}")),
+            xml(&format!("{date}{added}{added}{kept}{qualifier}")),
+            proposed.replace("Date</v8:DateFractions>", "DateTime</v8:DateFractions>"),
+            proposed.replace(
+                "33333333-3333-4000-8000-000000000001",
+                "55555555-3333-4000-8000-000000000001",
+            ),
+        ] {
+            std::fs::write(next.0.join(path), invalid).unwrap();
+            assert!(classify(&base.0, &next.0, &[], &[]).is_err());
+        }
+    }
 
     #[test]
     fn retained_exchange_plan_admits_only_first_explicit_catalogue_membership() {
@@ -2376,7 +2531,7 @@ mod tests {
                 "selected extension",
                 [(adoption.as_str(), descriptor.as_slice())],
                 &references,
-                Some(adoption_id),
+                &[adoption_id],
             )
             .is_ok()
         );
@@ -2384,7 +2539,7 @@ mod tests {
             "selected extension",
             [(register.as_str(), descriptor.as_slice())],
             &references,
-            Some(adoption_id),
+            &[adoption_id],
         )
         .unwrap_err();
         assert!(error.to_string().contains(&register));
