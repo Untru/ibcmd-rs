@@ -144,6 +144,19 @@ impl FileDb {
         Self::from_locked_file(file)
     }
 
+    /// Own, complete source operation on one locked File descriptor. The
+    /// callback is checked throughout the existing physical reader, with
+    /// representable cumulative counts rather than compatibility quotas.
+    pub fn open_source(
+        db_path: &Path,
+        check: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Result<FileDb> {
+        check()?;
+        let path = existing_data_file(db_path)?;
+        let file = lock::open_locked(&path, Mode::Read)?;
+        Self::from_locked_file_budget(file, Some(read_limits::ReadBudget::source(check)))
+    }
+
     /// Reads the caller's exact descriptor, without reopening its pathname.
     /// On Unix acquires the same read lock as open(). Other OSes are refused
     /// until descriptor sharing/identity has been measured.
@@ -224,6 +237,13 @@ impl FileDb {
     /// a local master. It does not admit a distributed export/apply transition.
     pub fn extension_registry_inventory(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
         extensions::read_registry(&mut self.pager, &self.tables, true)
+    }
+
+    /// Complete Source registry with the same measured File grammar and
+    /// next-generation refusal. Only the old registry compatibility quotas
+    /// are omitted; the caller still admits each typed local envelope.
+    pub fn extension_registry_inventory_source(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
+        extensions::read_registry_source(&mut self.pager, &self.tables)
     }
 
     pub fn table(&self, name: &str) -> Option<&Table> {

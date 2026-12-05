@@ -16,6 +16,7 @@ pub struct ReadLimits {
 pub(crate) struct ReadBudget {
     state: std::sync::Arc<std::sync::Mutex<Counters>>,
     check: std::sync::Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    bounded: bool,
 }
 struct Counters {
     records: usize,
@@ -34,7 +35,25 @@ impl ReadBudget {
                 object_bytes: limits.max_object_bytes,
             })),
             check: std::sync::Arc::new(check),
+            bounded: true,
         }
+    }
+    /// Compact owned source operation: keep checked cumulative accounting
+    /// and cancellation, without compatibility quotas.
+    pub(crate) fn source(check: impl Fn() -> Result<()> + Send + Sync + 'static) -> Self {
+        let mut budget = Self::new(
+            ReadLimits {
+                max_records: usize::MAX,
+                max_binary_bytes: u64::MAX,
+                max_object_bytes: u64::MAX,
+            },
+            check,
+        );
+        budget.bounded = false;
+        budget
+    }
+    pub(crate) fn is_bounded(&self) -> bool {
+        self.bounded
     }
     pub(crate) fn check(&self) -> Result<()> {
         (self.check)()
@@ -82,6 +101,8 @@ mod tests {
         source.object(64 * 1024 * 1024 + 1).unwrap();
         source.record(64 * 1024 * 1024 + 1).unwrap();
         let mut cancelled = ReadBudget::source(|| Err(Error::Refused("cancelled source".into())));
-        assert!(matches!(cancelled.object(1), Err(Error::Refused(message)) if message == "cancelled source"));
+        assert!(
+            matches!(cancelled.object(1), Err(Error::Refused(message)) if message == "cancelled source")
+        );
     }
 }

@@ -113,7 +113,9 @@ impl<'a> Pager<'a> {
         self.read_budget = budget;
     }
     pub(crate) fn read_is_bounded(&self) -> bool {
-        self.read_budget.is_some()
+        self.read_budget
+            .as_ref()
+            .is_some_and(|budget| budget.is_bounded())
     }
     pub(crate) fn check_read(&self) -> Result<()> {
         self.read_budget
