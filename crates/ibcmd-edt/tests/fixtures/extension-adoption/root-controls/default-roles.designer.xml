@@ -1,0 +1,4 @@
+<DefaultRoles>
+    <xr:Item xsi:type="xr:MDObjectRef">Role.FixtureOperator</xr:Item>
+    <xr:Item xsi:type="xr:MDObjectRef">Role.FixtureManager</xr:Item>
+</DefaultRoles>

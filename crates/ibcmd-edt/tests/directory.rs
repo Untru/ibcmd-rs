@@ -1,6 +1,6 @@
 use ibcmd_edt::{
-    ConversionOptions, Project, ReaderLimits, TRANSLATION_STORAGES_PATH, edt_to_xml,
-    read_directory_source, read_xml_source, xml_to_edt,
+    ConversionOptions, Project, ReaderLimits, TRANSLATION_STORAGES_PATH, edt_project_intent,
+    edt_to_xml, read_directory_source, read_xml_source, xml_to_edt,
 };
 use ibcmd_xml::source_tree::{SourceEntry, SourcePath, SourceTree, publish_new_with_limits};
 fn options() -> ConversionOptions {
@@ -164,23 +164,97 @@ fn extension_adoption_fixture() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/extension-adoption")
 }
 
+fn assert_adoption_fixture(actual: &SourceTree, expected: &SourceTree) {
+    let actual_paths: Vec<_> = actual.entries().iter().map(SourceEntry::path).collect();
+    let expected_paths: Vec<_> = expected.entries().iter().map(SourceEntry::path).collect();
+    assert_eq!(actual_paths, expected_paths);
+    for (actual, expected) in actual.entries().iter().zip(expected.entries()) {
+        if actual == expected {
+            continue;
+        }
+        let differing_line = actual
+            .bytes()
+            .split(|byte| *byte == b'\n')
+            .zip(expected.bytes().split(|byte| *byte == b'\n'))
+            .enumerate()
+            .find(|(_, (actual, expected))| actual != expected);
+        if let Some((index, (actual_line, expected_line))) = differing_line {
+            panic!(
+                "{} line {} differs: got {:?}, expected {:?}",
+                actual.path(),
+                index + 1,
+                String::from_utf8_lossy(actual_line),
+                String::from_utf8_lossy(expected_line)
+            );
+        }
+        panic!("{} differs from the adoption fixture", actual.path());
+    }
+}
+
+fn replace_fixture_source(source: &SourceTree, path: &str, bytes: &[u8]) -> Project {
+    let entries = source.entries().iter().map(|entry| {
+        if entry.path().as_str() == path {
+            SourceEntry::from_bytes(entry.path().clone(), bytes.to_vec()).unwrap()
+        } else {
+            entry.clone()
+        }
+    });
+    Project::from_tree(SourceTree::new(entries.collect()).unwrap()).unwrap()
+}
+
+#[test]
+fn edt_extension_adoption_retains_populated_default_roles() {
+    let fixture = extension_adoption_fixture();
+    let source = read_xml_source(fixture.join("edt"), ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(fixture.join("edt").join(config_path)).unwrap();
+    let roles = include_str!("fixtures/extension-adoption/root-controls/default-roles.edt.xml");
+    let config = config.replace(
+        "</mdclass:Configuration>",
+        &format!("{roles}</mdclass:Configuration>"),
+    );
+    let input = replace_fixture_source(&source, config_path, config.as_bytes());
+    let result = edt_to_xml(&input, &options()).unwrap().tree;
+    let rendered = result
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == "Configuration.xml")
+        .unwrap();
+    let rendered = std::str::from_utf8(rendered.bytes()).unwrap();
+    let (_, rest) = rendered.split_once("<DefaultRoles>").unwrap();
+    let (items, _) = rest.split_once("</DefaultRoles>").unwrap();
+    let actual: Vec<_> = items
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let expected: Vec<_> =
+        include_str!("fixtures/extension-adoption/root-controls/default-roles.designer.xml")
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("<xr:Item "))
+            .collect();
+    assert_eq!(actual, expected);
+}
+
 #[test]
 fn edt_extension_adoption_matches_designer_fixture_in_both_routes() {
     let fixture = extension_adoption_fixture();
     let project = fixture.join("edt");
     let input =
         Project::from_tree(read_xml_source(&project, ReaderLimits::default()).unwrap()).unwrap();
+    assert!(edt_project_intent(input.tree()).unwrap().extension);
     let expected = read_xml_source(fixture.join("designer"), ReaderLimits::default()).unwrap();
     let memory = edt_to_xml(&input, &options()).unwrap().tree;
-    assert_eq!(memory, expected);
+    assert_adoption_fixture(&memory, &expected);
 
     let directory = read_directory_source(&project)
         .unwrap()
         .edt_to_xml(&options())
         .unwrap();
-    assert_eq!(
-        read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap(),
-        expected
+    assert_adoption_fixture(
+        &read_xml_source(directory.stage_root(), ReaderLimits::default()).unwrap(),
+        &expected,
     );
     for path in [
         "README.md",
@@ -224,7 +298,7 @@ fn edt_extension_adoption_matches_designer_fixture_in_both_routes() {
     std::fs::write(controls, generic).unwrap();
     let input =
         Project::from_tree(read_xml_source(&installed, ReaderLimits::default()).unwrap()).unwrap();
-    assert_eq!(edt_to_xml(&input, &options()).unwrap().tree, expected);
+    assert_adoption_fixture(&edt_to_xml(&input, &options()).unwrap().tree, &expected);
     assert!(
         read_directory_source(&installed)
             .unwrap()
@@ -256,8 +330,33 @@ fn edt_extension_adoption_rejects_contradictory_fixture_controls() {
     );
     let invalid_module =
         std::fs::read(fixture.join("invalid/ModuleWithExtendedServer.mdo")).unwrap();
+    let invalid_root = std::fs::read_to_string(
+        fixture.join("invalid/ConfigurationWithExtendedDefaultLanguage.xml"),
+    )
+    .unwrap();
+    let unknown_root = include_str!(
+        "fixtures/extension-adoption/invalid/ConfigurationWithUnknownCheckedProperty.xml"
+    );
+    let missing_category =
+        include_bytes!("fixtures/extension-adoption/invalid/CommandGroupWithoutCategory.mdo");
+    let invalid_category =
+        include_str!("fixtures/extension-adoption/invalid/CommandGroupWithUnknownCategory.xml");
+    let invalid_category = std::str::from_utf8(missing_category).unwrap().replace(
+        "</mdclass:CommandGroup>",
+        &format!("{invalid_category}</mdclass:CommandGroup>"),
+    );
 
     for (path, replacement, diagnostic) in [
+        (
+            "src/CommandGroups/AdoptedGroup/AdoptedGroup.mdo",
+            missing_category.to_vec(),
+            "adopted command group has no category value",
+        ),
+        (
+            "src/CommandGroups/AdoptedGroup/AdoptedGroup.mdo",
+            invalid_category.into_bytes(),
+            "unsupported adopted command group category UnknownFixtureCategory",
+        ),
         (
             "src/CommonModules/ProbeModule/ProbeModule.mdo",
             invalid_module,
@@ -268,22 +367,28 @@ fn edt_extension_adoption_rejects_contradictory_fixture_controls() {
             invalid_config.into_bytes(),
             "unsupported EDT LanguageExtension flags",
         ),
+        (
+            config_path,
+            config
+                .replace(
+                    "<defaultLanguage>Checked</defaultLanguage>",
+                    invalid_root.trim_end(),
+                )
+                .into_bytes(),
+            "unsupported ConfigurationExtension state for defaultLanguage",
+        ),
+        (
+            config_path,
+            config
+                .replace(
+                    "<defaultLanguage>Checked</defaultLanguage>",
+                    unknown_root.trim_end(),
+                )
+                .into_bytes(),
+            "unsupported ConfigurationExtension state for unknownProperty",
+        ),
     ] {
-        let input = SourceTree::new(
-            source
-                .entries()
-                .iter()
-                .map(|entry| {
-                    if entry.path().as_str() == path {
-                        SourceEntry::from_bytes(entry.path().clone(), replacement.clone()).unwrap()
-                    } else {
-                        entry.clone()
-                    }
-                })
-                .collect(),
-        )
-        .unwrap();
-        let project = Project::from_tree(input).unwrap();
+        let project = replace_fixture_source(&source, path, &replacement);
         let temp = tempfile::tempdir().unwrap();
         let installed = temp.path().join("edt");
         publish_new_with_limits(project.tree(), &installed, ReaderLimits::default()).unwrap();

@@ -9,8 +9,13 @@
   <extension xsi:type="mdclassExtension:ConfigurationExtension">
     <defaultRunMode>Checked</defaultRunMode>
     <usePurposes>Checked</usePurposes>
+    <managedApplicationModule>Extended</managedApplicationModule>
+    <sessionModule>Extended</sessionModule>
+    <externalConnectionModule>Extended</externalConnectionModule>
     <defaultLanguage>Checked</defaultLanguage>
     <interfaceCompatibilityMode>Checked</interfaceCompatibilityMode>
+    <compatibilityMode>Checked</compatibilityMode>
+    <defaultRoles>Extended</defaultRoles>
   </extension>
   <containedObjects classId="9cd510cd-abfc-11d4-9434-004095e12fc7" objectId="320fdfc1-6f25-43f9-ac19-e9a9abe2c223"/>
   <containedObjects classId="9fcd25a0-4822-11d4-9414-008048da11f9" objectId="1057afb6-81ea-476b-b979-aa21689044ec"/>
@@ -28,6 +33,7 @@
   <scriptVariant>Russian</scriptVariant>
   <version>1.0.0.1</version>
   <defaultLanguage>Language.Русский</defaultLanguage>
+  <compatibilityMode>8.3.27</compatibilityMode>
   <languages uuid="a64183e6-bc97-40b6-adb7-d34642ec4698" extendedConfigurationObject="5e1de031-9c61-47ac-b146-9c87c0df392f">
     <name>Русский</name>
     <objectBelonging>Adopted</objectBelonging>
@@ -45,8 +51,12 @@
     </extension>
     <languageCode>en</languageCode>
   </languages>
+  <styleItems>StyleItem.AdoptedColor</styleItems>
+  <styleItems>StyleItem.AdoptedFont</styleItems>
+  <commonPictures>CommonPicture.AdoptedPicture</commonPictures>
   <commonModules>CommonModule.ProbeModule</commonModules>
   <commonModules>CommonModule.ImplicitModule</commonModules>
   <commonModules>CommonModule.EmptyModule</commonModules>
   <commonModules>CommonModule.SparseModule</commonModules>
+  <commandGroups>CommandGroup.AdoptedGroup</commandGroups>
 </mdclass:Configuration>

@@ -1,10 +1,12 @@
-use crate::{EdtError, borrowed_languages::namespace, codec};
+use crate::{
+    EdtError,
+    borrowed_languages::{configuration_flags, namespace},
+    codec,
+};
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader, source_tree::SourceTree};
 use std::collections::BTreeSet;
 
 const MDCLASS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass";
-const EXTENSION: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass/extension";
-const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
 /// EDT configuration and host controls from one already captured source tree.
 pub struct EdtProjectIntent<'a> {
@@ -71,7 +73,7 @@ pub fn edt_project_intent(tree: &SourceTree) -> Result<EdtProjectIntent<'_>, Edt
                 extension_purpose =
                     matches!(scalar(field)?.trim(), "Patch" | "Customization" | "AddOn");
             }
-            "extension" => extension |= extension_flags(root, field)?,
+            "extension" => extension |= !configuration_flags(root, field)?.is_empty(),
             _ => unreachable!("configuration control names are matched above"),
         }
     }
@@ -109,39 +111,4 @@ fn scalar(element: &XmlElement) -> Result<&str, EdtError> {
             "expected a plain EDT configuration control value",
         )),
     }
-}
-
-fn extension_flags(root: &XmlElement, host: &XmlElement) -> Result<bool, EdtError> {
-    let mut typed = false;
-    for attr in host.attributes() {
-        let AttributeKind::Ordinary(name) = attr.kind() else {
-            continue;
-        };
-        let valid = name.local() == "type"
-            && name.prefix().is_some()
-            && namespace(&[root, host], name.prefix()) == Some(XSI)
-            && attr.value().split_once(':').is_some_and(|(prefix, local)| {
-                local == "ConfigurationExtension"
-                    && namespace(&[root, host], Some(prefix)) == Some(EXTENSION)
-            });
-        if !valid || typed {
-            return Err(EdtError::new("invalid EDT ConfigurationExtension type"));
-        }
-        typed = true;
-    }
-    if !typed {
-        return Err(EdtError::new("missing EDT ConfigurationExtension type"));
-    }
-    let mut flags = BTreeSet::new();
-    for node in host.children() {
-        match node {
-            XmlNode::Text(text) if text.value().trim().is_empty() => {}
-            XmlNode::Element(flag)
-                if unqualified(&[root, host, flag], flag)
-                    && scalar(flag)? == "Checked"
-                    && flags.insert(flag.name().local()) => {}
-            _ => return Err(EdtError::new("invalid EDT ConfigurationExtension flag")),
-        }
-    }
-    Ok(!flags.is_empty())
 }

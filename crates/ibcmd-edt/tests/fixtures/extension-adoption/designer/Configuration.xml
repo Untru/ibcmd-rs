@@ -30,6 +30,18 @@
 				<xr:ClassId>fb282519-d103-4dd3-bc12-cb271d631dfc</xr:ClassId>
 				<xr:ObjectId>3e3fcf22-06b1-4b4d-a1a8-bc7c0c5566eb</xr:ObjectId>
 			</xr:ContainedObject>
+			<xr:PropertyState>
+				<xr:Property>ManagedApplicationModule</xr:Property>
+				<xr:State>Extended</xr:State>
+			</xr:PropertyState>
+			<xr:PropertyState>
+				<xr:Property>SessionModule</xr:Property>
+				<xr:State>Extended</xr:State>
+			</xr:PropertyState>
+			<xr:PropertyState>
+				<xr:Property>ExternalConnectionModule</xr:Property>
+				<xr:State>Extended</xr:State>
+			</xr:PropertyState>
 		</InternalInfo>
 		<Properties>
 			<ObjectBelonging>Adopted</ObjectBelonging>
@@ -62,14 +74,19 @@
 			<VendorInformationAddress/>
 			<ConfigurationInformationAddress/>
 			<InterfaceCompatibilityMode>Taxi</InterfaceCompatibilityMode>
+			<CompatibilityMode>Version8_3_27</CompatibilityMode>
 		</Properties>
 		<ChildObjects>
 			<Language>Русский</Language>
 			<Language>English</Language>
+			<StyleItem>AdoptedColor</StyleItem>
+			<StyleItem>AdoptedFont</StyleItem>
+			<CommonPicture>AdoptedPicture</CommonPicture>
 			<CommonModule>ProbeModule</CommonModule>
 			<CommonModule>ImplicitModule</CommonModule>
 			<CommonModule>EmptyModule</CommonModule>
 			<CommonModule>SparseModule</CommonModule>
+			<CommandGroup>AdoptedGroup</CommandGroup>
 		</ChildObjects>
 	</Configuration>
 </MetaDataObject>

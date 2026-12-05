@@ -2,6 +2,7 @@
 use crate::{
     ConversionOptions, Disposition, EdtError,
     borrowed_common_modules::BorrowedCommonModules,
+    borrowed_descriptors::BorrowedDescriptors,
     borrowed_languages::{self, BorrowedLanguages},
     codec,
     disk::{self, Inventory},
@@ -417,7 +418,18 @@ fn edt_to_xml(
     } else {
         BorrowedCommonModules::default()
     };
-    let typed_source = if borrowed.codec_input.is_some() || !common_modules.is_empty() {
+    let descriptors = if base.is_some() {
+        BorrowedDescriptors::read(
+            typed_source.entries.iter().map(|entry| entry.path.as_str()),
+            &typed_source.root,
+        )?
+    } else {
+        BorrowedDescriptors::default()
+    };
+    let typed_source = if borrowed.codec_input.is_some()
+        || !common_modules.is_empty()
+        || !descriptors.is_empty()
+    {
         let project = owner.path().join("typed-extension");
         let control = project.join("DT-INF");
         fs::create_dir_all(&control).map_err(EdtError::source)?;
@@ -429,6 +441,7 @@ fn edt_to_xml(
                 .map_err(EdtError::source)?;
         }
         common_modules.write_codec_input(&destination)?;
+        descriptors.write_codec_input(&destination)?;
         Inventory::scan(&destination)?
     } else {
         typed_source
@@ -518,6 +531,7 @@ fn edt_to_xml(
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
                 common_modules.write_designer(&destination)?;
+                descriptors.write_designer(&destination)?;
                 Inventory::scan(&destination)?
             } else {
                 rendered

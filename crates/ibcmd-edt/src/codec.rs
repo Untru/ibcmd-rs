@@ -1,6 +1,7 @@
 use crate::{
     Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project,
     borrowed_common_modules::BorrowedCommonModules,
+    borrowed_descriptors::BorrowedDescriptors,
     borrowed_languages::{self, BorrowedLanguages},
     bounded, interfaces, provenance,
 };
@@ -851,6 +852,18 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         BorrowedCommonModules::default()
     };
     common_modules.write_codec_input(&edt_root)?;
+    let descriptors = if base.is_some() {
+        BorrowedDescriptors::read(
+            project
+                .entries()
+                .iter()
+                .filter_map(|entry| entry.path().as_str().strip_prefix("src/")),
+            &edt_root,
+        )?
+    } else {
+        BorrowedDescriptors::default()
+    };
+    descriptors.write_codec_input(&edt_root)?;
     let mut config = read_codec(Format::Edt, &edt_root, v)?;
     validate_project_root(base, nature, &config)?;
     let iface_files =
@@ -873,7 +886,10 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
                     && let Some(bytes) = &borrowed.codec_input
                 {
                     SourceEntry::from_bytes(path, bytes.clone()).map_err(EdtError::source)
-                } else if let Some(bytes) = common_modules.codec_input(p) {
+                } else if let Some(bytes) = common_modules
+                    .codec_input(p)
+                    .or_else(|| descriptors.codec_input(p))
+                {
                     SourceEntry::from_bytes(path, bytes.to_vec()).map_err(EdtError::source)
                 } else {
                     e.with_path(path).map_err(EdtError::source)
@@ -971,6 +987,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
                 common_modules.write_designer(&destination)?;
+                descriptors.write_designer(&destination)?;
                 bounded::read_tree(&destination, large_limits())?
             } else {
                 rendered

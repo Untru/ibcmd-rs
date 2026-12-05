@@ -10,9 +10,18 @@
 | `ImplicitModule` | Состояние Module Extended при наличии BSL без явного флага, состояние Synonym Extended, проверяемые false и ReturnValuesReuse |
 | `EmptyModule` | Явное состояние Module Extended при отсутствующем теле |
 | `SparseModule` | Явные false в обычном общем модуле |
+| `Configuration` | Состояния трёх модулей корня, совместимость, пустой список ролей, тела модулей с кодом и без кода |
+| `root-controls/default-roles.*.xml` | Порядок двух непустых ссылок на роли и оформление `xr:MDObjectRef` |
+| `AdoptedGroup` | Сохранение проверяемой категории группы команд |
+| `AdoptedPicture` | Привязка заимствованной общей картинки без собственного файла изображения |
+| `AdoptedColor`, `AdoptedFont` | Проверяемый тип с неявным `Color` и явным `Font`. Унаследованное значение отсутствует в XML |
 | `README.md`, `docs/`, `.settings/` | Файлы рабочей среды учитываются при чтении проекта и отсутствуют в XML |
 | `invalid/ModuleWithExtendedServer.mdo` | Недопустимое состояние Extended для булева свойства Server |
 | `invalid/LanguageWithCheckedMissingBinding.xml` | Флаг Checked без соответствующего базового UUID |
+| `invalid/ConfigurationWithExtendedDefaultLanguage.xml` | Состояние Extended для проверяемого значения языка по умолчанию |
+| `invalid/ConfigurationWithUnknownCheckedProperty.xml` | Неизвестное свойство корня даже при состоянии Checked |
+| `invalid/CommandGroupWithoutCategory.mdo` | Проверяемая категория группы команд без исходного значения |
+| `invalid/CommandGroupWithUnknownCategory.xml` | Значение категории, которого нет в перечислении платформы |
 | `invalid/LegacyModuleLF.bsl` | Упаковка отклоняется при несовпадении LF и нативного CRLF в строгой обратной выгрузке |
 
 Для автоматической проверки обоих путей прогона EDT → XML выполните `cargo test --locked -p ibcmd-edt --test directory edt_extension_adoption`.
@@ -25,4 +34,4 @@ ibcmd-rs cf bootstrap scratch/xml scratch/fixture.cfe --platform 8.5.1.1150 --ta
 ibcmd-rs cf export scratch/fixture.cfe scratch/readback --platform 8.5.1.1150 --fail-on-opaque
 ```
 
-Девять файлов в `scratch/xml` и `scratch/readback` совпадают побайтно с `designer/`. Для отдельного повтора ошибки LF скопируйте `invalid/LegacyModuleLF.bsl` поверх `CommonModules/ProbeModule/Ext/Module.bsl` в одноразовой копии XML. `cf bootstrap` возвращает код 2 с расхождением этого файла. Удалите каталог `scratch` после проверки.
+Сравните содержимое `scratch/xml` и `scratch/readback` с `designer/` побайтно. Для отдельного повтора ошибки LF скопируйте `invalid/LegacyModuleLF.bsl` поверх `CommonModules/ProbeModule/Ext/Module.bsl` в одноразовой копии XML. `cf bootstrap` возвращает код 2 с расхождением этого файла. Удалите каталог `scratch` после проверки.
