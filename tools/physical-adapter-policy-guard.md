@@ -585,3 +585,14 @@ wire-value comparison in `mssql_managed_worker/native/observer.rs` with
 fingerprint `0b336f436aaeaa84ffaefc30b919ea3e2f1210b6c0b9d59510334963fa203c32`.
 The accompanying test file has an empty record. Other baseline records stay
 intact.
+
+### Local RAS binding for configuration-module publication (#345)
+
+`mssql_platform_profile.rs` accepts the endpoint hosts `localhost`,
+`127.0.0.1` and `[::1]`. The listener inspection verifies that the local RAS
+and native agent processes match the selected platform and remain the same
+across authenticated registration lookup. The baseline records the four
+string fingerprints in the endpoint parse (three hosts and its error
+message) and the PowerShell listener inspection, which the scanner detects
+as XML policy because of its regex named capture. These literals describe
+network and process identity.

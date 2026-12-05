@@ -354,8 +354,13 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
         let [record] = records.as_slice() else {
             bail!("configuration module source publication requires one physical registration");
         };
-        if record.get("dbms").map(String::as_str) != Some("MSSQLServer")
-            || record.get("db-server").map(String::as_str) != Some(options.server)
+        require_registered_database(
+            &records,
+            &infobase_id.to_string(),
+            options.server,
+            options.database,
+        )?;
+        if record.get("db-server").map(String::as_str) != Some(options.server)
             || record.get("db-name").map(String::as_str) != Some(options.database)
         {
             bail!("configuration module source publication requires an exact physical SQL target");
