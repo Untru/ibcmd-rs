@@ -127,9 +127,35 @@ class Case(PG.Case):
         result = self.config(label, self.own_db, 'config', 'apply', '--dynamic=disable', '--force', *options, accepted=None)
         if result.returncode:
             self.exact(label + '-refused-unchanged', preimage, self.capture(label + '-refused'))
+            if self.backend == 'mssql':
+                self.custody(label + '-plan-custody', self.own_db)
+                diagnostic = self.call(label + '-plan', [self.args.binary, 'mssql-restructure',
+                    '--database', self.own_db.name, '--dry-run'], own=True, accepted=None)
+                self.receipt['plan_diagnostic'] = {'exit': diagnostic.returncode,
+                    'stderr': diagnostic.stderr.decode('utf8', 'replace')[:4000]}
+                self.record()
             raise RuntimeError(label + ' refused; exact staged preimage preserved')
 
-    def check_published(self, before, after, table):
+    def primary_index(self, label, table):
+        require(self.backend == 'postgres' and re.fullmatch(r'_reference[0-9]+', table), 'unbound primary key query')
+        self.custody(label + '-custody', self.own_db)
+        result = json.loads(self.pg(label, self.own_db.name,
+            "SELECT coalesce(json_agg(json_build_object('constraint',c.conname,'index',k.relname,"
+            "'definition',pg_get_constraintdef(c.oid),'valid',c.convalidated AND i.indisvalid AND i.indisready,"
+            "'primary',i.indisprimary,'unique',i.indisunique)),'[]'::json) FROM pg_constraint c "
+            "JOIN pg_class k ON k.oid=c.conindid JOIN pg_index i ON i.indexrelid=k.oid "
+            f"WHERE c.conrelid='public.{table}'::regclass AND c.contype='p';"))
+        require(len(result) == 1, 'host must have exactly one primary constraint')
+        fact = result[0]
+        require(fact['definition'] == 'PRIMARY KEY (_idrref)' and fact['valid'] and fact['primary'] and fact['unique'],
+                'host primary constraint differs')
+        require(fact['constraint'] == fact['index'] and re.fullmatch(table + r'(?:ng)?_pkey[0-9]*', fact['index']),
+                'unexpected generated primary index identity')
+        self.receipt[label] = fact
+        self.record()
+        return fact['index']
+
+    def check_published(self, before, after, table, primary_before=None):
         require(SQL.stage_empty(after), 'publication retained ConfigSave')
         changed = SQL.differences(before, after)
         permitted = {table.lower(), 'dbschema', 'schemastorage'}
@@ -157,15 +183,27 @@ class Case(PG.Case):
             if column[column_key].lower() in additions:
                 require((column['type'].lower() == 'binary' and column['max_length'] == 16 and not column['nullable']) if self.backend == 'mssql'
                         else (column['is_nullable'] == 'NO' and column['udt_name'] == 'bytea'), 'reference physical column type differs')
-        def index_semantics(entries):
+        primary_after = self.primary_index('edited-primary', table) if self.backend == 'postgres' else None
+        def index_semantics(entries, primary):
             if self.backend == 'postgres':
-                return sorted(SQL.canonical(entry) for entry in entries)
+                primary_entries = [entry for entry in entries if entry['indexname'] == primary]
+                require(len(primary_entries) == 1, 'primary index missing from physical census')
+                entry = primary_entries[0]
+                require(entry['indexdef'] == f'CREATE UNIQUE INDEX {primary} ON public.{table} USING btree (_idrref)',
+                        'primary index physical definition differs')
+                # Only the server's generated PK name may change during a
+                # generation swap. The live constraint above binds its exact
+                # role; every secondary index (including its name) is exact.
+                return sorted(SQL.canonical(entry) for entry in entries if entry['indexname'] != primary)
             # SQL Server generates the physical primary-constraint name
             # when the host is rebuilt. Compare all other index facts.
             return sorted(SQL.canonical({key: value for key, value in entry.items()
                                          if key != 'id' and not (entry.get('primary') and key == 'name')})
                           for entry in entries)
-        require(index_semantics(old_def['indexes']) == index_semantics(next_def['indexes']), 'host indexes differ')
+        if index_semantics(old_def['indexes'], primary_before) != index_semantics(next_def['indexes'], primary_after):
+            self.receipt['index_difference'] = {'before': old_def['indexes'], 'after': next_def['indexes']}
+            self.record()
+            raise RuntimeError('host indexes differ')
         properties = xdto_properties(after)
         for kind, _, target, _ in TARGETS:
             name, _ = ATTRIBUTES[kind]
@@ -207,6 +245,7 @@ class Case(PG.Case):
         table = relation(initial, '_Reference' + str(PG.allocation(initial, metadata_id(original,'Catalog',HOST), 'Reference')))
         self.seed(table)
         before = self.capture('populated-before')
+        primary_before = self.primary_index('original-primary', table) if self.backend == 'postgres' else None
         edited = edit_source(self.profile, original)
         updated_dir = self.run / 'updated-source'
         write_tree(updated_dir, edited)
@@ -223,7 +262,7 @@ class Case(PG.Case):
             require(len(new)==1, 'missing sole recovery artifact')
             artifact = next(iter(new))
         after = self.capture('edited-applied')
-        self.check_published(before, after, table)
+        self.check_published(before, after, table, primary_before)
         for kind, folder, name, allocation_kind in TARGETS:
             identity = metadata_id(original, kind, f'{folder}/{name}.xml')
             number = PG.allocation(before, identity, allocation_kind)

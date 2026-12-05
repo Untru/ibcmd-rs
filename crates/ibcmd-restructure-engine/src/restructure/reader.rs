@@ -3,12 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
-use crate::metadata_model::brace::parse_row;
 use crate::mssql_config_apply::model::quote_ident;
-use crate::restructure::caches::root::{class_of_kind, collections};
-use crate::restructure::plan::{Inputs, StagedImage, configuration_uuid, row_bytes};
+use crate::restructure::plan::{Inputs, StagedImage, configuration_uuid};
 use crate::restructure::storage::SchemaStorageRow;
 use crate::sql::mssql::{TdsConnection, sql_row};
 use crate::sql::{SqlClient, SqlRow};
@@ -127,46 +125,31 @@ pub fn read_inputs(connection: &mut dyn RowSource) -> Result<(Inputs, Vec<Schema
         },
     )
     .context("Config root")?;
-    inputs.staged = read_staged(connection, &inputs.root_row)?;
+    inputs.staged = read_staged(connection)?;
     if !crate::restructure::create::new_descriptor_names(&inputs.staged).is_empty() {
-        inputs.objects = read_objects(connection, &inputs.root_row, &inputs.staged)?;
+        inputs.objects = read_objects(&inputs.root_row, &inputs.staged)?;
     }
     inputs.extensions = crate::restructure::extensions::read_state(connection, &storage)
         .context("the extensions")?;
     Ok((inputs, storage))
 }
 
-/// The staged image against the stored one: the file lists of both, the descriptors of the staged
-/// image, and of the stored one only those the stage replaces, the configuration's own (which lists
-/// the objects in the order the platform walks them) and the catalogs and documents it lists (the caches of
-/// a tabular section traverse the sections of every object of the kind).
-fn read_staged(connection: &mut dyn RowSource, root_row: &[u8]) -> Result<StagedImage> {
+/// ConfigSave can contain only the changed descriptors. Read the entire active
+/// descriptor inventory so a retained reference target, including a separately
+/// stored owned object, can be bound against both effective generations.
+fn read_staged(connection: &mut dyn RowSource) -> Result<StagedImage> {
     let mut image = StagedImage::default();
-    let stored_filter = match configuration_uuid(root_row) {
-        Ok(uuid) => format!(
-            " AND (FileName IN (SELECT FileName FROM dbo.ConfigSave) OR FileName = N'{uuid}')"
-        ),
-        // No usable root row: read them all (the plan refuses when it needs the configuration).
-        Err(_) => String::new(),
-    };
-    for (table, files, descriptors, filter) in [
-        (
-            "Config",
-            &mut image.old_files,
-            &mut image.old_descriptors,
-            stored_filter.as_str(),
-        ),
+    for (table, files, descriptors) in [
+        ("Config", &mut image.old_files, &mut image.old_descriptors),
         (
             "ConfigSave",
             &mut image.new_files,
             &mut image.new_descriptors,
-            "",
         ),
     ] {
         collect_files(connection, table, files)?;
-        collect_descriptors(connection, table, filter, descriptors)?;
+        collect_descriptors(connection, table, descriptors)?;
     }
-    collect_listed_objects(connection, root_row, &mut image)?;
     rows(
         connection,
         "SELECT BinaryData FROM dbo.ConfigSave WHERE FileName = N'deleted' AND PartNo = 0",
@@ -180,93 +163,22 @@ fn read_staged(connection: &mut dyn RowSource, root_row: &[u8]) -> Result<Staged
 }
 
 /// The stored descriptors a created object's plan reads (see [`Inputs::objects`]).
-fn read_objects(
-    connection: &mut dyn RowSource,
-    root_row: &[u8],
-    staged: &StagedImage,
-) -> Result<BTreeMap<String, Vec<u8>>> {
+fn read_objects(root_row: &[u8], staged: &StagedImage) -> Result<BTreeMap<String, Vec<u8>>> {
     let uuid = configuration_uuid(root_row)?;
     let configuration = staged
         .old_descriptors
         .get(&uuid)
         .context("the stored configuration's descriptor was not read")?;
-    let wanted = crate::restructure::create::context_uuids(configuration)?;
-    let mut out = BTreeMap::new();
-    for chunk in wanted.chunks(200) {
-        let list = chunk
-            .iter()
-            .map(|uuid| format!("N'{uuid}'"))
-            .collect::<Vec<_>>()
-            .join(",");
-        rows(
-            connection,
-            &format!(
-                "SELECT FileName, BinaryData FROM dbo.Config WHERE PartNo = 0 AND FileName IN ({list})"
-            ),
-            |mut row| {
-                let name = row.take_text(0)?;
-                out.insert(name, row.take_binary(1)?);
-                Ok(())
-            },
-        )
-        .context("Config descriptors of the objects")?;
-    }
-    Ok(out)
-}
-
-/// The stored descriptors of the catalogs and documents the configuration's own descriptor lists that are not
-/// read yet. A configuration that cannot be read adds nothing (the plan refuses when it needs the listing).
-fn collect_listed_objects(
-    connection: &mut dyn RowSource,
-    root_row: &[u8],
-    image: &mut StagedImage,
-) -> Result<()> {
-    let Ok(configuration) = configuration_uuid(root_row) else {
-        return Ok(());
-    };
-    let Some(stored) = image.old_descriptors.get(&configuration) else {
-        return Ok(());
-    };
-    let Ok(tree) = parse_row(&row_bytes(stored)) else {
-        return Ok(());
-    };
-    let classes: Vec<&str> = ["Catalog", "Document"]
+    Ok(crate::restructure::create::context_uuids(configuration)?
         .into_iter()
-        .filter_map(class_of_kind)
-        .collect();
-    let wanted: Vec<String> = collections(&tree)
-        .into_iter()
-        .filter(|collection| classes.contains(&collection.class.as_str()))
-        .flat_map(|collection| collection.objects)
         .map(|uuid| uuid.to_ascii_lowercase())
-        .filter(|uuid| {
-            uuid.len() == 36
-                && uuid.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
-                && !image.old_descriptors.contains_key(uuid)
+        .filter_map(|uuid| {
+            staged
+                .old_descriptors
+                .get(&uuid)
+                .map(|bytes| (uuid, bytes.clone()))
         })
-        .collect();
-    for chunk in wanted.chunks(200) {
-        let list = chunk
-            .iter()
-            .map(|uuid| format!("N'{uuid}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        rows(
-            connection,
-            &format!(
-                "SELECT FileName, BinaryData FROM dbo.Config WHERE PartNo = 0 AND FileName IN ({list})"
-            ),
-            |mut row| {
-                let name = row.take_text(0)?;
-                image
-                    .old_descriptors
-                    .insert(name.to_ascii_lowercase(), row.take_binary(1)?);
-                Ok(())
-            },
-        )
-        .context("Config listed objects")?;
-    }
-    Ok(())
+        .collect())
 }
 
 fn collect_files(
@@ -285,21 +197,26 @@ fn collect_files(
     .with_context(|| format!("{table} file names"))
 }
 
-/// The rows named by a bare uuid: the object descriptors.
+/// The logical rows named by a bare uuid, including every contiguous part.
 fn collect_descriptors(
     connection: &mut dyn RowSource,
     table: &str,
-    filter: &str,
     descriptors: &mut BTreeMap<String, Vec<u8>>,
 ) -> Result<()> {
+    let mut next_part = BTreeMap::<String, i64>::new();
     rows(
         connection,
         &format!(
-            "SELECT FileName, BinaryData FROM dbo.{table} WHERE PartNo = 0 AND LEN(FileName) = 36 AND FileName NOT LIKE N'%.%'{filter}"
+            "SELECT FileName, PartNo, BinaryData FROM dbo.{table} WHERE LEN(FileName) = 36 AND FileName NOT LIKE N'%.%' ORDER BY FileName, PartNo"
         ),
         |mut row| {
             let name = row.take_text(0)?;
-            descriptors.insert(name, row.take_binary(1)?);
+            let part = row.i64(1)?;
+            let expected = next_part.entry(name.clone()).or_default();
+            ensure!(part == *expected, "non-contiguous descriptor parts in {table}: {name}");
+            *expected = expected.checked_add(1).context("descriptor part overflow")?;
+            let bytes = row.take_binary(2)?;
+            descriptors.entry(name).or_default().extend(bytes);
             Ok(())
         },
     )
@@ -329,4 +246,88 @@ pub fn database_name(connection: &mut TdsConnection) -> Result<String> {
         Ok(())
     })?;
     Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::SqlValue;
+
+    const ROOT: &str = "10000000-0000-0000-0000-000000000001";
+    const HOST: &str = "10000000-0000-0000-0000-000000000002";
+    const TARGET: &str = "10000000-0000-0000-0000-000000000003";
+
+    struct SparseStage {
+        target_last_part: i64,
+    }
+
+    impl RowSource for SparseStage {
+        fn rows(&mut self, query: &str, each: &mut dyn FnMut(SqlRow) -> Result<()>) -> Result<()> {
+            let old = [
+                (ROOT, 0, b"{}".as_slice()),
+                (HOST, 0, b"before"),
+                (TARGET, 0, b"first"),
+                (TARGET, self.target_last_part, b"second"),
+            ];
+            let new = [(HOST, 0, b"after".as_slice())];
+            if query.contains("FileName = N'deleted'") {
+                return Ok(());
+            }
+            let records = if query.contains("FROM dbo.ConfigSave")
+                && !query.contains("FROM dbo.Config WHERE")
+            {
+                new.as_slice()
+            } else {
+                old.as_slice()
+            };
+            for (name, part, bytes) in records {
+                if query.contains("PartNo = 0") && *part != 0 {
+                    continue;
+                }
+                if query.contains("FileName IN (SELECT FileName FROM dbo.ConfigSave)")
+                    && *name == TARGET
+                {
+                    continue;
+                }
+                let mut values = vec![SqlValue::Text((*name).into())];
+                if query.contains("PartNo, BinaryData") {
+                    values.push(SqlValue::Int(*part));
+                }
+                if query.contains("BinaryData") {
+                    values.push(SqlValue::Binary(bytes.to_vec()));
+                }
+                each(SqlRow {
+                    result_set: 0,
+                    values,
+                })?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sparse_stage_retains_complete_multipart_reference_descriptors() -> Result<()> {
+        let image = read_staged(&mut SparseStage {
+            target_last_part: 1,
+        })?;
+        assert_eq!(
+            image.old_descriptors.get(TARGET).map(Vec::as_slice),
+            Some(b"firstsecond".as_slice())
+        );
+        assert_eq!(image.old_descriptors.len(), 3);
+        assert_eq!(image.new_descriptors.len(), 1);
+        assert_eq!(
+            image.new_descriptors.get(HOST).map(Vec::as_slice),
+            Some(b"after".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_stage_rejects_duplicate_or_missing_descriptor_part() {
+        for target_last_part in [0, 2] {
+            let error = read_staged(&mut SparseStage { target_last_part }).unwrap_err();
+            assert!(format!("{error:#}").contains("non-contiguous descriptor parts"));
+        }
+    }
 }

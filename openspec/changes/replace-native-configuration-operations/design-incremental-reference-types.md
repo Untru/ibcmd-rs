@@ -53,6 +53,15 @@ every family, including absence of a readable binding for non-reference
 objects such as document journals. No metadata-family-specific backend
 default or table migration is needed for the shared empty reference.
 
+ConfigSave is a sparse overlay on Config. Read the entire active bare-UUID
+descriptor inventory and all contiguous parts of each descriptor (not only
+the changed descriptors or the first row part). Bind the staged descriptor
+census to its actual file names, then overlay those rows on the retained
+graph; reject missing or duplicate parts and ambiguous descriptor identities.
+This preserves retained root/target identity when the stage does not replace
+their rows, including large multi-part metadata, without treating an explicit
+but unreadable staged descriptor as unchanged.
+
 Ordinary non-distributed ExchangePlans may allocate Node relations without
 configuration change-registration relations. Such retained owners must
 not block an otherwise proved structural update merely because DBNames

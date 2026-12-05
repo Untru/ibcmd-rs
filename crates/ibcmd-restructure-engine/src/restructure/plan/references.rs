@@ -109,7 +109,7 @@ struct DescriptorGraph<'a> {
 }
 
 impl<'a> DescriptorGraph<'a> {
-    fn read(rows: &'a BTreeMap<String, Vec<u8>>, id: Uuid) -> Result<Self> {
+    fn indexed_rows(rows: &'a BTreeMap<String, Vec<u8>>) -> Result<BTreeMap<Uuid, &'a Vec<u8>>> {
         let mut descriptors = BTreeMap::new();
         for (name, bytes) in rows {
             if let Ok(identity) = Uuid::parse_str(name) {
@@ -119,6 +119,14 @@ impl<'a> DescriptorGraph<'a> {
                 );
             }
         }
+        Ok(descriptors)
+    }
+
+    fn read(rows: &'a BTreeMap<String, Vec<u8>>, id: Uuid) -> Result<Self> {
+        Self::read_indexed(Self::indexed_rows(rows)?, id)
+    }
+
+    fn read_indexed(descriptors: BTreeMap<Uuid, &'a Vec<u8>>, id: Uuid) -> Result<Self> {
         let descriptor = |owner: Uuid| -> Result<Brace> {
             parse_row_strict(&inflate_complete_row(
                 descriptors
@@ -215,6 +223,34 @@ impl<'a> DescriptorGraph<'a> {
     }
 }
 
+/// ConfigSave is a sparse overlay, not necessarily a second complete Config.
+/// A descriptor explicitly named in the stage must have its own bytes; an
+/// absent name denotes retention. The enclosing planner has already checked
+/// the deletion list, so no removed object can be silently reinstated here.
+fn effective_descriptor_rows<'a>(
+    active: &BTreeMap<Uuid, &'a Vec<u8>>,
+    stage_files: &BTreeSet<String>,
+    staged: &'a BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<Uuid, &'a Vec<u8>>> {
+    let staged = DescriptorGraph::indexed_rows(staged)?;
+    let mut named = BTreeSet::new();
+    for name in stage_files {
+        if Uuid::parse_str(name).is_ok() {
+            ensure!(
+                named.insert(wire_id(name)?),
+                "ambiguous staged descriptor file identity"
+            );
+        }
+    }
+    ensure!(
+        staged.keys().copied().collect::<BTreeSet<_>>() == named,
+        "staged reference descriptor file census differs"
+    );
+    let mut effective = active.clone();
+    effective.extend(staged);
+    Ok(effective)
+}
+
 struct ContextualNames<'a> {
     tables: NamesTables,
     active: DescriptorGraph<'a>,
@@ -234,10 +270,17 @@ impl<'a> ContextualNames<'a> {
         )?;
         let text = inflate_complete_row(bytes)?;
         parse_row_strict(&text)?;
+        let active = DescriptorGraph::read(&inputs.staged.old_descriptors, id)?;
+        let effective = effective_descriptor_rows(
+            &active.descriptors,
+            &inputs.staged.new_files,
+            &inputs.staged.new_descriptors,
+        )?;
+        let staged = DescriptorGraph::read_indexed(effective, id)?;
         Ok(Self {
             tables: NamesTables::parse(&text)?,
-            active: DescriptorGraph::read(&inputs.staged.old_descriptors, id)?,
-            staged: DescriptorGraph::read(&inputs.staged.new_descriptors, id)?,
+            active,
+            staged,
         })
     }
 }
@@ -524,6 +567,35 @@ impl<'a> References<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_descriptor_graph_overlay_requires_exact_staged_bytes() -> Result<()> {
+        let root = Uuid::from_u128(1);
+        let host = Uuid::from_u128(2);
+        let target = Uuid::from_u128(3);
+        let old = BTreeMap::from([
+            (root.to_string(), vec![1]),
+            (host.to_string(), vec![2]),
+            (target.to_string(), vec![3]),
+        ]);
+        let stage = BTreeMap::from([(host.to_string(), vec![4])]);
+        let active = DescriptorGraph::indexed_rows(&old)?;
+        let names = BTreeSet::from([host.to_string(), "deleted".into()]);
+        let result = effective_descriptor_rows(&active, &names, &stage)?;
+        assert_eq!(
+            result,
+            BTreeMap::from([
+                (root, &old[&root.to_string()]),
+                (host, &stage[&host.to_string()]),
+                (target, &old[&target.to_string()])
+            ])
+        );
+        let mut missing = names.clone();
+        missing.insert(target.to_string());
+        assert!(effective_descriptor_rows(&active, &missing, &stage).is_err());
+        assert!(effective_descriptor_rows(&active, &BTreeSet::new(), &stage).is_err());
+        Ok(())
+    }
 
     #[test]
     #[ignore = "requires an explicitly selected retained native public infobase"]
