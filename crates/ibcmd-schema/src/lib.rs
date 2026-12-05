@@ -2116,6 +2116,10 @@ where
             let data_path = match link.reference {
                 FormChoiceParameterLinkReference::FormAttribute {
                     attribute_id,
+                    terminal: FormChoiceParameterLinkTerminal::Absent,
+                } if attribute_id == "0" => attribute_id,
+                FormChoiceParameterLinkReference::FormAttribute {
+                    attribute_id,
                     terminal,
                 } => {
                     let attribute_name = resolve_attribute(&attribute_id).ok_or(
@@ -2196,9 +2200,13 @@ where
             else {
                 unreachable!("table links are rejected by the terminal resolver")
             };
-            let data_path = resolve(&attribute_id, &terminal).ok_or_else(|| {
-                FormChoiceParameterLinksParseError::UnresolvedAttribute(attribute_id.clone())
-            })?;
+            let data_path = if attribute_id == "0" {
+                attribute_id
+            } else {
+                resolve(&attribute_id, &terminal).ok_or(
+                    FormChoiceParameterLinksParseError::UnresolvedAttribute(attribute_id),
+                )?
+            };
             Ok(FormChoiceParameterLink::new(
                 link.name,
                 data_path,
@@ -2287,6 +2295,12 @@ where
     primary
         .into_iter()
         .map(|link| {
+            if matches!(&link.reference,
+                FormChoiceParameterLinkReference::FormAttribute { attribute_id, terminal: FormChoiceParameterLinkTerminal::Absent }
+                if attribute_id == "0")
+            {
+                return Ok(FormChoiceParameterLink::new(link.name, "0".into(), link.value_change));
+            }
             let unresolved = match &link.reference {
                 FormChoiceParameterLinkReference::FormAttribute { attribute_id, .. } => {
                     attribute_id.clone()
@@ -2346,7 +2360,13 @@ fn parse_raw_form_choice_parameter_links(
         cursor += 1;
         let reference = match (mode, owner.as_slice()) {
             ("1", [attribute_id]) => FormChoiceParameterLinkReference::FormAttribute {
-                attribute_id: canonical_positive_id(attribute_id)?,
+                // A single zero path is exported as <DataPath>0</DataPath>.
+                // Owners of two-segment paths still require a positive id.
+                attribute_id: if attribute_id.trim() == "0" {
+                    "0".into()
+                } else {
+                    canonical_positive_id(attribute_id)?
+                },
                 terminal: FormChoiceParameterLinkTerminal::Absent,
             },
             ("2", [attribute_id]) => {
@@ -3923,6 +3943,48 @@ mod form_choice_parameters_tests {
             ))
         );
     }
+
+    #[test]
+    fn form_choice_parameter_links_keep_the_stored_zero_path() {
+        let primary = r#"{5006,1,"Filter.Example",1,{0},1}"#;
+        let mirror = r#"{5007,1,"Filter.Example",1,{0},1,"",""}"#;
+        let links =
+            parse_form_choice_parameter_links_with_reference_resolver(primary, mirror, |_| None)
+                .unwrap();
+        assert_eq!(links[0].data_path(), "0");
+        assert_eq!(
+            links[0].value_change(),
+            FormChoiceParameterLinkValueChange::DontChange
+        );
+        assert_eq!(
+            parse_form_choice_parameter_links(primary, mirror, |_| None).unwrap(),
+            links
+        );
+        assert_eq!(
+            parse_form_choice_parameter_links_with_terminal_resolver(primary, mirror, |_, _| None)
+                .unwrap(),
+            links
+        );
+        assert_eq!(
+            parse_form_choice_parameter_links_with_reference_resolver(
+                primary,
+                &mirror.replace("{0}", "{2}"),
+                |_| None
+            ),
+            Err(FormChoiceParameterLinksParseError::MirrorMismatch),
+        );
+        for invalid in [
+            primary.replace("{0}", "{00}"),
+            primary.replace("1,{0}", "2,{0},{-7}"),
+        ] {
+            assert_eq!(
+                parse_form_choice_parameter_links_with_reference_resolver(&invalid, mirror, |_| {
+                    None
+                }),
+                Err(FormChoiceParameterLinksParseError::PrimaryMalformed),
+            );
+        }
+    }
 }
 
 /// Embedded EDT-derived model inventory.
@@ -4693,6 +4755,23 @@ impl<'a> MetadataDataPath<'a> {
     pub const fn member_name(self) -> &'a str {
         self.member_name
     }
+}
+
+/// The adopted owner families whose children may supply a form binding.
+pub fn form_metadata_owner_family(value: &str) -> Option<GeneratedMetadataOwnerFamily> {
+    let (family, name) = value.split_once('.')?;
+    if name.is_empty() || name.contains('.') {
+        return None;
+    }
+    let family = GeneratedMetadataOwnerFamily::parse(family)?;
+    matches!(
+        family,
+        GeneratedMetadataOwnerFamily::Catalog
+            | GeneratedMetadataOwnerFamily::Document
+            | GeneratedMetadataOwnerFamily::DataProcessor
+            | GeneratedMetadataOwnerFamily::InformationRegister
+    )
+    .then_some(family)
 }
 
 /// Parse one exact metadata data path used by form bindings.
@@ -5814,6 +5893,44 @@ pub const CONFIGURATION_PROPERTIES_EVIDENCED_DEFAULT_BLOCK_SOURCE_SHA256: &str =
 /// that must fail closed instead of calling into this policy.
 pub struct ConfigurationPropertiesEvidencedDefaultBlockPolicy;
 
+/// Adopted configuration property identifiers used in extension headers.
+pub const EXTENSION_DEFAULT_SEARCH_FORM_PROPERTY: &str = "5e3c8a23-7453-4785-a338-2c0d78700e74";
+pub const EXTENSION_DEFAULT_STYLE_PROPERTY: &str = "ac8f7099-e6c4-4a11-aa97-26105d03cfbc";
+pub const EXTENSION_EXTENDED_OBJECT_PROPERTY: &str = "9595ddd6-e72c-47ad-a156-672db811628c";
+
+/// The measured extension-header Notify state belongs to adopted attributes.
+pub fn extension_extended_object_notify_supported(kind: &str) -> bool {
+    kind == "Attribute"
+}
+
+/// An exchange plan's standard attributes may also be characteristic sources.
+pub fn characteristic_source_is_exchange_plan(source: &str) -> bool {
+    source.split('.').next() == Some("ExchangePlan")
+}
+
+/// Defaults evidenced for standard attributes in older source dialects.
+pub fn legacy_standard_attribute_property_default(
+    kind: &str,
+    attribute: Option<&str>,
+    property: &str,
+) -> Option<i64> {
+    if property != "TypeReductionMode" {
+        return None;
+    }
+    match (kind, attribute) {
+        ("Enum", Some("Ref" | "Order")) => Some(0),
+        ("Catalog", Some("Owner")) => Some(2),
+        (
+            "Catalog",
+            Some(
+                "PredefinedDataName" | "Predefined" | "Ref" | "DeletionMark" | "IsFolder"
+                | "Parent" | "Description" | "Code",
+            ),
+        ) => Some(0),
+        _ => None,
+    }
+}
+
 impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// `ScriptVariant`, verbatim from the sha-bound evidence.
     ///
@@ -6101,6 +6218,11 @@ impl ConfigurationPropertiesEvidencedDefaultBlockPolicy {
     /// fixture `search_form` (8.3.27.2214) pins it again.
     pub fn default_search_form_tuple_field(&self) -> usize {
         37
+    }
+
+    /// Tuple field used by the configuration encoder for `<DefaultStyle>`.
+    pub fn default_style_tuple_field(&self) -> usize {
+        9
     }
 
     /// Tuple fields of the 61-field Configuration `<Properties>` tuple that
@@ -18714,6 +18836,49 @@ pub mod metadata_storage_facts {
                 let (known_prefix, known_local) = name.split_once(':')?;
                 (generated_type_prefix(known_prefix) && known_local == local).then_some(*namespace)
             })
+    }
+
+    /// QName-valued members of a source type description. These tags are
+    /// schema vocabulary, not metadata object-name exceptions.
+    pub fn type_description_name_member(local_name: &str) -> bool {
+        matches!(local_name, "Type" | "TypeSet")
+    }
+
+    /// Canonical lexical prefix used by the storage type vocabulary when an
+    /// XML QName binds its prefix to this namespace. A generated-depth
+    /// spelling is canonicalized to d0p1, with the schema-known local name
+    /// and URI required together.
+    pub fn canonical_type_qname_prefix(namespace: &str, local: &str) -> Option<&'static str> {
+        Some(match namespace {
+            "http://v8.1c.ru/8.1/data/enterprise/current-config" => "cfg",
+            "http://www.w3.org/2001/XMLSchema" => "xs",
+            "http://v8.1c.ru/8.1/data/core" => "v8",
+            "http://v8.1c.ru/8.1/data/ui" => "v8ui",
+            "http://v8.1c.ru/8.1/data/enterprise" => "ent",
+            "http://v8.1c.ru/8.1/data-composition-system/core" => "dcscor",
+            "http://v8.1c.ru/8.1/data-composition-system/settings" => "dcsset",
+            "http://v8.1c.ru/8.2/data/spreadsheet" => "mxl",
+            "http://v8.1c.ru/8.2/data/formatted-document" => "fd",
+            "http://v8.1c.ru/8.3/data/pdf" => "pdfdoc",
+            "http://v8.1c.ru/8.3/data/planner" => "pl",
+            "http://v8.1c.ru/8.3/data/entext" if local == "ConditionalAppearance" => "d0p1",
+            other
+                if data_processor_builtin_type_namespace_uri_ignoring_prefix(&format!(
+                    "d0p1:{local}"
+                )) == Some(other) =>
+            {
+                "d0p1"
+            }
+            _ => return None,
+        })
+    }
+
+    /// Apply the schema's namespace policy to an XML type name. The caller
+    /// supplies the in-scope binding; unknown bindings cannot be guessed.
+    pub fn canonical_type_name_in_namespace(raw: &str, namespace: &str) -> Option<String> {
+        let (_, local) = raw.trim().split_once(':')?;
+        let prefix = canonical_type_qname_prefix(namespace, local)?;
+        Some(format!("{prefix}:{local}"))
     }
 
     /// Whether a namespace prefix is one the platform generates as

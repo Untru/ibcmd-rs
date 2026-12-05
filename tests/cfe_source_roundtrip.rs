@@ -28,6 +28,125 @@ fn report(output: Output) -> Value {
     assert_eq!(value["ok"], true);
     value
 }
+
+#[test]
+fn adopted_form_module_uses_only_the_exact_inherited_layout() {
+    let scratch = Scratch(std::env::temp_dir().join(format!(
+        "ibcmd-cfe-module-layout-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    )));
+    let source = scratch.0.join("extension");
+    let main = scratch.0.join("main");
+    fs::create_dir(&scratch.0).unwrap();
+    let native = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/adopted/form_events/input.cfe");
+    report(command(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        native.as_os_str(),
+        source.as_os_str(),
+        "--platform".as_ref(),
+        "8.3.27".as_ref(),
+        "--fail-on-opaque".as_ref(),
+    ]));
+    let form_path = Path::new("Catalogs/Справочник/Forms/ФормаЭлемента/Ext/Form.xml");
+    let module_path = form_path.with_file_name("Form").join("Module.bsl");
+    let complete = fs::read_to_string(source.join(form_path)).unwrap();
+    let (prefix, body) = complete
+        .split_once("\t<BaseForm version=\"2.20\">")
+        .unwrap();
+    let (base, _) = body.split_once("\t</BaseForm>").unwrap();
+    let start = prefix.find("<Form ").unwrap();
+    let end = start + prefix[start..].find('>').unwrap();
+    let mut layout = prefix[..=end].to_string();
+    for line in base.split_inclusive('\n') {
+        layout.push_str(line.strip_prefix('\t').unwrap_or(line));
+    }
+    layout.push_str("</Form>");
+    let layout = layout.replace(" callType=\"Before\"", "");
+
+    let catalog = main.join("Catalogs/Справочник.xml");
+    let descriptor = main.join("Catalogs/Справочник/Forms/ФормаЭлемента.xml");
+    fs::create_dir_all(main.join(form_path).parent().unwrap()).unwrap();
+    let wrapper = |body: &str| {
+        format!(
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">{body}</MetaDataObject>"#
+        )
+    };
+    fs::write(main.join("Configuration.xml"), wrapper(r#"<Configuration uuid="b0000000-0000-4000-8000-000000000001"><Properties><Name>Main</Name><CompatibilityMode>Version8_3_27</CompatibilityMode></Properties></Configuration>"#)).unwrap();
+    fs::write(&catalog, wrapper(r#"<Catalog uuid="b0000000-0000-4000-8000-000000000002"><Properties><Name>Справочник</Name></Properties></Catalog>"#)).unwrap();
+    let base_descriptor = wrapper(
+        r#"<Form uuid="b0000000-0000-4000-8000-000000000003"><Properties><Name>ФормаЭлемента</Name><FormType>Managed</FormType></Properties></Form>"#,
+    );
+    fs::write(&descriptor, &base_descriptor).unwrap();
+    fs::write(main.join(form_path), &layout).unwrap();
+    fs::remove_file(source.join(form_path)).unwrap();
+    let authored = fs::read(source.join(&module_path)).unwrap();
+
+    let cfe = scratch.0.join("module-only.cfe");
+    let bootstrap = |output: &Path| {
+        command(&[
+            "cf".as_ref(),
+            "bootstrap".as_ref(),
+            source.as_os_str(),
+            output.as_os_str(),
+            "--platform".as_ref(),
+            "8.3.27".as_ref(),
+            "--base-source".as_ref(),
+            main.as_os_str(),
+        ])
+    };
+    let built = report(bootstrap(&cfe));
+    assert_eq!(
+        built["materialized_form_assets"],
+        serde_json::json!([form_path.to_str().unwrap()])
+    );
+    assert!(!source.join(form_path).exists());
+    let readback = scratch.0.join("readback");
+    report(command(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        cfe.as_os_str(),
+        readback.as_os_str(),
+        "--platform".as_ref(),
+        "8.3.27".as_ref(),
+        "--base-source".as_ref(),
+        main.as_os_str(),
+        "--fail-on-opaque".as_ref(),
+    ]));
+    assert_eq!(fs::read(readback.join(&module_path)).unwrap(), authored);
+    assert!(
+        fs::read_to_string(readback.join(form_path))
+            .unwrap()
+            .contains("<BaseForm version=\"2.20\">")
+    );
+
+    let wrong = scratch.0.join("wrong-uuid.cfe");
+    fs::write(
+        &descriptor,
+        base_descriptor.replace("000000000003", "000000000009"),
+    )
+    .unwrap();
+    let failed = bootstrap(&wrong);
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("the form has a module but no Form.xml")
+    );
+    assert!(!wrong.exists());
+
+    let ambiguous = scratch.0.join("ambiguous.cfe");
+    fs::write(&descriptor, &base_descriptor).unwrap();
+    let other = descriptor.with_file_name("Other.xml");
+    let other_layout = other.with_extension("").join("Ext/Form.xml");
+    fs::create_dir_all(other_layout.parent().unwrap()).unwrap();
+    fs::write(other, base_descriptor.replace("ФормаЭлемента", "Other")).unwrap();
+    fs::write(other_layout, layout).unwrap();
+    let failed = bootstrap(&ambiguous);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("ambiguous main"));
+    assert!(!ambiguous.exists());
+}
 #[test]
 fn source_only_cfe_roundtrips_both_dialects_and_keeps_package_identity() {
     let scratch = Scratch(std::env::temp_dir().join(format!(
@@ -111,6 +230,68 @@ fn source_only_cfe_roundtrips_both_dialects_and_keeps_package_identity() {
         assert_eq!(
             outputs[0], outputs[1],
             "the two source-only routes must compile the same CFE"
+        );
+    }
+}
+
+#[test]
+fn common_module_edit_keeps_adopted_sparse_flags() {
+    let scratch = Scratch(
+        std::env::temp_dir().join(format!("ibcmd-cfe-adopted-module-{}", uuid::Uuid::new_v4())),
+    );
+    fs::create_dir(&scratch.0).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/ibcmd-edt/tests/fixtures/extension-adoption/designer");
+    let base = scratch.0.join("base.cfe");
+    let tree = scratch.0.join("tree");
+    let edited = scratch.0.join("edited.cfe");
+    let back = scratch.0.join("back");
+    let platform = "8.5.1.1150".as_ref();
+    report(command(&[
+        "cf".as_ref(),
+        "bootstrap".as_ref(),
+        source.as_os_str(),
+        base.as_os_str(),
+        "--platform".as_ref(),
+        platform,
+    ]));
+    report(command(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        base.as_os_str(),
+        tree.as_os_str(),
+        "--platform".as_ref(),
+        platform,
+    ]));
+    let descriptor = "CommonModules/ImplicitModule.xml";
+    let original = fs::read_to_string(tree.join(descriptor)).unwrap();
+    assert!(original.contains("<ObjectBelonging>Adopted</ObjectBelonging>"));
+    assert!(!original.contains("<Privileged>"));
+    let changed = original.replace("Implicit module", "Updated adopted module");
+    assert_ne!(changed, original);
+    fs::write(tree.join(descriptor), changed).unwrap();
+    report(command(&[
+        "cf".as_ref(),
+        "load".as_ref(),
+        tree.as_os_str(),
+        edited.as_os_str(),
+        "--base".as_ref(),
+        base.as_os_str(),
+        "--platform".as_ref(),
+        platform,
+    ]));
+    report(command(&[
+        "cf".as_ref(),
+        "export".as_ref(),
+        edited.as_os_str(),
+        back.as_os_str(),
+        "--platform".as_ref(),
+        platform,
+    ]));
+    for path in [descriptor, "CommonModules/ImplicitModule/Ext/Module.bsl"] {
+        assert_eq!(
+            fs::read(tree.join(path)).unwrap(),
+            fs::read(back.join(path)).unwrap()
         );
     }
 }

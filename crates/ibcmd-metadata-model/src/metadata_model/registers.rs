@@ -47,6 +47,16 @@ pub fn compile(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<Br
 // ---------------------------------------------------------------------------
 // Code tables.
 
+pub const INFORMATION_REGISTER_GENERATED_TYPES: &[&str] = &[
+    "Record",
+    "Manager",
+    "Selection",
+    "List",
+    "RecordSet",
+    "RecordKey",
+    "RecordManager",
+];
+
 const DATA_LOCK_CONTROL_MODE: &[(&str, i64)] =
     &[("Automatic", 0), ("Managed", 1), ("AutomaticAndManaged", 2)];
 const FULL_TEXT_SEARCH: &[(&str, i64)] = &[("DontUse", 0), ("Use", 1)];
@@ -447,23 +457,21 @@ impl InformationRegister {
                 field.code("DataHistory", DATA_HISTORY)?,
             ];
             if modern {
-                items.push(field.code("TypeReductionMode", TYPE_REDUCTION_MODE)?);
+                // The native importer materializes TransformValues when a
+                // dimension omits TypeReductionMode (Coverage extension on
+                // 8.3.27.2214 and both 8.5.1 builds). An explicitly supplied
+                // unsupported value remains an error.
+                let mode = field.properties.child_text("TypeReductionMode");
+                items.push(code(
+                    "TypeReductionMode",
+                    mode.unwrap_or("TransformValues").trim(),
+                    TYPE_REDUCTION_MODE,
+                )?);
             }
             dimensions.push(wrap(items));
         }
         Ok(Self {
-            generated: generated(
-                object,
-                &[
-                    "Record",
-                    "Manager",
-                    "Selection",
-                    "List",
-                    "RecordSet",
-                    "RecordKey",
-                    "RecordManager",
-                ],
-            )?,
+            generated: generated(object, INFORMATION_REGISTER_GENERATED_TYPES)?,
             header: props.header(),
             default_record_form: props.reference(context, "DefaultRecordForm")?,
             default_list_form: props.reference(context, "DefaultListForm")?,

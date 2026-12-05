@@ -213,6 +213,10 @@ pub struct CfBootstrapReport {
     /// export-side manifests, not source documents.  `source_files` equals
     /// `metadata_files + asset_files + non_source_files` on success.
     pub non_source_files: usize,
+    /// Form layouts derived from the exact main-configuration reference.
+    /// These paths are additional files on export, not part of source_files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub materialized_form_assets: Vec<String>,
     pub storage_entries: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<CfBootstrapPublicationReport>,
@@ -436,11 +440,12 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             report: Box::new(CfCommandReport::Load(report)),
         });
     }
-    match crate::load::load_onto_base(
+    match crate::load::load_onto_base_with_main_source(
         &args.source_dir,
         &args.base,
         &args.output,
         args.source_version,
+        args.base_source.as_deref(),
     ) {
         Ok(loaded) => {
             report.ok = true;
@@ -677,6 +682,20 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         crate::compiler::artifact::discover_source_package(&args.source_dir).map_err(|source| {
             bootstrap_failure(&args, "bootstrap_package_invalid", format!("{source:#}"))
         })?;
+    if package.intent != crate::compiler::artifact::PackageIntent::Extension {
+        for (provided, option) in [
+            (args.base_source.is_some(), "--base-source"),
+            (args.extension_source.is_some(), "--extension-source"),
+        ] {
+            if provided {
+                return Err(bootstrap_failure(
+                    &args,
+                    "bootstrap_package_invalid",
+                    format!("{option} requires an extension source package"),
+                ));
+            }
+        }
+    }
     if args.base_free
         && matches!(
             package.intent,
@@ -867,6 +886,7 @@ fn bootstrap(mut args: CfBootstrapArgs) -> Result<CfCommandReport, CfCommandErro
         metadata_files,
         asset_files,
         non_source_files,
+        materialized_form_assets: Vec::new(),
         storage_entries,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
@@ -916,10 +936,30 @@ fn bootstrap_extension(
     args: CfBootstrapArgs,
     storage_profile: StorageProfileId,
 ) -> Result<CfCommandReport, CfCommandError> {
-    let compilation = crate::extension::build::patch(&args.source_dir, args.source_version)
-        .map_err(|source| {
-            bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
-        })?;
+    for (source, option) in [
+        (args.base_source.as_deref(), "--base-source"),
+        (args.extension_source.as_deref(), "--extension-source"),
+    ] {
+        if let Some(source) = source {
+            crate::extension::base_context::require_separate_destination(source, &args.output)
+                .map_err(|error| {
+                    bootstrap_failure(
+                        &args,
+                        "extension_compile_failed",
+                        format!("invalid {option}: {error:#}"),
+                    )
+                })?;
+        }
+    }
+    let compilation = crate::extension::build::patch_with_context(
+        &args.source_dir,
+        args.source_version,
+        args.base_source.as_deref(),
+        args.extension_source.as_deref(),
+    )
+    .map_err(|source| {
+        bootstrap_failure(&args, "extension_compile_failed", format!("{source:#}"))
+    })?;
     let storage_entries = compilation.patch.len();
     let limits = limits_for_len(compilation.retained)
         .map_err(|message| bootstrap_failure(&args, "source_tree_invalid", message))?;
@@ -950,6 +990,7 @@ fn bootstrap_extension(
         metadata_files: compilation.metadata_files,
         asset_files: compilation.asset_files,
         non_source_files: compilation.non_source_files,
+        materialized_form_assets: compilation.materialized_form_assets,
         storage_entries,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
@@ -1007,6 +1048,7 @@ fn bootstrap_base_free(
         metadata_files: 0,
         asset_files: 0,
         non_source_files: 0,
+        materialized_form_assets: Vec::new(),
         storage_entries,
         publication: Some(CfBootstrapPublicationReport {
             bytes_written: publication.write.bytes_written,
@@ -1104,6 +1146,7 @@ fn bootstrap_external(
         metadata_files: 0,
         asset_files: 0,
         non_source_files: 0,
+        materialized_form_assets: Vec::new(),
         storage_entries: loaded.compiled_objects.len(),
         publication: Some(CfBootstrapPublicationReport {
             bytes_written,
@@ -1180,6 +1223,7 @@ fn bootstrap_failure_many(args: &CfBootstrapArgs, errors: Vec<CfDiagnostic>) -> 
             metadata_files: 0,
             asset_files: 0,
             non_source_files: 0,
+            materialized_form_assets: Vec::new(),
             storage_entries: 0,
             publication: None,
             errors,
@@ -1332,6 +1376,25 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     };
     // An external data processor/report (.epf/.erf) is the same container
     // family; the adapter answers `None` for configurations and extensions.
+    if args.base_source.is_some() && !crate::extension::is_extension(&archive) {
+        return Err(export_failure(
+            &args,
+            profile.clone(),
+            "export_failed",
+            "--base-source requires an extension (.cfe)".to_owned(),
+        ));
+    }
+    if let Some(base_source) = &args.base_source {
+        crate::extension::base_context::require_separate_destination(base_source, &target)
+            .map_err(|source| {
+                export_failure(
+                    &args,
+                    profile.clone(),
+                    "export_failed",
+                    format!("{source:#}"),
+                )
+            })?;
+    }
     let external = crate::external::export::export_if_external(
         &archive,
         &target,
@@ -1348,11 +1411,12 @@ fn export(args: CfExportArgs) -> Result<CfCommandReport, CfCommandError> {
     })?;
     let export = match external {
         Some(report) => report,
-        None => crate::extension::export_packed_cf_archive_to_source(
+        None => crate::extension::export_packed_cf_archive_with_base(
             archive,
             &target,
             overwrite,
             args.source_version,
+            args.base_source.as_deref(),
         )
         .map_err(|source| {
             export_failure(
@@ -2683,6 +2747,8 @@ mod tests {
             output: output.clone(),
             platform: None,
             source_version: crate::legacy_version::InfobaseConfigSourceVersion::V2_20,
+            base_source: None,
+            extension_source: None,
             target_profile: "platform-8.3.27.1989".to_owned(),
             profile_dir: None,
             revision: CfRevision::Format16,

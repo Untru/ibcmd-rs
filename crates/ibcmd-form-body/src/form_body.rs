@@ -186,6 +186,8 @@ pub struct FormExtensionExport {
 /// Immutable dependencies supplied by the source-asset caller for one form.
 /// Form-local indexes deliberately remain inside the parser.
 pub struct FormParseContext<'a> {
+    inherited_bindings: Option<&'a InheritedFormBindingRecords>,
+    inherited_binding_types: Option<&'a BTreeMap<String, String>>,
     /// Type ids the exported object carries from outside its configuration
     /// (`copyinfo` of an external data processor). The platform cannot name a
     /// `<UseAlways>` path through such a type and writes the raw
@@ -248,6 +250,40 @@ pub struct FormParseContext<'a> {
     extension_export: Option<FormExtensionExport>,
 }
 
+/// Main-form declaration records are resolution input only. They never
+/// become declarations of the extension's own body or of its BaseForm.
+#[derive(Debug)]
+pub struct InheritedFormBindingRecords {
+    pub attributes: String,
+    pub commands: Vec<(String, String)>,
+    pub excluded_commands: BTreeSet<String>,
+    /// The main form's tables, keyed by control ID.
+    pub tables: BTreeMap<String, InheritedFormTable>,
+    pub choice_parameter_bindings: BTreeMap<String, InheritedFormChoiceParameterBindings>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InheritedFormChoiceParameterBindings {
+    pub attribute_id: String,
+    pub attribute_name: String,
+    pub declared_columns: BTreeMap<String, String>,
+    pub additional_columns: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct InheritedFormTable {
+    pub name: String,
+    pub data_path: Option<String>,
+    pub dynamic_list: bool,
+    pub excluded_commands: BTreeSet<String>,
+}
+
+impl InheritedFormTable {
+    fn matches_binding(&self, own_data_path: Option<&str>, own_slot_empty: bool) -> bool {
+        own_slot_empty || own_data_path.is_some_and(|path| self.data_path.as_deref() == Some(path))
+    }
+}
+
 pub trait FormItemTraceSink {
     fn record(&self, event: FormItemTraceEvent);
     fn record_schema(&self, _event: FormItemSchemaTraceEvent) {}
@@ -287,6 +323,8 @@ impl<'a> FormParseContext<'a> {
         extension_export: Option<FormExtensionExport>,
     ) -> Self {
         Self {
+            inherited_bindings: None,
+            inherited_binding_types: None,
             foreign_types: None,
             type_index,
             type_index_collisions,
@@ -309,6 +347,16 @@ impl<'a> FormParseContext<'a> {
             trace_sink: None,
             extension_export,
         }
+    }
+
+    pub fn with_inherited_bindings(
+        mut self,
+        bindings: Option<&'a InheritedFormBindingRecords>,
+        main_types: Option<&'a BTreeMap<String, String>>,
+    ) -> Self {
+        self.inherited_bindings = bindings;
+        self.inherited_binding_types = main_types;
+        self
     }
 
     pub fn with_form_reference_index(
@@ -510,6 +558,34 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.foreign_types,
         context.extension_export.is_some(),
     );
+    let own_attribute_count = attributes.len();
+    let mut has_inherited_main_attribute = false;
+    if let Some(inherited) = context.inherited_bindings {
+        let inherited_attributes = extract_form_body_attributes_with_dcs_type_index(
+            std::slice::from_ref(&inherited.attributes),
+            // The records were generated from the exact main form. Its UUIDs
+            // must be resolved through that configuration's declarations.
+            context
+                .inherited_binding_types
+                .unwrap_or(context.type_index),
+            context.dcs_type_index,
+            context.object_refs,
+            context.metadata_field_declarations,
+            context.object_ref_index,
+            context.foreign_types,
+            context.extension_export.is_some(),
+        );
+        for inherited in inherited_attributes {
+            if !attributes.iter().any(|own| {
+                own.id == inherited.id
+                    || own.name == inherited.name
+                    || (own.main_attribute && inherited.main_attribute)
+            }) {
+                has_inherited_main_attribute |= inherited.main_attribute;
+                attributes.push(inherited);
+            }
+        }
+    }
     let attribute_save_field_bindings = extract_form_body_attribute_save_field_bindings(
         &body.trailing,
         context.type_index,
@@ -539,19 +615,30 @@ fn extract_form_body_xml_from_body_detailed_single(
         .find(|attribute| attribute.main_attribute && attribute.settings.is_some())
         .map(|attribute| attribute.id.clone());
     let window_opening_mode = properties.window_opening_mode;
+    let inherited_root_exclusion = |command: &str| {
+        adoption.is_some()
+            && has_inherited_main_attribute
+            && context
+                .inherited_bindings
+                .is_some_and(|inherited| inherited.excluded_commands.contains(command))
+    };
     properties.command_set_excluded_commands.retain(|command| {
-        form_extension_owns_standard_command(command, &main_attribute_extension)
-            && form_window_owns_standard_command(
-                command,
-                &main_attribute_extension,
-                window_opening_mode,
-            )
-            && form_list_owner_declares_standard_command(
-                command,
-                main_list_table,
-                context.metadata_field_declarations,
-            )
-            && form_list_without_main_table_declares_standard_command(command, main_list_settings)
+        inherited_root_exclusion(command)
+            || (form_extension_owns_standard_command(command, &main_attribute_extension)
+                && form_window_owns_standard_command(
+                    command,
+                    &main_attribute_extension,
+                    window_opening_mode,
+                )
+                && form_list_owner_declares_standard_command(
+                    command,
+                    main_list_table,
+                    context.metadata_field_declarations,
+                )
+                && form_list_without_main_table_declares_standard_command(
+                    command,
+                    main_list_settings,
+                ))
     });
 
     let started = Instant::now();
@@ -598,6 +685,12 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.trace_sink,
     );
     child_item_indexes.owner_scoped_bindings.extension_export = context.extension_export.is_some();
+    child_item_indexes
+        .owner_scoped_bindings
+        .live_adopted_snapshot = adoption.is_some_and(|adoption| adoption.base_form.is_some());
+    if let Some(inherited) = context.inherited_bindings.filter(|_| adoption.is_some()) {
+        child_item_indexes.owner_scoped_bindings.inherited_tables = inherited.tables.clone();
+    }
     properties.mobile_device_command_bar_content = extract_form_mobile_device_command_bar_content(
         &form_fields,
         &child_item_indexes.item_name_by_id,
@@ -610,9 +703,9 @@ fn extract_form_body_xml_from_body_detailed_single(
         &form_fields,
         context.form_reference_index.unwrap_or(context.object_refs),
     );
-    properties.use_for_folders_and_items = properties
-        .use_for_folders_and_items
-        .or_else(|| form_default_use_for_folders_and_items(&form_fields, &attributes));
+    properties.use_for_folders_and_items = properties.use_for_folders_and_items.or_else(|| {
+        form_default_use_for_folders_and_items(&form_fields, &attributes[..own_attribute_count])
+    });
     let child_item_indexes_cpu_ms = elapsed_ms(started);
 
     let started = Instant::now();
@@ -621,6 +714,17 @@ fn extract_form_body_xml_from_body_detailed_single(
         context.object_refs,
         &child_item_indexes.item_name_by_id,
     );
+    let own_command_count = commands.len();
+    if let Some(inherited) = context.inherited_bindings {
+        for (id, name) in &inherited.commands {
+            if !commands
+                .iter()
+                .any(|own| own.id == *id || own.name == *name)
+            {
+                commands.push(FormCommand::inherited(id, name));
+            }
+        }
+    }
     if let Some(timings) = timings.as_deref_mut() {
         timings.source_asset_form_commands_cpu_ms += elapsed_ms(started);
     }
@@ -666,6 +770,15 @@ fn extract_form_body_xml_from_body_detailed_single(
         extension_export: context.extension_export.is_some(),
         ..Default::default()
     };
+    if let Some(inherited) = context.inherited_bindings.filter(|_| adoption.is_some()) {
+        inherit_choice_parameter_current_data_paths(
+            &mut child_item_indexes,
+            inherited,
+            &attributes[..own_attribute_count],
+            &form_attribute_metadata_owners_by_id(&attributes),
+            context.object_refs,
+        );
+    }
     let mut auto_command_bar = extract_form_auto_command_bar(
         &form_fields,
         &commands,
@@ -758,9 +871,10 @@ fn extract_form_body_xml_from_body_detailed_single(
             &child_item_indexes.bound_attribute_id_by_table_id,
         )
     {
-        properties
-            .command_set_excluded_commands
-            .retain(|command| !FORM_TABLE_ROW_SET_EXCLUDED_COMMANDS.contains(command));
+        properties.command_set_excluded_commands.retain(|command| {
+            inherited_root_exclusion(command)
+                || !FORM_TABLE_ROW_SET_EXCLUDED_COMMANDS.contains(command)
+        });
     }
     // The table's own command set is the second reader of the other fact the
     // root set already reads: a list names a standard command only when the
@@ -772,6 +886,7 @@ fn extract_form_body_xml_from_body_detailed_single(
         &attributes,
         &child_item_indexes.bound_attribute_id_by_table_id,
         context.metadata_field_declarations,
+        &child_item_indexes.owner_scoped_bindings,
     );
     resolve_form_choice_form_references(
         &mut child_items,
@@ -855,6 +970,8 @@ fn extract_form_body_xml_from_body_detailed_single(
     if let Some(timings) = timings.as_deref_mut() {
         timings.source_asset_form_command_interface_cpu_ms += elapsed_ms(started);
     }
+    attributes.truncate(own_attribute_count);
+    commands.truncate(own_command_count);
 
     let mut diagnostics = Vec::new();
     collect_opaque_choice_list_diagnostics(&child_items, &mut diagnostics);
@@ -1840,6 +1957,7 @@ pub struct FormCommand {
     pub(super) use_rights: Option<FormRightsSetting>,
     pub(super) action: String,
     pub(super) extra_actions: Vec<String>,
+    pub(super) stored_action_call_type: Option<&'static str>,
     pub(super) representation: Option<&'static str>,
     pub(super) functional_options: Vec<String>,
     pub(super) modifies_saved_data: Option<bool>,
@@ -1847,6 +1965,31 @@ pub struct FormCommand {
     /// The call type of the handler on an adopted form, `None` where the
     /// writer spells no `callType` (`form_extension::FormAdoption::mark`).
     pub(super) call_type: Option<&'static str>,
+}
+
+impl FormCommand {
+    fn inherited(id: &str, name: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            reference_uuid: ibcmd_form_native::FORM_COMMAND_NAMESPACE_UUID.to_owned(),
+            name: name.to_owned(),
+            title: Vec::new(),
+            tooltip: Vec::new(),
+            picture_ref: None,
+            picture_load_transparent: false,
+            picture_transparent_pixel: None,
+            shortcut: None,
+            use_rights: None,
+            action: String::new(),
+            extra_actions: Vec::new(),
+            stored_action_call_type: None,
+            representation: None,
+            functional_options: Vec::new(),
+            modifies_saved_data: None,
+            current_row_use: None,
+            call_type: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -8440,6 +8583,11 @@ const FORM_DYNAMIC_LIST_MAIN_TABLE_CHILD_KINDS: &[&str] = &[
     "EnumValue",
 ];
 
+/// Whether a top-level metadata child can name a dynamic-list table field.
+pub fn is_dynamic_list_main_table_child_kind(kind: &str) -> bool {
+    FORM_DYNAMIC_LIST_MAIN_TABLE_CHILD_KINDS.contains(&kind)
+}
+
 /// Whether some key of `object_refs` maps to exactly `reference`.
 fn form_object_refs_contain(
     object_refs: &BTreeMap<String, String>,
@@ -11019,8 +11167,28 @@ fn parse_form_command_with_items(
         .get(1)
         .and_then(|value| parse_non_zero_uuid(value.trim()))?;
     let name = parse_1c_quoted_string_with_len(fields.get(2)?.trim())?.0;
-    let action = parse_1c_quoted_string_with_len(fields.get(8)?.trim())?.0;
+    let action_token = fields.get(8)?.trim();
+    let (action, action_bytes) = parse_1c_quoted_string_with_len(action_token)?;
     let (start, count) = schema.extra_action_slots();
+    let primary_code = fields
+        .get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT)?
+        .trim()
+        .parse::<u8>()
+        .ok();
+    let measured_layout =
+        fields.first()?.trim().parse::<u8>() == Ok(9) && action_bytes == action_token.len();
+    let stored_action_call_type = match (primary_code, action.is_empty(), count) {
+        (Some(crate::form_extension::CHANGE_AND_VALIDATE), false, 0) => Some(crate::CALL_TYPES[3]),
+        (Some(2), false, 0) if measured_layout => Some(crate::CALL_TYPES[2]),
+        (Some(0), true, 1) if measured_layout => {
+            // The schema has verified that the sole later binding ends with
+            // code 1. Its handler must consume the entire quoted token.
+            let token = fields.get(start)?.trim();
+            let (handler, bytes) = parse_1c_quoted_string_with_len(token)?;
+            (!handler.is_empty() && bytes == token.len()).then_some(crate::CALL_TYPES[1])
+        }
+        _ => None,
+    };
     let mut extra_actions = (0..count)
         .filter_map(|index| fields.get(start + index * 2))
         .filter_map(|field| parse_1c_quoted_string_with_len(field.trim()))
@@ -11093,6 +11261,7 @@ fn parse_form_command_with_items(
             .flatten(),
         action,
         extra_actions,
+        stored_action_call_type,
         call_type: None,
         representation: parse_form_command_representation(fields.get(9).copied()),
         functional_options: fields
@@ -11964,6 +12133,31 @@ pub(super) struct FormOwnerScopedBindingIndexes {
     /// available types and an additional column's type pattern -- are reached
     /// through this bundle.
     extension_export: bool,
+    /// The live adopted snapshot of a form that also carries a BaseForm.
+    live_adopted_snapshot: bool,
+    inherited_tables: BTreeMap<String, InheritedFormTable>,
+    inherited_choice_parameter_paths: InheritedChoiceParameterPaths,
+}
+
+impl FormOwnerScopedBindingIndexes {
+    fn table_row_filter(
+        &self,
+        fields: &[&str],
+        bound_to_direct_collection: bool,
+        matched_inherited_table: bool,
+    ) -> Option<bool> {
+        form_table_counted_bag_undefined(
+            fields,
+            TableBagKey::RowFilter,
+            bound_to_direct_collection && !(self.live_adopted_snapshot && matched_inherited_table),
+        )
+    }
+
+    fn inherited_table(&self, id: &str, name: &str) -> Option<&InheritedFormTable> {
+        self.inherited_tables
+            .get(id)
+            .filter(|table| table.name == name)
+    }
 }
 
 /// The attribute-namespace root a chain rooted at a form item continues from.
@@ -12719,6 +12913,69 @@ pub(super) fn collect_form_child_item_indexes_with_object_refs(
         .collect();
     indexes.owner_scoped_bindings.invalid_nested_table_columns = invalid_nested_table_columns;
     indexes
+}
+
+#[derive(Default)]
+pub(super) struct InheritedChoiceParameterPaths {
+    declared: BTreeMap<(String, String), String>,
+    additional: BTreeMap<(String, String), String>,
+}
+
+fn inherit_choice_parameter_current_data_paths(
+    indexes: &mut FormChildItemIndexes,
+    inherited: &InheritedFormBindingRecords,
+    own_attributes: &[FormAttribute],
+    attribute_owners: &BTreeMap<String, FormAttributeMetadataOwner>,
+    object_refs: &BTreeMap<String, String>,
+) {
+    let paths = &mut indexes
+        .owner_scoped_bindings
+        .inherited_choice_parameter_paths;
+    for (table_id, binding) in &inherited.choice_parameter_bindings {
+        let Some(table) = inherited.tables.get(table_id) else {
+            continue;
+        };
+        // A sparse snapshot may omit the path or repeat the main form's
+        // exact metadata member. An independently rebound table stays local.
+        let matches_parent = indexes.table_binding_by_id.get(table_id).is_some_and(|chain| {
+            if ibcmd_form_schema::is_empty_form_data_path(chain) {
+                return true;
+            }
+            let Some((attribute_id, key)) = parse_form_table_binding(chain) else {
+                return false;
+            };
+            let marker = key
+                .split_once('|')
+                .and_then(|(kind, _)| kind.parse::<u64>().ok());
+            attribute_id == binding.attribute_id
+                && marker == Some(0)
+                && form_table_uuid_binding_key(&key).is_some()
+                && matches!(
+                    resolve_form_owner_scoped_metadata_data_path_status(chain, attribute_owners, object_refs),
+                    FormMetadataDataPathResolution::Resolved(path)
+                        if table.data_path.as_deref() == Some(path.as_str())
+                )
+        });
+        if indexes.table_name_by_id.get(table_id) != Some(&table.name)
+            || !matches_parent
+            || own_attributes.iter().any(|attribute| {
+                attribute.id == binding.attribute_id || attribute.name == binding.attribute_name
+            })
+        {
+            continue;
+        }
+        for (columns, routes) in [
+            (&binding.declared_columns, &mut paths.declared),
+            (&binding.additional_columns, &mut paths.additional),
+        ] {
+            for (column_id, name) in columns {
+                routes.insert(
+                    (table_id.clone(), column_id.clone()),
+                    format!("Items.{}.CurrentData.{name}", table.name),
+                );
+            }
+        }
+    }
 }
 
 /// Adds only exact `AdditionalColumns` routes needed by table-current-data
@@ -14540,6 +14797,20 @@ fn parse_form_child_item_with_metadata_owners(
             .dynamic_list_attribute_ids
             .contains(id)
     });
+    let inherited_table =
+        table_schema.and_then(|_| owner_scoped_bindings.inherited_table(id, &name));
+    let own_table_path_is_empty =
+        table_schema.is_some_and(|schema| schema.has_empty_data_path(fields));
+    let inherited_dynamic_list_table =
+        own_table_path_is_empty && inherited_table.is_some_and(|table| table.dynamic_list);
+    let inherited_table_binding = inherited_table.filter(|table| {
+        table.matches_binding(
+            data_path_resolution
+                .as_ref()
+                .map(|resolved| resolved.data_path.as_str()),
+            own_table_path_is_empty,
+        )
+    });
     let table_bound_to_value_table = bound_attribute_id
         .is_some_and(|id| owner_scoped_bindings.value_table_attribute_ids.contains(id));
     let table_bound_to_tabular_section = table_schema.is_some_and(|schema| {
@@ -14819,6 +15090,7 @@ fn parse_form_child_item_with_metadata_owners(
                         schema,
                         fields,
                         names_row_set_commands,
+                        inherited_table_binding,
                     )
                 })
                 .unwrap_or_else(|| {
@@ -14932,7 +15204,7 @@ fn parse_form_child_item_with_metadata_owners(
         } else {
             None
         },
-        // A direct ValueTable or TabularSection binding publishes nil even when key 13 is absent.
+        // An ordinary direct ValueTable or TabularSection binding publishes nil even when key 13 is absent.
         // For an explicit marker, one read covers both layouts: the counted bag walk finds key 13 at
         // slot 55 on the ordinary tables -- the very slot the layout-specific
         // branch used to read directly -- and finds no key 13 on the dynamic
@@ -14940,10 +15212,10 @@ fn parse_form_child_item_with_metadata_owners(
         // member.  Over all 4 543 native tables the walk reproduces
         // `<RowFilter xsi:nil="true"/>` on exactly the 1 986 that carry it.
         row_filter_nil: if tag == "Table" {
-            form_table_counted_bag_undefined(
+            owner_scoped_bindings.table_row_filter(
                 fields,
-                TableBagKey::RowFilter,
                 table_bound_to_value_table || table_bound_to_tabular_section,
+                inherited_table_binding.is_some(),
             )
         } else {
             None
@@ -15046,12 +15318,15 @@ fn parse_form_child_item_with_metadata_owners(
         // tables, 3 587 with no attribute of that name, 2 310 value trees, 561
         // value lists, 122 register record sets, the rest single). No table
         // disagrees in either direction.
-        allow_getting_current_row_url: if tag == "Table" && table_bound_to_dynamic_list {
+        allow_getting_current_row_url: if tag == FormTableSchema::XML_TAG
+            && (table_bound_to_dynamic_list || inherited_dynamic_list_table)
+        {
             parse_form_table_property_bag_bool(fields, TableBagKey::AllowGettingCurrentRowUrl)
                 .or_else(|| {
-                    form_table_property_bag_value(fields, TableBagKey::AutoRefresh)
-                        .is_some()
-                        .then_some(true)
+                    (table_bound_to_dynamic_list
+                        && form_table_property_bag_value(fields, TableBagKey::AutoRefresh)
+                            .is_some())
+                    .then_some(true)
                 })
         } else {
             None
@@ -16937,6 +17212,7 @@ fn parse_form_child_item_with_metadata_owners(
                         type_link_data_path_by_table_column,
                         data_path_by_binding_key,
                         object_refs,
+                        &owner_scoped_bindings.inherited_choice_parameter_paths,
                     ),
                     canonical_form_input_field_choice_parameters(
                         *schema,
@@ -19282,6 +19558,7 @@ pub(super) fn parse_form_input_field_choice_parameter_links_with_metadata(
     type_link_data_path_by_table_column: &BTreeMap<(String, String), String>,
     data_path_by_binding_key: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
+    inherited: &InheritedChoiceParameterPaths,
 ) -> Result<Vec<ibcmd_schema::FormChoiceParameterLink>, FormChoiceParameterLinksParseError> {
     parse_schema_form_choice_parameter_links_with_optional_mirror(primary, duplicate, |reference| {
         match reference {
@@ -19338,8 +19615,13 @@ pub(super) fn parse_form_input_field_choice_parameter_links_with_metadata(
                 match terminal {
                     FormChoiceParameterLinkTableCurrentDataTerminal::BindingId(column_id) => {
                         let column_id = column_id.to_string();
-                        type_link_data_path_by_table_column
+                        inherited
+                            .declared
                             .get(&(table_id.clone(), column_id.clone()))
+                            .or_else(|| {
+                                type_link_data_path_by_table_column
+                                    .get(&(table_id.clone(), column_id.clone()))
+                            })
                             .cloned()
                             .or_else(|| {
                                 resolve_form_item_current_data_path(
@@ -19385,6 +19667,13 @@ pub(super) fn parse_form_input_field_choice_parameter_links_with_metadata(
                         uuid,
                     } => {
                         let binding_id = binding_id.to_string();
+                        if uuid == FORM_VALUE_TABLE_COLUMN_BINDING_UUID
+                            && let Some(path) = inherited
+                                .additional
+                                .get(&(table_id.clone(), binding_id.clone()))
+                        {
+                            return Some(path.clone());
+                        }
                         let uuid_route = type_link_data_path_by_table_column
                             .get(&(table_id.clone(), format!("{binding_id}|{uuid}")))
                             .cloned();
@@ -19486,6 +19775,7 @@ pub(super) fn canonical_form_input_field_choice_parameter_links_with_metadata(
     type_link_data_path_by_table_column: &BTreeMap<(String, String), String>,
     data_path_by_binding_key: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
+    inherited_paths: &InheritedChoiceParameterPaths,
 ) -> CanonicalFormChoiceParameterLinks {
     let primary_slot = InputFieldSlot::ChoiceParameterLinks.index();
     let duplicate_slot = InputFieldSlot::ChoiceParameterLinksDuplicate.index();
@@ -19539,6 +19829,7 @@ pub(super) fn canonical_form_input_field_choice_parameter_links_with_metadata(
         type_link_data_path_by_table_column,
         data_path_by_binding_key,
         object_refs,
+        inherited_paths,
     ) {
         Ok(links) if links.is_empty() => FormChoiceParameterLinks::Empty,
         Ok(links) => FormChoiceParameterLinks::Typed(links),
@@ -22351,6 +22642,7 @@ fn parse_form_table_command_set_excluded_commands_for_table(
     schema: FormTableSchema,
     fields: &[&str],
     names_row_set_commands: bool,
+    inherited_table: Option<&InheritedFormTable>,
 ) -> Vec<&'static str> {
     let pair_count_slot = schema.counted_property_bag_pair_count_slot();
     let Some(pair_count) = fields
@@ -22396,7 +22688,10 @@ fn parse_form_table_command_set_excluded_commands_for_table(
     }
     let mut commands = map_form_table_excluded_commands(schema, &uuids);
     if !names_row_set_commands {
-        commands.retain(|command| !FORM_TABLE_ROW_SET_EXCLUDED_COMMANDS.contains(command));
+        commands.retain(|command| {
+            !FORM_TABLE_ROW_SET_EXCLUDED_COMMANDS.contains(command)
+                || inherited_table.is_some_and(|table| table.excluded_commands.contains(*command))
+        });
     }
     commands
 }
@@ -22405,7 +22700,7 @@ fn parse_form_table_command_set_excluded_commands_for_table(
 pub(super) fn parse_form_table_command_set_excluded_commands_for_table_test(
     fields: &[&str],
 ) -> Vec<&'static str> {
-    parse_form_table_command_set_excluded_commands_for_table(FormTableSchema, fields, true)
+    parse_form_table_command_set_excluded_commands_for_table(FormTableSchema, fields, true, None)
 }
 
 /// A document field's own `<CommandSet>`, read at the offset the record itself
@@ -24362,8 +24657,9 @@ pub(super) fn parse_form_child_item_event_record(
 /// an `<Event>` element for every binding. The head pair list carries the
 /// first binding of each event -- which is all
 /// [`parse_form_child_item_event_record`] reads -- and the trailer carries the
-/// rest: `<identifier>,0,<binding count>` followed by that count minus one
-/// `<handler>,1` pairs.
+/// rest: `<identifier>,<primary mode>,<binding count>` followed by that
+/// count minus one `<handler>,1` pairs. Code 3 carries an explicit
+/// ChangeAndValidate handler and at most one After handler.
 ///
 /// Evidence, ERP УХ 3.3.3.3
 /// `Catalogs/НастройкиРаспределенияЗатратМСФО/Forms/ФормаЭлемента`, whose
@@ -24426,10 +24722,11 @@ fn parse_form_child_item_event_extra_bindings(
     let mut index = trailer_start + 2;
     for event_index in 0..count {
         let event_id = fields[1 + event_index * 2].trim();
+        let primary_mode = fields.get(index + 1)?.trim().parse::<u8>().ok()?;
         if !fields
             .get(index)
             .is_some_and(|field| field.trim().eq_ignore_ascii_case(event_id))
-            || fields.get(index + 1).map(|field| field.trim()) != Some("0")
+            || !matches!(primary_mode, 0 | crate::form_extension::CHANGE_AND_VALIDATE)
         {
             return None;
         }
@@ -24437,6 +24734,17 @@ fn parse_form_child_item_event_extra_bindings(
             .get(index + 2)
             .and_then(|field| field.trim().parse::<usize>().ok())
             .filter(|bindings| *bindings >= 1)?;
+        if primary_mode == crate::form_extension::CHANGE_AND_VALIDATE
+            && (binding_count > 2
+                || parse_form_child_item_event_pair(
+                    event_id,
+                    fields[2 + event_index * 2],
+                    names_events,
+                )
+                .is_none())
+        {
+            return None;
+        }
         index += 3;
         let mut bound = Vec::with_capacity(binding_count - 1);
         for _ in 1..binding_count {
@@ -30350,13 +30658,29 @@ fn retain_form_table_list_owned_commands(
     attributes: &[FormAttribute],
     bound_attribute_id_by_table_id: &BTreeMap<String, String>,
     declarations: Option<&MetadataFieldDeclarationIndex>,
+    bindings: &FormOwnerScopedBindingIndexes,
 ) {
     for item in items.iter_mut() {
         if item.tag == "Table" && !item.command_set_excluded_commands.is_empty() {
             let choice_mode = item.table_choice_mode;
             let selection_mode = item.table_selection_mode;
+            let inherited = bindings
+                .inherited_table(&item.id, &item.name)
+                .filter(|table| {
+                    item.data_path
+                        .as_deref()
+                        .is_none_or(|path| table.data_path.as_deref() == Some(path))
+                });
+            let inherited_exclusion = |command: &str| {
+                inherited.is_some_and(|table| table.excluded_commands.contains(command))
+            };
             item.command_set_excluded_commands.retain(|command| {
-                form_table_declares_own_standard_command(command, choice_mode, selection_mode)
+                inherited_exclusion(command)
+                    || form_table_declares_own_standard_command(
+                        command,
+                        choice_mode,
+                        selection_mode,
+                    )
             });
             if let Some(attribute) =
                 bound_attribute_id_by_table_id
@@ -30369,7 +30693,12 @@ fn retain_form_table_list_owned_commands(
             {
                 if let Some(settings) = attribute.settings.as_ref() {
                     item.command_set_excluded_commands.retain(|command| {
-                        form_table_list_declares_standard_command(command, settings, declarations)
+                        inherited_exclusion(command)
+                            || form_table_list_declares_standard_command(
+                                command,
+                                settings,
+                                declarations,
+                            )
                     });
                     // The three hierarchy view modes the root set already
                     // withholds over a list with no main table, withheld here
@@ -30379,13 +30708,16 @@ fn retain_form_table_list_owned_commands(
                         && item.data_path.as_deref() == Some(attribute.name.as_str())
                     {
                         item.command_set_excluded_commands.retain(|command| {
-                            !FORM_TABLE_HIERARCHY_VIEW_COMMANDS.contains(command)
+                            inherited_exclusion(command)
+                                || !FORM_TABLE_HIERARCHY_VIEW_COMMANDS.contains(command)
                         });
                     }
                 }
                 if form_attribute_is_flat_value_collection(attribute) {
-                    item.command_set_excluded_commands
-                        .retain(|command| !FORM_TABLE_HIERARCHY_VIEW_COMMANDS.contains(command));
+                    item.command_set_excluded_commands.retain(|command| {
+                        inherited_exclusion(command)
+                            || !FORM_TABLE_HIERARCHY_VIEW_COMMANDS.contains(command)
+                    });
                 }
             }
         }
@@ -30394,6 +30726,7 @@ fn retain_form_table_list_owned_commands(
             attributes,
             bound_attribute_id_by_table_id,
             declarations,
+            bindings,
         );
     }
 }
@@ -34356,7 +34689,11 @@ pub(super) fn format_form_child_item_xml(
     // and on none of the other 2 557.  Pairing the read with the hierarchical
     // navigation flags only suppressed 4 of those 1 986 and prevented no false
     // positive, so the pairing is dropped rather than the read weakened.
-    if item.tag == "Table" && item.row_filter_nil == Some(true) {
+    let settings_table_row_filter = item.tag == "Table"
+        && item.row_filter_nil == Some(true)
+        && (item.table_settings_view_mode.is_some()
+            || item.settings_named_item_detailed_representation.is_some());
+    if item.tag == "Table" && item.row_filter_nil == Some(true) && !settings_table_row_filter {
         xml.push_str(&format!("{tab}\t<RowFilter xsi:nil=\"true\"/>\r\n"));
     }
     if item.default_button == Some(true) {
@@ -36893,6 +37230,9 @@ pub(super) fn format_form_child_item_xml(
                 xml_bool(detailed)
             ));
         }
+    }
+    if settings_table_row_filter {
+        xml.push_str(&format!("{tab}\t<RowFilter xsi:nil=\"true\"/>\r\n"));
     }
     if item.tag == "Table" {
         let mut context_menu_children = Vec::new();
