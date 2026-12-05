@@ -19,6 +19,7 @@ number and sampled the result again after the second client connected.
 | Seven common templates and one nested DCS template | 19 rows | 11 rows | 7,414 ms | 6,806 ms |
 | Six module bodies and a graphical template | 32 rows | 16 rows | 19,088 ms | 3,363 ms |
 | Nested command, HTTP and web services, recalculation, and two register managers | 37 rows | 10 rows | 27,026 ms | 7,209 ms |
+| Two configuration modules and one sequence module | 9,565 rows | 6 rows | 46,944 ms | 2,482 ms |
 | Existing managed catalog form | 5 rows | 4 rows | 7,719 ms | 6,947 ms |
 | Managed forms of all 16 typed owner classes | 16 changed form bodies | 20 rows | 17,604 ms | 8,935 ms |
 | 253 existing common module bodies | 509 rows | 509 rows | 18,930 ms | 32,353 ms |
@@ -67,6 +68,18 @@ aliases and emptied `ConfigSave`. Each V8 `info` record matched exactly. All six
 and normalizing line endings. The service, command and recalculation modules
 were observed in the published aliases. The compressed streams differed.
 
+The configuration-module control changed the managed application and external
+connection modules under the configuration's module group, plus the sequence
+record-set module. The old client called the managed application module in the
+same session and continued to get `A`. The new client got `B`. Both sides
+published all three body aliases with equal V8 `info` and source after BOM and
+line-ending normalization. The ordinary-application and session modules had
+experimental edits in the native source tree but were absent from the native
+stage. The candidate input preserved their active source. Its strict staging
+check matched 12,180 files and staged only the three changed bodies and three
+service rows. An unedited filling reference used the active export's spelling
+in the candidate tree, so the import did not regenerate its descriptor.
+
 The large stage had 253 changed module bodies, 253 unchanged descriptors,
 and three service rows. After apply both sides had empty `ConfigSave` and
 253 corresponding body aliases. The `info` and `text` elements matched
@@ -91,6 +104,8 @@ Candidate binaries (SHA-256):
   `f820807bbaf69d650fba0730c5ae7826fa450e3451efd1307d8dcb87cf7e83f8`
 - Nested command, service, recalculation and register manager modules.
   `d67567f18f65f1a72e57b345ee430269eb3baa946ef9811e1aa7ee274b68da09`
+- Two configuration modules and one sequence module.
+  `40897b112dea07830fda4ce11e9fc9896ab477cf22895188a3f97d90f0e22523`
 
 The row-limit unit tests exercise both 509 and 510 rows in all four planner
 modes.

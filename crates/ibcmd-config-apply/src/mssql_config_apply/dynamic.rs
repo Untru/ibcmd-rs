@@ -700,6 +700,27 @@ fn object_kinds(
         .with_context(|| format!("the configuration row {configuration} does not parse"))?;
     metas.extend(descriptor);
     let mut owners = dynamic_metadata::root_owners(&tree)?;
+    if let Ok(group) =
+        crate::metadata_model::root::export::configuration_module_group(&tree, &configuration)
+        && requested.contains(&group)
+    {
+        for alias in overlay.iter().filter(|row| {
+            row.name
+                .to_ascii_lowercase()
+                .starts_with(&format!("{configuration}_dynupdate_"))
+        }) {
+            if dynamic_overlay::ordinary_alias_name(&alias.name, history)? == configuration {
+                budget.reserve(std::slice::from_ref(alias))?;
+                let alias_bytes = dynamic_overlay::read_bound_blob(client, &db, "Config", alias)?;
+                if budget.inflate(&alias_bytes)? != plain {
+                    bail!(
+                        "pending configuration descriptor change is outside the body-only cohort"
+                    );
+                }
+            }
+        }
+        owners.bind_configuration_modules(&configuration, group)?;
+    }
     for id in owners.kinds.keys() {
         if uuid::Uuid::parse_str(id)?.hyphenated().to_string() != *id {
             bail!("noncanonical root owner UUID");

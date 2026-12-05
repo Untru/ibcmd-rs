@@ -1138,6 +1138,7 @@ pub(crate) fn measured_main_source_path(path: &str) -> bool {
                 | "AccumulationRegisters"
                 | "AccountingRegisters"
                 | "CalculationRegisters"
+                | "Sequences"
         ),
         "CommandModule.bsl" => *collection == "CommonCommands",
         "ObjectModule.bsl" => matches!(
@@ -2105,6 +2106,7 @@ mod tests {
             "AccountingRegisters/Owner/Ext/ManagerModule.bsl",
             "CalculationRegisters/Owner/Ext/ManagerModule.bsl",
             "CalculationRegisters/Owner/Recalculations/Result/Ext/RecordSetModule.bsl",
+            "Sequences/Owner/Ext/RecordSetModule.bsl",
             "HTTPServices/Owner/Ext/Module.bsl",
             "WebServices/Owner/Ext/Module.bsl",
             "CommonCommands/Run/Ext/CommandModule.bsl",
@@ -2115,7 +2117,6 @@ mod tests {
         for selected in [
             "Constants/Owner/Ext/ObjectModule.bsl",
             "FilterCriteria/Owner/Ext/ManagerModule.bsl",
-            "Sequences/Owner/Ext/RecordSetModule.bsl",
             "CalculationRegisters/Owner/Recalculations/Result/Ext/ManagerModule.bsl",
             "FilterCriteria/Owner/Forms/Card/Ext/Form.xml",
             "CommonModules/X/Extra/Ext/Module.bsl",

@@ -46,6 +46,7 @@ const RECORD_SET_MODULE_KINDS: &[&str] = &[
     "AccumulationRegister",
     "AccountingRegister",
     "CalculationRegister",
+    kind_name::SEQUENCE_KIND,
 ];
 
 const SERVICE_MODULE_KINDS: &[&str] = &[kind_name::HTTP_SERVICE_KIND, kind_name::WEB_SERVICE_KIND];
@@ -91,6 +92,7 @@ pub(super) struct Owners {
     pub(super) kinds: HashMap<String, &'static str>,
     owned: HashMap<String, Owned>,
     common_templates: HashMap<String, TemplateKind>,
+    configuration_module_group: Option<String>,
 }
 
 impl From<HashMap<String, &'static str>> for Owners {
@@ -103,6 +105,26 @@ impl From<HashMap<String, &'static str>> for Owners {
 }
 
 impl Owners {
+    pub(super) fn bind_configuration_modules(
+        &mut self,
+        configuration: &str,
+        group: String,
+    ) -> Result<()> {
+        ensure!(
+            configuration != group
+                && !self.kinds.contains_key(configuration)
+                && !self.kinds.contains_key(&group)
+                && uuid::Uuid::parse_str(&group)?.hyphenated().to_string() == group,
+            "duplicate or invalid configuration module group"
+        );
+        self.kinds
+            .insert(configuration.to_owned(), kind_name::CONFIGURATION_KIND);
+        self.kinds
+            .insert(group.clone(), kind_name::CONFIGURATION_KIND);
+        self.configuration_module_group = Some(group);
+        Ok(())
+    }
+
     pub(super) fn may_own_bodies(kind: &str) -> bool {
         FORM_PARENTS.contains(&kind)
     }
@@ -281,6 +303,8 @@ impl Owners {
             Some(kind) => {
                 MODULE_KINDS.contains(&kind)
                     || SERVICE_MODULE_KINDS.contains(&kind)
+                    || kind == kind_name::SEQUENCE_KIND
+                    || kind == kind_name::CONFIGURATION_KIND
                     || kind == kind_name::COMMON_COMMAND_KIND
             }
             None => false,
@@ -313,6 +337,12 @@ impl Owners {
         }
         let route = SourceAssetRegistry.route_by_suffix(kind, suffix)?;
         match route.role() {
+            SourceAssetRole::ManagedApplicationModule
+            | SourceAssetRole::ExternalConnectionModule
+                if self.configuration_module_group.as_deref() == Some(uuid) =>
+            {
+                Some(BodyRole::Module)
+            }
             SourceAssetRole::Module if kind == "CommonModule" => Some(BodyRole::CommonModule),
             SourceAssetRole::Module if SERVICE_MODULE_KINDS.contains(&kind) => {
                 Some(BodyRole::Module)
@@ -864,6 +894,7 @@ mod tests {
             ("CommonCommand", "2", "0"),
             ("HTTPService", "0", "1"),
             ("WebService", "0", "1"),
+            ("Sequence", "0", "1"),
         ] {
             let owners: Owners = HashMap::from([(PARENT.to_owned(), kind)]).into();
             assert!(owners.admits(PARENT), "{kind}");
@@ -880,9 +911,31 @@ mod tests {
             assert_eq!(owners.role(PARENT, help), Some(BodyRole::UnchangedHelp));
         }
 
-        let unmeasured: Owners = HashMap::from([(PARENT.to_owned(), "Sequence")]).into();
+        let unmeasured: Owners = HashMap::from([(PARENT.to_owned(), "Bot")]).into();
         assert!(!unmeasured.admits(PARENT));
         assert_eq!(unmeasured.role(PARENT, "0"), None);
+    }
+
+    #[test]
+    fn configuration_modules_only_use_the_bound_group_and_measured_roles() {
+        let mut owners: Owners = HashMap::from([(CHILD.to_owned(), "CommonModule")]).into();
+        assert!(
+            owners
+                .bind_configuration_modules(PARENT, CHILD.to_owned())
+                .is_err()
+        );
+        owners
+            .bind_configuration_modules(PARENT, OTHER.to_owned())
+            .unwrap();
+        assert!(owners.admits(PARENT));
+        assert!(owners.admits(OTHER));
+        for suffix in ["5", "6"] {
+            assert_eq!(owners.role(OTHER, suffix), Some(BodyRole::Module));
+            assert_eq!(owners.role(PARENT, suffix), None);
+        }
+        for suffix in ["0", "3", "7"] {
+            assert_eq!(owners.role(OTHER, suffix), None);
+        }
     }
 
     #[test]

@@ -436,8 +436,8 @@ impl Delta {
         self.pending_fate(&body_id.to_lowercase(), body_id, pending)
     }
 
-    /// Only two independent module files may differ, with an unchanged descriptor.
-    /// An override, built/widened owner or any other asset change keeps the old route.
+    /// Keep siblings when every edit in the owner is to an independently
+    /// published module. An override or a widened owner keeps the old route.
     fn module_only_ext(
         &self,
         root: &Path,
@@ -458,18 +458,34 @@ impl Delta {
         {
             return None;
         }
-        let folder = unit.strip_suffix(".xml")?;
-        let prefix = format!("{folder}/");
-        let ext = format!("{folder}/ext");
-        let object_module = format!("{ext}/objectmodule.bsl");
-        let manager_module = format!("{ext}/managermodule.bsl");
+        let (prefix, ext, modules) = if unit == "configuration.xml" {
+            use crate::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
+            let modules = [
+                SourceAssetRole::ExternalConnectionModule,
+                SourceAssetRole::ManagedApplicationModule,
+            ]
+            .map(|role| {
+                SourceAssetRegistry
+                    .route("Configuration", role)
+                    .expect("registered application module")
+                    .relative_path()
+                    .to_ascii_lowercase()
+            });
+            ("ext/".to_owned(), "ext".to_owned(), modules)
+        } else {
+            let folder = unit.strip_suffix(".xml")?;
+            let ext = format!("{folder}/ext");
+            let modules =
+                ["objectmodule.bsl", "managermodule.bsl"].map(|file| format!("{ext}/{file}"));
+            (format!("{folder}/"), ext, modules)
+        };
         let mut found = false;
         for file in self
             .differing
             .iter()
             .filter(|file| file.starts_with(&prefix))
         {
-            if file != &object_module && file != &manager_module {
+            if !modules.contains(file) {
                 return None;
             }
             found = true;
@@ -729,6 +745,41 @@ mod tests {
             );
             assert_eq!(delta.stats.rows_left_out, 4);
         }
+    }
+
+    #[test]
+    fn application_module_edit_leaves_other_configuration_bodies_in_place() {
+        let root = Path::new("R");
+        let mut object = module_object();
+        object.kind = "Configuration".to_owned();
+        object.xml = root.join("Configuration.xml");
+        for (row, file) in object.body_rows.iter_mut().zip([
+            "OrdinaryApplicationModule.bsl",
+            "ManagedApplicationModule.bsl",
+            "Help.xml",
+            "ExternalConnectionModule.bsl",
+        ]) {
+            row.path = root.join("Ext").join(file);
+        }
+        let mut delta = delta(
+            &[
+                "ext/managedapplicationmodule.bsl",
+                "ext/externalconnectionmodule.bsl",
+                "catalogs/other/ext/managermodule.bsl",
+            ],
+            &[],
+            &[],
+        );
+        assert!(delta.trim_object(root, &mut object, &HashSet::new(), &no_update));
+        assert!(object.metadata_blob.is_empty());
+        assert_eq!(
+            object
+                .body_rows
+                .iter()
+                .map(|row| row.body_id.as_str())
+                .collect::<Vec<_>>(),
+            ["owner.1", "owner.3"]
+        );
     }
 
     #[test]

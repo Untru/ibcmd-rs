@@ -16,6 +16,8 @@ pub const HTTP_SERVICE_KIND: &str = "HTTPService";
 pub const WEB_SERVICE_KIND: &str = "WebService";
 pub const ACCOUNTING_REGISTER_KIND: &str = "AccountingRegister";
 pub const CALCULATION_REGISTER_KIND: &str = "CalculationRegister";
+pub const CONFIGURATION_KIND: &str = "Configuration";
+pub const SEQUENCE_KIND: &str = "Sequence";
 pub const CONSTANT_KIND: &str = "Constant";
 pub const TEMPLATE_BODY_SUFFIX: &str = "0";
 
