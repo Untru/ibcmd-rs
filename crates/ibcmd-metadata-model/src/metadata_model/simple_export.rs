@@ -314,10 +314,7 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
             "AutoUse",
             code_text(&fields[6], &[("Use", 0), ("DontUse", 1)])?,
         ),
-        leaf(
-            "DataSeparation",
-            code_text(&fields[5], &[("Separate", 0), ("DontUse", 1)])?,
-        ),
+        leaf("DataSeparation", common_attribute_separation(fields)?),
         leaf(
             "SeparatedDataUse",
             code_text(
@@ -365,6 +362,29 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
         &head.uuid,
         [attribute_properties(body, true, tail, owner, context)?],
     ))
+}
+
+/// The declared metadata identity and separation flag, independent of any
+/// data value or session. Use the same closed enum reader as XML export.
+pub fn common_attribute_separator_identity(row: &Brace) -> Result<(String, String, bool)> {
+    let root = list(row)?;
+    if root.len() != 3 || atom(item(root, 0)?)? != "1" || atom(item(root, 2)?)? != "0" {
+        bail!("invalid ordinary CommonAttribute descriptor envelope");
+    }
+    let fields = record(item(root, 1)?, "5", "CommonAttribute")?;
+    if fields.len() != 15 {
+        bail!("invalid CommonAttribute descriptor width");
+    }
+    let head = crate::metadata_model::export::values::attribute_header(item(fields, 1)?)?;
+    Ok((
+        head.uuid,
+        head.name,
+        common_attribute_separation(fields)? == "Separate",
+    ))
+}
+
+fn common_attribute_separation(fields: &[Brace]) -> Result<&'static str> {
+    code_text(item(fields, 5)?, &[("Separate", 0), ("DontUse", 1)])
 }
 
 /// `{2,<md base>,<Location>,{0,<n>,{"#",3ea29ea5-...,{0,<metadata ref>}}...},

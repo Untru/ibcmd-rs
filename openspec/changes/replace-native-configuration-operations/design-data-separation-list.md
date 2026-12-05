@@ -42,7 +42,7 @@ selected descriptor payload, refuse rather than widening its privileges.
 
 ## Acceptance
 
-Falling-first tests cover the public route, strict metadata identity/order
+Failing-first tests cover the public route, strict metadata identity/order
 and closed enum, both platform profiles, physically empty and ordinary
 nonseparating controls, independent/simultaneous positives, malformed or
 ambiguous inventories and pending preparations. Protected backend tests

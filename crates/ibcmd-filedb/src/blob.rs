@@ -31,9 +31,51 @@ pub(crate) fn read_chain_accounted(
     expected: Option<u64>,
     before_copy: &mut dyn FnMut(u64) -> Result<()>,
 ) -> Result<Vec<u8>> {
+    read_chain_from(
+        object.len() as u64,
+        start,
+        expected,
+        &mut |block, bytes| {
+            let at = block * BLOCK;
+            bytes.copy_from_slice(&object[at..at + BLOCK]);
+            Ok(())
+        },
+        before_copy,
+    )
+}
+
+/// Read only the blocks of the selected value rather than materializing every
+/// blob in the CONFIG table. The same framing decoder rejects bad chains.
+pub(crate) fn read_object_chain(
+    object: &crate::object::Object,
+    pager: &mut crate::pager::Pager<'_>,
+    start: u32,
+    expected: u64,
+) -> Result<Vec<u8>> {
+    read_chain_from(
+        object.len,
+        start,
+        Some(expected),
+        &mut |block, bytes| {
+            pager.check_read()?;
+            object.read_at(pager, (block as u64) * BLOCK as u64, bytes)
+        },
+        &mut |_| Ok(()),
+    )
+}
+
+fn read_chain_from(
+    object_len: u64,
+    start: u32,
+    expected: Option<u64>,
+    read: &mut dyn FnMut(usize, &mut [u8; BLOCK]) -> Result<()>,
+    before_copy: &mut dyn FnMut(u64) -> Result<()>,
+) -> Result<Vec<u8>> {
     before_copy(0)?;
-    let blocks = object.len() / BLOCK;
-    let mut out = Vec::with_capacity(expected.unwrap_or(0).min(object.len() as u64) as usize);
+    let blocks = usize::try_from(object_len / BLOCK as u64)
+        .map_err(|_| corrupt("Blob: размер объекта вне диапазона usize"))?;
+    let mut out = Vec::new();
+    let mut bytes = [0u8; BLOCK];
     let mut block = start as usize;
     let mut steps = 0usize;
     while block != 0 {
@@ -46,9 +88,9 @@ pub(crate) fn read_chain_accounted(
         if steps > blocks {
             return Err(corrupt("Blob: цепочка блоков зациклена"));
         }
-        let at = block * BLOCK;
-        let next = u32::from_le_bytes(object[at..at + 4].try_into().unwrap()) as usize;
-        let used = u16::from_le_bytes([object[at + 4], object[at + 5]]) as usize;
+        read(block, &mut bytes)?;
+        let next = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let used = u16::from_le_bytes([bytes[4], bytes[5]]) as usize;
         if used > DATA {
             return Err(corrupt(format!("Blob: блок {block} заявляет {used} байт")));
         }
@@ -58,7 +100,10 @@ pub(crate) fn read_chain_accounted(
             return Err(corrupt("Blob: цепочка длиннее значения"));
         }
         before_copy(used as u64)?;
-        out.extend_from_slice(&object[at + 6..at + 6 + used]);
+        out.try_reserve(used).map_err(|_| {
+            crate::error::Error::Refused("Blob: недостаточно памяти для значения".into())
+        })?;
+        out.extend_from_slice(&bytes[6..6 + used]);
         block = next;
     }
     if let Some(limit) = expected

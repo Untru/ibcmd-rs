@@ -357,6 +357,8 @@ pub enum NodeKind {
     GenerationId,
     /// `infobase config check`.
     Check,
+    /// List declared separating common attributes, not tenant values.
+    DataSeparationList,
     /// `infobase config reset`.
     Reset,
     /// `infobase config repair`.
@@ -521,12 +523,15 @@ pub static INFOBASE: Node = Node {
                 Node {
                     name: "data-separation",
                     summary: "Получение информации о разделителях информационной базы",
-                    kind: NodeKind::Unsupported,
+                    kind: NodeKind::Group,
                     options: &[],
-                    children: &[unsupported(
-                        "list",
-                        "Вывод списка разделителей информационной базы",
-                    )],
+                    children: &[Node {
+                        name: "list",
+                        summary: "Вывод списка имён разделителей информационной базы",
+                        kind: NodeKind::DataSeparationList,
+                        options: &[],
+                        children: &[],
+                    }],
                 },
                 Node {
                     name: "extension",
@@ -896,6 +901,7 @@ pub enum Invocation {
     Load(LoadRequest),
     GenerationId(Common),
     Check(Common),
+    DataSeparationList(Common),
     Reset(Common),
     Repair(RepairRequest),
     ExtensionQuery(Common, Option<String>),
@@ -1186,6 +1192,7 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::Load
         | NodeKind::GenerationId
         | NodeKind::Check
+        | NodeKind::DataSeparationList
         | NodeKind::Repair
         | NodeKind::ExtensionList
         | NodeKind::ExtensionInfo
@@ -1221,6 +1228,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::Check {
         return local_main_read(&scan).map(Invocation::Check);
+    }
+    if node.kind == NodeKind::DataSeparationList {
+        return local_main_read(&scan).map(Invocation::DataSeparationList);
     }
     if matches!(node.kind, NodeKind::ExtensionList | NodeKind::ExtensionInfo) {
         let common = local_main_read(&scan)?;
@@ -2795,6 +2805,9 @@ mod tests {
                     assert_eq!(result, Err(Refusal::MissingValue("name".into())))
                 }
                 NodeKind::Check => assert!(matches!(result, Ok(Invocation::Check(_)))),
+                NodeKind::DataSeparationList => {
+                    assert!(matches!(result, Ok(Invocation::DataSeparationList(_))))
+                }
                 NodeKind::Repair => assert!(matches!(result, Ok(Invocation::Repair(_)))),
                 NodeKind::Reset => assert!(matches!(result, Ok(Invocation::Reset(_)))),
                 NodeKind::Export

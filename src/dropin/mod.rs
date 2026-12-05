@@ -32,6 +32,7 @@
 
 pub mod apply;
 mod check;
+mod data_separation;
 mod create_apply;
 mod export_queries;
 mod extension;
@@ -140,6 +141,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::GenerationId(common)) => generation_id::run(common),
         Ok(Invocation::Check(common)) => check::run(common),
+        Ok(Invocation::DataSeparationList(common)) => data_separation::run(common),
         Ok(Invocation::ExtensionQuery(common, name)) => extension_query::run(common, name),
         Ok(Invocation::ExtensionUpdate(request)) => extension_update::run(request),
         Ok(Invocation::Repair(request)) => repair::run(request),

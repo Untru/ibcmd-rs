@@ -117,6 +117,24 @@ pub(crate) fn read_records_bounded(
     with_binary: bool,
     max_retained_bytes: u64,
 ) -> Result<Vec<RawRecord>> {
+    read_records_selected(pager, table, with_binary, max_retained_bytes, None)
+}
+
+pub(crate) fn read_records_named(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    names: &std::collections::BTreeSet<String>,
+) -> Result<Vec<RawRecord>> {
+    read_records_selected(pager, table, true, u64::MAX, Some(names))
+}
+
+fn read_records_selected(
+    pager: &mut Pager<'_>,
+    table: &Table,
+    with_binary: bool,
+    max_retained_bytes: u64,
+    names: Option<&std::collections::BTreeSet<String>>,
+) -> Result<Vec<RawRecord>> {
     check_layout(table)?;
     debug_assert_eq!(table.record_size(), RECORD);
     let records = Object::open(pager, table.records_page)?.read_all(pager)?;
@@ -127,10 +145,15 @@ pub(crate) fn read_records_bounded(
             records.len()
         )));
     }
-    let blob_object = if with_binary {
+    let blob_object = if with_binary && names.is_none() {
         Object::open(pager, table.blob_page)?.read_all(pager)?
     } else {
         Vec::new()
+    };
+    let selected_blob = if with_binary && names.is_some() {
+        Some(Object::open(pager, table.blob_page)?)
+    } else {
+        None
     };
     let mut out = Vec::new();
     let mut remaining_bytes = max_retained_bytes;
@@ -147,6 +170,9 @@ pub(crate) fn read_records_bounded(
             }
         }
         let file_name = decode_var_string(&rec[NAME..CREATION], FILE_NAME_UNITS)?;
+        if names.is_some_and(|names| !names.contains(&file_name)) {
+            continue;
+        }
         let block = u32::from_le_bytes(rec[BINARY..BINARY + 4].try_into().unwrap());
         let len = u32::from_le_bytes(rec[BINARY + 4..BINARY + 8].try_into().unwrap());
         // Charge the declared value BEFORE allocating/copying its chain. Aliased
@@ -159,9 +185,13 @@ pub(crate) fn read_records_bounded(
                     table.name
                 ))
             })?;
-            blob::read_chain_checked(&blob_object, block, Some(len as u64), &|| {
-                pager.check_read()
-            })?
+            if let Some(object) = &selected_blob {
+                blob::read_object_chain(object, pager, block, u64::from(len))?
+            } else {
+                blob::read_chain_checked(&blob_object, block, Some(len as u64), &|| {
+                    pager.check_read()
+                })?
+            }
         } else if with_binary && len != 0 {
             return Err(corrupt(format!(
                 "Строка {file_name}: длина {len} без первого блока"

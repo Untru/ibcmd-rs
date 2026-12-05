@@ -164,6 +164,18 @@ impl SqlExtensionStorageLayout {
         ("binarydata", "pg_catalog", "bytea", -1),
         ("partno", "pg_catalog", "int4", -1),
     ];
+
+    /// Native SQL Server Config-family storage (name, base type, declared
+    /// width for variable strings/binary; `None` means fixed scalar type).
+    pub const MSSQL_STORAGE_COLUMNS: &'static [(&'static str, &'static str, Option<i64>)] = &[
+        ("FileName", "nvarchar", Some(256)),
+        ("Creation", "datetime2", None),
+        ("Modified", "datetime2", None),
+        ("Attributes", "smallint", None),
+        ("DataSize", "bigint", None),
+        ("BinaryData", "varbinary", Some(-1)),
+        ("PartNo", "int", None),
+    ];
 }
 
 pub struct ExtensionServiceIndex {

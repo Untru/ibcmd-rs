@@ -287,6 +287,20 @@ impl FileDb {
         read_rows(&mut self.pager, &self.tables, table, false)
     }
 
+    /// Read only exact named configuration blobs from this same locked file.
+    /// A caller needing a complete census obtains it with `config_headers`.
+    pub fn config_rows_named(
+        &mut self,
+        table: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<Vec<ConfigRow>> {
+        let table = config_table(&self.tables, table)?;
+        Ok(config::read_records_named(&mut self.pager, &table, names)?
+            .into_iter()
+            .map(|record| record.row)
+            .collect())
+    }
+
     /// `(record number, key)` of every index entry, in key order.
     pub fn index_entries(&mut self, table: &str) -> Result<Vec<(u32, Vec<u8>)>> {
         index_entries(&mut self.pager, &self.tables, table)
