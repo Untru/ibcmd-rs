@@ -90,14 +90,14 @@ fn regular_file(path: &Path) -> Result<File> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct FileStamp {
+pub(super) struct FileStamp {
     identity: FileIdentity,
     modified: SystemTime,
     bytes: u64,
-    digest: [u8; 32],
+    pub(super) digest: [u8; 32],
 }
 
-fn stamp(path: &Path) -> Result<FileStamp> {
+pub(super) fn stamp(path: &Path) -> Result<FileStamp> {
     let mut file = regular_file(path)?;
     let initial = file.metadata()?;
     let identity = file_identity(&file)?;
@@ -137,10 +137,14 @@ fn stamp(path: &Path) -> Result<FileStamp> {
     })
 }
 
-/// Walk every authored component, fail closed on redirects or aliasing.
-/// Only the known operational top-level directories/markers are excluded,
-/// matching the original cf-load source comparison's nonmetadata scope.
-fn walk_tree(root: &Path, mut visit: impl FnMut(&Path, String, bool) -> Result<()>) -> Result<()> {
+/// Walk every selected component, fail closed on redirects or aliasing.
+/// Authored source comparison excludes its known operational top-level
+/// directories; the parent bundle custody mode includes every path.
+fn walk_tree(
+    root: &Path,
+    whole_tree: bool,
+    mut visit: impl FnMut(&Path, String, bool) -> Result<()>,
+) -> Result<()> {
     ordinary(root, true)?;
     let canonical = fs::canonicalize(root)?;
     let mut folded = BTreeSet::new();
@@ -162,7 +166,7 @@ fn walk_tree(root: &Path, mut visit: impl FnMut(&Path, String, bool) -> Result<(
             .file_name()
             .to_str()
             .context("non-UTF8 CFE source name")?;
-        if name.starts_with('.') {
+        if !whole_tree && name.starts_with('.') {
             ensure!(
                 entry.depth() == 1
                     && matches!(name, ".git" | ".vscode" | ".idea" | ".ibcmd" | ".complete"),
@@ -192,7 +196,7 @@ fn walk_tree(root: &Path, mut visit: impl FnMut(&Path, String, bool) -> Result<(
 
 pub(super) fn checked_file_paths(root: &Path) -> Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    walk_tree(root, |_, name, directory| {
+    walk_tree(root, false, |_, name, directory| {
         if !directory {
             out.insert(name);
         }
@@ -202,17 +206,27 @@ pub(super) fn checked_file_paths(root: &Path) -> Result<BTreeSet<String>> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct TreeStamp {
+pub(crate) struct TreeStamp {
     directories: BTreeMap<String, FileIdentity>,
     files: BTreeMap<String, FileStamp>,
 }
 
-fn tree_stamp(root: &Path) -> Result<TreeStamp> {
+/// Complete parent-side bundle custody, including directories, file IDs and
+/// bytes of every ordinary path (even nonmetadata operational paths).
+pub(crate) fn tree_stamp(root: &Path) -> Result<TreeStamp> {
+    tree_stamp_with_mode(root, true)
+}
+
+fn authored_tree_stamp(root: &Path) -> Result<TreeStamp> {
+    tree_stamp_with_mode(root, false)
+}
+
+fn tree_stamp_with_mode(root: &Path, whole_tree: bool) -> Result<TreeStamp> {
     let mut tree = TreeStamp {
         directories: BTreeMap::new(),
         files: BTreeMap::new(),
     };
-    walk_tree(root, |path, name, directory| {
+    walk_tree(root, whole_tree, |path, name, directory| {
         if directory {
             tree.directories.insert(name, directory_identity(path)?);
         } else {
@@ -241,6 +255,7 @@ struct OutputStage {
     final_path: PathBuf,
     candidate_stamp: Option<FileStamp>,
     cleanup_attempted: bool,
+    committed: bool,
 }
 
 impl OutputStage {
@@ -267,6 +282,7 @@ impl OutputStage {
             final_path,
             candidate_stamp: None,
             cleanup_attempted: false,
+            committed: false,
         })
     }
     fn guard(&self) -> Result<()> {
@@ -278,6 +294,20 @@ impl OutputStage {
         Ok(())
     }
     fn publish(&mut self, output: &Path) -> Result<()> {
+        self.publish_with_postcheck(output, |stage| {
+            stage.guard()?;
+            ensure!(
+                stage.candidate_stamp.as_ref() == Some(&stamp(&stage.final_path)?),
+                "published CFE changed at commit"
+            );
+            Ok(())
+        })
+    }
+    fn publish_with_postcheck(
+        &mut self,
+        output: &Path,
+        postcheck: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<()> {
         self.guard()?;
         ensure!(
             fs::canonicalize(
@@ -301,12 +331,14 @@ impl OutputStage {
         source_policy_check()?;
         fs::hard_link(&self.candidate, &self.final_path)
             .context("publish verified CFE without overwrite")?;
-        self.guard()?;
-        ensure!(
-            self.candidate_stamp.as_ref() == Some(&stamp(&self.final_path)?),
-            "published CFE changed at commit"
-        );
-        Ok(())
+        self.committed = true;
+        postcheck(self).with_context(|| {
+            format!(
+                "CFE already published at {}; postcommit custody obstruction, scratch {}",
+                self.final_path.display(),
+                self.dir.display()
+            )
+        })
     }
     fn cleanup(&mut self) -> Result<()> {
         self.cleanup_attempted = true;
@@ -356,11 +388,11 @@ pub(super) fn load(
 ) -> std::result::Result<LoadReport, LoadError> {
     use crate::extension::base_context;
     base_context::require_separate_destination(main_source, output)?;
-    let before_main = tree_stamp(main_source)?;
+    let before_main = authored_tree_stamp(main_source)?;
     let main = base_context::read(main_source, version)?;
     super::load_cfe_source_with_reference_index(edited, base, output, version, &main, || {
         ensure!(
-            tree_stamp(main_source)? == before_main,
+            authored_tree_stamp(main_source)? == before_main,
             "CFE main reference source changed during compilation"
         );
         Ok(())
@@ -383,7 +415,7 @@ pub(super) fn load_with_index(
         .into());
     }
     base_context::require_separate_destination(edited, output)?;
-    let before_edited = tree_stamp(edited)?;
+    let before_edited = authored_tree_stamp(edited)?;
     let before_base = stamp(base)?;
     let mut stage = OutputStage::new(output)?;
     let result = (|| {
@@ -402,7 +434,7 @@ pub(super) fn load_with_index(
             stage.candidate_stamp = Some(stamp(&stage.candidate)?);
         }
         // No-op and refusals also require a stable source context/preimage.
-        if tree_stamp(edited)? != before_edited || stamp(base)? != before_base {
+        if authored_tree_stamp(edited)? != before_edited || stamp(base)? != before_base {
             return Err(anyhow::anyhow!("CFE worker input changed during compilation").into());
         }
         verify_context()?;
@@ -413,7 +445,17 @@ pub(super) fn load_with_index(
     let cleanup = stage.cleanup();
     match (result, cleanup) {
         (result, Ok(())) => result,
-        (Ok(_), Err(error)) => Err(error.context("verified CFE worker scratch cleanup").into()),
+        (Ok(_), Err(error)) => Err(error
+            .context(if stage.committed {
+                format!(
+                    "CFE already published at {}; postcommit scratch cleanup obstruction at {}",
+                    stage.final_path.display(),
+                    stage.dir.display()
+                )
+            } else {
+                "verified CFE worker scratch cleanup".to_owned()
+            })
+            .into()),
         (Err(original), Err(error)) => {
             Err(anyhow::anyhow!("{original}; CFE worker scratch retained: {error:#}").into())
         }

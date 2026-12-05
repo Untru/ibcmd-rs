@@ -1,5 +1,275 @@
 //! Private deterministic reference projection for an isolated CFE compiler.
 
+use super::{LoadError, LoadReport, cfe_worker, source_policy_check};
+use crate::{
+    legacy_version::InfobaseConfigSourceVersion,
+    mssql_dump::extension::ResolvedIndexes,
+    source_oracle::{FileIdentity, file_identity, open_parent_guard},
+};
+use anyhow::{Context, Result, ensure};
+use ibcmd_core::storage::Sha256Digest;
+use ibcmd_form_body::MetadataTableStandardAttributes;
+use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    path::{Path, PathBuf},
+};
+
+const VERSION: u32 = 1;
+
+/// Ordered pairs, rather than JSON maps that silently replace repeated keys.
+/// A projection is lookup-only; source bytes and DB state are never part of it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wire {
+    version: u32,
+    type_index: Vec<(String, String)>,
+    object_refs: Vec<(String, String)>,
+    catalog_fields: Vec<(String, CatalogFields)>,
+    constant_type_patterns: Vec<(String, String)>,
+    compatibility_mode: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogFields {
+    code_length: Option<u32>,
+    description_length: Option<u32>,
+    owned: Option<bool>,
+    hierarchical: Option<bool>,
+    folder_hierarchy: Option<bool>,
+    periodical: Option<bool>,
+}
+
+impl From<&MetadataTableStandardAttributes> for CatalogFields {
+    fn from(value: &MetadataTableStandardAttributes) -> Self {
+        Self {
+            code_length: value.code_length,
+            description_length: value.description_length,
+            owned: value.owned,
+            hierarchical: value.hierarchical,
+            folder_hierarchy: value.folder_hierarchy,
+            periodical: value.periodical,
+        }
+    }
+}
+impl From<CatalogFields> for MetadataTableStandardAttributes {
+    fn from(value: CatalogFields) -> Self {
+        Self {
+            code_length: value.code_length,
+            description_length: value.description_length,
+            owned: value.owned,
+            hierarchical: value.hierarchical,
+            folder_hierarchy: value.folder_hierarchy,
+            periodical: value.periodical,
+        }
+    }
+}
+
+fn digest(bytes: &[u8]) -> Result<String> {
+    let mut hash = Sha256::new();
+    for chunk in bytes.chunks(65536) {
+        source_policy_check()?;
+        hash.update(chunk);
+    }
+    source_policy_check()?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn pairs<T, U>(
+    map: &BTreeMap<String, T>,
+    mut project: impl FnMut(&T) -> Result<U>,
+) -> Result<Vec<(String, U)>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(map.len()).map_err(|error| {
+        ibcmd_core::storage::StorageBuildError::AllocationFailed {
+            resource: "reference-index wire entries",
+            reason: error.to_string(),
+        }
+    })?;
+    for (name, value) in map {
+        source_policy_check()?;
+        out.push((name.clone(), project(value)?));
+    }
+    Ok(out)
+}
+
+fn canonical_pattern(pattern: &Brace) -> Result<String> {
+    let bytes = serialize_row(pattern);
+    ensure!(
+        parse_row_strict(&bytes)? == *pattern,
+        "reference-index constant type pattern does not roundtrip"
+    );
+    Ok(String::from_utf8(bytes)?)
+}
+
+/// Deterministic parent-side immutable projection and exact wire SHA-256.
+pub(crate) fn encode(indexes: &ResolvedIndexes) -> Result<(Vec<u8>, String)> {
+    let wire = Wire {
+        version: VERSION,
+        type_index: pairs(&indexes.type_index, |value| Ok(value.clone()))?,
+        object_refs: pairs(&indexes.object_refs, |value| Ok(value.clone()))?,
+        catalog_fields: pairs(&indexes.catalog_fields, |value| Ok(value.into()))?,
+        constant_type_patterns: pairs(&indexes.constant_type_patterns, canonical_pattern)?,
+        compatibility_mode: indexes.compatibility_mode.clone(),
+    };
+    let bytes = serde_json::to_vec(&wire)?;
+    let hash = digest(&bytes)?;
+    Ok((bytes, hash))
+}
+
+fn unpack_pairs<T, U>(
+    pairs: Vec<(String, T)>,
+    mut project: impl FnMut(T) -> Result<U>,
+) -> Result<BTreeMap<String, U>> {
+    ensure!(
+        pairs.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "reference-index wire keys must be unique and sorted"
+    );
+    let mut out = BTreeMap::new();
+    for (name, value) in pairs {
+        source_policy_check()?;
+        out.insert(name, project(value)?);
+    }
+    Ok(out)
+}
+
+fn decode(bytes: &[u8], expected_sha256: &str) -> Result<ResolvedIndexes> {
+    Sha256Digest::parse(expected_sha256)?;
+    ensure!(
+        digest(bytes)? == expected_sha256,
+        "reference-index context SHA-256 differs"
+    );
+    let wire: Wire = serde_json::from_slice(bytes).context("reference-index context schema")?;
+    ensure!(
+        wire.version == VERSION,
+        "unsupported reference-index context version {}",
+        wire.version
+    );
+    let indexes = ResolvedIndexes {
+        type_index: unpack_pairs(wire.type_index, Ok)?,
+        object_refs: unpack_pairs(wire.object_refs, Ok)?,
+        catalog_fields: unpack_pairs(wire.catalog_fields, |value| Ok(value.into()))?,
+        constant_type_patterns: unpack_pairs(wire.constant_type_patterns, |text| {
+            let parsed = parse_row_strict(text.as_bytes())
+                .context("reference-index constant type pattern")?;
+            ensure!(
+                serialize_row(&parsed) == text.as_bytes(),
+                "noncanonical reference-index constant type pattern"
+            );
+            Ok(parsed)
+        })?,
+        compatibility_mode: wire.compatibility_mode,
+    };
+    // This also rejects a missing optional field, alternate spelling/order,
+    // trailing whitespace or a representation lost by a manual field codec.
+    ensure!(
+        encode(&indexes)?.0 == bytes,
+        "noncanonical reference-index context"
+    );
+    Ok(indexes)
+}
+
+struct ContextFile {
+    requested: PathBuf,
+    canonical_parent: PathBuf,
+    parent_identity: FileIdentity,
+    _parent_guard: File,
+    path: PathBuf,
+    stamp: cfe_worker::FileStamp,
+    indexes: ResolvedIndexes,
+}
+
+impl ContextFile {
+    fn open(path: &Path, expected_sha256: &str) -> Result<Self> {
+        let expected = Sha256Digest::parse(expected_sha256)?;
+        let requested = std::path::absolute(path)?;
+        let parent = requested
+            .parent()
+            .context("reference-index context parent")?;
+        let parent_identity = cfe_worker::directory_identity(parent)?;
+        let canonical_parent = fs::canonicalize(parent)?;
+        let parent_guard = open_parent_guard(&canonical_parent)?;
+        ensure!(
+            file_identity(&parent_guard)? == parent_identity,
+            "reference-index context parent changed"
+        );
+        let path = canonical_parent.join(
+            requested
+                .file_name()
+                .context("reference-index context filename")?,
+        );
+        let stamp = cfe_worker::stamp(&path)?;
+        ensure!(
+            &stamp.digest == expected.as_bytes(),
+            "reference-index context stamped SHA-256 differs"
+        );
+        let bytes = ibcmd_xml::source_tree::read_regular_source_bytes_checked(
+            &path,
+            &mut source_policy_check,
+        )?;
+        let indexes = decode(&bytes, expected_sha256)?;
+        let captured = Self {
+            requested,
+            canonical_parent,
+            parent_identity,
+            _parent_guard: parent_guard,
+            path,
+            stamp,
+            indexes,
+        };
+        captured.verify()?;
+        Ok(captured)
+    }
+
+    fn verify(&self) -> Result<()> {
+        let parent = self
+            .requested
+            .parent()
+            .context("reference-index context parent")?;
+        let verify_parent = || -> Result<()> {
+            ensure!(
+                fs::canonicalize(parent)? == self.canonical_parent
+                    && cfe_worker::directory_identity(parent)? == self.parent_identity
+                    && cfe_worker::directory_identity(&self.canonical_parent)?
+                        == self.parent_identity,
+                "reference-index context parent identity changed"
+            );
+            Ok(())
+        };
+        verify_parent()?;
+        ensure!(
+            cfe_worker::stamp(&self.path)? == self.stamp,
+            "reference-index context file identity or bytes changed"
+        );
+        verify_parent()
+    }
+}
+
+/// Hidden child route: no DB arguments or process probes, one admitted CFE per
+/// process. Recheck the independent parent-bound context before publication.
+pub(crate) fn load(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    version: InfobaseConfigSourceVersion,
+    path: &Path,
+    expected_sha256: &str,
+) -> std::result::Result<LoadReport, LoadError> {
+    let context = ContextFile::open(path, expected_sha256)?;
+    super::load_cfe_source_with_reference_index(
+        edited,
+        base,
+        output,
+        version,
+        &context.indexes,
+        || context.verify(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -31,7 +31,7 @@ use ibcmd_core::{
 };
 
 mod base_kind;
-mod cfe_worker;
+pub(crate) mod cfe_worker;
 pub(crate) mod compiled;
 mod external;
 mod identity_moves;
@@ -965,7 +965,9 @@ fn load_onto_base_inner(
                 scratch_parent,
             )
         {
-            let _ = fs::remove_file(output);
+            if scratch_parent.is_none() {
+                let _ = fs::remove_file(output);
+            }
             return Err(error);
         }
     } else {
@@ -1007,7 +1009,9 @@ fn load_onto_base_inner(
             ) {
                 Ok(keys) => compiled_keys = Some(keys),
                 Err(error) => {
-                    let _ = fs::remove_file(output);
+                    if scratch_parent.is_none() {
+                        let _ = fs::remove_file(output);
+                    }
                     return Err(error);
                 }
             }

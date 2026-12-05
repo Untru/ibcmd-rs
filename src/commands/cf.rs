@@ -439,13 +439,30 @@ fn load(args: CfLoadArgs) -> Result<CfCommandReport, CfCommandError> {
             report: Box::new(CfCommandReport::Load(report)),
         });
     }
-    match crate::load::load_public_onto_base(
-        &args.source_dir,
-        &args.base,
-        &args.output,
-        args.source_version,
-        args.base_source.as_deref(),
-    ) {
+    let loaded = match (&args.base_index_context, &args.base_index_sha256) {
+        (Some(context), Some(hash)) if args.base_source.is_none() => {
+            crate::load::reference_index_wire::load(
+                &args.source_dir,
+                &args.base,
+                &args.output,
+                args.source_version,
+                context,
+                hash,
+            )
+        }
+        (None, None) => crate::load::load_public_onto_base(
+            &args.source_dir,
+            &args.base,
+            &args.output,
+            args.source_version,
+            args.base_source.as_deref(),
+        ),
+        _ => Err(anyhow::anyhow!(
+            "reference-index context and SHA-256 must be supplied together, without --base-source"
+        )
+        .into()),
+    };
+    match loaded {
         Ok(loaded) => {
             report.ok = true;
             report.base_export = loaded.base_export;

@@ -641,6 +641,24 @@ pub struct CfLoadArgs {
     /// extends. Used on both exports and while compiling edited descriptors.
     #[arg(long, value_name = "DIR")]
     pub base_source: Option<PathBuf>,
+    /// Internal isolated worker's immutable main-configuration reference projection.
+    #[arg(
+        long,
+        hide = true,
+        value_name = "FILE",
+        requires = "base_index_sha256",
+        conflicts_with = "base_source"
+    )]
+    pub base_index_context: Option<PathBuf>,
+    /// Exact lowercase SHA-256 of the parent-provided reference projection.
+    #[arg(
+        long,
+        hide = true,
+        value_name = "SHA256",
+        requires = "base_index_context",
+        conflicts_with = "base_source"
+    )]
+    pub base_index_sha256: Option<String>,
     /// Platform the tree's XML is for: a release (8.3.27, 8.5.1) or an exact
     /// build; 8.3.x reads XML 2.20, 8.5.x 2.21.
     #[arg(
@@ -4380,6 +4398,50 @@ pub struct MssqlStageCommonTemplateObjectArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cf_load_private_reference_projection_requires_pair_and_excludes_xml_context() {
+        let prefix = [
+            "ibcmd-rs",
+            "cf",
+            "load",
+            "edited",
+            "result.cfe",
+            "--base",
+            "active.cfe",
+        ];
+        let hash = "1".repeat(64);
+        let parse =
+            |extra: &[&str]| Cli::try_parse_from(prefix.into_iter().chain(extra.iter().copied()));
+        let parsed = parse(&[
+            "--base-index-context",
+            "context.json",
+            "--base-index-sha256",
+            &hash,
+        ])
+        .unwrap();
+        let Commands::Cf(CfArgs {
+            command: CfCommands::Load(args),
+        }) = parsed.command
+        else {
+            panic!("expected cf load")
+        };
+        assert_eq!(args.base_index_context, Some(PathBuf::from("context.json")));
+        assert_eq!(args.base_index_sha256, Some(hash.clone()));
+        assert!(parse(&["--base-index-context", "context.json"]).is_err());
+        assert!(parse(&["--base-index-sha256", &hash]).is_err());
+        assert!(
+            parse(&[
+                "--base-index-context",
+                "context.json",
+                "--base-index-sha256",
+                &hash,
+                "--base-source",
+                "main"
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn chart_series_names_parse_typed_values_default_and_refuse_unknown() {
