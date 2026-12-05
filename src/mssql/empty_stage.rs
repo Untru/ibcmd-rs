@@ -725,6 +725,7 @@ pub(crate) struct EmptyStage {
     /// Every file of the tree, as the stage walked it: what the guard compares
     /// with the export without walking the tree again.
     pub tree_files: Vec<PathBuf>,
+    pub projected_forms: crate::extension::inherited_form_body::ProjectedForms,
 }
 
 impl EmptyStage {
@@ -794,15 +795,16 @@ pub(super) fn prepare_empty_stage_with_resources(
     version: Option<&str>,
     resources: StageResources<'_>,
 ) -> Result<EmptyStage> {
-    prepare_empty_stage_inner(root, version, resources, None)
+    prepare_empty_stage_inner(root, version, resources, None, None)
 }
 
 pub(crate) fn prepare_empty_stage_with_base(
     root: &Path,
     version: Option<&str>,
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
 ) -> Result<EmptyStage> {
-    prepare_empty_stage_inner(root, version, StageResources::bounded(), base)
+    prepare_empty_stage_inner(root, version, StageResources::bounded(), base, overrides)
 }
 
 fn prepare_empty_stage_inner(
@@ -810,6 +812,7 @@ fn prepare_empty_stage_inner(
     version: Option<&str>,
     resources: StageResources<'_>,
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    overrides: Option<&crate::extension::adopted_type_witness::DescriptorOverrides>,
 ) -> Result<EmptyStage> {
     resources.check()?;
     stage_timing::reset_from_env();
@@ -818,15 +821,29 @@ fn prepare_empty_stage_inner(
     let paths = descriptor_xmls_of(root, &walked.files);
     stage_timing::record(setup, "setup: tree walk", "", "");
     let setup = stage_timing::start();
-    let files = read_descriptor_xmls_with_resources(&paths, resources)?;
+    let mut files = read_descriptor_xmls_with_resources(&paths, resources)?;
+    if let Some(overrides) = overrides {
+        for (path, bytes) in &mut files {
+            if let Some(completed) = overrides.get(path) {
+                *bytes = completed.clone();
+            }
+        }
+    }
     stage_timing::record(setup, "setup: descriptor reads", "", "");
     let setup = stage_timing::start();
     let mut context = EmptyStageContext::new(root, version, &files, walked.listing)?;
+    let mut projected_forms = crate::extension::inherited_form_body::ProjectedForms::new();
     if let Some(base) = base {
         if !context.extension {
             bail!("a main-configuration reference context is only for extensions");
         }
         crate::extension::base_context::install_descriptor(&mut context.descriptors, base)?;
+        projected_forms =
+            crate::extension::inherited_form_body::prepare(&files, base, &context.version)?;
+        context
+            .descriptors
+            .source
+            .add_preloaded_inputs(&projected_forms);
     }
     drop(files);
     stage_timing::record(setup, "setup: context", "", "");
@@ -870,6 +887,7 @@ fn prepare_empty_stage_inner(
         stubs,
         service,
         tree_files: walked.files,
+        projected_forms,
     })
 }
 

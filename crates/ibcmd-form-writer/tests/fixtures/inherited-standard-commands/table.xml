@@ -1,0 +1,21 @@
+<Table name="List" id="1">
+    <CommandSet><ExcludedCommand>DynamicListStandardSettings</ExcludedCommand></CommandSet>
+    <ContextMenu name="ListMenu" id="2"/>
+    <AutoCommandBar name="ListBar" id="3"/>
+    <ExtendedTooltip name="ListTip" id="4"/>
+    <SearchStringAddition name="ListSearchString" id="5">
+        <AdditionSource><Item>List</Item><Type>SearchStringRepresentation</Type></AdditionSource>
+        <ContextMenu name="ListSearchStringMenu" id="6"/>
+        <ExtendedTooltip name="ListSearchStringTip" id="7"/>
+    </SearchStringAddition>
+    <ViewStatusAddition name="ListStatus" id="8">
+        <AdditionSource><Item>List</Item><Type>ViewStatusRepresentation</Type></AdditionSource>
+        <ContextMenu name="ListStatusMenu" id="9"/>
+        <ExtendedTooltip name="ListStatusTip" id="10"/>
+    </ViewStatusAddition>
+    <SearchControlAddition name="ListSearch" id="11">
+        <AdditionSource><Item>List</Item><Type>SearchControl</Type></AdditionSource>
+        <ContextMenu name="ListSearchMenu" id="12"/>
+        <ExtendedTooltip name="ListSearchTip" id="13"/>
+    </SearchControlAddition>
+</Table>

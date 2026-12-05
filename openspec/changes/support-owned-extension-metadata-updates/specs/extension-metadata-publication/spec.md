@@ -31,6 +31,13 @@ The updater SHALL resolve a new adopted descriptor to the active main configurat
 - **THEN** the extension service identity map records the adopted and base identities in both directions
 - **AND** the publication leaves the schema, data, and DBNames allocations unchanged, including when the extension has no DBNames namespace
 
+#### Scenario: The identity map already contains metadata references
+
+- **GIVEN** a native identity map with its ordered, counted metadata reference list and empty later sections
+- **WHEN** the updater adds a childless catalogue or enumeration adoption
+- **THEN** it adds the new pair in both identity directions and preserves the existing type and metadata reference lists in their original order
+- **AND** duplicate identifiers, a conflicting new pair, or nonempty unmeasured sections cause a refusal before staging
+
 #### Scenario: A new field refers to a previously adopted catalogue or enumeration
 
 - **GIVEN** an adopted descriptor with inherited storage and a matching pair in the active extension identity map

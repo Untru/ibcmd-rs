@@ -101,8 +101,10 @@ pub(crate) use ibcmd_form_writer::{
 
 mod help_pages;
 
-pub(crate) use help_pages::html_page_storage_bytes_with_attachments;
 pub use help_pages::{HtmlPageOwner, html_page_storage_bytes};
+pub(crate) use help_pages::{
+    help_html_source_input_equal, html_page_storage_bytes_with_attachments,
+};
 
 // The base-free writers of the command-interface family are
 // `ibcmd-metadata-blob`'s; the tests that own their source trees through the
@@ -232,9 +234,7 @@ pub fn pack_role_rights_blob_base_free(
     xml: &[u8],
     source: &MetadataSourceContext,
 ) -> Result<PackedRawDeflatedBlob> {
-    use crate::compiler::bodies::role_rights_writer::{
-        native_readback_document, parse_rights_xml, write_role_rights,
-    };
+    use crate::compiler::bodies::role_rights_writer::{source_input_matches, write_role_rights};
 
     let written = write_role_rights(xml, source.role_rights_source())
         .map_err(|refusal| anyhow!("Role rights writer refused: {refusal}"))?;
@@ -245,18 +245,9 @@ pub fn pack_role_rights_blob_base_free(
         &written.field_refs,
     )
     .ok_or_else(|| anyhow!("Role rights writer: the written row does not read back"))?;
-    let mut original = native_readback_document(xml, source.role_rights_source())
-        .map_err(|refusal| anyhow!("Role rights writer refused: {refusal}"))?;
-    let mut reread = parse_rights_xml(exported.as_bytes()).map_err(|refusal| {
-        anyhow!("Role rights writer: the read-back XML is unreadable: {refusal}")
-    })?;
-    original
-        .objects
-        .sort_by(|left, right| left.name.cmp(&right.name));
-    reread
-        .objects
-        .sort_by(|left, right| left.name.cmp(&right.name));
-    if original != reread {
+    let matches = source_input_matches(xml, exported.as_bytes(), source.role_rights_source())
+        .map_err(|refusal| anyhow!("Role rights writer: cannot compare the readback: {refusal}"))?;
+    if !matches {
         return Err(anyhow!(
             "Role rights writer: the written row reads back into a different Rights.xml"
         ));

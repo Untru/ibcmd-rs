@@ -28,7 +28,7 @@ pub struct FormEventBinding {
     pub code: u8,
 }
 
-const CHANGE_AND_VALIDATE: u8 = 3;
+pub(super) const CHANGE_AND_VALIDATE: u8 = 3;
 pub const CALL_TYPES: [&str; 4] = ["Before", "After", "Override", "ChangeAndValidate"];
 
 /// A complete quoted handler token. Bytes after its closing quote are
@@ -171,8 +171,8 @@ pub fn form_event_call_types(text: &str) -> EventCallTypes {
 pub struct FormAdoption {
     /// The call type of every event handler of the form.
     pub call_types: EventCallTypes,
-    /// Default for command handlers on the adopted form. A primary action's
-    /// stored `ChangeAndValidate` binding takes precedence over `Before`.
+    /// Default for command handlers on the adopted form. A verified action's
+    /// stored call type takes precedence.
     pub command_call_type: Option<&'static str>,
     /// The base form the extension adopted, written.
     pub base_form: Option<FormBaseForm>,
@@ -199,13 +199,9 @@ impl FormAdoption {
         }
         self.mark_items(child_items);
         for command in commands {
-            command.call_type = self.command_call_type.map(|default| {
-                if command.primary_action_change_and_validate {
-                    CALL_TYPES[usize::from(CHANGE_AND_VALIDATE)]
-                } else {
-                    default
-                }
-            });
+            command.call_type = self
+                .command_call_type
+                .map(|default| command.stored_action_call_type.unwrap_or(default));
         }
     }
 

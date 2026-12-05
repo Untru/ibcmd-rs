@@ -15,9 +15,11 @@ pub mod adopted;
 pub use ibcmd_dump_readers::extension::{adoption, predefined};
 pub mod root;
 
+pub(crate) mod adopted_type_witness;
 pub(crate) mod base_context;
 pub(crate) mod build;
 pub mod creation;
+pub(crate) mod inherited_form_body;
 
 use std::path::Path;
 

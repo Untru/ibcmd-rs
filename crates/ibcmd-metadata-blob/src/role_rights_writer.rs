@@ -51,9 +51,9 @@ use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use quick_xml::Reader;
 use quick_xml::escape::resolve_xml_entity;
 use quick_xml::events::Event;
+use quick_xml::{NsReader, Reader, name::ResolveResult};
 
 use ibcmd_1c_vocab::{
     ROLE_RIGHTS_EXT_DIMENSION_FAMILY, ROLE_RIGHTS_EXT_DIMENSION_TYPE_FAMILY,
@@ -170,6 +170,152 @@ pub fn write_role_rights(
 ) -> Result<WrittenRoleRights, RoleRightsRefusal> {
     let document = parse_rights_xml(xml)?;
     write_role_rights_document(&document, source)
+}
+
+/// Compares an authored role to its native readback. A proved main
+/// configuration uses its measured default projection; adopted objects use
+/// reference marker 3, for which the renderer omits unconditioned false
+/// values. Neither projection changes the authored stored values.
+pub fn source_input_matches(
+    expected: &[u8],
+    actual: &[u8],
+    source: &dyn RoleRightsSource,
+) -> Result<bool, RoleRightsRefusal> {
+    if !source_envelope_supported(expected) || !source_envelope_supported(actual) {
+        return Err(RoleRightsRefusal::new(
+            "unsupported rights source envelope",
+            "roles namespace, attributes or document markup",
+        ));
+    }
+    let main = source.is_main_configuration();
+    let mut expected = if main {
+        native_readback_document(expected, source)?
+    } else {
+        parse_rights_xml(expected)?
+    };
+    let mut actual = parse_rights_xml(actual)?;
+    expected
+        .objects
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    actual
+        .objects
+        .sort_by(|left, right| left.name.cmp(&right.name));
+    if main {
+        return Ok(expected == actual);
+    }
+    if expected == actual {
+        return Ok(true);
+    }
+    let mut projected = Vec::with_capacity(expected.objects.len());
+    for mut object in std::mem::take(&mut expected.objects) {
+        if !object.rights.is_empty()
+            && source
+                .is_adopted_object(&object.name)
+                .map_err(|detail| RoleRightsRefusal::new("unresolved adoption", detail))?
+        {
+            object
+                .rights
+                .retain(|right| right.value || !right.restrictions.is_empty());
+            if object.rights.is_empty() {
+                continue;
+            }
+        }
+        projected.push(object);
+    }
+    expected.objects = projected;
+    Ok(expected == actual)
+}
+
+fn source_envelope_supported(xml: &[u8]) -> bool {
+    use ibcmd_schema::role_rights as schema;
+
+    let mut reader = NsReader::from_reader(xml);
+    let mut root_namespace = None;
+    let mut seen_declaration = false;
+    let mut depth = 0usize;
+    loop {
+        let Ok(event) = reader.read_event() else {
+            return false;
+        };
+        let empty = matches!(&event, Event::Empty(_));
+        match event {
+            Event::Start(node) | Event::Empty(node) => {
+                let (namespace, name) = reader.resolve_element(node.name());
+                let in_roles_namespace = match namespace {
+                    ResolveResult::Bound(uri) if uri.as_ref() == schema::SOURCE_NAMESPACE => true,
+                    ResolveResult::Unbound => false,
+                    _ => return false,
+                };
+                if depth == 0 {
+                    if root_namespace.is_some() || name.as_ref() != schema::SOURCE_ROOT {
+                        return false;
+                    }
+                    root_namespace = Some(in_roles_namespace);
+                    for attribute in node.attributes() {
+                        let Ok(attribute) = attribute else {
+                            return false;
+                        };
+                        if attribute.key.as_namespace_binding().is_some() {
+                            continue;
+                        }
+                        let (namespace, name) = reader.resolve_attribute(attribute.key);
+                        let Ok(value) = attribute.decode_and_unescape_value(reader.decoder())
+                        else {
+                            return false;
+                        };
+                        let supported = match namespace {
+                            ResolveResult::Unbound => {
+                                name.as_ref() == schema::SOURCE_VERSION_ATTRIBUTE
+                                    && schema::source_version_supported(&value)
+                            }
+                            ResolveResult::Bound(uri) => {
+                                uri.as_ref() == schema::SOURCE_SCHEMA_INSTANCE_NAMESPACE
+                                    && name.as_ref() == schema::SOURCE_TYPE_ATTRIBUTE
+                                    && value.as_bytes() == schema::SOURCE_ROOT
+                            }
+                            _ => false,
+                        };
+                        if !supported {
+                            return false;
+                        }
+                    }
+                } else if root_namespace != Some(in_roles_namespace)
+                    || node.attributes().next().is_some()
+                {
+                    return false;
+                }
+                if !empty {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+            }
+            Event::Decl(_) => {
+                if seen_declaration || root_namespace.is_some() {
+                    return false;
+                }
+                seen_declaration = true;
+            }
+            Event::Text(text) if depth == 0 => {
+                if !text
+                    .as_ref()
+                    .iter()
+                    .copied()
+                    .all(schema::is_source_whitespace)
+                {
+                    return false;
+                }
+            }
+            Event::CData(_) | Event::GeneralRef(_) if depth == 0 => return false,
+            Event::PI(_) | Event::DocType(_) => return false,
+            Event::Eof => return depth == 0 && root_namespace.is_some(),
+            _ => {}
+        }
+    }
 }
 
 /// Compiles an already parsed `Rights.xml`.
@@ -1828,6 +1974,11 @@ mod tests {
         let explicit = "<object><name>Catalog.A</name><right><name>Read</name><value>true</value></right></object>";
         let source = body(explicit);
         let canonical = body("");
+        assert!(source_input_matches(source.as_bytes(), canonical.as_bytes(), &Fixed).unwrap());
+        assert!(
+            !source_input_matches(source.as_bytes(), source.as_bytes(), &Fixed).unwrap(),
+            "a main-configuration readback must honor the measured native projection"
+        );
         assert!(role_source_matches_export(
             source.as_bytes(),
             canonical.as_bytes(),

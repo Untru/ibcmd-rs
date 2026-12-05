@@ -4718,7 +4718,7 @@ fn dump_table_rows_with_options_mode(
         &object_refs,
     ));
     if let Some(extension) = extension::active() {
-        extension.inherit_form_catalog_children(&mut form_object_refs)?;
+        extension.inherit_form_metadata_children(&mut form_object_refs)?;
     }
     let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs);
     let mut metadata_object_refs = object_refs.clone();
@@ -6480,7 +6480,7 @@ fn dump_table_rows_streamed(
         &object_refs,
     ));
     if let Some(extension) = extension::active() {
-        extension.inherit_form_catalog_children(&mut form_object_refs)?;
+        extension.inherit_form_metadata_children(&mut form_object_refs)?;
     }
     let form_object_ref_index = FormObjectRefIndex::new(&form_object_refs);
     let mut metadata_object_refs = object_refs.clone();

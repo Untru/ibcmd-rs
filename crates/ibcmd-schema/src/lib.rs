@@ -4778,6 +4778,23 @@ impl<'a> MetadataDataPath<'a> {
     }
 }
 
+/// The adopted owner families whose children may supply a form binding.
+pub fn form_metadata_owner_family(value: &str) -> Option<GeneratedMetadataOwnerFamily> {
+    let (family, name) = value.split_once('.')?;
+    if name.is_empty() || name.contains('.') {
+        return None;
+    }
+    let family = GeneratedMetadataOwnerFamily::parse(family)?;
+    matches!(
+        family,
+        GeneratedMetadataOwnerFamily::Catalog
+            | GeneratedMetadataOwnerFamily::Document
+            | GeneratedMetadataOwnerFamily::DataProcessor
+            | GeneratedMetadataOwnerFamily::InformationRegister
+    )
+    .then_some(family)
+}
+
 /// Parse one exact metadata data path used by form bindings.
 pub fn parse_metadata_data_path(value: &str) -> Option<MetadataDataPath<'_>> {
     let parts = value.split('.').collect::<Vec<_>>();

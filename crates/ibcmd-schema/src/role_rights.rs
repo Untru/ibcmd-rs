@@ -69,6 +69,20 @@ impl RoleRightsLayout {
     }
 }
 
+pub const SOURCE_NAMESPACE: &[u8] = b"http://v8.1c.ru/8.2/roles";
+pub const SOURCE_SCHEMA_INSTANCE_NAMESPACE: &[u8] = b"http://www.w3.org/2001/XMLSchema-instance";
+pub const SOURCE_ROOT: &[u8] = b"Rights";
+pub const SOURCE_TYPE_ATTRIBUTE: &[u8] = b"type";
+pub const SOURCE_VERSION_ATTRIBUTE: &[u8] = b"version";
+
+pub fn source_version_supported(version: &str) -> bool {
+    matches!(version, "2.20" | "2.21")
+}
+
+pub fn is_source_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n')
+}
+
 const CATALOG: &[&str] = &[
     "Read",
     "View",

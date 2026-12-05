@@ -43,6 +43,23 @@ pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 /// *malformed*.
 pub const FORM_ABSENT_MEMBER: &str = "\u{1}absent";
 
+/// Managed-form XML event element and its extension interceptor attribute.
+pub const FORM_EVENT_ELEMENT: &str = "Event";
+pub const FORM_EVENT_CALL_TYPE_ATTRIBUTE: &str = "callType";
+
+/// The managed-form attribute type that gives a table dynamic-list commands.
+pub const DYNAMIC_LIST_FORM_ATTRIBUTE_TYPE: &str = "cfg:DynamicList";
+
+/// Whether the authored type declares its own form columns.
+pub fn is_declared_form_column_collection_type(name: &str) -> bool {
+    matches!(name, "v8:ValueTable" | "v8:ValueTree")
+}
+
+/// A physically unbound control stores exactly an empty path.
+pub fn is_empty_form_data_path(path: &str) -> bool {
+    path.trim() == "{0}"
+}
+
 mod root_v85_trailer;
 pub use root_v85_trailer::{
     FormRootV85AppendedRole, FormRootV85TrailerMember, FormRootV85TrailerSchema,
@@ -9148,8 +9165,17 @@ impl FormTableSchema {
         }
     }
 
+    pub const XML_TAG: &str = "Table";
+
     pub const fn data_path_slot(self) -> usize {
         Self::DATA_PATH_SLOT
+    }
+
+    /// An adopted table can inherit the binding while its own slot is empty.
+    pub fn has_empty_data_path(self, fields: &[&str]) -> bool {
+        fields
+            .get(self.data_path_slot())
+            .is_some_and(|field| field.trim() == "{0}")
     }
 
     /// A two-member metadata path ends in the tabular-section reference.

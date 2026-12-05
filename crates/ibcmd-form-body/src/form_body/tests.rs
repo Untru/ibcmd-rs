@@ -64,7 +64,13 @@ fn review_profile_omission_preserves_table_command_ownership() {
         item.child_items.clear();
         item.command_set_excluded_commands = vec![command];
         let mut items = vec![item];
-        retain_form_table_list_owned_commands(&mut items, &[], &bindings, None);
+        retain_form_table_list_owned_commands(
+            &mut items,
+            &[],
+            &bindings,
+            None,
+            &FormOwnerScopedBindingIndexes::default(),
+        );
         let mut ownership = BTreeMap::new();
         collect_form_table_command_ownership(&items, &[], &bindings, &mut ownership);
         assert!(!form_table_owns_button_standard_command(
@@ -94,17 +100,112 @@ fn review_profile_omission_preserves_table_command_ownership() {
 #[test]
 fn implicit_table_row_filter_respects_present_values_and_bag_bounds() {
     let mut fields = vec!["0"; 55];
-    let filter = |fields: &[&str], implicit| {
-        form_table_counted_bag_undefined(fields, TableBagKey::RowFilter, implicit)
+    let ordinary = FormOwnerScopedBindingIndexes::default();
+    let adopted = FormOwnerScopedBindingIndexes {
+        live_adopted_snapshot: true,
+        ..Default::default()
     };
+    let filter = |fields: &[&str], bound| ordinary.table_row_filter(fields, bound, false);
     assert_eq!(filter(&fields, true), Some(true));
     assert_eq!(filter(&fields, false), None);
+    assert_eq!(adopted.table_row_filter(&fields, true, true), None);
+    assert_eq!(adopted.table_row_filter(&fields, true, false), Some(true));
     fields[54] = "1";
     assert_eq!(filter(&fields, true), None);
     fields.extend(["13", r#"{"B",0}"#]);
     assert_eq!(filter(&fields, true), None);
     fields[56] = r#"{"U"}"#;
     assert_eq!(filter(&fields, false), Some(true));
+    assert_eq!(adopted.table_row_filter(&fields, true, true), Some(true));
+}
+
+#[test]
+fn a_rebound_adopted_table_keeps_its_own_default_row_filter() {
+    let fields = vec!["0"; 55];
+    let adopted = FormOwnerScopedBindingIndexes {
+        live_adopted_snapshot: true,
+        ..Default::default()
+    };
+    let inherited = InheritedFormTable {
+        name: "Rows".into(),
+        data_path: Some("Object.Goods".into()),
+        dynamic_list: false,
+        excluded_commands: BTreeSet::new(),
+    };
+    let row_filter = |own_path, own_slot_empty| {
+        adopted.table_row_filter(
+            &fields,
+            true,
+            inherited.matches_binding(own_path, own_slot_empty),
+        )
+    };
+    assert_eq!(row_filter(Some("Object.Goods"), false), None);
+    assert_eq!(row_filter(None, true), None);
+    assert_eq!(row_filter(Some("Object.Services"), false), Some(true));
+    assert_eq!(row_filter(None, false), Some(true));
+}
+
+#[test]
+fn inherited_dynamic_list_scope_requires_the_exact_table_and_an_empty_own_path() {
+    let table = FormTableSchema;
+    let slot = table.data_path_slot();
+    let mut fields = vec!["0"; slot + 1];
+    fields[slot] = "{0}";
+    let bindings = FormOwnerScopedBindingIndexes {
+        inherited_tables: BTreeMap::from([(
+            "5".into(),
+            InheritedFormTable {
+                name: "Rows".into(),
+                data_path: Some("List".into()),
+                dynamic_list: true,
+                excluded_commands: BTreeSet::new(),
+            },
+        )]),
+        ..Default::default()
+    };
+    let is_inherited_list = |fields: &[&str], id, name| {
+        table.has_empty_data_path(fields)
+            && bindings
+                .inherited_table(id, name)
+                .is_some_and(|table| table.dynamic_list)
+    };
+    assert!(is_inherited_list(&fields, "5", "Rows"));
+    assert!(!is_inherited_list(&fields, "6", "Rows"));
+    assert!(!is_inherited_list(&fields, "5", "Other"));
+    fields[slot] = "{1,{8}}";
+    assert!(!is_inherited_list(&fields, "5", "Rows"));
+}
+
+#[test]
+fn preserves_only_stored_exclusions_witnessed_by_the_matched_table() {
+    let mut item = opaque_radio_for_settings_test();
+    item.tag = "Table";
+    item.id = "5".into();
+    item.name = "Rows".into();
+    item.data_path = None;
+    item.table_selection_mode = Some("SingleRow");
+    item.command_set_excluded_commands = vec!["SelectAll", "ShowMultipleSelection"];
+    let bindings = FormOwnerScopedBindingIndexes {
+        inherited_tables: BTreeMap::from([(
+            "5".into(),
+            InheritedFormTable {
+                name: "Rows".into(),
+                data_path: Some("List".into()),
+                dynamic_list: true,
+                excluded_commands: ["SelectAll".into(), "Copy".into()].into(),
+            },
+        )]),
+        ..Default::default()
+    };
+    let mut renamed = item.clone();
+    renamed.name = "Other".into();
+    let mut rebound = item.clone();
+    rebound.data_path = Some("OtherList".into());
+    let mut items = [item, renamed, rebound];
+    retain_form_table_list_owned_commands(&mut items, &[], &BTreeMap::new(), None, &bindings);
+    assert_eq!(items[0].command_set_excluded_commands, ["SelectAll"]);
+    assert!(items[1].command_set_excluded_commands.is_empty());
+    assert!(items[2].command_set_excluded_commands.is_empty());
 }
 
 trait MetadataFieldDeclarationIndexTestExt {
@@ -4560,7 +4661,7 @@ fn formatter_spells_the_call_type_the_model_carries() {
         shortcut: None,
         action: "КомандаВыполнить".to_string(),
         extra_actions: Vec::new(),
-        primary_action_change_and_validate: false,
+        stored_action_call_type: None,
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,
@@ -4639,7 +4740,7 @@ fn formatter_emits_form_command_children_in_native_order() {
         shortcut: None,
         action: "ЗаписатьИЗакрытьВыполнить".to_string(),
         extra_actions: Vec::new(),
-        primary_action_change_and_validate: false,
+        stored_action_call_type: None,
         representation: Some("TextPicture"),
         functional_options: vec!["FunctionalOption.ИспользоватьФункцию".to_string()],
         modifies_saved_data: Some(true),
@@ -8129,6 +8230,7 @@ fn indexes_direct_table_columns_from_their_structural_table_parent() {
         &indexes.type_link_data_path_by_table_column,
         &indexes.data_path_by_binding_key,
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(links.len(), 1);
@@ -9493,6 +9595,43 @@ fn promotes_the_first_later_action_and_keeps_the_remaining_bindings() {
 }
 
 #[test]
+fn adopted_command_actions_restore_after_and_override_from_native_bindings() {
+    // The native CancelAcceptance and ImportFromExternalFile action tuples
+    // from localization-mr1482.cfe (BER710, 8.3.27).
+    let adoption = crate::form_extension::FormAdoption {
+        call_types: Default::default(),
+        command_call_type: Some("Before"),
+        base_form: None,
+    };
+    let records = [
+        (
+            r#"{9,{1000001,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"CancelAcceptance",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"",3,0,0,{0,0},1,0,2,0,"tmrlCancelAcceptanceAfter",1,0,2}"#,
+            "tmrlCancelAcceptanceAfter",
+            "After",
+        ),
+        (
+            r#"{9,{1000001,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"ImportFromExternalFile",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"afImportFromExternalFile",3,0,0,{0,0},1,0,1,2,0,2}"#,
+            "afImportFromExternalFile",
+            "Override",
+        ),
+    ];
+    for (record, handler, expected) in records {
+        let command = parse_form_command(record, &BTreeMap::new()).unwrap();
+        assert_eq!(command.action, handler);
+        assert!(command.extra_actions.is_empty());
+        assert_eq!(command.call_type, None);
+        let mut commands = [command];
+        adoption.mark(&mut [], None, &mut [], &mut commands);
+        assert_eq!(commands[0].call_type, Some(expected));
+
+        let template_record = record.replacen("{9,", "{11,", 1);
+        let mut template = [parse_form_command(&template_record, &BTreeMap::new()).unwrap()];
+        adoption.mark(&mut [], None, &mut [], &mut template);
+        assert_eq!(template[0].call_type, Some("Before"));
+    }
+}
+
+#[test]
 fn extracts_deselect_all_from_a_native_table_exclusion() {
     let fields = ["{2,03022d03-1986-4dc4-93c2-03d995332357,51c99108-107c-43e1-8918-e48835bf2495}"];
     assert_eq!(
@@ -9541,6 +9680,33 @@ fn extracts_every_binding_of_a_repeatedly_bound_form_item_event() {
                 "Расш1_КомпоновщикБазыРаспределенияНастройкиОтборПриИзмененииПосле"
             ),
         ]
+    );
+}
+
+#[test]
+fn extracts_the_after_handler_behind_a_child_items_change_and_validate() {
+    let event = "fe115cc8-9e33-4684-a166-bd5136fe7a9f";
+    let record = format!("{{1,{event},\"ChangeValues\",1,0,{event},3,2,\"RefreshDisplay\",1}}");
+    let events = parse_form_child_item_event_fields(&[&record], true);
+    let modes = crate::form_event_call_types(&record);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| (
+                event.name.as_str(),
+                event.handler.as_str(),
+                modes.get(&event.name, &event.handler),
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("OnChange", "ChangeValues", Some("ChangeAndValidate")),
+            ("OnChange", "RefreshDisplay", Some("After")),
+        ]
+    );
+    let wrong_mode = record.replace("\"RefreshDisplay\",1", "\"RefreshDisplay\",2");
+    assert_eq!(
+        parse_form_child_item_event_fields(&[&wrong_mode], true).len(),
+        1
     );
 }
 
@@ -12537,7 +12703,7 @@ fn extracts_table_service_child_items_from_layout_fields() {
         shortcut: None,
         action: String::new(),
         extra_actions: Vec::new(),
-        primary_action_change_and_validate: false,
+        stored_action_call_type: None,
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,
@@ -16050,6 +16216,7 @@ fn input_field_choice_parameter_links_resolve_owner_scoped_metadata_uuid_termina
         &BTreeMap::new(),
         &BTreeMap::new(),
         &object_refs,
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(links.len(), 2);
@@ -16080,6 +16247,7 @@ fn input_field_choice_parameter_links_resolve_owner_scoped_metadata_uuid_termina
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(
@@ -16112,6 +16280,7 @@ fn input_field_choice_parameter_links_resolve_owner_scoped_metadata_uuid_termina
                 "Document.Other.TabularSection.Lines".to_string(),
             ),
         ]),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(
@@ -16156,6 +16325,7 @@ fn input_field_choice_parameter_links_resolve_owner_scoped_metadata_uuid_termina
             &BTreeMap::new(),
             &BTreeMap::new(),
             &object_refs,
+            &InheritedChoiceParameterPaths::default(),
         ),
         CanonicalFormChoiceParameterLinks::Typed(links) if links.len() == 2
     ));
@@ -16172,6 +16342,7 @@ fn input_field_choice_parameter_links_resolve_owner_scoped_metadata_uuid_termina
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     );
     assert!(matches!(
         unnamed,
@@ -16207,6 +16378,7 @@ fn input_field_choice_parameter_links_spell_an_unnamed_owner_physically() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(links.len(), 1);
@@ -16224,6 +16396,7 @@ fn input_field_choice_parameter_links_spell_an_unnamed_owner_physically() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(named[0].data_path(), "Объект");
@@ -16271,6 +16444,7 @@ fn input_field_choice_parameter_links_resolve_table_current_data_from_form_index
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &InheritedChoiceParameterPaths::default(),
         )
         .unwrap();
         assert_eq!(links.len(), 1);
@@ -16299,6 +16473,7 @@ fn input_field_choice_parameter_links_resolve_table_current_data_from_form_index
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(
@@ -16337,6 +16512,7 @@ fn input_field_choice_parameter_links_resolve_table_current_data_from_form_index
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &InheritedChoiceParameterPaths::default(),
         ),
         CanonicalFormChoiceParameterLinks::Typed(links) if links.len() == 1
     ));
@@ -16354,6 +16530,7 @@ fn input_field_choice_parameter_links_resolve_table_current_data_from_form_index
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &InheritedChoiceParameterPaths::default(),
         ),
         CanonicalFormChoiceParameterLinks::Typed(links)
             if links.len() == 1
@@ -16387,6 +16564,7 @@ fn input_field_choice_parameter_links_resolve_table_metadata_uuid_from_authorita
         &table_routes,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(links.len(), 2);
@@ -16414,6 +16592,7 @@ fn input_field_choice_parameter_links_resolve_table_metadata_uuid_from_authorita
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(
@@ -16452,6 +16631,7 @@ fn input_field_choice_parameter_links_resolve_table_metadata_uuid_from_authorita
             &table_routes,
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &InheritedChoiceParameterPaths::default(),
         ),
         CanonicalFormChoiceParameterLinks::Typed(links) if links.len() == 2
     ));
@@ -16498,6 +16678,7 @@ fn input_field_choice_parameter_links_prefer_the_layout_binding_route() {
         &disagreeing_routes,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(links.len(), 1);
@@ -16521,6 +16702,7 @@ fn input_field_choice_parameter_links_prefer_the_layout_binding_route() {
         &supplemental_only,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(links[0].data_path(), layout);
@@ -16538,6 +16720,7 @@ fn input_field_choice_parameter_links_prefer_the_layout_binding_route() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(
@@ -16574,6 +16757,7 @@ fn input_field_choice_parameter_links_read_agreeing_binding_uuid_routes() {
         &agreeing_routes,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(links.len(), 1);
@@ -16630,6 +16814,7 @@ fn input_field_choice_parameter_links_resolve_live_hybrid_table_routes_and_date(
         &type_routes,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(links.len(), 5);
@@ -21273,6 +21458,7 @@ fn choice_parameter_link_standard_terminals_follow_the_attribute_family() {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &BTreeMap::new(),
+            &InheritedChoiceParameterPaths::default(),
         )
         .unwrap();
         assert_eq!(links.len(), 1);
@@ -23492,6 +23678,7 @@ fn choice_parameter_link_terminals_admit_any_marker_the_family_table_names() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &object_refs,
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(
@@ -23523,6 +23710,7 @@ fn choice_parameter_link_terminals_admit_any_marker_the_family_table_names() {
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &InheritedChoiceParameterPaths::default(),
     )
     .unwrap();
     assert_eq!(unnamed_marker.len(), 1);
@@ -23545,6 +23733,7 @@ fn choice_parameter_link_terminals_admit_any_marker_the_family_table_names() {
                 &BTreeMap::new(),
                 &BTreeMap::new(),
                 &BTreeMap::new(),
+                &InheritedChoiceParameterPaths::default(),
             )
             .is_err(),
             "{marker}"
@@ -27240,4 +27429,204 @@ fn catalog_data_paths_keep_unresolved_twins_and_translate_object_attributes() {
     assert_eq!(items[1].data_path.as_deref(), Some("Объект.Description"));
     translate_form_standard_attribute_data_paths(&mut items, pairs, true);
     assert_eq!(items[0].data_path.as_deref(), Some("Список.Code"));
+}
+
+#[test]
+fn adopted_choice_links_resolve_exact_table_columns_before_layout_aliases() {
+    let table = |name: &str, data_path: &str| InheritedFormTable {
+        name: name.to_owned(),
+        data_path: Some(data_path.to_owned()),
+        dynamic_list: false,
+        excluded_commands: Default::default(),
+    };
+    let bindings = InheritedFormBindingRecords {
+        attributes: String::new(),
+        commands: Vec::new(),
+        excluded_commands: Default::default(),
+        tables: [
+            ("25".to_owned(), table("ARAPDetails", "Object.ARAPDetails")),
+            ("38".to_owned(), table("PriceTree", "PriceTree")),
+        ]
+        .into(),
+        choice_parameter_bindings: [
+            (
+                "25".to_owned(),
+                InheritedFormChoiceParameterBindings {
+                    attribute_id: "1".to_owned(),
+                    attribute_name: "Object".to_owned(),
+                    declared_columns: Default::default(),
+                    additional_columns: [("91".to_owned(), "VATTaxation".to_owned())].into(),
+                },
+            ),
+            (
+                "38".to_owned(),
+                InheritedFormChoiceParameterBindings {
+                    attribute_id: "12".to_owned(),
+                    attribute_name: "PriceTree".to_owned(),
+                    declared_columns: [("1".to_owned(), "Products".to_owned())].into(),
+                    additional_columns: Default::default(),
+                },
+            ),
+        ]
+        .into(),
+    };
+    let mut indexes = FormChildItemIndexes {
+        table_name_by_id: [
+            ("25".to_owned(), "ARAPDetails".to_owned()),
+            ("38".to_owned(), "PriceTree".to_owned()),
+        ]
+        .into(),
+        table_binding_by_id: [
+            ("25".to_owned(), "{0}".to_owned()),
+            ("38".to_owned(), "{0}".to_owned()),
+        ]
+        .into(),
+        type_link_data_path_by_table_column: [(
+            ("25".to_owned(), "91".to_owned()),
+            "Items.ARAPDetails.CurrentData.ExpenseItem".to_owned(),
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let read = |indexes: &FormChildItemIndexes| {
+        parse_form_input_field_choice_parameter_links_with_metadata(
+            r#"{5006,2,"VATTaxation",2,{25,02023637-7868-4a5f-8576-835a76e0c9ba},{91,5bdad865-f2c5-434b-8041-ba4aad3b6687},0,"Products",2,{38,02023637-7868-4a5f-8576-835a76e0c9ba},{1},1}"#,
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &indexes.table_name_by_id,
+            &indexes.table_column_names_by_id,
+            &indexes.type_link_data_path_by_table_column,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &indexes.owner_scoped_bindings.inherited_choice_parameter_paths,
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        read(&indexes)[0].data_path(),
+        "Items.ARAPDetails.CurrentData.ExpenseItem"
+    );
+    inherit_choice_parameter_current_data_paths(
+        &mut indexes,
+        &bindings,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    let links = read(&indexes);
+    assert_eq!(
+        links[0].data_path(),
+        "Items.ARAPDetails.CurrentData.VATTaxation"
+    );
+    assert_eq!(links[1].data_path(), "Items.PriceTree.CurrentData.Products");
+
+    indexes
+        .owner_scoped_bindings
+        .inherited_choice_parameter_paths = Default::default();
+    indexes
+        .table_name_by_id
+        .insert("25".to_owned(), "Other".to_owned());
+    indexes
+        .table_binding_by_id
+        .insert("38".to_owned(), "{1,{1}}".to_owned());
+    inherit_choice_parameter_current_data_paths(
+        &mut indexes,
+        &bindings,
+        &[],
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    let paths = &indexes
+        .owner_scoped_bindings
+        .inherited_choice_parameter_paths;
+    assert!(paths.additional.is_empty());
+    assert!(paths.declared.is_empty());
+}
+
+#[test]
+fn live_choice_links_require_the_exact_inherited_metadata_table_binding() {
+    let table_id = "25".to_owned();
+    let table_name = "ARAPDetails".to_owned();
+    let inherited = InheritedFormBindingRecords {
+        attributes: String::new(),
+        commands: Vec::new(),
+        excluded_commands: Default::default(),
+        tables: [(
+            table_id.clone(),
+            InheritedFormTable {
+                name: table_name.clone(),
+                data_path: Some("Object.ARAPDetails".to_owned()),
+                dynamic_list: false,
+                excluded_commands: Default::default(),
+            },
+        )]
+        .into(),
+        choice_parameter_bindings: [(
+            table_id.clone(),
+            InheritedFormChoiceParameterBindings {
+                attribute_id: "1".to_owned(),
+                attribute_name: "Object".to_owned(),
+                declared_columns: Default::default(),
+                additional_columns: [("91".to_owned(), "VATTaxation".to_owned())].into(),
+            },
+        )]
+        .into(),
+    };
+    let object_type = "cfg:DocumentObject.BankAccountIssue".to_owned();
+    let owner = FormAttributeMetadataOwner {
+        name: "Object".to_owned(),
+        type_references: vec![object_type.clone()],
+        exact_single_type_reference: Some(object_type),
+        has_dynamic_list_settings: false,
+        main_table: None,
+        manual_query: false,
+        additional_columns: Vec::new(),
+    };
+    let attribute_owners = [("1".to_owned(), owner.clone()), ("2".to_owned(), owner)].into();
+    let details = "ab2b4e73-8dc2-4506-995b-60a7baebb5de";
+    let instructions = "6dd8951f-bb5d-4428-bd80-0263c871fae5";
+    let refs = [
+        (
+            details.to_owned(),
+            "Document.BankAccountIssue.TabularSection.ARAPDetails".to_owned(),
+        ),
+        (
+            instructions.to_owned(),
+            "Document.BankAccountIssue.TabularSection.InstructionsForBank".to_owned(),
+        ),
+    ]
+    .into();
+    for (raw_path, inherited_path) in [
+        (format!("{{2,{{1}},{{0,{details}}}}}"), true),
+        (format!("{{2,{{1}},{{0,{instructions}}}}}"), false),
+        (
+            "{2,{1},{0,10000000-0000-4000-8000-000000000001}}".to_owned(),
+            false,
+        ),
+        (
+            format!("{{3,{{1}},{{0,{instructions}}},{{0,{details}}}}}"),
+            false,
+        ),
+        (format!("{{2,{{1}},{{1,{details}}}}}"), false),
+        (format!("{{2,{{2}},{{0,{details}}}}}"), false),
+    ] {
+        let mut indexes = FormChildItemIndexes {
+            table_name_by_id: [(table_id.clone(), table_name.clone())].into(),
+            table_binding_by_id: [(table_id.clone(), raw_path.clone())].into(),
+            ..Default::default()
+        };
+        inherit_choice_parameter_current_data_paths(
+            &mut indexes,
+            &inherited,
+            &[],
+            &attribute_owners,
+            &refs,
+        );
+        let paths = &indexes
+            .owner_scoped_bindings
+            .inherited_choice_parameter_paths;
+        assert_eq!(!paths.additional.is_empty(), inherited_path, "{raw_path}");
+    }
 }

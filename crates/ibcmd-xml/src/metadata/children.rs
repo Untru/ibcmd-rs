@@ -88,6 +88,35 @@ pub fn append_owned_template_elements(
     Ok(())
 }
 
+/// Orders generated Configuration roster entries as native XML does. Keeps
+/// authored order within a kind and the original whitespace between entries.
+pub fn order_configuration_children(collection: &crate::XmlElement) -> Option<crate::XmlElement> {
+    use crate::XmlNode;
+    let mut elements = Vec::new();
+    for node in collection.children() {
+        match node {
+            XmlNode::Element(child) => {
+                let (rank, _) =
+                    ibcmd_schema::configuration_root::child_xml_kind(child.name().raw())?;
+                elements.push((rank, node.clone()));
+            }
+            XmlNode::Text(text) if text.value().trim().is_empty() => (),
+            _ => return None,
+        }
+    }
+    elements.sort_by_key(|(rank, _)| *rank);
+    let mut ordered = elements.into_iter().map(|(_, node)| node);
+    let nodes = collection
+        .children()
+        .iter()
+        .map(|node| match node {
+            XmlNode::Element(_) => ordered.next().expect("one sorted node per element"),
+            _ => node.clone(),
+        })
+        .collect();
+    Some(collection.with_children(nodes))
+}
+
 fn escape_element_text(value: &str) -> String {
     let value = value.replace("\r\n", "\n");
     let mut output = String::with_capacity(value.len());

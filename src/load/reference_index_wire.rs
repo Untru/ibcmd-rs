@@ -108,6 +108,10 @@ fn canonical_pattern(pattern: &Brace) -> Result<String> {
 
 /// Deterministic parent-side immutable projection and exact wire SHA-256.
 pub(crate) fn encode(indexes: &ResolvedIndexes) -> Result<(Vec<u8>, String)> {
+    ensure!(
+        indexes.form_sources.is_empty() && indexes.main_source_root.is_none(),
+        "reference-index context must be lookup-only, not a filesystem source context"
+    );
     let wire = Wire {
         version: VERSION,
         type_index: pairs(&indexes.type_index, |value| Ok(value.clone()))?,
@@ -163,6 +167,7 @@ fn decode(bytes: &[u8], expected_sha256: &str) -> Result<ResolvedIndexes> {
             Ok(parsed)
         })?,
         compatibility_mode: wire.compatibility_mode,
+        ..ResolvedIndexes::default()
     };
     // This also rejects a missing optional field, alternate spelling/order,
     // trailing whitespace or a representation lost by a manual field codec.
@@ -313,7 +318,20 @@ mod tests {
                 ]),
             )]),
             compatibility_mode: Some("Version8_3_27".into()),
+            ..ResolvedIndexes::default()
         }
+    }
+
+    #[test]
+    fn rejects_filesystem_context_instead_of_silently_discarding_it() {
+        let mut indexes = fixture();
+        indexes.main_source_root = Some(PathBuf::from("main-source"));
+        assert!(encode(&indexes).is_err());
+        indexes.main_source_root = None;
+        indexes
+            .form_sources
+            .insert("form-id".into(), PathBuf::from("Form.xml"));
+        assert!(encode(&indexes).is_err());
     }
 
     #[test]
