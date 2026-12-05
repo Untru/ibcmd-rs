@@ -91,8 +91,14 @@ fn apply_source_change_inner(
     let total_started = Instant::now();
     // Declared policy first: an unsupported build must not reach rac, sqlcmd or
     // the source tree.
+    let exact_configuration_module_online = args.extension.is_none()
+        && normalize_relative_path(&args.source_path)
+            .is_ok_and(|selected| is_exact_configuration_module_online(args, &selected));
     if args.extension.is_some() {
         args.platform_profile.require_extension_write_supported()?;
+    } else if exact_configuration_module_online {
+        args.platform_profile
+            .require_online_configuration_module_source_supported()?;
     } else {
         args.platform_profile.require_main_write_supported()?;
     }
@@ -146,13 +152,17 @@ fn apply_source_change_inner(
         };
     let profile_verification = if let Some(session) = managed.as_deref_mut() {
         session.verify_target_profile(args.platform_profile, verification_options)?
+    } else if exact_configuration_module_online {
+        crate::mssql_platform_profile::verify_mssql_native_profile_for_configuration_module_source(
+            args.platform_profile,
+            verification_options,
+        )?
     } else {
         crate::mssql_platform_profile::verify_mssql_native_profile(
             args.platform_profile,
             verification_options,
         )?
     };
-
     let source_root = fs::canonicalize(&args.source_root)
         .with_context(|| format!("failed to canonicalize {}", args.source_root.display()))?;
     if !source_root.is_dir() {
@@ -566,6 +576,7 @@ fn apply_source_change_inner(
                 profile,
                 managed.as_deref_mut(),
                 original,
+                exact_configuration_module_online,
             )
         } else if let Some(session) = managed.as_deref_mut() {
             crate::mssql::activate_staged_main_managed_verified(activation_args, profile, session)
@@ -849,6 +860,13 @@ pub(crate) fn require_supported_main_source_cohort(
 ) -> Result<()> {
     let selected = normalize_relative_path(&args.source_path)?;
     require_supported_main_source_path(&selected, args.platform_profile)
+}
+
+fn is_exact_configuration_module_online(args: &MssqlApplySourceChangeArgs, selected: &str) -> bool {
+    args.mode == MssqlMainActivationModeArg::Online
+        && args.platform_profile
+            == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342
+        && crate::mssql_source_change::is_measured_configuration_module_source(selected)
 }
 
 fn require_supported_main_source_path(
@@ -1887,6 +1905,48 @@ mod tests {
                     "{error:#}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn configuration_module_source_admission_does_not_enable_general_2342_writes() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        for (mode, path, exact) in [
+            ("online", "Ext/ManagedApplicationModule.bsl", true),
+            ("online", "Ext/ExternalConnectionModule.bsl", true),
+            ("online", "Ext/SessionModule.bsl", false),
+            ("online", "CommonModules/Example/Ext/Module.bsl", false),
+            ("live", "Ext/ManagedApplicationModule.bsl", false),
+            ("worker", "Ext/ManagedApplicationModule.bsl", false),
+            ("exclusive", "Ext/ManagedApplicationModule.bsl", false),
+        ] {
+            let cli = Cli::try_parse_from([
+                "ibcmd-rs",
+                "mssql-apply-source-change",
+                "--platform-profile=platform-8.3.27.2342",
+                "--database=transport-control",
+                "--source-root=unavailable-source-root",
+                "--sqlcmd=unavailable-sqlcmd.exe",
+                "--rac=unavailable-rac.exe",
+                "--mode",
+                mode,
+                "--path",
+                path,
+                "--dry-run",
+            ])
+            .unwrap();
+            let Commands::MssqlApplySourceChange(args) = cli.command else {
+                unreachable!()
+            };
+            let error = apply_source_change(&args).unwrap_err().to_string();
+            let expected = if exact {
+                "require the built-in SQL client"
+            } else {
+                "capability `mssql.main.write` is not declared"
+            };
+            assert!(error.contains(expected), "{mode} {path}: {error}");
         }
     }
 

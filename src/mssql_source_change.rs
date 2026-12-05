@@ -1132,6 +1132,13 @@ pub(crate) fn is_template_source_path(path: &str) -> bool {
     measured_template_dir(&path.split('/').collect::<Vec<_>>()).is_some()
 }
 
+pub(crate) fn is_measured_configuration_module_source(path: &str) -> bool {
+    matches!(
+        path,
+        "Ext/ManagedApplicationModule.bsl" | "Ext/ExternalConnectionModule.bsl"
+    )
+}
+
 /// Source paths whose owner/body layouts have native publication evidence.
 /// This is an early route check, not ownership or codec admission.
 pub(crate) fn measured_main_source_path(path: &str) -> bool {
@@ -1146,10 +1153,7 @@ pub(crate) fn measured_main_source_path(path: &str) -> bool {
         return false;
     };
     if owner.is_empty() {
-        return matches!(
-            file,
-            "ManagedApplicationModule.bsl" | "ExternalConnectionModule.bsl"
-        );
+        return is_measured_configuration_module_source(path);
     }
     if matches!(owner, ["CalculationRegisters", _, "Recalculations", _]) {
         return file == "RecordSetModule.bsl";

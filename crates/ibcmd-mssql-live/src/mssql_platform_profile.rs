@@ -97,6 +97,10 @@ impl MssqlNativePlatformProfile {
         self.require_capability(CAPABILITY_MAIN_WRITE)
     }
 
+    pub fn require_online_configuration_module_source_supported(self) -> Result<()> {
+        self.require_capability("mssql.main.online.configuration-module-source")
+    }
+
     /// Admits promotion of an already staged ordinary main configuration
     /// through a freshly created managed worker lifetime.
     pub fn require_managed_staged_main_worker_supported(self) -> Result<()> {
@@ -283,6 +287,66 @@ pub fn verify_mssql_native_profile(
     options: MssqlNativeProfileVerificationOptions<'_>,
 ) -> Result<MssqlNativeProfileVerification> {
     verify_direct_mssql_native_profile(claimed, options)
+}
+
+/// Reads the authenticated registration for a narrowly admitted source write.
+/// The ordinary summary remains sufficient only for callers that do not need
+/// to prove the registration's physical SQL target.
+pub fn verify_mssql_native_profile_for_configuration_module_source(
+    claimed: MssqlNativePlatformProfile,
+    options: MssqlNativeProfileVerificationOptions<'_>,
+) -> Result<MssqlNativeProfileVerification> {
+    let user = options
+        .infobase_user
+        .filter(|value| !value.is_empty())
+        .context("configuration module publication requires --infobase-user")?;
+    let password = options
+        .infobase_pwd
+        .filter(|value| !value.is_empty())
+        .context("configuration module publication requires --infobase-pwd")?;
+    let cluster_id = options.cluster_id.context("missing --cluster-id")?;
+    let infobase_id = options.infobase_id.context("missing --infobase-id")?;
+    let verified = (|| -> Result<_> {
+        let build = read_rac_agent_build(options.rac, options.ras_endpoint)?;
+        let registration = run_rac_bounded(
+            options.rac,
+            [
+                "infobase".to_owned(),
+                "info".to_owned(),
+                format!("--cluster={cluster_id}"),
+                format!("--infobase={infobase_id}"),
+                format!("--infobase-user={user}"),
+                format!("--infobase-pwd={password}"),
+                options.ras_endpoint.to_owned(),
+            ],
+        )?;
+        require_infobase_summary(&registration, infobase_id)?;
+        require_registered_database(
+            &parse_rac_blocks(&registration),
+            &infobase_id.to_string(),
+            options.server,
+            options.database,
+        )?;
+        verify_probe(
+            claimed,
+            &build,
+            parse_probe(&run_probe(&options)?)?,
+            RasDatabaseBinding {
+                cluster_id,
+                infobase_id,
+                evidence: RasIdentityEvidence::PhysicalDatabaseRegistration,
+            },
+        )
+    })();
+    verified.map_err(|error| {
+        anyhow!(
+            "{}",
+            redact_managed_secrets(
+                &format!("{error:#}"),
+                &[user, password, options.sql_pwd.unwrap_or_default()]
+            )
+        )
+    })
 }
 
 /// Internal credentials created by the owned creator. This is neither a

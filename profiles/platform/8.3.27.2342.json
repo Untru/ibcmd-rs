@@ -6,6 +6,7 @@
   "storage_profile": "storage:mssql-config-configsave",
   "capabilities": {
     "mssql.live.checkpoint": "supported",
+    "mssql.main.online.configuration-module-source": "supported",
     "mssql.main.worker.staged-activation": "supported"
   },
   "fingerprints": {
@@ -20,6 +21,7 @@
     "tests/fixtures/coverage/8.3.27.2342/commonforms/baseline.json",
     "openspec/changes/evidence-bound-platform-profiles/evidence/postgres-dropin-20261124.md",
     "docs/apply/evidence/issue409-live-current.md",
-    "docs/apply/evidence/issue409-live-sql16.md"
+    "docs/apply/evidence/issue409-live-sql16.md",
+    "openspec/changes/expand-mssql-metadata-generation/evidence/mssql-2342-metadata-20261205.md"
   ]
 }

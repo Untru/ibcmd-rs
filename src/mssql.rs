@@ -988,7 +988,7 @@ pub fn activate_staged_main(
     }
     // The declared policy is checked before any external process starts, so an
     // unsupported build never reaches rac, sqlcmd, or the source tree.
-    require_staged_main_capability(args, None)?;
+    require_staged_main_capability(args, None, false)?;
 
     if args.interrupt_sessions && !matches!(args.mode, MssqlMainActivationModeArg::Live) {
         bail!("--interrupt-sessions is only valid for live activation");
@@ -1022,6 +1022,7 @@ pub fn activate_staged_main(
 fn require_staged_main_capability(
     args: &MssqlActivateStagedMainArgs,
     managed: Option<&crate::mssql_managed_worker::NativeManagedWorker>,
+    exact_configuration_module_online: bool,
 ) -> Result<()> {
     require_main_activation_transport(
         args.mode,
@@ -1061,7 +1062,10 @@ fn require_staged_main_capability(
             .platform_profile
             .require_managed_staged_main_worker_supported();
     }
-    if args.live_checkpoint {
+    if exact_configuration_module_online && args.mode == MssqlMainActivationModeArg::Online {
+        args.platform_profile
+            .require_online_configuration_module_source_supported()
+    } else if args.live_checkpoint {
         if !matches!(args.mode, MssqlMainActivationModeArg::Live) {
             bail!("--live-checkpoint requires --mode live");
         }
@@ -1099,7 +1103,7 @@ pub(crate) fn activate_staged_main_managed(
     args: &MssqlActivateStagedMainArgs,
     session: &mut crate::mssql_managed_worker::NativeManagedWorker,
 ) -> Result<MssqlActivateStagedMainReport> {
-    require_staged_main_capability(args, Some(session))?;
+    require_staged_main_capability(args, Some(session), false)?;
     session.require_activation_target(&args.managed_target())?;
     session.observe_thin_client_before_plan()?;
     let profile = session.verify_target_profile(
@@ -1130,17 +1134,36 @@ pub(crate) fn activate_staged_main_source_verified(
     profile: crate::mssql_platform_profile::MssqlNativeProfileVerification,
     managed: Option<&mut crate::mssql_managed_worker::NativeManagedWorker>,
     original: &crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
+    exact_configuration_module_online: bool,
 ) -> Result<MssqlActivateStagedMainReport> {
-    activate_staged_main_verified_inner(args, profile, managed, Some(original))
+    activate_staged_main_verified_inner(
+        args,
+        profile,
+        managed,
+        Some((original, exact_configuration_module_online)),
+    )
 }
 
 fn activate_staged_main_verified_inner(
     args: &MssqlActivateStagedMainArgs,
     profile_verification: crate::mssql_platform_profile::MssqlNativeProfileVerification,
     mut managed: Option<&mut crate::mssql_managed_worker::NativeManagedWorker>,
-    source_preimages: Option<&crate::mssql_config_apply::dynamic::SourceOwnerPreimages>,
+    source: Option<(
+        &crate::mssql_config_apply::dynamic::SourceOwnerPreimages,
+        bool,
+    )>,
 ) -> Result<MssqlActivateStagedMainReport> {
-    require_staged_main_capability(args, managed.as_deref())?;
+    let exact_configuration_module_online = source.is_some_and(|(_, exact)| exact);
+    require_staged_main_capability(args, managed.as_deref(), exact_configuration_module_online)?;
+    if exact_configuration_module_online
+        && (!profile_verification.physical_database_binding_verified
+            || profile_verification.verified_platform_profile != args.platform_profile.id()
+            || Some(profile_verification.verified_cluster_id) != args.cluster_id
+            || Some(profile_verification.verified_infobase_id) != args.infobase_id)
+    {
+        bail!("configuration module source publication requires a verified physical MSSQL binding");
+    }
+    let source_preimages = source.map(|(preimages, _)| preimages);
     let managed_2342 = managed.is_some()
         && args.platform_profile
             == crate::mssql_platform_profile::MssqlNativePlatformProfile::Platform8_3_27_2342;
