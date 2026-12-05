@@ -410,6 +410,36 @@ fn an_own_attribute_added_to_an_adopted_document_loads() {
 }
 
 #[test]
+fn a_mixed_adopted_edit_is_verified_before_the_destination_is_touched() {
+    let base = common::fixture("adopted/document_children").join("input.cfe");
+    let tree = platform_edited_tree("ext_own_attribute", "compiled-mixed-adoption");
+    edit(
+        &tree.join("Documents/Документ.xml"),
+        "<v8:Digits>10</v8:Digits>",
+        "<v8:Digits>11</v8:Digits>",
+    );
+    let out = fresh_output("compiled-mixed-adoption-out", "cfe");
+    let sentinel = b"existing output";
+    fs::write(&out, sentinel).unwrap();
+
+    let error = ibcmd_rs::load::load_onto_base(
+        &tree,
+        &base,
+        &out,
+        ibcmd_rs::cli::InfobaseConfigSourceVersion::V2_20,
+    )
+    .unwrap_err();
+    let stderr = error.to_string();
+    assert!(stderr.contains("does not export back"), "{stderr}");
+    assert!(stderr.contains("Documents/Документ.xml"), "{stderr}");
+    assert_eq!(fs::read(&out).unwrap(), sentinel);
+
+    fs::remove_file(&out).unwrap();
+    assert!(!load(&tree, &out, &base).status.success());
+    assert!(!out.exists());
+}
+
+#[test]
 fn removing_an_existing_attribute_from_an_adopted_document_is_refused() {
     let (base, tree) = exported(
         "adopted/document_children",
