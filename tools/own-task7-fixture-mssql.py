@@ -39,6 +39,12 @@ FOLDERS = {'Language':'Languages','InformationRegister':'InformationRegisters','
 EXTENSION = 'CovCombined'
 RESERVE = 40 * 2**30
 PEAK = 3 * 2**30
+MISSING_INFO = "[ERROR] Операция не может быть выполнена, так как расширение конфигурации 'CovCombined' не найдено.\n"
+CREATE_REFUSAL = 'Команда `infobase config extension create` не поддерживается в этой версии ibcmd-rs (планируется в следующих)\n'
+IMPORT_START = '[INFO] Импорт конфигурации из XML...\n'
+IMPORT_REFUSAL = '[ERROR] extension writes require --cluster-id\n[ERROR] Импорт конфигурации из XML завершен с ошибкой\n'
+APPLY_START = '[INFO] Обновление конфигурации базы данных...\n'
+APPLY_REFUSAL = '[ERROR] extension writes require --cluster-id\n[ERROR] Обновление конфигурации базы данных завершено с ошибкой\n'
 
 
 def digest(data):
@@ -212,31 +218,36 @@ class Case(BUNDLE.Case):
         baseline={p.name for p in self.run.iterdir()}; bound=None
         try:
             self.export(label,path)
-            bound=OWN.path_identity(path)
+            observed=OWN.path_identity(path)
             expected=self.witness['base']['files']
             tree,actual=PG.read_output(path,self.case_identity,set(expected)|{'ConfigDumpInfo.xml'})
-            require(actual==bound,'source output identity changed')
+            require(actual==observed,'source output identity changed')
             proof=compare_source(expected,{name:data for name,data in tree.items() if name!='ConfigDumpInfo.xml'})
             cdi=OWN.dump_info(tree['ConfigDumpInfo.xml'],self.profile)
             check_identity_versions(self.witness['identities'],cdi,PHYS.configuration_versions(before))
             after=self.capture(label+'-after'); UPDATE.exact_snapshot(before,after)
             proof.update(cdi_identities_sha256=OWN.identity_digest(cdi[0]),cdi_versions_sha256=OWN.identity_digest(cdi[1]),
                          cdi_source_binding=True,full_sql_census_exact=True)
+            require(PG.read_output(path,self.case_identity,set(tree))==(tree,observed),'source output changed after verification')
+            # A successful process alone is not deletion custody. Bind only
+            # the exact fully verified tree and its unchanged identity.
+            bound=observed
             self.receipt[label+'_proof']=proof; self.record()
+        except (Exception,KeyboardInterrupt) as error:
+            self.receipt[label+'_verification_error']=str(error) or type(error).__name__; self.record()
+            raise
         finally:
             try: self.clean_output(label+'-cleanup',path,bound)
             finally: self.check_new_stage_paths(label,baseline,path)
 
-    def unchanged_command(self,label,before,*args,exit_code=0,diagnostic=None):
+    def unchanged_command(self,label,before,*args,exit_code=0,diagnostic=None,stdout=''):
         proc=self.config(label,self.own_db,*args,accepted=None)
         UPDATE.exact_snapshot(before,self.capture(label+'-after'))
-        if diagnostic is None:
-            require(proc.returncode==exit_code and not proc.stdout and not proc.stderr,'unexpected empty inventory result: '+label)
-        else:
-            allowed=(exit_code,0xffffffff) if exit_code==-1 else (exit_code,)
-            message=proc.stderr.decode('utf-8').replace('\r\n','\n')
-            require(proc.returncode in allowed and diagnostic in message,'wrong refusal: '+label)
-            self.receipt[label+'_diagnostic']=message.rstrip('\n')
+        allowed=(exit_code,0xffffffff) if exit_code==-1 else (exit_code,)
+        message=proc.stderr.decode('utf-8').replace('\r\n','\n')
+        output=proc.stdout.decode('utf-8').replace('\r\n','\n')
+        require(proc.returncode in allowed and message==(diagnostic or '') and output==stdout,'wrong command exit or exact output envelope: '+label)
+        if diagnostic is not None: self.receipt[label+'_diagnostic']=message
         self.receipt[label+'_full_sql_census_exact']=True; self.record()
 
     def run_case(self):
@@ -256,15 +267,15 @@ class Case(BUNDLE.Case):
         self.compare_export('export-fixture',applied)
         self.unchanged_command('separation-list',applied,'config','data-separation','list')
         self.unchanged_command('extension-list',applied,'config','extension','list')
-        self.unchanged_command('extension-info-missing',applied,'config','extension','info','--name='+EXTENSION,exit_code=1,diagnostic="'"+EXTENSION+"' не найдено")
+        self.unchanged_command('extension-info-missing',applied,'config','extension','info','--name='+EXTENSION,exit_code=1,diagnostic=MISSING_INFO)
         self.bundle('bundle-absent',applied,mode='absent')
         self.bundle('bundle-existing',applied,mode='empty')
         self.bundle('bundle-occupied',applied,mode='occupied',refusal='[ERROR] output directory is not empty: {path}'+BUNDLE.SUFFIX)
-        self.unchanged_command('extension-create-refused',applied,'config','extension','create','--name='+EXTENSION,exit_code=1,diagnostic='Команда `infobase config extension create` не поддерживается')
+        self.unchanged_command('extension-create-refused',applied,'config','extension','create','--name='+EXTENSION,exit_code=1,diagnostic=CREATE_REFUSAL)
         # A local disposable base has no cluster/infobase binding. This is
         # a measured missing-binding refusal, not a fabricated missing row.
-        self.unchanged_command('extension-import-refused',applied,'config','import','--extension='+EXTENSION,self.witness['extension']['path'],exit_code=-1,diagnostic='extension writes require --cluster-id')
-        self.unchanged_command('extension-apply-refused',applied,'config','apply','--extension='+EXTENSION,'--dynamic=disable','--force',exit_code=-1,diagnostic='extension writes require --cluster-id')
+        self.unchanged_command('extension-import-refused',applied,'config','import','--extension='+EXTENSION,self.witness['extension']['path'],exit_code=-1,diagnostic=IMPORT_REFUSAL,stdout=IMPORT_START)
+        self.unchanged_command('extension-apply-refused',applied,'config','apply','--extension='+EXTENSION,'--dynamic=disable','--force',exit_code=-1,diagnostic=APPLY_REFUSAL,stdout=APPLY_START)
         self.apply('apply-repeat',applied); UPDATE.exact_snapshot(applied,self.capture('repeat-after'))
         verify_witness(self.witness)
         require(HELPER.sha(self.args.binary)==self.args.binary_sha256,'sealed executable changed during case')

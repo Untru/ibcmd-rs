@@ -31,11 +31,14 @@ class FixtureTests(unittest.TestCase):
         self.assertIsNone(case.clean_output.call_args.args[2])
 
     def test_refusal_with_extra_error_or_stdout_never_passes(self):
-        proc=SimpleNamespace(returncode=1,stdout=b'wrong output\n',stderr=b'expected\r\nextra\r\n')
+        proc=SimpleNamespace(returncode=1,stdout=b'',stderr=b'expected\r\n')
         case=SimpleNamespace(config=mock.Mock(return_value=proc),own_db=object(),capture=mock.Mock(),receipt={},record=mock.Mock())
         with mock.patch.object(RUN.UPDATE,'exact_snapshot'):
-            with self.assertRaises(RuntimeError):
-                RUN.Case.unchanged_command(case,'refusal',{},'config',exit_code=1,diagnostic='expected\n')
+            RUN.Case.unchanged_command(case,'refusal',{},'config',exit_code=1,diagnostic='expected\n')
+            for stdout,stderr in ((b'wrong output\n',b'expected\r\n'),(b'',b'expected\r\nextra\r\n'),(b'',b'expected')):
+                proc.stdout,proc.stderr=stdout,stderr
+                with self.assertRaises(RuntimeError):
+                    RUN.Case.unchanged_command(case,'refusal',{},'config',exit_code=1,diagnostic='expected\n')
 
     def test_both_exact_pinned_base_sources_have_complete_identities(self):
         for profile in RUN.PROFILES:

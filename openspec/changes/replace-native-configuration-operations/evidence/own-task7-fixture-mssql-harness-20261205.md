@@ -42,10 +42,18 @@ review, append `--execute --confirm-owned-targets`; optionally select one
 guard, exact F physical custody, existing approved helper hashes and
 per-case receipt/cleanup checks are mandatory.
 
+An output becomes eligible for cleanup only after its complete tree, source,
+CDI and SQL snapshot proof succeeds and the exact output identity/tree is
+rechecked. Unknown/invalid output is recorded as blocked and retained;
+the original verification error is preserved in the receipt. All expected
+refusals compare the whole stdout/stderr envelope and exact return code
+(only CRLF versus LF is normalized), not a diagnostic substring.
+
 Offline regression passes with
 `IBCMD_TASK7_TEST_FIXTURES=<pinned-fixtures> python -B tools/test-own-task7-fixture-mssql.py`:
-three tests, including missing/changed source and incorrect namespace, and
-missing/wrong ConfigDumpInfo parent/version-binding refusal. Dry-run with
+five tests, including missing/changed source and incorrect namespace,
+missing/wrong ConfigDumpInfo parent/version-binding refusal, unvalidated
+output custody and unexpected stdout/stderr. Dry-run with
 the exact sealed `5f08e9fb087900da42b22aad004b3e7d1522232f` candidate passed
 both fixture witnesses and helper hashes. No live SQL operation, new
 database, build, native invocation or F scratch was performed while preparing
