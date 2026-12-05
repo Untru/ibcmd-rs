@@ -648,3 +648,14 @@ and `conn-id` and `session-number` both equal to `0`. The classifier admits
 this exact scheduler shape on 8.3.27.2342 with an already verified worker.
 The regression rejects an unowned worker, another profile, nonzero numbers
 and a different spelling of the application token.
+
+The subsequent integrated run with the #345 body cohort reached the public
+CLI's committed, handoff-proved result. The original client PID 48392 kept
+RAC session `662b41d5-cd7d-453e-84e8-bff1aae33b1c` while worker PID 76948 was
+replaced by 35232. Server calls advanced from 113 to 517. The client closed
+normally, `cold_shutdown_confirmed` was recorded, and the private listener
+count was zero. All 16 staged digests matched the final ordinary `Config`
+rows and the stage was empty. The graphical-template consistency control in
+#345 remains open: 42 of the polling samples between commit and replacement
+observed the new template with old module bodies. The old and new stable
+counts were 381 and 78.
