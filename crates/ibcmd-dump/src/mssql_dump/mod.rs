@@ -1051,10 +1051,10 @@ pub use config_dump_info::{
     read_config_dump_info_with_sql,
 };
 pub mod config_check;
-pub mod data_separation;
 mod config_dump_info;
 mod config_rows;
 pub mod config_save;
+pub mod data_separation;
 use ibcmd_dump_readers::configuration_properties_evidence;
 mod dcs;
 // The 8.5 picture-value rewrite of a schema template: `ibcmd-compiler`'s,

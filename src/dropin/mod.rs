@@ -32,8 +32,8 @@
 
 pub mod apply;
 mod check;
-mod data_separation;
 mod create_apply;
+mod data_separation;
 mod export_queries;
 mod extension;
 pub(crate) mod extension_bundle;
