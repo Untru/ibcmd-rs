@@ -247,7 +247,7 @@ fn live_check(sql: &mut String, table: u64, field: u64) {
     writeln!(sql, "IF (SELECT COUNT(*) FROM sys.columns c JOIN sys.types t ON t.user_type_id=c.user_type_id \
         WHERE c.object_id=OBJECT_ID(N'{object}',N'U') AND c.is_nullable=0 AND c.is_computed=0 AND ((t.name=N'binary' AND \
         ((c.name=N'{name}_TYPE' AND c.max_length=1) OR (c.name=N'{name}_RTRef' AND c.max_length=4) OR (c.name=N'{name}_RRRef' AND c.max_length=16))) OR \
-        (c.name=N'{name}_T' AND t.name=N'datetime2' AND c.scale=6)))<>4 THROW 57504,N'Unexpected physical owned-type dimension {object}.{name}',1;").unwrap();
+        (c.name=N'{name}_T' AND t.name=N'datetime2' AND c.scale=0)))<>4 THROW 57504,N'Unexpected physical owned-type dimension {object}.{name}',1;").unwrap();
 }
 
 pub(super) struct Proof {
