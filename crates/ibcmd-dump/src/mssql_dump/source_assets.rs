@@ -289,7 +289,7 @@ pub(super) fn dynamic_source_asset(
         })
         && matches!(suffix, "0" | "1")
         && parse_command_interface_blob(bytes, context.command_refs, context.metadata_refs)
-            .is_some_and(|interface| !interface.is_empty())
+            .is_some()
     {
         return Some(SourceAsset {
             primary_path: owner.object_path.join(route.relative_path()),
@@ -3264,6 +3264,10 @@ fn write_source_asset_inner(
                     asset.primary_path.display()
                 )
             })?;
+            // The platform keeps the row identity without creating an XML file.
+            if entries.is_empty() {
+                return Ok(WrittenSourceAsset::NativeOmission);
+            }
             let path = output_dir.join(&asset.primary_path);
             if let Some(parent) = path.parent() {
                 context

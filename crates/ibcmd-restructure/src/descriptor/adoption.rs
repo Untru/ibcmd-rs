@@ -125,7 +125,7 @@ fn parse_adopted_tail(
     for _ in 0..count {
         let guid = next()?;
         let state: u8 = next()?.parse().context("invalid adopted property state")?;
-        if !is_uuid(guid) || !L::property_state(state) {
+        if !is_uuid(guid) || !L::adoption_property_state(guid, state) {
             bail!("adopted header {uuid} has unsupported property {guid},{state}");
         }
         properties.push((guid.to_ascii_lowercase(), state));

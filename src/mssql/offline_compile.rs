@@ -1153,6 +1153,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_adopted_form_writes_change_and_validate_before_the_after_handler() {
+        let xml = "<Form><Events><Event name=\"OnCreateAtServer\" callType=\"ChangeAndValidate\">Validate</Event><Event name=\"OnCreateAtServer\" callType=\"After\">Finish</Event></Events></Form>";
+        let (_, stand_ins) = super::without_adoption(xml).unwrap();
+        let stand_in = format!("{}0", super::STAND_IN);
+        let block = format!("{{1,e,\"{stand_in}\",1,0,e,0,1}}");
+        assert_eq!(
+            super::with_call_type_blocks(&block, &stand_ins),
+            r#"{1,e,"Validate",1,0,e,3,2,"Finish",1}"#
+        );
+        assert!(
+            super::without_adoption(&xml.replace("callType=\"After\"", "callType=\"Before\""))
+                .is_err()
+        );
+    }
+
     /// `<UseForFoldersAndItems>` is a catalog's (or a characteristic type
     /// chart's) form property: written though the form declares no main
     /// attribute (an adopted form: its main attribute is the base form's).

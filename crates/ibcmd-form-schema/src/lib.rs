@@ -2015,10 +2015,36 @@ impl<'a> FormCommandSchema<'a> {
     pub const LEGACY_REVISION: &'static str = "9";
     pub const MODERN_REVISION: &'static str = "11";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
+    pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
     pub fn member_count_8_3_27(bindings: usize) -> Option<usize> {
         19usize.checked_add(bindings.checked_sub(1)?.checked_mul(2)?)
+    }
+
+    /// Validate the revision-specific command length and modern trailing
+    /// ActionPurpose/SelectedRowsUse without accepting the truncated layout.
+    pub fn exact_member_layout(fields: &[&str], bindings: usize) -> bool {
+        let Some(member_count) = Self::member_count_8_3_27(bindings) else {
+            return false;
+        };
+        if fields
+            .get(Self::ACTION_BINDING_COUNT_SLOT)
+            .and_then(|field| field.trim().parse::<usize>().ok())
+            != Some(bindings)
+        {
+            return false;
+        }
+        match fields.first().map(|field| field.trim()) {
+            Some(Self::LEGACY_REVISION) => fields.len() == member_count,
+            Some(Self::MODERN_REVISION) => {
+                member_count.checked_add(2) == Some(fields.len())
+                    && fields[member_count..]
+                        .iter()
+                        .all(|field| matches!(field.trim(), "0" | "1" | "2"))
+            }
+            _ => false,
+        }
     }
 
     /// Slot 15 is the command's action-binding count, and each binding past
@@ -2040,23 +2066,13 @@ impl<'a> FormCommandSchema<'a> {
         picture_value: &[&str],
         picture_reference: &[&str],
     ) -> Option<Self> {
-        let revision = fields.first()?.trim();
         let bindings = fields
             .get(Self::ACTION_BINDING_COUNT_SLOT)
             .and_then(|field| field.trim().parse::<usize>().ok())
             .filter(|bindings| *bindings >= 1)?;
         let member_count = Self::member_count_8_3_27(bindings)?;
-        match revision {
-            Self::LEGACY_REVISION if fields.len() == member_count => {}
-            // Platform 8.5 adds ActionPurpose and SelectedRowsUse after
-            // every legacy action binding and CurrentRowUse. The writer
-            // maps each of these typed choices to the codes 0, 1, 2.
-            Self::MODERN_REVISION
-                if fields.len() == member_count.checked_add(2)?
-                    && fields[member_count..]
-                        .iter()
-                        .all(|field| matches!(field.trim(), "0" | "1" | "2")) => {}
-            _ => return None,
+        if !Self::exact_member_layout(fields, bindings) {
+            return None;
         }
         for index in 0..bindings.checked_sub(1)? {
             let handler = fields.get(17 + index * 2)?.trim();
@@ -10718,14 +10734,50 @@ mod form_layout_policy_tests {
     }
 }
 
-/// Recognize the two normalized language settings records used by embedded spreadsheets.
-/// True denotes the standard Russian language, false denotes explicitly empty settings.
-pub fn embedded_spreadsheet_language_settings(body: &str) -> Option<bool> {
+/// Language settings measured on embedded spreadsheets without cells.
+pub enum EmbeddedSpreadsheetLanguage {
+    Empty,
+    English { empty_description: bool },
+    Russian,
+    PlatformDefault,
+}
+
+impl EmbeddedSpreadsheetLanguage {
+    /// Encode the language member of a stored cell-free MOXCEL document.
+    pub fn stored_record(self, has_layout: bool) -> String {
+        let layout_flag = u8::from(has_layout);
+        match self {
+            Self::Empty => "{\"\",\"\",0,0,0}".into(),
+            // Both native platforms store zero flags for English with or without a layout.
+            Self::English { empty_description } => {
+                let description = if empty_description { "" } else { "English" };
+                format!("{{\"en\",\"en\",0,1,\"en\",\"English\",\"{description}\",0}}")
+            }
+            Self::Russian => {
+                format!("{{\"ru\",\"ru\",1,1,\"ru\",\"Русский\",\"Русский\",{layout_flag}}}")
+            }
+            Self::PlatformDefault => format!(
+                "{{\"#\",\"\",1,1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",{layout_flag}}}"
+            ),
+        }
+    }
+}
+
+/// Recognize a normalized language settings record used by a cell-free spreadsheet.
+pub fn embedded_spreadsheet_language_settings(body: &str) -> Option<EmbeddedSpreadsheetLanguage> {
     const RU: &str = "<currentLanguage>ru</currentLanguage><defaultLanguage>ru</defaultLanguage><languageInfo><id>ru</id><code>Русский</code><description>Русский</description></languageInfo>";
+    const EN: &str = "<currentLanguage>en</currentLanguage><defaultLanguage>en</defaultLanguage><languageInfo><id>en</id><code>English</code><description>English</description></languageInfo>";
+    const EN_NO_DESCRIPTION: &str = "<currentLanguage>en</currentLanguage><defaultLanguage>en</defaultLanguage><languageInfo><id>en</id><code>English</code><description/></languageInfo>";
     const EMPTY_LANGUAGES: &str = "<currentLanguage/><defaultLanguage/>";
     match body {
-        RU => Some(true),
-        EMPTY_LANGUAGES => Some(false),
+        RU => Some(EmbeddedSpreadsheetLanguage::Russian),
+        EN => Some(EmbeddedSpreadsheetLanguage::English {
+            empty_description: false,
+        }),
+        EN_NO_DESCRIPTION => Some(EmbeddedSpreadsheetLanguage::English {
+            empty_description: true,
+        }),
+        EMPTY_LANGUAGES => Some(EmbeddedSpreadsheetLanguage::Empty),
         _ => None,
     }
 }

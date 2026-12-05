@@ -8,6 +8,21 @@ fn ordinary() -> String {
 }
 
 #[test]
+fn subscription_notify_is_only_an_ordinary_source_property_state() {
+    let source = L::EVENT_SUBSCRIPTION_SOURCE;
+    let header = |tail: &str| format!("{{3,{{1,0,{ID}}},\"Own\",{{0}},\"\",{tail}}}");
+    let valid = header(&format!("1,1,{source},4,{NIL_UUID},0"));
+    let got = normalize_descriptor(&valid).unwrap();
+    assert_eq!(got.adopted.len(), 1);
+    assert_eq!(
+        got.adopted[0].properties,
+        vec![(source.to_owned(), L::STATE_NOTIFY)]
+    );
+    assert!(normalize_descriptor(&header(&format!("1,1,{ID},4,{NIL_UUID},0"))).is_err());
+    assert!(normalize_descriptor(&header(&format!("1,0,{NIL_UUID},1,{source},4,{{0}}"))).is_err());
+}
+
+#[test]
 fn missing_comma_after_identity_is_not_proof_of_non_adoption() {
     let text = ordinary().replace("},\"Own\"", "}\"Own\"");
     assert!(adopted_object_from_plain(ID, text.as_bytes(), false).is_err());

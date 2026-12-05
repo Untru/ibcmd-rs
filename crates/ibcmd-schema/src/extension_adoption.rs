@@ -58,12 +58,24 @@ impl ExtensionHeaderLayout {
     pub const IDENTITY_UUID: usize = 2;
     pub const IDENTITY_PREFIX_BYTES: usize = "{1,0,".len();
     pub const UUID_TEXT_BYTES: usize = 36;
+    pub const STATE_RECORDED: u8 = 2;
+    pub const STATE_EXTENDED: u8 = 3;
+    pub const STATE_NOTIFY: u8 = 4;
+    pub const EVENT_SUBSCRIPTION_SOURCE: &'static str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
 
     pub fn header_version(value: &str) -> bool {
         matches!(value, "1" | "2" | "3")
     }
 
     pub fn property_state(value: u8) -> bool {
-        matches!(value, 2 | 3)
+        matches!(value, Self::STATE_RECORDED | Self::STATE_EXTENDED)
+    }
+
+    /// Notify is measured for the ordinary EventSubscription.Source property
+    /// only. Added-value records still use the stricter property_state.
+    pub fn adoption_property_state(guid: &str, value: u8) -> bool {
+        Self::property_state(value)
+            || (value == Self::STATE_NOTIFY
+                && guid.eq_ignore_ascii_case(Self::EVENT_SUBSCRIPTION_SOURCE))
     }
 }

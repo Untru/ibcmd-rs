@@ -52,7 +52,10 @@ pub(super) mod root;
 
 pub(crate) use project::project_object_xml;
 
-const STATE_EXTENDED: u8 = 3;
+use ibcmd_schema::extension_adoption::ExtensionHeaderLayout;
+const STATE_RECORDED: u8 = ExtensionHeaderLayout::STATE_RECORDED;
+const STATE_EXTENDED: u8 = ExtensionHeaderLayout::STATE_EXTENDED;
+const STATE_NOTIFY: u8 = ExtensionHeaderLayout::STATE_NOTIFY;
 
 /// Property id every adopted object lists when the platform prints
 /// `ExtendedConfigurationObject` for it.
@@ -225,6 +228,16 @@ impl ExtensionContext {
 
     pub(crate) fn adopted(&self, uuid: &str) -> Option<&AdoptedHeader> {
         self.adopted.get(&uuid.to_ascii_lowercase())
+    }
+
+    pub(super) fn records_dimension_type(&self, uuid: &str) -> bool {
+        self.adopted(uuid).is_some_and(|header| {
+            header.properties.iter().any(|(guid, state)| {
+                *state == STATE_RECORDED
+                    && properties::meaning("Dimension", guid)
+                        == Some(properties::Meaning::Multi("Type"))
+            })
+        })
     }
 
     #[expect(dead_code, reason = "moved verbatim in #559; cleanup later")]

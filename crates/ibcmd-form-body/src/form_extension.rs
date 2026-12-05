@@ -28,7 +28,8 @@ pub struct FormEventBinding {
     pub code: u8,
 }
 
-pub const CALL_TYPES: [&str; 3] = ["Before", "After", "Override"];
+const CHANGE_AND_VALIDATE: u8 = 3;
+pub const CALL_TYPES: [&str; 4] = ["Before", "After", "Override", "ChangeAndValidate"];
 
 /// A complete quoted handler token. Bytes after its closing quote are
 /// unsupported data, rather than part of the event record we can discard.
@@ -47,15 +48,30 @@ pub fn parse_form_event_block(field: &str) -> Option<Vec<FormEventBinding>> {
         return None;
     }
     let mut out = Vec::new();
+    let mut change_and_validate = false;
+    let mut has_after = false;
     for binding in schema.bindings() {
         let handler = parse_event_handler(fields.get(binding.handler)?)?;
-        if binding.first && handler.is_empty() {
-            continue;
+        let code: u8 = fields.get(binding.code)?.trim().parse().ok()?;
+        if binding.first {
+            change_and_validate = code == CHANGE_AND_VALIDATE;
+            has_after = false;
+            if handler.is_empty() {
+                if change_and_validate {
+                    return None;
+                }
+                continue;
+            }
+        } else {
+            if code >= CHANGE_AND_VALIDATE || (change_and_validate && (code != 1 || has_after)) {
+                return None;
+            }
+            has_after = true;
         }
         out.push(FormEventBinding {
             event: fields.get(binding.event)?.trim().to_owned(),
             handler,
-            code: fields.get(binding.code)?.trim().parse().ok()?,
+            code,
         });
     }
     Some(out)
@@ -155,11 +171,8 @@ pub fn form_event_call_types(text: &str) -> EventCallTypes {
 pub struct FormAdoption {
     /// The call type of every event handler of the form.
     pub call_types: EventCallTypes,
-    /// The call type of every command handler: `Before` on the adopted form
-    /// (the six commands of an extension's common form in the БСП 8.3.27
-    /// ServiceDesk all say so; where the command record keeps a code for an
-    /// interceptor that would say otherwise is not on record), none on its
-    /// base form, whose commands are not on record either way.
+    /// Default for command handlers on the adopted form. A primary action's
+    /// stored `ChangeAndValidate` binding takes precedence over `Before`.
     pub command_call_type: Option<&'static str>,
     /// The base form the extension adopted, written.
     pub base_form: Option<FormBaseForm>,
@@ -186,7 +199,13 @@ impl FormAdoption {
         }
         self.mark_items(child_items);
         for command in commands {
-            command.call_type = self.command_call_type;
+            command.call_type = self.command_call_type.map(|default| {
+                if command.primary_action_change_and_validate {
+                    CALL_TYPES[usize::from(CHANGE_AND_VALIDATE)]
+                } else {
+                    default
+                }
+            });
         }
     }
 
@@ -378,5 +397,19 @@ mod tests {
                      9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b,0,1}";
         assert_eq!(parse_form_event_block(block).unwrap().len(), 1);
         assert!(parse_form_event_block("{1,x,\"h\",1,0,y,0,1}").is_none());
+    }
+
+    #[test]
+    fn reads_the_native_change_and_validate_before_an_after_handler() {
+        let block = r#"{1,9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b,"Validate",1,0,9f2e5ddb-3492-4f5d-8f0d-416b8d1d5c5b,3,2,"Finish",1}"#;
+        let bindings = parse_form_event_block(block).unwrap();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(
+            CALL_TYPES[usize::from(bindings[0].code)],
+            "ChangeAndValidate"
+        );
+        assert_eq!(CALL_TYPES[usize::from(bindings[1].code)], "After");
+        assert!(parse_form_event_block(&block.replace(",3,2,", ",4,2,")).is_none());
+        assert!(parse_form_event_block(&block.replace("\"Finish\",1", "\"Finish\",0")).is_none());
     }
 }

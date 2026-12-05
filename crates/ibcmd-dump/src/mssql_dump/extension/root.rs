@@ -96,7 +96,10 @@ pub(crate) fn extension_root_xml(
                 }
                 asset_members += 1;
             }
-            Meaning::Group(_) | Meaning::Multi(_) | Meaning::ExtendedObject => return None,
+            Meaning::Group(_)
+            | Meaning::Multi(_)
+            | Meaning::PropertyWithState(_)
+            | Meaning::ExtendedObject => return None,
         }
     }
     // Whatever the order of the header list, the platform writes the states of

@@ -320,7 +320,10 @@ pub(super) fn build_metadata_field_declaration_index_from_texts(
     // Every row is read on its own, in parallel; the index is filled in row
     // order, so a later row still wins a shared key exactly as the
     // sequential walk had it.
-    let per_row = |row: &MetadataTextRow| field_declarations_of_row(row, object_refs, type_index);
+    let extension = super::extension::active();
+    let per_row = |row: &MetadataTextRow| {
+        field_declarations_of_row(row, object_refs, type_index, extension.as_deref())
+    };
     let found = parallel::install(|| rows.par_iter().map(per_row).collect::<Vec<_>>())
         .unwrap_or_else(|_| rows.iter().map(per_row).collect());
     // The type sides of all rows first, then the declarations: the two
@@ -392,6 +395,7 @@ fn field_declarations_of_row(
     row: &MetadataTextRow,
     object_refs: &BTreeMap<String, String>,
     type_index: &BTreeMap<String, String>,
+    extension: Option<&super::extension::ExtensionContext>,
 ) -> RowFieldDeclarations {
     let mut out = RowFieldDeclarations {
         field_types: Vec::new(),
@@ -445,8 +449,32 @@ fn field_declarations_of_row(
     let (Some(kind), Some(header)) = (row.kind.as_deref(), row.header.as_ref()) else {
         return out;
     };
+    let adopted = extension.and_then(|extension| extension.adopted(&header.uuid));
+    let controls = |property| {
+        adopted.is_none_or(|adopted| {
+            super::extension::properties::guid_for(kind, property)
+                .is_some_and(|id| adopted.properties.iter().any(|(guid, _)| guid == id))
+        })
+    };
     out.declared = match kind {
-        "Catalog" => catalog_declared_standard_attributes(&row.text, header).map(|declared| {
+        "Catalog" => catalog_declared_standard_attributes(&row.text, header).map(|mut declared| {
+            // An uncontrolled property belongs to the base configuration. The
+            // extension descriptor's placeholder is not a declaration.
+            if !controls("CodeLength") {
+                declared.code_length = None;
+            }
+            if !controls("DescriptionLength") {
+                declared.description_length = None;
+            }
+            if !controls("Owners") {
+                declared.owned = None;
+            }
+            if !controls("Hierarchical") {
+                declared.hierarchical = None;
+            }
+            if !controls("HierarchyType") {
+                declared.folder_hierarchy = None;
+            }
             RowFieldDeclaration::Table(format!("Catalog.{}", header.name), declared)
         }),
         "InformationRegister" => {
