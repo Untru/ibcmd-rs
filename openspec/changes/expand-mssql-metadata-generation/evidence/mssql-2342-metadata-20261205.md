@@ -81,4 +81,19 @@ Candidate binaries (SHA-256):
   `f820807bbaf69d650fba0730c5ae7826fa450e3451efd1307d8dcb87cf7e83f8`
 
 The row-limit unit tests exercise both 509 and 510 rows in all four planner
-modes. This page's runtime observations cover online activation.
+modes.
+
+## Explicit LIVE checkpoint
+
+A local integration of this change with PR #834 (`00cfa622`) was built as
+`b3229196801c87f5bf07619ff02f201342da41364be6d4bf5314e707b9647f25`.
+It ran `mssql-activate-staged-main --mode live --live-checkpoint
+--live-compact-recovery` on 8.3.27.2342 and SQL Server 17.0.1155.3 against the
+same 16-row module and graphical-template stage. While the target had a full
+backup but no regular log backup, the dry run refused without publication.
+After a checksummed regular log backup, the dry run and execution succeeded.
+Both tail-log sets have checksums and meet at the same LSN. SQL Server ended
+`ONLINE`, `MULTI_USER` and `FULL`. The 16 ordinary rows matched the staged byte
+counts and SHA-256 digests, `ConfigSave` was empty, and there were no online
+aliases or markers. The new hardware-licensed client read all six updated
+values. This checkpoint ran with the target idle through publication.

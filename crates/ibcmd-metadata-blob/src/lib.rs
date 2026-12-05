@@ -83,6 +83,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, ensure};
 use ibcmd_1c_text::{crlf_line_breaks, format_1c_string, is_uuid_like_ascii};
 use ibcmd_form_native::{ConfigurationField, ConfigurationObject, ConfigurationObjects};
+use ibcmd_schema::graphical_scheme;
 use quick_xml::Reader;
 use quick_xml::escape::{resolve_xml_entity, unescape};
 use quick_xml::events::{BytesStart, Event};
@@ -2869,9 +2870,16 @@ pub fn pack_business_process_flowchart_blob_from_xml(
         .context("base BusinessProcess Flowchart blob is not valid UTF-8")?;
     let fields = native_flowchart_fields(&plain)?;
     let mut replacements = Vec::<(Range<usize>, String)>::new();
-    patch_flowchart_grid(&plain, fields[1].clone(), xml, &mut replacements)?;
+    patch_flowchart_grid(
+        &plain,
+        fields[graphical_scheme::SCHEME].clone(),
+        xml,
+        &mut replacements,
+    )?;
     let mut seen = BTreeSet::<String>::new();
-    for pair in fields[3..fields.len() - 1].chunks_exact(2) {
+    for pair in fields[graphical_scheme::FIRST_ITEM..fields.len() - 1]
+        .chunks_exact(graphical_scheme::ITEM_FIELDS)
+    {
         collect_flowchart_item_replacements(
             &plain,
             plain[pair[0].clone()].trim(),
@@ -2914,18 +2922,20 @@ fn native_flowchart_fields(plain: &str) -> Result<Vec<Range<usize>>> {
         plain[scan_balanced_braces(plain, start)?..]
             .trim()
             .is_empty()
-            && fields.first().map(|r| plain[r.clone()].trim()) == Some("5"),
+            && fields.first().map(|r| plain[r.clone()].trim())
+                == Some(graphical_scheme::BODY_MARKER),
         "invalid native flowchart envelope"
     );
     let count = plain[fields
-        .get(2)
+        .get(graphical_scheme::ITEM_COUNT)
         .context("missing flowchart item count")?
         .clone()]
     .trim()
     .parse::<usize>()
     .context("invalid flowchart item count")?;
     ensure!(
-        count.checked_mul(2).and_then(|n| n.checked_add(4)) == Some(fields.len()),
+        graphical_scheme::item_counter_index(count).and_then(|index| index.checked_add(1))
+            == Some(fields.len()),
         "flowchart item count does not match the stored records"
     );
     plain[fields.last().expect("validated length").clone()]
@@ -2938,7 +2948,8 @@ fn native_flowchart_fields(plain: &str) -> Result<Vec<Range<usize>>> {
 fn flowchart_grid_ranges(plain: &str, scheme: Range<usize>) -> Result<Vec<Range<usize>>> {
     let fields = scan_wrapped_braced_fields(plain, scheme)?;
     ensure!(
-        fields.len() >= 5 && plain[fields[0].clone()].trim() == "1",
+        fields.len() > graphical_scheme::VERTICAL_GRID_STEP
+            && plain[fields[0].clone()].trim() == graphical_scheme::SCHEME_MARKER,
         "unknown native flowchart scheme header"
     );
     Ok(fields)
@@ -2951,9 +2962,12 @@ fn patch_flowchart_grid(
     replacements: &mut Vec<(Range<usize>, String)>,
 ) -> Result<()> {
     let source = xml::parse_element_tree(xml)?;
-    ensure!(source.name == "GraphicalSchema", "expected GraphicalSchema");
+    ensure!(
+        source.name == graphical_scheme::XML_ROOT,
+        "expected graphical scheme root"
+    );
     let grid = flowchart_grid_ranges(plain, scheme)?;
-    for (name, slot) in [("GridHorizontalStep", 3), ("GridVerticalStep", 4)] {
+    for (name, slot) in graphical_scheme::GRID_STEPS {
         let mut values = source.children_named(name);
         if let Some(value) = values.next() {
             ensure!(
@@ -2975,21 +2989,21 @@ fn patch_flowchart_grid(
 pub fn validate_native_flowchart(plain: &[u8]) -> Result<()> {
     let plain = std::str::from_utf8(plain)?;
     let fields = native_flowchart_fields(plain)?;
-    let grid = flowchart_grid_ranges(plain, fields[1].clone())?;
-    for range in &grid[3..=4] {
-        plain[range.clone()]
+    let grid = flowchart_grid_ranges(plain, fields[graphical_scheme::SCHEME].clone())?;
+    for (_, slot) in graphical_scheme::GRID_STEPS {
+        plain[grid[slot].clone()]
             .trim()
             .parse::<i32>()
             .context("invalid native flowchart grid step")?;
     }
     let mut ids = BTreeSet::new();
-    for pair in fields[3..fields.len() - 1].chunks_exact(2) {
+    for pair in fields[graphical_scheme::FIRST_ITEM..fields.len() - 1]
+        .chunks_exact(graphical_scheme::ITEM_FIELDS)
+    {
         let code = plain[pair[0].clone()].trim();
         ensure!(
-            matches!(
-                code,
-                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "10"
-            ),
+            code.parse::<u8>()
+                .is_ok_and(|n| n <= graphical_scheme::LAST_ITEM_TYPE && n.to_string() == code),
             "unknown native flowchart item code"
         );
         let body = scan_wrapped_braced_fields(plain, pair[1].clone())?;

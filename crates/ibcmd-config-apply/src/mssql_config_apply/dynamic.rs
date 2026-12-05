@@ -20,9 +20,8 @@
 //!
 //! - the stage is a delta: at most [`MAX_ROWS`] rows and [`MAX_PLAN_BYTES`] bytes, one part each;
 //! - `root`, `version` and `versions` are staged, `root` and `version` unchanged;
-//! - every other row is the descriptor or the `.0` body of a **common module or common form** that
-//!   already exists, and a descriptor is unchanged in text: the kinds a session was measured with
-//!   (other kinds are #345's), no new object, no removal, no change of an object's properties;
+//! - the remaining rows are existing, typed module, form and template bodies or unchanged
+//!   descriptors and help companions; additions, removals and property edits are refused;
 //! - the restructure check ([`ApplyCheckGate`]) finds no restructuring;
 //! - the schema is settled; a pending overlay has the exact measured removal/service inventory
 //!   (`dynamic_overlay`), otherwise no overlay in `Params`; the platform
@@ -36,6 +35,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
+use ibcmd_schema::metadata_kind as kind_name;
 use sha2::{Digest, Sha256};
 
 use crate::mssql_main_activation::{
@@ -778,7 +778,11 @@ fn object_kinds(
         .filter(|id| {
             matches!(
                 owners.kinds.get(*id).copied(),
-                Some("CommonTemplate" | "Template" | "Form")
+                Some(
+                    kind_name::COMMON_TEMPLATE_KIND
+                        | kind_name::TEMPLATE_KIND
+                        | kind_name::FORM_KIND
+                )
             )
         })
         .collect();

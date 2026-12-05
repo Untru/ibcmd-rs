@@ -6,6 +6,11 @@
 
 /// The configuration's own common-template family (`CommonTemplates/`).
 pub const COMMON_TEMPLATE_KIND: &str = "CommonTemplate";
+pub const TEMPLATE_KIND: &str = "Template";
+pub const FORM_KIND: &str = "Form";
+pub const COMMON_COMMAND_KIND: &str = "CommonCommand";
+pub const CONSTANT_KIND: &str = "Constant";
+pub const TEMPLATE_BODY_SUFFIX: &str = "0";
 
 /// Whether a row's kind is the configuration's own common-template family.
 #[must_use]

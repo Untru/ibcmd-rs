@@ -10,6 +10,7 @@ use crate::metadata_model::export::names::own_header;
 use ibcmd_compiler::compiler::bodies::template::{TemplateKind, decode_compatible_template};
 use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_compiler_families::compiler::families::native::{NativeValue, parse_optional_bom};
+use ibcmd_schema::{graphical_scheme, metadata_kind as kind_name};
 
 /// Independent decoding bounds: a small compressed row must not inflate without limit.
 pub(super) const MAX_PLAIN_ROW: usize = 8 * 1024 * 1024;
@@ -170,7 +171,7 @@ impl Owners {
             outer[0].as_atom() == Some("1") && outer[2].as_atom() == Some("0"),
             "unknown owned descriptor root"
         );
-        if self.kinds.get(uuid).copied() == Some("CommonTemplate") {
+        if self.kinds.get(uuid).copied() == Some(kind_name::COMMON_TEMPLATE_KIND) {
             let fields = exact_list(&outer[1], 3)?;
             ensure!(
                 fields[0].as_atom() == Some("4"),
@@ -239,7 +240,7 @@ impl Owners {
     pub(super) fn admits(&self, uuid: &str) -> bool {
         match self.kinds.get(uuid).copied() {
             Some("CommonForm") => true,
-            Some("CommonTemplate") => self.common_templates.contains_key(uuid),
+            Some(kind_name::COMMON_TEMPLATE_KIND) => self.common_templates.contains_key(uuid),
             Some("Form") => self.owned.get(uuid).is_some_and(|o| o.validated),
             Some("Template") => self
                 .owned
@@ -248,7 +249,7 @@ impl Owners {
             Some(kind) => {
                 MODULE_KINDS.contains(&kind)
                     || RECORD_SET_MODULE_KINDS.contains(&kind)
-                    || kind == "CommonCommand"
+                    || kind == kind_name::COMMON_COMMAND_KIND
             }
             None => false,
         }
@@ -263,16 +264,18 @@ impl Owners {
                 _ => None,
             };
         }
-        if suffix == "0" {
+        if suffix == kind_name::TEMPLATE_BODY_SUFFIX {
             match kind {
-                "CommonTemplate" => {
+                kind_name::COMMON_TEMPLATE_KIND => {
                     return self
                         .common_templates
                         .get(uuid)
                         .copied()
                         .map(BodyRole::Template);
                 }
-                "Template" => return self.owned.get(uuid)?.template.map(BodyRole::Template),
+                kind_name::TEMPLATE_KIND => {
+                    return self.owned.get(uuid)?.template.map(BodyRole::Template);
+                }
                 _ => {}
             }
         }
@@ -290,8 +293,12 @@ impl Owners {
             SourceAssetRole::Help if RECORD_SET_MODULE_KINDS.contains(&kind) => {
                 Some(BodyRole::UnchangedHelp)
             }
-            SourceAssetRole::ValueManagerModule if kind == "Constant" => Some(BodyRole::Module),
-            SourceAssetRole::CommandModule if kind == "CommonCommand" => Some(BodyRole::Module),
+            SourceAssetRole::ValueManagerModule if kind == kind_name::CONSTANT_KIND => {
+                Some(BodyRole::Module)
+            }
+            SourceAssetRole::CommandModule if kind == kind_name::COMMON_COMMAND_KIND => {
+                Some(BodyRole::Module)
+            }
             _ => None,
         }
     }
@@ -565,10 +572,7 @@ pub(super) fn validate_body(role: BodyRole, blob: &[u8]) -> Result<()> {
             }
         }
         BodyRole::Template(TemplateKind::GraphicalSchema)
-            if plain
-                .strip_prefix(b"\xef\xbb\xbf")
-                .unwrap_or(&plain)
-                .starts_with(b"{") =>
+            if graphical_scheme::has_native_body_start(&plain) =>
         {
             ibcmd_metadata_blob::validate_native_flowchart(&plain)?;
         }
