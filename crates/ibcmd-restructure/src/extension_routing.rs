@@ -4,6 +4,7 @@ use crate::brace::{Brace, parse_row, serialize};
 use crate::brace_list;
 use anyhow::{Context, Result, bail};
 use ibcmd_schema::extension_schema::{
+    ExtensionAdoptedCatalogFieldLayout as CatalogueLayout,
     ExtensionCatalogRegistrationLayout as RegistrationLayout,
     ExtensionDefinedTypeServiceLayout as Layout,
 };
@@ -209,12 +210,39 @@ pub struct ObjectDeltaContext {
     pub correlation_id: Uuid,
 }
 
+/// Service metadata for an added non-indexed item attribute with an enum reference.
+pub struct AdoptedCatalogEnumField<'a> {
+    pub id: Uuid,
+    pub field_number: u64,
+    pub enum_number: u64,
+    pub name: &'a str,
+    pub synonyms: &'a [(&'a str, &'a str)],
+}
+
 impl ObjectDeltaContext {
     /// Recover the shared correlation UUID from existing register records of the
     /// selected extension. Other object families can carry a different value.
     pub fn from_register_services<'a>(
         registry_id: Uuid,
         rows: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self> {
+        Self::from_object_services(registry_id, rows, Layout::REGISTER_COLLECTIONS, "register")
+    }
+
+    /// Recover a catalogue's correlation UUID from other catalogue members of
+    /// the selected extension. A register or a document can use a different UUID.
+    pub fn from_catalogue_services<'a>(
+        registry_id: Uuid,
+        rows: impl IntoIterator<Item = &'a [u8]>,
+    ) -> Result<Self> {
+        Self::from_object_services(registry_id, rows, CatalogueLayout::COLLECTIONS, "catalogue")
+    }
+
+    fn from_object_services<'a>(
+        registry_id: Uuid,
+        rows: impl IntoIterator<Item = &'a [u8]>,
+        collection_ids: &[&str],
+        family: &str,
     ) -> Result<Self> {
         let prefix = format!("\u{feff}{},\r\n", Layout::OBJECT_DELTA);
         let mut ids = BTreeSet::new();
@@ -252,14 +280,14 @@ impl ObjectDeltaContext {
                 if collections
                     .iter()
                     .map(|entry| entry.at(&[0]).and_then(Brace::as_atom))
-                    .eq(Layout::REGISTER_COLLECTIONS.iter().copied().map(Some))
+                    .eq(collection_ids.iter().copied().map(Some))
                 {
                     ids.insert(parse_id(correlation)?);
                 }
             }
         }
         if ids.len() != 1 {
-            bail!("expected a single correlation UUID in existing register service records");
+            bail!("expected a single correlation UUID in existing {family} service records");
         }
         Ok(Self {
             registry_id,
@@ -279,6 +307,48 @@ impl ObjectDeltaContext {
             Layout::OBJECT_DELTA,
             &brace_list![Brace::num(1), Brace::list(fields), empty()],
         ))
+    }
+
+    /// The service payload for a first enum-reference field on an adopted catalogue.
+    /// The caller supplies the field and target identities resolved by DBNames.
+    pub fn catalogue_enum_field(&self, field: &AdoptedCatalogEnumField<'_>) -> Result<Vec<u8>> {
+        checked_id(field.id)?;
+        if field.field_number == 0 || field.enum_number == 0 || field.name.is_empty() {
+            bail!("adopted catalogue field lacks an allocated field, enumeration or name");
+        }
+        let localized = field
+            .synonyms
+            .iter()
+            .flat_map(|(language, caption)| [Brace::str(*language), Brace::str(*caption)])
+            .collect();
+        let attribute = brace_list![
+            Brace::uuid(CatalogueLayout::ATTRIBUTE),
+            brace_list![
+                Brace::atom(field.id),
+                Brace::str(format!("Fld{}", field.field_number)),
+                Brace::str(format!("REF(Enum{})", field.enum_number)),
+                Brace::str(field.name),
+                Brace::num(0),
+                Brace::num(0),
+                counted(localized, field.synonyms.len()),
+                Brace::num(1),
+                Brace::num(0)
+            ]
+        ];
+        let collections = [
+            brace_list![
+                Brace::uuid(CatalogueLayout::COLLECTIONS[0]),
+                Brace::num(1),
+                attribute
+            ],
+            brace_list![Brace::uuid(CatalogueLayout::COLLECTIONS[1]), Brace::num(0)],
+        ];
+        self.record(vec![
+            counted(collections.to_vec(), collections.len()),
+            empty(),
+            empty(),
+            empty(),
+        ])
     }
 
     /// The row keyed by the base defined-type descriptor, for a single added member.
@@ -585,6 +655,53 @@ mod tests {
         let duplicate = row(2, contributors[1].clone());
         assert!(
             ObjectDeltaContext::from_register_services(peer.registry_id, [duplicate.as_slice()])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn catalogue_enum_service_matches_native_shape_and_recovers_its_own_context() {
+        let context = ObjectDeltaContext {
+            registry_id: Uuid::from_u128(1),
+            correlation_id: Uuid::from_u128(2),
+        };
+        let payload = context
+            .catalogue_enum_field(&AdoptedCatalogEnumField {
+                id: Uuid::from_u128(3),
+                field_number: 99,
+                enum_number: 88,
+                name: "State",
+                synonyms: &[("en", "State")],
+            })
+            .unwrap();
+        let text = std::str::from_utf8(&payload).unwrap();
+        let (class, body) = text.split_once(",\r\n").unwrap();
+        assert_eq!(class.strip_prefix('\u{feff}'), Some(Layout::OBJECT_DELTA));
+        let expected = br#"{1,
+{00000000-0000-0000-0000-000000000001,00000000-0000-0000-0000-000000000002,
+{2,
+{cf4abea7-37b2-11d4-940f-008048da11f9,1,
+{fbd478f7-e93e-4eb4-8f67-28a24b7a8651,
+{00000000-0000-0000-0000-000000000003,"Fld99","REF(Enum88)","State",0,0,{1,"en","State"},1,0}}},
+{932159f9-95b2-4e76-a8dd-8849fe5c5ded,0}},{0},{0},{0}},{0}}"#;
+        assert_eq!(
+            parse_row(body.as_bytes()).unwrap(),
+            parse_row(expected).unwrap()
+        );
+        let register = ObjectDeltaContext {
+            registry_id: context.registry_id,
+            correlation_id: Uuid::from_u128(4),
+        }
+        .register(Uuid::from_u128(5), Uuid::from_u128(6))
+        .unwrap();
+        let recovered = ObjectDeltaContext::from_catalogue_services(
+            context.registry_id,
+            [register.as_slice(), payload.as_slice()],
+        )
+        .unwrap();
+        assert_eq!(recovered.correlation_id, context.correlation_id);
+        assert!(
+            ObjectDeltaContext::from_catalogue_services(context.registry_id, [register.as_slice()])
                 .is_err()
         );
     }
