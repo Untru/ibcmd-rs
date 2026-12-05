@@ -542,6 +542,22 @@ class Controls(unittest.TestCase):
         for name in RUNNER.CACHE_ORDER:
             self.assertEqual(str(uuid.UUID(name[:-3])),name[:-3])
 
+    def test_cct_own_attribute_uses_measured_order_not_catalog_donor_order(self):
+        for eol in (b'\n',b'\r\n'):
+            prefix=b'\t\t<Use>ForItem</Use>'+eol
+            suffix=b'\t\t<Indexing>DontIndex</Indexing>'+eol
+            self.assertEqual(RUNNER.canonical_cct_attribute(prefix+suffix,eol),suffix+prefix)
+            with self.assertRaises(RuntimeError):
+                RUNNER.canonical_cct_attribute(prefix+b'<Other/>'+eol+suffix,eol)
+
+    def test_source_mismatch_preserves_only_bounded_first_xml_diff(self):
+        before={'owner.xml':b'<Use>ForItem</Use>\n<Indexing>DontIndex</Indexing>\n','same.xml':b'<Same/>'}
+        after={'owner.xml':b'<Indexing>DontIndex</Indexing>\n<Use>ForItem</Use>\n','same.xml':b'<Same/>'}
+        result=RUNNER.source_difference(before,after)
+        self.assertEqual([r['path'] for r in result['changed']],['owner.xml'])
+        self.assertEqual(result['first_xml_difference']['path'],'owner.xml')
+        self.assertIn('<Indexing>DontIndex</Indexing>',result['first_xml_difference']['diff'])
+
     def test_recovery_artifact_location_is_backend_specific(self):
         case=object.__new__(RUNNER.Case)
         with tempfile.TemporaryDirectory() as folder:

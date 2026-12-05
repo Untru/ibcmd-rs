@@ -7,8 +7,10 @@ Dry-run by default. No native platform process and no private source trees.
 """
 import argparse
 import base64
+import difflib
 import hashlib
 import importlib.util
+from itertools import islice
 import io
 import json
 import os
@@ -153,6 +155,15 @@ def initial_source(fixtures, profile, register_only=False):
     return result
 
 
+def canonical_cct_attribute(attr,eol):
+    # CharacteristicType Attribute uses the measured Indexing, Use order
+    # (objects_export.rs), unlike the Catalog field used as a clean donor.
+    pattern=rb'(?m)^([ \t]*<Use>ForItem</Use>)'+re.escape(eol)+rb'([ \t]*<Indexing>DontIndex</Indexing>)'+re.escape(eol)
+    result,count=re.subn(pattern,lambda match:match[2]+eol+match[1]+eol,attr)
+    require(count==1,'CCT donor property order differs from the measured translation')
+    return result
+
+
 def add_field(fixtures, profile, source, owner, attribute):
     name, identity = attribute
     require(re.fullmatch(r'[A-Za-z][A-Za-z0-9]+', name) and isinstance(identity, uuid.UUID),
@@ -172,6 +183,7 @@ def add_field(fixtures, profile, source, owner, attribute):
         require(b'<Use>' not in attr, 'plain owner donor contains hierarchical usage')
     else:
         require(attr.count(b'<Use>ForItem</Use>') == 1, 'hierarchical attribute wrapper differs')
+        attr=canonical_cct_attribute(attr,eol)
     require(attr.count(b'<Indexing>DontIndex</Indexing>') == 1 and str(identity).encode() not in original,
             'unexpected direct field index or identity')
     result = dict(source)
@@ -201,6 +213,22 @@ def without_field(source, owner, attribute, original):
     result = dict(source)
     result[path] = original[path]
     return result
+
+
+def source_difference(expected,actual):
+    changed=sorted(path for path in expected.keys()&actual.keys() if expected[path]!=actual[path])
+    report={'missing':sorted(expected.keys()-actual.keys()),'extra':sorted(actual.keys()-expected.keys()),
+            'changed':[{'path':path,'expected_sha256':hashlib.sha256(expected[path]).hexdigest(),
+                        'actual_sha256':hashlib.sha256(actual[path]).hexdigest()} for path in changed]}
+    # These trees are small generated public/synthetic fixtures. Retain only
+    # the first XML difference, bounded, not another full source tree or DB.
+    path=next((path for path in changed if path.endswith('.xml')),None)
+    if path is not None:
+        lines=difflib.unified_diff(expected[path].decode('utf-8-sig','replace').splitlines(),
+                                   actual[path].decode('utf-8-sig','replace').splitlines(),
+                                   fromfile='expected',tofile='actual',n=2)
+        report['first_xml_difference']={'path':path,'diff':'\n'.join(islice(lines,80))[:8192]}
+    return report
 
 
 def xdto_xml(snapshot):
@@ -1510,6 +1538,9 @@ class Case(OWNER.Case):
         out=self.run/(label+'-export')
         self.export(label+'-export',out)
         actual=REF.source_tree(out)
+        if actual!=target:
+            self.receipt[label+'-source-difference']=source_difference(target,actual)
+            self.record()
         require(actual==target,'canonical owner source differs from the independently prepared edit')
         next_cdi=OWN.dump_info((out/'ConfigDumpInfo.xml').read_bytes(),self.profile)
         cdi_delta(cdi,next_cdi,owner,attr,adding,snapshot)
