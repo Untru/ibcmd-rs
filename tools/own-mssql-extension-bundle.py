@@ -24,6 +24,7 @@ PG=importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(PG)
 UPDATE,PHYS,SQL,OWN,LAB,HELPER=PG.UPDATE,PG.PHYS,PG.SQL,PG.OWN,PG.LAB,PG.HELPER
 require=UPDATE.require
 TRANSFER_MODE='synthetic_pg_to_mssql_read_only_projection'
+EMPTY_MODE='own_empty_mssql_extension_inventory'
 TRANSFER_FIELDS={'profile','build_info','binary_sha256','witness_proof','seed_proof','update_proof',
     'post_update_snapshot_sha256','post_update_scope_catalog_sha256','graph_proof','restored_exact',
     'comparison_mode','native_raw_or_rowversion_parity_claimed','tables'}
@@ -202,7 +203,7 @@ class Case(PG.Case):
     def __init__(self,args,root,root_identity,transfer,peak):
         PHYS.Case.__init__(self,args,root,root_identity,'mssql',args.profile,transfer['proof'],peak)
         self.transfer=transfer
-        self.receipt.update(scope='synthetic-mssql-extension-bundle',graph_transfer_sha256=transfer['sha'],
+        self.receipt.update(scope=EMPTY_MODE if args.empty_only else 'synthetic-mssql-extension-bundle',graph_transfer_sha256=transfer['sha'],
                             native_raw_or_rowversion_parity_claimed=False)
 
     def capture(self,label):
@@ -336,6 +337,14 @@ class Case(PG.Case):
         require(result.returncode==0 and result.stdout==b'' and not result.stderr,'empty separator result differs')
         UPDATE.exact_snapshot(initial,self.capture('data-separation-empty-after'))
         self.receipt['data_separation_empty_exact']=True; self.record()
+        if self.args.empty_only:
+            require(not self.transfer['expected'] and self.transfer['sha'] is None,'empty-only mode has a graph')
+            self.bundle('empty-bundle-absent',initial,mode='absent')
+            self.bundle('empty-bundle-existing',initial,mode='empty')
+            self.bundle('occupied',initial,mode='occupied',refusal='[ERROR] output directory is not empty: {path}'+SUFFIX)
+            self.receipt.update(success=True,positive_bundles=2,children=0,refusals=1,native_invocations=0,
+                                comparison_mode=EMPTY_MODE,native_raw_or_rowversion_parity_claimed=False); self.record()
+            return
         seeded=self.seed(initial)
         self.bundle('bundle',seeded,mode='empty' if self.profile=='8.5.1.1529' else 'absent')
         self.bundle('occupied',seeded,mode='occupied',refusal='[ERROR] output directory is not empty: {path}'+SUFFIX)
@@ -352,7 +361,8 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--binary',type=Path,required=True); p.add_argument('--binary-sha256',required=True); p.add_argument('--commit',required=True)
     p.add_argument('--sqlcmd',type=Path,required=True); p.add_argument('--profile',choices=UPDATE.PROFILES,required=True)
-    p.add_argument('--graph',type=Path,required=True); p.add_argument('--graph-sha256',required=True)
+    p.add_argument('--graph',type=Path); p.add_argument('--graph-sha256')
+    p.add_argument('--empty-only',action='store_true',help='test only a genuinely empty own-created database, without synthetic graph seeding')
     p.add_argument('--execute',action='store_true'); p.add_argument('--confirm-owned-targets',action='store_true'); args=p.parse_args()
     require(__debug__ and os.name=='nt' and LAB.resolve(strict=True).drive.upper()=='F:','owned F lab required')
     require(re.fullmatch(r'[0-9a-f]{40}',args.commit) and re.fullmatch(r'[0-9a-f]{64}',args.binary_sha256),'complete sealed build digests required')
@@ -362,16 +372,21 @@ def main():
     env={k:v for k,v in os.environ.items() if not k.upper().startswith(('IBCMD_','V8','ONEC','JAVA_','JDK_','EDT_'))}; env['PATH']=''
     build=json.loads(subprocess.check_output([str(args.binary),'build-info'],env=env,timeout=30))
     require(build.get('package')=='ibcmd-rs' and build.get('commit')==args.commit and build.get('dirty') is False,'sealed build differs')
-    transfer=read_transfer(args.graph,args.graph_sha256,args.profile,args.commit,args.binary_sha256)
+    if args.empty_only:
+        require(args.graph is None and args.graph_sha256 is None,'empty-only mode does not consume a graph')
+        transfer={'proof':{},'expected':{},'sha':None}; comparison_mode=EMPTY_MODE
+    else:
+        require(args.graph is not None and args.graph_sha256 is not None,'exact graph and SHA required')
+        transfer=read_transfer(args.graph,args.graph_sha256,args.profile,args.commit,args.binary_sha256); comparison_mode=TRANSFER_MODE
     peak=3*SQL.GIB; eligible=shutil.disk_usage(LAB).free>=SQL.RESERVE+peak
     print(json.dumps({'profile':args.profile,'graph_sha256':transfer['sha'],'graph_proof':transfer['proof'],
-                      'eligible':eligible,'native_invocations':0,'comparison_mode':TRANSFER_MODE}),flush=True)
+                      'eligible':eligible,'native_invocations':0,'comparison_mode':comparison_mode}),flush=True)
     if not args.execute: return 0
     require(args.confirm_owned_targets and eligible,'owned confirmation and reserve required')
     root=LAB/('own-mssql-extension-bundle-'+uuid.uuid4().hex); root.mkdir(); root_identity=OWN.path_identity(root)
     require(root_identity[0].parent==OWN.path_identity(LAB)[0],'run escaped lab root')
     manifest={'build_info':build,'binary_sha256':args.binary_sha256,'runner_sha256':HELPER.sha(Path(__file__)),
-        'seed_script_sha256':HELPER.sha(Path(__file__).with_name('own-mssql-extension-bundle-seed.ps1')),'comparison_mode':TRANSFER_MODE,
+        'seed_script_sha256':None if args.empty_only else HELPER.sha(Path(__file__).with_name('own-mssql-extension-bundle-seed.ps1')),'comparison_mode':comparison_mode,
         'transfer_sha256':transfer['sha'],'native_invocations':0,'complete':False,'cases':[]}
     entry={'backend':'mssql','profile':args.profile,'success':False,'free_before_case':shutil.disk_usage(LAB).free}; manifest['cases'].append(entry)
     SQL.save(root/'manifest.json',manifest); print(root,flush=True)
@@ -396,7 +411,8 @@ def main():
                 case.cleanup()
                 entry.update(success=case.receipt.get('success',False),cleanup=case.receipt['cleanup'],receipt_sha256=HELPER.sha(case.run/'manifest.json'))
                 cleanup_ok=OWN.cleanup_complete(case.receipt)
-            require_same_transfer(transfer,read_transfer(args.graph,args.graph_sha256,args.profile,args.commit,args.binary_sha256))
+            if not args.empty_only:
+                require_same_transfer(transfer,read_transfer(args.graph,args.graph_sha256,args.profile,args.commit,args.binary_sha256))
         except Exception as error: entry.update(success=False,cleanup_error=str(error))
         entry['free_after_case']=shutil.disk_usage(LAB).free
         manifest['complete']=bool(entry['success'] and cleanup_ok); SQL.save(root/'manifest.json',manifest)

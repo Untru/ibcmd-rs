@@ -4,6 +4,8 @@ import importlib.util
 from pathlib import Path
 import sys
 import unittest
+from unittest import mock
+from types import SimpleNamespace
 
 sys.dont_write_bytecode=True
 spec=importlib.util.spec_from_file_location('bundle',Path(__file__).with_name('own-mssql-extension-bundle.py'))
@@ -33,6 +35,21 @@ def sample(profile):
 
 
 class TestProjection(unittest.TestCase):
+    def test_empty_only_never_seeds_a_graph(self):
+        case=mock.Mock()
+        case.args=SimpleNamespace(empty_only=True)
+        case.transfer={'proof':{},'expected':{},'sha':None}
+        case.receipt={}
+        case.config.return_value=SimpleNamespace(returncode=0,stdout=b'',stderr=b'')
+        case.capture.return_value={}
+        with mock.patch.object(RUN,'initializer'),mock.patch.object(RUN.UPDATE,'exact_snapshot'):
+            RUN.Case.run_case(case)
+        case.seed.assert_not_called()
+        self.assertEqual([call.args[0] for call in case.bundle.call_args_list],
+                         ['empty-bundle-absent','empty-bundle-existing','occupied'])
+        self.assertEqual(case.receipt['comparison_mode'],RUN.EMPTY_MODE)
+        self.assertEqual(case.receipt['children'],0)
+
     def test_reopened_transfer_requires_same_file_and_parent_even_with_same_bytes(self):
         original={'identity':('file',1),'parent':('directory',2),'sha':'a'*64,
                   'proof':{'name':'same'},'frozen':{'descriptor':'same'}}
