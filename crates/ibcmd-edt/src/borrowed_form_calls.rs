@@ -15,7 +15,7 @@ const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 #[derive(Default)]
 pub(crate) struct Calls {
     bindings: BTreeMap<(String, String), CallBinding>,
-    additional_root_events: BTreeMap<(String, String), Vec<String>>,
+    additional_events: BTreeMap<(Option<String>, String, String), String>,
     typed: bool,
 }
 
@@ -42,7 +42,7 @@ impl Calls {
         let mut calls = Self::default();
         let root = doc.root();
         let normalized = calls.prepare_element(root, &[root], base)?;
-        let normalized = calls.stage_root_events(root, &normalized)?;
+        let normalized = calls.stage_events(root, &normalized, &[root], None)?;
         Ok((serialize(&doc.with_root(normalized))?, calls))
     }
 
@@ -71,10 +71,12 @@ impl Calls {
         Ok(())
     }
 
-    fn stage_root_events(
+    fn stage_events(
         &mut self,
         source: &XmlElement,
         normalized: &XmlElement,
+        scope: &[&XmlElement],
+        owner: Option<&XmlElement>,
     ) -> Result<XmlElement, EdtError> {
         // The ordinary codec accepts one handler per event. Keep the first
         // handler as its anchor and restore the remaining extension calls
@@ -89,10 +91,11 @@ impl Calls {
                 let event = required_text(handler, "event")?;
                 let method = required_text(handler, "name")?;
                 if method.trim().is_empty() {
-                    return Err(EdtError::new("adopted root event handler name is empty"));
+                    return Err(EdtError::new("adopted event handler name is empty"));
                 }
-                let typed =
-                    schema_type(handler, &[source, handler])? == Some("EventHandlerExtension");
+                let mut handler_scope = scope.to_vec();
+                handler_scope.push(handler);
+                let typed = schema_type(handler, &handler_scope)? == Some("EventHandlerExtension");
                 let mode = child(handler, "callType")?
                     .map(leaf_text)
                     .transpose()?
@@ -105,12 +108,23 @@ impl Calls {
                             Some("Before" | "Override" | "ChangeAndValidate")
                         )
                     {
-                        return Err(EdtError::new("unsupported repeated adopted root event"));
+                        return Err(EdtError::new("unsupported repeated adopted event"));
                     }
-                    self.additional_root_events
-                        .entry((event, anchor.clone()))
-                        .or_default()
-                        .push(method);
+                    let owner_id = owner
+                        .map(|field| -> Result<String, EdtError> {
+                            let id = required_text(field, "id")?
+                                .parse::<i32>()
+                                .map_err(EdtError::source)?;
+                            Ok(id.to_string())
+                        })
+                        .transpose()?;
+                    if self
+                        .additional_events
+                        .insert((owner_id, event, anchor.clone()), method)
+                        .is_some()
+                    {
+                        return Err(EdtError::new("ambiguous adopted event owner"));
+                    }
                     continue;
                 }
                 first.insert(event, (method, typed.then_some(mode)));
@@ -227,13 +241,23 @@ impl Calls {
                 other => other.clone(),
             });
         }
-        Ok(element.with_children(nodes))
+        let normalized = element.with_children(nodes);
+        if element.name().raw() == "items"
+            && child(element, "type")?
+                .map(leaf_text)
+                .transpose()?
+                .as_deref()
+                == Some("CheckBoxField")
+            && schema_type(element, &namespaces)? == Some("FormField")
+        {
+            return self.stage_events(element, &normalized, &namespaces, Some(element));
+        }
+        Ok(normalized)
     }
 
     pub(crate) fn restore(&self, root: &XmlElement) -> Result<XmlElement, EdtError> {
         let mut counts = BTreeMap::new();
-        let root = self.restore_root_events(root)?;
-        let result = self.restore_element(&root, &mut counts)?;
+        let result = self.restore_element(root, &mut counts)?;
         if self
             .bindings
             .iter()
@@ -246,12 +270,14 @@ impl Calls {
         Ok(result)
     }
 
-    fn restore_root_events(&self, root: &XmlElement) -> Result<XmlElement, EdtError> {
-        if self.additional_root_events.is_empty() {
-            return Ok(root.clone());
-        }
-        let events = child(root, "Events")?
-            .ok_or_else(|| EdtError::new("generated form lost its root events"))?;
+    fn restore_events(
+        &self,
+        owner: &XmlElement,
+        owner_id: Option<&str>,
+    ) -> Result<Option<XmlElement>, EdtError> {
+        let Some(events) = child(owner, "Events")? else {
+            return Ok(None);
+        };
         let mut nodes = Vec::new();
         for node in events.children() {
             let indent = nodes
@@ -264,19 +290,19 @@ impl Calls {
             if let XmlNode::Element(event) = node
                 && event.name().raw() == "Event"
                 && let Some(name) = attribute(event, "name")
-                && let Some(extra) = self
-                    .additional_root_events
-                    .get(&(name.to_owned(), handler_text(event)))
+                && let Some(method) = self.additional_events.get(&(
+                    owner_id.map(str::to_owned),
+                    name.to_owned(),
+                    handler_text(event),
+                ))
             {
-                for method in extra {
-                    nodes.extend(indent.clone());
-                    nodes.push(XmlNode::Element(
-                        event.with_children(vec![XmlNode::Text(XmlText::new(method))]),
-                    ));
-                }
+                nodes.extend(indent);
+                nodes.push(XmlNode::Element(
+                    event.with_children(vec![XmlNode::Text(XmlText::new(method))]),
+                ));
             }
         }
-        Ok(replace_child(root, events.with_children(nodes)))
+        Ok(Some(replace_child(owner, events.with_children(nodes))))
     }
 
     fn restore_element(
@@ -284,6 +310,19 @@ impl Calls {
         element: &XmlElement,
         counts: &mut BTreeMap<(String, String), usize>,
     ) -> Result<XmlElement, EdtError> {
+        let owner_id = match element.name().raw() {
+            "Form" => Some(None),
+            "CheckBoxField" => attribute(element, "id").map(Some),
+            _ => None,
+        };
+        let restored = if let Some(id) = owner_id
+            && !self.additional_events.is_empty()
+        {
+            self.restore_events(element, id)?
+        } else {
+            None
+        };
+        let element = restored.as_ref().unwrap_or(element);
         let event_name = match element.name().raw() {
             "Event" => attribute(element, "name"),
             "Action" => Some(""),
@@ -397,6 +436,29 @@ fn validate_type_only(element: &XmlElement, scope: &[&XmlElement]) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_checkbox_events_stay_with_their_control_id() {
+        let source =
+            include_bytes!("../tests/fixtures/extension-adoption/checkbox-interceptors.form");
+        let (normalized, calls) = Calls::prepare(source).unwrap();
+        let normalized = std::str::from_utf8(&normalized).unwrap();
+        assert_eq!(normalized.matches("<event>OnChange</event>").count(), 2);
+        assert!(
+            !normalized.contains("ProbeFirstAfter") && !normalized.contains("ProbeSecondAfter")
+        );
+        let designer = XmlReader::from_slice(br#"<Form><ChildItems>
+            <CheckBoxField name="SecondFlag" id="10"><Events><Event name="OnChange">ProbeValidate</Event></Events></CheckBoxField>
+            <CheckBoxField name="FirstFlag" id="4"><Events><Event name="OnChange">ProbeValidate</Event></Events></CheckBoxField>
+            </ChildItems></Form>"#).unwrap();
+        let output = calls.restore(designer.root()).unwrap();
+        let output = serialize(&designer.with_root(output)).unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
+        let (second, first) = output.split_once("name=\"FirstFlag\"").unwrap();
+        assert!(second.contains(r#"callType="After">ProbeSecondAfter</Event>"#));
+        assert!(first.contains(r#"callType="After">ProbeFirstAfter</Event>"#));
+        assert_eq!(output.matches("callType=\"ChangeAndValidate\"").count(), 2);
+    }
 
     fn body(child: &str) -> String {
         format!(r#"<form:Form xmlns:form="{FORM}" xmlns:xsi="{XSI}">{child}</form:Form>"#)

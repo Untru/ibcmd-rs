@@ -391,13 +391,13 @@ fn edt_extension_adoption_rejects_inconsistent_compound_controls() {
             "DocumentJournals/ProbeJournal/Forms/InheritedList/Form.form",
             "<callType>After</callType>",
             "<callType>Before</callType>",
-            "unsupported repeated adopted root event",
+            "unsupported repeated adopted event",
         ),
         (
             "DocumentJournals/ProbeJournal/Forms/InheritedList/Form.form",
             "<name>ProbeAfter</name>",
             "<name/>",
-            "adopted root event handler name is empty",
+            "adopted event handler name is empty",
         ),
     ] {
         let path = format!("src/{path}");
