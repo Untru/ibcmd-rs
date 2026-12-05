@@ -16,8 +16,10 @@ pub mod first_install_package;
 pub use ibcmd_dump_readers::extension::{adoption, predefined};
 pub mod root;
 
+pub(crate) mod adopted_type_witness;
 pub(crate) mod base_context;
 pub(crate) mod build;
+pub(crate) mod inherited_form_body;
 
 // The extension exporter owns process-global model settings. In-process
 // tests in different root modules must not run it concurrently.

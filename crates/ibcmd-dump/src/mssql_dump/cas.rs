@@ -164,14 +164,33 @@ pub struct CasManifest {
     identity: crate::mssql_extension_stage::ConfigInfoIdentity,
 }
 
+#[derive(Clone, Copy)]
+enum CasReadMode {
+    Standard,
+    SqlDependencyScan,
+}
+
 impl CasManifest {
     pub fn decode(packed_root: &[u8]) -> std::result::Result<Self, CasGraphError> {
+        Self::decode_for(packed_root, CasReadMode::Standard)
+    }
+
+    fn decode_for(
+        packed_root: &[u8],
+        mode: CasReadMode,
+    ) -> std::result::Result<Self, CasGraphError> {
         let plain = inflate_bounded(packed_root, MAX_CAS_MANIFEST_BYTES)
             .map_err(CasGraphError::InvalidRootCompression)?;
         let text = std::str::from_utf8(&plain).map_err(|error| {
             CasGraphError::InvalidManifest(format!("manifest is not UTF-8: {error}"))
         })?;
-        let decoded = crate::mssql_extension_stage::validate_configinfo_manifest(text.as_bytes())
+        let validate = match mode {
+            CasReadMode::Standard => crate::mssql_extension_stage::validate_configinfo_manifest,
+            CasReadMode::SqlDependencyScan => {
+                crate::mssql_extension_stage::validate_read_only_sql_configinfo_manifest
+            }
+        };
+        let decoded = validate(text.as_bytes())
             .map_err(|error| CasGraphError::InvalidManifest(error.to_string()))?;
         let mut names = BTreeSet::new();
         let mut entries = Vec::with_capacity(decoded.entries.len());
@@ -215,12 +234,20 @@ pub fn resolve_cas_storage_image(
     root_hash: CasHash,
     rows: impl IntoIterator<Item = CasStorageRow>,
 ) -> std::result::Result<StorageImage, CasGraphError> {
+    resolve_sql_cas_storage_image(root_hash, rows, CasReadMode::Standard)
+}
+
+fn resolve_sql_cas_storage_image(
+    root_hash: CasHash,
+    rows: impl IntoIterator<Item = CasStorageRow>,
+    mode: CasReadMode,
+) -> std::result::Result<StorageImage, CasGraphError> {
     let source_profile = StorageProfileId::parse("storage:mssql-configcas")
         .expect("static CAS storage profile is valid");
     let provenance = StorageProvenance::new(&format!("mssql:configcas-root:{root_hash}"))
         .expect("CAS root provenance is bounded and valid");
     let origin = StorageOrigin::new(source_profile, provenance);
-    resolve_cas_storage_image_with_origin(root_hash, rows, origin)
+    resolve_cas_storage_image_for(root_hash, rows, origin, mode)
 }
 
 /// Shared graph validation; each container adapter supplies its own provenance.
@@ -229,6 +256,15 @@ pub fn resolve_cas_storage_image_with_origin(
     root_hash: CasHash,
     rows: impl IntoIterator<Item = CasStorageRow>,
     origin: StorageOrigin,
+) -> std::result::Result<StorageImage, CasGraphError> {
+    resolve_cas_storage_image_for(root_hash, rows, origin, CasReadMode::Standard)
+}
+
+fn resolve_cas_storage_image_for(
+    root_hash: CasHash,
+    rows: impl IntoIterator<Item = CasStorageRow>,
+    origin: StorageOrigin,
+    mode: CasReadMode,
 ) -> std::result::Result<StorageImage, CasGraphError> {
     let mut by_hash = BTreeMap::new();
     let mut row_count = 0_usize;
@@ -262,7 +298,7 @@ pub fn resolve_cas_storage_image_with_origin(
         });
     }
     validate_content_hash(root)?;
-    let manifest = CasManifest::decode(&root.packed)?;
+    let manifest = CasManifest::decode_for(&root.packed, mode)?;
 
     let mut entries = Vec::with_capacity(manifest.entries.len());
     let mut retained_bytes = 0_usize;
@@ -355,6 +391,42 @@ pub fn fetch_cas_storage_image_layered(
     root_hash: CasHash,
     supplied: Vec<CasStorageRow>,
 ) -> Result<(StorageImage, CasManifest)> {
+    fetch_cas_storage_image_for(
+        sql,
+        database,
+        table,
+        root_hash,
+        supplied,
+        CasReadMode::Standard,
+    )
+}
+
+/// Reads a persisted SQL extension graph for dependency inspection, including
+/// legacy formats whose write and activation paths require the standard decoder.
+pub fn fetch_sql_cas_dependency_image(
+    sql: &SqlExec,
+    database: &str,
+    root_hash: CasHash,
+) -> Result<StorageImage> {
+    Ok(fetch_cas_storage_image_for(
+        sql,
+        database,
+        MssqlStorageTable::ConfigCas,
+        root_hash,
+        Vec::new(),
+        CasReadMode::SqlDependencyScan,
+    )?
+    .0)
+}
+
+fn fetch_cas_storage_image_for(
+    sql: &SqlExec,
+    database: &str,
+    table: MssqlStorageTable,
+    root_hash: CasHash,
+    supplied: Vec<CasStorageRow>,
+    mode: CasReadMode,
+) -> Result<(StorageImage, CasManifest)> {
     if !table.is_content_addressed() {
         bail!(
             "{} is not a content-addressed storage table",
@@ -382,7 +454,7 @@ pub fn fetch_cas_storage_image_layered(
         }
     };
     validate_content_hash(&root_row)?;
-    let manifest = CasManifest::decode(&root_row.packed)?;
+    let manifest = CasManifest::decode_for(&root_row.packed, mode)?;
     let referenced = manifest.referenced_hashes();
     if referenced.contains(&root_hash) {
         bail!("CAS root {root_hash} references itself");
@@ -417,7 +489,7 @@ pub fn fetch_cas_storage_image_layered(
             .map(CasStorageRow::try_from_binary)
             .collect::<std::result::Result<Vec<_>, _>>()?,
     );
-    let image = resolve_cas_storage_image(root_hash, rows)
+    let image = resolve_sql_cas_storage_image(root_hash, rows, mode)
         .context("failed to resolve selected CAS root")?;
     Ok((image, manifest))
 }
@@ -872,6 +944,10 @@ mod tests {
     }
 
     fn manifest(entries: &[(&str, CasHash)]) -> CasStorageRow {
+        manifest_with_format(entries, 80_324)
+    }
+
+    fn manifest_with_format(entries: &[(&str, CasHash)], storage_format: u32) -> CasStorageRow {
         assert!(
             !entries.is_empty(),
             "a native configinfo always maps its root UUID"
@@ -889,10 +965,34 @@ mod tests {
             .map(|(name, hash)| format!(",\"{}\",{}", name.replace('"', "\"\""), base64(*hash)))
             .collect::<String>();
         row(format!(
-            "{{0,{{216,0,{{80324,0}}}}}},\r\n{{2,{configuration_id},}},\r\n{{{}{fields}}}",
+            "{{0,{{216,0,{{{storage_format},0}}}}}},\r\n{{2,{configuration_id},}},\r\n{{{}{fields}}}",
             mappings.len()
         )
         .as_bytes())
+    }
+
+    #[test]
+    fn general_cas_resolution_refuses_legacy_sql_dependency_manifests() {
+        let content = row(b"dependency configuration");
+        let root = manifest_with_format(&[("dependency", content.hash)], 80_313);
+        assert!(matches!(
+            CasManifest::decode(&root.packed),
+            Err(CasGraphError::InvalidManifest(_))
+        ));
+        assert!(matches!(
+            resolve_cas_storage_image(root.hash, [root.clone(), content.clone()]),
+            Err(CasGraphError::InvalidManifest(_))
+        ));
+        let image = resolve_sql_cas_storage_image(
+            root.hash,
+            [root, content],
+            CasReadMode::SqlDependencyScan,
+        )
+        .unwrap();
+        assert!(image.entries().iter().any(|entry| {
+            entry.logical_name().as_str() == "dependency"
+                && entry.unpacked_payload() == b"dependency configuration"
+        }));
     }
 
     #[test]

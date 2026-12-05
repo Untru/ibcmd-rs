@@ -306,6 +306,11 @@ fn catalog_items(items: &[&Element], code: CodeType) -> Result<Vec<Row>> {
     items
         .iter()
         .map(|item| {
+            let extension_state = match text(item, "ExtensionState") {
+                "" | "Native" => "0",
+                "AdoptedCheck" => "2",
+                state => bail!("unsupported catalog predefined item extension state {state}"),
+            };
             let mut row = Row::new(vec![
                 predefined_ref(&item_id(item)?),
                 bool_value(flag(item, "IsFolder")),
@@ -313,7 +318,7 @@ fn catalog_items(items: &[&Element], code: CodeType) -> Result<Vec<Row>> {
                 string_value(text(item, "Name")),
                 code.value(item),
                 string_value(text(item, "Description")),
-                number_value("0"),
+                number_value(extension_state),
             ]);
             row.children = catalog_items(&child_items(item), code)?;
             Ok(row)
@@ -712,4 +717,34 @@ fn calculation_list(
         vec![Column::new(1, "", ref_pattern(), 0)]
     };
     Ok(value_table_value(&columns, &rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_predefined_items_preserve_extension_state() -> Result<()> {
+        let items = parse_element_tree(
+            br#"<PredefinedData>
+                <Item id="e3b86488-72fb-4dcd-948f-69287e360543">
+                    <Name>ControlledItem</Name>
+                    <ExtensionState>AdoptedCheck</ExtensionState>
+                    <ChildItems>
+                        <Item id="6e4fdb56-8a2a-4ac4-9d71-6139cf5fdbe8">
+                            <Name>NativeItem</Name>
+                            <ExtensionState>Native</ExtensionState>
+                        </Item>
+                    </ChildItems>
+                </Item>
+            </PredefinedData>"#,
+        )?;
+        let rows = catalog_items(
+            &items.children_named("Item").collect::<Vec<_>>(),
+            CodeType::Number { length: 0 },
+        )?;
+        assert_eq!(rows[0].values.last(), Some(&number_value("2")));
+        assert_eq!(rows[0].children[0].values.last(), Some(&number_value("0")));
+        Ok(())
+    }
 }

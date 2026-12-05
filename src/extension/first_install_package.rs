@@ -125,9 +125,21 @@ impl FirstInstallPackage {
         let base = base_source
             .map(|root| super::base_context::read(root, version))
             .transpose()?;
-        let context = crate::metadata_model::DescriptorContext::new(root, version.as_str())?;
-        let verified_configuration =
-            super::build::verify_source(root, &entries, version, base.as_ref(), &context.index)?;
+        let (descriptors, projected_forms) =
+            crate::mssql::empty_stage::prepare_empty_stage_verification_context(
+                root,
+                Some(version.as_str()),
+                base.as_ref(),
+            )?;
+        let verified_configuration = super::build::verify_source(
+            root,
+            &entries,
+            version,
+            base.as_ref(),
+            &descriptors,
+            &super::adopted_type_witness::DescriptorOverrides::new(),
+            &projected_forms,
+        )?;
         self.bind_verified_source(&verified_configuration, version)
     }
 
@@ -203,7 +215,7 @@ pub fn compile_source(
     version: InfobaseConfigSourceVersion,
     base_source: Option<&Path>,
 ) -> Result<VerifiedFirstInstallPackage> {
-    let compilation = super::build::patch_with_base(root, version, base_source)?;
+    let compilation = super::build::patch_with_context(root, version, base_source, None)?;
     let rows = compilation
         .patch
         .into_compiled()?

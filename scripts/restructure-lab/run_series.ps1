@@ -15,7 +15,7 @@ $env:PYTHONUTF8 = '1'; $env:PYTHONIOENCODING = 'utf-8'
 if ($Database -notmatch '^ibcmd_rs_04_ddl_[a-z0-9_]+$') { throw "lab databases only: ibcmd_rs_04_ddl_* (got $Database)" }
 . "$PSScriptRoot\native_lock.ps1"
 $lab = if ($env:DDL_LAB) { $env:DDL_LAB } else { 'F:\ibcmd\lab\04\restructure' }
-$ibcmd = 'C:\Program Files\1cv8\8.3.27.2214\bin\ibcmd.exe'
+$ibcmd = Get-LabIbcmd '8327'
 foreach ($c in ($Cases -split ",")) {
     "=== case $c  ($(Get-Date -Format s)) ==="
     python "$PSScriptRoot\edit_tree.py" $c
