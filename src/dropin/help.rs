@@ -461,7 +461,7 @@ pub fn infobase_help(program: &str) -> String {
 
 {unsupported}
         параметры export --file, --archive; --base и --sync с --extension
-        параметр import --out; --extension у import files и config load
+        параметр import --out; --extension у import files
         параметр apply --sqlcmd для основной конфигурации
         общие параметры --pid, --remote
         режимы {modes}

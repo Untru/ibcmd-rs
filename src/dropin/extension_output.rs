@@ -126,6 +126,46 @@ impl Drop for Stage {
     }
 }
 
+/// A private temporary payload using the same custody as atomic exports but
+/// never published as a user destination. The callback owns only its payload.
+pub(super) fn with_private_payload<T>(render: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let parent = std::env::temp_dir().canonicalize()?;
+    validate_unlinked_path(&parent)?;
+    let parent_guard = open_parent_guard(&parent)?;
+    let path = crate::mssql_extension_export::prepare_atomic_staging_root(&parent.join("extension-transition"))?;
+    let identity = directory_identity(&path).with_context(|| {
+        format!("unbound transition stage preserved at {}", path.display())
+    })?;
+    let mut stage = Stage { path, identity, payload_identity: None, preserve: false };
+    let (payload, payload_identity) = stage.create_payload()?;
+    let stage_guard = open_parent_guard(&stage.path)?;
+    let payload_guard = open_parent_guard(&payload)?;
+    let result = render(&payload);
+    // Do not follow or delete an unexpected link in a failed renderer's tree.
+    fn verify_tree(path: &Path) -> Result<()> {
+        validate_unlinked_path(path)?;
+        for child in fs::read_dir(path)? {
+            let child = child?;
+            validate_unlinked_path(&child.path())?;
+            let kind = child.file_type()?;
+            if kind.is_dir() {
+                verify_tree(&child.path())?;
+            } else {
+                ensure!(kind.is_file(), "unexpected transition scratch entry");
+            }
+        }
+        Ok(())
+    }
+    if let Err(error) = stage.require_payload(&payload, &payload_identity).and_then(|()| verify_tree(&payload)) {
+        stage.preserve = true;
+        return Err(error.context(format!("transition stage preserved at {}", stage.path.display())));
+    }
+    drop(payload_guard);
+    drop(stage_guard);
+    drop(parent_guard);
+    result
+}
+
 /// Bind the actual directory moved to the backup path, or revalidate that
 /// bound identity before any rename or cleanup. A link, replacement or
 /// missing witness is never eligible for restoration into the output path.

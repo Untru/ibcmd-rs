@@ -37,6 +37,7 @@ mod data_separation;
 mod export_queries;
 mod extension;
 pub(crate) mod extension_bundle;
+mod extension_bundle_import;
 pub(crate) mod extension_output;
 mod extension_query;
 pub(crate) mod extension_save;
@@ -900,8 +901,14 @@ fn run_load(mut request: LoadRequest) -> i32 {
         LOAD.start();
         return LOAD.fail_with(&message, report.as_deref());
     }
-    let args = load_args(&request);
     LOAD.start();
+    if request.common.extension.is_some() {
+        return match extension_bundle_import::load(&request) {
+            Ok(value) => LOAD.succeed(report.as_deref(), &value),
+            Err(error) => LOAD.fail_with(&format!("{error:#}"), report.as_deref()),
+        };
+    }
+    let args = load_args(&request);
     match crate::infobase::load_config(&args) {
         Ok(value) => LOAD.succeed(report.as_deref(), &value),
         Err(error) => LOAD.fail_with(&format!("{error:#}"), report.as_deref()),

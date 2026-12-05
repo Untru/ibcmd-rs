@@ -274,8 +274,7 @@ const SAVE_OPTIONS: &[OptSpec] = &[
     valued(Opt::Extension, &["extension"], Some('e')),
 ];
 
-/// `config load`: the main configuration replaced by a `.cf`; an
-/// extension's is refused.
+/// `config load`: the main `.cf` or a checked existing local extension `.cfe`.
 const LOAD_OPTIONS: &[OptSpec] = &[valued(Opt::Extension, &["extension"], Some('e'))];
 
 const CHECK_OPTIONS: &[OptSpec] = &[
@@ -1965,13 +1964,11 @@ fn parse_load(scan: &Scan) -> Result<Invocation, Refusal> {
             return Err(Refusal::UnsupportedServer(spelled.to_string()));
         }
     }
-    if let Some(spelled) = scan.spelled(Opt::Extension) {
-        return Err(Refusal::UnsupportedOption {
-            option: spelled.to_string(),
-            command: scan.command(),
-        });
-    }
-    let common = common(scan)?;
+    let common = if scan.has(Opt::Extension) {
+        local_read(scan, true, true)?
+    } else {
+        common(scan)?
+    };
     let path = match scan.arguments.as_slice() {
         [] => {
             return Err(Refusal::MissingValue(
@@ -3479,6 +3476,22 @@ mod tests {
                 assert!(message.contains("встроенный клиент"), "{message}");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_accepts_local_named_cfe_only() {
+        for dbms in ["--db-path=fixture", "--dbms=PostgreSQL", "--dbms=MSSQLServer"] {
+            match parse(&["config", "load", dbms, "--extension=E", "in.cfe"]) {
+                Ok(Invocation::Load(request)) => {
+                    assert_eq!(request.common.extension.as_deref(), Some("E"));
+                    assert_eq!(request.path, OsString::from("in.cfe"));
+                }
+                other => panic!("{dbms}: {other:?}"),
+            }
+        }
+        for option in ["--user=U", "--sqlcmd=x", "--ras-endpoint=x"] {
+            assert!(parse(&["config", "load", "--db-name=b", "--extension=E", option, "in.cfe"]).is_err());
         }
     }
 
