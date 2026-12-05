@@ -159,6 +159,28 @@ unrelated identities, data and caches across the transition.
 - **WHEN** a purported retired name instead binds to an active descriptor, existing field, conflicting physical position or unmatched deleted-list identity, or the census is incomplete
 - **THEN** the planner SHALL refuse before publication, without making that number available or changing the staged image or existing recovery state
 
+### Requirement: Retained independent information register attribute membership
+
+The planner SHALL admit only the typed unindexed own Attribute membership
+transition of a nonperiodical independent InformationRegister with a complete
+unchanged dimension/resource, recorder, generated-identity and stored-schema
+preimage. It SHALL preserve the existing RecordKey, RecordSet, keys and values
+and update the Record XDTO and registry member using the shared typed copy and
+publication mechanism. Exact-build allocation SHALL require a fully bound
+ledger and independently evidenced native lifetime policy for any historical
+name reuse.
+
+#### Scenario: Own attribute membership changes in a populated register
+
+- **GIVEN** an ordinary independent nonperiodical register with persisted rows and an exact dimension/resource, name, registry and physical table preimage
+- **WHEN** an unindexed direct own Attribute enters or leaves the descriptor, with an exact staged deleted census for retirement
+- **THEN** the common structural plan SHALL preserve the dimension keys and all retained values, produce the typed empty value of an added field or remove precisely the retired field, and publish the corresponding Record and registry membership
+
+#### Scenario: Register membership or a dependency is inconsistent
+
+- **WHEN** the stage changes the dimension/resource layout, recorder domain, slices, an index or another unsupported member, or the held ledger, table or cache preimage differs
+- **THEN** publication SHALL be refused without altering the database, staging or recovery preimage
+
 ### Requirement: Defined type expansion has no invented nesting ceiling
 
 The common typed pattern lowerer SHALL traverse declared defined-type
