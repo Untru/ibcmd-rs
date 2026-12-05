@@ -413,6 +413,35 @@ The binary was the same `ec0f66933` release used for successful ONLINE
 rollback. The refusal receipt SHA-256 is
 `b1aa070f32483982e3e96de84f45ae020fe51ec183f68652b6fb15e1ea5811d1`.
 
+## Managed WORKER with 509 staged rows
+
+The public `mssql-activate-staged-main --mode=worker` command ran release
+`ec0f66933` on 8.3.27.2342 and SQL Server 16.0.1220.3. The dedicated BSP
+clone used the embedded polling form and the HASP-only host configuration.
+The first attempt was refused before publication because the test launcher
+normalized the path in the observer ready file. The raw path differed from
+the launched argument. The full 509-row stage and the absence of a generation
+marker were verified after the refusal. The retry passed the path the CLI
+emitted as its client argument.
+
+The retained client read generation A on all 506 polls. Its process birth
+and RAC session UUID were unchanged after the worker changed from PID 66984
+to 76540. Calls on that session increased from 102 to 500. The fresh client
+read B on all three polls while the original client recorded 16 overlapping
+A polls. No failed or mixed polls were observed.
+
+All 509 published physical row names, byte lengths and digests matched the
+stage once the alias names were mapped to the new generation.
+The 507 retained ordinary payloads matched their original digests.
+ConfigSave was empty and Config and Params each held one generation marker.
+Both clients exited normally, the managed command exited 0 after confirming
+cold shutdown, and an independent port read found zero private listeners.
+
+The receipt SHA-256 is
+`e6b7ec97d8debc6f4fb17074dd6424feddb14594fa41dbc28df146b22fadf8c1`.
+The 509-row published inventory SHA-256 is
+`a15fbc78afba126d9a642cc7d5a602185eb2ccdfe5ed3045683722b0cdc2bee4`.
+
 ## Extension source boundary on 8.3.27.2342
 
 The same release returned exit 1 for the ONLINE source change to
@@ -427,3 +456,30 @@ The [native form oracle](../../direct-mssql-online-activation/evidence/extension
 records a successful publication of this form. Candidate extension write
 parity remains open. The refusal receipt SHA-256 is
 `ca6e34d0b16e88bef01c520b9b8be5ec52adbbc301c156c785f350656e616059`.
+
+The public `mssql-dump-extension --platform=8.3.27.2342 --image=active`
+command read the published CAS root from the same control and exported
+all 46 files byte for byte with the native tree. The compare receipt
+SHA-256 is `d776422d09f79c236ee2dd16ea549388c20035ed306eeb821a7dcf80a2e83549`.
+
+## Offline CF boundary on 8.3.27.2342
+
+The native 8.3.27.2342 and public candidate CF load commands loaded the same
+search-form CF into copies of one native empty file infobase. Each command
+exited 0. The staged XML trees matched across all seven paths and file
+hashes, including ConfigDumpInfo.xml. Native apply exited 0 on both
+copies. Native export of the applied configurations again matched all seven
+files byte for byte. The CF SHA-256 is
+`6d291a7f3ec5fa4665ae689a016b9e50cf54a05a7411eb8855ee1401cc6024d0`.
+The receipt SHA-256 is
+`b3cee179539cf9d11002c04674a375e9ff7e10e0237c99c37684be3df15e92bc`.
+
+A second pair used fresh SQL Server 16.0.1220.3 databases and the same CF.
+All ten create, load, apply and export commands exited 0. Both native
+exports of the stage and both native exports after apply matched in all
+seven paths and file hashes. The candidate had an extra empty `deleted`
+row before apply. After apply the only SQL part difference was `versions`.
+Inflating both versions rows showed that only the GUID of the `versions`
+entry itself differed. All other physical part names, numbers, lengths
+and payload hashes matched. The comparison receipt SHA-256 is
+`2ad9fb3a0977b91d8761719d0494ca72e2612aae1f0c9847680577691bed3715`.
