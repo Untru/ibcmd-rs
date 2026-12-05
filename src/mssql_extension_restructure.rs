@@ -1613,14 +1613,33 @@ fn publish_service(
     );
 }
 
+fn identity_service_row(
+    state: &ExtensionRestructureState,
+    extension_id: [u8; 16],
+) -> Result<Option<&[u8]>> {
+    let registry = Uuid::parse_str(&extension_namespace_prefix(extension_id))?;
+    let identity_id = registry.to_bytes_le();
+    let mut rows = state
+        .services
+        .iter()
+        .filter(|(key, ..)| key.as_slice() == identity_id);
+    match (rows.next(), rows.next()) {
+        (None, None) => Ok(None),
+        (Some((_, payload, 0, 0)), None) => Ok(Some(payload.as_slice())),
+        _ => bail!("ambiguous registry identity service row"),
+    }
+}
+
 fn reference_tables(
     s: &ExtensionRestructureState,
     objects: &[Object],
     names: &DbNames,
+    extension_id: [u8; 16],
 ) -> Result<RefTables> {
     let p = param(s, "a07b62f0-1f01-484a-93d9-d42764cedac0.si")?;
     let text = inflate(&p.data).unwrap_or_else(|_| p.data.clone());
     let mut refs = RefTables::build(&NamesTables::parse(&text)?);
+    let mut aliases = Vec::new();
     for o in objects
         .iter()
         .filter(|o| matches!(o.kind.as_str(), "Catalog" | "Document" | "Enum"))
@@ -1632,6 +1651,45 @@ fn reference_tables(
                 &facts.generated_type("Ref")?.type_id,
                 &format!("{}{n}", o.table_kind()),
             );
+        } else if o.adopted()?
+            && let Ok(adoption) = ChildlessAdoption::classify(o, &o.label())
+        {
+            aliases.push((adoption, facts.generated_type("Ref")?.type_id.clone()));
+        }
+    }
+    if !aliases.is_empty()
+        && let Some(payload) = identity_service_row(s, extension_id)?
+    {
+        // An unmodeled native map cannot prove an alias. An object using that
+        // type will still fail the ordinary field admission check.
+        let Ok(published) = IdentityMap::parse(payload) else {
+            return Ok(refs);
+        };
+        for (adoption, reference) in aliases {
+            if !published.contains_adoption(adoption.adopted, adoption.base) {
+                continue;
+            }
+            let table = refs
+                .of_object(&adoption.base.to_string())
+                .with_context(|| {
+                    format!(
+                        "{}: published adoption has no base reference table",
+                        adoption.path
+                    )
+                })?
+                .to_owned();
+            anyhow::ensure!(
+                table
+                    .strip_prefix(&adoption.table_kind)
+                    .and_then(|number| number.parse::<u64>().ok())
+                    .is_some_and(|number| number > 0)
+                    && refs
+                        .get(&reference)
+                        .is_none_or(|existing| existing == table),
+                "{}: published adoption conflicts with its base reference table",
+                adoption.path
+            );
+            refs = refs.with_table(&adoption.adopted.to_string(), &reference, &table);
         }
     }
     Ok(refs)
@@ -2161,7 +2219,7 @@ fn plan_with_main_context(
         .map(|p| DbNames::parse_row(&p.data).map(|n| n.max))
         .collect::<Result<Vec<_>>>()?;
     let (new_names, new_system) = allocate_extension_names(&names, &system_names, &all, &steps)?;
-    let refs = reference_tables(&s, &new, &new_names)?;
+    let refs = reference_tables(s, &new, &new_names, extension_id)?;
     let old_context = DescriptorContext::new(
         base,
         MetadataXml::parse(&std::fs::read(base.join("Configuration.xml"))?)?
@@ -2595,16 +2653,7 @@ fn plan_childless_adoptions(
     let namespace = extension_namespace_prefix(extension_id);
     let registry = Uuid::parse_str(&namespace)?;
     let identity_id = registry.to_bytes_le();
-    let existing_rows: Vec<_> = state
-        .services
-        .iter()
-        .filter(|(key, ..)| key.as_slice() == identity_id)
-        .collect();
-    let existing = match existing_rows.as_slice() {
-        [] => None,
-        [(.., payload, 0, 0)] => Some(payload.as_slice()),
-        _ => bail!("initial childless adoption found an ambiguous registry service row"),
-    };
+    let existing = identity_service_row(state, extension_id)?;
     let mut identity = match existing {
         Some(payload) => IdentityMap::parse(payload)?,
         None => IdentityMap::empty(),
@@ -2668,6 +2717,95 @@ mod tests {
     use super::*;
     const WIDENED_ADOPTED_TYPE: &[u8] =
         include_bytes!("../tests/fixtures/external/adopted/widened/DefinedTypes/Владелец.xml");
+
+    #[test]
+    fn resolves_published_adoption_reference_to_the_base_table() {
+        use ibcmd_cf::{archive::decode_archive_uniform, payload::PayloadEncoding};
+        use ibcmd_core::{
+            artifact::StorageProfileId, limits::ResourceLimits, storage::StorageProvenance,
+        };
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/external/adopted/catalog_object_module");
+        let archive = std::fs::read(fixture.join("input.cfe")).unwrap();
+        let image = decode_archive_uniform(
+            std::io::Cursor::new(&archive),
+            ResourceLimits::for_input_bytes(archive.len() as u64),
+            StorageProfileId::parse("mssql-extension-8.3.27").unwrap(),
+            StorageProvenance::new("public adopted catalog regression").unwrap(),
+            PayloadEncoding::RawDeflate,
+        )
+        .unwrap();
+        let source = std::fs::read(fixture.join("Catalogs/Справочник.xml")).unwrap();
+        let xml = MetadataXml::parse(&source).unwrap();
+        let element = xml.object().unwrap().clone();
+        let uuid = id(&element).unwrap();
+        let row = &bytes(image.image())[&uuid];
+        let row = parse_row(&inflate(row).unwrap()).unwrap();
+        let object = Object {
+            family: "Catalogs".into(),
+            kind: "Catalog".into(),
+            uuid,
+            name: "Справочник".into(),
+            element,
+            row,
+        };
+        let adoption = ChildlessAdoption::classify(&object, "Catalogs/Справочник.xml").unwrap();
+        let catalog = ObjectFacts::parse(&object.kind, &object.row).unwrap();
+        let type_id = &catalog.generated_type("Ref").unwrap().type_id;
+        let registry = Uuid::from_u128(45);
+        let base_type = Uuid::from_u128(46).to_string();
+        let cache = NamesTables {
+            entries: vec![crate::restructure::caches::names_tables::Entry {
+                name: adoption.logical_name.clone(),
+                russian_name: "Справочник.Справочник".into(),
+                object: adoption.base.to_string(),
+                a: 1,
+                b: 0,
+                table: Some(crate::restructure::caches::names_tables::TableRef {
+                    sql: "Reference70".into(),
+                    number: 70,
+                    type_id: base_type.clone(),
+                }),
+            }],
+            rest: vec![],
+        }
+        .render();
+        let mut map = IdentityMap::empty();
+        map.add_adoption(adoption.adopted, adoption.base).unwrap();
+        let mut state = ExtensionRestructureState {
+            params: vec![Param {
+                name: "a07b62f0-1f01-484a-93d9-d42764cedac0.si".into(),
+                size: cache.len() as i64,
+                data: cache,
+                part: 0,
+            }],
+            schemas: vec![],
+            services: vec![(registry.to_bytes_le().to_vec(), map.to_bytes(), 0, 0)],
+        };
+        let names = DbNames {
+            max: 0,
+            entries: vec![],
+        };
+        let extension_id = registry.to_bytes_le();
+        let refs =
+            reference_tables(&state, std::slice::from_ref(&object), &names, extension_id).unwrap();
+        assert_eq!(refs.get(&base_type), Some("Reference70"));
+        assert_eq!(refs.get(type_id), Some("Reference70"));
+
+        let mut different = IdentityMap::empty();
+        different
+            .add_adoption(adoption.adopted, Uuid::from_u128(47))
+            .unwrap();
+        state.services[0].1 = different.to_bytes();
+        let refs =
+            reference_tables(&state, std::slice::from_ref(&object), &names, extension_id).unwrap();
+        assert_eq!(refs.get(type_id), None);
+
+        state.services.clear();
+        let refs = reference_tables(&state, &[object], &names, extension_id).unwrap();
+        assert_eq!(refs.get(type_id), None);
+    }
 
     #[test]
     fn classifies_childless_adoptions_as_identity_changes_without_data_objects() {

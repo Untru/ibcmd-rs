@@ -134,6 +134,10 @@ impl IdentityMap {
         })
     }
 
+    pub fn contains_adoption(&self, adopted: Uuid, base: Uuid) -> bool {
+        self.adopted_to_base.contains(&(adopted, base))
+    }
+
     pub fn add_adoption(&mut self, adopted: Uuid, base: Uuid) -> Result<()> {
         checked_id(adopted)?;
         checked_id(base)?;

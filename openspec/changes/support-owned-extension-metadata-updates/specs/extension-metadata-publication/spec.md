@@ -31,6 +31,13 @@ The updater SHALL resolve a new adopted descriptor to the active main configurat
 - **THEN** the extension service identity map records the adopted and base identities in both directions
 - **AND** the publication leaves the schema, data, and DBNames allocations unchanged, including when the extension has no DBNames namespace
 
+#### Scenario: A new field refers to a previously adopted catalogue or enumeration
+
+- **GIVEN** an adopted descriptor with inherited storage and a matching pair in the active extension identity map
+- **WHEN** the updater plans the new field's physical schema
+- **THEN** the adopted reference type resolves to the base object's allocated table by identity
+- **AND** an unpublished or mismatched identity cannot establish that reference
+
 #### Scenario: A retained code-only extension first allocates physical storage
 
 - **GIVEN** the extension's DBNames and DBNamesVersion rows are both absent and the new objects use a supported storage layout
