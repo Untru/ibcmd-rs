@@ -538,7 +538,6 @@ fn is_incomplete_shutdown_helper(failure: &CensusCollectorFailure) -> bool {
     )
 }
 
-#[cfg(windows)]
 fn root_marked_shutdown_helper(failure: &CensusCollectorFailure) -> Option<(u32, u64)> {
     match failure {
         CensusCollectorFailure::Incomplete {
@@ -577,6 +576,7 @@ fn is_retained_shutdown_helper_refusal(
     handles: &BTreeMap<u32, KernelProcess>,
     agent: u32,
     platform: &Path,
+    protected: bool,
 ) -> bool {
     let CensusCollectorFailure::Incomplete {
         role: "selected process",
@@ -586,7 +586,7 @@ fn is_retained_shutdown_helper_refusal(
         provenance:
             Some(IncompleteCimProvenance {
                 image: CimImage::Dbda,
-                selection: 1,
+                selection,
                 parent,
                 ..
             }),
@@ -594,7 +594,8 @@ fn is_retained_shutdown_helper_refusal(
     else {
         return false;
     };
-    *parent == agent
+    (*selection == 1 || (protected && root_marked_shutdown_helper(failure).is_some()))
+        && *parent == agent
         && handles.get(pid).is_some_and(|handle| {
             let identity = &handle.identity;
             identity.parent == agent
@@ -2121,6 +2122,10 @@ impl NativeRuntime {
                 && self.census_observers[slot].original_index == original_index
             {
                 let refusal = error.downcast_ref::<CensusCollectorFailure>();
+                #[cfg(windows)]
+                let protected = self.protected.is_some();
+                #[cfg(not(windows))]
+                let protected = false;
                 let retryable_helper = refusal.is_some_and(|failure| {
                     is_incomplete_shutdown_helper(failure)
                         || is_retained_shutdown_helper_refusal(
@@ -2128,6 +2133,7 @@ impl NativeRuntime {
                             &self.shutdown_handles,
                             self.binding.agent.pid,
                             &self.options.platform_bin,
+                            protected,
                         )
                 });
                 #[cfg(windows)]
@@ -2136,8 +2142,11 @@ impl NativeRuntime {
                         refusal
                             .and_then(root_marked_shutdown_helper)
                             .is_some_and(|(pid, birth)| {
-                                listeners::job_pid_diagnostic(pid, birth, &protected.job)
-                                    == listeners::JobPidState::ExitedOriginal
+                                matches!(
+                                    listeners::job_pid_diagnostic(pid, birth, &protected.job),
+                                    listeners::JobPidState::LiveOriginal
+                                        | listeners::JobPidState::ExitedOriginal
+                                )
                             })
                     });
                 if (missing_shutdown_listener_pid(error).is_some()
