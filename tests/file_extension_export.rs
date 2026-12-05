@@ -39,6 +39,22 @@ fn export(root: &Path, name: &str, output: &Path) -> Output {
         .output()
         .unwrap()
 }
+
+fn export_named_profile(root: &Path, name: &str, output: &Path, platform: Option<&str>) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command
+        .env("PATH", "")
+        .args(["infobase", "config", "export"]);
+    if let Some(platform) = platform {
+        command.arg(format!("--platform={platform}"));
+    }
+    command
+        .arg(format!("--db-path={}", root.display()))
+        .arg(format!("--extension={name}"))
+        .arg(output)
+        .output()
+        .unwrap()
+}
 fn hashes(root: &Path) -> BTreeMap<String, String> {
     walkdir::WalkDir::new(root)
         .into_iter()
@@ -850,6 +866,73 @@ fn missing_extension_does_not_publish_a_tree_or_change_the_database() {
             .contains("расширение ОтсутствующееРасширение не найдено")
     );
     assert!(!output.exists());
+    assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
+}
+
+#[test]
+fn implicit_named_file_version_uses_the_selected_active_or_prepared_cas() {
+    let expected: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture().join("native-hashes.json")).unwrap()).unwrap();
+    for state in ["staged", "applied", "mixed"] {
+        let root = setup("named-implicit", state);
+        let before = fs::read(root.0.join("1Cv8.1CD")).unwrap();
+        let out = root.0.join("out");
+        let run = export_named_profile(&root.0, "тестрасширение ", &out, None);
+        assert!(
+            run.status.success(),
+            "{state}: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(
+            serde_json::to_value(hashes(&out)).unwrap(),
+            expected["cases"][state]["ТестРасширение"]
+        );
+        let missing_parent = root.0.join("absent-parent");
+        let run = export_named_profile(
+            &root.0,
+            "ОтсутствующееРасширение",
+            &missing_parent.join("out"),
+            None,
+        );
+        assert_eq!(
+            run.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run.stderr)
+                .contains("расширение ОтсутствующееРасширение не найдено")
+        );
+        assert!(!missing_parent.exists());
+        assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn named_file_output_never_canonicalizes_linked_empty_leaf_or_ancestor() {
+    let root = setup("named-linked", "applied");
+    let before = fs::read(root.0.join("1Cv8.1CD")).unwrap();
+    let target = root.0.join("target");
+    fs::create_dir_all(target.join("empty")).unwrap();
+    let link = root.0.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let leaf = root.0.join("leaf");
+    std::os::unix::fs::symlink(target.join("empty"), &leaf).unwrap();
+    for platform in [None, Some("8.3.27.2214"), Some("8.5.1.1529")] {
+        for output in [&leaf, &link.join("empty")] {
+            let run = export_named_profile(&root.0, "ТестРасширение", output, platform);
+            assert!(!run.status.success());
+            assert!(
+                String::from_utf8_lossy(&run.stderr).contains("linked output path"),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert_eq!(fs::read_dir(target.join("empty")).unwrap().count(), 0);
+            assert!(leaf.is_symlink() && link.is_symlink());
+        }
+    }
     assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
 }
 

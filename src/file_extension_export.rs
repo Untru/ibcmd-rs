@@ -478,6 +478,61 @@ fn resolve_file_cas_image(
 mod tests {
     use super::*;
 
+    #[test]
+    fn named_active_selection_allows_an_unrelated_distributed_flag_but_not_ambiguous_inventory() {
+        use std::io::Read;
+        let scratch = crate::test_scratch::TestScratch::new("file-active-selected-registry");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/file-infobase/extensions-8327/applied.1CD.gz");
+        let mut bytes = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(fixture).unwrap())
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let path = scratch.join("1Cv8.1CD");
+        fs::write(&path, bytes).unwrap();
+        let mut db = FileDb::open(&path).unwrap();
+        let rows = db.extension_registry_inventory().unwrap();
+        let mut entries = Vec::new();
+        for row in &rows {
+            entries.push(
+                NativeRegistryEntry::from_fields(
+                    row.physical_id,
+                    row.name.clone(),
+                    i64::from(row.order),
+                    i64::from(row.purpose),
+                    i64::from(row.scope),
+                    row.name == "ДругоеРасширение",
+                    &row.zipped_info,
+                )
+                .unwrap(),
+            );
+        }
+        let expected = rows
+            .iter()
+            .find(|row| row.name == "ТестРасширение")
+            .unwrap();
+        let root = CasHash::parse_hex(
+            &crate::mssql_extensions::decode_file_extension_zipped_info(&expected.zipped_info)
+                .unwrap()
+                .active_cas_root,
+        )
+        .unwrap();
+        assert_eq!(
+            selected_active_root(&entries, "ТестРасширение").unwrap(),
+            root
+        );
+        assert!(selected_active_root(&entries, "ДругоеРасширение").is_err());
+        assert!(all_local_active_roots(&entries).is_err());
+        assert!(
+            selected_active_root(&entries, "Absent")
+                .unwrap_err()
+                .downcast_ref::<MissingExtension>()
+                .is_some()
+        );
+        entries.push(entries[0].clone());
+        assert!(selected_active_root(&entries, "ТестРасширение").is_err());
+    }
+
     fn image(format: u32) -> Result<ibcmd_core::storage::StorageImage> {
         let content = crate::module_blob::deflate_raw(b"clean-room payload").unwrap();
         let hash = CasHash::for_packed_bytes(&content);
