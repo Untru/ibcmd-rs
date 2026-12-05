@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Result, ensure};
 use ibcmd_restructure::service_cache::{CATALOG_KIND, DOCUMENT_KIND, EXCHANGE_PLAN_KIND};
 
-use crate::apply_check::{ChangeOp, NoteEvidence, ObjectOp, Verdict, s1};
+use crate::apply_check::{ChangeOp, NoteEvidence, ObjectOp, RuleId, Verdict, s1};
 
 use super::model::{RowMeta, RowName, classify_name};
 
@@ -15,7 +15,7 @@ const CATALOG_COMMENT_PATH: [&str; 2] = ["Properties", "Comment"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ExistingCatalog {
     Comment,
-    AddOwnAttributes,
+    OwnAttributes { removes: bool },
 }
 
 /// Require a complete semantic check and matching raw inventory. Harmless
@@ -47,13 +47,17 @@ pub(super) fn admit(
         "exact 1529 existing apply requires represented retained reference-owner descriptors"
     );
     let classification = s1::classify(check);
+    let removes = classification
+        .operations
+        .iter()
+        .any(|operation| matches!(operation, s1::S1Operation::DeleteAttribute { .. }));
     ensure!(
-        classification.refusals.is_empty()
+        classification.refusals.iter().all(|refusal| removes && refusal.rule == RuleId::DeletedRowNotEmpty)
             && classification.operations.iter().all(|operation| {
-                matches!(operation, s1::S1Operation::AddAttribute { object, .. } if [CATALOG_KIND,DOCUMENT_KIND,EXCHANGE_PLAN_KIND].contains(&object.kind.as_str())
+                matches!(operation, s1::S1Operation::AddAttribute { object, .. } | s1::S1Operation::DeleteAttribute { object, .. } if [CATALOG_KIND,DOCUMENT_KIND,EXCHANGE_PLAN_KIND].contains(&object.kind.as_str())
                     && check.objects.iter().any(|descriptor| descriptor.kind==object.kind && descriptor.file_name.eq_ignore_ascii_case(&object.row)))
             }),
-        "exact 1529 structural apply requires additive own reference-owner attributes"
+        "exact 1529 structural apply requires own reference-owner field membership operations"
     );
     let mut comment_rows = HashSet::new();
     for note in &check.notes {
@@ -79,7 +83,7 @@ pub(super) fn admit(
             ),
         }
     }
-    let additions = classification
+    let own_attributes = classification
         .operations
         .iter()
         .map(|operation| operation.object().row.to_ascii_lowercase())
@@ -92,7 +96,7 @@ pub(super) fn admit(
     ensure!(
         changed
             .iter()
-            .all(|row| comment_rows.contains(row) || additions.contains(row)),
+            .all(|row| comment_rows.contains(row) || own_attributes.contains(row)),
         "exact 1529 Catalog change has no measured operation"
     );
     let mut raw_changed = HashSet::new();
@@ -128,10 +132,10 @@ pub(super) fn admit(
         raw_changed == changed,
         "exact 1529 semantic Catalog comparison does not match the raw stage"
     );
-    Ok(if additions.is_empty() {
+    Ok(if own_attributes.is_empty() {
         ExistingCatalog::Comment
     } else {
-        ExistingCatalog::AddOwnAttributes
+        ExistingCatalog::OwnAttributes { removes }
     })
 }
 
@@ -216,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_1529_scope_consumes_only_typed_additive_own_fields() {
+    fn exact_1529_scope_consumes_only_typed_own_field_membership() {
         let (mut check, staged, active) = sample();
         let object = &mut check.objects[0];
         object.object = "Catalog.Existing".into();
@@ -243,9 +247,27 @@ mod tests {
         });
         assert_eq!(
             admit(&check, &staged, &active, &HashSet::new()).unwrap(),
-            ExistingCatalog::AddOwnAttributes
+            ExistingCatalog::OwnAttributes { removes: false }
         );
         check.reasons[0].op = Some(ChangeOp::Removed);
+        check.push_reason(Reason {
+            class: ReasonClass::Unknown,
+            rule: RuleId::DeletedRowNotEmpty,
+            object: "deleted".into(),
+            file_name: "deleted".into(),
+            ..Reason::default()
+        });
+        assert_eq!(
+            admit(&check, &staged, &active, &HashSet::new()).unwrap(),
+            ExistingCatalog::OwnAttributes { removes: true }
+        );
+        check.reasons[0].op = Some(ChangeOp::Added);
+        assert!(admit(&check, &staged, &active, &HashSet::new()).is_err());
+        check.reasons[0].op = Some(ChangeOp::Removed);
+        check.reasons[0].path.push(Seg {
+            name: "Type".into(),
+            label: None,
+        });
         assert!(admit(&check, &staged, &active, &HashSet::new()).is_err());
     }
 }

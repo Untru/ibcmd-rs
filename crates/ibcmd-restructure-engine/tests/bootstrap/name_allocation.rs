@@ -149,48 +149,29 @@ fn exact_1529_uses_the_reserved_catalog_slots_before_advancing_the_header() {
 
     // Native retains the deleted entry during the removal. Its next apply
     // allocates a new name before cleaning the now-historical ledger entry.
-    // The existing planner still does not model that exact 1529 cleanup.
     let removed = stage([vec![1003], vec![1002]]);
-    let input = published(&input, &result, &first_other_owner, &removed);
-    assert!(
-        incremental(
-            &input,
-            &PlanOptions {
-                name_allocation: NameAllocation::Platform85_1529,
-                ..Default::default()
-            }
+    let mut input = published(&input, &result, &first_other_owner, &removed);
+    let prior = DbNames::parse_row(&input.main_names).unwrap();
+    input.staged.deleted = Some(
+        ibcmd_restructure_engine::restructure::names::deflate(
+            format!("\u{feff}1,\"{}\",1", Uuid::from_u128(1001)).as_bytes(),
         )
-        .is_err()
+        .unwrap(),
     );
-    let result = advance(&input, NameAllocation::AppendOnly);
+    let result = advance(&input, NameAllocation::Platform85_1529);
+    assert_eq!(DbNames::parse(&result.new_names_text).unwrap(), prior);
+    assert_eq!(result.objects[0].removals.len(), 1);
+    assert_eq!(result.objects[0].removals[0].number, 55);
     let third = stage([vec![1003], vec![1002, 1004]]);
     let input = published(&input, &result, &removed, &third);
-    assert!(
-        incremental(
-            &input,
-            &PlanOptions {
-                name_allocation: NameAllocation::Platform85_1529,
-                ..Default::default()
-            }
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("historical DBNames cleanup")
-    );
-    let result = advance(&input, NameAllocation::AppendOnly);
-    let mut names = only_addition(&result, 59, 59);
+    let result = advance(&input, NameAllocation::Platform85_1529);
+    let names = only_addition(&result, 59, 59);
     let fourth = stage([vec![1003], vec![1002, 1004, 1005]]);
-    let mut input = published(&input, &result, &third, &fourth);
-    // Form the already-cleaned native preimage, rather than pretending this
-    // planner performed the still-unimplemented historical-ledger cleanup.
-    names
-        .entries
-        .retain(|entry| entry.uuid != Uuid::from_u128(1001).to_string());
+    let input = published(&input, &result, &third, &fourth);
     assert_eq!(
         names.number_of(&Uuid::from_u128(1001).to_string(), "Fld"),
         None
     );
-    input.main_names = names.to_row().unwrap();
     let historical = advance(&input, NameAllocation::Platform85_1529);
     only_addition(&historical, 55, 59);
     let append_only = advance(&input, NameAllocation::AppendOnly);
@@ -219,7 +200,7 @@ fn exact_1529_does_not_reuse_an_unproven_ledger_hole() {
         name_allocation: NameAllocation::Platform85_1529,
         ..Default::default()
     };
-    for corrupt in [0, 1, 2, 3, 4] {
+    for corrupt in 0..7 {
         let mut changed = input.clone();
         let mut names = DbNames::parse_row(&changed.main_names).unwrap();
         match corrupt {
@@ -240,7 +221,28 @@ fn exact_1529_does_not_reuse_an_unproven_ledger_hole() {
                 kind: "Fld".into(),
                 number: names.entries.last().unwrap().number,
             }),
-            _ => changed.extensions.registered = 1,
+            4 => changed.extensions.registered = 1,
+            // A vacant field number does not make a live descriptor or the
+            // new staged field identity an eligible historical allocation.
+            5 | 6 => {
+                let number = (1..=names.max)
+                    .find(|number| !names.entries.iter().any(|entry| entry.number == *number))
+                    .unwrap();
+                let id = if corrupt == 5 {
+                    old.staged_rows
+                        .keys()
+                        .find_map(|name| Uuid::parse_str(name).ok())
+                        .unwrap()
+                } else {
+                    Uuid::from_u128(3002)
+                };
+                names.entries.push(NameEntry {
+                    uuid: id.to_string(),
+                    kind: "Fld".into(),
+                    number,
+                });
+            }
+            _ => unreachable!(),
         }
         changed.main_names = names.to_row().unwrap();
         assert!(

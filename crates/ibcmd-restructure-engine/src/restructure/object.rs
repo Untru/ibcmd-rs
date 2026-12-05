@@ -226,7 +226,7 @@ impl RetainedExchangePlan {
         })
     }
 
-    pub fn check_additions(&self, after: &Self) -> Result<()> {
+    pub fn check_attribute_membership(&self, after: &Self) -> Result<()> {
         ensure!(
             self.uuid == after.uuid && self.shape == after.shape,
             "retained ExchangePlan non-attribute descriptor shape changed"
@@ -236,20 +236,30 @@ impl RetainedExchangePlan {
             .iter()
             .map(|a| &a.uuid)
             .collect::<std::collections::BTreeSet<_>>();
-        let retained = after
+        let new_ids = after
+            .attributes
+            .iter()
+            .map(|a| &a.uuid)
+            .collect::<std::collections::BTreeSet<_>>();
+        let retained_before = self
+            .attributes
+            .iter()
+            .zip(&self.members)
+            .filter(|(attr, _)| new_ids.contains(&attr.uuid))
+            .map(|(_, member)| member);
+        let retained_after = after
             .attributes
             .iter()
             .zip(&after.members)
             .filter(|(attr, _)| old_ids.contains(&attr.uuid))
-            .map(|(_, member)| member)
-            .collect::<Vec<_>>();
+            .map(|(_, member)| member);
         ensure!(
-            retained.len() == self.members.len() && retained.into_iter().eq(&self.members),
-            "retained ExchangePlan attributes were removed, reordered or changed"
+            retained_before.eq(retained_after),
+            "retained ExchangePlan attributes were reordered or changed"
         );
         ensure!(
-            after.attributes.len() > self.attributes.len(),
-            "retained ExchangePlan transition has no own attribute addition"
+            old_ids != new_ids,
+            "retained ExchangePlan transition has no own attribute membership change"
         );
         Ok(())
     }
@@ -267,8 +277,8 @@ impl RetainedExchangePlan {
 /// The same exact narrow descriptor transition is consumed by the Node
 /// registration namespace proof. It does not admit a changed registration
 /// identity or arbitrary descriptor modification.
-pub fn retained_exchange_attribute_additions(old: &Brace, new: &Brace) -> Result<()> {
-    RetainedExchangePlan::parse(old)?.check_additions(&RetainedExchangePlan::parse(new)?)
+pub fn retained_exchange_attribute_membership(old: &Brace, new: &Brace) -> Result<()> {
+    RetainedExchangePlan::parse(old)?.check_attribute_membership(&RetainedExchangePlan::parse(new)?)
 }
 
 /// A document's descriptor as the table structure needs it.

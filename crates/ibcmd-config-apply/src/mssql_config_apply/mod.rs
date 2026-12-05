@@ -1662,7 +1662,6 @@ pub fn plan_with_gate(
                 && special.is_empty()
                 && removals.is_empty()
                 && new.is_empty()
-                && !judged_deleted
                 && dropped_rows.is_empty()
                 && scalar_i64(
                     client,
@@ -1694,7 +1693,23 @@ pub fn plan_with_gate(
                 .require_existing_catalog_apply_supported()
                 .and_then(|()| existing_catalog::admit(&check, &staged, &active, &consumed));
             match catalog {
-                Ok(scope) => Some(LimitedExistingScope::Catalog(scope)),
+                Ok(scope)
+                    if !judged_deleted
+                        || matches!(
+                            scope,
+                            existing_catalog::ExistingCatalog::OwnAttributes { removes: true }
+                        ) =>
+                {
+                    Some(LimitedExistingScope::Catalog(scope))
+                }
+                Ok(_) => {
+                    anyhow::bail!("exact 1529 inline deletions require proved own field removals")
+                }
+                Err(error) if judged_deleted => {
+                    return Err(error.context(
+                        "exact 1529 inline deletions are not bound to the own field transition",
+                    ));
+                }
                 Err(_) if existing_eds::candidate(&check) => {
                     options
                         .platform_profile
@@ -1829,11 +1844,13 @@ pub fn plan_with_gate(
                 | LimitedExistingScope::Identical
                 | LimitedExistingScope::Help(_)
                 | LimitedExistingScope::RegistryLeaf
-                | LimitedExistingScope::HelpFold => structure.is_none(),
+                | LimitedExistingScope::HelpFold => !judged_deleted && structure.is_none(),
                 LimitedExistingScope::Catalog(
-                    existing_catalog::ExistingCatalog::AddOwnAttributes,
+                    existing_catalog::ExistingCatalog::OwnAttributes { removes },
                 ) => structure.as_ref().is_some_and(|phase| phase.name_allocation
-                    == crate::restructure::plan::NameAllocation::Platform85_1529),
+                    == crate::restructure::plan::NameAllocation::Platform85_1529
+                    && *removes == judged_deleted
+                    && (!*removes || phase.consumed_staged_rows != 0)),
             },
             "exact 1529 existing admission does not match the planned structural publication"
         );

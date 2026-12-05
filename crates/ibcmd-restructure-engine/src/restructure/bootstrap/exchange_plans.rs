@@ -107,7 +107,7 @@ pub fn retained_registration_owners(
     retained_registration_owners_checked(active, effective, profile, false)
 }
 
-/// The structural consumer may add own fields to an ordinary node; the
+/// The structural consumer may change own field membership of an ordinary node; the
 /// complete owner/registration identity and all other descriptor collections
 /// still have to be exact. Other publication paths keep the strict proof.
 pub fn retained_structural_registration_owners(
@@ -169,7 +169,7 @@ fn retained_registration_owners_checked(
                 .get(id)
                 .context("retained ExchangePlan owner absent")?;
             if prior != after {
-                crate::restructure::object::retained_exchange_attribute_additions(prior, after)?;
+                crate::restructure::object::retained_exchange_attribute_membership(prior, after)?;
             }
         }
     } else {

@@ -46,7 +46,7 @@ const OWN_ATTRIBUTE_PATH: [&str; 2] = ["ChildObjects", "Attribute"];
 fn retained_exchange_attribute(reason: &Reason) -> bool {
     reason.kind == EXCHANGE_PLAN_KIND
         && reason.rule == RuleId::ColumnAddedOrDropped
-        && matches!(reason.op, Some(ChangeOp::Added))
+        && matches!(reason.op, Some(ChangeOp::Added | ChangeOp::Removed))
         && labelled_path(reason, &OWN_ATTRIBUTE_PATH, 1).is_some()
 }
 

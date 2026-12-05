@@ -306,6 +306,10 @@ pub(super) struct ReferenceLedger {
     pub tables: BTreeMap<u64, String>,
     pub fields: BTreeMap<u64, u64>,
     pub post_constants_reservations: u64,
+    /// Every identity in either complete metadata graph, including generated
+    /// value/type identities. An absent physical field alone does not prove
+    /// that its historical name is eligible for eviction.
+    pub active_or_staged_identities: BTreeSet<Uuid>,
 }
 
 impl<'a> References<'a> {
@@ -564,12 +568,13 @@ impl<'a> References<'a> {
     /// Prove the complete retained primary-reference ledger, rather than
     /// inferring vacant global numbers from an absent DBNames entry alone.
     pub(super) fn reference_ledger(&self) -> Result<ReferenceLedger> {
-        let (declarations, post_constants_reservations) = {
+        let (declarations, post_constants_reservations, active_or_staged_identities) = {
             let mut context = self.context.borrow_mut();
             if context.is_none() {
                 *context = Some(ContextualNames::read(self.inputs)?);
             }
-            let active = &context.as_ref().expect("initialized above").active;
+            let context = context.as_ref().expect("initialized above");
+            let active = &context.active;
             let mut declarations = Vec::new();
             let mut characteristic_charts = 0;
             let mut accounts = 0;
@@ -609,12 +614,21 @@ impl<'a> References<'a> {
                 characteristic_charts,
                 accounts,
             )?;
-            (declarations, u64::try_from(reserved)?)
+            let identities = active
+                .metadata
+                .iter()
+                .chain(context.staged.metadata.iter())
+                .chain(active.generated.keys())
+                .chain(context.staged.generated.keys())
+                .copied()
+                .collect();
+            (declarations, u64::try_from(reserved)?, identities)
         };
         let mut ledger = ReferenceLedger {
             tables: BTreeMap::new(),
             fields: BTreeMap::new(),
             post_constants_reservations,
+            active_or_staged_identities,
         };
         let mut field_identities = BTreeSet::new();
         for (owner, kind, reference, attributes) in declarations {

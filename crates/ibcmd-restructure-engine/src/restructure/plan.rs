@@ -677,6 +677,34 @@ fn check_deleted(image: &StagedImage, removed: &BTreeSet<String>) -> Result<()> 
     Ok(())
 }
 
+/// The exact-build and retained Node membership routes additionally require
+/// the complete inline deletion census. A matching descriptor alone cannot
+/// authorize retiring a number whose staged deletion is missing or aliased.
+fn check_complete_deleted(image: &StagedImage, removed: &BTreeSet<String>) -> Result<()> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let row = image
+        .deleted
+        .as_ref()
+        .context("own field retirement lacks the staged deletion list")?;
+    let mut declared = BTreeSet::new();
+    for (id, flag) in parse_deleted(row)? {
+        if flag == 0 && is_pending_update_row(&id) {
+            continue;
+        }
+        anyhow::ensure!(
+            flag == 1 && declared.insert(id),
+            "own field retirement has an invalid or duplicate staged deletion"
+        );
+    }
+    anyhow::ensure!(
+        &declared == removed,
+        "own field retirement differs from the complete staged deletion census"
+    );
+    Ok(())
+}
+
 /// The new and the removed attributes of one object.
 struct Change {
     /// The descriptor of the object whose attributes changed.
@@ -1095,6 +1123,13 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             number,
         });
     }
+    if options.name_allocation == NameAllocation::Platform85_1529
+        || prepared.iter().any(|item| {
+            item.old.kind() == ObjectKind::ExchangePlan && !item.change.removed.is_empty()
+        })
+    {
+        check_complete_deleted(&inputs.staged, &removed_everywhere)?;
+    }
     // An object an extension adopts is the platform's to change (S1-I).
     let tables: Vec<String> = prepared
         .iter()
@@ -1136,7 +1171,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     let references = references::References::new(inputs, &schema, &main_names);
     let mut reusable = match options.name_allocation {
         NameAllocation::AppendOnly => None,
-        NameAllocation::Platform85_1529 => Some(ReusableNames::measured_catalog_scope(
+        NameAllocation::Platform85_1529 => Some(ReusableNames::measured_owner_scope(
             inputs,
             &schema,
             &main_names,
@@ -1234,6 +1269,9 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     for (object, entry) in entries {
         new_schema.remove(&object)?;
         new_schema.insert_rebuilt(entry);
+    }
+    if let Some(reusable) = &reusable {
+        reusable.finish(&mut running)?;
     }
     let new_names_text = running.names_after.to_text();
     let new_names_row = deflate(&new_names_text)?;
@@ -1451,6 +1489,23 @@ fn plan_object(
             .position(|field| field.name == field_name)
             .with_context(|| format!("the stored table has no field {field_name}"))?;
         let field = fields_now.remove(position);
+        // A retired reference column must be the physical field described
+        // by the stored metadata, not merely a field with the same number.
+        let typed = stored.references.types(attribute);
+        let types = if reusable.is_some() || kind == ObjectKind::ExchangePlan {
+            Some(typed?)
+        } else {
+            typed.ok()
+        };
+        if let Some(types) = types {
+            let expected =
+                FieldEntry::new(&field_name, item.old.nullable(attribute, has_folder), types);
+            anyhow::ensure!(
+                field == expected,
+                "retired attribute {} has a different stored field type",
+                attribute.name
+            );
+        }
         let taken = remove_field(&mut entry, &field_name)?;
         if taken != field {
             bail!("the field {field_name} of the entry is not the field of the table view");
@@ -2218,6 +2273,31 @@ fn registry_update(
         .iter()
         .flat_map(|object| object.removals.iter().map(|removal| removal.uuid.clone()))
         .collect();
+    if !removed.is_empty() {
+        let main = crate::si::parse(&text)
+            .context("the object registry does not parse before retirement")?;
+        for (item, object) in prepared.iter().zip(objects) {
+            if object.removals.is_empty() {
+                continue;
+            }
+            let kind = main
+                .kind_of_class(item.old.kind().attribute_class())
+                .context("retired attribute class is absent from the registry")?;
+            for removal in &object.removals {
+                let index = main
+                    .index_of(&removal.uuid)
+                    .context("retired attribute identity is absent from the registry")?;
+                let record = &main.records[index];
+                anyhow::ensure!(
+                    record.kind == kind
+                        && record.parent.eq_ignore_ascii_case(item.old.uuid())
+                        && record.name == removal.name,
+                    "retired attribute {} has a different registry owner, class or name",
+                    removal.name
+                );
+            }
+        }
+    }
     let mut updated = registry::remove_attributes(&text, &removed)?;
     let count: usize = added.iter().map(BTreeSet::len).sum();
     if count > 0 {
@@ -2263,13 +2343,23 @@ fn check_object(old: &ObjectFacts, new: &ObjectFacts, change: &Change) -> Result
         bail!("the changed descriptor is not the object the attributes sit in");
     }
     if let (ObjectFacts::ExchangePlan(before), ObjectFacts::ExchangePlan(after)) = (old, new) {
-        before.check_additions(after)?;
+        before.check_attribute_membership(after)?;
+        let old_ids = before
+            .attributes
+            .iter()
+            .map(|attribute| attribute.uuid.clone())
+            .collect::<BTreeSet<_>>();
+        let new_ids = after
+            .attributes
+            .iter()
+            .map(|attribute| attribute.uuid.clone())
+            .collect::<BTreeSet<_>>();
         anyhow::ensure!(
-            change.removed.is_empty()
-                && change.retyped.is_empty()
+            change.retyped.is_empty()
                 && change.reindexed.is_empty()
-                && change.added.len() == after.attributes.len() - before.attributes.len(),
-            "retained ExchangePlan requires only own direct attribute additions"
+                && change.added.iter().eq(new_ids.difference(&old_ids))
+                && change.removed.iter().eq(old_ids.difference(&new_ids)),
+            "retained ExchangePlan requires only own direct attribute membership changes"
         );
     }
     let (before, after) = (old.shape(), new.shape());
