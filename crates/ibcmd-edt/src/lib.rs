@@ -9,7 +9,9 @@ use std::path::Path;
 
 mod borrowed_common_modules;
 mod borrowed_descriptors;
+mod borrowed_form;
 mod borrowed_languages;
+mod borrowed_type;
 mod bounded;
 mod codec;
 mod directory;

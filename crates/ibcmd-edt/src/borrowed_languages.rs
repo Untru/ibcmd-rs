@@ -357,6 +357,11 @@ impl BorrowedLanguages {
             nodes.push(closing_indent);
             configuration = replace_child(&configuration, internal_info.with_children(nodes));
         }
+        if let Some(roster) = child(&configuration, "ChildObjects")? {
+            let ordered = ibcmd_xml::metadata::order_configuration_children(roster)
+                .ok_or_else(|| EdtError::new("unsupported generated Configuration child roster"))?;
+            configuration = replace_child(&configuration, ordered);
+        }
         let rendered = document.with_root(replace_child(root, configuration));
         fs::write(path, serialize(&rendered)?).map_err(EdtError::source)?;
         Ok(())

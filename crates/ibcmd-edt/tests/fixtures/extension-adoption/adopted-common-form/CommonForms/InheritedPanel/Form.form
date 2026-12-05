@@ -6,4 +6,5 @@
     <horizontalAlign>Right</horizontalAlign>
     <autoFill>true</autoFill>
   </autoCommandBar>
+  <handlers><event>OnCreateAtServer</event><name>ProbeBefore</name></handlers>
 </form:Form>

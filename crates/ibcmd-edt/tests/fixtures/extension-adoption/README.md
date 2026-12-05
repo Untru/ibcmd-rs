@@ -16,13 +16,14 @@
 | `AdoptedPicture` | Привязка заимствованной общей картинки без собственного файла изображения |
 | `AdoptedColor`, `AdoptedFont` | Проверяемый тип с неявным `Color` и явным `Font`. Унаследованное значение отсутствует в XML |
 | `functional-options/` | Проверяемое место хранения или расширенный список объектов функциональной опции. Проверяется отказ при пустой ссылке в списке |
-| `adopted-common-form/` | Заимствованная общая форма с локальным `Form.form` и отдельным `BaseForm/Form.form`. Сейчас оба пути отклоняют вход на дескрипторе. Фикстура сохраняет этот отказ для следующей доработки |
-| `adopted-defined-type/` | Заимствованный определяемый тип с проверяемой строкой и ограничением длины в `typeExtension`. Сохранён текущий отказ на дескрипторе |
+| `adopted-common-form/` | Текущая форма и отдельный снимок `BaseForm/Form.form` с разным выравниванием. Проверяются обработчик `Before`, неявное значение стандартных команд и отказ при изменении регистра имени каталога снимка |
+| `adopted-defined-type/` | Пустое описание, ссылочный тип, длина строки и точность числа из проверяемых полей `typeExtension`. Проверяется порядок `DefinedType` перед `CommandGroup` для обратной выгрузки |
 | `README.md`, `docs/`, `.settings/` | Файлы рабочей среды учитываются при чтении проекта и отсутствуют в XML |
 | `invalid/ModuleWithExtendedServer.mdo` | Недопустимое состояние Extended для булева свойства Server |
 | `invalid/LanguageWithCheckedMissingBinding.xml` | Флаг Checked без соответствующего базового UUID |
 | `invalid/ConfigurationWithExtendedDefaultLanguage.xml` | Состояние Extended для проверяемого значения языка по умолчанию |
 | `invalid/ConfigurationWithUnknownCheckedProperty.xml` | Неизвестное свойство корня даже при состоянии Checked |
+| `invalid/DefinedTypeUnsupportedMemberState.xml` | Состояние Extended у члена типа, для которого подтверждён Checked |
 | `invalid/CommandGroupWithoutCategory.mdo` | Проверяемая категория группы команд без исходного значения |
 | `invalid/CommandGroupWithUnknownCategory.xml` | Значение категории, которого нет в перечислении платформы |
 | `invalid/LegacyModuleLF.bsl` | Упаковка отклоняется при несовпадении LF и нативного CRLF в строгой обратной выгрузке |

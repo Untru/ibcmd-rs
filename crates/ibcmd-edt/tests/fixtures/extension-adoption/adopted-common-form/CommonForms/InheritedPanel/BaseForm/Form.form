@@ -3,7 +3,7 @@
   <autoCommandBar>
     <name>FormCommandBar</name>
     <id>1</id>
-    <horizontalAlign>Left</horizontalAlign>
+    <horizontalAlign>Center</horizontalAlign>
     <autoFill>true</autoFill>
   </autoCommandBar>
 </form:Form>

@@ -12,8 +12,5 @@
       <stringQualifiers><length>24</length></stringQualifiers>
     </typeExtension>
   </extension>
-  <type>
-    <types>String</types>
-    <stringQualifiers><length>24</length></stringQualifiers>
-  </type>
+  <type/>
 </mdclass:DefinedType>

@@ -859,6 +859,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
                 .iter()
                 .filter_map(|entry| entry.path().as_str().strip_prefix("src/")),
             &edt_root,
+            v,
         )?
     } else {
         BorrowedDescriptors::default()
@@ -880,6 +881,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             .entries()
             .iter()
             .filter_map(|e| e.path().as_str().strip_prefix("src/").map(|p| (p, e)))
+            .filter(|(path, _)| !descriptors.consumed_base_form(path))
             .map(|(p, e)| {
                 let path = SourcePath::new(p).map_err(EdtError::source)?;
                 if p == borrowed_languages::CONFIGURATION
@@ -927,6 +929,12 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         }
         accounting.push(FileAccounting {
             path: e.path().clone(),
+            disposition: Disposition::Converted,
+        });
+    }
+    for path in descriptors.base_form_paths() {
+        accounting.push(FileAccounting {
+            path: SourcePath::new(format!("src/{path}")).map_err(EdtError::source)?,
             disposition: Disposition::Converted,
         });
     }
@@ -987,7 +995,7 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
                 common_modules.write_designer(&destination)?;
-                descriptors.write_designer(&destination)?;
+                descriptors.write_designer(&destination, v)?;
                 bounded::read_tree(&destination, large_limits())?
             } else {
                 rendered

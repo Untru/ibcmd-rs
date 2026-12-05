@@ -203,7 +203,7 @@ fn replace_fixture_source(source: &SourceTree, path: &str, bytes: &[u8]) -> Proj
 }
 
 #[test]
-fn edt_extension_adoption_refuses_unhandled_form_and_type_descriptors() {
+fn edt_extension_adoption_retains_base_form_and_checked_types() {
     let fixture = extension_adoption_fixture();
     let project = fixture.join("edt");
     let source = read_xml_source(&project, ReaderLimits::default()).unwrap();
@@ -215,6 +215,9 @@ fn edt_extension_adoption_refuses_unhandled_form_and_type_descriptors() {
             concat!(
                 "<commonForms>CommonForm.InheritedPanel</commonForms>",
                 "<definedTypes>DefinedType.InheritedText</definedTypes>",
+                "<definedTypes>DefinedType.InheritedNumber</definedTypes>",
+                "<definedTypes>DefinedType.InheritedReference</definedTypes>",
+                "<definedTypes>DefinedType.InheritedEmpty</definedTypes>",
                 "</mdclass:Configuration>"
             ),
         );
@@ -236,23 +239,147 @@ fn edt_extension_adoption_refuses_unhandled_form_and_type_descriptors() {
     let temp = tempfile::tempdir().unwrap();
     let installed = temp.path().join("edt");
     publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+
+    let memory = edt_to_xml(&input, &options()).unwrap();
+    let disk = read_directory_source(&installed)
+        .unwrap()
+        .edt_to_xml(&options())
+        .unwrap();
+    let base_path = "src/CommonForms/InheritedPanel/BaseForm/Form.form";
+    assert!(
+        memory
+            .accounting
+            .iter()
+            .any(|entry| entry.path.as_str() == base_path
+                && matches!(entry.disposition, ibcmd_edt::Disposition::Converted))
+    );
+    assert!(disk.accounting.iter().any(|entry| entry.path == base_path
+        && matches!(entry.disposition, ibcmd_edt::Disposition::Converted)));
+    let disk_tree = read_xml_source(disk.stage_root(), ReaderLimits::default()).unwrap();
+    assert_adoption_fixture(&disk_tree, &memory.tree);
+
+    for (path, expected) in [
+        (
+            "Configuration.xml",
+            &[
+                "<DefinedType>InheritedText</DefinedType>",
+                "<DefinedType>InheritedNumber</DefinedType>",
+                "<CommandGroup>AdoptedGroup</CommandGroup>",
+            ][..],
+        ),
+        (
+            "CommonForms/InheritedPanel.xml",
+            &[
+                "<xr:Property>Form</xr:Property>",
+                "<ObjectBelonging>Adopted</ObjectBelonging>",
+                "<FormType>Managed</FormType>",
+            ][..],
+        ),
+        (
+            "CommonForms/InheritedPanel/Ext/Form.xml",
+            &[
+                "<HorizontalAlign>Right</HorizontalAlign>",
+                r#"<BaseForm version="2.21">"#,
+                "<HorizontalAlign>Center</HorizontalAlign>",
+                "</BaseForm>",
+            ][..],
+        ),
+        (
+            "DefinedTypes/InheritedText.xml",
+            &[
+                "<v8:Type>xs:string</v8:Type>",
+                "<v8:Length>24</v8:Length>",
+                "<v8:AllowedLength>Variable</v8:AllowedLength>",
+            ][..],
+        ),
+        (
+            "DefinedTypes/InheritedNumber.xml",
+            &[
+                "<v8:Type>xs:decimal</v8:Type>",
+                "<v8:Digits>7</v8:Digits>",
+                "<v8:FractionDigits>2</v8:FractionDigits>",
+            ][..],
+        ),
+        (
+            "DefinedTypes/InheritedReference.xml",
+            &["<v8:Type>cfg:CatalogRef.ProbeItems</v8:Type>"][..],
+        ),
+        ("DefinedTypes/InheritedEmpty.xml", &["<Type/>"][..]),
+    ] {
+        let file = memory
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == path)
+            .unwrap();
+        let xml = std::str::from_utf8(file.bytes()).unwrap();
+        if path == "CommonForms/InheritedPanel/Ext/Form.xml" {
+            let (body, base) = xml.split_once("<BaseForm ").unwrap();
+            assert!(
+                body.contains(
+                    r#"<Event name="OnCreateAtServer" callType="Before">ProbeBefore</Event>"#
+                ),
+                "{xml}"
+            );
+            assert!(!base.contains("ProbeBefore"));
+        }
+        if path == "CommonForms/InheritedPanel.xml" {
+            assert!(!xml.contains("UseStandardCommands"));
+        }
+        let mut remaining = xml;
+        for text in expected {
+            let (_, tail) = remaining
+                .split_once(text)
+                .unwrap_or_else(|| panic!("{path} is missing {text}: {xml}"));
+            remaining = tail;
+        }
+    }
+    let changed_paths = input.tree().entries().iter().map(|entry| {
+        if entry.path().as_str() == base_path {
+            entry
+                .with_path(SourcePath::new(base_path.replace("/BaseForm/", "/baseform/")).unwrap())
+                .unwrap()
+        } else {
+            entry.clone()
+        }
+    });
+    let misnamed = Project::from_tree(SourceTree::new(changed_paths.collect()).unwrap()).unwrap();
+    let bad_dir = temp.path().join("misnamed-base-form");
+    publish_new_with_limits(misnamed.tree(), &bad_dir, ReaderLimits::default()).unwrap();
     for error in [
-        edt_to_xml(&input, &options()).unwrap_err(),
-        read_directory_source(&installed)
+        edt_to_xml(&misnamed, &options()).unwrap_err(),
+        read_directory_source(&bad_dir)
             .unwrap()
             .edt_to_xml(&options())
             .unwrap_err(),
     ] {
-        let diagnostic = error.to_string();
-        for name in ["InheritedPanel", "InheritedText"] {
-            assert!(
-                diagnostic
-                    .lines()
-                    .any(|line| line.contains(name) && line.contains("objectBelonging")),
-                "{error}"
-            );
-        }
+        assert!(
+            error
+                .to_string()
+                .contains("missing exact adopted base form path"),
+            "{error}"
+        );
     }
+    let type_path = "src/DefinedTypes/InheritedText/InheritedText.mdo";
+    let definition = input
+        .tree()
+        .entries()
+        .iter()
+        .find(|entry| entry.path().as_str() == type_path)
+        .unwrap();
+    let bad_state =
+        include_str!("fixtures/extension-adoption/invalid/DefinedTypeUnsupportedMemberState.xml");
+    let changed = std::str::from_utf8(definition.bytes())
+        .unwrap()
+        .replace("<state>Checked</state>", bad_state.trim());
+    let invalid = replace_fixture_source(input.tree(), type_path, changed.as_bytes());
+    let error = edt_to_xml(&invalid, &options()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("unsupported DefinedType member state"),
+        "{error}"
+    );
 }
 
 #[test]

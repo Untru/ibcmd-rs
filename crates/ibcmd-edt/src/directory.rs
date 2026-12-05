@@ -422,6 +422,7 @@ fn edt_to_xml(
         BorrowedDescriptors::read(
             typed_source.entries.iter().map(|entry| entry.path.as_str()),
             &typed_source.root,
+            version,
         )?
     } else {
         BorrowedDescriptors::default()
@@ -479,6 +480,14 @@ fn edt_to_xml(
             }),
     );
     cleanup_stage(&rebuilt.root)?;
+    files.extend(
+        descriptors
+            .base_form_paths()
+            .map(|path| DirectoryFileAccounting {
+                path: format!("src/{path}"),
+                disposition: Disposition::Converted,
+            }),
+    );
     let output = match restore(&source.inventory, options, &config)? {
         Some(original) => {
             if base.is_some() {
@@ -531,7 +540,7 @@ fn edt_to_xml(
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
                 common_modules.write_designer(&destination)?;
-                descriptors.write_designer(&destination)?;
+                descriptors.write_designer(&destination, version)?;
                 Inventory::scan(&destination)?
             } else {
                 rendered

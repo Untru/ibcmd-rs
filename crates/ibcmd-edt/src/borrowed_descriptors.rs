@@ -1,14 +1,15 @@
 //! Adopted descriptors whose controlled properties have direct XML projections.
 use crate::{
-    EdtError,
+    EdtError, borrowed_form,
     borrowed_languages::{
         attribute, child, insert_before, leaf_text, namespace, remove_child, replace_child,
         require_unqualified_element, required_text, serialize, value,
     },
-    bounded,
+    borrowed_type, bounded,
 };
 use ibcmd_core::identity::ObjectUuid;
 use ibcmd_xml::{AttributeKind, XmlElement, XmlNode, XmlReader};
+use morph1c_core::{ir::FormBody, version::FormatVersion};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -27,15 +28,25 @@ struct Shape {
     checked: Option<(&'static str, &'static str)>,
 }
 
-const SHAPES: [Shape; 4] = [
+const SHAPES: [Shape; 6] = [
     Shape {
         kind: "CommandGroup",
         directory: "CommandGroups",
         checked: Some(("category", "Category")),
     },
     Shape {
+        kind: "CommonForm",
+        directory: "CommonForms",
+        checked: None,
+    },
+    Shape {
         kind: "CommonPicture",
         directory: "CommonPictures",
+        checked: None,
+    },
+    Shape {
+        kind: "DefinedType",
+        directory: "DefinedTypes",
         checked: None,
     },
     Shape {
@@ -53,6 +64,7 @@ const SHAPES: [Shape; 4] = [
 #[derive(Default)]
 pub(crate) struct BorrowedDescriptors {
     descriptors: BTreeMap<String, Descriptor>,
+    base_forms: BTreeMap<String, FormBody>,
 }
 
 struct Descriptor {
@@ -68,9 +80,11 @@ impl BorrowedDescriptors {
     pub(crate) fn read<'a>(
         paths: impl Iterator<Item = &'a str>,
         root: &Path,
+        version: FormatVersion,
     ) -> Result<Self, EdtError> {
         let mut result = Self::default();
-        for path in paths {
+        let paths: BTreeSet<_> = paths.collect();
+        for &path in &paths {
             let Some((directory, entry)) = path.split_once('/') else {
                 continue;
             };
@@ -98,6 +112,17 @@ impl BorrowedDescriptors {
                         "{path}: unsupported adopted picture body"
                     )));
                 }
+                if descriptor.shape.kind == "CommonForm" {
+                    let relative = format!("{directory}/{folder}/BaseForm/Form.form");
+                    if !paths.contains(relative.as_str()) {
+                        return Err(EdtError::new(format!(
+                            "missing exact adopted base form path {relative}"
+                        )));
+                    }
+                    let bytes = borrowed_form::read(&root.join(&relative), version)
+                        .map_err(|error| EdtError::new(format!("{relative}: {error}")))?;
+                    result.base_forms.insert(relative, bytes);
+                }
                 result.descriptors.insert(path.to_owned(), descriptor);
             }
         }
@@ -114,20 +139,44 @@ impl BorrowedDescriptors {
             .map(|entry| entry.input.as_slice())
     }
 
+    pub(crate) fn base_form_paths(&self) -> impl Iterator<Item = &str> {
+        self.base_forms.keys().map(String::as_str)
+    }
+
+    pub(crate) fn consumed_base_form(&self, path: &str) -> bool {
+        self.base_forms.contains_key(path)
+    }
+
     pub(crate) fn write_codec_input(&self, root: &Path) -> Result<(), EdtError> {
         for (path, entry) in &self.descriptors {
             fs::write(root.join(path), &entry.input).map_err(EdtError::source)?;
         }
+        for path in self.base_form_paths() {
+            fs::remove_file(root.join(path)).map_err(EdtError::source)?;
+        }
         Ok(())
     }
 
-    pub(crate) fn write_designer(&self, root: &Path) -> Result<(), EdtError> {
+    pub(crate) fn write_designer(
+        &self,
+        root: &Path,
+        version: FormatVersion,
+    ) -> Result<(), EdtError> {
         for entry in self.descriptors.values() {
             let path = root
                 .join(entry.shape.directory)
                 .join(format!("{}.xml", entry.name));
             let bytes = fs::read(&path).map_err(EdtError::source)?;
             fs::write(path, entry.designer(&bytes)?).map_err(EdtError::source)?;
+            if entry.shape.kind == "CommonForm" {
+                let base = format!("CommonForms/{}/BaseForm/Form.form", entry.name);
+                let output = root
+                    .join("CommonForms")
+                    .join(&entry.name)
+                    .join("Ext/Form.xml");
+                borrowed_form::attach(&output, &self.base_forms[&base], entry.own, version)
+                    .map_err(|error| EdtError::new(format!("{base}: {error}")))?;
+            }
         }
         Ok(())
     }
@@ -170,6 +219,24 @@ impl Descriptor {
         let controls = controls
             .ok_or_else(|| EdtError::new("adopted descriptor is missing extension controls"))?;
         let extended_content = Self::validate_controls(shape, root, controls)?;
+        // In the witnessed adopted managed forms EDT can spell the true
+        // default explicitly, while Designer omits it. A local override
+        // needs a different property-state projection.
+        if shape.kind == "CommonForm"
+            && let Some(commands) = child(root, "useStandardCommands")?
+            && leaf_text(commands)? != "true"
+        {
+            return Err(EdtError::new(
+                "unsupported adopted common form command override",
+            ));
+        }
+        let checked_type = if shape.kind == "DefinedType" {
+            let extension = child(controls, "typeExtension")?
+                .ok_or_else(|| EdtError::new("adopted DefinedType lacks typeExtension"))?;
+            Some(borrowed_type::checked_type(root, controls, extension)?)
+        } else {
+            None
+        };
         if shape.kind == "CommandGroup" {
             let category = child(root, "category")?.map(leaf_text).transpose()?;
             match category.as_deref() {
@@ -184,7 +251,10 @@ impl Descriptor {
                 _ => return Err(EdtError::new("adopted command group has no category value")),
             }
         }
-        let sparse = remove_child(&remove_child(root, "extension"), "objectBelonging");
+        let mut sparse = remove_child(&remove_child(root, "extension"), "objectBelonging");
+        if checked_type.is_some() {
+            sparse = remove_child(&sparse, "type");
+        }
         let retained = if extended_content {
             Some("content")
         } else {
@@ -194,6 +264,10 @@ impl Descriptor {
             if let XmlNode::Element(field) = node {
                 require_unqualified_element(&[root], field)?;
                 if !matches!(field.name().raw(), "name" | "comment")
+                    && !matches!(
+                        (shape.kind, field.name().raw()),
+                        ("DefinedType", "producedTypes") | ("CommonForm", "useStandardCommands")
+                    )
                     && Some(field.name().raw()) != retained
                 {
                     return Err(EdtError::new(format!(
@@ -213,6 +287,9 @@ impl Descriptor {
             .cloned()
             .collect();
         let mut nodes = sparse.children().to_vec();
+        if let Some(checked_type) = checked_type {
+            nodes.push(XmlNode::Element(checked_type));
+        }
         if extended_content {
             let mut content = BTreeSet::new();
             for node in sparse.children() {
@@ -304,6 +381,7 @@ impl Descriptor {
         let mut binding_checked = false;
         let mut property_checked = false;
         let mut extended_content = false;
+        let mut extended_form = false;
         for node in controls.children() {
             let field = match node {
                 XmlNode::Element(field) => field,
@@ -316,6 +394,17 @@ impl Descriptor {
             };
             require_unqualified_element(&frames, field)?;
             let name = field.name().raw();
+            if shape.kind == "DefinedType" && name == "typeExtension" {
+                // The typed control is validated separately, including duplicates.
+                continue;
+            }
+            if shape.kind == "CommonForm" && name == "form" {
+                if extended_form || leaf_text(field)? != "Extended" {
+                    return Err(EdtError::new("invalid adopted common form state"));
+                }
+                extended_form = true;
+                continue;
+            }
             if shape.kind == "FunctionalOption" && name == "content" {
                 if extended_content || leaf_text(field)? != "Extended" {
                     return Err(EdtError::new(
@@ -341,7 +430,10 @@ impl Descriptor {
             }
             *checked = true;
         }
-        if !binding_checked || property_checked != (shape.checked.is_some() && !extended_content) {
+        if !binding_checked
+            || property_checked != (shape.checked.is_some() && !extended_content)
+            || shape.kind == "CommonForm" && !extended_form
+        {
             return Err(EdtError::new(
                 "adopted descriptor is missing a checked property",
             ));
@@ -368,6 +460,10 @@ impl Descriptor {
         let mut sparse = properties.clone();
         let retained = if self.extended_content {
             Some("Content")
+        } else if self.shape.kind == "DefinedType" {
+            Some("Type")
+        } else if self.shape.kind == "CommonForm" {
+            Some("FormType")
         } else {
             self.shape.checked.map(|(_, xml)| xml)
         };
@@ -393,14 +489,21 @@ impl Descriptor {
             sparse = sparse.with_children(nodes);
         }
         let object = replace_child(object, sparse);
-        let object = if self.extended_content {
+        let state = if self.extended_content {
+            Some("Content")
+        } else if self.shape.kind == "CommonForm" {
+            Some("Form")
+        } else {
+            None
+        };
+        let object = if let Some(property) = state {
             if namespace(&[root, &object], Some("xr")) != Some(XR) {
                 return Err(EdtError::new(
-                    "generated functional option lacks its state namespace",
+                    "generated adopted descriptor lacks its state namespace",
                 ));
             }
             let state = format!(
-                "<InternalInfo xmlns:xr=\"{XR}\">\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>Content</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>\r\n\t\t\t</xr:PropertyState>\r\n\t\t</InternalInfo>"
+                "<InternalInfo xmlns:xr=\"{XR}\">\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>{property}</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>\r\n\t\t\t</xr:PropertyState>\r\n\t\t</InternalInfo>"
             );
             let state = XmlReader::from_slice(state.as_bytes()).map_err(EdtError::source)?;
             let state = XmlElement::new(state.root().name().clone())
@@ -408,7 +511,7 @@ impl Descriptor {
             if let Some(info) = child(&object, "InternalInfo")? {
                 if !info.children().is_empty() {
                     return Err(EdtError::new(
-                        "unexpected generated functional option state",
+                        "unexpected generated adopted descriptor state",
                     ));
                 }
                 replace_child(&object, state)
