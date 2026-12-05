@@ -148,6 +148,38 @@ def verify_raw(packed, edited):
             'plain_sha256': digest(plain), 'language_tuple_sha256': digest(LANGUAGE_WIRE)}
 
 
+def verify_raw_manifest(data, filename, read_payload):
+    """Check the exact selected File reader's logical-row closure.
+
+    --file-name <uuid>.0 expands to its owning descriptor as well as the
+    body. File's OfflineRows assembles each physical row before returning
+    BinaryConfigRow, with part_no 0 and the complete payload's length.
+    No other metadata is in this compact fixture's selected closure.
+    """
+    expected = {'versions'} if filename == 'versions' else {IDENTITY, IDENTITY + '.0'}
+    require(filename in ('versions', IDENTITY + '.0'), 'unexpected selected raw request')
+    require(isinstance(data, dict) and data.get('subprocess_journal') == [], 'unexpected subprocess in File row read')
+    tables = data.get('tables')
+    require(isinstance(tables, list) and len(tables) == 1 and isinstance(tables[0], dict) and tables[0].get('table') == 'Config',
+            'unexpected raw table census')
+    rows = tables[0].get('rows')
+    require(isinstance(rows, list) and len(rows) == len(expected), 'unexpected selected raw row census')
+    payloads = {}
+    for row in rows:
+        require(isinstance(row, dict), 'invalid raw row manifest')
+        name = row.get('file_name')
+        require(isinstance(name, str) and name in expected and name not in payloads, 'unknown or duplicate selected raw identity')
+        relative = f'Config/{name}__part0.bin'
+        require(type(row.get('part_no')) is int and row['part_no'] == 0 and row.get('binary_path') == relative,
+                'raw row part or binary path differs')
+        payload = read_payload(relative)
+        require(type(row.get('data_size')) is int and type(row.get('binary_bytes')) is int and
+                len(payload) > 0 and len(payload) == row['data_size'] == row['binary_bytes'], 'raw row length differs')
+        payloads[name] = payload
+    require(set(payloads) == expected, 'selected raw row closure differs')
+    return payloads
+
+
 def authored_source(fixtures, profile, edited):
     scaffold = REPO / 'tests/fixtures/file-infobase' / PROFILES[profile]
     root = (scaffold / 'Configuration.xml').read_bytes()
@@ -406,7 +438,7 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         require(all(not (node.text or '').strip() and not (node.tail or '').strip() for node in xml_tree(info).iter()),
                 'unexpected CDI text')
         ids, versions = OWN.dump_info(info, profile)
-        packed = raw_selected(label + '-versions', database, 'versions')
+        packed = raw_selected(label + '-versions', database, 'versions')['versions']
         raw_versions = parse_versions(inflate_complete(packed, 64 * 1024))
         bind_cdi(ids, versions, expected_ids(source), raw_versions)
         proof = verify_sources(actual, source, edited)
@@ -435,23 +467,35 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         output_identity = dirs[output]
         data_path = output / 'manifest.json'
         bind_direct(data_path, output_identity)
-        data = json.loads(data_path.read_bytes())
-        require(data['subprocess_journal'] == [], 'unexpected subprocess in File row read')
-        tables = [table for table in data['tables'] if table['rows']]
-        require(len(tables) == 1 and tables[0]['table'].lower() == 'config', 'unexpected raw table census')
-        packed = bytearray()
-        table = output / tables[0]['table']
-        table_identity = bind_direct(table, output_identity, directory=True)
-        for part, row in enumerate(tables[0]['rows']):
-            relative = f'{tables[0]["table"]}/{filename}__part{part}.bin'
-            require(row['file_name'] == filename and row['part_no'] == part and row['binary_path'] == relative, 'raw row identity differs')
+        report = data_path.read_bytes()
+        ledger = {'requested': filename, 'manifest_sha256': digest(report)}
+        case.setdefault('raw_reports', {})[label] = ledger
+        save()
+        data = json.loads(report)
+        tables = data.get('tables') if isinstance(data, dict) else None
+        if isinstance(tables, list):
+            # Preserve exact compact header evidence even if validation fails;
+            # no raw payload or unbounded third-party report enters the receipt.
+            ledger['table_count'] = len(tables)
+            ledger['tables'] = []
+            for table in tables[:2]:
+                if isinstance(table, dict) and isinstance(table.get('rows'), list):
+                    ledger['tables'].append({'table': table.get('table'), 'row_count': len(table['rows']),
+                                             'rows': [{key: row.get(key) for key in ('file_name', 'part_no', 'data_size', 'binary_bytes', 'binary_path')}
+                                                      for row in table['rows'][:4] if isinstance(row, dict)]})
+            save()
+        table_identity = bind_direct(output / 'Config', output_identity, directory=True)
+
+        def read(relative):
             path = output / relative
             bind_direct(path, table_identity)
-            payload = path.read_bytes()
-            require(len(payload) == row['data_size'] == row['binary_bytes'], 'raw row length differs')
-            packed.extend(payload)
+            return path.read_bytes()
+
+        payloads = verify_raw_manifest(data, filename, read)
         require(image(database) == unchanged, 'raw read modified target image')
-        return bytes(packed)
+        ledger['payload_sha256'] = {name: digest(packed) for name, packed in payloads.items()}
+        save()
+        return payloads
 
     def active_archive(label, database):
         # config save --db binds the active-only File snapshot. The save
@@ -479,7 +523,17 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
         return proof
 
     def check_raw(label, database, edited):
-        result = verify_raw(raw_selected(label, database, IDENTITY + '.0'), edited)
+        filename = IDENTITY + '.0'
+        payloads = raw_selected(label, database, filename)
+        result = verify_raw(payloads[filename], edited)
+        # This selected closure also contains the exact owner descriptor.
+        # Its independent source XML/version has already been checked; require
+        # the complete physical stream too and retain both exact hashes.
+        descriptor = payloads[IDENTITY]
+        plain = inflate_complete(descriptor, 64 * 1024)
+        require(bool(plain.decode('utf-8-sig').strip()), 'empty raw descriptor')
+        result['descriptor'] = {'compressed_bytes': len(descriptor), 'plain_bytes': len(plain),
+                                'compressed_sha256': digest(descriptor), 'plain_sha256': digest(plain)}
         case['proofs'][label] = result
         save()
         return result
@@ -540,6 +594,7 @@ def run_case(args, root, root_identity, profile, manifest, old, changed):
                 'apply did not publish the exact staged version generation to active CONFIG')
         require(baseline_raw['plain_sha256'] != applied_raw['plain_sha256'] and baseline_raw['language_tuple_sha256'] == applied_raw['language_tuple_sha256'],
                 'retained raw body did not change as intended')
+        require(baseline_raw['descriptor'] == applied_raw['descriptor'], 'unrelated raw owner descriptor changed')
         settled = settled_image[1]
         config('repeat', db, ['config', 'apply'], '--dynamic=disable', '--force')
         require(image(db) == settled_image, 'no-stage repeat changed database')

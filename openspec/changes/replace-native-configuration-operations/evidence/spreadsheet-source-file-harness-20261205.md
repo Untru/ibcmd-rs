@@ -80,6 +80,19 @@ exceeds 8 MiB, and checks the retained language tuple and expected counts
 of long/changed text. This is an additional physical size/framing witness;
 full row semantics are proven by the public XML readback, not by substring
 counts. Raw hashes, lengths and both XML/canonical hashes are recorded.
+The selected reader's exact logical-row closure for `.0` includes its owner
+descriptor, as documented by `expand_selected_file_names` and
+`expands_selected_file_names_with_module_pairs`. File's `OfflineRows::read`
+assembles a stored row's parts before exposing one complete logical part 0;
+`dump_table_row_bytes` publishes that exact name, path and byte length. The
+proof requires both known identities, each exactly once with part number 0,
+the exact `Config/<name>__part0.bin` path, and positive complete matching
+lengths. `versions` has just one actual row in this fixture. Unknown,
+missing, duplicate or malformed rows are errors. The descriptor is also
+completely inflated and its packed/plain hashes must remain exact through
+the body edit and recovery; only the selected `.0` is decoded as MOXCEL.
+The compact receipt retains selected report header facts and hashes before
+validation so a failing row's identity remains auditable after cleanup.
 
 ## Execution contract (pending)
 
@@ -134,7 +147,7 @@ are recorded. No raw body, database, or generated XML tree enters Git.
 
 - RED: `python -B tools/test-own-spreadsheet-source-file.py` before the
   verifier existed (missing harness module).
-- GREEN: the same command, **14 tests passed**. Rejection checks cover
+- GREEN: the same command, **16 tests passed**. Rejection checks cover
   missing/wrong rows, duplicate index, changed text, language/format/group
   settings, unknown attributes/elements, malformed XML, unrelated source
   drift, missing/extra files, truncated/concatenated/trailing DEFLATE,
@@ -152,7 +165,41 @@ are recorded. No raw body, database, or generated XML tree enters Git.
   exist. GREEN: all are refused, saved image identity and unexpected
   direct-child drift are rejected, and simulated partial failure with a
   replaced registered directory cannot reach the deletion helper.
+- Profile-specific root palette namespace positive and rejection controls
+  reflect the independently pinned 1529 native source.
+- Selected-owner verification RED: the new exact-closure test failed
+  before the manifest verifier existed. GREEN: both expected rows and the
+  singleton versions row are accepted; missing/extra/duplicate row, wrong
+  identity/path/part/length and subprocess census are refused.
 - Full generated source and independent expected-source verification for
   both profiles and both states completed in memory, without an infobase.
 - `git diff --check` passed. No claim of native parity or of a successful
   live File cycle is made; the two exact-profile live receipts remain due.
+
+## 2026-12-05 selected-row correction (actual partial RED)
+
+The corrected sealed b6d7672a6dafe93e3dc9044085105aa591de945d binary,
+SHA-256 `6917c07b77063c391f393fbd985379175a63e575a5efe297bc326fd909b2dc60`,
+with the reviewed script SHA-256
+`ce1e5a6b1e613f55ccea8d877e5617bfbab534e2aa246c8d90b6004e1241189f`,
+successfully created, imported, applied and exported the 27 fixture. The
+baseline export contained all 4500 rows, 9,213,965 cell-text bytes and
+10,302,589 XML bytes exactly (SHA-256
+`9db7123141012e9533df8b39569d78589ea7a27329de59dd892bb106532aac43`),
+with the complete CDI/versions proof and all three unrelated files exact.
+The selected `versions` and selected body dump commands also exited 0;
+the harness then refused with `raw row identity differs` because its old
+assertion expected every selected row to be the body. The raw report
+content was removed during successful case cleanup, leaving its SHA-256
+`03ec8e2ea1fc1ea791b5bbccc2537852a10500ce627357cd56bb57132a7239f4`.
+
+The complete compact run receipt SHA-256 is
+`d761302a63aad8b93420c5f39202c6b06492a6fbb0ad917abb602971db38d45c`.
+Cleanup removed 20 files / 38,035,952 bytes, verified the exact owned
+directory absent, and recorded free space 264,584,560,640 to
+264,622,055,424 bytes. The 85 case was not attempted. The exact selection
+closure is independently determined by the existing product reader
+source, not by guessing the omitted report fields. The corrected in-memory
+verifier checks both entries rather than discarding an unexpected row;
+both complete own lifecycle runs still remain due. No live commands were
+run while preparing this correction.
