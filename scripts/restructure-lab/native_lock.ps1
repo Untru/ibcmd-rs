@@ -61,3 +61,9 @@ function Invoke-NativeCommand(
 function Get-LabUser([string]$Platform) {
     if ($Platform -eq '85') { 'Администратор (обычное приложение)' } else { 'Администратор' }
 }
+
+# The two installed native tools used to measure restructuring on the ddl track.
+function Get-LabIbcmd([ValidateSet('8327', '85')][string]$Platform) {
+    $build = if ($Platform -eq '85') { '8.5.1.1150' } else { '8.3.27.2214' }
+    return "C:\Program Files\1cv8\$build\bin\ibcmd.exe"
+}

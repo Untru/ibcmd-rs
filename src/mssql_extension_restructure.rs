@@ -2041,6 +2041,18 @@ fn with_structural_sql_capability<T>(
     next()
 }
 
+/// The configinfo format measured for structural writes on this exact build.
+pub(crate) fn measured_storage_format(profile: MssqlNativePlatformProfile) -> Result<u32> {
+    match profile {
+        MssqlNativePlatformProfile::Platform8_3_27_2214 => Ok(80_327),
+        MssqlNativePlatformProfile::Platform8_5_1_1150 => Ok(80_501),
+        _ => bail!(
+            "extension restructuring is not measured for {}",
+            profile.id()
+        ),
+    }
+}
+
 /// Classify a stage before data/schema writes. `None` proves only that no
 /// SQL schema/data update was planned, not that a prior source refusal is safe.
 pub(crate) fn prepare(
@@ -2051,21 +2063,8 @@ pub(crate) fn prepare(
     active: &StorageImage,
     stage: &ExtensionStagePlan,
 ) -> Result<Option<ExtensionRestructurePlan>> {
-    if !matches!(
-        profile,
-        MssqlNativePlatformProfile::Platform8_3_27_2214
-            | MssqlNativePlatformProfile::Platform8_5_1_1150
-    ) {
-        bail!(
-            "extension restructuring is not measured for {}",
-            profile.id()
-        );
-    }
-    let version = if profile == MssqlNativePlatformProfile::Platform8_5_1_1150 {
-        crate::cli::InfobaseConfigSourceVersion::V2_21
-    } else {
-        crate::cli::InfobaseConfigSourceVersion::V2_20
-    };
+    measured_storage_format(profile)?;
+    let version = crate::platform::for_native_profile(profile)?.xml_version();
     let proposed = crate::mssql_extension_tree_load::stage_image(active, stage)?;
     let scratch = Scratch::new()?;
     let base = scratch.0.join("before");

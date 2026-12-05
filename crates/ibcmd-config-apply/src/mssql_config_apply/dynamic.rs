@@ -1510,7 +1510,7 @@ fn judge_dynamic_stage(
 
     // The restructure check, only when nothing else rules the stage out.
     let gate = if reasons.is_empty() {
-        let gate = ApplyCheckGate::new(sql, xml_version_of(profile));
+        let gate = ApplyCheckGate::new(sql, Some(xml_version_of(profile)?));
         let none_names: HashSet<String> = HashSet::new();
         let consumed_names: HashSet<String> =
             deleted_note.iter().map(|_| "deleted".to_owned()).collect();

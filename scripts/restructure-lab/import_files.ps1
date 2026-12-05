@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 if ($Database -notmatch '^ibcmd_rs_04_ddl_[a-z0-9_]+$') { throw "lab databases only: ibcmd_rs_04_ddl_* (got $Database)" }
 . "$PSScriptRoot\native_lock.ps1"
 $lab = if ($env:DDL_LAB) { $env:DDL_LAB } else { 'F:\ibcmd\lab\04\restructure' }
-$ibcmd = if ($Platform -eq '85') { 'C:\Program Files\1cv8\8.5.1.1150\bin\ibcmd.exe' } else { 'C:\Program Files\1cv8\8.3.27.2214\bin\ibcmd.exe' }
+$ibcmd = Get-LabIbcmd $Platform
 $data = "$lab\ibdata\$Database"
 New-Item -ItemType Directory -Force $data, "$lab\logs" | Out-Null
 $importArgs = @('infobase', 'config', 'import', 'files', '--dbms=MSSQLServer', '--db-server=localhost', "--db-name=$Database",
