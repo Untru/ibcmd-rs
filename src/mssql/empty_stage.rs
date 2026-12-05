@@ -1901,6 +1901,42 @@ pub(super) fn stage_source_objects_base_free(
     } else {
         Some(super::source_stage_sql(args)?)
     };
+    // First publication has no retained owners. A live explicitly base-free
+    // import over a retained root still needs the same inline retirement
+    // protocol as a patch. Offline compilation has no target preimage.
+    let mut inline_snapshot = None;
+    let deleted_blob = if let Some(sql) = &sql {
+        let staged =
+            super::deleted_metadata::staged_rows(bulk.iter().map(|row| (row.file_name, row.blob)))?;
+        let deleted = super::deleted_metadata::live_inline_deletions(
+            sql,
+            &args.database,
+            &staged,
+            &[],
+            true,
+        )?;
+        if deleted.is_empty() {
+            None
+        } else {
+            if snapshot.is_none() {
+                inline_snapshot = Some(super::import_guard::capture_snapshot(sql, &args.database)?);
+                let checked = super::deleted_metadata::live_inline_deletions(
+                    sql,
+                    &args.database,
+                    &staged,
+                    &[],
+                    true,
+                )?;
+                anyhow::ensure!(
+                    checked == deleted,
+                    "inline metadata deletion preimage changed during preparation"
+                );
+            }
+            Some(ibcmd_module_blob::deleted_row_with_metadata(&[], &deleted)?)
+        }
+    } else {
+        None
+    };
     // The guard: the state this stage would leave, exported with the model and
     // compared with the tree, before anything is written.
     let verification = if super::stage_guard::wanted(args.verify) {
@@ -1910,6 +1946,13 @@ pub(super) fn stage_source_objects_base_free(
     } else {
         None
     };
+    if let Some(deleted) = &deleted_blob {
+        bulk.push(BulkStageRow {
+            file_name: super::override_stage::DELETED_ROW,
+            requires_config_row: false,
+            blob: deleted,
+        });
+    }
     resources.check()?;
     if sql
         .as_ref()
@@ -1933,7 +1976,13 @@ pub(super) fn stage_source_objects_base_free(
     );
     fs::write(
         &apply_path,
-        super::import_guard::protect(snapshot, &args.database, &table, &bulk, statements)?,
+        super::import_guard::protect(
+            snapshot.or(inline_snapshot.as_ref()),
+            &args.database,
+            &table,
+            &bulk,
+            statements,
+        )?,
     )
     .with_context(|| format!("failed to write {}", apply_path.display()))?;
 

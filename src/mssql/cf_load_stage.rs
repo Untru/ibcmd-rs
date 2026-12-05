@@ -263,6 +263,8 @@ pub struct DatabaseLoadReport {
     pub rows: usize,
     /// Rows of `Config` the file does not hold, named by `deleted`.
     pub deleted: usize,
+    /// Own inline metadata members retired in retained owners.
+    pub deleted_metadata: usize,
     pub config_save_rows_before: i64,
     pub config_save_rows_after: i64,
 }
@@ -279,7 +281,7 @@ pub fn load_into_database(
     let rows = cf_load_rows(input)?;
     let staged = rows
         .iter()
-        .map(|row| row.file_name.as_str())
+        .map(|row| row.file_name.to_ascii_lowercase())
         .collect::<std::collections::BTreeSet<_>>();
     let stored = super::config_row_digests(sql, database, "Config")?
         .into_iter()
@@ -287,9 +289,41 @@ pub fn load_into_database(
         .collect::<std::collections::BTreeSet<_>>();
     let deleted = stored
         .into_iter()
-        .filter(|name| !staged.contains(name.as_str()))
+        .filter(|name| !staged.contains(&name.to_ascii_lowercase()))
         .collect::<Vec<_>>();
-    let deleted_blob = super::stage_deleted_row(&deleted)?;
+    let prepared = super::deleted_metadata::staged_rows(
+        rows.iter()
+            .map(|row| (row.file_name.as_str(), row.blob.as_slice())),
+    )?;
+    let inline =
+        super::deleted_metadata::live_inline_deletions(sql, database, &prepared, &deleted, true)?;
+    let snapshot = if inline.is_empty() {
+        None
+    } else {
+        let snapshot = super::import_guard::capture_snapshot(sql, database)?;
+        // Re-read physical omissions as well as the effective descriptor
+        // graph under this exact target binding before constructing flag 1.
+        let rechecked = super::config_row_digests(sql, database, "Config")?
+            .into_iter()
+            .map(|digest| digest.file_name)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .filter(|name| !staged.contains(&name.to_ascii_lowercase()))
+            .collect::<Vec<_>>();
+        anyhow::ensure!(
+            rechecked == deleted,
+            "CF load physical deletion census changed during preparation"
+        );
+        let checked = super::deleted_metadata::live_inline_deletions(
+            sql, database, &prepared, &deleted, true,
+        )?;
+        anyhow::ensure!(
+            checked == inline,
+            "CF load inline deletion census changed during preparation"
+        );
+        Some(snapshot)
+    };
+    let deleted_blob = ibcmd_module_blob::deleted_row_with_metadata(&deleted, &inline)?;
     let mut bulk = rows
         .iter()
         .map(|row| BulkStageRow {
@@ -319,7 +353,13 @@ pub fn load_into_database(
         .with_context(|| format!("failed to write {}", prepare_path.display()))?;
     fs::write(
         &apply_path,
-        build_base_free_bulk_stage_apply_sql(database, &table, bulk_stage_part_count(&bulk)),
+        super::import_guard::protect(
+            snapshot.as_ref(),
+            database,
+            &table,
+            &bulk,
+            build_base_free_bulk_stage_apply_sql(database, &table, bulk_stage_part_count(&bulk)),
+        )?,
     )
     .with_context(|| format!("failed to write {}", apply_path.display()))?;
     let before = super::storage_table_stats(sql, database, "ConfigSave")?;
@@ -328,6 +368,7 @@ pub fn load_into_database(
     Ok(DatabaseLoadReport {
         rows: rows.len(),
         deleted: deleted.len(),
+        deleted_metadata: inline.len(),
         config_save_rows_before: before.row_count,
         config_save_rows_after: after.row_count,
     })

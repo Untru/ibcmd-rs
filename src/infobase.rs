@@ -771,8 +771,8 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         source_dir: input,
         stage_mode: "base-free",
         stage_mode_reason: format!(
-            "the .cf replaces the main configuration ({} elements, {} rows of Config deleted)",
-            loaded.rows, loaded.deleted
+            "the .cf replaces the main configuration ({} elements, {} rows of Config deleted, {} inline metadata members retired)",
+            loaded.rows, loaded.deleted, loaded.deleted_metadata
         ),
         files: Vec::new(),
         target_config_rows: -1,

@@ -551,6 +551,8 @@ struct StageAdditions {
     /// from a Config row.
     new_ids: std::collections::HashSet<String>,
     /// The names the `deleted` row lists.
+    /// Physical rows only: the guard overlays actual row names, not inline
+    /// metadata elements listed with flag 1 in that same wire protocol.
     deleted_names: Vec<String>,
     /// The `deleted` row itself, when there is a name to list.
     deleted_row: Option<Vec<u8>>,
@@ -4102,6 +4104,7 @@ fn stage_source_objects_patch(
     }
     let all_metadata_xmls = metadata_xmls;
     let all_common_module_xmls = common_module_xmls;
+    let mut inline_snapshot = None;
     let (
         metadata_objects,
         common_modules,
@@ -4353,12 +4356,65 @@ fn stage_source_objects_patch(
             )?;
             patched_versions.output_sha256 = hex_sha256(&patched_versions.blob);
         }
+        let mut inline_deleted = BTreeSet::new();
+        if !offline
+            && metadata_objects.iter().any(|object| {
+                use ibcmd_metadata_model::metadata_model::metadata_kind::{
+                    CONFIGURATION_KIND, retained_own_attribute_kind,
+                };
+                !object.metadata_blob.is_empty()
+                    && (object.kind == CONFIGURATION_KIND
+                        || retained_own_attribute_kind(&object.kind))
+            })
+        {
+            let no_additions = StageAdditions::default();
+            let prepared = bulk_stage_rows(
+                &metadata_objects,
+                &common_modules,
+                &patched_versions.blob,
+                &no_additions,
+                false,
+            );
+            let staged = deleted_metadata::staged_rows(
+                prepared.iter().map(|row| (row.file_name, row.blob)),
+            )?;
+            inline_deleted = deleted_metadata::live_inline_deletions(
+                &sql,
+                &args.database,
+                &staged,
+                &removal.deleted,
+                false,
+            )?;
+            if !inline_deleted.is_empty() {
+                anyhow::ensure!(
+                    !args.per_row,
+                    "inline metadata retirement requires the guarded bulk staging route"
+                );
+                if snapshot.is_none() && inline_snapshot.is_none() {
+                    inline_snapshot = Some(import_guard::capture_snapshot(&sql, &args.database)?);
+                    let checked = deleted_metadata::live_inline_deletions(
+                        &sql,
+                        &args.database,
+                        &staged,
+                        &removal.deleted,
+                        false,
+                    )?;
+                    anyhow::ensure!(
+                        checked == inline_deleted,
+                        "inline metadata deletion preimage changed during preparation"
+                    );
+                }
+            }
+        }
         let additions = StageAdditions {
             new_ids: built.new_ids,
-            deleted_row: if removal.deleted.is_empty() {
+            deleted_row: if removal.deleted.is_empty() && inline_deleted.is_empty() {
                 None
             } else {
-                Some(override_stage::deleted_row(&removal.deleted)?)
+                Some(ibcmd_module_blob::deleted_row_with_metadata(
+                    &removal.deleted,
+                    &inline_deleted,
+                )?)
             },
             deleted_names: removal.deleted,
             version_row: if overriding {
@@ -4374,7 +4430,7 @@ fn stage_source_objects_patch(
             new_objects,
             compiled_descriptors,
             removed_rows: removal.object_rows.len(),
-            deleted_names: additions.deleted_names.len(),
+            deleted_names: additions.deleted_names.len() + inline_deleted.len(),
             built_files,
             compiled_files,
             differing_files: delta.as_ref().map_or(0, |delta| delta.stats.differing),
@@ -4469,7 +4525,7 @@ fn stage_source_objects_patch(
             &common_modules,
             &patched_versions.blob,
             &additions,
-            snapshot,
+            snapshot.or(inline_snapshot.as_ref()),
         )?;
         if !args.script_only {
             after = storage_table_stats(&sql, &args.database, "ConfigSave")?;
