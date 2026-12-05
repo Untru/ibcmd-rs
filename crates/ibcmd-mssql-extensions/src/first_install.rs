@@ -334,7 +334,9 @@ fn valid_registry_name(name: &str) -> bool {
 fn valid_new_name(name: &str) -> bool {
     let mut chars = name.chars();
     valid_registry_name(name)
-        && chars.next().is_some_and(char::is_alphabetic)
+        && chars
+            .next()
+            .is_some_and(|first| first.is_alphabetic() || first == '_')
         && chars.all(|character| character == '_' || character.is_alphanumeric())
 }
 
@@ -721,6 +723,28 @@ mod tests {
             validate_registry_inventory_identity(&rows, None, ID, "New"),
             Err(FirstInstallError::MissingEvidence(_))
         ));
+    }
+
+    #[test]
+    fn leading_underscore_names_from_native_extensions_are_valid() {
+        // Both native-8.3.27 and native-8.5.1 extension-empty fixtures have
+        // this Configuration Name, and the strict CFE proof retains it.
+        let name = "_ДемоПустоеРасширение";
+        assert_eq!(
+            validate_registry_inventory_identity(&[], Some(0), ID, name),
+            Ok((Uuid::parse_str(ID).unwrap(), RegistryPreimage::Empty))
+        );
+        let rows = [peer(PEER, "_демопустоерасширение", 1, 1)];
+        assert_eq!(
+            validate_registry_inventory_identity(&rows, Some(1), ID, name),
+            Err(FirstInstallError::ExistingName)
+        );
+        for invalid in ["7New", "_invalid name", "_invalid\n"] {
+            assert_eq!(
+                validate_registry_inventory_identity(&[], Some(0), ID, invalid),
+                Err(FirstInstallError::InvalidCandidateName)
+            );
+        }
     }
 
     #[test]
