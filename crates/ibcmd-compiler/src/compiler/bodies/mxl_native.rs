@@ -3671,22 +3671,31 @@ mod tests {
         // Public stage verification/export consumes the same packed row.
         // Source admission must not change the compatible reader's grammar,
         // complete-stream validation or its explicitly bounded contract.
-        use crate::compiler::bodies::mxl::{
+        use ibcmd_compiler_families::compiler::bodies::mxl::{
             MxlCodecError, decode_compatible_mxl, decode_compatible_mxl_with_policy,
+            decode_evidenced_mxl, decode_evidenced_mxl_with_policy,
         };
         assert!(decode_compatible_mxl(&compiled).is_err());
+        assert!(decode_evidenced_mxl(&compiled).is_err());
+        let strict = |bytes: &[u8]| {
+            decode_evidenced_mxl_with_policy(bytes, SourceOperationPolicy::Source, &mut || Ok(()))
+        };
+        assert_eq!(strict(&compiled).unwrap().plaintext(), text.as_bytes());
         let decode = |bytes: &[u8]| {
             decode_compatible_mxl_with_policy(bytes, SourceOperationPolicy::Source, &mut || Ok(()))
         };
         assert_eq!(decode(&compiled).unwrap().plaintext(), text.as_bytes());
         assert!(decode(&compiled[..compiled.len() - 1]).is_err());
+        assert!(strict(&compiled[..compiled.len() - 1]).is_err());
         let mut trailing = compiled.clone();
         trailing.push(0);
         assert!(decode(&trailing).is_err());
+        assert!(strict(&trailing).is_err());
         let invalid_shape = text.replacen("{8,1,12,", "{8,2,12,", 1);
         assert_ne!(invalid_shape, text);
         let invalid_shape = pack_source_plain(invalid_shape.as_bytes(), &mut || Ok(())).unwrap();
         assert!(decode(&invalid_shape).is_err());
+        assert!(strict(&invalid_shape).is_err());
         let mut checks = 0;
         let cancelled = decode_compatible_mxl_with_policy(
             &compiled,

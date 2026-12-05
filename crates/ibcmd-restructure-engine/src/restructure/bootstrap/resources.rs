@@ -12,6 +12,7 @@ use ibcmd_compiler_families::compiler::families::{
     },
     template_payload,
 };
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     bodies_flowchart::validate_graphical_template,
@@ -291,7 +292,11 @@ pub(super) fn validate(
                     template_payload::decode_binary(blob)?;
                 }
                 TemplateKind::SpreadsheetDocument => {
-                    mxl::decode_evidenced_mxl(blob)?;
+                    mxl::decode_evidenced_mxl_with_policy(
+                        blob,
+                        SourceOperationPolicy::Source,
+                        &mut || Ok(()),
+                    )?;
                 }
                 TemplateKind::DataCompositionSchema => {
                     dcs_frame::validate_native_schema(blob, style_reference_types)?;

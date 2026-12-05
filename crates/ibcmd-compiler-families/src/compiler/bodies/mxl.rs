@@ -88,8 +88,27 @@ pub fn decode_compatible_mxl_with_policy(
     policy: SourceOperationPolicy,
     check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<MxlBody, MxlCodecError> {
+    decode_with_policy(blob, false, policy, check)
+}
+
+/// Strict owner-bound body verification used by ordinary apply. The Source
+/// route changes the resource policy, never the evidenced grammar.
+pub fn decode_evidenced_mxl_with_policy(
+    blob: &[u8],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<MxlBody, MxlCodecError> {
+    decode_with_policy(blob, true, policy, check)
+}
+
+fn decode_with_policy(
+    blob: &[u8],
+    strict: bool,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<MxlBody, MxlCodecError> {
     if policy == SourceOperationPolicy::Bounded {
-        return decode_compatible_mxl(blob);
+        return decode(blob, strict);
     }
     check().map_err(MxlCodecError::Storage)?;
     let plain = template_payload::decode_text_source(blob, check).map_err(|error| match error {
@@ -97,7 +116,7 @@ pub fn decode_compatible_mxl_with_policy(
         other => MxlCodecError::Native(other.to_string()),
     })?;
     check().map_err(MxlCodecError::Storage)?;
-    let body = decode_plain(plain, false, false, policy)?;
+    let body = decode_plain(plain, strict, false, policy)?;
     check().map_err(MxlCodecError::Storage)?;
     Ok(body)
 }
