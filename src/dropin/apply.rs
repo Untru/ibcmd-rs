@@ -186,6 +186,11 @@ fn report_file(
 /// Force is always dynamic. Other modes first try the exclusive apply. Only prompt, a terminal,
 /// and a known pre-write session refusal can offer an explicit dynamic choice.
 pub fn execute(request: &ApplyRequest) -> Outcome {
+    if request.rehearse {
+        return Outcome::Refused(
+            "--rehearse поддерживается только для основной конфигурации PostgreSQL".to_owned(),
+        );
+    }
     let (sql, options) = match connect(request) {
         Ok(connected) => connected,
         Err(error) => return Outcome::Failed(format!("{error:#}")),

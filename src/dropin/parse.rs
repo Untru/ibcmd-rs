@@ -113,6 +113,7 @@ pub enum Opt {
     Exclusivity,
     RecoveryBackup,
     IHaveABackup,
+    Rehearse,
     Verify,
     NoVerify,
     Rac,
@@ -325,6 +326,7 @@ const APPLY_OPTIONS: &[OptSpec] = &[
     valued(Opt::Exclusivity, &["exclusivity"], None),
     valued(Opt::RecoveryBackup, &["recovery-backup"], None),
     flag(Opt::IHaveABackup, &["i-have-a-backup"], None),
+    flag(Opt::Rehearse, &["rehearse"], None),
 ];
 
 /// What a command word leads to.
@@ -789,6 +791,8 @@ pub struct ApplyRequest {
     /// platform has no such thing; it matters only for a stage the own apply
     /// restructures.
     pub backup: BackupPolicy,
+    /// Own PostgreSQL only: execute and verify, then acknowledge rollback.
+    pub rehearse: bool,
 }
 
 /// `infobase config import files --base-dir=<dir> [--partial] [--no-check]
@@ -1514,6 +1518,7 @@ fn parse_apply(scan: &Scan) -> Result<Invocation, Refusal> {
         session_terminate_message: scan.value(Opt::SessionTerminateMessage).map(str::to_string),
         exclusivity,
         backup,
+        rehearse: scan.has(Opt::Rehearse),
     }))
 }
 
@@ -3134,6 +3139,10 @@ mod tests {
         assert_eq!(request.session_terminate_message, None);
         assert_eq!(request.exclusivity, ExclusivityMode::Sql);
         assert_eq!(request.backup, BackupPolicy::None);
+        assert!(!request.rehearse);
+        let rehearsal = apply(&["config", "apply", "--dynamic=disable", "--rehearse"]);
+        assert!(rehearsal.rehearse);
+        assert_eq!(rehearsal.dynamic, DynamicMode::Disable);
         for (word, mode) in [
             ("auto", DynamicMode::Auto),
             ("disable", DynamicMode::Disable),

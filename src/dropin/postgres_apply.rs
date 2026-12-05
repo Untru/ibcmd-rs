@@ -3,7 +3,11 @@ use anyhow::{Result, ensure};
 use ibcmd_config_apply::postgres_apply::{self, Options, Report};
 use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 
-use super::{APPLY, ApplyRequest, Common, parse::DynamicMode, read_requested_password, write_json};
+use super::{
+    APPLY, ApplyRequest, Common, Operation,
+    parse::{DynamicMode, ExclusivityMode, SessionTerminate},
+    read_requested_password, write_json,
+};
 use crate::cli::InfobaseConfigSourceVersion;
 use crate::infobase::{ConnectionConfig, ConnectionRequest, PlatformNeed, resolve_connection};
 use crate::mssql_config_apply::BackupPolicy;
@@ -34,11 +38,41 @@ pub(super) fn requested(common: &Common) -> bool {
             && resolve(common).is_ok_and(|c| c.dbms.eq_ignore_ascii_case("PostgreSQL")))
 }
 
+const REHEARSAL: Operation = Operation {
+    command: "infobase config apply --rehearse",
+    title: "Проверочный прогон PostgreSQL с откатом",
+    ended: "завершен",
+};
+
+fn require_rehearsal_options(request: &ApplyRequest) -> Result<()> {
+    ensure!(
+        !request.rehearse
+            || (request.dynamic == DynamicMode::Disable
+                && request.session_terminate == SessionTerminate::Disable
+                && request.session_terminate_message.is_none()
+                && request.exclusivity == ExclusivityMode::Sql
+                && request.common.extension.is_none()
+                && request.common.user.is_none()
+                && request.common.password.is_none()
+                && request.common.rac.is_none()
+                && request.common.ras_endpoint.is_none()
+                && request.common.cluster_id.is_none()
+                && request.common.infobase_id.is_none()
+                && request.backup == BackupPolicy::None),
+        "--rehearse требует --dynamic=disable, основной конфигурации и обычной блокировки, без аутентификации пользователя 1С, управления сеансами или параметров резервной копии"
+    );
+    Ok(())
+}
+
 pub(super) fn run(mut request: ApplyRequest) -> i32 {
-    APPLY.start();
+    let operation = if request.rehearse { &REHEARSAL } else { &APPLY };
+    operation.start();
     let report = request.common.report.clone();
+    if let Err(error) = require_rehearsal_options(&request) {
+        return operation.refuse_with(&error.to_string(), report.as_deref());
+    }
     if let Err(message) = read_requested_password(&mut request.common) {
-        return APPLY.fail_with(&message, report.as_deref());
+        return operation.fail_with(&message, report.as_deref());
     }
     if request.common.extension.is_some() {
         return APPLY.refuse_with(
@@ -57,9 +91,15 @@ pub(super) fn run(mut request: ApplyRequest) -> i32 {
             for state in &applied.preserved_platform_state {
                 eprintln!("[INFO] {state}");
             }
-            let file = serde_json::json!({"operation": APPLY.command, "ok":true,
+            let file = serde_json::json!({"operation": operation.command, "ok":true,
                 "nothing_to_apply":applied.nothing_to_apply, "apply":applied});
-            if applied.nothing_to_apply {
+            if request.rehearse {
+                operation.succeed_with_suffix(
+                    report.as_deref(),
+                    &file,
+                    "; изменения не опубликованы",
+                )
+            } else if applied.nothing_to_apply {
                 if let Some(path) = report.as_deref()
                     && let Err(error) = write_json(path, &file)
                 {
@@ -71,11 +111,12 @@ pub(super) fn run(mut request: ApplyRequest) -> i32 {
                 APPLY.succeed(report.as_deref(), &file)
             }
         }
-        Err(error) => APPLY.fail_with(&format!("{error:#}"), report.as_deref()),
+        Err(error) => operation.fail_with(&format!("{error:#}"), report.as_deref()),
     }
 }
 
 pub(super) fn execute(request: &ApplyRequest) -> Result<Report> {
+    require_rehearsal_options(request)?;
     let config = resolve(&request.common)?;
     let target = config
         .postgres()?
@@ -119,7 +160,7 @@ pub(super) fn execute(request: &ApplyRequest) -> Result<Report> {
                 ..Default::default()
             },
             recovery_root: root.join("config-apply-recovery"),
-            rehearse: false,
+            rehearse: request.rehearse,
         },
         name_allocation,
         mode,

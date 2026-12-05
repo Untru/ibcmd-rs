@@ -268,9 +268,18 @@ fn apply_rehearsal_refuses_unsupported_routes_before_connection() {
         vec!["--db-path=nonexistent-rehearsal"],
         vec!["--dbms=MSSQLServer"],
     ] {
-        let mut args = vec!["infobase", "config", "apply", "--rehearse", "--dynamic=disable"];
+        let mut args = vec![
+            "infobase",
+            "config",
+            "apply",
+            "--rehearse",
+            "--dynamic=disable",
+        ];
         args.extend(extra);
-        assert_refused(&args, "--rehearse поддерживается только для основной конфигурации PostgreSQL");
+        assert_refused(
+            &args,
+            "--rehearse поддерживается только для основной конфигурации PostgreSQL",
+        );
     }
     for extra in [
         vec!["--dynamic=force"],
@@ -280,8 +289,15 @@ fn apply_rehearsal_refuses_unsupported_routes_before_connection() {
         vec!["--dynamic=disable", "--session-terminate=force"],
         vec!["--dynamic=disable", "--exclusivity=assumed"],
         vec!["--dynamic=disable", "--i-have-a-backup"],
+        vec!["--dynamic=disable", "--user=Administrator"],
     ] {
-        let mut args = vec!["infobase", "config", "apply", "--rehearse", "--dbms=PostgreSQL"];
+        let mut args = vec![
+            "infobase",
+            "config",
+            "apply",
+            "--rehearse",
+            "--dbms=PostgreSQL",
+        ];
         args.extend(extra);
         assert_refused(&args, "--rehearse требует --dynamic=disable");
     }

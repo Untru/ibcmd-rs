@@ -103,6 +103,10 @@ struct Rollback<'c> {
     active: bool,
 }
 
+fn acknowledged_rollback(tags: &[String], status: Option<TransactionStatus>) -> bool {
+    tags == ["ROLLBACK"] && status == Some(TransactionStatus::Idle)
+}
+
 impl Drop for Rollback<'_> {
     fn drop(&mut self) {
         if !self.active {
@@ -114,8 +118,9 @@ impl Drop for Rollback<'_> {
             && self
                 .connection
                 .query_with_tags("ROLLBACK", &mut |_| Ok(()))
-                .is_ok_and(|tags| tags == ["ROLLBACK"])
-            && self.connection.transaction_status() == Some(TransactionStatus::Idle);
+                .is_ok_and(|tags| {
+                    acknowledged_rollback(&tags, self.connection.transaction_status())
+                });
         if !rolled_back {
             self.connection.disconnect();
         }
@@ -471,12 +476,56 @@ impl<'c> LockedSnapshot<'c> {
         self.rollback.active = false;
         Ok(())
     }
+
+    /// Explicit rehearsal completion. A destructor's best-effort rollback
+    /// protects errors and cancellation, but is not proof of successful
+    /// rehearsal. Return success only after verification and acknowledged
+    /// ROLLBACK on the drained connection.
+    pub(crate) fn rehearse(
+        mut self,
+        verify: impl FnOnce(&mut PgConnection, &ConfigurationSnapshot) -> Result<()>,
+    ) -> Result<()> {
+        crate::cancel::check()?;
+        self.require_active()?;
+        verify(self.rollback.connection, &self.snapshot)?;
+        crate::cancel::check()?;
+        self.require_active()?;
+        let tags = self
+            .rollback
+            .connection
+            .query_with_tags("ROLLBACK", &mut |_| Ok(()))?;
+        ensure!(
+            acknowledged_rollback(&tags, self.rollback.connection.transaction_status()),
+            "PostgreSQL did not acknowledge rehearsal rollback"
+        );
+        self.rollback.active = false;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sql::SqlValue;
+
+    #[test]
+    fn rehearsal_completion_requires_exact_rollback_tag_and_idle() {
+        let rolled_back = vec!["ROLLBACK".to_owned()];
+        assert!(acknowledged_rollback(
+            &rolled_back,
+            Some(TransactionStatus::Idle)
+        ));
+        assert!(!acknowledged_rollback(&[], Some(TransactionStatus::Idle)));
+        assert!(!acknowledged_rollback(
+            &["COMMIT".to_owned()],
+            Some(TransactionStatus::Idle)
+        ));
+        assert!(!acknowledged_rollback(
+            &rolled_back,
+            Some(TransactionStatus::InTransaction)
+        ));
+        assert!(!acknowledged_rollback(&rolled_back, None));
+    }
 
     #[test]
     fn complete_locksets_keep_exact_physical_case_quote_and_sort_without_truncation() {

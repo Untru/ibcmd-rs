@@ -126,6 +126,10 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Apply(request)) if postgres_apply::requested(&request.common) => {
             postgres_apply::run(request)
         }
+        Ok(Invocation::Apply(request)) if request.rehearse => APPLY.refuse_with(
+            "--rehearse поддерживается только для основной конфигурации PostgreSQL",
+            request.common.report.as_deref(),
+        ),
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),

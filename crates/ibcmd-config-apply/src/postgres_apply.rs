@@ -28,7 +28,7 @@ use serde::Serialize;
 
 use crate::portable;
 use crate::snapshot::{
-    StoredTimestamp,
+    ConfigurationSnapshot, StoredTimestamp,
     postgres::{LockedSnapshot, read},
 };
 use crate::sql::postgres::{PgClient, PgConnection, query_on};
@@ -190,7 +190,11 @@ fn attempt(
         retained_generation: None,
     };
     if report.nothing_to_apply {
-        transaction.commit(|_, _| Ok(()))?;
+        if options.rehearse {
+            transaction.rehearse(|_, _| Ok(()))?;
+        } else {
+            transaction.commit(|_, _| Ok(()))?;
+        }
         return Ok(Attempt::Complete(report));
     }
     physical::require_initial_extensions(transaction.connection())?;
@@ -517,19 +521,20 @@ fn attempt(
         .iter()
         .map(|state| (*state).to_owned())
         .collect();
+    let verify_postimage = |connection: &mut PgConnection, _: &ConfigurationSnapshot| {
+        verify(
+            connection,
+            &plan,
+            &context,
+            &renderer,
+            structural.as_ref(),
+            populated.as_ref(),
+        )
+    };
     if options.rehearse {
-        drop(transaction);
+        transaction.rehearse(verify_postimage)?;
     } else {
-        transaction.commit(|connection, _| {
-            verify(
-                connection,
-                &plan,
-                &context,
-                &renderer,
-                structural.as_ref(),
-                populated.as_ref(),
-            )
-        })?;
+        transaction.commit(verify_postimage)?;
         report.executed = true;
     }
     Ok(Attempt::Complete(report))

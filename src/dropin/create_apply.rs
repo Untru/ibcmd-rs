@@ -52,6 +52,7 @@ fn execute(request: &CreateRequest, created: &InfobaseCreateReport) -> Result<Va
         session_terminate_message: None,
         exclusivity: ExclusivityMode::Sql,
         backup: BackupPolicy::None,
+        rehearse: false,
     };
     if file {
         return Ok(serde_json::to_value(file_apply::execute(&apply_request)?)?);
