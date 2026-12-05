@@ -26,6 +26,8 @@ def record(tree, name, digest):
 
 
 def compare(native, candidate):
+    if native.samefile(candidate):
+        raise ValueError("Comparison requires distinct export directories")
     left, right = files(native), files(candidate)
     if not {"Configuration.xml", "ConfigDumpInfo.xml"}.issubset(left):
         raise ValueError(f"Incomplete native export at {native}")
