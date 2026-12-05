@@ -17,6 +17,7 @@ use crate::metadata_model::{
 use crate::mssql_dump::extension::{BaseIndexProvider, ResolvedIndexes};
 
 pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<ResolvedIndexes> {
+    let root = std::fs::canonicalize(root).context("resolve the main configuration source")?;
     let path = root.join("Configuration.xml");
     let bytes = std::fs::read(&path)
         .with_context(|| format!("read main configuration {}", path.display()))?;
@@ -36,7 +37,7 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
             version.as_str()
         );
     }
-    let context = DescriptorContext::new(root, version.as_str())?;
+    let context = DescriptorContext::new(&root, version.as_str())?;
     let index = &context.index;
     let mut type_index = BTreeMap::new();
     let mut object_refs = BTreeMap::new();
@@ -56,6 +57,33 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
     }
     for (name, id) in &index.children {
         insert(&mut object_refs, id, name.clone())?;
+    }
+    let mut form_sources = BTreeMap::new();
+    for entry in index
+        .objects
+        .values()
+        .filter(|entry| matches!(entry.kind.as_str(), "Form" | "CommonForm"))
+    {
+        let path = entry.path.with_extension("").join("Ext/Form.xml");
+        let form = match std::fs::canonicalize(&path) {
+            Ok(form) => form,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("resolve main form {}", path.display()));
+            }
+        };
+        if !form.starts_with(&root) {
+            bail!(
+                "main form {} resolves outside the supplied source",
+                path.display()
+            );
+        }
+        if form_sources
+            .insert(entry.uuid.to_ascii_lowercase(), form)
+            .is_some()
+        {
+            bail!("more than one main form declares UUID {}", entry.uuid);
+        }
     }
     let mut constant_type_patterns = BTreeMap::new();
     let mut catalog_fields = BTreeMap::new();
@@ -124,6 +152,8 @@ pub(crate) fn read(root: &Path, version: InfobaseConfigSourceVersion) -> Result<
     Ok(ResolvedIndexes {
         type_index,
         object_refs,
+        form_sources,
+        main_source_root: Some(root),
         catalog_fields,
         constant_type_patterns,
         compatibility_mode: index.compatibility_mode.clone(),
@@ -216,6 +246,10 @@ pub(crate) fn install_source(
     let mut lookup = ConfigIndex::default();
     install(&mut lookup, base)?;
     source.set_external_references(lookup.external_types, lookup.external_objects);
+    source.set_external_form_sources(base.form_sources.clone());
+    if let Some(root) = &base.main_source_root {
+        source.set_external_metadata_source(root.clone());
+    }
     Ok(())
 }
 
@@ -228,6 +262,12 @@ pub(crate) fn install_descriptor(
         context.index.external_types.clone(),
         context.index.external_objects.clone(),
     );
+    context
+        .source
+        .set_external_form_sources(base.form_sources.clone());
+    if let Some(root) = &base.main_source_root {
+        context.source.set_external_metadata_source(root.clone());
+    }
     Ok(())
 }
 

@@ -1,5 +1,7 @@
 use crate::{
     Conversion, ConversionOptions, Disposition, EdtError, FileAccounting, Project,
+    borrowed_common_modules::BorrowedCommonModules,
+    borrowed_descriptors::BorrowedDescriptors,
     borrowed_languages::{self, BorrowedLanguages},
     bounded, interfaces, provenance,
 };
@@ -183,6 +185,18 @@ pub(crate) fn project_designer_script_default(config: &mut Configuration) {
             .push((F_SCRIPT_VARIANT, PropertyValue::Enum(Token::new("English")))),
         _ => (),
     }
+}
+
+// These files describe the workspace and do not contribute Designer metadata.
+pub(crate) fn is_workspace_auxiliary(path: &str) -> bool {
+    matches!(
+        path,
+        "README.md"
+            | ".settings/com.e1c.langtool.v8.dt.prefs"
+            | ".settings/com.e1c.v8codestyle.autosort.prefs"
+            | ".settings/com.e1c.v8codestyle.bsl.prefs"
+            | ".settings/com.e1c.v8codestyle.prefs"
+    ) || (path.starts_with("docs/") && (path.ends_with(".md") || path.ends_with(".png")))
 }
 
 fn validate_controls(tree: &SourceTree) -> Result<Option<EclipseNature>, EdtError> {
@@ -826,6 +840,31 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
         std::fs::write(edt_root.join(borrowed_languages::CONFIGURATION), bytes)
             .map_err(EdtError::source)?;
     }
+    let common_modules = if base.is_some() {
+        BorrowedCommonModules::read(
+            project
+                .entries()
+                .iter()
+                .filter_map(|entry| entry.path().as_str().strip_prefix("src/")),
+            &edt_root,
+        )?
+    } else {
+        BorrowedCommonModules::default()
+    };
+    common_modules.write_codec_input(&edt_root)?;
+    let descriptors = if base.is_some() {
+        BorrowedDescriptors::read(
+            project
+                .entries()
+                .iter()
+                .filter_map(|entry| entry.path().as_str().strip_prefix("src/")),
+            &edt_root,
+            v,
+        )?
+    } else {
+        BorrowedDescriptors::default()
+    };
+    descriptors.write_codec_input(&edt_root)?;
     let mut config = read_codec(Format::Edt, &edt_root, v)?;
     validate_project_root(base, nature, &config)?;
     let iface_files =
@@ -842,12 +881,18 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             .entries()
             .iter()
             .filter_map(|e| e.path().as_str().strip_prefix("src/").map(|p| (p, e)))
+            .filter(|(path, _)| !descriptors.consumed_asset(path))
             .map(|(p, e)| {
                 let path = SourcePath::new(p).map_err(EdtError::source)?;
                 if p == borrowed_languages::CONFIGURATION
                     && let Some(bytes) = &borrowed.codec_input
                 {
                     SourceEntry::from_bytes(path, bytes.clone()).map_err(EdtError::source)
+                } else if let Some(bytes) = common_modules
+                    .codec_input(p)
+                    .or_else(|| descriptors.codec_input(p))
+                {
+                    SourceEntry::from_bytes(path, bytes.to_vec()).map_err(EdtError::source)
                 } else {
                     e.with_path(path).map_err(EdtError::source)
                 }
@@ -873,7 +918,8 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
                 | ".project"
                 | ".settings/org.eclipse.core.resources.prefs"
                 | crate::TRANSLATION_STORAGES_PATH
-        ) && !e.path().as_str().starts_with(provenance::PREFIX)
+        ) && !is_workspace_auxiliary(e.path().as_str())
+            && !e.path().as_str().starts_with(provenance::PREFIX)
             && !interfaces::is_edt_interface_path(e.path().as_str())
         {
             return Err(EdtError::new(format!(
@@ -886,8 +932,19 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
             disposition: Disposition::Converted,
         });
     }
+    for path in descriptors.consumed_asset_paths() {
+        accounting.push(FileAccounting {
+            path: SourcePath::new(format!("src/{path}")).map_err(EdtError::source)?,
+            disposition: Disposition::Converted,
+        });
+    }
     let tree = match provenance::restore(project.tree(), o, &config)? {
         Some(original) => {
+            if base.is_some() {
+                return Err(EdtError::new(
+                    "retained Designer provenance is unsupported for EDT extensions",
+                ));
+            }
             // Payload and manifest are untrusted. Hashes alone cannot establish
             // that retained XML describes the EDT currently being converted.
             bounded::validate_tree(&original)?;
@@ -937,6 +994,8 @@ pub(crate) fn edt_to_xml(project: &Project, o: &ConversionOptions) -> Result<Con
                 render_with_interfaces(Format::Designer, &config, &destination, v, &iface_files)?;
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
+                common_modules.write_designer(&destination)?;
+                descriptors.write_designer(&destination, v)?;
                 bounded::read_tree(&destination, large_limits())?
             } else {
                 rendered
@@ -1527,6 +1586,38 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                     == Some("form:ColumnGroupExtInfo")
                 && !mixed
                 && !preserve_space;
+            let edt_form = path.first().copied() == Some("{http://g5.1c.ru/v8/dt/form}Form");
+            let edt_control = attrs
+                .get("{http://www.w3.org/2001/XMLSchema-instance}type")
+                .and_then(|value| value.split_once(':'))
+                .filter(|(prefix, _)| {
+                    namespaces.get(*prefix).map(String::as_str)
+                        == Some("http://g5.1c.ru/v8/dt/form")
+                })
+                .map(|(_, class)| class);
+            let sparse_edt_default = if !edt_form || mixed || preserve_space {
+                None
+            } else if path.len() == 1 {
+                Some(("{}autoTitle", "false"))
+            } else if name == "{}items"
+                && matches!(edt_control, Some("FormField" | "FormGroup" | "Table"))
+            {
+                Some(("{}visible", "false"))
+            } else if name == "{}items" && edt_control == Some("Button") {
+                Some(("{}representation", "Text"))
+            } else if path.len() == 4
+                && path[1..] == ["{}parameters", "{}valueType", "{}stringQualifiers"]
+                && attrs.is_empty()
+                && e.children()
+                    .iter()
+                    .filter(|node| matches!(node, XmlNode::Element(_)))
+                    .count()
+                    == 1
+            {
+                Some(("{}length", "0"))
+            } else {
+                None
+            };
             // Original SDK empty Picture import leaves this exact containment
             // null; its 8.5.1 writer materializes the empty node. No other slot
             // or nonempty picture shares this equivalence.
@@ -1583,6 +1674,14 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                         {
                             continue;
                         }
+                        if let Some((property, default)) = sparse_edt_default
+                            && value == serde_json::json!([property, {}, [["text", default]]])
+                            && e.children().iter().filter(|node| matches!(node,
+                                XmlNode::Element(child) if expanded(child.name(), false).is_ok_and(|name| name == property)
+                            )).count() == 1
+                        {
+                            continue;
+                        }
                         if nullable_choice_picture
                             && (value
                                 == serde_json::json!([
@@ -1614,6 +1713,14 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
                                 "text",
                                 digits.strip_suffix(".0").unwrap_or(&digits)
                             ]));
+                        } else if edt_form
+                            && let Some(serde_json::Value::Array(previous)) = children.last_mut()
+                            && previous.first().and_then(serde_json::Value::as_str) == Some("text")
+                            && let Some(serde_json::Value::String(value)) = previous.get_mut(1)
+                        {
+                            // Entity references may split XML character data into
+                            // several reader events without changing the text.
+                            value.push_str(t.value());
                         } else {
                             children.push(serde_json::json!(["text", t.value()]));
                         }
@@ -1682,6 +1789,44 @@ pub(crate) fn same_body_bytes(path: &str, a: &[u8], b: &[u8]) -> Result<bool, Ed
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_adjacent_edt_form_text_across_entity_boundaries() {
+        let raw = include_str!("../tests/fixtures/extension-adoption/form-quoted-label.form");
+        let escaped = raw.replace(r#"Use "one" mode."#, "Use &quot;one&quot; mode.");
+        let path = "ExchangePlans/Probe/Forms/Probe/Form.form";
+        assert!(same_body_bytes(path, raw.as_bytes(), escaped.as_bytes()).unwrap());
+        let literal_entity = escaped.replace("&quot;", "&amp;quot;");
+        assert!(!same_body_bytes(path, raw.as_bytes(), literal_entity.as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn recognizes_the_observed_explicit_edt_form_defaults() {
+        let explicit =
+            include_str!("../tests/fixtures/extension-adoption/sparse-form-defaults.form");
+        let omitted = explicit
+            .replace("<visible>false</visible>", "")
+            .replace("<representation>Text</representation>", "")
+            .replace("<autoTitle>false</autoTitle>", "")
+            .replace("<length>0</length>", "");
+        let path = "Documents/Probe/Forms/Probe/Form.form";
+        assert!(same_body_bytes(path, explicit.as_bytes(), omitted.as_bytes()).unwrap());
+        for (old, new) in [
+            ("<visible>false", "<visible>true"),
+            ("<autoTitle>false", "<autoTitle>true"),
+            ("<representation>Text", "<representation>Picture"),
+            ("<length>0", "<length>8"),
+        ] {
+            assert!(
+                !same_body_bytes(
+                    path,
+                    explicit.replace(old, new).as_bytes(),
+                    omitted.as_bytes(),
+                )
+                .unwrap()
+            );
+        }
+    }
 
     #[test]
     fn current_data_path_body_closure_checks_complete_body_and_declared_identity() {

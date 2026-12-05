@@ -1,6 +1,8 @@
 //! Directory conversion keeps physical payloads in owned stages; the public model stays authoritative.
 use crate::{
     ConversionOptions, Disposition, EdtError,
+    borrowed_common_modules::BorrowedCommonModules,
+    borrowed_descriptors::BorrowedDescriptors,
     borrowed_languages::{self, BorrowedLanguages},
     codec,
     disk::{self, Inventory},
@@ -391,6 +393,7 @@ fn edt_to_xml(
                 &source.inventory.read_entry(index)?,
             )?);
         } else if entry.path != crate::TRANSLATION_STORAGES_PATH
+            && !codec::is_workspace_auxiliary(&entry.path)
             && !entry.path.starts_with(provenance::PREFIX)
             && !interfaces::is_edt_interface_path(&entry.path)
         {
@@ -407,15 +410,39 @@ fn edt_to_xml(
     } else {
         BorrowedLanguages::default()
     };
-    let typed_source = if let Some(bytes) = &borrowed.codec_input {
+    let common_modules = if base.is_some() {
+        BorrowedCommonModules::read(
+            typed_source.entries.iter().map(|entry| entry.path.as_str()),
+            &typed_source.root,
+        )?
+    } else {
+        BorrowedCommonModules::default()
+    };
+    let descriptors = if base.is_some() {
+        BorrowedDescriptors::read(
+            typed_source.entries.iter().map(|entry| entry.path.as_str()),
+            &typed_source.root,
+            version,
+        )?
+    } else {
+        BorrowedDescriptors::default()
+    };
+    let typed_source = if borrowed.codec_input.is_some()
+        || !common_modules.is_empty()
+        || !descriptors.is_empty()
+    {
         let project = owner.path().join("typed-extension");
         let control = project.join("DT-INF");
         fs::create_dir_all(&control).map_err(EdtError::source)?;
         fs::write(control.join("PROJECT.PMF"), &manifest_bytes).map_err(EdtError::source)?;
         let destination = project.join("src");
         typed_source.copy_to(&destination)?;
-        fs::write(destination.join(borrowed_languages::CONFIGURATION), bytes)
-            .map_err(EdtError::source)?;
+        if let Some(bytes) = &borrowed.codec_input {
+            fs::write(destination.join(borrowed_languages::CONFIGURATION), bytes)
+                .map_err(EdtError::source)?;
+        }
+        common_modules.write_codec_input(&destination)?;
+        descriptors.write_codec_input(&destination)?;
         Inventory::scan(&destination)?
     } else {
         typed_source
@@ -453,8 +480,21 @@ fn edt_to_xml(
             }),
     );
     cleanup_stage(&rebuilt.root)?;
+    files.extend(
+        descriptors
+            .consumed_asset_paths()
+            .map(|path| DirectoryFileAccounting {
+                path: format!("src/{path}"),
+                disposition: Disposition::Converted,
+            }),
+    );
     let output = match restore(&source.inventory, options, &config)? {
         Some(original) => {
+            if base.is_some() {
+                return Err(EdtError::new(
+                    "retained Designer provenance is unsupported for EDT extensions",
+                ));
+            }
             let original_config = read_config(Format::Designer, &original, version)?;
             let original_ifaces = interfaces::collect_from_inventory(
                 &original,
@@ -499,6 +539,8 @@ fn edt_to_xml(
             )?;
             if base.is_some() {
                 borrowed.write_designer(&destination)?;
+                common_modules.write_designer(&destination)?;
+                descriptors.write_designer(&destination, version)?;
                 Inventory::scan(&destination)?
             } else {
                 rendered

@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mdclass:Document xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" xmlns:mdclassExtension="http://g5.1c.ru/v8/dt/metadata/mdclass/extension" uuid="d1000000-0000-4000-8000-0000000000e6" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000e6">
+  <producedTypes>
+    <objectType typeId="a1000000-0000-4000-8000-000000001cc0" valueTypeId="a1000000-0000-4000-8000-000000001cc1"/>
+    <refType typeId="a1000000-0000-4000-8000-000000001cc2" valueTypeId="a1000000-0000-4000-8000-000000001cc3"/>
+    <selectionType typeId="a1000000-0000-4000-8000-000000001cc4" valueTypeId="a1000000-0000-4000-8000-000000001cc5"/>
+    <listType typeId="a1000000-0000-4000-8000-000000001cc6" valueTypeId="a1000000-0000-4000-8000-000000001cc7"/>
+    <managerType typeId="a1000000-0000-4000-8000-000000001cc8" valueTypeId="a1000000-0000-4000-8000-000000001cc9"/>
+  </producedTypes>
+  <name>ProbeDocument</name>
+  <objectBelonging>Adopted</objectBelonging>
+  <extension xsi:type="mdclassExtension:DocumentExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <numberLength>Checked</numberLength>
+  </extension>
+  <numberLength>11</numberLength>
+  <attributes uuid="d1000000-0000-4000-8000-0000000000e7" extendedConfigurationObject="b1000000-0000-4000-8000-0000000000e7">
+    <name>Ready</name>
+    <objectBelonging>Adopted</objectBelonging>
+    <extension xsi:type="mdclassExtension:BasicFeatureExtension">
+    <extendedConfigurationObject>Checked</extendedConfigurationObject>
+    <typeExtension><types><state>Checked</state><type>Boolean</type></types></typeExtension>
+  </extension>
+  </attributes>
+</mdclass:Document>
