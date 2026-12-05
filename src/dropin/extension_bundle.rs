@@ -1,5 +1,5 @@
 //! Complete own extension directory bundle output, shared by physical readers.
-use super::postgres_extension_export::atomic_output;
+use super::extension_output::atomic_output;
 use crate::{
     legacy_version::InfobaseConfigSourceVersion as Version,
     mssql_dump::{StorageImageSourceExportReport, extension::BaseIndexProvider},
@@ -67,7 +67,7 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn render_image(
+pub(crate) fn render_image(
     image: &StorageImage,
     output: &Path,
     version: Version,
