@@ -174,6 +174,30 @@ mod tests {
     }
 
     #[test]
+    fn contextual_cfe_admits_only_the_measured_matching_modern_profiles() {
+        use crate::legacy_version::InfobaseConfigSourceVersion::{V2_20, V2_21};
+        for (platform, dialect, other) in
+            [("8.3.27.2214", V2_20, V2_21), ("8.5.1.1529", V2_21, V2_20)]
+        {
+            let path = fixture(&format!(
+                "1c-fixtures/coverage/{platform}/extensions/combined-real-world/variants/CovCombined.cfe.b64"
+            ));
+            let encoded = fs::read_to_string(path).unwrap();
+            let bytes = ibcmd_1c_text::decode_base64_mime(&encoded).unwrap();
+            let classify = |version| {
+                contextual_cfe_policy_checked(
+                    Cursor::new(&bytes),
+                    ResourceLimits::for_input_bytes(bytes.len() as u64),
+                    version,
+                    &mut || Ok(()),
+                )
+            };
+            assert_eq!(classify(dialect).unwrap(), SourceOperationPolicy::Source);
+            assert!(classify(other).is_err());
+        }
+    }
+
+    #[test]
     fn root_identity_standard_rows_and_compatibility_markers_bind_main_proof() {
         let mut reader = StreamingReader::open_default(
             fs::File::open(fixture("file-infobase/tiny.cf")).unwrap(),

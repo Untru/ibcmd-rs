@@ -616,6 +616,90 @@ fn contextual_extension_load_keeps_external_reference_values_exact() {
     common::assert_tree_eq(&tree, &back);
 }
 
+#[test]
+fn contextual_source_cfe_module_and_form_overlay_preserves_exact_graph() {
+    use ibcmd_mssql_extensions::cas::CasManifest;
+    use sha1::{Digest, Sha1};
+
+    for platform in ["8.3.27.2214", "8.5.1.1529"] {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "tests/fixtures/1c-fixtures/coverage/{platform}/extensions/combined-real-world"
+        ));
+        let context = fixture.join("input/base");
+        let work = common::temp_dir("source-cfe-overlay");
+        fs::create_dir_all(&work).unwrap();
+        let base = work.join("base.cfe");
+        let tree = work.join("edited");
+        let output = work.join("loaded.cfe");
+        let back = work.join("back");
+        let encoded = fs::read_to_string(fixture.join("variants/CovCombined.cfe.b64")).unwrap();
+        fs::write(&base, ibcmd_1c_text::decode_base64_mime(&encoded).unwrap()).unwrap();
+        let invoke = |verb: &str, input: &Path, target: &Path, load_base: Option<&Path>| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+            command
+                .args(["cf", verb])
+                .arg(input)
+                .arg(target)
+                .args(["--platform", platform, "--base-source"])
+                .arg(&context)
+                .env("PATH", "")
+                .env_remove("IBCMD_RS_LOAD_NO_VERIFY");
+            if let Some(load_base) = load_base {
+                command.arg("--base").arg(load_base);
+            } else {
+                command.arg("--fail-on-opaque");
+            }
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success(),
+                "{} {}: {}{}",
+                platform,
+                verb,
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            result
+        };
+        invoke("export", &base, &tree, None);
+        let before = packed_entries(&base);
+        for path in [
+            "CommonModules/Cov_Companions/Ext/Module.bsl",
+            "DataProcessors/Cov_ImportTools/Forms/Main/Ext/Form/Module.bsl",
+        ] {
+            let mut text = fs::read(tree.join(path)).unwrap();
+            text.extend_from_slice(b"\r\n// Edited only for Source CFE overlay.\r\n");
+            fs::write(tree.join(path), text).unwrap();
+        }
+        let report = invoke("load", &tree, &output, Some(&base));
+        let fields: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+        assert_eq!(fields["modules"], 1);
+        assert_eq!(fields["forms"], 1);
+        assert_eq!(fields["compiled_objects"], serde_json::json!([]));
+        invoke("export", &output, &back, None);
+        common::assert_tree_eq(&tree, &back);
+        let after = packed_entries(&output);
+        assert_eq!(
+            before.keys().collect::<Vec<_>>(),
+            after.keys().collect::<Vec<_>>()
+        );
+        let changed = before
+            .iter()
+            .filter(|(key, payload)| after[*key] != **payload)
+            .count();
+        assert_eq!(
+            changed, 3,
+            "only two edited storage rows and configinfo change"
+        );
+        let prior = CasManifest::decode(&before["configinfo"]).unwrap();
+        let current = CasManifest::decode(&after["configinfo"]).unwrap();
+        assert_eq!(prior.identity(), current.identity());
+        for row in current.entries() {
+            let digest: [u8; 20] = Sha1::digest(&after[&row.logical_name]).into();
+            assert_eq!(&digest, row.content_hash.as_bytes());
+        }
+    }
+}
+
 /// Every entry of the container at `path` by name, packed as stored.
 fn packed_entries(path: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     let archive = ibcmd_cf::archive::decode_packed_archive(
