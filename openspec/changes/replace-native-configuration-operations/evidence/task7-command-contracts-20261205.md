@@ -10,7 +10,19 @@ The current audit is in [native-dependency-audit](../../../../docs/apply/native-
 - The local settled named PostgreSQL extension export is implemented; the
   [two-profile live replay](own-postgres-named-extension-export-harness-20261205.md)
   proves six complete semantic source trees, eight refusals and unchanged
-  persistent state. Prepared, bundle, byte-parity and write routes are separate.
+  persistent state. Native byte parity, unsupported prepared states and
+  write routes are separate.
+- A complete local own directory bundle now has a shared protected publication
+  boundary for all three backends. Each registered peer is validated before
+  publishing any output. The exact File and PostgreSQL replays on both
+  builds produced complete source trees, refused occupied/incompatible or
+  incomplete sources and preserved the database. This is an own directory
+  format, not a claim of native archive/bundle byte compatibility.
+- `config data-separation list` now reads declarations, not tenant values.
+  It lists only the names of separating common attributes from the protected
+  active main configuration. The exact File independent/simultaneous
+  witnesses and genuinely empty PostgreSQL controls passed on both builds;
+  populated SQL scenarios and native stdout byte parity remain open.
 - The local extension registry query has a confirmed PostgreSQL snapshot
   throughout each query and before stdout. The failing-first CLI wire test
   `file_extension_export::postgres_registry_queries_hold_one_snapshot_and_refuse_unclassified_states`
@@ -41,9 +53,9 @@ establishes grammar, but not successful or unsuccessful result bytes. SHA-256:
 
 | Route | Available building blocks | Still required for exact acceptance |
 |---|---|---|
-| `config export all-extensions` | Named readers, same-snapshot PG CAS/base, existing MSSQL research directory export | Native bundle directory/file/manifest/empty/error contract and archive semantics; one protected generation and atomic complete output. Existing per-extension MSSQL research exports are not the native batch contract. |
+| `config export all-extensions` | Shared atomic directory publication, held complete registry/CAS/base readers for File/PG/MSSQL | Exact native bundle directory/file/manifest/empty/error contract and archive semantics; unsupported generations and wider registry modes. Own File/PG live controls pass; verify MSSQL independently. |
 | `config import all-extensions` | Named MSSQL compiler and independent fixture graphs | Exact bundle, existing/new registry, `--no-check`, validation/error and no-partial-publication behavior; one atomic batch across File/PG/MSSQL. A sequence of separate per-extension commits is insufficient. |
-| `config data-separation list` | Typed descriptors and four frozen Independent/Simultaneous CommonAttribute cases on 27/85 | Actual leaf stdout, ordering, scope, quoting/empty cases and whether it enumerates declarations or stored values. The source/physical fixture alone is not that contract. |
+| `config data-separation list` | Own protected declarative inventory; four frozen Independent/Simultaneous File CommonAttribute cases pass on 27/85; empty PG database controls pass | Actual native leaf stdout, ordering, quoting and scope; populated SQL proof; wider separating configurations and physical schema publication are separate. |
 | `config extension create/delete` | Measured default descriptor graphs on both builds/all purposes | Independently confirmed ordinary unsigned lifecycle, atomic registry and CAS publication/deletion and unrelated data preservation; no fabricated opaque descriptors. |
 | Extension queries | Measured Windows local active registry and File staged replay, PG mixed wire controls | Actual native mixed/prepared SQL captures, Linux output and remaining supported registry modes. |
 | Other families | CLI grammar and explicit unsupported routes | `dump`, `restore`, `clear`, `replicate`, support/sign, remote/server/session and remaining options; each needs its own observed contract and protected implementation. |
