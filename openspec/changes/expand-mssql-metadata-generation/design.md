@@ -21,3 +21,12 @@ becomes available to fresh clients. The authenticated worker handoff and
 owned shutdown continue to operate on the original lifetime. Observe the
 retained cohort through the handoff and overlap it with a fresh cohort
 before shutdown.
+
+Direct staged ONLINE, LIVE, and WORKER publication uses the same typed
+admission as dynamic apply. It reads through the built-in SQL client and
+binds the staged and active rows, retained aliases, and owner dependencies
+to the publishing transaction. A removal list or a Params service overlay
+needs the separate native-parity apply path.
+
+The measured native graphical-scheme update changes the grid increments.
+The active and staged item records must remain byte-identical.

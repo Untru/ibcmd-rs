@@ -251,3 +251,12 @@ a transaction. SQL observed a blocked schema reader. Native
 alive at the 50,098 ms limit. After rollback, the final census left the
 original RAC identity unverified. The client produced zero successful
 samples during the 60-second follow-up.
+
+The shared staged-metadata check admitted the 16-row BSP stage through
+the built-in SQL client on the same SQL Server 2022 twin and produced
+transaction preconditions that ran successfully inside a rolled-back
+SQL transaction. On the isolated copy the check refused a changed
+`ConfigSave.root` as a structural edit, and the previously generated
+transaction preconditions rejected the row as drifted. After restoring
+the test row, the same stage was admitted again. The control exercised
+the admission and transaction assertions without publishing a generation.

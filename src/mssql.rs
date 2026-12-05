@@ -1180,6 +1180,22 @@ fn activate_staged_main_verified_inner(
     if inputs.staged.is_empty() {
         bail!("ConfigSave is empty; there is no staged main-configuration change");
     }
+    let mode = match args.mode {
+        MssqlMainActivationModeArg::Exclusive => MainActivationMode::Exclusive,
+        MssqlMainActivationModeArg::Online => MainActivationMode::Online,
+        MssqlMainActivationModeArg::Live => MainActivationMode::Live,
+        MssqlMainActivationModeArg::Worker => MainActivationMode::Worker,
+    };
+    let mut preconditions = if mode == MainActivationMode::Exclusive {
+        String::new()
+    } else {
+        crate::mssql_config_apply::dynamic::prove_staged_metadata(
+            &sql,
+            &args.database,
+            args.platform_profile,
+            &inputs,
+        )?
+    };
     let allowed_targets = allowed_activation_targets(&inputs.staged);
     let ActivationInputs {
         staged,
@@ -1187,16 +1203,10 @@ fn activate_staged_main_verified_inner(
         config_marker,
         params_marker,
     } = inputs;
-    let mode = match args.mode {
-        MssqlMainActivationModeArg::Exclusive => MainActivationMode::Exclusive,
-        MssqlMainActivationModeArg::Online => MainActivationMode::Online,
-        MssqlMainActivationModeArg::Live => MainActivationMode::Live,
-        MssqlMainActivationModeArg::Worker => MainActivationMode::Worker,
-    };
     // The exclusive mode is carried out by the own apply (`mssql_config_apply`), which folds the rows of the
     // online generations the way the native apply does (#408 step 2). It needs the built-in SQL client; with
     // `--sqlcmd` the script of this module carries the promotion out and refuses such a database (step 1), as
-    // do the live and worker modes.
+    // does the live mode.
     let executor =
         MainActivationExecutor::for_mode(mode, matches!(sql.backend(), SqlBackend::Client(_)));
     let plan = prepare_main_activation_for(
@@ -1214,9 +1224,7 @@ fn activate_staged_main_verified_inner(
     .map_err(anyhow::Error::new)?
     .with_profile_verification(&profile_verification);
     if args.managed_observe_thin_client && plan.is_no_op() {
-        bail!(
-            "managed thin-client observation requires an ordinary publication and worker handoff"
-        );
+        bail!("managed thin-client observation requires a new generation and worker handoff");
     }
     if mode == MainActivationMode::Live
         && !plan.is_no_op()
@@ -1253,12 +1261,11 @@ fn activate_staged_main_verified_inner(
     if plan.is_carried_out_by_config_apply() {
         return activate_by_config_apply(args, &sql, &plan, profile_verification, source_preimages);
     }
-    let plan = if let Some(original) = source_preimages {
+    if let Some(original) = source_preimages {
         original.require_current(&sql, &args.database)?;
-        plan.with_precondition_sql(original.precondition_sql(&args.database)?)
-    } else {
-        plan
-    };
+        preconditions.push_str(&original.precondition_sql(&args.database)?);
+    }
+    let plan = plan.with_precondition_sql(preconditions);
     let (plan, online_undo) = if args.retain_for_undo {
         let session = managed
             .as_deref_mut()

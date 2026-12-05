@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 
 use crate::metadata_model::brace::Brace;
 use crate::metadata_model::export::names::own_header;
@@ -737,6 +737,21 @@ fn validate_body_layout(role: BodyRole, blob: &[u8], existing: bool) -> Result<(
     Ok(())
 }
 
+pub(super) fn validate_body_change(role: BodyRole, active: &[u8], staged: &[u8]) -> Result<()> {
+    validate_existing_body(role, active).context("unsupported active body layout")?;
+    validate_body(role, staged).context("unsupported staged body layout")?;
+    if role == BodyRole::Template(TemplateKind::GraphicalSchema) {
+        let active = inflate(active)?;
+        let staged = inflate(staged)?;
+        if graphical_scheme::has_native_body_start(&active)
+            || graphical_scheme::has_native_body_start(&staged)
+        {
+            ibcmd_metadata_blob::require_native_flowchart_grid_only_change(&active, &staged)?;
+        }
+    }
+    Ok(())
+}
+
 /// Keeping a prior alias is admission too: a body-only stage must not carry an
 /// unmeasured descriptor/property change or help invalidation into another generation.
 pub(super) fn validate_retained_alias(
@@ -766,8 +781,7 @@ pub(super) fn validate_retained_alias(
                     "retained help changed outside the body-only cohort"
                 );
             } else {
-                validate_existing_body(role, baseline)?;
-                validate_body(role, alias)?;
+                validate_body_change(role, baseline, alias)?;
             }
         }
         _ => return Err(anyhow!("unmeasured retained metadata alias")),

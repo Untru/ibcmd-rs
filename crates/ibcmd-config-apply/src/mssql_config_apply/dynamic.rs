@@ -39,8 +39,9 @@ use ibcmd_schema::metadata_kind as kind_name;
 use sha2::{Digest, Sha256};
 
 use crate::mssql_main_activation::{
-    MAX_PLAN_BYTES, MAX_ROW_BYTES, MAX_ROWS, MainActivationError, MainActivationMode,
-    MainActivationSnapshot, MainStorageRow, prepare_main_activation, render_main_activation_sql,
+    ActivationInputs, MAX_PLAN_BYTES, MAX_ROW_BYTES, MAX_ROWS, MainActivationError,
+    MainActivationMode, MainActivationSnapshot, MainStorageRow, prepare_main_activation,
+    render_main_activation_sql,
 };
 use crate::mssql_platform_profile::MssqlNativePlatformProfile;
 use crate::sql::{ScriptVariables, SqlClient, SqlExec};
@@ -1186,53 +1187,32 @@ pub fn growth_warning(generations: usize) -> Option<String> {
 /// `Err` of [`NeedsNativeApply`] means the stage does not qualify (the reasons are its words), `Err` of
 /// [`DynamicUnsupported`] that the platform has no dynamic apply. An empty `ConfigSave` is a plan with
 /// `nothing_to_apply`.
-pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<DynamicPlan> {
-    let total = Instant::now();
+struct StageJudgment {
+    staged: Vec<RowMeta>,
+    replaced: Vec<RowMeta>,
+    active: HashMap<(String, i32), RowMeta>,
+    config_marker: Option<Vec<u8>>,
+    params_marker: Option<Vec<u8>>,
+    history_names: Vec<String>,
+    overlay: Vec<RowMeta>,
+    judged_effective: Vec<RowMeta>,
+    kind_metas: Vec<RowMeta>,
+    deleted_note: Option<String>,
+    pending_deleted: Vec<String>,
+    collection: Option<dynamic_overlay::Collection>,
+    gate: Option<GateVerdict>,
+}
+
+fn judge_dynamic_stage(
+    sql: &SqlExec,
+    database: &str,
+    profile: MssqlNativePlatformProfile,
+    size: StageSize,
+    timings: &mut ApplyTimings,
+) -> Result<StageJudgment> {
     let client = require_client(sql)?;
-    let database = options.database.as_str();
     let db = quote_ident(database)?;
-    let mut timings = ApplyTimings::default();
-    if options.rehearse {
-        bail!("a rehearsal is not built for the dynamic apply; use --dry-run");
-    }
-    options
-        .platform_profile
-        .require_config_apply_dynamic_supported()
-        .map_err(|error| platform_unsupported(options, &error))?;
-
     let started = Instant::now();
-    let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
-        options.platform_profile,
-        client,
-        database,
-    )?;
-    timings.storage_check_ms = ms(started);
-    let mut report = blank_report(options, &storage, ApplyMode::Dynamic);
-
-    let started = Instant::now();
-    let size = stage_size(client, &db)?;
-    if size.rows == 0 {
-        report.nothing_to_apply = true;
-        timings.inventory_ms = ms(started);
-        timings.total_ms = ms(total);
-        report.timings = timings;
-        return Ok(DynamicPlan {
-            report,
-            script: None,
-            staged: Vec::new(),
-            replaced: Vec::new(),
-            mobile_versions_before: None,
-            registration: registrations::RegistrationPlan::default(),
-            reset_change_registrations: false,
-            params_rewrites: Vec::new(),
-            params_preimages: Vec::new(),
-            appended_existing_rows: Vec::new(),
-        });
-    }
-    let too_big = size_reasons(size);
-    if !too_big.is_empty() {
-        return Err(NeedsNativeApply::apply(refusal_reason(&too_big)).into());
-    }
     require_no_unfinished_operation(client, &db)?;
     require_schema_settled(client, &db)?;
 
@@ -1294,7 +1274,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     } else {
         (Owners::default(), Vec::new())
     };
-    let initial_85 = options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1150;
+    let initial_85 = profile == MssqlNativePlatformProfile::Platform8_5_1_1150;
     if !initial_85 {
         validate_pending_metadata(
             client,
@@ -1332,7 +1312,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 "Config.{name} changed while its service row was judged; no publication was attempted"
             );
         }
-        if same_semantic_text(name, &active_bytes, &staged_bytes, options.platform_profile)? {
+        if same_semantic_text(name, &active_bytes, &staged_bytes, profile)? {
             return Ok(true);
         }
         let RowName::Descriptor(owner) = classify_name(name) else {
@@ -1392,7 +1372,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 },
                 Some("CommonForm") => {
                     if let Err(error) = super::dynamic_platform85::require_form_module_only_change(
-                        options.platform_profile,
+                        profile,
                         &active_bytes,
                         &staged_bytes,
                     ) {
@@ -1423,17 +1403,10 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 &judged_effective,
             )?
             .ok_or_else(|| anyhow!("effective body disappeared"))?;
-            if let Err(error) = dynamic_metadata::validate_body(role, &stage_bytes) {
-                reasons.push(format!(
-                    "{}: unsupported staged body layout: {error:#}",
-                    row.name
-                ));
-            }
-            if let Err(error) = dynamic_metadata::validate_existing_body(role, &active_bytes) {
-                reasons.push(format!(
-                    "{}: unsupported active body layout: {error:#}",
-                    row.name
-                ));
+            if let Err(error) =
+                dynamic_metadata::validate_body_change(role, &active_bytes, &stage_bytes)
+            {
+                reasons.push(format!("{}: {error:#}", row.name));
             }
         }
     }
@@ -1535,8 +1508,8 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     };
 
     // The restructure check, only when nothing else rules the stage out.
-    if reasons.is_empty() {
-        let gate = ApplyCheckGate::new(sql, xml_version_of(options.platform_profile));
+    let gate = if reasons.is_empty() {
+        let gate = ApplyCheckGate::new(sql, xml_version_of(profile));
         let none_names: HashSet<String> = HashSet::new();
         let consumed_names: HashSet<String> =
             deleted_note.iter().map(|_| "deleted".to_owned()).collect();
@@ -1566,11 +1539,200 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
                 reasons.push("structure: the restructure check refuses the stage".to_owned());
             }
         }
-        report.gate = Some(verdict);
-    }
+        Some(verdict)
+    } else {
+        None
+    };
     if !reasons.is_empty() {
         return Err(NeedsNativeApply::apply(refusal_reason(&reasons)).into());
     }
+
+    Ok(StageJudgment {
+        staged,
+        replaced,
+        active,
+        config_marker,
+        params_marker,
+        history_names,
+        overlay,
+        judged_effective,
+        kind_metas,
+        deleted_note,
+        pending_deleted,
+        collection,
+        gate,
+    })
+}
+
+fn bind_judged_stage(
+    inputs: &ActivationInputs,
+    staged: &[RowMeta],
+    replaced: &[RowMeta],
+    config_marker: Option<&[u8]>,
+    params_marker: Option<&[u8]>,
+) -> Result<()> {
+    require_judged_image("ConfigSave", staged, &inputs.staged)?;
+    require_judged_image("Config", replaced, &inputs.active)?;
+    for (table, judged_marker, image_marker) in [
+        ("Config", config_marker, &inputs.config_marker),
+        ("Params", params_marker, &inputs.params_marker),
+    ] {
+        if judged_marker != image_marker.as_ref().map(|row| row.binary_data.as_slice()) {
+            bail!(
+                "{table}.DynamicallyUpdated changed after the dynamic gates judged it; no publication was attempted"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn dynamic_metadata_preconditions(
+    staged: &[RowMeta],
+    overlay: &[RowMeta],
+    kind_metas: &[RowMeta],
+) -> String {
+    let mut precondition = dynamic_overlay::guard("ConfigSave", "1=1", staged);
+    precondition.push_str(&dynamic_overlay::guard(
+        "Config",
+        dynamic_overlay::CONFIG_FILTER,
+        overlay,
+    ));
+    if !kind_metas.is_empty() {
+        let names = kind_metas
+            .iter()
+            .map(|row| format!("N'{}'", super::model::quote_string(&row.name)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        precondition.push_str(&dynamic_overlay::guard(
+            "Config",
+            &format!("FileName IN ({names})"),
+            kind_metas,
+        ));
+    }
+    precondition.push_str("IF EXISTS (SELECT 1 FROM dbo.SchemaStorage WITH (UPDLOCK, HOLDLOCK) WHERE Status <> 100) THROW 57316, 'SchemaStorage no longer settled', 1;\n");
+    precondition.push_str(&unfinished_guard());
+    precondition
+}
+
+/// Bind the typed body-only judgment to the public activation command's owned
+/// readback. The caller must attach these assertions to the publishing plan.
+#[doc(hidden)]
+pub fn prove_staged_metadata(
+    sql: &SqlExec,
+    database: &str,
+    profile: MssqlNativePlatformProfile,
+    inputs: &ActivationInputs,
+) -> Result<String> {
+    let client = require_client(sql)?;
+    let db = quote_ident(database)?;
+    let size = stage_size(client, &db)?;
+    let reasons = size_reasons(size);
+    if !reasons.is_empty() {
+        return Err(NeedsNativeApply::apply(refusal_reason(&reasons)).into());
+    }
+    let StageJudgment {
+        staged,
+        replaced,
+        active,
+        config_marker,
+        params_marker,
+        history_names,
+        overlay,
+        judged_effective,
+        kind_metas,
+        deleted_note,
+        ..
+    } = judge_dynamic_stage(sql, database, profile, size, &mut ApplyTimings::default())?;
+    if deleted_note.is_some() {
+        bail!("standalone staged activation requires a body delta without a removal list");
+    }
+    bind_judged_stage(
+        inputs,
+        &staged,
+        &replaced,
+        config_marker.as_deref(),
+        params_marker.as_deref(),
+    )?;
+    if staged.iter().all(|row| {
+        active
+            .get(&row.key())
+            .is_some_and(|known| known.sha256 == row.sha256)
+    }) {
+        judge_effective_noop(&staged, &history_names, &overlay, &mut |name| {
+            effective_blob(client, database, name, &history_names, &judged_effective)?
+                .ok_or_else(|| anyhow!("effective Config.{name} vanished"))
+        })?;
+    }
+    let mut proof = dynamic_metadata_preconditions(&staged, &overlay, &kind_metas);
+    proof.push_str("IF EXISTS (SELECT 1 FROM dbo.Params WITH (UPDLOCK, HOLDLOCK) WHERE FileName LIKE N'%[_]dynupdate[_]%') THROW 57316, 'Unmeasured Params overlay appeared', 1;\n");
+    Ok(proof)
+}
+
+pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<DynamicPlan> {
+    let total = Instant::now();
+    let client = require_client(sql)?;
+    let database = options.database.as_str();
+    let db = quote_ident(database)?;
+    let mut timings = ApplyTimings::default();
+    if options.rehearse {
+        bail!("a rehearsal is not built for the dynamic apply; use --dry-run");
+    }
+    options
+        .platform_profile
+        .require_config_apply_dynamic_supported()
+        .map_err(|error| platform_unsupported(options, &error))?;
+
+    let started = Instant::now();
+    let storage = crate::mssql_platform_profile::verify_mssql_storage_profile(
+        options.platform_profile,
+        client,
+        database,
+    )?;
+    timings.storage_check_ms = ms(started);
+    let mut report = blank_report(options, &storage, ApplyMode::Dynamic);
+
+    let started = Instant::now();
+    let size = stage_size(client, &db)?;
+    if size.rows == 0 {
+        report.nothing_to_apply = true;
+        timings.inventory_ms = ms(started);
+        timings.total_ms = ms(total);
+        report.timings = timings;
+        return Ok(DynamicPlan {
+            report,
+            script: None,
+            staged: Vec::new(),
+            replaced: Vec::new(),
+            mobile_versions_before: None,
+            registration: registrations::RegistrationPlan::default(),
+            reset_change_registrations: false,
+            params_rewrites: Vec::new(),
+            params_preimages: Vec::new(),
+            appended_existing_rows: Vec::new(),
+        });
+    }
+    let too_big = size_reasons(size);
+    if !too_big.is_empty() {
+        return Err(NeedsNativeApply::apply(refusal_reason(&too_big)).into());
+    }
+    let StageJudgment {
+        staged,
+        replaced,
+        active,
+        config_marker,
+        params_marker,
+        history_names,
+        overlay,
+        judged_effective,
+        kind_metas,
+        deleted_note,
+        pending_deleted,
+        collection,
+        gate,
+    } = judge_dynamic_stage(sql, database, options.platform_profile, size, &mut timings)?;
+    report.gate = gate;
+    let initial_85 = options.platform_profile == MssqlNativePlatformProfile::Platform8_5_1_1150;
 
     // The online engine's plan: the exact stage, the rows it replaces, the markers.
     let inputs = crate::mssql_main_activation::read_activation_inputs(
@@ -1578,18 +1740,13 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
         sql,
         database,
     )?;
-    require_judged_image("ConfigSave", &staged, &inputs.staged)?;
-    require_judged_image("Config", &replaced, &inputs.active)?;
-    for (table, judged_marker, image_marker) in [
-        ("Config", &config_marker, &inputs.config_marker),
-        ("Params", &params_marker, &inputs.params_marker),
-    ] {
-        if judged_marker.as_deref() != image_marker.as_ref().map(|row| row.binary_data.as_slice()) {
-            bail!(
-                "{table}.DynamicallyUpdated changed after the dynamic gates judged it; no publication was attempted"
-            );
-        }
-    }
+    bind_judged_stage(
+        &inputs,
+        &staged,
+        &replaced,
+        config_marker.as_deref(),
+        params_marker.as_deref(),
+    )?;
 
     // the consumed list is asserted with the stage and emptied with it, and published nowhere
     let (consumed, published): (Vec<_>, Vec<_>) = inputs
@@ -1729,12 +1886,7 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
     // the parity writes touch.
     // Core activation binds stage names and bytes; dynamic publication also copies row
     // headers, so bind the entire judged stage before either publication or no-op cleanup.
-    let mut precondition = dynamic_overlay::guard("ConfigSave", "1=1", &staged);
-    precondition.push_str(&dynamic_overlay::guard(
-        "Config",
-        dynamic_overlay::CONFIG_FILTER,
-        &overlay,
-    ));
+    let mut precondition = dynamic_metadata_preconditions(&staged, &overlay, &kind_metas);
     if initial_85 {
         precondition.push_str("IF EXISTS (SELECT 1 FROM dbo.Params WITH (UPDLOCK, HOLDLOCK) WHERE FileName LIKE N'%[_]dynupdate[_]%') THROW 57316, 'Unmeasured 8.5 Params overlay appeared', 1;\n");
     }
@@ -1747,20 +1899,6 @@ pub fn plan_dynamic(sql: &SqlExec, options: &ConfigApplyOptions) -> Result<Dynam
             })?,
         );
     }
-    if !kind_metas.is_empty() {
-        let names = kind_metas
-            .iter()
-            .map(|row| format!("N'{}'", super::model::quote_string(&row.name)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        precondition.push_str(&dynamic_overlay::guard(
-            "Config",
-            &format!("FileName IN ({names})"),
-            &kind_metas,
-        ));
-    }
-    precondition.push_str("IF EXISTS (SELECT 1 FROM dbo.SchemaStorage WITH (UPDLOCK, HOLDLOCK) WHERE Status <> 100) THROW 57316, 'SchemaStorage no longer settled', 1;\n");
-    precondition.push_str(&unfinished_guard());
     let mut parity_sql = sqlgen::render_parity_writes(&parity);
     let mut params_rewrites = Vec::new();
     let mut params_preimages = Vec::new();

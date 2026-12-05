@@ -3019,6 +3019,31 @@ pub fn validate_native_flowchart(plain: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Native generation publication has measured changes to the grid increments.
+/// Preserve every other field in the original, including opaque item payloads.
+pub fn require_native_flowchart_grid_only_change(active: &[u8], staged: &[u8]) -> Result<()> {
+    fn grid_slices(plain: &[u8]) -> Result<[Range<usize>; 2]> {
+        let text = std::str::from_utf8(plain)?;
+        let fields = native_flowchart_fields(text)?;
+        let grid = flowchart_grid_ranges(text, fields[graphical_scheme::SCHEME].clone())?;
+        Ok([
+            grid[graphical_scheme::HORIZONTAL_GRID_STEP].clone(),
+            grid[graphical_scheme::VERTICAL_GRID_STEP].clone(),
+        ])
+    }
+
+    let [old_horizontal, old_vertical] = grid_slices(active)?;
+    let [new_horizontal, new_vertical] = grid_slices(staged)?;
+    ensure!(
+        active[..old_horizontal.start] == staged[..new_horizontal.start]
+            && active[old_horizontal.end..old_vertical.start]
+                == staged[new_horizontal.end..new_vertical.start]
+            && active[old_vertical.end..] == staged[new_vertical.end..],
+        "unmeasured native flowchart change outside the grid increments"
+    );
+    Ok(())
+}
+
 pub fn business_process_flowchart_base_free_blockers(xml: &[u8]) -> Result<Vec<String>> {
     let items = parse_flowchart_xml(xml)?;
     let mut kind_counts = BTreeMap::<String, usize>::new();
@@ -16698,6 +16723,20 @@ aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb,dddddd
             format!("{{{completion_head},2,{completion_shape},{{1,{{0,\"OnDone\"}}}}}}");
         let base_plain = format!(
             "{{5,{{{{1,{style},1,20,20}}}},3,2,{start_item},1,{line_item},3,{completion_item},4}}"
+        );
+        let grid_only = base_plain.replace(",1,20,20}", ",1,27,20}");
+        assert_ne!(base_plain, grid_only);
+        super::require_native_flowchart_grid_only_change(
+            base_plain.as_bytes(),
+            grid_only.as_bytes(),
+        )?;
+        let truncated = grid_only.replace(&line_item, &format!("{{{line_head}}}"));
+        assert!(
+            super::require_native_flowchart_grid_only_change(
+                base_plain.as_bytes(),
+                truncated.as_bytes()
+            )
+            .is_err()
         );
         let base = super::deflate_raw(base_plain.as_bytes())?;
         let xml = format!(
