@@ -4528,6 +4528,7 @@ fn formatter_spells_the_call_type_the_model_carries() {
         shortcut: None,
         action: "КомандаВыполнить".to_string(),
         extra_actions: Vec::new(),
+        primary_action_change_and_validate: false,
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,
@@ -4574,6 +4575,23 @@ fn formatter_spells_the_call_type_the_model_carries() {
 }
 
 #[test]
+fn adopted_primary_command_action_uses_call_type_from_slot_sixteen() {
+    let prefix = r#"{9,{10,409b9a53-7f7e-4178-86c1-33176c7c7a7a},"Run",{1,0},{1,0},{0,{0,{"B",1},0}},{0,0,0},{4,0,{0},"",-1,-1,1,0,""},"RunHandler",3,0,0,{0,0},1,0,1,"#;
+    let adoption = crate::form_extension::FormAdoption {
+        call_types: Default::default(),
+        command_call_type: Some("Before"),
+        base_form: None,
+    };
+    for (suffix, expected) in [("3,0,1}", "ChangeAndValidate"), ("0,0,1}", "Before")] {
+        let command = parse_form_command(&format!("{prefix}{suffix}"), &BTreeMap::new()).unwrap();
+        let mut commands = [command];
+        adoption.mark(&mut [], None, &mut [], &mut commands);
+        assert_eq!(commands[0].call_type, Some(expected));
+        assert_eq!(commands[0].representation, None);
+    }
+}
+
+#[test]
 fn formatter_emits_form_command_children_in_native_order() {
     let commands = [FormCommand {
         use_rights: None,
@@ -4589,6 +4607,7 @@ fn formatter_emits_form_command_children_in_native_order() {
         shortcut: None,
         action: "ЗаписатьИЗакрытьВыполнить".to_string(),
         extra_actions: Vec::new(),
+        primary_action_change_and_validate: false,
         representation: Some("TextPicture"),
         functional_options: vec!["FunctionalOption.ИспользоватьФункцию".to_string()],
         modifies_saved_data: Some(true),
@@ -12471,6 +12490,7 @@ fn extracts_table_service_child_items_from_layout_fields() {
         shortcut: None,
         action: String::new(),
         extra_actions: Vec::new(),
+        primary_action_change_and_validate: false,
         representation: None,
         functional_options: Vec::new(),
         modifies_saved_data: None,
@@ -21321,8 +21341,10 @@ fn strict_wrapper55_table_with_bag_records_for_test(pairs: usize, extra: &str) -
 fn settings_table_view_mode_and_named_item_detailed_representation_come_from_the_counted_bag() {
     for (ordinal, expected) in [("0", "All"), ("1", "QuickAccess")] {
         let item = strict_wrapper55_table_with_bag_records_for_test(
-            2,
-            &format!(r##"3,{{"#",c04ead79-749a-4981-915e-6fcb144f44e4,{ordinal}}},4,{{"B",0}},"##),
+            3,
+            &format!(
+                r##"3,{{"#",c04ead79-749a-4981-915e-6fcb144f44e4,{ordinal}}},4,{{"B",0}},13,{{"U"}},"##
+            ),
         );
         assert_eq!(item.table_settings_view_mode, Some(expected));
         assert_eq!(
@@ -21337,6 +21359,10 @@ fn settings_table_view_mode_and_named_item_detailed_representation_come_from_the
         // `ViewMode` before `SettingsNamedItemDetailedRepresentation`, and both
         // after the scalar properties they share the element with.
         assert!(at_view_mode < at_detailed, "{xml}");
+        assert!(
+            at_detailed < xml.find(r#"<RowFilter xsi:nil="true"/>"#).unwrap(),
+            "{xml}"
+        );
         assert!(
             xml.find("<AllowGettingCurrentRowURL>true</AllowGettingCurrentRowURL>")
                 .unwrap()

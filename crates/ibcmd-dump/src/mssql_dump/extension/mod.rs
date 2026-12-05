@@ -60,6 +60,8 @@ const WHITESPACE: [char; 4] = ['\r', '\n', '\t', ' '];
 /// `<xr:State>` values of the stored state codes.
 const STATE_RECORDED: u8 = 2;
 const STATE_EXTENDED: u8 = 3;
+const STATE_NOTIFY: u8 = 4;
+const EVENT_SUBSCRIPTION_SOURCE: &str = "41721fe8-6dcb-4585-9ec2-5577d430cf6b";
 
 /// Property id every adopted object lists when the platform prints
 /// `ExtendedConfigurationObject` for it.
@@ -224,7 +226,9 @@ fn parse_adopted_tail(uuid: &str, fields: &[&str], short_tail: bool) -> Result<A
                 field(index + 1)
             )
         })?;
-        if !is_uuid(guid) || !matches!(state, STATE_RECORDED | STATE_EXTENDED) {
+        let supported_state = matches!(state, STATE_RECORDED | STATE_EXTENDED)
+            || (state == STATE_NOTIFY && guid.eq_ignore_ascii_case(EVENT_SUBSCRIPTION_SOURCE));
+        if !is_uuid(guid) || !supported_state {
             bail!("adopted header {uuid} has an unknown property entry {guid},{state}");
         }
         properties.push((guid.to_ascii_lowercase(), state));
@@ -546,6 +550,16 @@ impl ExtensionContext {
 
     pub(crate) fn adopted(&self, uuid: &str) -> Option<&AdoptedHeader> {
         self.adopted.get(&uuid.to_ascii_lowercase())
+    }
+
+    pub(super) fn records_dimension_type(&self, uuid: &str) -> bool {
+        self.adopted(uuid).is_some_and(|header| {
+            header.properties.iter().any(|(guid, state)| {
+                *state == STATE_RECORDED
+                    && properties::meaning("Dimension", guid)
+                        == Some(properties::Meaning::Multi("Type"))
+            })
+        })
     }
 
     #[expect(dead_code, reason = "moved verbatim in #559; cleanup later")]

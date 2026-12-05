@@ -1840,6 +1840,7 @@ pub struct FormCommand {
     pub(super) use_rights: Option<FormRightsSetting>,
     pub(super) action: String,
     pub(super) extra_actions: Vec<String>,
+    pub(super) primary_action_change_and_validate: bool,
     pub(super) representation: Option<&'static str>,
     pub(super) functional_options: Vec<String>,
     pub(super) modifies_saved_data: Option<bool>,
@@ -11021,6 +11022,12 @@ fn parse_form_command_with_items(
     let name = parse_1c_quoted_string_with_len(fields.get(2)?.trim())?.0;
     let action = parse_1c_quoted_string_with_len(fields.get(8)?.trim())?.0;
     let (start, count) = schema.extra_action_slots();
+    let primary_action_change_and_validate = !action.is_empty()
+        && count == 0
+        && fields
+            .get(FormCommandSchema::PRIMARY_ACTION_CALL_TYPE_SLOT)?
+            .trim()
+            == ibcmd_form_native::CHANGE_AND_VALIDATE_ACTION_CODE;
     let mut extra_actions = (0..count)
         .filter_map(|index| fields.get(start + index * 2))
         .filter_map(|field| parse_1c_quoted_string_with_len(field.trim()))
@@ -11093,6 +11100,7 @@ fn parse_form_command_with_items(
             .flatten(),
         action,
         extra_actions,
+        primary_action_change_and_validate,
         call_type: None,
         representation: parse_form_command_representation(fields.get(9).copied()),
         functional_options: fields
@@ -34356,7 +34364,11 @@ pub(super) fn format_form_child_item_xml(
     // and on none of the other 2 557.  Pairing the read with the hierarchical
     // navigation flags only suppressed 4 of those 1 986 and prevented no false
     // positive, so the pairing is dropped rather than the read weakened.
-    if item.tag == "Table" && item.row_filter_nil == Some(true) {
+    let settings_table_row_filter = item.tag == "Table"
+        && item.row_filter_nil == Some(true)
+        && (item.table_settings_view_mode.is_some()
+            || item.settings_named_item_detailed_representation.is_some());
+    if item.tag == "Table" && item.row_filter_nil == Some(true) && !settings_table_row_filter {
         xml.push_str(&format!("{tab}\t<RowFilter xsi:nil=\"true\"/>\r\n"));
     }
     if item.default_button == Some(true) {
@@ -36893,6 +36905,9 @@ pub(super) fn format_form_child_item_xml(
                 xml_bool(detailed)
             ));
         }
+    }
+    if settings_table_row_filter {
+        xml.push_str(&format!("{tab}\t<RowFilter xsi:nil=\"true\"/>\r\n"));
     }
     if item.tag == "Table" {
         let mut context_menu_children = Vec::new();
