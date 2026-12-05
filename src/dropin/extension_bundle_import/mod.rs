@@ -435,7 +435,9 @@ fn prove_nonstructural(
             fs::create_dir(&next)?;
             render_image(&active, &old, version, base.clone())?;
             render_image(&proposed, &next, version, base.clone())?;
-            crate::mssql_extension_tree_load::require_nonstructural_source_transition(&old, &next)
+            crate::mssql_extension_tree_load::require_nonstructural_compiled_source_transition(
+                &old, &next,
+            )
         })?;
     }
     Ok(())

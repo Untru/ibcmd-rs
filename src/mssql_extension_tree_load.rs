@@ -333,10 +333,38 @@ pub(crate) fn require_nonstructural_stage(
 
 /// The same pure source proof used by activation after its complete exports.
 pub(crate) fn require_nonstructural_source_transition(base: &Path, next: &Path) -> Result<()> {
+    require_nonstructural_transition(base, next, |old, new| root_policy(old, new, false))
+}
+
+/// The complete CFE graph path has already verified and independently
+/// rendered both packed roots. It does not depend on the old numeric string
+/// patch, so a scalar Version change need not preserve its previous shape.
+pub(crate) fn require_nonstructural_compiled_source_transition(
+    base: &Path,
+    next: &Path,
+) -> Result<()> {
+    require_nonstructural_transition(base, next, |old, new| {
+        ibcmd_xml::extension_root::compiled_extension_root_edit(
+            old.as_bytes(),
+            new.as_bytes(),
+            |tag| TABLELESS_FAMILIES.iter().any(|(_, child)| *child == tag),
+        )
+    })
+}
+
+fn require_nonstructural_transition(
+    base: &Path,
+    next: &Path,
+    root_edit: impl Fn(
+        &str,
+        &str,
+    )
+        -> std::result::Result<ibcmd_xml::extension_root::ExtensionRootEdit, Vec<String>>,
+) -> Result<()> {
     let diff = diff_trees_normalized(base, next)?;
     let old = std::fs::read_to_string(base.join("Configuration.xml"))?;
     let new = std::fs::read_to_string(next.join("Configuration.xml"))?;
-    let root_edit = root_policy(&old, &new, false).map_err(|paths| anyhow!(
+    let root_edit = root_edit(&old, &new).map_err(|paths| anyhow!(
         "extension stage requires an unmodeled schema transition, nothing was published: Configuration.xml ({})", paths.join(", ")
     ))?;
     validate_root_membership(base, next, &diff, &root_edit)?;

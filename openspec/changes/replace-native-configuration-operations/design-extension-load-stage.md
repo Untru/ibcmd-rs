@@ -20,6 +20,19 @@ publication. The adapter atomically stages only ConfigCASSave, preserving
 the registry, applied CAS and main content. Source custody is checked again
 inside the adapter before commit. No invocation of platform executables.
 
+The numeric-shape limitation of the legacy positional root Version patch
+does not apply to a completely verified CFE graph. Both independently
+recorded historic 2214/1529 version witnesses import blank Version to
+`1.2.3.4` (all four import/info-stage/apply/info-applied commands succeeded,
+with active version still blank during staging). Witness manifests SHA-256
+`80c7d3b76101791a38e85097c34bf36bad510c3859be18de5112f46598a52580` /
+`8f5f95f17129127c88d5a68f99d7addc923f6634f112f56060bc3707b268f3aa`.
+Only the scalar Version comparison is independent of text shape for a
+complete validated/rendered candidate. Both roots must have a unique
+ordinary scalar Version property; all other properties, namespace/root
+identity, child membership, structural checks and registry gates retain the
+same admission. The legacy direct patch route retains its old format gate.
+
 Coverage: parser admission/refusal, complete candidate census and packed
 hash rejection, exact no-op, changed nonstructural stage, structural and
 late-drift refusal. Each backend/profile needs a positive disposable-base
