@@ -1246,6 +1246,20 @@ fn assert_hash(
     writeln!(sql,"IF (SELECT COUNT_BIG(*) FROM dbo.{table} WITH(UPDLOCK,HOLDLOCK) WHERE {predicate} AND DATALENGTH({column})={} AND HASHBYTES('SHA2_256',{column})=0x{} {extra})<>1 THROW 57500,N'Extension schema optimistic state changed',1;",data.len(),digest(data)).unwrap();
 }
 
+fn target_namespace_rows<'a>(
+    state: &'a ExtensionRestructureState,
+    name: &str,
+) -> Result<Option<(&'a Param, &'a Param)>> {
+    let version_name = format!("DBNamesVersion-{name}");
+    let has_names = state.params.iter().any(|row| row.name == name);
+    let has_version = state.params.iter().any(|row| row.name == version_name);
+    match (has_names, has_version) {
+        (false, false) => Ok(None),
+        (true, true) => Ok(Some((param(state, name)?, param(state, &version_name)?))),
+        _ => bail!("incomplete DBNames namespace for {name}"),
+    }
+}
+
 fn guard_type_dependencies(
     phase: &mut String,
     fingerprint_name: &str,
@@ -1331,6 +1345,22 @@ fn replace_param(sql: &mut String, p: &Param, after: &[u8]) {
         return;
     }
     writeln!(sql,"UPDATE dbo.Params SET BinaryData=0x{},DataSize={},Creation=DATEADD(year,2000,SYSUTCDATETIME()),Modified=DATEADD(year,2000,SYSUTCDATETIME()) WHERE FileName=N'{}' AND PartNo=0 AND DataSize={} AND HASHBYTES('SHA2_256',BinaryData)=0x{}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension names publication lost race',1;",hex_upper(after),after.len(),quote_string(&p.name),p.size,digest(&p.data)).unwrap();
+}
+
+fn insert_extension_names_param(sql: &mut String, name: &str, payload: &[u8]) {
+    let label = quote_string(name);
+    writeln!(sql,
+        "IF EXISTS(SELECT 1 FROM dbo.Params WITH(UPDLOCK,HOLDLOCK) WHERE FileName=N'{label}') THROW 57505,N'Extension names appeared after planning',1; INSERT dbo.Params(FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) VALUES(N'{label}',@FirstExtensionNamesStamp,@FirstExtensionNamesStamp,0,{},0x{},0); IF @@ROWCOUNT<>1 THROW 57505,N'Initial extension names publication lost race',1;",
+        payload.len(), hex_upper(payload)
+    ).unwrap();
+    assert_hash(
+        sql,
+        "Params",
+        &format!("FileName=N'{label}' AND PartNo=0"),
+        "BinaryData",
+        payload,
+        "",
+    );
 }
 
 struct TypeRouting {
@@ -2012,6 +2042,8 @@ pub(crate) fn prepare(
                     owned_types: owned.as_ref(),
                     registration: registration.as_ref(),
                     childless_adoptions: childless_adoptions.as_ref(),
+                    allow_first_namespace: profile
+                        == MssqlNativePlatformProfile::Platform8_3_27_2214,
                 },
             )?;
             if let Some(admission) = plan.as_ref().and_then(|plan| plan.admission_sql.as_ref()) {
@@ -2058,6 +2090,7 @@ struct PlanningContext<'a> {
     owned_types: Option<&'a owned_types::Proof>,
     registration: Option<&'a RegistrationContext>,
     childless_adoptions: Option<&'a ChildlessAdoptionProof>,
+    allow_first_namespace: bool,
 }
 
 fn plan_with_main_context(
@@ -2105,9 +2138,21 @@ fn plan_with_main_context(
     let before_schema = DbSchema::parse(&schema.current)?;
     let target_name = format!("DBNames-Ext-{}", extension_namespace_prefix(extension_id));
     let system_name = "DBNames-Ext-1";
-    let target = param(&s, &target_name)?;
-    let system = param(&s, system_name)?;
-    let names = DbNames::parse_row(&target.data)?;
+    let target = target_namespace_rows(s, &target_name)?;
+    let system = param(s, system_name)?;
+    let steps = allocation_steps(&old, &new, &changed)?;
+    let names = if let Some((row, _)) = target {
+        DbNames::parse_row(&row.data)?
+    } else {
+        anyhow::ensure!(
+            context.allow_first_namespace && !steps.is_empty(),
+            "initial physical extension storage requires a measured profile and a new allocation"
+        );
+        DbNames {
+            max: 0,
+            entries: vec![],
+        }
+    };
     let system_names = DbNames::parse_row(&system.data)?;
     let all = s
         .params
@@ -2115,7 +2160,6 @@ fn plan_with_main_context(
         .filter(|p| p.name == "DBNames" || p.name.starts_with("DBNames-Ext-"))
         .map(|p| DbNames::parse_row(&p.data).map(|n| n.max))
         .collect::<Result<Vec<_>>>()?;
-    let steps = allocation_steps(&old, &new, &changed)?;
     let (new_names, new_system) = allocate_extension_names(&names, &system_names, &all, &steps)?;
     let refs = reference_tables(&s, &new, &new_names)?;
     let old_context = DescriptorContext::new(
@@ -2446,8 +2490,10 @@ fn plan_with_main_context(
             writeln!(phase,"IF EXISTS(SELECT 1 FROM dbo._ExtensionsRestruct WITH(UPDLOCK,HOLDLOCK) WHERE _ExtDataID=0x{} AND {}) THROW 57505,N'Scheduled-job mapping appeared after planning',1; INSERT dbo._ExtensionsRestruct(_ExtDataID,_RestructData,_RestructDataInt,_RestructDataType{}) SELECT 0x{},0x{},0,0{} FROM dbo._ExtensionsInfo ctx WITH(UPDLOCK,HOLDLOCK) WHERE {}; IF @@ROWCOUNT<>1 THROW 57505,N'Scheduled-job context copy lost race',1;",hex_upper(&id),scope.predicate("_ExtensionsRestruct"),scope.insert_columns(),hex_upper(&id),hex_upper(&row),scope.insert_values(),scope.registry_predicate()).unwrap();
         }
     }
-    let after_names = if new_names == names {
-        target.data.clone()
+    let after_names = if let Some((row, _)) = target
+        && new_names == names
+    {
+        row.data.clone()
     } else {
         new_names.to_row()?
     };
@@ -2456,25 +2502,39 @@ fn plan_with_main_context(
     } else {
         new_system.to_row()?
     };
-    if target.data != after_names || system.data != after_system_names {
+    if target.is_none() || new_names != names || system.data != after_system_names {
         tables.push("Params".to_owned());
     }
-    replace_param(&mut phase, target, &after_names);
     replace_param(&mut phase, system, &after_system_names);
-    for name in [&target_name, system_name] {
-        let old = param(&s, &format!("DBNamesVersion-{name}"))?;
-        let changed = if name == system_name {
-            new_system != system_names
-        } else {
-            new_names != names
-        };
-        if changed {
+    let system_version = param(s, &format!("DBNamesVersion-{system_name}"))?;
+    if new_system != system_names {
+        replace_param(
+            &mut phase,
+            system_version,
+            &version_row(&Uuid::new_v4().to_string()),
+        );
+    }
+    if let Some((row, version)) = target {
+        replace_param(&mut phase, row, &after_names);
+        if new_names != names {
             replace_param(
                 &mut phase,
-                old,
-                &version_row(&uuid::Uuid::new_v4().to_string()),
+                version,
+                &version_row(&Uuid::new_v4().to_string()),
             );
         }
+    } else {
+        anyhow::ensure!(
+            !new_names.entries.is_empty(),
+            "initial extension namespace has no physical names"
+        );
+        phase.push_str("DECLARE @FirstExtensionNamesStamp datetime2(0)=SYSUTCDATETIME();\n");
+        insert_extension_names_param(&mut phase, &target_name, &after_names);
+        insert_extension_names_param(
+            &mut phase,
+            &format!("DBNamesVersion-{target_name}"),
+            &version_row(&Uuid::new_v4().to_string()),
+        );
     }
     if !owned_only {
         writeln!(phase,"UPDATE dbo.SchemaStorage SET CurrentSchema=0x{},Status=100,NewGenCreated=0x{},NewGenDropped=0x{} WHERE SchemaID=1 AND Status=100 AND HASHBYTES('SHA2_256',CurrentSchema)=0x{}; IF @@ROWCOUNT<>1 THROW 57505,N'Extension schema publication lost race',1;",hex_upper(&plan.after),hex_upper(EMPTY_GENERATION),hex_upper(EMPTY_GENERATION),digest(&schema.current)).unwrap();
@@ -2638,6 +2698,71 @@ mod tests {
             assert!(!transition.is_empty());
             assert!(transition.objects.is_empty());
         }
+    }
+
+    #[test]
+    fn first_extension_namespace_accepts_only_absence_of_both_rows() {
+        let name = "DBNames-Ext-fixture";
+        let version = format!("DBNamesVersion-{name}");
+        let mut state = ExtensionRestructureState {
+            params: vec![],
+            schemas: vec![],
+            services: vec![],
+        };
+        assert!(target_namespace_rows(&state, name).unwrap().is_none());
+        let row = |name: &str, part: i32| Param {
+            name: name.into(),
+            size: 1,
+            data: vec![1],
+            part,
+        };
+        state.params.push(row(name, 0));
+        assert!(target_namespace_rows(&state, name).is_err());
+        state.params.push(row(&version, 0));
+        assert!(target_namespace_rows(&state, name).unwrap().is_some());
+        state.params[0].part = 1;
+        assert!(target_namespace_rows(&state, name).is_err());
+        state.params.remove(0);
+        assert!(target_namespace_rows(&state, name).is_err());
+    }
+
+    #[test]
+    fn first_extension_namespace_uses_the_shared_counter_and_guards_both_inserts() {
+        let id = Uuid::from_u128(4).to_string();
+        let names = DbNames {
+            max: 0,
+            entries: vec![],
+        };
+        let system = DbNames {
+            max: 70,
+            entries: vec![],
+        };
+        let (allocated, _system) = allocate_extension_names(
+            &names,
+            &system,
+            &[50, 80],
+            &[NameStep::Allocate(NameRequest {
+                uuid: id.clone(),
+                kind: "Reference".into(),
+            })],
+        )
+        .unwrap();
+        assert_eq!(allocated.number_of(&id, "Reference"), Some(81));
+        let payload = allocated.to_row().unwrap();
+        let version = version_row(&Uuid::from_u128(5).to_string());
+        let mut sql = String::new();
+        insert_extension_names_param(&mut sql, "DBNames-Ext-fixture", &payload);
+        insert_extension_names_param(&mut sql, "DBNamesVersion-DBNames-Ext-fixture", &version);
+        assert_eq!(sql.matches("INSERT dbo.Params").count(), 2);
+        assert_eq!(
+            sql.matches(
+                "IF EXISTS(SELECT 1 FROM dbo.Params WITH(UPDLOCK,HOLDLOCK) WHERE FileName="
+            )
+            .count(),
+            2
+        );
+        assert!(sql.contains(&hex_upper(&payload)));
+        assert!(sql.contains(&hex_upper(&version)));
     }
 
     #[test]

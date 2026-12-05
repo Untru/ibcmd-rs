@@ -31,6 +31,13 @@ The updater SHALL resolve a new adopted descriptor to the active main configurat
 - **THEN** the extension service identity map records the adopted and base identities in both directions
 - **AND** the publication leaves the schema, data, and DBNames allocations unchanged, including when the extension has no DBNames namespace
 
+#### Scenario: A retained code-only extension first allocates physical storage
+
+- **GIVEN** the extension's DBNames and DBNamesVersion rows are both absent and the new objects use a supported storage layout
+- **WHEN** the extension update is published on the measured platform profile
+- **THEN** the allocator uses the shared counter and creates both namespace rows in the same transaction as the new tables
+- **AND** a missing half of an existing namespace causes a refusal before staging
+
 #### Scenario: An extension adopts metadata and adds its own fields
 
 - **GIVEN** matching base descriptors and a verified mapping for an added persistent field
