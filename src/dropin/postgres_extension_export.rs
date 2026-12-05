@@ -87,7 +87,7 @@ fn capture(
         StorageProvenance::new(&format!("postgres:configcas-root:{root}"))?,
     );
     let image = resolve_cas_storage_image_with_origin(root, rows, origin)?;
-    let base = crate::mssql_dump::postgres_extension_base_provider(connection, version)?;
+    let base = crate::mssql_dump::postgres_extension_base_provider(connection)?;
     crate::cancel::check()?;
     Ok(Captured {
         image,
@@ -137,6 +137,16 @@ fn snapshot(target: &PgTarget, name: &str, requested: Option<Version>) -> Result
     })
 }
 
+#[cfg(test)]
+pub(super) fn read_snapshot_for_wire_test(
+    target: &PgTarget,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<(Version, usize)> {
+    let captured = snapshot(target, name, requested)?;
+    Ok((captured.version, captured.image.entries().len()))
+}
+
 /// Only an absent destination or an identified empty ordinary directory may
 /// be replaced. A later path collision is handled by the exclusive rename.
 fn destination(path: &Path) -> Result<Option<FileIdentity>> {
@@ -161,18 +171,84 @@ fn destination(path: &Path) -> Result<Option<FileIdentity>> {
 struct Stage {
     path: PathBuf,
     identity: FileIdentity,
+    payload_identity: Option<FileIdentity>,
     // If a changed destination was moved into the stage and restoring it
     // is blocked by another writer, preserve it instead of recursive cleanup.
     preserve: bool,
 }
+
+fn directory_identity(path: &Path) -> Result<FileIdentity> {
+    validate_unlinked_path(path)?;
+    ensure!(
+        fs::symlink_metadata(path)?.is_dir(),
+        "extension export staging path is not a directory: {}",
+        path.display()
+    );
+    file_identity(&open_parent_guard(path)?)
+}
+
+impl Stage {
+    fn require_owned(&self) -> Result<()> {
+        ensure!(
+            directory_identity(&self.path)? == self.identity,
+            "extension export staging identity changed"
+        );
+        Ok(())
+    }
+
+    fn require_payload(&self, payload: &Path, identity: &FileIdentity) -> Result<()> {
+        self.require_owned()?;
+        ensure!(
+            payload.parent() == Some(self.path.as_path()),
+            "extension export payload left its owned stage"
+        );
+        ensure!(
+            &directory_identity(payload)? == identity,
+            "extension export completed payload identity changed"
+        );
+        Ok(())
+    }
+
+    fn create_payload(&mut self) -> Result<(PathBuf, FileIdentity)> {
+        self.require_owned()?;
+        let payload = self.path.join("payload");
+        fs::create_dir(&payload)?;
+        let identity = match directory_identity(&payload) {
+            Ok(identity) => identity,
+            Err(error) => {
+                if self.require_owned().is_ok() {
+                    let _ = fs::remove_dir(&payload);
+                }
+                return Err(error);
+            }
+        };
+        self.payload_identity = Some(identity.clone());
+        self.require_payload(&payload, &identity)?;
+        Ok((payload, identity))
+    }
+
+    /// Never clean a foreign replacement payload or an unexpected sibling.
+    fn cleanup_owned(&self) -> Result<()> {
+        self.require_owned()?;
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            ensure!(
+                entry.file_name() == "payload",
+                "unexpected entry in extension export staging directory"
+            );
+            let identity = self
+                .payload_identity
+                .as_ref()
+                .context("unknown extension export payload ownership")?;
+            self.require_payload(&entry.path(), identity)?;
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Stage {
     fn drop(&mut self) {
-        if !self.preserve
-            && validate_unlinked_path(&self.path).is_ok()
-            && open_parent_guard(&self.path)
-                .and_then(|file| file_identity(&file))
-                .is_ok_and(|identity| identity == self.identity)
-        {
+        if !self.preserve && self.cleanup_owned().is_ok() {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
@@ -181,6 +257,7 @@ impl Drop for Stage {
 fn publish(
     stage: &mut Stage,
     payload: &Path,
+    payload_identity: &FileIdentity,
     output: &Path,
     expected: Option<FileIdentity>,
 ) -> Result<()> {
@@ -188,6 +265,7 @@ fn publish(
         destination(output)? == expected,
         "extension export destination changed during export"
     );
+    stage.require_payload(payload, payload_identity)?;
     let backup = stage.path.join("previous-empty-output");
     if expected.is_some() {
         // Move exactly the old directory, then verify its identity and
@@ -202,6 +280,12 @@ fn publish(
             Ok(())
         });
         if let Err(error) = verified {
+            stage.require_owned().with_context(|| {
+                format!(
+                    "cannot restore changed destination: staging identity changed at {}",
+                    stage.path.display()
+                )
+            })?;
             rename_directory_new(&backup, output).with_context(|| {
                 format!("changed destination preserved at {}", backup.display())
             })?;
@@ -209,18 +293,36 @@ fn publish(
             return Err(error);
         }
     }
-    if let Err(error) = rename_directory_new(payload, output) {
+    let publication = stage
+        .require_payload(payload, payload_identity)
+        .and_then(|()| Ok(rename_directory_new(payload, output)?));
+    if let Err(error) = publication {
         if expected.is_some() {
+            stage.require_owned().with_context(|| {
+                format!(
+                    "cannot restore original destination: staging identity changed at {}",
+                    stage.path.display()
+                )
+            })?;
+            ensure!(
+                Some(directory_identity(&backup)?) == expected,
+                "cannot restore original destination: backup identity changed"
+            );
             rename_directory_new(&backup, output).with_context(|| {
                 format!("original destination preserved at {}", backup.display())
             })?;
             stage.preserve = false;
         }
-        return Err(error.into());
+        return Err(error);
     }
     if expected.is_some() {
         // A concurrent open handle might have added contents while it was
         // moved. Preserve that directory if it cannot be removed empty.
+        stage.require_owned()?;
+        ensure!(
+            Some(directory_identity(&backup)?) == expected,
+            "original destination backup identity changed"
+        );
         fs::remove_dir(&backup)
             .with_context(|| format!("original destination preserved at {}", backup.display()))?;
         stage.preserve = false;
@@ -270,28 +372,49 @@ pub(crate) fn export(
     let mut stage = Stage {
         identity,
         path: stage_path,
+        payload_identity: None,
         preserve: false,
     };
-    let payload = stage.path.join("payload");
+    stage.require_owned()?;
+    let (payload, payload_identity) = stage.create_payload()?;
+    // On Windows these handles also deny directory replacement during the
+    // renderer. Revalidate path identities on all platforms on completion.
+    let stage_guard = open_parent_guard(&stage.path)?;
+    let payload_guard = open_parent_guard(&payload)?;
+    stage.require_payload(&payload, &payload_identity)?;
     let mut report = crate::mssql_dump::extension::export_extension_image_to_source(
         &captured.image,
         &payload,
         captured.version,
         Some(captured.base),
     )?;
+    stage.require_payload(&payload, &payload_identity)?;
     ensure!(
-        report.storage.failed == 0 && report.storage.opaque == 0,
+        report.storage.failed == 0
+            && report.storage.opaque == 0
+            && report.storage.supported == report.storage.logical_entries
+            && report.storage.entries.len() == report.storage.logical_entries,
         "extension writer is incomplete: {} failed and {} opaque storage rows",
         report.storage.failed,
         report.storage.opaque
     );
+    for required in ["Configuration.xml", "ConfigDumpInfo.xml"] {
+        ensure!(
+            fs::symlink_metadata(payload.join(required))?
+                .file_type()
+                .is_file(),
+            "extension writer omitted {required}"
+        );
+    }
     crate::cancel::check()?;
+    drop(payload_guard);
+    drop(stage_guard);
     validate_unlinked_path(output)?;
     ensure!(
         file_identity(&open_parent_guard(parent)?)? == parent_identity,
         "extension export output parent identity changed"
     );
-    publish(&mut stage, &payload, output, expected)?;
+    publish(&mut stage, &payload, &payload_identity, output, expected)?;
     report.output_dir = output.to_owned();
     Ok((report, captured.version))
 }
@@ -401,6 +524,7 @@ mod tests {
         Stage {
             identity: file_identity(&open_parent_guard(&path).unwrap()).unwrap(),
             path,
+            payload_identity: None,
             preserve: false,
         }
     }
@@ -415,10 +539,9 @@ mod tests {
             }
             let expected = destination(&output).unwrap();
             let mut stage = stage(scratch.as_ref());
-            let payload = stage.path.join("payload");
-            fs::create_dir(&payload).unwrap();
+            let (payload, payload_identity) = stage.create_payload().unwrap();
             fs::write(payload.join("complete"), b"tree").unwrap();
-            publish(&mut stage, &payload, &output, expected).unwrap();
+            publish(&mut stage, &payload, &payload_identity, &output, expected).unwrap();
             assert_eq!(fs::read(output.join("complete")).unwrap(), b"tree");
         }
         for existing in [false, true] {
@@ -433,12 +556,76 @@ mod tests {
             }
             fs::write(output.join("sentinel"), b"untouched").unwrap();
             let mut stage = stage(scratch.as_ref());
-            let payload = stage.path.join("payload");
-            fs::create_dir(&payload).unwrap();
+            let (payload, payload_identity) = stage.create_payload().unwrap();
             fs::write(payload.join("complete"), b"tree").unwrap();
-            assert!(publish(&mut stage, &payload, &output, expected).is_err());
+            assert!(publish(&mut stage, &payload, &payload_identity, &output, expected).is_err());
             assert_eq!(fs::read(output.join("sentinel")).unwrap(), b"untouched");
             assert!(!output.join("complete").exists());
         }
+    }
+
+    #[test]
+    fn postgres_named_extension_refuses_replaced_stage_and_payload_without_cleaning_foreign_tree() {
+        for replace_stage in [false, true] {
+            let scratch = crate::test_scratch::TestScratch::new("pg-named-extension-drifted-stage");
+            let output = scratch.join("out");
+            fs::create_dir(&output).unwrap();
+            let expected = destination(&output).unwrap();
+            let mut stage = stage(scratch.as_ref());
+            let (payload, payload_identity) = stage.create_payload().unwrap();
+            fs::write(payload.join("own"), b"owned").unwrap();
+            let original = if replace_stage {
+                stage.path.clone()
+            } else {
+                payload.clone()
+            };
+            fs::rename(&original, scratch.join("detached")).unwrap();
+            fs::create_dir(&original).unwrap();
+            if replace_stage {
+                fs::create_dir(&payload).unwrap();
+            }
+            let sentinel = payload.join("foreign");
+            fs::write(&sentinel, b"do not delete").unwrap();
+            assert!(
+                publish(
+                    &mut stage,
+                    &payload,
+                    &payload_identity,
+                    &output,
+                    expected.clone()
+                )
+                .is_err()
+            );
+            assert_eq!(destination(&output).unwrap(), expected);
+            drop(stage);
+            assert_eq!(fs::read(sentinel).unwrap(), b"do not delete");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn postgres_named_extension_refuses_linked_stage_payload_and_destination() {
+        let scratch = crate::test_scratch::TestScratch::new("pg-named-extension-linked-stage");
+        let output = scratch.join("out");
+        let foreign = scratch.join("foreign");
+        fs::create_dir(&foreign).unwrap();
+        fs::write(foreign.join("sentinel"), b"untouched").unwrap();
+        std::os::unix::fs::symlink(&foreign, &output).unwrap();
+        assert!(destination(&output).is_err());
+        fs::remove_file(&output).unwrap();
+        let mut stage = stage(scratch.as_ref());
+        let (payload, payload_identity) = stage.create_payload().unwrap();
+        fs::remove_dir(&payload).unwrap();
+        std::os::unix::fs::symlink(&foreign, &payload).unwrap();
+        assert!(publish(&mut stage, &payload, &payload_identity, &output, None).is_err());
+        assert!(!output.exists());
+        drop(stage);
+        assert_eq!(fs::read(foreign.join("sentinel")).unwrap(), b"untouched");
+        assert!(
+            fs::symlink_metadata(&payload)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 }

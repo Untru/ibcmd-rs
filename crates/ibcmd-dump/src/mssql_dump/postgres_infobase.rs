@@ -241,7 +241,6 @@ fn text(row: &[Option<Vec<u8>>], column: usize) -> Result<String> {
 #[doc(hidden)]
 pub fn postgres_extension_base_provider(
     connection: &mut PgConnection,
-    version: crate::legacy_version::InfobaseConfigSourceVersion,
 ) -> Result<super::extension::BaseIndexProvider> {
     use super::config_check::{Part, assemble, descriptor_graph};
     use ibcmd_restructure::{
@@ -252,7 +251,7 @@ pub fn postgres_extension_base_provider(
     let mut names = BTreeSet::new();
     let mut folded = BTreeSet::new();
     connection.query(
-        "SELECT DISTINCT filename::text FROM ONLY public.config",
+        "SELECT DISTINCT filename::text COLLATE \"C\" FROM ONLY public.config",
         &mut |row| {
             crate::cancel::check()?;
             ensure!(row.len() == 1, "invalid base Config name census");
@@ -268,6 +267,7 @@ pub fn postgres_extension_base_provider(
             Ok(())
         },
     )?;
+    super::config_save::validate_reset_inventory(&folded, &BTreeSet::new(), None)?;
     if names.is_empty() {
         ensure!(
             folded.is_empty(),
@@ -282,7 +282,10 @@ pub fn postgres_extension_base_provider(
         crate::cancel::check()?;
         ensure!(row.len() == 5, "invalid base Config part row");
         let name = text(&row, 0)?;
-        if !names.contains(&name) { return Ok(()); }
+        if !names.contains(&name) {
+            ensure!(super::dynamic_generation::is_dynamic_generation_alias(&name), "base Config part has no exact census entry");
+            return Ok(());
+        }
         ensure!(text(&row, 4)?.parse::<u32>()? == 0, "unclassified base Config descriptor attributes");
         parts.try_reserve(1)?;
         parts.push(Part {
@@ -308,7 +311,7 @@ pub fn postgres_extension_base_provider(
         rows.get(service::VERSION)
             .context("base Config has no version row")?,
     )?)?;
-    let (_, ids) = descriptor_graph(&rows)?;
+    let (base_version, ids) = descriptor_graph(&rows)?;
     let mut descriptors = Vec::new();
     descriptors.try_reserve_exact(ids.len())?;
     for id in ids {
@@ -324,7 +327,7 @@ pub fn postgres_extension_base_provider(
         !rows.keys().any(|name| uuid::Uuid::parse_str(name).is_ok()),
         "base Config contains an unclassified standalone descriptor"
     );
-    let indexes = super::extension::base_indexes_from_rows_checked(&descriptors, version)?;
+    let indexes = super::extension::base_indexes_from_rows_checked(&descriptors, base_version)?;
     Ok(Arc::new(move || Some(indexes.clone())))
 }
 

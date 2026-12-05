@@ -107,6 +107,7 @@ enum Scenario {
     CorruptCas,
     PostimageDrift,
     ShortUpdate,
+    StorageCatalog,
 }
 
 fn sr(values: Vec<SqlValue>) -> SqlRow {
@@ -358,9 +359,24 @@ fn mock_pg(listener: TcpListener, profile: u32, scenario: Scenario) -> (Vec<Stri
     stream.read_exact(&mut startup).unwrap();
     send(&mut stream, b'R', &0u32.to_be_bytes());
     send(&mut stream, b'Z', b"I");
-    let (mut rows, cas) = fixture(profile, Epoch::Pg(2));
+    let (mut rows, mut cas) = fixture(profile, Epoch::Pg(2));
+    // The selected manifest does not reach this intentionally invalid
+    // compressed row. A named export must never scan the whole CAS store.
+    let unrelated = b"unrelated opaque CAS row".to_vec();
+    let unrelated_hash = CasHash::for_packed_bytes(&unrelated).to_hex();
+    cas.insert(
+        unrelated_hash.clone(),
+        vec![CasPart {
+            name: unrelated_hash,
+            part: 0,
+            size: unrelated.len() as u64,
+            attributes: 0,
+            bytes: unrelated,
+        }],
+    );
     let original = rows.clone();
     let mut queries = Vec::new();
+    let mut read_only = false;
     loop {
         let mut head = [0; 5];
         match stream.read_exact(&mut head) {
@@ -376,7 +392,10 @@ fn mock_pg(listener: TcpListener, profile: u32, scenario: Scenario) -> (Vec<Stri
         assert_eq!(head[0], b'Q');
         let query = String::from_utf8(body[..body.len() - 1].to_vec()).unwrap();
         let mut tag = "SELECT 1";
-        if query == "BEGIN ISOLATION LEVEL REPEATABLE READ" {
+        if query == "BEGIN ISOLATION LEVEL REPEATABLE READ"
+            || query == "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+        {
+            read_only = query.ends_with("READ ONLY");
             tag = "BEGIN";
         } else if query.starts_with("SET LOCAL") {
             tag = "SET";
@@ -395,6 +414,38 @@ fn mock_pg(listener: TcpListener, profile: u32, scenario: Scenario) -> (Vec<Stri
             || query.starts_with("SELECT count(*)=2 AND NOT EXISTS")
         {
             wire_row(&mut stream, &["t"]);
+        } else if query.starts_with("SELECT c.relname::text,a.attnum")
+            && query.contains("'public.configcas'::regclass")
+        {
+            for table in [
+                "config",
+                "configsave",
+                "configcas",
+                "configcassave",
+                "params",
+            ] {
+                for (n, (name, ns, kind, width)) in S::POSTGRES_STORAGE_COLUMNS.iter().enumerate() {
+                    wire_row(
+                        &mut stream,
+                        &[
+                            table,
+                            &(n + 1).to_string(),
+                            name,
+                            ns,
+                            kind,
+                            &width.to_string(),
+                            if scenario == Scenario::StorageCatalog
+                                && table == "configcas"
+                                && *name == "binarydata"
+                            {
+                                "0"
+                            } else {
+                                "1"
+                            },
+                        ],
+                    );
+                }
+            }
         } else if query.starts_with("SELECT c.relname::text,a.attnum") {
             for table in ["_extensionsinfo", "_extensionsinfongs"] {
                 for (n, (name, ns, kind, width)) in S::POSTGRES_REGISTRY_COLUMNS.iter().enumerate()
@@ -434,26 +485,33 @@ fn mock_pg(listener: TcpListener, profile: u32, scenario: Scenario) -> (Vec<Stri
             );
         } else if query.starts_with("SELECT count(*),coalesce(max(octet_length") {
             wire_row(&mut stream, &["2", "32", "200", "34"]);
+        } else if query == "SELECT count(*) FROM ONLY public._extensionsinfongs" {
+            wire_row(&mut stream, &["0"]);
         } else if query.starts_with("SELECT encode(_idrref,'hex')") {
             for row in rows.values() {
                 let Epoch::Pg(epoch) = row.epoch else {
                     unreachable!()
                 };
-                wire_row(
-                    &mut stream,
-                    &[
-                        &hex(&row.id),
-                        &row.name,
-                        &row.order.to_string(),
-                        &row.purpose.to_string(),
-                        &row.scope.to_string(),
-                        if row.distributed { "t" } else { "f" },
-                        &hex(&row.blob),
-                        &row.master,
-                        &row.update_time,
-                        &epoch.to_string(),
-                    ],
-                );
+                let order = row.order.to_string();
+                let purpose = row.purpose.to_string();
+                let scope = row.scope.to_string();
+                let row_id = hex(&row.id);
+                let blob = hex(&row.blob);
+                let epoch = epoch.to_string();
+                let mut fields = vec![
+                    row_id.as_str(),
+                    &row.name,
+                    &order,
+                    &purpose,
+                    &scope,
+                    if row.distributed { "t" } else { "f" },
+                    &blob,
+                    &row.master,
+                ];
+                if !read_only {
+                    fields.extend([row.update_time.as_str(), epoch.as_str()]);
+                }
+                wire_row(&mut stream, &fields);
             }
         } else if query.starts_with("SELECT filename::text,partno::bigint") {
             let name = query
@@ -477,7 +535,11 @@ fn mock_pg(listener: TcpListener, profile: u32, scenario: Scenario) -> (Vec<Stri
                     );
                 }
             }
+        } else if query == "SELECT DISTINCT filename::text COLLATE \"C\" FROM ONLY public.config" {
+            assert!(read_only, "only named export reads the empty base census");
+            // A genuine empty main configuration: no descriptor payload read.
         } else if query.starts_with("UPDATE ONLY public._extensionsinfo") {
+            assert!(!read_only, "read-only extension export attempted an update");
             let selected = rows.get_mut(&[1; 16]).unwrap();
             let expected = plan(&request(), &selected.blob, 2u64.to_be_bytes(), false).unwrap();
             assert!(query.contains(&format!("decode('{}','hex')", hex(&expected.zipped_info))));
@@ -577,4 +639,78 @@ fn postgres_same_value_update_does_not_execute_update() {
     assert!(!queries.iter().any(|q| q.starts_with("UPDATE")));
     assert_eq!(queries.last().unwrap(), "COMMIT");
     assert_eq!(rows, fixture(80501, Epoch::Pg(2)).0);
+}
+
+#[test]
+fn postgres_named_extension_protected_wire_snapshot_only_reads_selected_graph() {
+    use crate::dropin::postgres_extension_export::read_snapshot_for_wire_test;
+    use crate::legacy_version::InfobaseConfigSourceVersion as V;
+    for (profile, version) in [(80327, V::V2_20), (80501, V::V2_21)] {
+        for (scenario, name) in [
+            (Scenario::Valid, "CoverageProbe"),
+            (Scenario::Valid, "MissingProbe"),
+            (Scenario::Pending, "CoverageProbe"),
+            (Scenario::Catalog, "CoverageProbe"),
+            (Scenario::StorageCatalog, "CoverageProbe"),
+            (Scenario::CorruptCas, "CoverageProbe"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let worker = thread::spawn(move || mock_pg(listener, profile, scenario));
+            let target = PgTarget::new(&addr, "synthetic", Some("synthetic"), None).unwrap();
+            let result = read_snapshot_for_wire_test(&target, name, None);
+            let (queries, rows) = worker.join().unwrap();
+            let valid = scenario == Scenario::Valid && name == "CoverageProbe";
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{profile}/{scenario:?}/{name}: {result:?}"
+            );
+            assert_eq!(
+                queries[0],
+                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+            );
+            assert!(queries[1].contains("row_security=off"));
+            assert!(
+                queries[2].starts_with("LOCK TABLE")
+                    && queries[2].contains("public.configcas")
+                    && queries[2].contains("public.config")
+                    && queries[2].contains("ACCESS SHARE MODE NOWAIT")
+            );
+            assert!(!queries.iter().any(|query| query.starts_with("UPDATE")
+                || query.starts_with("INSERT")
+                || query.starts_with("DELETE")));
+            assert_eq!(rows, fixture(profile, Epoch::Pg(2)).0);
+            if valid {
+                assert_eq!(result.unwrap(), (version, 1));
+                assert_eq!(queries.last().unwrap(), "COMMIT");
+                assert_eq!(
+                    queries
+                        .iter()
+                        .filter(|q| q.starts_with("SELECT filename::text,partno::bigint"))
+                        .count(),
+                    2
+                );
+                assert!(
+                    queries.iter().any(|q| q
+                        == "SELECT DISTINCT filename::text COLLATE \"C\" FROM ONLY public.config")
+                );
+            } else {
+                assert_eq!(queries.last().unwrap(), "ROLLBACK");
+                if name == "MissingProbe" {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .downcast_ref::<crate::file_extension_export::MissingExtension>()
+                            .is_some()
+                    );
+                    assert!(
+                        !queries
+                            .iter()
+                            .any(|q| q.starts_with("SELECT filename::text,partno::bigint"))
+                    );
+                }
+            }
+        }
+    }
 }
