@@ -17,11 +17,7 @@ use crate::sql::{SqlBackend, SqlExec};
 
 type Graph = BTreeMap<String, Vec<u8>>;
 
-fn physical_name_identity(name: &str) -> Option<uuid::Uuid> {
-    // A Config body/asset shares the metadata identity that precedes its
-    // suffix. UUID spelling (including compact form) is not a new identity.
-    uuid::Uuid::parse_str(name.split('.').next()?).ok()
-}
+use ibcmd_module_blob::physical_uuid_stem as physical_name_identity;
 
 fn physical_identities(ids: &BTreeSet<String>) -> Result<BTreeSet<uuid::Uuid>> {
     ids.iter()
@@ -594,6 +590,17 @@ mod tests {
         let mut staged_asset = patch.clone();
         staged_asset.insert(asset, b"asset");
         assert!(prepared_inline_deletions(&old, &staged_asset, &[], false).is_err());
+        let dynamic = format!(
+            "{}_DYNUPDATE_{}.0",
+            ATTRIBUTE.to_ascii_uppercase(),
+            uuid::Uuid::from_u128(7)
+        );
+        assert!(
+            prepared_inline_deletions(&old, &patch, std::slice::from_ref(&dynamic), false).is_err()
+        );
+        let mut stale_alias = old.clone();
+        stale_alias.insert(dynamic, b"superseded".to_vec());
+        assert!(prepared_inline_deletions(&stale_alias, &patch, &[], false).is_err());
         whole.remove(OWNER);
         assert!(prepared_inline_deletions(&old, &whole, &[], true).is_err());
     }

@@ -758,8 +758,7 @@ pub fn removed_retained_direct_attribute_ids(
     let configuration = retained_configuration_uuid(new)?.context("missing postimage root")?;
     let owners = configuration_owner_index(new, &configuration)?;
     for name in new.keys() {
-        let physical_id = name.split('.').next().unwrap_or(name);
-        if let Ok(uuid) = uuid::Uuid::parse_str(physical_id) {
+        if let Some(uuid) = ibcmd_module_blob::physical_uuid_stem(name) {
             ensure!(
                 !removed.contains(&uuid.to_string()),
                 "retired direct Attribute aliases a surviving stored row {name}"

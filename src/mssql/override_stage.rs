@@ -53,7 +53,8 @@ use crate::sql::SqlExec;
 
 // The `deleted` row lives below both the stage and the export, which compares
 // a file infobase's stored one with it.
-pub(crate) use ibcmd_module_blob::deleted_row;
+#[cfg(test)]
+use ibcmd_module_blob::deleted_row;
 
 /// The row that lists what an import removes (`docs/import/patch-mode.md`,
 /// section 7).

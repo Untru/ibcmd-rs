@@ -34,6 +34,19 @@ pub fn deleted_row(names: &[String]) -> Result<Vec<u8>> {
     deleted_row_with_metadata(names, &BTreeSet::new())
 }
 
+/// Metadata identity of a physical descriptor/body name, including a
+/// superseded dynamic-update generation. The suffix is not a new identity.
+pub fn physical_uuid_stem(name: &str) -> Option<uuid::Uuid> {
+    let owner = name.split('.').next()?;
+    if let Ok(uuid) = uuid::Uuid::parse_str(owner) {
+        return Some(uuid);
+    }
+    let normalized = owner.to_ascii_lowercase();
+    let (base, generation) = normalized.split_once("_dynupdate_")?;
+    uuid::Uuid::parse_str(generation).ok()?;
+    uuid::Uuid::parse_str(base).ok()
+}
+
 /// Inline metadata members are distinct from independently stored Config rows.
 /// Retain the existing physical row order and emit the metadata UUIDs with flag 1.
 pub fn deleted_row_with_metadata(names: &[String], metadata: &BTreeSet<String>) -> Result<Vec<u8>> {
@@ -53,7 +66,7 @@ pub fn deleted_row_with_metadata(names: &[String], metadata: &BTreeSet<String>) 
     } else {
         names
             .iter()
-            .filter_map(|name| uuid::Uuid::parse_str(name.split('.').next().unwrap_or(name)).ok())
+            .filter_map(|name| physical_uuid_stem(name))
             .collect::<BTreeSet<_>>()
     };
     for id in metadata {
@@ -138,6 +151,12 @@ mod tests {
         assert!(
             deleted_row_with_metadata(&[format!("{}.0", id.replace('-', ""))], &inline).is_err()
         );
+        let dynamic = format!(
+            "{}_DYNUPDATE_{}.0",
+            id.to_ascii_uppercase(),
+            uuid::Uuid::from_u128(7)
+        );
+        assert!(deleted_row_with_metadata(&[dynamic], &inline).is_err());
         assert!(
             deleted_row_with_metadata(&[], &BTreeSet::from([uuid::Uuid::nil().to_string()]))
                 .is_err()

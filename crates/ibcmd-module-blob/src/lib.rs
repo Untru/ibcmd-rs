@@ -35,7 +35,10 @@ mod raw;
 pub mod v8_container;
 mod versions;
 
-pub use deleted::{DeletedEntryKind, deleted_row, deleted_row_with_metadata, parse_deleted_plain};
+pub use deleted::{
+    DeletedEntryKind, deleted_row, deleted_row_with_metadata, parse_deleted_plain,
+    physical_uuid_stem,
+};
 pub use module::{
     ModuleInfoFrame, PackedModuleBlob, module_blob_text_sha256, pack_module_blob_bytes,
     pack_module_blob_bytes_base_free, pack_module_blob_bytes_base_free_checked,
