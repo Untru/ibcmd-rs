@@ -71,6 +71,7 @@ fn fixture() -> (LiveArtifact, CapturedImage, CapturedImage) {
     };
     let mut before = CapturedImage {
         identity,
+        engine: LIVE_SQL_VERSION,
         schema: "a".repeat(64),
         ib_version: 1,
         platform_version_req: 2,
@@ -115,6 +116,7 @@ fn guarded_initial_online_removes_only_published_aliases_and_restores_physical_p
     };
 
     let (a, mut before, _) = fixture();
+    before.engine = ONLINE_SQL_CU_VERSION;
     let marker_key = (DYNAMIC_MARKER_NAME.to_owned(), 0);
     before.tables[2].remove(&marker_key);
     let body = &a.recovery.staged_rows[3].file_name;
@@ -158,6 +160,8 @@ fn guarded_initial_online_removes_only_published_aliases_and_restores_physical_p
     assert!(plan.after.tables[0].contains_key(&marker_key));
     assert!(plan.after.tables[2].contains_key(&marker_key));
     let sql = plan.render(true).unwrap();
+    assert!(sql.contains(ONLINE_SQL_CU_VERSION));
+    assert!(!sql.contains(ONLINE_SQL_VERSION));
     let deletes: Vec<_> = sql
         .lines()
         .filter(|line| line.starts_with("DELETE FROM dbo."))
@@ -785,6 +789,38 @@ fn actual_builtin_capture_uses_one_locked_full_query_and_refuses_unknown_or_dupl
         crate::sql::SqlTools::new(std::path::Path::new("never-spawn-sqlcmd"), None),
     );
     assert!(CapturedImage::capture(&tools, &a.identity).is_err());
+}
+
+#[test]
+fn guarded_online_preflight_rejects_an_unmeasured_engine_before_the_session_guard() {
+    let calls = std::sync::Arc::new(Mutex::new(vec![]));
+    let sql = SqlExec::with_client(
+        crate::sql::SqlTarget {
+            server: "LOCAL".into(),
+            database: None,
+            login: crate::sql::SqlLogin::Integrated,
+            trust_server_certificate: false,
+        },
+        Box::new(CaptureBackend {
+            replies: Mutex::new(
+                [vec![SqlRow {
+                    result_set: 0,
+                    values: vec![SqlValue::Text("16.0.2000.0".into())],
+                }]]
+                .into(),
+            ),
+            calls: calls.clone(),
+        }),
+    );
+    let error = preflight_online_undo(&sql).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("guarded ONLINE undo requires SQL Server")
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains("SERVERPROPERTY('ProductVersion')"));
 }
 
 #[test]

@@ -33,7 +33,7 @@ pub use native::{Creation, CreatorOptions, NativeRuntime, create, create_with_st
 #[doc(hidden)]
 pub type NativeManagedWorker = ManagedWorker<native::NativeRuntime>;
 #[doc(hidden)]
-pub use undo::OnlineUndo;
+pub use undo::{OnlineUndo, preflight_online_undo};
 #[cfg(test)]
 mod tests;
 

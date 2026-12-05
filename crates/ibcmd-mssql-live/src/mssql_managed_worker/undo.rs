@@ -35,6 +35,7 @@ const MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_ROW_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SQL: usize = 32 * 1024 * 1024;
 const ONLINE_SQL_VERSION: &str = "16.0.1000.6";
+const ONLINE_SQL_CU_VERSION: &str = "16.0.1220.3";
 const DYNAMIC_MARKER_NAME: &str = "DynamicallyUpdated";
 const DYNAMIC_ALIAS_SEGMENT: &str = "_dynupdate_";
 type Rows = BTreeMap<(String, i32), MainStorageRow>;
@@ -110,6 +111,26 @@ fn session_visibility_guard() -> &'static str {
     "IF ISNULL(HAS_PERMS_BY_NAME(NULL,NULL,N'VIEW SERVER PERFORMANCE STATE'),0)<>1 THROW 57573,'undo full SQL session visibility required',1;\n"
 }
 
+#[doc(hidden)]
+pub fn preflight_online_undo(sql: &SqlExec) -> Result<&'static str> {
+    let client = sql
+        .client()
+        .context("built-in ONLINE undo SQL client required")?;
+    let value = client.query_scalar(
+        "SELECT CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'));",
+        &[],
+    )?;
+    let version = match value.as_ref().and_then(|value| value.as_str()) {
+        Some(ONLINE_SQL_VERSION) => ONLINE_SQL_VERSION,
+        Some(ONLINE_SQL_CU_VERSION) => ONLINE_SQL_CU_VERSION,
+        _ => bail!(
+            "guarded ONLINE undo requires SQL Server {ONLINE_SQL_VERSION} or {ONLINE_SQL_CU_VERSION}"
+        ),
+    };
+    client.execute(session_visibility_guard(), &[])?;
+    Ok(version)
+}
+
 fn reserve_capture_budget(rows: usize, bytes: usize, incoming: usize) -> Result<(usize, usize)> {
     ensure!(incoming <= MAX_ROW_BYTES, "undo capture row exceeds bounds");
     let next_rows = rows.checked_add(1).context("undo capture row overflow")?;
@@ -136,6 +157,7 @@ fn validate_row_size(bytes: usize, data_size: u64) -> Result<()> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CapturedImage {
     identity: DatabaseIdentity,
+    engine: &'static str,
     schema: String,
     ib_version: i32,
     platform_version_req: i32,
@@ -156,7 +178,7 @@ impl CapturedImage {
         sql: &SqlExec,
         identity: &DatabaseIdentity,
         profile: MssqlNativePlatformProfile,
-        version: &str,
+        version: &'static str,
     ) -> Result<Self> {
         let client = sql
             .client()
@@ -166,13 +188,14 @@ impl CapturedImage {
         // publication. It shares the layout probe with Config Apply without
         // depending on the Config Apply capability of the platform.
         let verified = match (profile, version) {
-            (MssqlNativePlatformProfile::Platform8_3_27_2342, ONLINE_SQL_VERSION) => {
-                crate::mssql_platform_profile::observe_mssql_storage_profile(
-                    profile,
-                    client,
-                    &identity.database,
-                )?
-            }
+            (
+                MssqlNativePlatformProfile::Platform8_3_27_2342,
+                ONLINE_SQL_VERSION | ONLINE_SQL_CU_VERSION,
+            ) => crate::mssql_platform_profile::observe_mssql_storage_profile(
+                profile,
+                client,
+                &identity.database,
+            )?,
             (MssqlNativePlatformProfile::Platform8_3_27_2214, LIVE_SQL_VERSION) => {
                 crate::mssql_platform_profile::verify_mssql_storage_profile(
                     profile,
@@ -184,6 +207,7 @@ impl CapturedImage {
         };
         let mut result = Self {
             identity: identity.clone(),
+            engine: version,
             schema: verified.storage_schema_sha256,
             ib_version: verified.ib_version,
             platform_version_req: verified.platform_version_req,
@@ -193,7 +217,7 @@ impl CapturedImage {
         sql.push_str(
             "BEGIN TRY\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN TRANSACTION;\n",
         );
-        sql.push_str(&result.identity_guard(version)?);
+        sql.push_str(&result.identity_guard()?);
         sql.push_str(
             "DECLARE @UndoCaptureRows decimal(38,0)=0,@UndoCaptureBytes decimal(38,0)=0;\n",
         );
@@ -231,12 +255,12 @@ impl CapturedImage {
         Ok(result)
     }
 
-    fn identity_guard(&self, version: &str) -> Result<String> {
+    fn identity_guard(&self) -> Result<String> {
         validate_identity(&self.identity)?;
         Ok(format!(
             "IF NOT EXISTS (SELECT 1 FROM master.sys.databases d JOIN master.sys.database_recovery_status r ON r.database_id=d.database_id WHERE d.name=N'{}' AND d.state_desc=N'ONLINE' AND d.user_access_desc=N'MULTI_USER' AND CONVERT(nvarchar(128),SERVERPROPERTY('ProductVersion'))=N'{}' AND CONVERT(nvarchar(128),SERVERPROPERTY('ServerName'))=N'{}' AND r.database_guid='{}' AND r.family_guid='{}' AND r.recovery_fork_guid='{}') THROW 57561,'undo database identity/state changed',1;\nUSE {};\n",
             quote_string(&self.identity.database),
-            quote_string(version),
+            quote_string(self.engine),
             quote_string(&self.identity.server),
             self.identity.database_guid,
             self.identity.family_guid,
@@ -338,13 +362,6 @@ impl UndoAuthority {
             Self::Online { token, .. } => token,
         }
     }
-
-    fn engine(&self) -> &'static str {
-        match self {
-            Self::Live(_) => LIVE_SQL_VERSION,
-            Self::Online { .. } => ONLINE_SQL_VERSION,
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -437,7 +454,7 @@ impl GuardedUndoPlan {
 
     fn publication_guard(&self) -> Result<String> {
         let render = |sql: &mut dyn SqlOutput| -> Result<()> {
-            let expected = self.before.identity_guard(self.authority.engine())?;
+            let expected = self.before.identity_guard()?;
             sql.push_str(&expected)?;
             sql.push_str(session_visibility_guard())?;
             for (index, table) in TABLES.iter().enumerate() {
@@ -663,7 +680,7 @@ impl GuardedUndoPlan {
         sql.push_str(
             "BEGIN TRY\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN TRANSACTION;\n",
         )?;
-        sql.push_str(&self.after.identity_guard(self.authority.engine())?)?;
+        sql.push_str(&self.after.identity_guard()?)?;
         sql.push_str("DECLARE @ActivationLock int; EXEC @ActivationLock=sys.sp_getapplock @Resource=N'ibcmd-rs:main-activation',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=0; IF @ActivationLock<0 THROW 57563,'undo activation lock busy',1;\n")?;
         for (i, table) in TABLES.iter().enumerate() {
             // Lock the actual schema/tables before probing trigger/column metadata.
@@ -771,16 +788,16 @@ impl NativeManagedWorker {
     ) -> Result<(MainActivationPlan, OnlineUndo)> {
         self.prepare()?;
         self.runtime.require_cold_sql_target(sql)?;
+        let version = preflight_online_undo(sql)?;
         let client = sql
             .client()
             .context("built-in ONLINE undo SQL client required")?;
-        client.execute(session_visibility_guard(), &[])?;
         let identity = identity(client, &self.binding.database)?;
         let before = CapturedImage::capture_for(
             sql,
             &identity,
             MssqlNativePlatformProfile::Platform8_3_27_2342,
-            ONLINE_SQL_VERSION,
+            version,
         )?;
         let stamp = client.query_scalar(
             "SELECT CONVERT(varchar(27),CONVERT(datetime2(0),DATEADD(year,2000,SYSDATETIME())),121);", &[]
@@ -832,7 +849,7 @@ impl NativeManagedWorker {
             sql,
             &plan.after.identity,
             MssqlNativePlatformProfile::Platform8_3_27_2342,
-            ONLINE_SQL_VERSION,
+            plan.after.engine,
         )?;
         ensure!(
             observed == plan.after,

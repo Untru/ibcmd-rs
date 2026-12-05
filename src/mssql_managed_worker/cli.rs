@@ -637,6 +637,18 @@ pub(crate) fn activate(
         args.sql_pwd.as_deref(),
         &args.sql_pwd_env,
     )?;
+    if args.retain_for_undo {
+        let sql = crate::sql::SqlExec::from_options(crate::sql::SqlOptions {
+            sqlcmd: None,
+            bcp: None,
+            server: &args.server,
+            user: Some(&resolved.sql_user),
+            password: Some(&resolved.sql_password),
+            password_env: &args.sql_pwd_env,
+            trust_server_certificate: args.sqlcmd_trust_cert,
+        })?;
+        super::preflight_online_undo(&sql)?;
+    }
     let created = fresh(
         args.platform_profile,
         resolved.creator.clone(),
