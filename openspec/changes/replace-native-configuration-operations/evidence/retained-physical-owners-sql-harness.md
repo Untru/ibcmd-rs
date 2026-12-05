@@ -81,5 +81,48 @@ including negative mutations of XDTO, registry, ConfigDumpInfo, unrelated
 service payloads, field mapping, PostgreSQL column definition and
 permission-error absence, serialized schema/idle state, SQL database identity
 and lab path custody).
-No live SQL execution is asserted by this document. Live PASS requires
-the sealed run's actual per-backend/profile receipts and cleanup verification.
+Live PASS requires the sealed run's actual per-backend/profile receipts
+and cleanup verification, recorded separately below.
+
+## First full populated SQL structural cycle (2026-12-05)
+
+The clean sealed `b958f5af57670f8aa6c01e89a2a8640b858504c5`, executable
+SHA-256 `f954758062e016bdab7eaca3d09ec60f0450a5b68a42f0761041d1b3b9196943`,
+completed **12/12** independent transitions on SQL Server 8.3.27.2214 with
+`--same-owner --recovery-scope all`. The 6 additions and 6 populated
+retirements cover ChartOfCharacteristicTypes, ChartOfAccounts,
+ChartOfCalculationTypes, BusinessProcess and Task (two Task fields).
+Every transition verified exact active/staged/service/catalog/app data,
+XML/ConfigDumpInfo, repeat, backup/restore of the staged state and replay.
+The companion-table extraneous-index control refused unchanged; restoring
+that exact catalog allowed subsequent execution. Fixture XDTO UUID/cache
+order and characteristic-attribute XML order were independently corrected
+against the typed model before this run; no product rule changed.
+
+Immutable completed result (success=true, native invocations zero):
+`own-retained-physical-sql-5c4387b3ef2f4379bfa7cbd40fb3904c/manifest.json`,
+SHA-256 `6218f238e53c8a96b553766c2a7ccce12745fcb68f964d4a0b8a03ef9bfd60d8`;
+case receipt SHA-256
+`f63dec2c0b551e94ccad9f7bf11b1046b481a903ae125694b6094758938d7c06`.
+The measured run took 564.9 seconds, including 923 subprocess steps. The
+64 MiB disposable database was dropped and exact absence verified. Its
+235 intermediate cleanup actions removed 76,515,344 bytes plus
+21,679,264 bytes of discarded snapshots and 11,398 bytes of final scratch;
+largest recovery artifact 259,648 bytes and backup 1,679,360 bytes. Only
+compact checked evidence remains.
+
+On PostgreSQL 8.3.27.2214, the first CCT addition including recovery and
+replay also passed. The second publication was refused, with the entire
+staged preimage unchanged, because the prior replay recovery generation
+still binds the public identities. That is an expected safety guard:
+the retained generation must be recovered or finalized explicitly before
+the next structural publication. The initial runner discarded its local
+artifact too early without finalizing that generation. This result does
+not claim PostgreSQL matrix completion or automatic successor chains.
+Failure receipt `own-retained-physical-sql-d583301c88044bd9b5dd07d0252b6e71/manifest.json`,
+SHA-256 `3d79b058eccd478d77fadbb400e347c2ba2e61834e9c21081a5a97f5f25b1f93`,
+case receipt `10c31374f15bdb6a5970cd2d3161ec4a50f035528befe8b41c8c7698490aeea0`.
+The 12,228,287-byte owned PostgreSQL base was dropped, absence checked,
+and all scratch removed. The next runner revision must retain the current
+replay artifact until the own `postgres-config-finalize` operation and
+exact public readback prove the bound recovery namespace is absent.
