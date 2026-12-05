@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cas;
+pub mod extension_bundle_stage;
 pub mod mssql_extension_stage;
 pub mod registry;
 mod resources;

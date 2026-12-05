@@ -33,40 +33,8 @@ pub(crate) struct ExtensionBundleEntry {
 /// A portable directory name is safe on both Windows and Unix (including
 /// Win32 device aliases). Do not rename registered extensions to make them fit.
 fn validate_name(name: &str) -> Result<()> {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ')
-        .to_ascii_uppercase();
-    let device = matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        stem.strip_prefix(*prefix).is_some_and(|suffix| {
-            matches!(
-                suffix,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    });
-    ensure!(
-        !name.is_empty()
-            && name != "."
-            && name != ".."
-            && name.trim_end_matches([' ', '.']) == name
-            && !name
-                .chars()
-                .any(|ch| ch.is_control() || "<>:\"/\\|?*".contains(ch))
-            && !device
-            && matches!(
-                Path::new(name).components().next(),
-                Some(std::path::Component::Normal(_))
-            )
-            && Path::new(name).components().count() == 1,
-        "extension name {name:?} is not a portable directory name"
-    );
-    Ok(())
+    ibcmd_mssql_extensions::extension_bundle_stage::validate_bundle_name(name)
+        .map_err(|_| anyhow::anyhow!("extension name {name:?} is not a portable directory name"))
 }
 
 pub(crate) fn render_image(
