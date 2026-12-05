@@ -2787,6 +2787,21 @@ mod tests {
     }
 
     #[test]
+    fn all_extension_export_accepts_a_local_directory_bundle_on_each_backend() {
+        for target in [
+            vec!["--db-path=local"],
+            vec!["--dbms=PostgreSQL", "--db-server=localhost", "--db-name=local"],
+            vec!["--dbms=MSSQLServer", "--db-server=localhost", "--db-name=local"],
+        ] {
+            let mut args = vec!["config", "export", "all-extensions"];
+            args.extend(target);
+            args.push("bundle");
+            let result = parse(&args);
+            assert!(result.is_ok(), "local batch route not admitted: {result:?}");
+        }
+    }
+
+    #[test]
     fn generation_id_never_ignores_a_remote_target_selector() {
         for option in [
             "--pid=123",
