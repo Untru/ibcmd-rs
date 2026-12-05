@@ -237,11 +237,19 @@ fn rows_with_owner_attributes_and_action_period(
             );
         }
         if let Some((_, attributes)) = owner_attributes.iter().find(|(owner, _)| owner == kind) {
-            assert_eq!(descriptor.matches("<ChildObjects/>").count(), 1);
-            descriptor = descriptor.replace(
-                "<ChildObjects/>",
-                &format!("<ChildObjects>{attributes}</ChildObjects>"),
-            );
+            if descriptor.contains("<ChildObjects/>") {
+                assert_eq!(descriptor.matches("<ChildObjects/>").count(), 1);
+                descriptor = descriptor.replace(
+                    "<ChildObjects/>",
+                    &format!("<ChildObjects>{attributes}</ChildObjects>"),
+                );
+            } else {
+                assert_eq!(descriptor.matches("</ChildObjects>").count(), 1);
+                descriptor = descriptor.replace(
+                    "</ChildObjects>",
+                    &format!("{attributes}</ChildObjects>"),
+                );
+            }
         }
         files.push((source.join(&path), Arc::new(descriptor.into_bytes())));
     }
@@ -1106,6 +1114,135 @@ fn retained_document_retirement_requires_exact_deleted_census_on_both_profiles()
         let result = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
             .unwrap_or_else(|error| panic!("{profile:?} complete Document retirement: {error:#}"));
         assert_eq!(result.restructured_tables, 1);
+    }
+}
+
+#[test]
+fn retained_information_register_own_attributes_preserve_keys_and_values() {
+    use crate::restructure::plan::NameAllocation;
+    use ibcmd_restructure::schema::information_register_layout as layout;
+    const TARGETS: &[ReferenceTarget] = &[("InformationRegister", "InformationRegisters", "CovTemplate")];
+    let resource_id = uuid::Uuid::from_u128(0x8170_4001).to_string();
+    let stable_id = uuid::Uuid::from_u128(0x8170_4002).to_string();
+    let extra_id = uuid::Uuid::from_u128(0x8170_4003).to_string();
+    let member = |id: &str, name: &str| {
+        ATTRIBUTE
+            .replace("9ce70b7a-323a-4aee-b905-14c77f7acba5", id)
+            .replace("StableText", name)
+            .replace("<Use>ForItem</Use>", "")
+            .replace("</Properties>", "<BinaryDataStorageLocationUse>DontUse</BinaryDataStorageLocationUse></Properties>")
+    };
+    let resource = member(&resource_id, "StoredResource")
+        .replace("<Attribute ", "<Resource ")
+        .replace("</Attribute>", "</Resource>");
+    let stable = member(&stable_id, "StableRegisterText");
+    let extra = member(&extra_id, "NewRegisterText");
+    for (profile, policy) in [
+        (BootstrapProfile::Platform83, NameAllocation::AppendOnly),
+        (BootstrapProfile::Platform85, NameAllocation::Platform85_1529),
+    ] {
+        let scratch = fixture();
+        let source = |attributes: &str| {
+            let members = format!("{resource}{attributes}");
+            rows_with_owner_attributes(&scratch, profile, 12, "", false, TARGETS, &[(layout::KIND, &members)])
+        };
+        stage(&scratch, source(""));
+        file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        let image = scratch.0.join("1Cv8.1CD");
+        let backup = ibcmd_filedb::backup_file(&scratch.0);
+        let inspect = || {
+            let mut db = FileDb::open(&scratch.0).unwrap();
+            let params = db.config_rows("PARAMS").unwrap();
+            let row = |name| &params.iter().find(|r| r.file_name == name).unwrap().binary;
+            let names = DbNames::parse_row(row("DBNames")).unwrap();
+            let register = names.entries.iter().find(|entry| entry.kind == layout::TABLE_KIND).unwrap();
+            let table = format!("_{}{number}", layout::TABLE_KIND, number = register.number);
+            let def = db.table(&table).unwrap().clone();
+            let rows = db.rows(&table).unwrap();
+            db.verify_table_indexes(&table).unwrap();
+            let registry = crate::mssql_config_apply::si::parse(&crate::restructure::names::inflate(row(crate::restructure::registry::REGISTRY_ROW)).unwrap()).unwrap();
+            let model = crate::restructure::xdto::Model::open(&crate::restructure::names::inflate(row(ibcmd_restructure::service_cache::rows::XDTO)).unwrap()).unwrap();
+            (names, table, def, rows, registry, String::from_utf8(model.xml().to_vec()).unwrap())
+        };
+        let (pre_names, table, original, _, _, _) = inspect();
+        assert_eq!(original.fields.len(), 2);
+        let rows = vec![
+            vec![Cell::String("Key1".into()), Cell::String("Resource1".into())],
+            vec![Cell::String("Key2".into()), Cell::String("Resource2".into())],
+        ];
+        open_for_write(&scratch.0).unwrap().mutate(&[Mutation::Rows { table: &table, rows: &rows }]).unwrap();
+        // The first Attribute class does not follow the dimension in the registry,
+        // although its field follows the dimension/resource in DBSchema.
+        stage(&scratch, source(&stable));
+        let before = fs::read(&image).unwrap();
+        let report = file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy)
+            .unwrap_or_else(|error| panic!("{profile:?}: first register attribute: {error:#}"));
+        assert_eq!(report.restructured_tables, 1);
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        let (names, _, def, mut stored, registry, xml) = inspect();
+        assert_eq!(def.indexes, original.indexes);
+        assert_eq!(&def.fields[..2], &original.fields);
+        assert!(pre_names.entries.iter().all(|entry| names.entries.contains(entry)));
+        assert_eq!(def.fields.len(), 3);
+        let stable_number = names.number_of(&stable_id, "Fld").unwrap();
+        assert_eq!(def.fields[2].name, format!("_FLD{stable_number}"));
+        for (before, row) in rows.iter().zip(&mut stored) {
+            assert_eq!(&row[..2], before);
+            assert_eq!(row[2], Cell::String(String::new()));
+            row[2] = Cell::String("Retained".into());
+        }
+        let owner = names.entries.iter().find(|entry| entry.kind == layout::TABLE_KIND).unwrap();
+        let owner_index = registry.index_of(&owner.uuid).unwrap();
+        assert_eq!(registry.children(owner_index).iter().map(|i| registry.records[*i].name.as_str()).collect::<Vec<_>>(), ["StoredResource", "StableRegisterText", "CovDimension"]);
+        assert_eq!(xml.matches("name=\"StableRegisterText\"").count(), 1);
+        open_for_write(&scratch.0).unwrap().mutate(&[Mutation::Rows { table: &table, rows: &stored }]).unwrap();
+        let combined = format!("{stable}{extra}");
+        let invalid = combined.replace("<Name>StableRegisterText</Name>", "<Name>ChangedText</Name>");
+        stage(&scratch, source(&invalid));
+        let before = fs::read(&image).unwrap();
+        let backup_before = fs::read(&backup).unwrap();
+        assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
+        assert_eq!(fs::read(&image).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), backup_before);
+        stage(&scratch, source(&combined));
+        let mut drifted = ibcmd_filedb::TableDefinition { name: table.clone(), fields: def.fields.clone(), indexes: def.indexes.clone() };
+        let original_def = drifted.clone();
+        assert!(drifted.indexes.pop().is_some());
+        open_for_write(&scratch.0).unwrap().mutate(&[Mutation::Define { definition: &drifted, rows: &stored }]).unwrap();
+        let before = fs::read(&image).unwrap();
+        assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
+        assert_eq!(fs::read(&image).unwrap(), before);
+        assert_eq!(fs::read(&backup).unwrap(), backup_before);
+        open_for_write(&scratch.0).unwrap().mutate(&[Mutation::Define { definition: &original_def, rows: &stored }]).unwrap();
+        file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        let (names, _, def, mut after, _, _) = inspect();
+        let extra_number = names.number_of(&extra_id, "Fld").unwrap();
+        assert_eq!(names.number_of(&stable_id, "Fld"), Some(stable_number));
+        assert_eq!(def.fields[3].name, format!("_FLD{extra_number}"));
+        for (row, prior) in after.iter_mut().zip(&stored) {
+            assert_eq!(&row[..3], prior);
+            assert_eq!(row[3], Cell::String(String::new()));
+            row[3] = Cell::String("Discarded".into());
+        }
+        open_for_write(&scratch.0).unwrap().mutate(&[Mutation::Rows { table: &table, rows: &after }]).unwrap();
+        stage(&scratch, source(&stable));
+        let before = fs::read(&image).unwrap();
+        assert!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).is_err());
+        assert_eq!(fs::read(&image).unwrap(), before);
+        stage_with_deleted(&scratch, source(&stable), &[&extra_id]);
+        let before = fs::read(&image).unwrap();
+        file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), before);
+        let (names, _, def, final_rows, registry, xml) = inspect();
+        assert_eq!(final_rows, stored);
+        assert_eq!(def.fields, original_def.fields);
+        assert_eq!(def.indexes, original_def.indexes);
+        assert_eq!(names.number_of(&extra_id, "Fld"), Some(extra_number));
+        assert!(registry.index_of(&extra_id).is_none());
+        assert!(!xml.contains("name=\"NewRegisterText\""));
+        stage(&scratch, source(&stable));
+        assert_eq!(file_apply::apply_with_name_allocation(&scratch.0, Some(profile), policy).unwrap().restructured_tables, 0);
+        assert_eq!(inspect().3, final_rows);
     }
 }
 
