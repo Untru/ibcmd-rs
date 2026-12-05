@@ -212,6 +212,89 @@ class RegisterControls(unittest.TestCase):
 
 
 class Controls(unittest.TestCase):
+    def test_postgres_artifact_binds_current_database_and_namespace(self):
+        identity=uuid.UUID('df555adb-c1ea-4535-8b40-c969496ff061')
+        name='ibcmd_recovery_'+identity.hex
+        db='ibcmd817_registry_12d7f401'
+        lease={'generation':list(identity.bytes),'database':{'name':db,'oid':907765,
+                  'address':'127.0.0.1/32','port':int(RUNNER.SQL.PG_PORT)},'owner':11,
+               'source':[1]*32,'context':'measured'}
+        manifest={'format':'ibcmd-postgres-retained-recovery-v3','populated':{'lease':lease}}
+        post={'namespace':{'lease':deepcopy(lease),'metadata':{'name':name,'oid':907800,'owner':11,'closed':True},
+                           'seal':{'postimage':[2]*32,'public_generation':[3]*32}}}
+        facts=RUNNER.pg_artifact_binding(manifest,post,db,'907765')
+        self.assertEqual(facts,{'name':name,'oid':907800,'owner':11})
+        for changed in (('metadata','name','ibcmd_recovery_'+'0'*32),('metadata','oid',0),
+                        ('metadata','owner',12),('metadata','closed',False),('lease','generation',[9]*16)):
+            mutated=deepcopy(post)
+            mutated['namespace'][changed[0]][changed[1]]=changed[2]
+            with self.assertRaises(RuntimeError):
+                RUNNER.pg_artifact_binding(manifest,mutated,db,'907765')
+        with self.assertRaises(RuntimeError):
+            RUNNER.pg_artifact_binding(manifest,post,db,'907766')
+        with self.assertRaises(RuntimeError):
+            RUNNER.pg_artifact_binding(manifest,{**post,'namespace':{**post['namespace'],'seal':None}},db,'907765')
+
+    def test_postgres_namespace_and_artifact_change_refuse_cleanup(self):
+        case=object.__new__(RUNNER.Case)
+        case.backend='postgres'
+        case.own_db=Mock()
+        case.own_db.name='owned'
+        case.custody=Mock()
+        case.record=Mock()
+        case.receipt={}
+        facts={'name':'ibcmd_recovery_'+'1'*32,'oid':123,'owner':11}
+        bound={'artifact':Path('only-current'), 'namespace':facts}
+        case.pg=Mock(return_value=RUNNER.json.dumps([facts]))
+        case.require_pg_namespace('present',bound,True)
+        case.pg.return_value=RUNNER.json.dumps([{**facts,'oid':124}])
+        with self.assertRaises(RuntimeError):
+            case.require_pg_namespace('changed',bound,True)
+        case.pg.return_value=RUNNER.json.dumps([facts])
+        with self.assertRaises(RuntimeError):
+            case.require_pg_namespace('still-present',bound,False)
+        case.pg.return_value='[]'
+        case.require_pg_namespace('absent',bound,False)
+        case.inspect_pg_artifact=Mock(return_value={**bound,'content':'replaced'})
+        case.clean_owned=Mock()
+        with self.assertRaisesRegex(RuntimeError,'artifact changed'):
+            case.clean_pg_artifact('cleanup',bound)
+        case.clean_owned.assert_not_called()
+        self.assertEqual(case.receipt['cycle_cleanup']['pg-artifact-custody-only-current']['status'],'blocked')
+
+    def test_finalize_proves_current_public_snapshot_and_namespace_before_cleanup(self):
+        case=object.__new__(RUNNER.Case)
+        case.backend='postgres'
+        case.args=Mock(binary=Path('ibcmd-rs.exe'))
+        case.own_db=Mock()
+        case.own_db.name='ibcmd817_registry_12d7f401'
+        binding={'artifact':Path('current-replay'),'namespace':{'name':'ibcmd_recovery_'+'1'*32,'oid':123,'owner':11}}
+        events=[]
+        case.verify_pg_artifact=Mock(side_effect=lambda bound:events.append(('artifact',bound)))
+        case.require_pg_namespace=Mock(side_effect=lambda label,bound,exists:events.append(('namespace',exists,bound)))
+        case.custody=Mock(side_effect=lambda *args:events.append(('custody',args)))
+        case.call=Mock(side_effect=lambda label,argv,**kwargs:events.append(('cli',argv,kwargs)))
+        case.capture=Mock(side_effect=lambda label:events.append(('capture',label)) or 'after')
+        case.exact=Mock(side_effect=lambda label,before,after:events.append(('exact',before,after)))
+        case.clean_pg_artifact=Mock(side_effect=lambda label,bound:events.append(('cleanup',bound)))
+        case.finalize_pg_generation('test',binding,'before')
+        self.assertEqual([e[0] for e in events],['artifact','namespace','custody','cli','capture','exact','namespace','cleanup'])
+        self.assertEqual(events[1][1],True)
+        self.assertEqual(events[-2][1],False)
+        self.assertEqual(events[3][1][1:3],['postgres-config-finalize',binding['artifact']])
+        self.assertTrue(events[3][2]['own'])
+        self.assertEqual(events[5][1:],('before','after'))
+        case.call.side_effect=RuntimeError('finalize refused')
+        case.clean_pg_artifact.reset_mock()
+        with self.assertRaisesRegex(RuntimeError,'finalize refused'):
+            case.finalize_pg_generation('refused',binding,'before')
+        case.clean_pg_artifact.assert_not_called()
+        case.call.side_effect=None
+        case.exact.side_effect=RuntimeError('public snapshot changed')
+        with self.assertRaisesRegex(RuntimeError,'public snapshot changed'):
+            case.finalize_pg_generation('changed',binding,'before')
+        case.clean_pg_artifact.assert_not_called()
+
     def test_postgres_custody_binds_identity_and_default_occupancy(self):
         row={'oid':'15289','tablespace':'1663','occupied':['1663']}
         bound=RUNNER.pg_db_identity([row], '1663')

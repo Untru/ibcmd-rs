@@ -47,6 +47,32 @@ instead checks calculation-chart addition and Task retirement recovery
 while still performing every independent structural transition and repeat.
 The receipt records which recovery operations actually ran.
 
+For a populated PostgreSQL restructure the recovery artifact also identifies
+a closed database-resident original generation. A subsequent physical apply
+is intentionally refused while that generation remains resident. After each
+checked recovery, the harness proves that the old bound namespace is absent
+and deletes its verified immutable local artifact. After replay (or the
+initial application when recovery was not selected), it binds the actual
+current artifact and its sealed namespace to the owned database name/OID,
+invokes the own `postgres-config-finalize` command, verifies the complete
+observed public snapshot is exactly unchanged and the unique retained
+namespace is absent, then deletes the unchanged local artifact. This is an
+explicit required lifecycle, not an assertion that unchecked successor chains
+are supported. MSSQL retains its separate verified backup/restore lifecycle.
+
+On the sealed build `b958f5af57670f8aa6c01e89a2a8640b858504c5`, the first
+PostgreSQL 8.3.27.2214 ChartOfCharacteristicTypes full add/recover/replay
+succeeded; the next add of a ChartOfAccounts field was refused by the
+resident-generation guard. The staged preimage was exact after refusal
+(all table/service deltas empty; physical catalog equal). The old harness
+had deleted the replay artifact before explicitly finalizing its resident
+generation. Failure receipt `own-retained-physical-sql-d583301c88044bd9b5dd07d0252b6e71/manifest.json`
+SHA-256 `3d79b058eccd478d77fadbb400e347c2ba2e61834e9c21081a5a97f5f25b1f93`,
+case SHA-256 `10c31374f15bdb6a5970cd2d3161ec4a50f035528befe8b41c8c7698490aeea0`.
+The owned 12,228,287-byte database and all temporary artifacts were removed
+and independently verified absent. This explains the required finalization
+step; no post-fix live PASS is asserted until the owned matrix is measured.
+
 Example (supply the actual clean sealed binary's full Git commit and SHA256):
 
 ```text
@@ -76,11 +102,12 @@ blocks mutation or deletion, rather than trusting the reusable name alone.
 
 Static checks (2026-12-05): Python AST parse, exact pinned source
 generation and reversible independent edits on 8.3.27.2214 and 8.5.1.1529,
-`python -B tools/test-own-retained-physical-owners-sql.py` (16 passed,
+`python -B tools/test-own-retained-physical-owners-sql.py` (31 passed,
 including negative mutations of XDTO, registry, ConfigDumpInfo, unrelated
 service payloads, field mapping, PostgreSQL column definition and
 permission-error absence, serialized schema/idle state, SQL database identity
-and lab path custody).
+and lab path custody, bound PostgreSQL artifact/name/OID/namespace differences,
+and refusal paths that cannot reach artifact cleanup).
 Live PASS requires the sealed run's actual per-backend/profile receipts
 and cleanup verification, recorded separately below.
 

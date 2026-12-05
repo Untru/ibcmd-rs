@@ -1005,6 +1005,45 @@ def valid_oid(value):
     return isinstance(value,str) and re.fullmatch(r'[1-9][0-9]*',value) and int(value)<=0xffffffff
 
 
+def pg_artifact_binding(manifest,postimage,db,db_oid):
+    # The sealed resident recovery format binds the database name/OID and the
+    # actual closed namespace name/OID to one publication. Never infer the
+    # finalization target from a directory or from a generic schema prefix.
+    require(isinstance(manifest,dict) and isinstance(postimage,dict)
+            and manifest.get('format')=='ibcmd-postgres-retained-recovery-v3',
+            'not a retained PostgreSQL structural recovery artifact')
+    populated=manifest.get('populated')
+    require(isinstance(populated,dict) and isinstance(populated.get('lease'),dict),
+            'retained PostgreSQL artifact has no lease')
+    lease=populated['lease']
+    database=lease.get('database')
+    require(isinstance(database,dict) and database.get('name')==db and type(database.get('oid')) is int
+            and str(database['oid'])==db_oid and valid_oid(db_oid)
+            and database.get('address') in ('127.0.0.1','127.0.0.1/32')
+            and database.get('port')==int(SQL.PG_PORT),'retained PostgreSQL artifact database identity differs')
+    generation=lease.get('generation')
+    require(isinstance(generation,list) and len(generation)==16
+            and all(type(v) is int and 0<=v<=255 for v in generation),
+            'invalid retained PostgreSQL generation identity')
+    identity=uuid.UUID(bytes=bytes(generation))
+    require(identity.int,'nil retained PostgreSQL generation identity')
+    namespace=postimage.get('namespace')
+    require(isinstance(namespace,dict) and namespace.get('lease')==lease and isinstance(namespace.get('seal'),dict),
+            'retained PostgreSQL namespace is not bound to its sealed lease')
+    seal=namespace['seal']
+    require(set(seal)=={'postimage','public_generation'} and all(isinstance(value,list) and len(value)==32
+            and all(type(v) is int and 0<=v<=255 for v in value) for value in seal.values()),
+            'invalid retained PostgreSQL namespace seal')
+    metadata=namespace.get('metadata')
+    name='ibcmd_recovery_'+identity.hex
+    require(isinstance(metadata,dict) and metadata.get('name')==name
+            and type(metadata.get('oid')) is int and valid_oid(str(metadata['oid']))
+            and type(lease.get('owner')) is int and valid_oid(str(lease['owner']))
+            and metadata.get('owner')==lease['owner'] and metadata.get('closed') is True,
+            'retained PostgreSQL namespace identity differs')
+    return {'name':name,'oid':metadata['oid'],'owner':lease['owner']}
+
+
 def pg_db_identity(rows,default):
     require(isinstance(rows,list) and len(rows)==1,'owned PostgreSQL database missing or ambiguous')
     row=rows[0]
@@ -1555,6 +1594,85 @@ class Case(OWNER.Case):
               else self.run/'tmp/ibcmd-rs/config-apply-recovery')
         return root,set(root.iterdir()) if root.is_dir() else set()
 
+    def inspect_pg_artifact(self,artifact):
+        require(self.backend=='postgres' and self.own_db.created,'unowned PostgreSQL recovery target')
+        root=self.run/'candidate-data/config-apply-recovery'
+        require(artifact.parent==root and re.fullmatch(r'postgres-publication-[0-9a-f]{32}',artifact.name),
+                'unowned PostgreSQL recovery artifact path')
+        self.cleanup_root(artifact)
+        parent=OWN.path_identity(root)
+        identity,details=OWN.scratch_inventory(artifact,parent,source=True)
+        hashes=details['evidence_hashes']
+        require({'manifest.json','populated-postimage.json','rows.pack','postimage.json'}<=set(hashes),
+                'retained PostgreSQL recovery artifact is incomplete')
+        manifest=json.loads((artifact/'manifest.json').read_text(encoding='utf8'))
+        postimage=json.loads((artifact/'populated-postimage.json').read_text(encoding='utf8'))
+        namespace=pg_artifact_binding(manifest,postimage,self.own_db.name,self.db_catalog_identity)
+        return {'artifact':artifact,'parent_identity':parent,'identity':identity,'details':details,'namespace':namespace}
+
+    def bind_pg_artifact(self,label,artifacts):
+        require(len(artifacts)==1,'missing sole retained generation recovery artifact')
+        artifact=next(iter(artifacts))
+        try:
+            bound=self.inspect_pg_artifact(artifact)
+        except Exception as error:
+            self.block_pg_artifact(artifact,error)
+            raise
+        self.receipt[label]={'path':str(bound['artifact']),'identity':list(map(str,bound['identity'])),
+                             'namespace':bound['namespace'],'files':bound['details']['evidence_hashes'],
+                             'bytes':bound['details']['bytes']}
+        self.record()
+        self.require_pg_namespace(label+'-present',bound,True)
+        return bound
+
+    def verify_pg_artifact(self,bound):
+        try:
+            require(self.inspect_pg_artifact(bound['artifact'])==bound,'bound PostgreSQL recovery artifact changed')
+        except Exception as error:
+            self.block_pg_artifact(bound['artifact'],error,bound.get('details',{}).get('bytes'))
+            raise
+
+    def block_pg_artifact(self,artifact,error,bound_size=None):
+        # The final containing-directory cleanup must not bypass a rejected
+        # exact artifact identity, even if the owned database is later dropped.
+        self.receipt.setdefault('cycle_cleanup',{})['pg-artifact-custody-'+artifact.name]={
+            'path':str(artifact),'bytes':None,'previously_bound_bytes':bound_size,
+            'status':'blocked','error':str(error),'size_unverified':'artifact custody changed or unavailable'}
+        self.record()
+
+    def require_pg_namespace(self,label,bound,exists):
+        facts=bound['namespace']
+        require(re.fullmatch(r'ibcmd_recovery_[0-9a-f]{32}',facts['name'])
+                and type(facts['oid']) is int and valid_oid(str(facts['oid'])),
+                'invalid bound PostgreSQL recovery namespace')
+        self.custody(label+'-custody',self.own_db)
+        actual=json.loads(self.pg(label,self.own_db.name,
+            "SELECT coalesce(json_agg(json_build_object('name',nspname::text,'oid',oid::bigint,'owner',nspowner::bigint) "
+            "ORDER BY oid),'[]'::json) FROM pg_namespace WHERE starts_with(nspname::text,'ibcmd_recovery_') "
+            f"OR oid={facts['oid']};"))
+        self.receipt[label+'-namespace']={'expected':[facts] if exists else [],'actual':actual}
+        self.record()
+        require(actual==([facts] if exists else []),'retained PostgreSQL namespace census differs')
+
+    def clean_pg_artifact(self,label,bound):
+        self.verify_pg_artifact(bound)
+        self.clean_owned(label,bound['artifact'],source=True)
+
+    def finalize_pg_generation(self,label,bound,after):
+        require(self.backend=='postgres','PostgreSQL finalization on a different backend')
+        self.verify_pg_artifact(bound)
+        self.require_pg_namespace(label+'-before',bound,True)
+        self.custody(label+'-custody',self.own_db)
+        self.call(label,[self.args.binary,'postgres-config-finalize',bound['artifact'],
+                         '--db-server=127.0.0.1:'+SQL.PG_PORT,'--db-name='+self.own_db.name,
+                         '--db-user=postgres'],own=True)
+        self.exact(label+'-public-unchanged',after,self.capture(label+'-after'))
+        self.require_pg_namespace(label+'-absent',bound,False)
+        # The command deliberately removes the database-resident generation
+        # but keeps the artifact as an audit record. Only now may we remove
+        # the identified, no-longer-recoverable local artifact.
+        self.clean_pg_artifact(label+'-artifact-cleanup',bound)
+
     def transition(self,label,source,target,ids,owner,attr,tables,before,adding):
         authored=self.run/(label+'-source')
         REF.write_tree(authored,target)
@@ -1573,7 +1691,7 @@ class Case(OWNER.Case):
         self.structural_apply(label+'-apply',staged,backup)
         artifacts=set(root.iterdir())-prior if root.is_dir() else set()
         if self.backend=='postgres':
-            require(len(artifacts)==1,'missing sole retained generation recovery artifact')
+            current_pg=self.bind_pg_artifact(label+'-initial-artifact',artifacts)
         after=self.capture(label+'-applied')
         number=self.verify_transition(label+'-verified',before,staged,after,owner,attr,source,target,tables,pk_before,adding)
         ids_after=self.verify_export(label,target,ids,owner,attr,adding,after)
@@ -1586,8 +1704,14 @@ class Case(OWNER.Case):
             if backup:
                 self.restore_backup(backup,prefix=label+'-restore')
             else:
-                self.recover(label+'-restore',next(iter(artifacts)))
+                self.verify_pg_artifact(current_pg)
+                self.require_pg_namespace(label+'-restore-present',current_pg,True)
+                self.recover(label+'-restore',current_pg['artifact'])
             self.exact(label+'-recovered-stage',staged,self.capture(label+'-recovered'))
+            if self.backend=='postgres':
+                self.require_pg_namespace(label+'-recovered-namespace',current_pg,False)
+                self.clean_pg_artifact(label+'-recovered-artifact-cleanup',current_pg)
+                artifacts.remove(current_pg['artifact'])
             # A resumed stage must itself publish correct data and schema.
             replay_backup=self.own_db.directory/(label+'-replay.bak') if backup else None
             root,existing=self.artifact_paths()
@@ -1598,13 +1722,20 @@ class Case(OWNER.Case):
             require(self.verify_export(label+'-replay',target,ids,owner,attr,adding,replay)==ids_after,
                     'replay changed configuration identities')
             after=replay
-            artifacts |= set(root.iterdir())-existing if root.is_dir() else set()
+            replay_artifacts=set(root.iterdir())-existing if root.is_dir() else set()
+            if self.backend=='postgres':
+                current_pg=self.bind_pg_artifact(label+'-replay-artifact',replay_artifacts)
+            artifacts |= replay_artifacts
             if replay_backup:
                 self.clean_owned(label+'-replay-backup-cleanup',replay_backup)
         if backup:
             self.clean_owned(label+'-backup-cleanup',backup)
-        for index,artifact in enumerate(sorted(artifacts)):
-            self.clean_owned(label+f'-artifact-{index}-cleanup',artifact)
+        if self.backend=='postgres':
+            require(artifacts=={current_pg['artifact']},'unexpected PostgreSQL artifact census before finalization')
+            self.finalize_pg_generation(label+'-finalize',current_pg,after)
+        else:
+            for index,artifact in enumerate(sorted(artifacts)):
+                self.clean_owned(label+f'-artifact-{index}-cleanup',artifact)
         self.receipt[label+'-recovery']={'exact_recovery_and_replay':recover,
                                        'scope':self.args.recovery_scope}
         self.record()
