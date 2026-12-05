@@ -873,10 +873,16 @@ pub fn publish_bootstrap_patch_new_guarded_with_policy(
         }
         Err(error) => return Err(atomic_io("publish temporary output", error)),
     }
-    guard.verify(None).map_err(BootstrapError::Storage)?;
-    fs::remove_file(&temporary_path)
-        .map_err(|error| atomic_io("remove published temporary link", error))?;
     guard.published = true;
+    let cleanup_error = |reason: String| BootstrapError::PublishedCleanup {
+        destination: destination.to_owned(),
+        temporary: temporary_path.clone(),
+        reason,
+    };
+    guard
+        .verify(None)
+        .map_err(|error| cleanup_error(error.to_string()))?;
+    fs::remove_file(&temporary_path).map_err(|error| cleanup_error(error.to_string()))?;
     Ok(AtomicBootstrapReport {
         write,
         validation,
@@ -1001,6 +1007,13 @@ pub enum BootstrapError {
     ExistingDestination,
     InvalidDestination,
     TemporaryNameExhausted,
+    /// The irreversible no-clobber link already succeeded. Do not present
+    /// this as a cancelled publication or delete an unbound temporary path.
+    PublishedCleanup {
+        destination: PathBuf,
+        temporary: PathBuf,
+        reason: String,
+    },
     Io {
         operation: &'static str,
         kind: std::io::ErrorKind,
@@ -1059,6 +1072,16 @@ impl fmt::Display for BootstrapError {
             Self::TemporaryNameExhausted => {
                 formatter.write_str("cannot reserve a temporary bootstrap CF filename")
             }
+            Self::PublishedCleanup {
+                destination,
+                temporary,
+                reason,
+            } => write!(
+                formatter,
+                "CF already published at {}; temporary link {} retained because cleanup could not be confirmed: {reason}",
+                destination.display(),
+                temporary.display()
+            ),
             Self::Io { operation, kind } => {
                 write!(formatter, "atomic bootstrap CF {operation} failed: {kind}")
             }

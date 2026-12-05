@@ -317,6 +317,7 @@ mod tests {
         struct RejectAtCommit {
             inner: SaveCustody,
             checks: Cell<usize>,
+            reject_at: usize,
         }
         impl BootstrapPublicationCustody for RejectAtCommit {
             fn check_parent(&self) -> Result<(), StorageBuildError> {
@@ -338,7 +339,7 @@ mod tests {
                 self.checks.set(count + 1);
                 self.inner.check_temporary(path, opened)?;
                 // Check 0: before reopen, 1: reopened handle, 2: link commit.
-                if count == 2 {
+                if count == self.reject_at {
                     return Err(StorageBuildError::Interrupted(
                         "changed output parent before commit".into(),
                     ));
@@ -346,24 +347,42 @@ mod tests {
                 Ok(())
             }
         }
-        let scratch = crate::test_scratch::TestScratch::new("cfe-save-custody");
-        let destination = scratch.join("out.cfe");
-        let parent = destination.parent().unwrap();
-        let sentinel = scratch.join("unrelated");
-        fs::write(&sentinel, b"keep").unwrap();
-        let (root, rows, _) = graph(80327);
-        let archive = archive_rows(root, rows, None).unwrap();
-        let mut custody = RejectAtCommit {
-            inner: SaveCustody::new(parent).unwrap(),
-            checks: Cell::new(0),
-        };
-        let error =
-            write_rows_cfe_with_policy(archive.rows, &destination, &mut || Ok(()), &mut custody)
-                .unwrap_err();
-        assert!(format!("{error:#}").contains("changed output parent before commit"));
-        assert!(!destination.exists());
-        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
-        assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+        for (reject_at, published) in [(2, false), (3, true)] {
+            let scratch = crate::test_scratch::TestScratch::new("cfe-save-custody");
+            let destination = scratch.join("out.cfe");
+            let parent = destination.parent().unwrap();
+            let sentinel = scratch.join("unrelated");
+            fs::write(&sentinel, b"keep").unwrap();
+            let (root, rows, _) = graph(80327);
+            let archive = archive_rows(root, rows, None).unwrap();
+            let mut custody = RejectAtCommit {
+                inner: SaveCustody::new(parent).unwrap(),
+                checks: Cell::new(0),
+                reject_at,
+            };
+            // Production also passes the canonical parent to the writer.
+            let canonical = custody.inner.canonical_parent.join("out.cfe");
+            let error =
+                write_rows_cfe_with_policy(archive.rows, &canonical, &mut || Ok(()), &mut custody)
+                    .unwrap_err();
+            if published {
+                assert!(matches!(
+                    error.downcast_ref::<ibcmd_cf::bootstrap::BootstrapError>(),
+                    Some(ibcmd_cf::bootstrap::BootstrapError::PublishedCleanup { .. })
+                ));
+                assert!(format!("{error:#}").contains("already published"));
+                assert!(fs::metadata(&destination).unwrap().len() > 0);
+                assert_eq!(fs::read_dir(parent).unwrap().count(), 3);
+            } else {
+                assert!(
+                    format!("{error:#}").contains("changed output parent before commit"),
+                    "{error:#}"
+                );
+                assert!(!destination.exists());
+                assert_eq!(fs::read_dir(parent).unwrap().count(), 1);
+            }
+            assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        }
     }
 
     #[cfg(unix)]
