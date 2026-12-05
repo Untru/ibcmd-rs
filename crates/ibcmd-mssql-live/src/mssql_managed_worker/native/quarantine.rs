@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::{
@@ -588,7 +588,11 @@ impl NetworkGate {
         Ok(())
     }
 
-    pub fn verify_denies_unlisted(&self, ports: impl IntoIterator<Item = u16>) -> Result<()> {
+    pub fn verify_denies_unlisted(
+        &self,
+        ports: impl IntoIterator<Item = u16>,
+        deadline: Instant,
+    ) -> Result<()> {
         // The creator is elevated but deliberately absent from the allowed
         // native image cohort. The caller still owns both reservation sockets.
         for port in ports {
@@ -596,7 +600,11 @@ impl NetworkGate {
                 SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
                 SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
             ] {
-                match TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|time| !time.is_zero())
+                    .context("managed startup deadline exceeded during WFP denial probes")?;
+                match TcpStream::connect_timeout(&address, remaining.min(Duration::from_secs(1))) {
                     Err(error) if error.raw_os_error() == Some(10013) => {} // WSAEACCES
                     _ => bail!("managed startup WFP denial was not effective for port {port}"),
                 }

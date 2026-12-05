@@ -4,7 +4,7 @@ use serde::Serialize;
 const LOG_LIMIT: u64 = 256 * 1024;
 const READY: &str = "observer-ready.json";
 const COMPLETE: &str = "observer-complete.json";
-const MIXED_GENERATION: &[u8] = b" ERR Mixed markers ";
+const FAILED_POLL: &[u8] = b" ERR ";
 const NEW_GENERATION: &[u8] = b" OK sentinel=2";
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
@@ -111,7 +111,11 @@ impl ManagedWorker<NativeRuntime> {
 }
 
 impl NativeRuntime {
-    fn thin_rac_session(&mut self, worker: Uuid) -> Result<Option<(Uuid, u64)>> {
+    fn thin_rac_session(
+        &mut self,
+        worker: Uuid,
+        retiring_worker: Option<Uuid>,
+    ) -> Result<Option<(Uuid, u64)>> {
         let scoped = |object: &str| {
             vec![
                 object.into(),
@@ -130,6 +134,7 @@ impl NativeRuntime {
                 &connections,
                 self.binding.infobase,
                 worker,
+                retiring_worker,
                 &self.options.infobase_user,
             )
         };
@@ -145,7 +150,7 @@ impl NativeRuntime {
     }
 
     pub(super) fn recheck_thin_client(&mut self, worker: &WorkingProcess) -> Result<()> {
-        let Some(observer) = &mut self.thin_observer else {
+        let Some(observer) = &self.thin_observer else {
             return Ok(());
         };
         let before = observer
@@ -155,12 +160,8 @@ impl NativeRuntime {
         let (expected_session, expected_calls, expected_client) =
             (before.session, before.calls, before.client.clone());
         let path = observer.log.clone();
-        let log = observer.read_current_log()?;
-        if !log.starts_with(&observer.previous_log) {
-            bail!("managed thin poll history changed before commit");
-        }
         let (session, calls) = self
-            .thin_rac_session(worker.0)?
+            .thin_rac_session(worker.0, None)?
             .context("original thin RAC session missing before commit")?;
         let client = self
             .thin_client_socket(worker.1.pid, &path)?
@@ -168,6 +169,10 @@ impl NativeRuntime {
         if client != expected_client || session != expected_session || calls < expected_calls {
             bail!("original live client/session changed before commit");
         }
+        self.thin_observer
+            .as_mut()
+            .context("observer was lost before commit")?
+            .verify_retained_log()?;
         Ok(())
     }
 
@@ -190,13 +195,15 @@ impl NativeRuntime {
                 runtime.wait_for_thin_client(worker, &mut observer, after, deadline)
             })?;
             if after {
-                observer.record(journal, "observer_after_handoff")?;
                 self.operation_phase(limit, |runtime| {
                     let deadline = runtime
                         .operation_phase_deadline
                         .context("thin observer exit deadline missing")?;
-                    runtime.wait_for_observer_exit(&observer, deadline)
+                    runtime.wait_for_observer_exit(&observer, deadline)?;
+                    observer.verify_retained_log()?;
+                    super::super::child::require_deadline(deadline)
                 })?;
+                observer.record(journal, "observer_after_handoff")?;
                 journal.append("observer_exit_confirmed", ())?;
             } else {
                 observer.record(journal, "observer_before_publication")?;
@@ -262,6 +269,7 @@ impl NativeRuntime {
             bail!("managed thin poll history changed");
         }
         let needed = if after { 3 } else { 1 };
+        let retiring_worker = observer.before.as_ref().map(|before| before.worker);
         loop {
             let Some(bytes) = observer.read_log()? else {
                 sleep_until(deadline)?;
@@ -270,7 +278,7 @@ impl NativeRuntime {
             require_retained_generation(&bytes)?;
             let count = verified_polls(&floor, &bytes, b'1')?;
             if count >= needed
-                && let Some((session, calls)) = self.thin_rac_session(worker.0)?
+                && let Some((session, calls)) = self.thin_rac_session(worker.0, retiring_worker)?
                 && let Some(client) = self.thin_client_socket(worker.1.pid, &observer.log)?
             {
                 if Instant::now() >= deadline {
@@ -375,6 +383,14 @@ fn sleep_until(deadline: Instant) -> Result<()> {
 }
 
 impl ThinObserver {
+    fn verify_retained_log(&mut self) -> Result<()> {
+        let log = self.read_current_log()?;
+        if !log.starts_with(&self.previous_log) {
+            bail!("managed thin poll history changed");
+        }
+        require_retained_generation(&log)
+    }
+
     fn read_log(&mut self) -> Result<Option<Vec<u8>>> {
         if self.retained_log.is_none() {
             self.retained_log = open_log(&self.log, true)?;
@@ -515,13 +531,13 @@ fn require_retained_generation(bytes: &[u8]) -> Result<()> {
         let row = row.strip_suffix(b"\r").unwrap_or(row);
         let row = row.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(row);
         if row
-            .windows(MIXED_GENERATION.len())
-            .any(|part| part == MIXED_GENERATION)
+            .windows(FAILED_POLL.len())
+            .any(|part| part == FAILED_POLL)
             || row
                 .strip_suffix(NEW_GENERATION)
                 .is_some_and(valid_poll_timestamp)
         {
-            bail!("original thin client read a different or mixed generation");
+            bail!("original thin client failed a poll or read a different generation");
         }
     }
     Ok(())
@@ -560,6 +576,7 @@ fn thin_session(
     connections: &[BTreeMap<String, String>],
     infobase: Uuid,
     worker: Uuid,
+    retiring_worker: Option<Uuid>,
     user: &str,
 ) -> Result<Option<(Uuid, u64)>> {
     let thin = |row: &BTreeMap<String, String>, field: &str| {
@@ -585,20 +602,26 @@ fn thin_session(
     }
     let session_id = id(session, "session")?;
     let process = id(session, "process")?;
-    if session_id.is_nil() || (process != worker && !process.is_nil()) {
+    let is_retiring = |process| Some(process) == retiring_worker && process != worker;
+    if session_id.is_nil() || (process != worker && !process.is_nil() && !is_retiring(process)) {
         bail!("managed thin session worker or UUID unproved");
     }
     let mut connected = false;
+    let mut rebinding = is_retiring(process);
     for conn in connections.iter().filter(|row| thin(row, "application")) {
-        if id(conn, "infobase")? != infobase
-            || id(conn, "process")? != worker
-            || id(conn, "connection")?.is_nil()
-        {
+        let process = id(conn, "process")?;
+        if id(conn, "infobase")? != infobase || id(conn, "connection")?.is_nil() {
             bail!("managed thin connection target or worker unproved");
         }
-        connected = true;
+        if process == worker {
+            connected = true;
+        } else if is_retiring(process) {
+            rebinding = true;
+        } else {
+            bail!("managed thin connection target or worker unproved");
+        }
     }
-    if !connected {
+    if !connected || rebinding {
         return Ok(None);
     }
     let calls = session

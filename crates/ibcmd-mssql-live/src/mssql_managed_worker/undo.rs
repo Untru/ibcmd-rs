@@ -439,6 +439,7 @@ impl GuardedUndoPlan {
         let render = |sql: &mut dyn SqlOutput| -> Result<()> {
             let expected = self.before.identity_guard(self.authority.engine())?;
             sql.push_str(&expected)?;
+            sql.push_str(session_visibility_guard())?;
             for (index, table) in TABLES.iter().enumerate() {
                 writeln!(
                     sql,
@@ -773,6 +774,7 @@ impl NativeManagedWorker {
         let client = sql
             .client()
             .context("built-in ONLINE undo SQL client required")?;
+        client.execute(session_visibility_guard(), &[])?;
         let identity = identity(client, &self.binding.database)?;
         let before = CapturedImage::capture_for(
             sql,

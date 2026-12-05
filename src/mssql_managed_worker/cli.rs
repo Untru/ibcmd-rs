@@ -716,18 +716,38 @@ pub(crate) fn choose_online_undo(operation: &str) -> Result<bool> {
     )?;
     prompt.flush()?;
     drop(prompt);
-    read_online_undo_choice(io::stdin().lock())
+    read_online_undo_choice(io::stdin().lock(), || {
+        let mut prompt = io::stderr().lock();
+        writeln!(
+            prompt,
+            "Enter undo or keep on its own line. EOF keeps the publication."
+        )?;
+        prompt.flush()?;
+        Ok(())
+    })
 }
 
-fn read_online_undo_choice(input: impl std::io::Read) -> Result<bool> {
-    use std::io::BufRead;
+fn read_online_undo_choice(
+    input: impl std::io::Read,
+    mut report_invalid: impl FnMut() -> Result<()>,
+) -> Result<bool> {
+    use std::io::{BufRead, Read};
 
-    let mut line = Vec::new();
-    std::io::BufReader::new(input.take(7)).read_until(b'\n', &mut line)?;
-    match line.as_slice() {
-        b"undo\n" | b"undo\r\n" => Ok(true),
-        b"keep\n" | b"keep\r\n" | b"" => Ok(false),
-        _ => bail!("expected a single newline-terminated keep or undo command; no undo executed"),
+    let mut input = std::io::BufReader::new(input);
+    let mut line = Vec::with_capacity(7);
+    loop {
+        line.clear();
+        (&mut input).take(7).read_until(b'\n', &mut line)?;
+        match line.as_slice() {
+            b"undo\n" | b"undo\r\n" => return Ok(true),
+            b"keep\n" | b"keep\r\n" | b"" => return Ok(false),
+            _ => {
+                if line.len() == 7 && !line.ends_with(b"\n") {
+                    input.skip_until(b'\n')?;
+                }
+                report_invalid()?;
+            }
+        }
     }
 }
 

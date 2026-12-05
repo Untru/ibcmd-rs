@@ -379,7 +379,7 @@ impl CimImage {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct IncompleteCimProvenance {
     parent: u32,
     image: CimImage,
@@ -387,7 +387,7 @@ struct IncompleteCimProvenance {
     kernel: Option<&'static str>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 enum CensusCollectorFailure {
     Provider {
         operation: &'static str,
@@ -536,6 +536,25 @@ fn is_incomplete_shutdown_helper(failure: &CensusCollectorFailure) -> bool {
             ..
         }
     )
+}
+
+#[cfg(windows)]
+fn root_marked_shutdown_helper(failure: &CensusCollectorFailure) -> Option<(u32, u64)> {
+    match failure {
+        CensusCollectorFailure::Incomplete {
+            role: "selected process",
+            pid,
+            fields: 1,
+            birth: Some(birth),
+            provenance:
+                Some(IncompleteCimProvenance {
+                    image: CimImage::Dbda,
+                    selection: 6,
+                    ..
+                }),
+        } => Some((*pid, *birth)),
+        _ => None,
+    }
 }
 
 fn completed_census_refusal(
@@ -909,6 +928,7 @@ pub fn create_with_startup_budget(
     options: CreatorOptions,
     startup_budget: Duration,
 ) -> Result<Creation> {
+    let started = Instant::now();
     #[cfg(windows)]
     let mut options = options;
     if !cfg!(windows)
@@ -924,6 +944,9 @@ pub fn create_with_startup_budget(
     {
         bail!("managed creator platform, deadline or target invalid");
     }
+    let deadline = started
+        .checked_add(startup_budget)
+        .context("startup deadline overflow")?;
     let protected_profile = match profile {
         MssqlNativePlatformProfile::Platform8_3_27_2214 => false,
         MssqlNativePlatformProfile::Platform8_3_27_2342 => true,
@@ -983,6 +1006,7 @@ pub fn create_with_startup_budget(
     let console_tool = Tool::pin(system_console_image()?)?;
     let nonce = Uuid::new_v4();
     let root = options.parent.join(format!("managed-{nonce}"));
+    super::child::require_deadline(deadline)?;
     // No caller may provide a previously existing lifetime root.
     #[cfg(windows)]
     let protected = if protected_profile {
@@ -1006,7 +1030,8 @@ pub fn create_with_startup_budget(
             .chain(options.worker_first..=options.worker_last);
         let reservation = quarantine::reserve_tcp_ports(all_ports.clone())?;
         let network = quarantine::NetworkGate::new(all_ports.clone(), &images)?;
-        network.verify_denies_unlisted(all_ports)?;
+        network.verify_denies_unlisted(all_ports, deadline)?;
+        super::child::require_deadline(deadline)?;
         let root_handle = quarantine::create_protected_registry_root(&root)?;
         drop(reservation);
         Some(ProtectedStartup {
@@ -1065,7 +1090,7 @@ pub fn create_with_startup_budget(
         workers: BTreeMap::new(),
         failed: false,
         authenticated_boundary: false,
-        startup_deadline: None,
+        startup_deadline: Some(deadline),
         operation_phase_deadline: None,
         anchor_tools,
         console_tool,
@@ -1076,7 +1101,7 @@ pub fn create_with_startup_budget(
     };
     let mut journal = journal;
     let result = (|| -> Result<()> {
-        runtime.bootstrap(&mut journal, startup_budget)?;
+        runtime.bootstrap(&mut journal, deadline)?;
         let o = runtime.observe()?;
         if o.binding != runtime.binding
             || !o.registrations.is_empty()
@@ -1872,19 +1897,7 @@ impl NativeRuntime {
             loop {
                 match runtime.collect_census(ports.as_deref(), CensusPurpose::ColdShutdown) {
                     Ok(census) => return Ok(census.owned),
-                    Err(error)
-                        if !runtime.failed
-                            && (missing_shutdown_listener_pid(&error).is_some()
-                                || error.downcast_ref().is_some_and(|failure| {
-                                    is_incomplete_shutdown_helper(failure)
-                                        || is_retained_shutdown_helper_refusal(
-                                            failure,
-                                            &runtime.shutdown_handles,
-                                            runtime.binding.agent.pid,
-                                            &runtime.options.platform_bin,
-                                        )
-                                })) =>
-                    {
+                    Err(error) if !runtime.failed && error.is::<ShutdownMembershipChanged>() => {
                         // A fresh complete census must prove every listener and
                         // process. An incomplete sample supplies no authority.
                         runtime.startup_remaining()?;
@@ -2102,29 +2115,42 @@ impl NativeRuntime {
             Ok(census)
         })();
         if let Err(error) = &result {
-            let retryable_helper = |failure: &CensusCollectorFailure| {
-                is_incomplete_shutdown_helper(failure)
-                    || is_retained_shutdown_helper_refusal(
-                        failure,
-                        &self.shutdown_handles,
-                        self.binding.agent.pid,
-                        &self.options.platform_bin,
-                    )
-            };
             if purpose == CensusPurpose::ColdShutdown
                 && !self.failed
                 && self.collectors.len() == original_index + 1
                 && self.census_observers[slot].original_index == original_index
-                && ((missing_shutdown_listener_pid(error).is_some()
+            {
+                let refusal = error.downcast_ref::<CensusCollectorFailure>();
+                let retryable_helper = refusal.is_some_and(|failure| {
+                    is_incomplete_shutdown_helper(failure)
+                        || is_retained_shutdown_helper_refusal(
+                            failure,
+                            &self.shutdown_handles,
+                            self.binding.agent.pid,
+                            &self.options.platform_bin,
+                        )
+                });
+                #[cfg(windows)]
+                let retryable_helper = retryable_helper
+                    || self.protected.as_ref().is_some_and(|protected| {
+                        refusal
+                            .and_then(root_marked_shutdown_helper)
+                            .is_some_and(|(pid, birth)| {
+                                listeners::job_pid_diagnostic(pid, birth, &protected.job)
+                                    == listeners::JobPidState::ExitedOriginal
+                            })
+                    });
+                if (missing_shutdown_listener_pid(error).is_some()
                     && self.census_observers[slot].bound.is_some()
                     && self.collectors[original_index].terminal_proved())
-                    || (error.downcast_ref().is_some_and(&retryable_helper)
+                    || (retryable_helper
                         && completed_census_refusal(
                             &mut self.collectors[original_index],
-                            retryable_helper,
-                        )))
-            {
-                return result;
+                            |receipt| Some(receipt) == refusal,
+                        ))
+                {
+                    return result.context(ShutdownMembershipChanged);
+                }
             }
             if (purpose.is_bracketed() && incomplete_selected_birth(error).is_some())
                 || (purpose == CensusPurpose::StartupBracket && is_cim_snapshot_failure(error))
@@ -2500,9 +2526,16 @@ impl NativeRuntime {
             infobase_user: user.unwrap_or_default().into(),
             infobase_password: password.unwrap_or_default().into(),
         };
-        let permit = protected
+        let permit = match protected
             .network
-            .admit_image([port], &protected.caller.path)?;
+            .admit_image([port], &protected.caller.path)
+        {
+            Ok(permit) => permit,
+            Err(error) => {
+                self.failed = true;
+                return Err(error);
+            }
+        };
         let started = super::child::require_deadline(deadline)
             .and_then(|_| infobase_com::Call::spawn(request, operation, deadline));
         match started {
@@ -3214,11 +3247,8 @@ impl NativeRuntime {
         Ok(())
     }
 
-    fn bootstrap(&mut self, journal: &mut Journal, budget: Duration) -> Result<()> {
-        let deadline = Instant::now()
-            .checked_add(budget)
-            .context("startup deadline overflow")?;
-        self.startup_deadline = Some(deadline);
+    fn bootstrap(&mut self, journal: &mut Journal, deadline: Instant) -> Result<()> {
+        self.startup_remaining()?;
         let ports: Vec<_> = [
             self.options.agent_port,
             self.options.cluster_port,
@@ -4759,6 +4789,19 @@ mod tests {
             b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 3 133000000000000000 102548 5 2\n";
         let error = census_refusal_token(good).expect("canonical receipt");
         assert!(is_incomplete_shutdown_helper(&error));
+        #[cfg(windows)]
+        {
+            let root_marked = census_refusal_token(
+                b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 1 133000000000000000 102548 5 6\n",
+            )
+            .expect("canonical receipt");
+            assert_eq!(
+                root_marked_shutdown_helper(&root_marked),
+                Some((98184, 133000000000000000))
+            );
+            assert!(!is_incomplete_shutdown_helper(&root_marked));
+            assert_eq!(root_marked_shutdown_helper(&error), None);
+        }
         for unrelated in [
             b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 3 133000000000000000 102548 6 2\n",
             b"IBCMD_CENSUS_V1 OWNED_INCOMPLETE_BIRTH 98184 3 133000000000000000 102548 5 8\n",

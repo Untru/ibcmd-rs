@@ -120,7 +120,7 @@ def elf_debug_info_ranges(data: bytes) -> list[tuple[int, int]]:
     return debug
 
 
-def forbidden_binary_markers(data: bytes) -> list[bytes]:
+def forbidden_binary_markers(data: bytes, *, windows_observer: bool = False) -> list[bytes]:
     lowered = data.lower()
     declarative = bytearray(lowered)
     for start, end in elf_debug_info_ranges(data):
@@ -132,7 +132,12 @@ def forbidden_binary_markers(data: bytes) -> list[bytes]:
             if identifier.startswith(b".settings/") or lowered[end:end + 1] not in (b".", b"/", b"$"):
                 declarative[position:end] = b"\0" * len(identifier)
             position = end
-    return [marker for marker in FORBIDDEN_BINARY_MARKERS if marker in declarative]
+    # Managed WORKER accepts the digest-pinned Windows thin-client observer.
+    return [
+        marker
+        for marker in FORBIDDEN_BINARY_MARKERS
+        if marker in declarative and not (windows_observer and marker == b"1cv8c.exe")
+    ]
 
 
 def arguments() -> argparse.Namespace:
@@ -145,7 +150,7 @@ def arguments() -> argparse.Namespace:
 
 
 def audit_binary(binary: pathlib.Path) -> None:
-    for marker in forbidden_binary_markers(binary.read_bytes()):
+    for marker in forbidden_binary_markers(binary.read_bytes(), windows_observer=os.name == "nt"):
         raise SystemExit(
             f"release binary contains forbidden platform/EDT marker: {marker.decode('ascii')}"
         )

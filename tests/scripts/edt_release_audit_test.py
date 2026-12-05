@@ -63,6 +63,14 @@ class ExtensionCommandBoundary(unittest.TestCase):
 
 
 class MarkerBoundary(unittest.TestCase):
+    def test_windows_managed_observer_is_the_only_platform_marker_exception(self) -> None:
+        data = b"1CV8C.EXE 1CV8.EXE ibcmd.exe designer.exe"
+        self.assertEqual(len(audit.forbidden_binary_markers(data)), 4)
+        self.assertCountEqual(
+            audit.forbidden_binary_markers(data, windows_observer=True),
+            [b"1cv8.exe", b"ibcmd.exe", b"designer.exe"],
+        )
+
     def elf_fixture(self):
         return bytearray.fromhex((source.parent.parent / "tests/fixtures/elf-debug-numeric.hex").read_text(encoding="ascii"))
 

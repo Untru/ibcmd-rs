@@ -10,14 +10,39 @@ use std::rc::Rc;
 #[test]
 fn guarded_online_choice_requires_one_explicit_command_and_eof_keeps() {
     for input in [b"undo\n".as_slice(), b"undo\r\n"] {
-        assert!(read_online_undo_choice(input).unwrap());
+        assert!(read_online_undo_choice(input, || panic!("valid choice")).unwrap());
     }
     for input in [b"keep\n".as_slice(), b"keep\r\n", b""] {
-        assert!(!read_online_undo_choice(input).unwrap());
+        assert!(!read_online_undo_choice(input, || panic!("valid choice")).unwrap());
     }
     for input in [b"undo".as_slice(), b"undo malformed\n", b"UNDO\n", b"\n"] {
-        assert!(read_online_undo_choice(input).is_err());
+        let mut invalid = 0;
+        assert!(
+            !read_online_undo_choice(input, || {
+                invalid += 1;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(invalid, 1);
     }
+    let mut invalid = 0;
+    assert!(
+        read_online_undo_choice(b"udno\n1234567undo\nundo\r\n".as_slice(), || {
+            invalid += 1;
+            Ok(())
+        })
+        .unwrap()
+    );
+    assert_eq!(invalid, 2);
+
+    struct BrokenInput;
+    impl std::io::Read for BrokenInput {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("broken input"))
+        }
+    }
+    assert!(read_online_undo_choice(BrokenInput, || panic!("input failure")).is_err());
 }
 
 #[test]

@@ -22,6 +22,7 @@ fn original_client_rejects_mixed_and_new_generation_reads_even_before_handoff() 
     assert!(require_retained_generation(old).is_ok());
     for wrong in [
         b"2026-12-05 09:00:01 ERR Mixed markers AAAAAB\r\n".as_slice(),
+        b"2026-12-05 09:00:01 ERR platform call failed\r\n".as_slice(),
         b"2026-12-05 09:00:01 OK sentinel=2\r\n".as_slice(),
     ] {
         let bytes = [old.as_slice(), wrong, old].concat();
@@ -35,7 +36,7 @@ fn sole_authenticated_thin_session_requires_target_owned_connection() {
     let worker = Uuid::from_u128(2);
     let session = Uuid::from_u128(3);
     let connection = Uuid::from_u128(4);
-    let sessions = blocks(&format!(
+    let mut sessions = blocks(&format!(
         "session: {session}\ninfobase: {infobase}\nprocess: {}\napp-id: 1CV8C\nuser-name: Reader\ncalls-all: 54\n",
         Uuid::nil()
     )).unwrap();
@@ -43,11 +44,11 @@ fn sole_authenticated_thin_session_requires_target_owned_connection() {
         "connection: {connection}\ninfobase: {infobase}\nprocess: {worker}\napplication: \"1CV8C\"\n"
     )).unwrap();
     assert_eq!(
-        thin_session(&sessions, &connections, infobase, worker, "Reader").unwrap(),
+        thin_session(&sessions, &connections, infobase, worker, None, "Reader").unwrap(),
         Some((session, 54))
     );
     assert_eq!(
-        thin_session(&sessions, &[], infobase, worker, "Reader").unwrap(),
+        thin_session(&sessions, &[], infobase, worker, None, "Reader").unwrap(),
         None
     );
     assert!(
@@ -56,13 +57,66 @@ fn sole_authenticated_thin_session_requires_target_owned_connection() {
             &connections,
             infobase,
             worker,
+            None,
             "Reader"
         )
         .is_err()
     );
-    assert!(thin_session(&sessions, &connections, infobase, worker, "Other").is_err());
+    assert!(thin_session(&sessions, &connections, infobase, worker, None, "Other").is_err());
+    let retiring = Uuid::from_u128(5);
+    sessions[0].insert("process".into(), retiring.to_string());
+    assert_eq!(
+        thin_session(
+            &sessions,
+            &connections,
+            infobase,
+            worker,
+            Some(retiring),
+            "Reader"
+        )
+        .unwrap(),
+        None
+    );
+    sessions[0].insert("process".into(), worker.to_string());
+    connections[0].insert("process".into(), retiring.to_string());
+    assert_eq!(
+        thin_session(
+            &sessions,
+            &connections,
+            infobase,
+            worker,
+            Some(retiring),
+            "Reader"
+        )
+        .unwrap(),
+        None
+    );
+    assert!(thin_session(&sessions, &connections, infobase, worker, None, "Reader").is_err());
+    connections[0].insert("process".into(), worker.to_string());
+    assert_eq!(
+        thin_session(
+            &sessions,
+            &connections,
+            infobase,
+            worker,
+            Some(retiring),
+            "Reader"
+        )
+        .unwrap(),
+        Some((session, 54))
+    );
     connections[0].insert("process".into(), Uuid::nil().to_string());
-    assert!(thin_session(&sessions, &connections, infobase, worker, "Reader").is_err());
+    assert!(
+        thin_session(
+            &sessions,
+            &connections,
+            infobase,
+            worker,
+            Some(retiring),
+            "Reader"
+        )
+        .is_err()
+    );
 }
 
 #[cfg(windows)]
