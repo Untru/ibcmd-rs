@@ -223,3 +223,11 @@ while `sessions-deny` was active. A `Config` table lock on the SQL Server
 original client's reads. After dispatch of native retirement, the
 original worker remained visible for the 15-second lock interval. The tests
 released the settings and locks and stopped their private clusters.
+
+A separate bounded trial held a schema modification lock on the private
+`Config` table by reapplying its existing lock-escalation setting inside
+a transaction. SQL observed a blocked schema reader. Native
+`rac process turn-off` returned zero, but the original worker was still
+alive at the 50,098 ms limit. After rollback, the final census left the
+original RAC identity unverified. The client produced zero successful
+samples during the 60-second follow-up.
