@@ -219,6 +219,11 @@ impl Projector<'_> {
             index = child_end + 1;
         }
 
+        let properties = children
+            .iter()
+            .find(|(tag, _, _)| tag == "Properties")
+            .ok_or_else(|| anyhow!("adopted {element} {} has no Properties", header.uuid))?;
+
         // What the header lists.
         let mut printed = BTreeSet::<&'static str>::new();
         let mut states = Vec::<(&'static str, &'static str)>::new();
@@ -249,7 +254,24 @@ impl Projector<'_> {
                     printed.insert(name);
                     if matches!(meaning, Meaning::PropertyWithState(_)) && *state == STATE_EXTENDED
                     {
-                        states.push((name, "Extended"));
+                        // An empty controlled default form is written without
+                        // an Extended state by the platform, even when its
+                        // stored adoption header has state 3.
+                        let empty_controlled_default = matches!(
+                            (element.as_str(), name),
+                            ("Constant", "DefaultForm")
+                                | ("InformationRegister", "DefaultListForm")
+                        ) && self.lines
+                            [properties.1 + 1..properties.2]
+                            .iter()
+                            .any(|line| {
+                                indent_of(line) == indent + 2
+                                    && classify(line) == LineKind::SelfClosing
+                                    && tag_name(line) == name
+                            });
+                        if !empty_controlled_default {
+                            states.push((name, "Extended"));
+                        }
                     }
                 }
                 Meaning::Block(name) => {
@@ -309,10 +331,6 @@ impl Projector<'_> {
 
         output.push(open.to_owned());
         let internal = children.iter().find(|(tag, _, _)| tag == "InternalInfo");
-        let properties = children
-            .iter()
-            .find(|(tag, _, _)| tag == "Properties")
-            .ok_or_else(|| anyhow!("adopted {element} {} has no Properties", header.uuid))?;
 
         // InternalInfo comes first; states follow whatever it already holds.
         match internal {
@@ -663,6 +681,19 @@ mod tests {
                         "<MetaDataObject>\r\n\t<{kind} uuid=\"{ID}\">\r\n\t\t<InternalInfo/>\r\n\t\t<Properties>\r\n\t\t\t<ObjectBelonging>Adopted</ObjectBelonging>\r\n\t\t\t<Name>{name}</Name>\r\n\t\t\t<Comment/>\r\n\t\t\t<ExtendedConfigurationObject>640d7486-8abd-40aa-a244-2ed899b7225a</ExtendedConfigurationObject>\r\n\t\t\t{controlled}\r\n\t\t</Properties>{child_objects}\r\n\t</{kind}>\r\n</MetaDataObject>"
                     )
                 );
+                let extended = project_object_xml(
+                    &xml,
+                    &context(header(ID, &[EXTENDED_OBJECT, (guid, STATE_EXTENDED)])),
+                )
+                .unwrap();
+                let empty = controlled.ends_with("/>");
+                if empty {
+                    assert_eq!(extended, projected);
+                } else {
+                    assert!(extended.contains(&format!("<xr:Property>{property}</xr:Property>")));
+                    assert!(extended.contains("<xr:State>Extended</xr:State>"));
+                    assert!(extended.contains(&controlled));
+                }
             }
         }
     }
