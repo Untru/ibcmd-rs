@@ -35,6 +35,7 @@ mod check;
 mod create_apply;
 mod export_queries;
 mod extension;
+pub(crate) mod extension_bundle;
 mod extension_query;
 mod extension_update;
 mod file_apply;

@@ -366,12 +366,11 @@ fn publish(
     Ok(())
 }
 
-pub(crate) fn export(
-    target: &PgTarget,
-    name: &str,
+pub(super) fn atomic_output<P, T>(
     output: &Path,
-    requested: Option<Version>,
-) -> Result<(StorageImageSourceExportReport, Version)> {
+    prepare: impl FnOnce() -> Result<P>,
+    render: impl FnOnce(P, &Path) -> Result<T>,
+) -> Result<T> {
     let expected = destination(output)?;
     let parent = output
         .parent()
@@ -382,7 +381,7 @@ pub(crate) fn export(
         .context("extension output has no existing ancestor")?;
     let nearest_guard = open_parent_guard(nearest)?;
     let nearest_identity = file_identity(&nearest_guard)?;
-    let captured = snapshot(target, name, requested)?;
+    let prepared = prepare()?;
     ensure!(
         destination(output)? == expected,
         "extension export destination changed while reading database"
@@ -418,30 +417,8 @@ pub(crate) fn export(
     let stage_guard = open_parent_guard(&stage.path)?;
     let payload_guard = open_parent_guard(&payload)?;
     stage.require_payload(&payload, &payload_identity)?;
-    let mut report = crate::mssql_dump::extension::export_extension_image_to_source(
-        &captured.image,
-        &payload,
-        captured.version,
-        Some(captured.base),
-    )?;
+    let result = render(prepared, &payload)?;
     stage.require_payload(&payload, &payload_identity)?;
-    ensure!(
-        report.storage.failed == 0
-            && report.storage.opaque == 0
-            && report.storage.supported == report.storage.logical_entries
-            && report.storage.entries.len() == report.storage.logical_entries,
-        "extension writer is incomplete: {} failed and {} opaque storage rows",
-        report.storage.failed,
-        report.storage.opaque
-    );
-    for required in ["Configuration.xml", "ConfigDumpInfo.xml"] {
-        ensure!(
-            fs::symlink_metadata(payload.join(required))?
-                .file_type()
-                .is_file(),
-            "extension writer omitted {required}"
-        );
-    }
     crate::cancel::check()?;
     drop(payload_guard);
     validate_unlinked_path(output)?;
@@ -451,8 +428,27 @@ pub(crate) fn export(
     );
     publish(&mut stage, &payload, &payload_identity, output, expected)?;
     drop(stage_guard);
+    Ok(result)
+}
+
+pub(crate) fn export(
+    target: &PgTarget,
+    name: &str,
+    output: &Path,
+    requested: Option<Version>,
+) -> Result<(StorageImageSourceExportReport, Version)> {
+    let (mut report, version) = atomic_output(
+        output,
+        || snapshot(target, name, requested),
+        |captured, payload| {
+            let report = super::extension_bundle::render_image(
+                &captured.image, payload, captured.version, captured.base,
+            )?;
+            Ok((report, captured.version))
+        },
+    )?;
     report.output_dir = output.to_owned();
-    Ok((report, captured.version))
+    Ok((report, version))
 }
 
 #[cfg(test)]
