@@ -254,6 +254,53 @@ impl Drop for Stage {
     }
 }
 
+/// Bind the actual directory moved to the backup path, or revalidate that
+/// bound identity before any rename or cleanup. A link, replacement or
+/// missing witness is never eligible for restoration into the output path.
+fn bind_saved_backup(
+    stage: &Stage,
+    backup: &Path,
+    expected: &FileIdentity,
+) -> Result<FileIdentity> {
+    (|| {
+        stage.require_owned()?;
+        ensure!(
+            backup.parent() == Some(stage.path.as_path()),
+            "backup left its owned stage"
+        );
+        let actual = directory_identity(backup)?;
+        ensure!(
+            &actual == expected,
+            "original destination backup identity changed"
+        );
+        Ok(actual)
+    })()
+    .with_context(|| {
+        format!(
+            "original destination restoration or cleanup blocked; backup preserved at {}",
+            backup.display()
+        )
+    })
+}
+
+fn restore_saved_backup(
+    stage: &mut Stage,
+    backup: &Path,
+    output: &Path,
+    saved: &FileIdentity,
+) -> Result<()> {
+    stage.preserve = true;
+    bind_saved_backup(stage, backup, saved)?;
+    rename_directory_new(backup, output).with_context(|| {
+        format!(
+            "original destination restoration blocked; backup preserved at {}",
+            backup.display()
+        )
+    })?;
+    stage.preserve = false;
+    Ok(())
+}
+
 fn publish(
     stage: &mut Stage,
     payload: &Path,
@@ -267,62 +314,51 @@ fn publish(
     );
     stage.require_payload(payload, payload_identity)?;
     let backup = stage.path.join("previous-empty-output");
-    if expected.is_some() {
+    let saved = if let Some(expected) = expected.as_ref() {
         // Move exactly the old directory, then verify its identity and
         // emptiness. Never recursively delete a replaced destination.
         rename_directory_new(output, &backup)?;
         stage.preserve = true;
+        // Establish the physical preimage before trying its emptiness. An
+        // unbound/link/replaced backup stays at the blocked path even when
+        // checking destination() raises an error.
+        let saved = bind_saved_backup(stage, &backup, expected)?;
         let verified = destination(&backup).and_then(|actual| {
             ensure!(
-                actual == expected,
+                actual.as_ref() == Some(&saved),
                 "extension export destination changed before publication"
             );
             Ok(())
         });
         if let Err(error) = verified {
-            stage.require_owned().with_context(|| {
-                format!(
-                    "cannot restore changed destination: staging identity changed at {}",
-                    stage.path.display()
-                )
-            })?;
-            rename_directory_new(&backup, output).with_context(|| {
-                format!("changed destination preserved at {}", backup.display())
-            })?;
-            stage.preserve = false;
+            restore_saved_backup(stage, &backup, output, &saved)?;
             return Err(error);
         }
-    }
-    let publication = stage
-        .require_payload(payload, payload_identity)
-        .and_then(|()| Ok(rename_directory_new(payload, output)?));
-    if let Err(error) = publication {
-        if expected.is_some() {
-            stage.require_owned().with_context(|| {
-                format!(
-                    "cannot restore original destination: staging identity changed at {}",
-                    stage.path.display()
-                )
-            })?;
+        Some(saved)
+    } else {
+        None
+    };
+    let publication = (|| -> Result<()> {
+        if let Some(saved) = saved.as_ref() {
+            bind_saved_backup(stage, &backup, saved)?;
             ensure!(
-                Some(directory_identity(&backup)?) == expected,
-                "cannot restore original destination: backup identity changed"
+                destination(&backup)?.as_ref() == Some(saved),
+                "extension export saved destination changed before publication"
             );
-            rename_directory_new(&backup, output).with_context(|| {
-                format!("original destination preserved at {}", backup.display())
-            })?;
-            stage.preserve = false;
+        }
+        stage.require_payload(payload, payload_identity)?;
+        Ok(rename_directory_new(payload, output)?)
+    })();
+    if let Err(error) = publication {
+        if let Some(saved) = saved.as_ref() {
+            restore_saved_backup(stage, &backup, output, saved)?;
         }
         return Err(error);
     }
-    if expected.is_some() {
+    if let Some(saved) = saved.as_ref() {
         // A concurrent open handle might have added contents while it was
         // moved. Preserve that directory if it cannot be removed empty.
-        stage.require_owned()?;
-        ensure!(
-            Some(directory_identity(&backup)?) == expected,
-            "original destination backup identity changed"
-        );
+        bind_saved_backup(stage, &backup, saved)?;
         fs::remove_dir(&backup)
             .with_context(|| format!("original destination preserved at {}", backup.display()))?;
         stage.preserve = false;
@@ -408,13 +444,13 @@ pub(crate) fn export(
     }
     crate::cancel::check()?;
     drop(payload_guard);
-    drop(stage_guard);
     validate_unlinked_path(output)?;
     ensure!(
         file_identity(&open_parent_guard(parent)?)? == parent_identity,
         "extension export output parent identity changed"
     );
     publish(&mut stage, &payload, &payload_identity, output, expected)?;
+    drop(stage_guard);
     report.output_dir = output.to_owned();
     Ok((report, captured.version))
 }
@@ -600,6 +636,79 @@ mod tests {
             drop(stage);
             assert_eq!(fs::read(sentinel).unwrap(), b"do not delete");
         }
+    }
+
+    #[test]
+    fn postgres_named_extension_restores_only_exact_saved_backup_identity() {
+        for replace in [false, true] {
+            let scratch = crate::test_scratch::TestScratch::new("pg-named-extension-backup");
+            let output = scratch.join("out");
+            fs::create_dir(&output).unwrap();
+            let saved = destination(&output).unwrap().unwrap();
+            let mut stage = stage(scratch.as_ref());
+            let backup = stage.path.join("previous-empty-output");
+            rename_directory_new(&output, &backup).unwrap();
+            stage.preserve = true;
+            let captured = bind_saved_backup(&stage, &backup, &saved).unwrap();
+            if replace {
+                fs::rename(&backup, scratch.join("detached")).unwrap();
+                fs::create_dir(&backup).unwrap();
+                assert!(bind_saved_backup(&stage, &backup, &saved).is_err());
+            }
+            // A newly added file must not be discarded, even if the saved
+            // directory is no longer empty when publication is abandoned.
+            fs::write(backup.join("sentinel"), b"preserve").unwrap();
+            let restored = restore_saved_backup(&mut stage, &backup, &output, &captured);
+            if replace {
+                assert!(
+                    restored
+                        .unwrap_err()
+                        .to_string()
+                        .contains(&backup.display().to_string())
+                );
+                assert!(!output.exists());
+                assert!(stage.preserve);
+                drop(stage);
+                assert_eq!(fs::read(backup.join("sentinel")).unwrap(), b"preserve");
+            } else {
+                restored.unwrap();
+                assert!(!stage.preserve);
+                assert!(!backup.exists());
+                assert_eq!(directory_identity(&output).unwrap(), saved);
+                assert_eq!(fs::read(output.join("sentinel")).unwrap(), b"preserve");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn postgres_named_extension_does_not_restore_a_linked_backup() {
+        let scratch = crate::test_scratch::TestScratch::new("pg-named-extension-linked-backup");
+        let output = scratch.join("out");
+        fs::create_dir(&output).unwrap();
+        let saved = destination(&output).unwrap().unwrap();
+        let foreign = scratch.join("foreign");
+        fs::create_dir(&foreign).unwrap();
+        fs::write(foreign.join("sentinel"), b"untouched").unwrap();
+        let mut stage = stage(scratch.as_ref());
+        let backup = stage.path.join("previous-empty-output");
+        rename_directory_new(&output, &backup).unwrap();
+        stage.preserve = true;
+        let captured = bind_saved_backup(&stage, &backup, &saved).unwrap();
+        fs::rename(&backup, scratch.join("detached")).unwrap();
+        std::os::unix::fs::symlink(&foreign, &backup).unwrap();
+        assert!(bind_saved_backup(&stage, &backup, &saved).is_err());
+        assert!(restore_saved_backup(&mut stage, &backup, &output, &captured).is_err());
+        assert!(!output.exists());
+        assert!(stage.preserve);
+        drop(stage);
+        assert!(
+            fs::symlink_metadata(&backup)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(foreign.join("sentinel")).unwrap(), b"untouched");
     }
 
     #[cfg(unix)]
