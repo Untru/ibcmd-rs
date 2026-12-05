@@ -1,4 +1,4 @@
-//! Project the checked portion of an EDT DefinedType extension.
+//! Project an EDT typeExtension made of checked types and their qualifiers.
 use crate::{
     EdtError,
     borrowed_languages::{child, leaf_text, require_unqualified_element, required_text, value},
@@ -49,14 +49,14 @@ pub(crate) fn checked_type(
                 }
                 nodes.push(XmlNode::Element(value("types", &member)?));
             }
-            "numberQualifiers" | "stringQualifiers" => {
+            "numberQualifiers" | "stringQualifiers" | "dateQualifiers" => {
                 if !qualifiers.insert(field) {
                     return Err(EdtError::new("duplicate DefinedType qualifier group"));
                 }
-                let allowed: &[&str] = if field == "numberQualifiers" {
-                    &["precision", "scale", "nonNegative"]
-                } else {
-                    &["length", "fixed"]
+                let allowed: &[&str] = match field {
+                    "numberQualifiers" => &["precision", "scale", "nonNegative"],
+                    "stringQualifiers" => &["length", "fixed"],
+                    _ => &["dateFractions"],
                 };
                 let mut seen = BTreeSet::new();
                 for qualifier in extension_fields(entry)? {
@@ -67,9 +67,14 @@ pub(crate) fn checked_type(
                             "unsupported DefinedType qualifier {name}"
                         )));
                     }
-                    leaf_text(qualifier)?;
+                    let value = leaf_text(qualifier)?;
+                    if field == "dateQualifiers"
+                        && !matches!(value.as_str(), "Date" | "Time" | "DateTime")
+                    {
+                        return Err(EdtError::new("invalid adopted date qualifier"));
+                    }
                 }
-                if seen.is_empty() {
+                if seen.is_empty() && field == "numberQualifiers" {
                     return Err(EdtError::new("empty DefinedType qualifier group"));
                 }
                 nodes.push(XmlNode::Element(entry.clone()));
@@ -83,6 +88,7 @@ pub(crate) fn checked_type(
     }
     if qualifiers.contains("numberQualifiers") && !members.contains("Number")
         || qualifiers.contains("stringQualifiers") && !members.contains("String")
+        || qualifiers.contains("dateQualifiers") && !members.contains("Date")
     {
         return Err(EdtError::new(
             "DefinedType qualifier has no matching checked member",

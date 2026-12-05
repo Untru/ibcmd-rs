@@ -24216,12 +24216,11 @@ pub fn compile_native_form_body_through(
     source: Option<&dyn MetadataSource>,
     items_root: Option<&Path>,
 ) -> Result<String> {
-    // BaseForm is a separate inherited document, never ordinary root items.
-    // Keep the usual no-BaseForm path unchanged and decide with the XML parser
-    // after this cheap token prefilter (comments cannot activate the adapter).
-    if form_xml
-        .windows(b"BaseForm".len())
-        .any(|w| w == b"BaseForm")
+    // An adopted form can carry a separate base document, interceptor codes,
+    // or both. The adapter checks the XML after this cheap token prefilter.
+    if [b"BaseForm".as_slice(), b"callType".as_slice()]
+        .into_iter()
+        .any(|token| form_xml.windows(token.len()).any(|window| window == token))
         && let Some(body) = crate::adopted_form::compile_adopted_form_body_base_free(
             form_xml,
             module_text,
@@ -24231,7 +24230,15 @@ pub fn compile_native_form_body_through(
     {
         return Ok(body);
     }
+    compile_native_form_body_ordinary(form_xml, module_text, source, items_root)
+}
 
+fn compile_native_form_body_ordinary(
+    form_xml: &[u8],
+    module_text: Option<&[u8]>,
+    source: Option<&dyn MetadataSource>,
+    items_root: Option<&Path>,
+) -> Result<String> {
     // A 2.21 Form.xml is a platform 8.5 form: it is compiled through its
     // 8.3.27 reading and stored in the 8.5 layout -- or in the 8.3.27 one,
     // for a configuration kept in an 8.3 compatibility mode.

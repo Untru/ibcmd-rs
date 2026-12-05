@@ -202,6 +202,220 @@ fn replace_fixture_source(source: &SourceTree, path: &str, bytes: &[u8]) -> Proj
     Project::from_tree(SourceTree::new(entries.collect()).unwrap()).unwrap()
 }
 
+fn compound_adoption_input() -> Project {
+    let fixture = extension_adoption_fixture();
+    let directory = fixture.join("edt");
+    let source = read_xml_source(&directory, ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(directory.join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            concat!(
+                "<accumulationRegisters>AccumulationRegister.ProbeBalance</accumulationRegisters>",
+                "<accumulationRegisters>AccumulationRegister.ProbeTurns</accumulationRegisters>",
+                "<informationRegisters>InformationRegister.ProbeHistory</informationRegisters>",
+                "<exchangePlans>ExchangePlan.ProbeExchange</exchangePlans>",
+                "<catalogs>Catalog.ProbeCatalog</catalogs>",
+                "<documents>Document.ProbeDocument</documents>",
+                "<dataProcessors>DataProcessor.ProbeProcessor</dataProcessors>",
+                "<documentJournals>DocumentJournal.ProbeJournal</documentJournals>",
+                "</mdclass:Configuration>",
+            ),
+        );
+    let updated = replace_fixture_source(&source, config_path, config.as_bytes());
+    let added = read_xml_source(fixture.join("adopted-compound"), ReaderLimits::default()).unwrap();
+    let entries = updated
+        .tree()
+        .entries()
+        .iter()
+        .cloned()
+        .chain(added.entries().iter().map(|e| {
+            e.with_path(SourcePath::new(format!("src/{}", e.path())).unwrap())
+                .unwrap()
+        }));
+    Project::from_tree(SourceTree::new(entries.collect()).unwrap()).unwrap()
+}
+
+#[test]
+fn edt_extension_adoption_retains_compound_register_children() {
+    let input = compound_adoption_input();
+    let memory = edt_to_xml(&input, &options()).unwrap();
+    let output = |path: &str| {
+        let entry = memory
+            .tree
+            .entries()
+            .iter()
+            .find(|e| e.path().as_str() == path)
+            .unwrap();
+        std::str::from_utf8(entry.bytes()).unwrap()
+    };
+    let balance = output("AccumulationRegisters/ProbeBalance.xml");
+    assert!(balance.contains("<RegisterType>Balance</RegisterType>"));
+    assert!(balance.contains("<xr:Property>RecordSetModule</xr:Property>"));
+    for expected in [
+        "<Dimension uuid=",
+        "<Resource uuid=",
+        "<Attribute uuid=",
+        "<v8:Length>20</v8:Length>",
+        "<v8:Digits>10</v8:Digits>",
+        "<v8:Type>xs:boolean</v8:Type>",
+        "b1000000-0000-4000-8000-000000000065",
+    ] {
+        assert!(balance.contains(expected), "{expected}");
+    }
+    assert!(
+        output("AccumulationRegisters/ProbeTurns.xml")
+            .contains("<RegisterType>Turnovers</RegisterType>")
+    );
+    assert!(
+        output("AccumulationRegisters/ProbeBalance/Ext/RecordSetModule.bsl")
+            .contains("Procedure Probe")
+    );
+
+    let history = output("InformationRegisters/ProbeHistory.xml");
+    assert!(
+        history.contains("<InformationRegisterPeriodicity>Month</InformationRegisterPeriodicity>")
+    );
+    assert!(history.contains("<WriteMode>Independent</WriteMode>"));
+    assert!(history.contains("<v8:DateFractions>Date</v8:DateFractions>"));
+    assert!(output("ExchangePlans/ProbeExchange.xml").contains("<TabularSection uuid="));
+    assert!(
+        output("ExchangePlans/ProbeExchange.xml")
+            .contains("<xr:ThisNode>a1000000-0000-4000-8000-0000000019ff</xr:ThisNode>")
+    );
+    assert!(
+        output("Catalogs/ProbeCatalog.xml")
+            .contains("<HierarchyType>HierarchyFoldersAndItems</HierarchyType>")
+    );
+    assert!(output("Documents/ProbeDocument.xml").contains("<RegisterRecords/>"));
+    assert!(output("DataProcessors/ProbeProcessor.xml").contains("<Attribute uuid="));
+    assert!(output("DocumentJournals/ProbeJournal.xml").contains("<Column uuid="));
+
+    let exchange = output("ExchangePlans/ProbeExchange.xml");
+    assert!(exchange.contains("<xr:ThisNode>a1000000-0000-4000-8000-0000000019ff</xr:ThisNode>"));
+    let command = exchange
+        .split_once("<Command uuid=")
+        .unwrap()
+        .1
+        .split_once("</Command>")
+        .unwrap()
+        .0;
+    assert!(command.contains("<Name>OwnedAction</Name>"));
+    assert!(command.contains("<Group>CommandGroup.AdoptedGroup</Group>"));
+    assert!(command.contains("<v8:Type>xs:boolean</v8:Type>"));
+    assert!(command.contains("CommonPicture.AdoptedPicture"));
+    assert!(!command.contains("<ObjectBelonging>") && !command.contains("<xr:PropertyState>"));
+    let catalog = output("Catalogs/ProbeCatalog.xml");
+    assert!(catalog.contains("<DefaultListForm/>"));
+    assert!(catalog.contains("<xr:Property>DefaultListForm</xr:Property>"));
+    let items = output("Catalogs/ProbeCatalog/Ext/Predefined.xml");
+    assert!(items.contains("<Code>00000011</Code>"));
+    assert!(items.contains("<Code>00000012</Code>"));
+    let (folder, nested) = items.split_once("<ChildItems>").unwrap();
+    assert!(folder.contains("<ExtensionState>AdoptedCheck</ExtensionState>"));
+    assert!(nested.contains("<ExtensionState>Native</ExtensionState>"));
+
+    let journal = output("DocumentJournals/ProbeJournal/Forms/InheritedList/Ext/Form.xml");
+    let before = r#"name="OnCreateAtServer" callType="Before">ProbeBefore</Event>"#;
+    let after = r#"name="OnCreateAtServer" callType="After">ProbeAfter</Event>"#;
+    assert!(journal.find(before).unwrap() < journal.find(after).unwrap());
+    assert!(journal.contains("<BaseForm"));
+    assert!(
+        journal
+            .find("<HorizontalAlign>Right</HorizontalAlign>")
+            .unwrap()
+            < journal
+                .find("<HorizontalAlign>Center</HorizontalAlign>")
+                .unwrap()
+    );
+    let form = output("DocumentJournals/ProbeJournal/Forms/InheritedList.xml");
+    assert!(form.contains("<xr:Property>Form</xr:Property>"));
+    assert!(form.contains("<FormType>Managed</FormType>"));
+    let form = output("InformationRegisters/ProbeHistory/Forms/InheritedNewBody/Ext/Form.xml");
+    let validate = r#"name="OnCreateAtServer" callType="ChangeAndValidate">ProbeValidate</Event>"#;
+    let finish = r#"name="OnCreateAtServer" callType="After">ProbeFinish</Event>"#;
+    assert!(form.find(validate).unwrap() < form.find(finish).unwrap());
+    assert!(!form.contains("<BaseForm"));
+    assert!(
+        output("InformationRegisters/ProbeHistory/Forms/InheritedModule/Ext/Form/Module.bsl")
+            .contains("ProbeOnlyModule")
+    );
+
+    let temp = tempfile::tempdir().unwrap();
+    let installed = temp.path().join("edt");
+    publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+    let disk = read_directory_source(&installed)
+        .unwrap()
+        .edt_to_xml(&options())
+        .unwrap();
+    let tree = read_xml_source(disk.stage_root(), ReaderLimits::default()).unwrap();
+    assert_adoption_fixture(&tree, &memory.tree);
+}
+
+#[test]
+fn edt_extension_adoption_rejects_inconsistent_compound_controls() {
+    let input = compound_adoption_input();
+    for (path, from, to, diagnostic) in [
+        (
+            "ExchangePlans/ProbeExchange/ProbeExchange.mdo",
+            "xmlns:core=\"http://g5.1c.ru/v8/dt/mcore\"",
+            "xmlns:core=\"urn:foreign\"",
+            "unexpected core namespace on adopted ExchangePlan",
+        ),
+        (
+            "AccumulationRegisters/ProbeTurns/ProbeTurns.mdo",
+            "<registerType>Turnovers",
+            "<registerType>FutureType",
+            "unsupported adopted enum registerType",
+        ),
+        (
+            "InformationRegisters/ProbeHistory/ProbeHistory.mdo",
+            "b1000000-0000-4000-8000-000000000106",
+            "b1000000-0000-4000-8000-000000000105",
+            "duplicate adopted form identity",
+        ),
+        (
+            "ExchangePlans/ProbeExchange/ProbeExchange.mdo",
+            " thisNode=\"a1000000-0000-4000-8000-0000000019ff\"",
+            "",
+            "adopted exchange plan is missing thisNode",
+        ),
+        (
+            "Catalogs/ProbeCatalog/ProbeCatalog.mdo",
+            "<state>AdoptedCheck</state>",
+            "<state>Unknown</state>",
+            "unsupported predefined item state",
+        ),
+        (
+            "DocumentJournals/ProbeJournal/Forms/InheritedList/Form.form",
+            "<callType>After</callType>",
+            "<callType>Before</callType>",
+            "unsupported repeated adopted root event",
+        ),
+        (
+            "DocumentJournals/ProbeJournal/Forms/InheritedList/Form.form",
+            "<name>ProbeAfter</name>",
+            "<name/>",
+            "adopted root event handler name is empty",
+        ),
+    ] {
+        let path = format!("src/{path}");
+        let old = input
+            .tree()
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == path)
+            .unwrap();
+        let old = std::str::from_utf8(old.bytes()).unwrap();
+        assert!(old.contains(from));
+        let changed = old.replace(from, to);
+        let input = replace_fixture_source(input.tree(), &path, changed.as_bytes());
+        let error = edt_to_xml(&input, &options()).err().unwrap();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+    }
+}
+
 #[test]
 fn edt_extension_adoption_retains_base_form_and_checked_types() {
     let fixture = extension_adoption_fixture();

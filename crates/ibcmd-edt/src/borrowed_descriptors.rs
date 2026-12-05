@@ -1,6 +1,7 @@
 //! Adopted descriptors whose controlled properties have direct XML projections.
 use crate::{
     EdtError,
+    borrowed_compound::{self, Compound},
     borrowed_enum_values::EnumValues,
     borrowed_form,
     borrowed_languages::{
@@ -167,6 +168,9 @@ fn known_blocks(kind: &str) -> &'static [ExtensionBlock] {
 #[derive(Default)]
 pub(crate) struct BorrowedDescriptors {
     descriptors: BTreeMap<String, Descriptor>,
+    compounds: BTreeMap<String, (String, Compound)>,
+    form_inputs: BTreeMap<String, Vec<u8>>,
+    adopted_compound_assets: BTreeSet<String>,
     base_forms: BTreeMap<String, FormBody>,
     empty_command_interfaces: BTreeSet<String>,
 }
@@ -213,10 +217,39 @@ impl BorrowedDescriptors {
     ) -> Result<Self, EdtError> {
         let mut result = Self::default();
         let paths: BTreeSet<_> = paths.collect();
+        let mut compound_errors = Vec::new();
         for &path in &paths {
             let Some((directory, entry)) = path.split_once('/') else {
                 continue;
             };
+            if let Some(family) = borrowed_compound::family(directory) {
+                if let Some((name, file)) = entry.split_once('/')
+                    && file.strip_suffix(".mdo") == Some(name)
+                {
+                    let bytes = fs::read(root.join(path)).map_err(EdtError::source)?;
+                    match Compound::read(family, name, &bytes, directory, &paths, root, version) {
+                        Ok(Some(mut compound)) => {
+                            result.form_inputs.append(&mut compound.forms.staged_bodies);
+                            result
+                                .adopted_compound_assets
+                                .append(&mut compound.forms.consumed);
+                            result
+                                .adopted_compound_assets
+                                .append(&mut compound.auxiliary);
+                            result
+                                .compounds
+                                .insert(path.to_owned(), (directory.to_owned(), compound));
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            if compound_errors.len() < 64 {
+                                compound_errors.push(format!("{path}: {error}"));
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(shape) = SHAPES.iter().find(|shape| shape.directory == directory) else {
                 continue;
             };
@@ -286,33 +319,70 @@ impl BorrowedDescriptors {
                 result.descriptors.insert(path.to_owned(), descriptor);
             }
         }
+        if !compound_errors.is_empty() {
+            return Err(EdtError::new(compound_errors.join("\n")));
+        }
+        for path in paths
+            .into_iter()
+            .filter(|path| path.ends_with("/Form.form"))
+        {
+            if result.consumed_asset(path) {
+                continue;
+            }
+            let bytes = match result.form_inputs.get(path) {
+                Some(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
+                None => {
+                    std::borrow::Cow::Owned(fs::read(root.join(path)).map_err(EdtError::source)?)
+                }
+            };
+            if let Some(normalized) = borrowed_form::normalize_explicit_field_visibility(&bytes)
+                .map_err(|error| EdtError::new(format!("{path}: {error}")))?
+            {
+                result.form_inputs.insert(path.to_owned(), normalized);
+            }
+        }
         Ok(result)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.descriptors.is_empty()
+        self.descriptors.is_empty() && self.compounds.is_empty() && self.form_inputs.is_empty()
     }
 
     pub(crate) fn codec_input(&self, path: &str) -> Option<&[u8]> {
         self.descriptors
             .get(path)
             .map(|entry| entry.input.as_slice())
+            .or_else(|| {
+                self.compounds
+                    .get(path)
+                    .map(|(_, entry)| entry.input.as_slice())
+            })
+            .or_else(|| self.form_inputs.get(path).map(Vec::as_slice))
     }
 
     pub(crate) fn consumed_asset_paths(&self) -> impl Iterator<Item = &str> {
         self.base_forms
             .keys()
             .chain(&self.empty_command_interfaces)
+            .chain(&self.adopted_compound_assets)
             .map(String::as_str)
     }
 
     pub(crate) fn consumed_asset(&self, path: &str) -> bool {
-        self.base_forms.contains_key(path) || self.empty_command_interfaces.contains(path)
+        self.base_forms.contains_key(path)
+            || self.empty_command_interfaces.contains(path)
+            || self.adopted_compound_assets.contains(path)
     }
 
     pub(crate) fn write_codec_input(&self, root: &Path) -> Result<(), EdtError> {
         for (path, entry) in &self.descriptors {
             fs::write(root.join(path), &entry.input).map_err(EdtError::source)?;
+        }
+        for (path, (_, entry)) in &self.compounds {
+            fs::write(root.join(path), &entry.input).map_err(EdtError::source)?;
+        }
+        for (path, body) in &self.form_inputs {
+            fs::write(root.join(path), body).map_err(EdtError::source)?;
         }
         for path in self.consumed_asset_paths() {
             fs::remove_file(root.join(path)).map_err(EdtError::source)?;
@@ -325,6 +395,9 @@ impl BorrowedDescriptors {
         root: &Path,
         version: FormatVersion,
     ) -> Result<(), EdtError> {
+        for (directory, entry) in self.compounds.values() {
+            entry.write_designer(root, directory, version)?;
+        }
         for (source, entry) in &self.descriptors {
             let owner = Path::new(source)
                 .parent()
@@ -950,7 +1023,7 @@ fn validate_empty_command_interface(bytes: &[u8]) -> Result<(), EdtError> {
     Ok(())
 }
 
-fn append_staged_properties(
+pub(crate) fn append_staged_properties(
     attrs: &mut Vec<ibcmd_xml::Attribute>,
     nodes: &mut Vec<XmlNode>,
     source: &str,
@@ -964,7 +1037,7 @@ fn append_staged_properties(
     Ok(())
 }
 
-fn attach_states(
+pub(crate) fn attach_states(
     root: &XmlElement,
     object: XmlElement,
     states: &[(&str, &str)],
@@ -988,11 +1061,23 @@ fn attach_states(
             "unexpected generated adopted descriptor states",
         ));
     }
+    let depth = object
+        .children()
+        .iter()
+        .find_map(|node| match node {
+            XmlNode::Text(text) if text.value().trim().is_empty() => {
+                Some(text.value().rsplit('\n').next().unwrap_or_default().len())
+            }
+            _ => None,
+        })
+        .unwrap_or(2);
+    let inner = "\t".repeat(depth + 1);
+    let outer = "\t".repeat(depth);
     let mut source = format!(r#"<InternalInfo xmlns:xr="{XR}">"#);
     for (property, state) in states {
-        source.push_str(&format!("\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>{property}</xr:Property>\r\n\t\t\t\t<xr:State>{state}</xr:State>\r\n\t\t\t</xr:PropertyState>"));
+        source.push_str(&format!("\r\n{inner}<xr:PropertyState>\r\n{inner}\t<xr:Property>{property}</xr:Property>\r\n{inner}\t<xr:State>{state}</xr:State>\r\n{inner}</xr:PropertyState>"));
     }
-    source.push_str("\r\n\t\t</InternalInfo>");
+    source.push_str(&format!("\r\n{outer}</InternalInfo>"));
     let appended = XmlReader::from_slice(source.as_bytes()).map_err(EdtError::source)?;
     let generated = appended.root();
     if let Some(info) = current {

@@ -8,6 +8,7 @@
 //! only the form writer's entry points and crates. The root reaches it as
 //! `mssql::offline_compile::adopted_form`.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -109,7 +110,8 @@ pub fn split_form_base_xml(xml: &str) -> Result<Option<(String, String)>> {
     Ok(Some((own, base)))
 }
 
-/// Compile an adopted form and its inherited base entirely from source XML.
+/// Compile an adopted form entirely from source XML, including its
+/// inherited base when it has one.
 /// The base is a distinct stored form body, not a second batch of root items.
 /// A base has no source module here; the extension's BSL belongs only to own.
 pub fn compile_adopted_form_body_base_free(
@@ -119,17 +121,43 @@ pub fn compile_adopted_form_body_base_free(
     items_root: Option<&Path>,
 ) -> Result<Option<String>> {
     let xml = std::str::from_utf8(form_xml).context("Form.xml is not UTF-8")?;
-    let Some((_, base_xml)) = split_form_base_xml(xml)? else {
-        return Ok(None);
-    };
+    let split = split_form_base_xml(xml)?;
+    if split.is_none() {
+        let document = ibcmd_xml::XmlReader::from_slice(form_xml)?;
+        let mut nodes = vec![document.root()];
+        let mut has_interceptor = false;
+        while let Some(node) = nodes.pop() {
+            if node.name().local() == "Event"
+                && node.attributes().iter().any(|attr| {
+                    matches!(attr.kind(),
+                    ibcmd_xml::AttributeKind::Ordinary(name) if name.local() == "callType")
+                })
+            {
+                has_interceptor = true;
+                break;
+            }
+            nodes.extend(node.children().iter().filter_map(|child| match child {
+                ibcmd_xml::XmlNode::Element(element) => Some(element),
+                _ => None,
+            }));
+        }
+        if !has_interceptor {
+            return Ok(None);
+        }
+    }
     let (own_xml, call_types) = without_adoption(xml)?;
-    let own = crate::compile_native_form_body_through(
+    let own = crate::compile_native_form_body_ordinary(
         own_xml.as_bytes(),
         module_text,
         source,
         items_root,
     )?;
     let own = with_call_type_blocks(&own, &call_types);
+    let Some((_, base_xml)) = split else {
+        ibcmd_form_body::parse_form_body_plain(&own)
+            .context("source-built adopted form does not parse back")?;
+        return Ok(Some(own));
+    };
     let base =
         crate::compile_native_form_body_through(base_xml.as_bytes(), None, source, items_root)?;
     let trimmed = own.trim_end();
@@ -219,7 +247,28 @@ type Bindings = Vec<(String, String)>;
 pub fn without_adoption(
     xml: &str,
 ) -> Result<(String, std::collections::BTreeMap<String, Bindings>)> {
-    ibcmd_xml::XmlReader::from_slice(xml.as_bytes()).context("adopted Form.xml is malformed")?;
+    let document = ibcmd_xml::XmlReader::from_slice(xml.as_bytes())
+        .context("adopted Form.xml is malformed")?;
+    let mut pending = vec![document.root()];
+    let mut handlers = BTreeSet::new();
+    while let Some(node) = pending.pop() {
+        if node.name().local() == "Event" {
+            let handler: String = node
+                .children()
+                .iter()
+                .filter_map(|child| match child {
+                    ibcmd_xml::XmlNode::Text(text) => Some(text.value()),
+                    ibcmd_xml::XmlNode::CData(text) => Some(text.value()),
+                    _ => None,
+                })
+                .collect();
+            handlers.insert(handler.trim().to_owned());
+        }
+        pending.extend(node.children().iter().filter_map(|child| match child {
+            ibcmd_xml::XmlNode::Element(element) => Some(element),
+            _ => None,
+        }));
+    }
     let split = split_form_base_xml(xml)?;
     let has_base = split.is_some();
     let mut reader = quick_xml::Reader::from_str(xml);
@@ -259,6 +308,14 @@ pub fn without_adoption(
     }
     let own = split.map_or_else(|| xml.to_owned(), |(own, _)| own);
     let mut stand_ins = std::collections::BTreeMap::new();
+    let mut next_handler = 0;
+    let mut allocate_handler = || loop {
+        let candidate = format!("{STAND_IN}{next_handler}");
+        next_handler += 1;
+        if !handlers.contains(&candidate) {
+            break candidate;
+        }
+    };
     let mut out = String::with_capacity(own.len());
     let mut rest = own.as_str();
     while let Some(open) = rest.find("<Events>") {
@@ -268,7 +325,11 @@ pub fn without_adoption(
                 .find("</Events>")
                 .context("<Events> is not closed")?;
         out.push_str(&rest[..body_start]);
-        out.push_str(&folded_events(&rest[body_start..close], &mut stand_ins)?);
+        out.push_str(&folded_events(
+            &rest[body_start..close],
+            &mut stand_ins,
+            &mut allocate_handler,
+        )?);
         rest = &rest[close..];
     }
     out.push_str(rest);
@@ -294,6 +355,7 @@ pub fn without_adoption(
 fn folded_events(
     body: &str,
     stand_ins: &mut std::collections::BTreeMap<String, Bindings>,
+    allocate_handler: &mut impl FnMut() -> String,
 ) -> Result<String> {
     // (name, call type, handler) per line, in order.
     let mut lines = Vec::new();
@@ -389,7 +451,7 @@ fn folded_events(
         {
             bail!("unsupported ChangeAndValidate bindings for event {name}");
         }
-        let stand_in = format!("{STAND_IN}{}", stand_ins.len());
+        let stand_in = allocate_handler();
         stand_ins.insert(
             stand_in.clone(),
             group
@@ -502,4 +564,45 @@ pub fn with_call_type_blocks(
     }
     out.push_str(&plain[copied..]);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn compiles_interceptors_without_a_separate_base_form() {
+        for dialect in ["2.20", "2.21"] {
+            let source = format!(
+                r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="{dialect}">
+    <AutoCommandBar name="FormCommandBar" id="-1"/>
+    <Events>
+        <Event name="OnCreateAtServer" callType="ChangeAndValidate">ProbeValidate</Event>
+        <Event name="OnCreateAtServer" callType="After">ProbeFinish</Event>
+    </Events>
+    <Attributes/>
+</Form>"#
+            );
+            let body = crate::compile_native_form_body_through(source.as_bytes(), None, None, None)
+                .unwrap();
+            let types = ibcmd_form_body::form_event_call_types(&body);
+            assert_eq!(
+                types.get("OnCreateAtServer", "ProbeValidate"),
+                Some("ChangeAndValidate")
+            );
+            assert_eq!(types.get("OnCreateAtServer", "ProbeFinish"), Some("After"));
+        }
+    }
+
+    #[test]
+    fn chooses_a_placeholder_distinct_from_existing_handler_names() {
+        let source = format!(
+            r#"<Form><Events><Event name="OnOpen">{0}0</Event><Event name="OnCreateAtServer" callType="After">ProbeAfter</Event></Events></Form>"#,
+            super::STAND_IN
+        );
+        let (normalized, stand_ins) = super::without_adoption(&source).unwrap();
+        assert!(normalized.contains(&format!("name=\"OnOpen\">{0}0</Event>", super::STAND_IN)));
+        assert_eq!(
+            stand_ins.keys().collect::<Vec<_>>(),
+            [&format!("{}1", super::STAND_IN)]
+        );
+    }
 }
