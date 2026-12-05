@@ -271,14 +271,14 @@ impl RetainedPhysicalOwner {
         // including the calculation chart's standard collection properties.
         ensure!(
             attributes.iter().all(|member| {
-                !kind
+                !(kind
                     .xdto_standard()
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(&member.name))
-                    && !(kind == ObjectKind::CalculationChart
+                    || (kind == ObjectKind::CalculationChart
                         && calculation::CHART_XDTO_PROPERTIES
                             .iter()
-                            .any(|name| name.eq_ignore_ascii_case(&member.name)))
+                            .any(|name| name.eq_ignore_ascii_case(&member.name))))
             }),
             "retained physical owner attribute aliases a standard property"
         );

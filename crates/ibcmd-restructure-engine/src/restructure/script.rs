@@ -220,42 +220,6 @@ pub(crate) fn read_only_relation_guard(table: &PhysicalTable) -> String {
     sql
 }
 
-#[cfg(test)]
-mod companion_guard_tests {
-    use super::*;
-
-    #[test]
-    fn companion_guard_attests_identity_and_active_complete_ascending_indexes() {
-        let table = PhysicalTable {
-            name: "_Synthetic1".into(),
-            columns: vec![Column {
-                name: "_IDRRef".into(),
-                sql_type: SqlType::Reference,
-                nullable: false,
-                identity: false,
-            }],
-            inline_pk: Some("_IDRRef".into()),
-            indexes: Vec::new(),
-            implicit_prefix: 0,
-        };
-        let sql = read_only_relation_guard(&table);
-        for required in [
-            "TABLOCKX,HOLDLOCK",
-            "c.is_identity",
-            "c.is_computed",
-            "i.is_disabled",
-            "i.has_filter",
-            "i.is_hypothetical",
-            "ic.is_descending_key",
-            "ic.is_included_column",
-            "_IDRRef|binary|16|0|0|0|0|0",
-        ] {
-            assert!(sql.contains(required), "missing guard for {required}");
-        }
-        assert!(!sql.contains("CREATE TABLE") && !sql.contains("DROP TABLE"));
-    }
-}
-
 /// T-SQL that assigns to `@ext_<which>` the fingerprint of everything the extensions keep (S1-I,
 /// `restructure::extensions::fingerprint` in T-SQL): the `SchemaStorage` rows but the main one, the
 /// `Params` rows `DBNames*-Ext-*`, count and checksum of `_ExtensionsInfo`, `_ExtensionsRestruct` and
@@ -535,5 +499,41 @@ impl Plan {
             "the restructure changed what the extensions keep",
         );
         Ok(sql)
+    }
+}
+
+#[cfg(test)]
+mod companion_guard_tests {
+    use super::*;
+
+    #[test]
+    fn companion_guard_attests_identity_and_active_complete_ascending_indexes() {
+        let table = PhysicalTable {
+            name: "_Synthetic1".into(),
+            columns: vec![Column {
+                name: "_IDRRef".into(),
+                sql_type: SqlType::Reference,
+                nullable: false,
+                identity: false,
+            }],
+            inline_pk: Some("_IDRRef".into()),
+            indexes: Vec::new(),
+            implicit_prefix: 0,
+        };
+        let sql = read_only_relation_guard(&table);
+        for required in [
+            "TABLOCKX,HOLDLOCK",
+            "c.is_identity",
+            "c.is_computed",
+            "i.is_disabled",
+            "i.has_filter",
+            "i.is_hypothetical",
+            "ic.is_descending_key",
+            "ic.is_included_column",
+            "_IDRRef|binary|16|0|0|0|0|0",
+        ] {
+            assert!(sql.contains(required), "missing guard for {required}");
+        }
+        assert!(!sql.contains("CREATE TABLE") && !sql.contains("DROP TABLE"));
     }
 }
