@@ -8,6 +8,9 @@
 //! itself, from the facts `form_extension::form_adoption` reads;
 //! [`check_call_types`] checks those of the adopted form that has no base form record.)
 
+use ibcmd_form_body::form_body::InheritedFormTable;
+use std::collections::BTreeMap;
+
 const EOL: &str = "\r\n";
 
 /// Checks the call types the form writer spelled on an adopted form without
@@ -135,6 +138,7 @@ struct FormFacts {
     region_end: usize,
     max_id: i64,
     attribute_types: Vec<(String, String)>,
+    has_base_form: bool,
 }
 
 fn form_facts(lines: &[&str]) -> FormFacts {
@@ -176,12 +180,14 @@ fn form_facts(lines: &[&str]) -> FormFacts {
         region_end,
         max_id,
         attribute_types,
+        has_base_form: base_form < lines.len(),
     }
 }
 
 const DYNAMIC_LIST: &str = "cfg:DynamicList";
 const VALUE_LIST: &str = "v8:ValueListType";
 const VALUE_TREE: &str = "v8:ValueTree";
+const SETTINGS_COMPOSER: &str = "dcsset:SettingsComposer";
 
 /// The properties a dynamic-list table always writes, in the order it writes
 /// them (between its own properties and its context menu).
@@ -210,6 +216,7 @@ struct Upgrade<'a> {
     next_id: i64,
     out: Vec<String>,
     changed: bool,
+    inherited_tables: Option<&'a BTreeMap<String, InheritedFormTable>>,
 }
 
 impl<'a> Upgrade<'a> {
@@ -328,7 +335,7 @@ impl<'a> Upgrade<'a> {
         // The native three-build Coverage CFE and a census of 205 directly
         // bound value-tree tables (173 forms) all omit the nil RowFilter.
         let source_type = data_path
-            .filter(|path| !path.contains('.'))
+            .and_then(|path| path.split('.').next())
             .and_then(|path| {
                 self.facts
                     .attribute_types
@@ -339,11 +346,12 @@ impl<'a> Upgrade<'a> {
         let is_dynamic_list = source_type == Some(DYNAMIC_LIST);
         let supports_row_filter = match data_path {
             None => false,
-            Some(path) if path.contains('.') => true,
+            Some(path) if path.contains('.') => source_type != Some(SETTINGS_COMPOSER),
             Some(_) => source_type
                 .is_some_and(|name| !matches!(name, DYNAMIC_LIST | VALUE_LIST | VALUE_TREE)),
         };
         let needs_row_filter = supports_row_filter && !child_names.contains(&"RowFilter");
+        let inherits_live_row_filter = self.inherits_table_binding(&tag, data_path);
         let needs_dynamic_list_defaults = is_dynamic_list && !child_names.contains(&"AutoRefresh");
         let has_tooltip = child_names.contains(&"ExtendedTooltip");
         self.out.push(self.lines[start].to_owned());
@@ -359,7 +367,7 @@ impl<'a> Upgrade<'a> {
                         }
                         self.push_line(depth + 1, DYNAMIC_LIST_LAST_DEFAULT);
                     }
-                    if needs_row_filter {
+                    if needs_row_filter && !inherits_live_row_filter {
                         self.push_line(depth + 1, "<RowFilter xsi:nil=\"true\"/>");
                     }
                     self.emit_range(child, child_end + 1);
@@ -377,6 +385,21 @@ impl<'a> Upgrade<'a> {
             }
         }
         self.out.push(self.lines[end].to_owned());
+    }
+
+    fn inherits_table_binding(&self, tag: &StartTag<'_>, data_path: Option<&str>) -> bool {
+        let Some(tables) = self.inherited_tables.filter(|_| self.facts.has_base_form) else {
+            return false;
+        };
+        let Some(table) = attribute(tag.attributes, "id").and_then(|id| tables.get(id)) else {
+            return false;
+        };
+        let name = attribute(tag.attributes, "name")
+            .and_then(|name| quick_xml::escape::unescape(name).ok());
+        let path = data_path.and_then(|path| quick_xml::escape::unescape(path).ok());
+        name.as_deref() == Some(table.name.as_str())
+            && path.is_some()
+            && path.as_deref() == table.data_path.as_deref()
     }
 
     fn emit_addition(&mut self, start: usize, end: usize) {
@@ -417,11 +440,15 @@ impl<'a> Upgrade<'a> {
 ///   view-status and search-control additions gets a context menu and an
 ///   extended tooltip;
 /// * a command bar without an extended tooltip gets one;
-/// * a table over a dynamic list gets the list settings, any other table that
-///   can filter its rows gets `<RowFilter xsi:nil="true"/>`.
+/// * a table over a dynamic list gets the list settings. Other tables that
+///   can filter their rows get `<RowFilter xsi:nil="true"/>`, except for a
+///   live adopted control with the same binding in the main form.
 ///
 /// The ids are taken in document order from the largest item id plus one.
-pub(crate) fn upgrade_items(xml: &str) -> Option<String> {
+pub(crate) fn upgrade_items(
+    xml: &str,
+    inherited_tables: Option<&BTreeMap<String, InheritedFormTable>>,
+) -> Option<String> {
     let lines: Vec<&str> = xml.split(EOL).collect();
     let facts = form_facts(&lines);
     let region_end = facts.region_end;
@@ -431,6 +458,7 @@ pub(crate) fn upgrade_items(xml: &str) -> Option<String> {
         facts,
         out: Vec::with_capacity(lines.len() + 16),
         changed: false,
+        inherited_tables,
     };
     upgrade.emit_range(0, region_end);
     if !upgrade.changed {
@@ -454,7 +482,7 @@ mod tests {
         let xml = crlf(
             "<Form>\n\t<ChildItems>\n\t\t<CommandBar name=\"Панель\" id=\"33\">\n\t\t\t<ChildItems>\n\t\t\t\t<Button name=\"Кнопка\" id=\"34\"/>\n\t\t\t</ChildItems>\n\t\t</CommandBar>\n\t</ChildItems>\n\t<Attributes>\n\t</Attributes>\n</Form>",
         );
-        let upgraded = upgrade_items(&xml).unwrap();
+        let upgraded = upgrade_items(&xml, None).unwrap();
         assert!(upgraded.contains(
             "\t\t\t<ExtendedTooltip name=\"ПанельРасширеннаяПодсказка\" id=\"35\"/>\r\n\t\t\t<ChildItems>"
         ));
@@ -465,7 +493,7 @@ mod tests {
         let xml = crlf(
             "<Form>\n\t<ChildItems>\n\t\t<Table name=\"Т\" id=\"1\">\n\t\t\t<DataPath>Объект.Строки</DataPath>\n\t\t\t<ContextMenu name=\"ТКонтекстноеМеню\" id=\"2\"/>\n\t\t\t<AutoCommandBar name=\"ТКоманднаяПанель\" id=\"3\"/>\n\t\t\t<SearchStringAddition name=\"ТСтрокаПоиска\" id=\"4\">\n\t\t\t\t<AdditionSource>\n\t\t\t\t\t<Item>Т</Item>\n\t\t\t\t</AdditionSource>\n\t\t\t</SearchStringAddition>\n\t\t</Table>\n\t</ChildItems>\n\t<Attributes>\n\t</Attributes>\n</Form>",
         );
-        let upgraded = upgrade_items(&xml).unwrap();
+        let upgraded = upgrade_items(&xml, None).unwrap();
         let expected = crlf(
             "\t\t\t<DataPath>Объект.Строки</DataPath>\n\t\t\t<RowFilter xsi:nil=\"true\"/>\n\t\t\t<ContextMenu name=\"ТКонтекстноеМеню\" id=\"2\"/>\n\t\t\t<AutoCommandBar name=\"ТКоманднаяПанель\" id=\"3\"/>\n\t\t\t<ExtendedTooltip name=\"ТРасширеннаяПодсказка\" id=\"5\"/>\n\t\t\t<SearchStringAddition name=\"ТСтрокаПоиска\" id=\"4\">\n\t\t\t\t<AdditionSource>\n\t\t\t\t\t<Item>Т</Item>\n\t\t\t\t</AdditionSource>\n\t\t\t\t<ContextMenu name=\"ТСтрокаПоискаКонтекстноеМеню\" id=\"6\"/>\n\t\t\t\t<ExtendedTooltip name=\"ТСтрокаПоискаРасширеннаяПодсказка\" id=\"7\"/>\n\t\t\t</SearchStringAddition>",
         );
@@ -482,7 +510,7 @@ mod tests {
             let xml = crlf(&format!(
                 "<Form>\n\t<ChildItems>\n\t\t<Table name=\"Grid\" id=\"1\">\n\t\t\t<DataPath>Rows</DataPath>\n\t\t\t<ContextMenu name=\"Menu\" id=\"2\"/>\n\t\t\t<AutoCommandBar name=\"Bar\" id=\"3\"/>\n\t\t</Table>\n\t</ChildItems>\n\t<Attributes>\n\t\t<Attribute name=\"Rows\" id=\"1\">\n\t\t\t<Type>\n\t\t\t\t<v8:Type>{kind}</v8:Type>\n\t\t\t</Type>\n\t\t</Attribute>\n\t</Attributes>\n</Form>"
             ));
-            let upgraded = upgrade_items(&xml).unwrap();
+            let upgraded = upgrade_items(&xml, None).unwrap();
             assert_eq!(
                 upgraded.contains("<RowFilter xsi:nil=\"true\"/>"),
                 expected,
@@ -492,11 +520,63 @@ mod tests {
     }
 
     #[test]
+    fn settings_composer_tables_do_not_gain_row_filter() {
+        let xml = crlf(
+            "<Form>\n\t<ChildItems>\n\t\t<Table name=\"Grid\" id=\"1\">\n\t\t\t<DataPath>Composer.Settings.Filter</DataPath>\n\t\t\t<ContextMenu name=\"Menu\" id=\"2\"/>\n\t\t\t<AutoCommandBar name=\"Bar\" id=\"3\"/>\n\t\t</Table>\n\t</ChildItems>\n\t<Attributes>\n\t\t<Attribute name=\"Composer\" id=\"1\">\n\t\t\t<Type>\n\t\t\t\t<v8:Type>dcsset:SettingsComposer</v8:Type>\n\t\t\t</Type>\n\t\t</Attribute>\n\t</Attributes>\n</Form>",
+        );
+        let upgraded = upgrade_items(&xml, None).unwrap();
+        assert!(!upgraded.contains("<RowFilter"), "{upgraded}");
+    }
+
+    #[test]
     fn a_complete_form_is_left_alone() {
         let xml = crlf(
             "<Form>\n\t<ChildItems>\n\t\t<CommandBar name=\"Панель\" id=\"33\">\n\t\t\t<ExtendedTooltip name=\"ПанельРасширеннаяПодсказка\" id=\"35\"/>\n\t\t</CommandBar>\n\t</ChildItems>\n</Form>",
         );
-        assert!(upgrade_items(&xml).is_none());
+        assert!(upgrade_items(&xml, None).is_none());
+    }
+
+    #[test]
+    fn live_inherited_row_filter_keeps_only_the_explicit_property() {
+        let xml = crlf(concat!(
+            "<Form>\n\t<ChildItems>\n\t\t<Table name=\"Grid\" id=\"7\">\n",
+            "\t\t\t<DataPath>Object.Goods</DataPath>\n",
+            "\t\t\t<ContextMenu name=\"Menu\" id=\"8\"/>\n",
+            "\t\t\t<AutoCommandBar name=\"Bar\" id=\"9\"/>\n",
+            "\t\t</Table>\n\t</ChildItems>\n\t<BaseForm version=\"2.20\">\n",
+            "\t\t<ChildItems>\n\t\t\t<Table name=\"Grid\" id=\"7\">\n",
+            "\t\t\t\t<RowFilter xsi:nil=\"true\"/>\n\t\t\t</Table>\n",
+            "\t\t</ChildItems>\n\t</BaseForm>\n</Form>",
+        ));
+        let tables = BTreeMap::from([(
+            "7".to_owned(),
+            InheritedFormTable {
+                name: "Grid".into(),
+                data_path: Some("Object.Goods".into()),
+                dynamic_list: false,
+                excluded_commands: Default::default(),
+            },
+        )]);
+        let live = |xml: &str| {
+            let upgraded = upgrade_items(xml, Some(&tables)).unwrap();
+            let at = upgraded.find("\t<BaseForm").unwrap();
+            assert!(upgraded[at..].contains("<RowFilter xsi:nil=\"true\"/>"));
+            upgraded[..at].to_owned()
+        };
+        assert!(!live(&xml).contains("<RowFilter"));
+        assert!(live(&xml.replace("Object.Goods", "Object.Services")).contains("<RowFilter"));
+        assert!(
+            live(&xml.replace(
+                "<Table name=\"Grid\" id=\"7\">",
+                "<Table name=\"Other\" id=\"7\">"
+            ))
+            .contains("<RowFilter")
+        );
+        let explicit = xml.replace(
+            "\t\t\t<ContextMenu",
+            "\t\t\t<RowFilter xsi:nil=\"true\"/>\r\n\t\t\t<ContextMenu",
+        );
+        assert_eq!(live(&explicit).matches("<RowFilter").count(), 1);
     }
 
     #[test]

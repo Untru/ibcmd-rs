@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<form:Form xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:form="http://g5.1c.ru/v8/dt/form">
+  <items xsi:type="form:FormField"><name>ProbeValue</name><visible>false</visible></items>
+  <items xsi:type="form:FormGroup"><name>ProbeOptions</name><visible>false</visible></items>
+  <items xsi:type="form:Table"><name>ProbeRows</name><visible>false</visible></items>
+  <autoCommandBar>
+    <items xsi:type="form:Button"><name>ProbeButton</name><representation>Text</representation></items>
+  </autoCommandBar>
+  <autoTitle>false</autoTitle>
+  <parameters>
+    <name>ProbeParameter</name>
+    <valueType><types>String</types><stringQualifiers><length>0</length></stringQualifiers></valueType>
+  </parameters>
+</form:Form>

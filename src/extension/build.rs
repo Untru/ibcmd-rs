@@ -16,7 +16,10 @@ use ibcmd_core::storage::{
 use std::collections::BTreeMap;
 use std::path::Path;
 
-mod source_equivalence;
+use super::adopted_type_witness::{self, DescriptorOverrides};
+use super::inherited_form_body::ProjectedForms;
+
+pub(crate) mod source_equivalence;
 
 pub(crate) struct Compilation {
     pub patch: StoragePatch,
@@ -25,23 +28,31 @@ pub(crate) struct Compilation {
     pub metadata_files: usize,
     pub asset_files: usize,
     pub non_source_files: usize,
+    pub materialized_form_assets: Vec<String>,
 }
-pub(crate) fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
-    patch_with_base(root, version, None)
+#[cfg(test)]
+fn patch(root: &Path, version: InfobaseConfigSourceVersion) -> Result<Compilation> {
+    patch_with_context(root, version, None, None)
 }
 
-pub(crate) fn patch_with_base(
+pub(crate) fn patch_with_context(
     root: &Path,
     version: InfobaseConfigSourceVersion,
     base_source: Option<&Path>,
+    extension_source: Option<&Path>,
 ) -> Result<Compilation> {
     let base = base_source
         .map(|root| super::base_context::read(root, version))
         .transpose()?;
+    let overrides = extension_source
+        .map(|witness| adopted_type_witness::prepare(root, witness, version))
+        .transpose()?
+        .unwrap_or_default();
     let stage = crate::mssql::empty_stage::prepare_empty_stage_with_base(
         root,
         Some(version.as_str()),
         base.as_ref(),
+        Some(&overrides),
     )?;
     if !stage.context.extension {
         bail!("CFE compilation requires an extension source package");
@@ -92,7 +103,9 @@ pub(crate) fn patch_with_base(
         &entries,
         version,
         base.as_ref(),
-        &stage.context.descriptors.index,
+        &stage.context.descriptors,
+        &overrides,
+        &stage.projected_forms,
     )?;
     let retained: usize = entries.values().map(Vec::len).sum();
     let patch = entries
@@ -118,6 +131,14 @@ pub(crate) fn patch_with_base(
         })
         .count();
     let source_files = stage.tree_files.len() - non_source_files;
+    let materialized_form_assets = stage
+        .projected_forms
+        .keys()
+        .map(|path| {
+            path.strip_prefix(root)
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(Compilation {
         patch: StoragePatch::with_retained_byte_limit(patch, retained.saturating_mul(2))?,
         retained,
@@ -125,6 +146,7 @@ pub(crate) fn patch_with_base(
         metadata_files,
         asset_files: source_files.saturating_sub(metadata_files),
         non_source_files,
+        materialized_form_assets,
     })
 }
 
@@ -320,6 +342,7 @@ fn collect_headers(
                     let id = state_guid(&e.name, name)?;
                     let code = match state {
                         "Extended" => 3,
+                        "Notify" if e.name == "EventSubscription" && name == "Source" => 4,
                         "MultiState" => {
                             if p.child(name).and_then(|p| p.child("CheckValue")).is_some() {
                                 2
@@ -328,6 +351,11 @@ fn collect_headers(
                             }
                         }
                         "Controlled" | "Checked" => 2,
+                        "Notify"
+                            if e.name == "Attribute" && name == "ExtendedConfigurationObject" =>
+                        {
+                            4
+                        }
                         other => bail!("unsupported extension property state {other}"),
                     };
                     states.insert(id.into(), code);
@@ -422,6 +450,16 @@ fn fill_uncontrolled(e: &mut Element) {
         if let Some(p) = e.children.iter_mut().find(|p| p.name == "Properties") {
             let defaults: &[(&str, &str)] = match e.name.as_str() {
                 "CommonModule" => &[("ReturnValuesReuse", "DontUse")],
+                "CommandGroup" => &[("Representation", "Auto")],
+                "CommonAttribute" => &[
+                    ("FullTextSearch", "Use"),
+                    ("DataSeparation", "DontUse"),
+                    ("AutoUse", "DontUse"),
+                    ("UsersSeparation", "DontUse"),
+                    ("AuthenticationSeparation", "DontUse"),
+                    ("SeparatedDataUse", "Independently"),
+                    ("ConfigurationExtensionsSeparation", "DontUse"),
+                ],
                 "CommonCommand" | "Command" => &[
                     ("Group", "0:00000000-0000-0000-0000-000000000000"),
                     ("Representation", "Auto"),
@@ -440,6 +478,35 @@ fn fill_uncontrolled(e: &mut Element) {
                         ..Default::default()
                     });
                 }
+            }
+            if e.name == "StyleItem" && p.child("Type").is_none() && p.child("Value").is_none() {
+                // An unmodified adopted style item stores the platform's black
+                // colour placeholder; these fields remain uncontrolled.
+                p.children.push(Element {
+                    name: "Type".into(),
+                    text: "Color".into(),
+                    ..Default::default()
+                });
+            }
+            if matches!(
+                e.name.as_str(),
+                "ExchangePlan" | "ChartOfCharacteristicTypes"
+            ) && p.child("InputByString").is_none()
+                && let Some(name) = p.child_text("Name")
+            {
+                let input_fields = ["Description", "Code"]
+                    .into_iter()
+                    .map(|field| Element {
+                        name: "Field".into(),
+                        text: format!("{}.{name}.StandardAttribute.{field}", e.name),
+                        ..Default::default()
+                    })
+                    .collect();
+                p.children.push(Element {
+                    name: "InputByString".into(),
+                    children: input_fields,
+                    ..Default::default()
+                });
             }
             if e.name == "StyleItem" && p.child("Value").is_none() {
                 let value = match p.child_text("Type") {
@@ -506,7 +573,9 @@ fn verify_source(
     entries: &BTreeMap<String, Vec<u8>>,
     version: InfobaseConfigSourceVersion,
     base: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
-    source_index: &crate::metadata_model::index::ConfigIndex,
+    descriptors: &DescriptorContext,
+    expected_overrides: &DescriptorOverrides,
+    projected_forms: &ProjectedForms,
 ) -> Result<()> {
     let out = ExportScratch(std::env::temp_dir().join(format!(
         "ibcmd-cfe-build-{}-{}",
@@ -550,7 +619,31 @@ fn verify_source(
         }
         Ok(files)
     }
-    let expected = files(root)?;
+    let mut expected = files(root)?;
+    for (path, bytes) in expected_overrides {
+        let relative = path
+            .strip_prefix(root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let entry = expected
+            .get_mut(&relative)
+            .context("missing completed source descriptor")?;
+        *entry = bytes.as_ref().clone();
+    }
+    for (path, bytes) in projected_forms {
+        let relative = path
+            .strip_prefix(root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if expected
+            .insert(relative.clone(), bytes.as_ref().clone())
+            .is_some()
+        {
+            bail!(
+                "a source file appeared where an inherited form layout was projected: {relative}"
+            );
+        }
+    }
     let actual = files(&out.0)?;
     let names = expected
         .keys()
@@ -561,9 +654,32 @@ fn verify_source(
         .filter(|n| match (expected.get(*n), actual.get(*n)) {
             (Some(expected), Some(actual)) if expected == actual => false,
             (Some(expected), Some(actual)) if n.ends_with(".xml") => {
-                !source_equivalence::native_normalization(expected, actual, base, |name| {
-                    source_index.generated_types.contains_key(name)
-                })
+                let role_rights = n
+                    .strip_prefix("Roles/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(_, path)| path == "Ext/Rights.xml");
+                !(source_equivalence::native_normalization(expected, actual, base, |name| {
+                    descriptors.index.generated_types.contains_key(name)
+                }) || (n.ends_with("/Ext/Template.xml")
+                    && ibcmd_xml::source_defaults::spreadsheet_source_input_equal(
+                        expected, actual,
+                    ))
+                    || (n.ends_with("/Ext/Form.xml")
+                        && form_source_roundtrip_matches(root, n, expected, actual, descriptors)
+                            .unwrap_or(false))
+                    || (role_rights
+                        && crate::compiler::bodies::role_rights_writer::source_input_matches(
+                            expected,
+                            actual,
+                            descriptors.source.role_rights_source(),
+                        )
+                        .unwrap_or(false)))
+            }
+            (Some(expected), Some(actual))
+                if n.split_once("/Ext/Help/")
+                    .is_some_and(|(_, name)| name.ends_with(".html") && !name.contains('/')) =>
+            {
+                !crate::module_blob::help_html_source_input_equal(expected, actual)
             }
             _ => true,
         })
@@ -579,9 +695,166 @@ fn verify_source(
     }
     Ok(())
 }
+
+fn form_source_roundtrip_matches(
+    root: &Path,
+    relative: &str,
+    expected: &[u8],
+    actual: &[u8],
+    descriptors: &DescriptorContext,
+) -> Result<bool> {
+    use ibcmd_xml::{equal_ignoring_source_formatting, source_defaults};
+    use std::borrow::Cow;
+
+    if equal_ignoring_source_formatting(expected, actual) {
+        return Ok(true);
+    }
+    let mut expected = Cow::Borrowed(expected);
+    if descriptors.source.has_external_form_sources()
+        && let Some(owner) = relative.strip_suffix("/Ext/Form.xml")
+    {
+        let descriptor = std::fs::read(root.join(format!("{owner}.xml")))?;
+        if let Some(main_uuid) = super::inherited_form_body::adopted_form_base_uuid(&descriptor)?
+            && let Some(main) = descriptors.source.external_form_source(&main_uuid)?
+        {
+            if let Some(projected) =
+                source_defaults::project_stale_base_form_commands(&expected, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+            if let Some(projected) =
+                source_defaults::project_inherited_form_dynamic_list_paths(&expected, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+            if let Some(projected) =
+                source_defaults::project_inherited_form_row_pictures(&expected, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+            if let Some(projected) =
+                source_defaults::project_form_bound_write_events(&expected, actual, &main)
+            {
+                expected = Cow::Owned(projected);
+            }
+        }
+    }
+    for project in [
+        source_defaults::project_implicit_button_command_names,
+        source_defaults::project_form_structural_readback,
+    ] {
+        if let Some(projected) = project(&expected, actual) {
+            expected = Cow::Owned(projected);
+        }
+    }
+    if let Some(projected) =
+        source_defaults::project_choice_list_readback(&expected, actual, |name| {
+            ibcmd_form_writer::native_choice_list_reference(name, Some(&descriptors.source))
+                .ok()
+                .map(|(type_id, value_id)| format!("{type_id}.{value_id}"))
+        })
+    {
+        expected = Cow::Owned(projected);
+    }
+    if let Some(projected) = source_defaults::project_excluded_table_button_command_names(
+        &expected,
+        actual,
+        |path, command| {
+            use ibcmd_form_native::table_item_standard_command_uuid;
+            use ibcmd_form_schema::FormTableSchema;
+
+            let flat =
+                table_item_standard_command_uuid(FormTableSchema::XML_TAG, false, path, command)?;
+            let dynamic =
+                table_item_standard_command_uuid(FormTableSchema::XML_TAG, true, path, command)?;
+            (flat == dynamic).then_some(flat)
+        },
+    ) {
+        expected = Cow::Owned(projected);
+    }
+    let exact_form = |expected: &[u8]| {
+        equal_ignoring_source_formatting(expected, actual)
+            || source_defaults::form_source_input_equal(expected, actual)
+    };
+    Ok(exact_form(&expected)
+        || source_defaults::project_implicit_form_control_services(&expected)
+            .is_some_and(|projected| exact_form(&projected)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cfe_readback_combines_proven_form_spellings_and_checks_other_properties() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.21").unwrap();
+        let form = |command: &str, event: &str| {
+            format!(
+                concat!(
+                    "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform' version='2.20'>",
+                    "<Events><Event name='{}' callType='After'>HandleWrite</Event></Events>",
+                    "<ChildItems><Button name='Confirm' id='1'><Type>UsualButton</Type>{}</Button></ChildItems>",
+                    "</Form>"
+                ),
+                event, command
+            )
+        };
+        let source = form("", "AfterWriteAtServer");
+        let native = form(
+            "<CommandName>0</CommandName>",
+            "213d1900-dcad-4616-9f20-3f077156a40f",
+        );
+        let compare = |actual: &str| {
+            form_source_roundtrip_matches(
+                &root.0,
+                "CommonForms/Example/Ext/Form.xml",
+                source.as_bytes(),
+                actual.as_bytes(),
+                &context,
+            )
+            .unwrap()
+        };
+        assert!(compare(&native));
+        assert!(!compare(&native.replace("HandleWrite", "DifferentHandler")));
+        assert!(!compare(&native.replace(">0<", ">1<")));
+        assert!(!compare(&native.replace("name='Confirm'", "name='Wrong'")));
+    }
+
+    #[test]
+    fn root_form_and_style_are_controlled_when_present() {
+        let root = source_fixture();
+        let context = DescriptorContext::new(&root.0, "2.21").unwrap();
+        let xml = "<MetaDataObject><Configuration uuid=\"10000000-0000-4000-8000-000000000001\"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Test</Name><Comment/><DefaultSearchForm/><DefaultStyle/></Properties></Configuration></MetaDataObject>";
+        let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
+        let mut headers = BTreeMap::new();
+        collect_headers(doc.object().unwrap(), &context, &mut headers).unwrap();
+        let header = headers.values().next().unwrap();
+        let encoded = format!("{header:?}");
+        assert!(encoded.contains("5e3c8a23-7453-4785-a338-2c0d78700e74"));
+        assert!(encoded.contains("ac8f7099-e6c4-4a11-aa97-26105d03cfbc"));
+    }
+
+    #[test]
+    fn adopted_style_item_without_type_uses_native_uncontrolled_default() {
+        let xml = "<MetaDataObject><StyleItem uuid=\"10000000-0000-4000-8000-000000000001\"><Properties><ObjectBelonging>Adopted</ObjectBelonging><Name>Style</Name><Comment/></Properties></StyleItem></MetaDataObject>";
+        let document = MetadataXml::parse(xml.as_bytes()).unwrap();
+        let mut element = document.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        assert_eq!(
+            element
+                .path(&["Properties", "Type"])
+                .map(|x| x.text.as_str()),
+            Some("Color")
+        );
+        assert_eq!(
+            element
+                .path(&["Properties", "Value"])
+                .map(|x| x.text.as_str()),
+            Some("web:Black")
+        );
+    }
+
     fn source_fixture() -> ExportScratch {
         let root = ExportScratch(
             std::env::temp_dir().join(format!("ibcmd-cfe-builder-test-{}", uuid::Uuid::new_v4())),
@@ -621,6 +894,62 @@ mod tests {
             assert!(!names.contains(forbidden));
         }
     }
+    #[test]
+    fn adopted_metadata_fills_uncontrolled_encoder_values() {
+        let input = r#"<MetaDataObject version="2.20">
+          <CommonAttribute><Properties><ObjectBelonging>Adopted</ObjectBelonging>
+          <FullTextSearch>DontUse</FullTextSearch></Properties></CommonAttribute>
+        </MetaDataObject>"#;
+        let doc = MetadataXml::parse(input.as_bytes()).unwrap();
+        let mut element = doc.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        let properties = element.child("Properties").unwrap();
+        assert_eq!(properties.child_text("FullTextSearch"), Some("DontUse"));
+        assert_eq!(properties.child_text("DataSeparation"), Some("DontUse"));
+        assert_eq!(
+            properties.child_text("SeparatedDataUse"),
+            Some("Independently")
+        );
+        let group = input.replace("CommonAttribute", "CommandGroup");
+        let doc = MetadataXml::parse(group.as_bytes()).unwrap();
+        let mut element = doc.object().unwrap().clone();
+        fill_uncontrolled(&mut element);
+        assert_eq!(
+            element
+                .child("Properties")
+                .unwrap()
+                .child_text("Representation"),
+            Some("Auto")
+        );
+    }
+
+    #[test]
+    fn adopted_reference_metadata_fills_the_native_search_order() {
+        for kind in ["ExchangePlan", "ChartOfCharacteristicTypes"] {
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind}><Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging><Name>Sample</Name>
+                </Properties></{kind}></MetaDataObject>"#,
+            );
+            let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
+            let mut element = doc.object().unwrap().clone();
+            fill_uncontrolled(&mut element);
+            let fields = element
+                .path(&["Properties", "InputByString"])
+                .unwrap()
+                .children_named("Field")
+                .map(|field| field.text.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                fields,
+                [
+                    format!("{kind}.Sample.StandardAttribute.Description"),
+                    format!("{kind}.Sample.StandardAttribute.Code"),
+                ]
+            );
+        }
+    }
+
     #[test]
     fn unknown_controlled_property_is_refused_instead_of_dropped() {
         let root = source_fixture();

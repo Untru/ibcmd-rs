@@ -110,6 +110,12 @@ pub(crate) fn compile_source_rows_offline_with_base(
             .and_then(|properties| properties.child_text("ObjectBelonging"))
             .map(str::trim)
             == Some("Adopted");
+        // Adopted common modules carry only their controlled fields. The
+        // ordinary metadata overlay expects a complete descriptor, including
+        // unchecked flags that native extension XML omits.
+        if adopted && properties.kind == "CommonModule" {
+            return Ok(false);
+        }
         // A subsystem is compiled whole from its XML: the patch of its base
         // row keeps the base's content list and does not reach a nested
         // subsystem (#417: an edited content, top-level or nested, did not
@@ -780,6 +786,22 @@ mod tests {
         assert_eq!(
             super::with_call_type_blocks(&block, &stand_ins),
             "{2,a,\"Перед\",b,\"\",1,0,a,0,2,\"\",0,b,0,2,\"После\",1}"
+        );
+    }
+
+    #[test]
+    fn an_adopted_form_writes_change_and_validate_before_the_after_handler() {
+        let xml = "<Form><Events><Event name=\"OnCreateAtServer\" callType=\"ChangeAndValidate\">Validate</Event><Event name=\"OnCreateAtServer\" callType=\"After\">Finish</Event></Events></Form>";
+        let (_, stand_ins) = super::without_adoption(xml).unwrap();
+        let stand_in = format!("{}0", super::STAND_IN);
+        let block = format!("{{1,e,\"{stand_in}\",1,0,e,0,1}}");
+        assert_eq!(
+            super::with_call_type_blocks(&block, &stand_ins),
+            r#"{1,e,"Validate",1,0,e,3,2,"Finish",1}"#
+        );
+        assert!(
+            super::without_adoption(&xml.replace("callType=\"After\"", "callType=\"Before\""))
+                .is_err()
         );
     }
 

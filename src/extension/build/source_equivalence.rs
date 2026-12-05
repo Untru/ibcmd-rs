@@ -2,7 +2,8 @@
 //!
 //! The native round trip may change the QName spelling of a type reference,
 //! write a proven external type as TypeId, or supply a missing independent
-//! register dimension's TypeReductionMode. Compare every other byte, rather
+//! register dimension's TypeReductionMode, or restore the evidenced defaults
+//! of enum and catalog standard attributes. Compare every other byte, rather
 //! than canonicalizing the entire XML document.
 
 use crate::mssql_dump::extension::ResolvedIndexes;
@@ -16,6 +17,7 @@ use std::ops::Range;
 const MD: &[u8] = b"http://v8.1c.ru/8.3/MDClasses";
 const CORE: &[u8] = b"http://v8.1c.ru/8.1/data/core";
 const CURRENT: &[u8] = b"http://v8.1c.ru/8.1/data/enterprise/current-config";
+const XR: &[u8] = b"http://v8.1c.ru/8.3/xcf/readable";
 
 struct Node {
     namespace: Vec<u8>,
@@ -133,6 +135,61 @@ impl<'a> Document<'a> {
         })
     }
 
+    fn event_sources(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.iter().filter(|node| {
+            node.is(MD, b"Source")
+                && self
+                    .parent(node)
+                    .filter(|parent| parent.is(MD, b"Properties"))
+                    .and_then(|properties| self.parent(properties))
+                    .is_some_and(|owner| {
+                        owner.parent == Some(0) && owner.is(MD, b"EventSubscription")
+                    })
+        })
+    }
+
+    fn is_permutable_member_type(&self, node: &Node) -> bool {
+        let Some((field, owner)) = self
+            .parent(node)
+            .filter(|parent| parent.is(MD, b"Properties"))
+            .and_then(|properties| self.parent(properties))
+            .and_then(|field| {
+                self.parent(field)
+                    .filter(|parent| parent.is(MD, b"ChildObjects"))
+                    .and_then(|children| self.parent(children))
+                    .map(|owner| (field, owner))
+            })
+        else {
+            return false;
+        };
+        owner.parent == Some(0)
+            && ((owner.is(MD, b"Catalog") && field.is(MD, b"Attribute"))
+                || (owner.is(MD, b"InformationRegister") && field.is(MD, b"Dimension")))
+    }
+
+    /// The separators are exact lexical whitespace. No qualifiers, members
+    /// with attributes, comments or mixed text may be hidden by reordering.
+    fn list_separators(&self, node: &Node) -> Option<Vec<&'a [u8]>> {
+        if node.children.len() < 2 || !node.attrs.is_empty() {
+            return None;
+        }
+        let mut separators = Vec::with_capacity(node.children.len() + 1);
+        let mut start = node.open_end;
+        for id in &node.children {
+            let child = &self.nodes[*id];
+            if !child.children.is_empty() {
+                return None;
+            }
+            separators.push(self.bytes.get(start..child.start)?);
+            start = child.end;
+        }
+        separators.push(self.bytes.get(start..node.close_start)?);
+        separators
+            .iter()
+            .all(|bytes| bytes.iter().all(u8::is_ascii_whitespace))
+            .then_some(separators)
+    }
+
     fn dimensions(&self) -> impl Iterator<Item = &Node> {
         self.nodes.iter().filter(|node| {
             if !node.is(MD, b"Properties") {
@@ -147,6 +204,45 @@ impl<'a> Document<'a> {
             };
             self.parent(children)
                 .is_some_and(|p| p.is(MD, b"InformationRegister") && p.parent == Some(0))
+        })
+    }
+
+    fn reference_standard_attributes(&self) -> impl Iterator<Item = &Node> {
+        self.nodes.iter().filter(|node| {
+            if !node.is(XR, b"StandardAttribute") || node.attrs.len() != 1 {
+                return false;
+            }
+            if node.attrs[0].0 != b"name" {
+                return false;
+            }
+            let Some(attributes) = self
+                .parent(node)
+                .filter(|p| p.is(MD, b"StandardAttributes"))
+            else {
+                return false;
+            };
+            let Some(properties) = self.parent(attributes).filter(|p| p.is(MD, b"Properties"))
+            else {
+                return false;
+            };
+            self.parent(properties).is_some_and(|p| {
+                p.parent == Some(0)
+                    && ((p.is(MD, b"Enum")
+                        && matches!(node.attrs[0].1.as_slice(), b"Ref" | b"Order"))
+                        || (p.is(MD, b"Catalog")
+                            && matches!(
+                                node.attrs[0].1.as_slice(),
+                                b"PredefinedDataName"
+                                    | b"Predefined"
+                                    | b"Ref"
+                                    | b"DeletionMark"
+                                    | b"IsFolder"
+                                    | b"Owner"
+                                    | b"Parent"
+                                    | b"Description"
+                                    | b"Code"
+                            )))
+            })
         })
     }
 
@@ -255,6 +351,57 @@ impl<'a> Document<'a> {
     }
 }
 
+/// A TypeDescription writes these symbolic members in UUID order. Its
+/// descriptor presentation can differ in order, but only the exact
+/// same members are interchangeable at these evidenced source sites.
+fn symbolic_type_permutation(
+    input: &Document<'_>,
+    left: &Node,
+    output: &Document<'_>,
+    right: &Node,
+    base: Option<&ResolvedIndexes>,
+    has_own_type: &impl Fn(&str) -> bool,
+) -> bool {
+    if left.name != right.name
+        || input.bytes.get(left.start..left.open_end)
+            != output.bytes.get(right.start..right.open_end)
+        || input.bytes.get(left.close_start..left.end)
+            != output.bytes.get(right.close_start..right.end)
+        || !input
+            .list_separators(left)
+            .zip(output.list_separators(right))
+            .is_some_and(|(left, right)| left == right)
+    {
+        return false;
+    }
+    let source_names = left
+        .children
+        .iter()
+        .map(|id| input.current_qname(&input.nodes[*id]).map(|(_, name)| name))
+        .collect::<Option<Vec<_>>>();
+    let output_names = right
+        .children
+        .iter()
+        .map(|id| {
+            let member = &output.nodes[*id];
+            output
+                .current_qname(member)
+                .map(|(_, name)| name)
+                .or_else(|| {
+                    let id = output.type_id(member)?;
+                    let name = base?.type_index.get(id)?.strip_prefix("cfg:")?;
+                    (!has_own_type(name)).then_some(name)
+                })
+        })
+        .collect::<Option<Vec<_>>>();
+    let (Some(mut source_names), Some(mut output_names)) = (source_names, output_names) else {
+        return false;
+    };
+    source_names.sort_unstable();
+    output_names.sort_unstable();
+    source_names == output_names
+}
+
 fn apply_replacements(bytes: &[u8], mut edits: Vec<(Range<usize>, &[u8])>) -> Option<Vec<u8>> {
     edits.sort_by_key(|(range, _)| range.start);
     let mut result = Vec::with_capacity(bytes.len());
@@ -268,7 +415,7 @@ fn apply_replacements(bytes: &[u8], mut edits: Vec<(Range<usize>, &[u8])>) -> Op
     Some(result)
 }
 
-pub(super) fn native_normalization(
+pub(crate) fn native_normalization(
     source: &[u8],
     exported: &[u8],
     base: Option<&ResolvedIndexes>,
@@ -291,8 +438,45 @@ fn compare(
         return Some(false);
     }
     let mut source_edits = Vec::new();
+    let source_events = input.event_sources().collect::<Vec<_>>();
+    let output_events = output.event_sources().collect::<Vec<_>>();
+    if source_events.len() != output_events.len() {
+        return Some(false);
+    }
+    for (left, right) in source_events.into_iter().zip(output_events) {
+        if source[left.span()] != exported[right.span()]
+            && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type)
+        {
+            source_edits.push((left.span(), &exported[right.span()]));
+        }
+    }
     for (left, right) in source_types.into_iter().zip(output_types) {
         if source[left.span()] == exported[right.span()] {
+            continue;
+        }
+        if input.is_permutable_member_type(left)
+            && output.is_permutable_member_type(right)
+            && symbolic_type_permutation(&input, left, &output, right, base, &has_own_type)
+        {
+            source_edits.push((left.span(), &exported[right.span()]));
+            continue;
+        }
+        if left.children.len() > 1 && left.children.len() == right.children.len() {
+            for (left_id, right_id) in left.children.iter().zip(&right.children) {
+                let left_scalar = &input.nodes[*left_id];
+                let right_scalar = &output.nodes[*right_id];
+                let Some((_, name)) = input.current_qname(left_scalar) else {
+                    continue;
+                };
+                let exact_base_binding = !has_own_type(name)
+                    && output.type_id(right_scalar).is_some_and(|id| {
+                        base.and_then(|index| index.type_index.get(id))
+                            .is_some_and(|value| value == &format!("cfg:{name}"))
+                    });
+                if exact_base_binding {
+                    source_edits.push((left_scalar.span(), &exported[right_scalar.span()]));
+                }
+            }
             continue;
         }
         let (Some(left_scalar), Some(right_scalar)) = (input.scalar(left), output.scalar(right))
@@ -350,6 +534,50 @@ fn compare(
             }
         }
     }
+    let source_attributes = input.reference_standard_attributes().collect::<Vec<_>>();
+    let output_attributes = output.reference_standard_attributes().collect::<Vec<_>>();
+    if source_attributes.len() != output_attributes.len() {
+        return Some(false);
+    }
+    for (left, right) in source_attributes.into_iter().zip(output_attributes) {
+        if left.attrs != right.attrs {
+            return Some(false);
+        }
+        let modes = |doc: &Document<'_>, node: &Node| {
+            node.children
+                .iter()
+                .filter(|id| doc.nodes[**id].is(XR, b"TypeReductionMode"))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        if !modes(&input, left).is_empty() {
+            continue;
+        }
+        let ids = modes(&output, right);
+        if let [id] = ids.as_slice() {
+            let added = &output.nodes[*id];
+            let expected: &[u8] = if left.attrs[0].1 == b"Owner" {
+                b"<xr:TypeReductionMode>Deny</xr:TypeReductionMode>"
+            } else {
+                b"<xr:TypeReductionMode>TransformValues</xr:TypeReductionMode>"
+            };
+            if &exported[added.span()] == expected {
+                let mut start = added.start;
+                while start > 0 && exported[start - 1] == b'\t' {
+                    start -= 1;
+                }
+                if start > 0 && exported[start - 1] == b'\n' {
+                    start -= 1;
+                    if start > 0 && exported[start - 1] == b'\r' {
+                        start -= 1;
+                    }
+                } else {
+                    continue;
+                }
+                output_edits.push((start..added.end, &b""[..]));
+            }
+        }
+    }
     if source_edits.is_empty() && output_edits.is_empty() {
         return Some(false);
     }
@@ -370,6 +598,55 @@ mod tests {
 
     fn doc(body: &str) -> Vec<u8> {
         format!("\u{feff}<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<MetaDataObject xmlns=\"{}\" xmlns:v8=\"{}\" xmlns:cfg=\"{}\" version=\"2.20\">{body}</MetaDataObject>", std::str::from_utf8(MD).unwrap(), std::str::from_utf8(CORE).unwrap(), std::str::from_utf8(CURRENT).unwrap()).into_bytes()
+    }
+
+    #[test]
+    fn accepts_only_exact_symbolic_permutations_in_measured_metadata_fields() {
+        let a = "<v8:Type>cfg:CatalogObject.First</v8:Type>";
+        let b = "<v8:Type>cfg:CatalogObject.Second</v8:Type>";
+        let subscription = |first, second| {
+            doc(&format!(
+                "<EventSubscription><Properties><Source>{first}{second}</Source><Event>OnWrite</Event></Properties></EventSubscription>"
+            ))
+        };
+        let attribute = |first, second| {
+            doc(&format!(
+                "<Catalog><ChildObjects><Attribute><Properties><Type>{first}{second}</Type></Properties></Attribute></ChildObjects></Catalog>"
+            ))
+        };
+        for (source, exported) in [
+            (subscription(a, b), subscription(b, a)),
+            (attribute(a, b), attribute(b, a)),
+        ] {
+            assert!(native_normalization(&source, &exported, None));
+        }
+        assert!(!native_normalization(
+            &subscription(a, b),
+            &subscription(b, b),
+            None,
+        ));
+        let qualifier = "<v8:StringQualifiers/><v8:Type>cfg:CatalogObject.First</v8:Type>";
+        assert!(!native_normalization(
+            &attribute(a, b),
+            &attribute(b, qualifier),
+            None,
+        ));
+        let comment = "<!-- retained --><v8:Type>cfg:CatalogObject.First</v8:Type>";
+        assert!(!native_normalization(
+            &subscription(a, b),
+            &subscription(b, comment),
+            None,
+        ));
+        let unrelated = |first, second| {
+            doc(&format!(
+                "<Constant><Properties><Type>{first}{second}</Type></Properties></Constant>"
+            ))
+        };
+        assert!(!native_normalization(
+            &unrelated(a, b),
+            &unrelated(b, a),
+            None,
+        ));
     }
 
     const ALIAS: &str = "<Type><v8:Type xmlns:d5p1=\"http://v8.1c.ru/8.1/data/enterprise/current-config\">d5p1:CatalogRef.Sample</v8:Type></Type>";
@@ -411,6 +688,25 @@ mod tests {
             &descriptor(CANONICAL, "<FillValue/>"),
             None
         ));
+    }
+
+    #[test]
+    fn external_type_id_in_union_requires_exact_binding() {
+        const ID: &str = "2981d426-0b45-5f62-88a6-e4bf7df69119";
+        let source = descriptor(
+            "<Type><v8:Type>xs:string</v8:Type><v8:Type>cfg:CatalogRef.Sample</v8:Type></Type>",
+            "<Comment/>",
+        );
+        let output = descriptor(
+            &format!("<Type><v8:Type>xs:string</v8:Type><v8:TypeId>{ID}</v8:TypeId></Type>"),
+            "<Comment/>",
+        );
+        let base = ResolvedIndexes {
+            type_index: [(ID.to_owned(), "cfg:CatalogRef.Sample".to_owned())].into(),
+            ..ResolvedIndexes::default()
+        };
+        assert!(native_normalization(&source, &output, Some(&base)));
+        assert!(!native_normalization(&source, &output, None));
     }
 
     #[test]
