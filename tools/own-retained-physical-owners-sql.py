@@ -36,9 +36,15 @@ OWNERS = (
     ('BusinessProcess', 'BusinessProcesses', 'CovTemplate', 'BPr'),
     ('Task', 'Tasks', 'CovTask', 'Task'),
 )
+REGISTER = ('InformationRegister', 'InformationRegisters', 'CovTemplate', 'InfoRg')
+REGISTER_DIMENSION = ('CovDimension', uuid.UUID('bbfb1566-705e-5b54-9f04-5bd4a2f2e3ca'))
+REGISTER_RESOURCE = ('StoredResource', uuid.UUID(int=0x81704001))
+REGISTER_ANCHOR = ('StableRegisterReference', uuid.UUID(int=0x81704002))
+REGISTER_ADDITION = ('NewRegisterReference', uuid.UUID(int=0x81704003))
 ATTRIBUTES = tuple(('OwnerReference', uuid.UUID(int=0x87503101+i)) for i in range(len(OWNERS)))
 ANCHOR = ('RetainedReference', uuid.UUID(int=0x87503110))
-RELATION = re.compile(r'_(?:reference|chrc|acc|ckinds|ckindsdn|bpr|bprpoints|task)\d+(?:_(?:leadingck|displacedck))?', re.I)
+REGISTER_RELATION = re.compile(r'_inforg\d+',re.I)
+RELATION = re.compile(r'(?:_(?:reference|chrc|acc|ckinds|ckindsdn|bpr|bprpoints|task)\d+(?:_(?:leadingck|displacedck))?|_inforg\d+)', re.I)
 FIELD = re.compile(r'_[a-z][a-z0-9_]*', re.I)
 DONOR_ID = '70c725c6-f28c-5078-aa6a-9abe0eac6aae'
 TARGET = 'CatalogRef.CovTemplate'
@@ -61,6 +67,12 @@ OWNER_CLASSES = dict(zip((o[0] for o in OWNERS),(
     '3e63355c-1378-4953-be9b-1deb5fb6bec5'),strict=True))
 LAST_STANDARD = dict(zip((o[0] for o in OWNERS),(
     'PredefinedDataName','PredefinedDataName','PredefinedDataName','Started','Executed'),strict=True))
+ATTRIBUTE_CLASSES[REGISTER[0]] = 'a2207540-1400-11d6-a3c7-0050bae0a776'
+OWNER_CLASSES[REGISTER[0]] = '13134201-f60b-11d5-a3c7-0050bae0a776'
+LAST_STANDARD[REGISTER[0]] = REGISTER_RESOURCE[0]
+REGISTER_MEMBER_CLASSES = {'Resource':'13134202-f60b-11d5-a3c7-0050bae0a776',
+                           'Attribute':ATTRIBUTE_CLASSES[REGISTER[0]],
+                           'Dimension':'13134203-f60b-11d5-a3c7-0050bae0a776'}
 XDTO_NS = '{http://v8.1c.ru/8.1/xdto}'
 # Exact bootstrap CACHE_ORDER from ibcmd-restructure/service_cache.rs.
 CACHE_ORDER = (
@@ -101,17 +113,21 @@ def public_tree(fixtures, profile):
     return fixtures/'coverage'/profile/'combined/native'
 
 
-def initial_source(fixtures, profile):
+def initial_source(fixtures, profile, register_only=False):
     require(profile in REF.PROFILES, 'unknown exact platform profile')
     scaffold = REPO/'tests/fixtures/file-infobase'/(
         'empty-xml-8.3.27' if profile == REF.PROFILES[0] else 'empty-xml-8.5.1')
     result = REF.source_tree(scaffold)
     public = public_tree(fixtures, profile)
-    members = [('Catalog', 'Catalogs', 'CovTemplate', 'Reference'), *OWNERS]
+    members = [('Catalog', 'Catalogs', 'CovTemplate', 'Reference'), *((REGISTER,) if register_only else OWNERS)]
     for owner in members:
         path = path_for(owner)
         descriptor = (public/path).read_bytes()
-        require(descriptor.count(b'<ChildObjects/>') == 1, 'unexpected public owner children')
+        if owner == REGISTER:
+            require(descriptor.count(b'<Dimension uuid="'+str(REGISTER_DIMENSION[1]).encode()+b'">')==1,
+                    'unexpected public register dimension')
+        else:
+            require(descriptor.count(b'<ChildObjects/>') == 1, 'unexpected public owner children')
         if owner[0] == 'ChartOfCalculationTypes':
             descriptor = HELPER.replace(descriptor, '<ActionPeriodUse>false</ActionPeriodUse>',
                                         '<ActionPeriodUse>true</ActionPeriodUse>', 'calculation action shape')
@@ -119,6 +135,18 @@ def initial_source(fixtures, profile):
     children = ''.join(f'<{kind}>{name}</{kind}>' for kind, _, name, _ in members)
     result['Configuration.xml'] = HELPER.replace(
         result['Configuration.xml'], '</ChildObjects>', children+'</ChildObjects>', 'owner membership')
+    if register_only:
+        # Seed one stable resource and one retained own attribute. The latter
+        # is populated before the only added/retired member's lifecycle, so
+        # the exact 1529 virgin ledger has no historical name reuse to guess.
+        result=add_field(fixtures,profile,result,REGISTER,REGISTER_RESOURCE)
+        path=path_for(REGISTER)
+        descriptor=result[path]
+        opening=f'<Attribute uuid="{REGISTER_RESOURCE[1]}">'.encode()
+        require(descriptor.count(opening)==descriptor.count(b'</Attribute>')==1,'unexpected generated resource donor')
+        result[path]=descriptor.replace(opening,opening.replace(b'Attribute',b'Resource')).replace(b'</Attribute>',b'</Resource>')
+        result=add_field(fixtures,profile,result,REGISTER,REGISTER_ANCHOR)
+        require_register_source(result)
     return result
 
 
@@ -144,7 +172,14 @@ def add_field(fixtures, profile, source, owner, attribute):
     require(attr.count(b'<Indexing>DontIndex</Indexing>') == 1 and str(identity).encode() not in original,
             'unexpected direct field index or identity')
     result = dict(source)
-    if original.count(b'<ChildObjects/>') == 1:
+    if owner == REGISTER:
+        # Register XML/registry order is Resource, Attribute, Dimension,
+        # unlike its physical/XDTO-record order. The one pinned dimension
+        # is the proved insertion anchor, not the end of ChildObjects.
+        marker=eol+b'\t\t\t<Dimension uuid="'+str(REGISTER_DIMENSION[1]).encode()+b'">'
+        require(original.count(marker)==1 and original.count(b'<ChildObjects>')==1,'unexpected register member group anchor')
+        result[path]=original.replace(marker,eol+b'\t\t\t'+attr+marker)
+    elif original.count(b'<ChildObjects/>') == 1:
         result[path] = original.replace(b'<ChildObjects/>',
             b'<ChildObjects>'+eol+b'\t\t\t'+attr+eol+b'\t\t</ChildObjects>')
     else:
@@ -177,12 +212,16 @@ def xdto_owner(xml,owner):
     for element in tree.iter(XDTO_NS+'objectType'):
         properties=[p.get('name') for p in element.findall(XDTO_NS+'property')]
         require(all(properties) and len(set(properties))==len(properties),'duplicate or unnamed XDTO property')
-    found = [el for el in tree.iter(XDTO_NS+'objectType') if el.get('name') == owner[0]+'Object.'+owner[2]]
+    found = [el for el in tree.iter(XDTO_NS+'objectType') if el.get('name') == xdto_type(owner)]
     require(len(found) == 1, 'missing exact XDTO owner')
     return [el.get('name') for el in found[0].findall(XDTO_NS+'property')]
 
 
-def owner_attributes(source,owner):
+def xdto_type(owner):
+    return ('InformationRegisterRecord.' if owner==REGISTER else owner[0]+'Object.')+owner[2]
+
+
+def owner_members(source,owner):
     root=ET.fromstring(source[path_for(owner)])
     local=lambda node:node.tag.rsplit('}',1)[-1]
     require(len(root)==1 and local(root[0])==owner[0],'invalid owner XML')
@@ -190,7 +229,8 @@ def owner_attributes(source,owner):
     require(len(children)==1,'missing owner ChildObjects')
     result=[]
     for child in children[0]:
-        require(local(child)=='Attribute','unexpected owner member')
+        kind=local(child)
+        require(kind=='Attribute' or (owner==REGISTER and kind in ('Resource','Dimension')),'unexpected owner member')
         props=[node for node in child if local(node)=='Properties']
         require(len(props)==1,'invalid Attribute properties')
         names=[node.text for node in props[0] if local(node)=='Name']
@@ -201,9 +241,42 @@ def owner_attributes(source,owner):
             fields={local(node):node.text or '' for node in item}
             require(local(item)=='item' and set(fields)=={'lang','content'},'invalid synonym item')
             pairs.append((fields['lang'],fields['content']))
-        result.append((names[0],str(uuid.UUID(child.get('uuid'))),pairs))
-    require(len({a[0] for a in result})==len(result) and len({a[1] for a in result})==len(result),'duplicate owner attribute')
+        result.append((kind,names[0],str(uuid.UUID(child.get('uuid'))),pairs,props[0]))
+    require(len({a[1] for a in result})==len(result) and len({a[2] for a in result})==len(result),'duplicate owner member')
     return result
+
+
+def owner_attributes(source,owner):
+    return [(name,identity,pairs) for kind,name,identity,pairs,_ in owner_members(source,owner) if kind=='Attribute']
+
+
+def require_register_source(source):
+    local=lambda node:node.tag.rsplit('}',1)[-1]
+    owner=ET.fromstring(source[path_for(REGISTER)])[0]
+    props=next(node for node in owner if local(node)=='Properties')
+    def text(node,tag):
+        values=[child.text or '' for child in node if local(child)==tag]
+        require(len(values)==1,f'expected one register property {tag}')
+        return values[0]
+    for tag,value in [('InformationRegisterPeriodicity','Nonperiodical'),('WriteMode','Independent'),
+                      ('EnableTotalsSliceFirst','false'),('EnableTotalsSliceLast','false'),('DataHistory','DontUse')]:
+        require(text(props,tag)==value,f'register scope differs: {tag}')
+    members=owner_members(source,REGISTER)
+    require([(kind,name,identity) for kind,name,identity,_,_ in members]==[
+        ('Resource',REGISTER_RESOURCE[0],str(REGISTER_RESOURCE[1])),
+        ('Attribute',REGISTER_ANCHOR[0],str(REGISTER_ANCHOR[1])),
+        ('Dimension',REGISTER_DIMENSION[0],str(REGISTER_DIMENSION[1]))], 'register baseline source member census/order differs')
+    for kind,_,_,_,member in members:
+        require(text(member,'Indexing')=='DontIndex','unexpected register member index')
+        types=[node for node in member if local(node)=='Type']
+        require(len(types)==1,'missing register type')
+        if kind=='Dimension':
+            require(text(member,'Master')=='false' and text(types[0],'Type')=='xs:string','register dimension is not ordinary string key')
+            qualifiers=[node for node in types[0] if local(node)=='StringQualifiers']
+            require(len(qualifiers)==1 and text(qualifiers[0],'Length')=='10' and text(qualifiers[0],'AllowedLength')=='Variable','register dimension string qualifier differs')
+        else:
+            require(text(types[0],'Type')=='cfg:'+TARGET,'register retained value is not the bound Catalog reference')
+    return members
 
 
 def xdto_delta(before,after,owner,attr,before_members,adding):
@@ -220,7 +293,7 @@ def xdto_delta(before,after,owner,attr,before_members,adding):
         require(prior and prior[-1]==name and name in old and new==[p for p in old if p!=name],
                 'XDTO retirement membership differs')
         changed,expected=before,after
-    needle=('<objectType name="'+owner[0]+'Object.'+owner[2]+'">').encode()
+    needle=('<objectType name="'+xdto_type(owner)+'">').encode()
     require(changed.count(needle)==1,'owner XDTO block is ambiguous')
     start=changed.index(needle)
     end=changed.index(b'</objectType>',start)
@@ -275,6 +348,10 @@ def registry_delta(before,after,owner,attr,source,target,adding):
     if adding:
         prior=owner_attributes(source,owner)
         anchor=prior[-1][1] if prior else parent
+        if not prior and owner==REGISTER:
+            resources=[identity for kind,_,identity,_,_ in owner_members(source,owner) if kind=='Resource']
+            require(resources,'register registry first-attribute insertion has no retained Resource anchor')
+            anchor=resources[-1]
         positions=[i for i,row in enumerate(old) if row[0]==anchor]
         require(len(positions)==1 and not any(row[0]==expected[0] for row in old),'registry insertion binding differs')
         at=positions[0]+1
@@ -309,6 +386,144 @@ def bind_relations(snapshot, source):
     require(len(set(tables.values())) == len(tables) and all(RELATION.fullmatch(name) for name in tables.values()),
             'ambiguous or out-of-scope physical owner relation')
     return tables
+
+
+def bind_register_relations(snapshot,source):
+    require_register_source(source)
+    catalog=('Catalog','Catalogs','CovTemplate','Reference')
+    tables={owner[0]:REF.relation(snapshot,'_'+owner[3]+str(PG.allocation(
+        snapshot,REF.metadata_id(source,owner[0],path_for(owner)),owner[3]))) for owner in (REGISTER,catalog)}
+    require(len(set(tables.values()))==2 and REGISTER_RELATION.fullmatch(tables[REGISTER[0]])
+            and re.fullmatch(r'_reference\d+',tables['Catalog'],re.I),'unbound register/Catalog relation')
+    numbers={role:PG.allocation(snapshot,spec[1],'Fld') for role,spec in
+             [('dimension',REGISTER_DIMENSION),('resource',REGISTER_RESOURCE),('anchor',REGISTER_ANCHOR)]}
+    require(all(type(n) is int and n>0 for n in numbers.values()) and len(set(numbers.values()))==3,
+            'register member allocation aliases')
+    require(not any(re.fullmatch(r'_inforg(?:opt|sf|sl)\d+',name,re.I) for name in snapshot['tables']),
+            'unexpected independent register companion relation')
+    return tables,numbers
+
+
+def register_columns(numbers):
+    require(set(numbers)=={'dimension','resource','anchor'} and len(set(numbers.values()))==3
+            and all(type(n) is int and n>0 for n in numbers.values()),'invalid register physical field census')
+    return {'dimension':f'_fld{numbers["dimension"]}',
+            'resource':field_column(numbers['resource']),'anchor':field_column(numbers['anchor'])}
+
+
+def register_seed_records(numbers):
+    columns=register_columns(numbers)
+    return {'Catalog':[
+        {'_idrref':bytes([8+i])*16,'_version':17+i,'_marked':i==2,
+         '_predefinedid':EMPTY_REFERENCE,'_code':f'R{i}','_description':f'Reference{i}'} for i in (1,2)],
+        REGISTER[0]:[{columns['dimension']:f'Key{i}',columns['resource']:bytes([8+i])*16,
+                      columns['anchor']:bytes([11-i])*16} for i in (1,2)]}
+
+
+def register_schema_entry(number,numbers,reference):
+    require(type(number) is int and number>0 and re.fullmatch(r'Reference\d+',reference),
+            'unbound serialized register/reference relation')
+    register_columns(numbers)
+    a=lambda n:('atom',str(n))
+    def field(role,kind,first,table='',last=0):
+        return [f'Fld{numbers[role]}',a(0),[a(1),[kind,a(first),a(0),table,a(last)]],'',a(0)]
+    dimension=field('dimension','S',0x80000000|10)
+    values=[field(role,'R',0,reference,3) for role in ('resource','anchor')]
+    index=['ByDims',a(1),[a(1),dimension[0]],a(1),a(0),a(0),[a(0)],a(0),a(0)]
+    return [f'InfoRg{number}','N',a(number),'',[a(3),dimension,*values],[a(0)],
+            [a(1),index],a(1),'S',[a(0)],[a(0)],'',a(0),a(0)]
+
+
+def require_register_schema(snapshot,table,catalog,numbers):
+    entries,_,_=settled_schema(snapshot)
+    owner=[entry for entry in entries if '_'+entry[0].lower()==table.lower()]
+    target=[entry for entry in entries if '_'+entry[0].lower()==catalog.lower()]
+    require(len(owner)==len(target)==1,'serialized register/Catalog relation binding differs')
+    match=re.fullmatch(r'_inforg(\d+)',table,re.I)
+    require(match is not None,'invalid register relation')
+    number=int(match[1])
+    require(owner==[register_schema_entry(number,numbers,target[0][0])],
+            'baseline register typed fields or ByDims differ')
+
+
+def require_register_columns(entries,numbers,backend):
+    columns=register_columns(numbers)
+    key='column' if backend=='mssql' else 'column_name'
+    require([entry[key].lower() for entry in entries]==list(columns.values()),'register physical field census/order differs')
+    dimension=entries[0]
+    if backend=='mssql':
+        require(dimension['type'].lower()=='nvarchar' and dimension['max_length']==20
+                and not dimension['nullable'],'MSSQL dimension string definition differs')
+    else:
+        require(dimension['data_type']=='USER-DEFINED' and dimension['udt_name']=='mvarchar'
+                and dimension['udt_schema']=='public'
+                and dimension['is_nullable']=='NO' and dimension['ordinal_position']==1
+                and dimension['column_default'] is None and dimension['domain_name'] is None
+                and dimension['domain_schema'] is None and dimension['is_identity']=='NO'
+                and dimension['is_generated']=='NEVER' and dimension['generation_expression'] is None,
+                'PostgreSQL dimension string definition differs')
+    for at,column in enumerate(entries[1:],2):
+        verify_reference_column(column,backend,at)
+
+
+def require_register_index(entries,table,dimension,backend):
+    require(REGISTER_RELATION.fullmatch(table) and re.fullmatch(r'_fld\d+',dimension)
+            and len(entries)==1,'register exact one-index census differs')
+    index=entries[0]
+    if backend=='mssql':
+        require(index['name'].lower()==table.lower()+'_1' and index['column'].lower()==dimension
+                and index['unique'] is True and index['kind']=='CLUSTERED' and not index['primary']
+                and not index['included'] and not index['descending'] and index['key_ordinal']==1,
+                'MSSQL register ByDims is not the unique clustered dimension key')
+    else:
+        name=table.lower()+'_1'
+        require(index['indexname']==name and index['indexdef']==
+                f'CREATE UNIQUE INDEX {name} ON public.{table} USING btree ({dimension})',
+                'PostgreSQL register ByDims physical definition differs')
+
+
+def require_pg_register_index(facts,table,dimension):
+    require(len(facts)==1,'unexpected PostgreSQL register index count')
+    fact=facts[0]
+    name=table+'_1'
+    require(fact=={'name':name,'definition':f'CREATE UNIQUE INDEX {name} ON public.{table} USING btree ({dimension})',
+                   'unique':True,'clustered':True,'primary':False,'valid':True},
+            'PostgreSQL register key is not unique, clustered and valid')
+
+
+def require_pg_register_dimension(facts,dimension):
+    # 1C's mvarchar is an extension type, so information_schema's character
+    # length is not a typmod witness. Match format_type as the apply adapter does.
+    require(facts==[{'name':dimension,'type':'mvarchar(10)','not_null':True}],
+            'PostgreSQL register dimension typmod or nullability differs')
+
+
+def require_register_caches(snapshot,source):
+    root=str(REF.metadata_id(source,'Configuration','Configuration.xml'))
+    owner=str(REF.metadata_id(source,REGISTER[0],path_for(REGISTER)))
+    registry=registry_projection(SQL.registry_plain(snapshot))
+    declared=[row for row in registry if row[0]==owner]
+    require(len(declared)==1 and declared[0][1:4]==(root,OWNER_CLASSES[REGISTER[0]],REGISTER[2]),
+            'register registry owner binding differs')
+    expected=[(identity,owner,REGISTER_MEMBER_CLASSES[kind],name,
+               [('atom','1'),('atom',str(len(pairs))),*[list(pair) for pair in pairs]],'0','0')
+              for kind,name,identity,pairs,_ in require_register_source(source)]
+    require([row for row in registry if row[1]==owner]==expected,'register registry member order or identity differs')
+    tree=ET.fromstring(xdto_xml(snapshot))
+    def properties(category):
+        found=[element for element in tree.iter(XDTO_NS+'objectType') if element.get('name')==
+               f'InformationRegister{category}.{REGISTER[2]}']
+        require(len(found)==1,'missing exact register XDTO type')
+        return [element.attrib for element in found[0].findall(XDTO_NS+'property')]
+    require(properties('Record')==[
+        {'name':REGISTER_DIMENSION[0],'type':'xs:string'},
+        {'name':REGISTER_RESOURCE[0],'type':'d4p1:'+TARGET},
+        {'name':REGISTER_ANCHOR[0],'type':'d4p1:'+TARGET}], 'register Record XDTO differs')
+    require(properties('RecordKey')==[{'name':REGISTER_DIMENSION[0],'type':'xs:string','lowerBound':'0'}],
+            'register RecordKey XDTO differs')
+    require(properties('RecordSet')==[{'name':'Filter','type':'d4p1:Filter'},
+            {'name':'Record','type':'d4p1:InformationRegisterRecord.'+REGISTER[2],'lowerBound':'0','upperBound':'999999999'}],
+            'register RecordSet XDTO differs')
 
 
 def seed_records(tables):
@@ -629,15 +844,16 @@ def verify_reference_column(column,backend,expected_position):
                 'invalid PostgreSQL reference column definition or position')
 
 
-def sorted_record_map(snapshot,table):
+def sorted_record_map(snapshot,table,key_column='_idrref'):
     rows=REF.rows(snapshot,table)
-    result={SQL.canonical(row['_idrref']):row for row in rows}
+    require(all(key_column in row for row in rows),'expected bound owner key column')
+    result={SQL.canonical(row[key_column]):row for row in rows}
     require(len(rows)==len(result)==2,'expected two distinct populated owner rows')
     return result
 
 
-def bound_fill_values(snapshot,table,catalog,number,backend):
-    rows=sorted_record_map(snapshot,table)
+def bound_fill_values(snapshot,table,catalog,number,backend,key_column='_idrref'):
+    rows=sorted_record_map(snapshot,table,key_column)
     targets=sorted_record_map(snapshot,catalog)
     expected=[row_bytes(bytes([n])*16,backend) for n in (9,10)]
     require(set(targets)=={SQL.canonical(value) for value in expected},'synthetic target Catalog reference identities differ')
@@ -648,11 +864,11 @@ def bound_fill_values(snapshot,table,catalog,number,backend):
     return dict(zip(keys,expected,strict=True))
 
 
-def verify_fill_delta(before,after,table,number,mapping,backend):
+def verify_fill_delta(before,after,table,number,mapping,backend,key_column='_idrref'):
     delta=SQL.differences(before,after)
     require(delta['catalog_equal'] and {n.lower() for n in delta['tables_changed']}=={table.lower()},
             'field population changed unrelated relations or catalog')
-    old,new=sorted_record_map(before,table),sorted_record_map(after,table)
+    old,new=sorted_record_map(before,table,key_column),sorted_record_map(after,table,key_column)
     require(set(old)==set(new)==set(mapping) and len(set(map(SQL.canonical,mapping.values())))==2,'field population identity mapping differs')
     column=field_column(number)
     for key in old:
@@ -660,8 +876,31 @@ def verify_fill_delta(before,after,table,number,mapping,backend):
         require(set(a)==set(b) and b[column]==mapping[key]
                 and all(b[k]==v for k,v in a.items() if k not in (column,'_version')),
                 'field population changed another retained cell or value mapping')
-        require(b['_version']!=a['_version'] if backend=='mssql' else b['_version']==a['_version'],
-                'field population rowversion mismatch')
+        if key_column=='_idrref':
+            require(b['_version']!=a['_version'] if backend=='mssql' else b['_version']==a['_version'],
+                    'field population rowversion mismatch')
+        else:
+            require('_version' not in a and '_version' not in b,'register unexpectedly has a rowversion')
+
+
+def require_register_seed(snapshot,table,numbers,backend):
+    columns=register_columns(numbers)
+    records=register_seed_records(numbers)[REGISTER[0]]
+    actual=sorted_record_map(snapshot,table,columns['dimension'])
+    expected={SQL.canonical(row[columns['dimension']]):{
+        key:row_bytes(value,backend) if isinstance(value,bytes) else value for key,value in row.items()}
+        for row in records}
+    require(actual==expected,'register key/resource/retained attribute seed differs')
+
+
+def require_register_deleted(staged,attr,adding):
+    row=service_data(staged,'configsave','deleted',required=not adding)
+    if row is None:
+        require(adding,'retirement is missing the staged inline deleted row')
+        return
+    actual=inflate_complete(row).decode('utf-8-sig').strip()
+    expected='0' if adding else f'1,"{attr[1]}",1'
+    require(actual==expected,'register staging deleted census or flag differs')
 
 
 def absent(path):
@@ -713,7 +952,7 @@ class Case(OWNER.Case):
         # case identity immediately after mkdir, even if later work fails.
         self.args,self.backend,self.profile=args,backend,profile
         self.root_identity,self.peak=root_identity,peak
-        self.case='physical-owner-fields'
+        self.case='register-fields' if getattr(args,'register_only',False) else 'physical-owner-fields'
         self.run=root/f'{backend}-{profile}-{self.case}'
         self.temp=self.run/'tmp'
         self.case_identity=None
@@ -1037,8 +1276,8 @@ class Case(OWNER.Case):
                 self.clean_owned(label+'-raw-'+suffix,self.own_db.directory/(label+'-'+suffix+'.json'))
         return snapshot
 
-    def seed_all(self,snapshot,tables):
-        records = seed_records(tables)
+    def seed_all(self,snapshot,tables,records=None):
+        records = seed_records(tables) if records is None else records
         self.custody('seed-all-custody',self.own_db)
         statements=[seed_statement(snapshot,tables[kind],rows,self.backend,self.own_db.name) for kind,rows in records.items()]
         sql='\n'.join(statements)
@@ -1062,6 +1301,21 @@ class Case(OWNER.Case):
             return None
         require(RELATION.fullmatch(table) and table==table.lower(),'unbound primary key relation')
         self.custody(label+'-custody',self.own_db)
+        if REGISTER_RELATION.fullmatch(table):
+            require(table==self.register_table,'unbound register index relation')
+            dimension=self.register_columns['dimension']
+            require(re.fullmatch(r'_fld\d+',dimension),'unbound register dimension')
+            facts=json.loads(self.pg(label,self.own_db.name,
+                "SELECT coalesce(json_agg(json_build_object('name',k.relname,'definition',pg_get_indexdef(i.indexrelid),'unique',i.indisunique,'clustered',i.indisclustered,'primary',i.indisprimary,'valid',i.indisvalid AND i.indisready AND i.indislive AND i.indpred IS NULL AND i.indexprs IS NULL)),'[]'::json) FROM pg_index i JOIN pg_class k ON k.oid=i.indexrelid "
+                f"WHERE i.indrelid='public.{table}'::regclass;"))
+            require_pg_register_index(facts,table,dimension)
+            column=json.loads(self.pg(label+'-dimension',self.own_db.name,
+                "SELECT coalesce(json_agg(json_build_object('name',a.attname,'type',format_type(a.atttypid,a.atttypmod),'not_null',a.attnotnull)),'[]'::json) FROM pg_attribute a "
+                f"WHERE a.attrelid='public.{table}'::regclass AND a.attname='{dimension}' AND a.attnum>0 AND NOT a.attisdropped;"))
+            require_pg_register_dimension(column,dimension)
+            self.receipt[label]={'index':facts[0],'dimension':column[0]}
+            self.record()
+            return None
         rows=json.loads(self.pg(label,self.own_db.name,
             "SELECT coalesce(json_agg(json_build_object('constraint',c.conname,'index',k.relname,'definition',pg_get_constraintdef(c.oid),'valid',c.convalidated AND i.indisvalid AND i.indisready,'primary',i.indisprimary,'unique',i.indisunique)),'[]'::json) FROM pg_constraint c JOIN pg_class k ON k.oid=c.conindid JOIN pg_index i ON i.indexrelid=k.oid "
             f"WHERE c.conrelid='public.{table}'::regclass AND c.contype='p';"))
@@ -1091,20 +1345,27 @@ class Case(OWNER.Case):
                 'unbound populated field')
         self.custody(label+'-custody',self.own_db)
         field=ident(field_column(number),self.backend)
-        mapping=bound_fill_values(before,table,catalog,number,self.backend)
+        key_column='_idrref'
+        if REGISTER_RELATION.fullmatch(table):
+            require(table==self.register_table,'unbound register field population')
+            key_column=self.register_columns['dimension']
+        mapping=bound_fill_values(before,table,catalog,number,self.backend,key_column)
         def binary_value(value):
             return base64.b64decode(value['binary'],validate=True) if isinstance(value,dict) else bytes.fromhex(value[2:])
         relation=(f'[{self.own_db.name}].dbo.' if self.backend=='mssql' else 'public.')+ident(table,self.backend)
-        ref=ident('_idrref',self.backend)
+        ref=ident(key_column,self.backend)
+        def key_value(key):
+            value=json.loads(key)
+            return binary_value(value) if key_column=='_idrref' else value
         sql=' '.join(f'UPDATE {relation} SET {field}={literal(binary_value(value),self.backend)} '
-                     f'WHERE {ref}={literal(binary_value(json.loads(key)),self.backend)};'
+                     f'WHERE {ref}={literal(key_value(key),self.backend)};'
                      for key,value in mapping.items())
         if self.backend=='mssql':
             self.ms(label,'SET NOCOUNT ON; '+sql)
         else:
             self.pg(label,self.own_db.name,sql)
         snapshot=self.capture(label+'-after')
-        verify_fill_delta(before,snapshot,table,number,mapping,self.backend)
+        verify_fill_delta(before,snapshot,table,number,mapping,self.backend,key_column)
         self.receipt[label+'-proof']={'mapping':mapping,'rows':2,'only_selected_cells_changed':True}
         self.record()
         return snapshot
@@ -1112,6 +1373,11 @@ class Case(OWNER.Case):
     def verify_transition(self,label,before,staged,after,owner,attr,source,target,tables,pk_before,adding):
         require(SQL.stage_empty(after),'publication left ConfigSave')
         main=tables[owner[0]]
+        register=owner==REGISTER
+        key_column=self.register_columns['dimension'] if register else '_idrref'
+        if register:
+            require(main==self.register_table,'unbound register transition')
+            require_register_deleted(staged,attr,adding)
         touched=[main] + ([tables['LeadingCK'],tables['DisplacedCK']] if owner[0]=='ChartOfCalculationTypes' else [])
         touched_names={t.lower() for t in touched}
         delta=SQL.differences(before,after)
@@ -1137,16 +1403,22 @@ class Case(OWNER.Case):
             new=REF.rows(after,table)
             require(len(old)==len(new)==2,'expected populated owner/standard section rows')
             if table==main:
-                old=sorted(old,key=lambda row:SQL.canonical(row['_idrref']))
-                new=sorted(new,key=lambda row:SQL.canonical(row['_idrref']))
+                old=sorted(old,key=lambda row:SQL.canonical(row[key_column]))
+                new=sorted(new,key=lambda row:SQL.canonical(row[key_column]))
+                if register:
+                    require(len({row[key_column] for row in old})==2,'register dimension key is not distinct')
                 for a,b in zip(old,new,strict=True):
                     require(set(b)==(set(a)|{column} if adding else set(a)-{column}),'owner column membership differs')
                     require((b[column]==row_bytes(EMPTY_REFERENCE,self.backend) if adding
                              else SQL.canonical(a[column]) in expected_values),'default/populated retired field differs')
                     require(all(b[k]==v for k,v in a.items() if k not in (column,'_version')),
                             'retained owner cells changed')
-                    require(b['_version']!=a['_version'] if self.backend=='mssql' else b['_version']==0,
-                            'unexpected rebuilt rowversion policy')
+                    if register:
+                        require('_version' not in a and '_version' not in b and '_idrref' not in a and '_idrref' not in b,
+                                'register unexpectedly has reference-owner standard fields')
+                    else:
+                        require(b['_version']!=a['_version'] if self.backend=='mssql' else b['_version']==0,
+                                'unexpected rebuilt rowversion policy')
             else:
                 require(stable_rows(old)==stable_rows(new),'standard calculation subtable values changed')
             old_def=REF.catalog_for(before['catalog'],table,True)
@@ -1164,6 +1436,9 @@ class Case(OWNER.Case):
             else:
                 require(old_def['columns']==new_def['columns'],'calculation companion columns differ')
             primary_after=self.primary(label+'-pk-'+table.lower(),table)
+            if register:
+                require_register_index(old_def['indexes'],table,key_column,self.backend)
+                require_register_index(new_def['indexes'],table,key_column,self.backend)
             require(self.index_semantics(old_def['indexes'],table,pk_before[table])==
                     self.index_semantics(new_def['indexes'],table,primary_after),'retained index semantics differ')
         xdto_delta(xdto_xml(before),xdto_xml(after),owner,attr,owner_attributes(source,owner),adding)
@@ -1175,7 +1450,7 @@ class Case(OWNER.Case):
         stored_schema=stored_schema_delta(before,after,main,tables['Catalog'],number,adding)
         # Unchanged companion data and indexes are included in complete
         # unrelated snapshots, also explicitly assert the expected row census.
-        for kind in ('LeadingCK','DisplacedCK','Displacement','RoutePoints'):
+        for kind in (() if register else ('LeadingCK','DisplacedCK','Displacement','RoutePoints')):
             table=tables[kind]
             require(len(REF.rows(after,table))==2,'companion rows lost')
         self.receipt[label]={'field':str(attr[1]),'number':number,'adding':adding,'touched':touched,
@@ -1214,6 +1489,8 @@ class Case(OWNER.Case):
         self.clean_owned(label+'-source-cleanup',authored,source=True)
         if adding and owner[0]=='Task' and attr==ATTRIBUTES[4]:
             self.companion_drift(label+'-drift',staged,tables['RoutePoints'])
+        if adding and owner==REGISTER and attr==REGISTER_ADDITION:
+            self.companion_drift(label+'-key-drift',staged,tables[REGISTER[0]])
         backup=self.own_db.directory/(label+'.bak') if self.backend=='mssql' else None
         root,prior=self.artifact_paths()
         self.structural_apply(label+'-apply',staged,backup)
@@ -1257,20 +1534,36 @@ class Case(OWNER.Case):
         return after,ids_after,number
 
     def companion_drift(self,label,staged,point):
-        require(RELATION.fullmatch(point) and point.lower().startswith('_bprpoints'),'unbound companion drift control')
+        register=REGISTER_RELATION.fullmatch(point) is not None
+        require(RELATION.fullmatch(point) and (point==self.register_table if register else point.lower().startswith('_bprpoints')),
+                'unbound retained source-relation drift control')
         self.custody(label+'-custody',self.own_db)
         column='_retained_witness_control'
         require(all(column not in row for row in REF.rows(staged,point)),'control column exists')
         if self.backend=='mssql':
             target=f'[{self.own_db.name}].dbo.{ident(point,self.backend)}'
-            add=f'ALTER TABLE {target} ADD [{column}] binary(16) NULL;'
-            drop=f'ALTER TABLE {target} DROP COLUMN [{column}];'
             run=lambda step,sql:self.ms(step,sql)
         else:
             target='public.'+ident(point,self.backend)
+            run=lambda step,sql:self.pg(step,self.own_db.name,sql)
+        if register:
+            # An extraneous index exercises the changed register's complete
+            # physical source-key proof without leaving a dropped-column
+            # ordinal behind in PostgreSQL's old physical generation.
+            key=self.register_columns['dimension']
+            require_register_index(REF.catalog_for(staged['catalog'],point,True)['indexes'],point,key,self.backend)
+            index=point+'_retained_witness_control'
+            require(all(str(row.get('name',row.get('indexname',''))).lower()!=index.lower() for row in staged['catalog']['indexes']),
+                    'register drift control index already exists')
+            add=f'CREATE INDEX {ident(index,self.backend)} ON {target} ({ident(key,self.backend)});'
+            drop=(f'DROP INDEX {ident(index,self.backend)} ON {target};' if self.backend=='mssql'
+                  else f'DROP INDEX public.{ident(index,self.backend)};')
+        elif self.backend=='mssql':
+            add=f'ALTER TABLE {target} ADD [{column}] binary(16) NULL;'
+            drop=f'ALTER TABLE {target} DROP COLUMN [{column}];'
+        else:
             add=f'ALTER TABLE {target} ADD COLUMN "{column}" bytea;'
             drop=f'ALTER TABLE {target} DROP COLUMN "{column}";'
-            run=lambda step,sql:self.pg(step,self.own_db.name,sql)
         run(label+'-alter',add)
         try:
             corrupted=self.capture(label+'-corrupt')
@@ -1278,10 +1571,11 @@ class Case(OWNER.Case):
             root,prior=self.artifact_paths()
             result=self.config(label+'-refuse',self.own_db,'config','apply','--dynamic=disable','--force',
                                *(['--recovery-backup='+str(backup)] if backup else []),accepted=None)
-            require(result.returncode!=0,'mismatched companion actual shape was accepted')
+            require(result.returncode!=0,'mismatched retained actual shape was accepted')
             diagnostic=(result.stdout+result.stderr).decode('utf8','replace').lower()
-            require(any(word in diagnostic for word in ('companion','bprpoints','physical','structure','columns')),
-                    'companion refusal diagnostic not tied to physical source')
+            require(any(word in diagnostic for word in (('inforg','register','index','physical','structure') if register
+                                                        else ('companion','bprpoints','physical','structure','columns'))),
+                    'retained refusal diagnostic not tied to physical source')
             self.exact(label+'-refused-exact',corrupted,self.capture(label+'-refused'))
             if backup:
                 self.clean_owned(label+'-backup-cleanup',backup)
@@ -1296,7 +1590,8 @@ class Case(OWNER.Case):
 
     def run_case(self):
         authored=self.run/'initial-source'
-        REF.write_tree(authored,initial_source(self.args.fixtures,self.profile))
+        register_only=getattr(self.args,'register_only',False)
+        REF.write_tree(authored,initial_source(self.args.fixtures,self.profile,register_only))
         self.create(self.own_db)
         self.config('create',self.own_db,'create','--create-database','--locale=en_US')
         self.import_source('initial-import',authored)
@@ -1317,6 +1612,8 @@ class Case(OWNER.Case):
         _,initial_artifacts=self.artifact_paths()
         for index,artifact in enumerate(sorted(initial_artifacts)):
             self.clean_owned(f'initial-artifact-{index}-cleanup',artifact)
+        if register_only:
+            return self.run_register_case(initial,source,ids,registry_before,xdto_before,names_before)
         tables=bind_relations(initial,source)
         self.receipt['physical_relations']=tables
         current=self.seed_all(initial,tables)
@@ -1353,14 +1650,54 @@ class Case(OWNER.Case):
                             recovery_scope=self.args.recovery_scope,same_owner_anchor=self.args.same_owner)
         self.record()
 
+    def run_register_case(self,initial,source,ids,registry_before,xdto_before,names_before):
+        require(self.args.recovery_scope=='all','register-only requires complete add and retire recovery/replay')
+        tables,numbers=bind_register_relations(initial,source)
+        self.register_table=tables[REGISTER[0]]
+        self.register_columns=register_columns(numbers)
+        original_ids=ids
+        original_source=dict(source)
+        require_register_schema(initial,self.register_table,tables['Catalog'],numbers)
+        require_register_caches(initial,source)
+        definition=REF.catalog_for(initial['catalog'],self.register_table,True)
+        require_register_columns(definition['columns'],numbers,self.backend)
+        require_register_index(definition['indexes'],self.register_table,self.register_columns['dimension'],self.backend)
+        self.primary('register-initial-key',self.register_table)
+        self.receipt.update(physical_relations=tables,register_fields=numbers,register_columns=self.register_columns)
+        self.record()
+        current=self.seed_all(initial,tables,register_seed_records(numbers))
+        require_register_seed(current,self.register_table,numbers,self.backend)
+        target=add_field(self.args.fixtures,self.profile,source,REGISTER,REGISTER_ADDITION)
+        current,ids,number=self.transition('add-InformationRegister',source,target,ids,REGISTER,REGISTER_ADDITION,tables,current,True)
+        source=target
+        current=self.fill('populate-retired-register-field',self.register_table,number,current,tables['Catalog'])
+        target=without_field(source,REGISTER,REGISTER_ADDITION,original_source)
+        current,ids,retired=self.transition('retire-InformationRegister',source,target,ids,REGISTER,REGISTER_ADDITION,tables,current,False)
+        require(retired==number and target==original_source and ids[0]==original_ids[0],
+                'retired register did not restore original source and identity census')
+        owner_key=REGISTER[0]+'.'+REGISTER[2]
+        require(all(ids[1][key]==value for key,value in original_ids[1].items() if key!=owner_key),
+                'unrelated register CDI generation differs')
+        require_register_seed(current,self.register_table,numbers,self.backend)
+        require_register_schema(current,self.register_table,tables['Catalog'],numbers)
+        require_register_caches(current,original_source)
+        require(registry_projection(SQL.registry_plain(current))==registry_projection(registry_before)
+                and xdto_xml(current)==xdto_before and service_data(current,'params',NAMES_TABLES)==names_before,
+                'restored register registry/XDTO/NamesTables differs')
+        self.receipt['restored_caches']={'registry_canonical_semantic_equal':True,
+            'registry_raw_equal':SQL.registry_plain(current)==registry_before,'xdto_xml_exact':True,'names_tables_raw_exact':True}
+        self.receipt.update(success=True,native_invocations=0,owner_families=1,exact_source=True,
+                            recovery_scope='all',same_owner_anchor=True,register_key_resource_anchor_exact=True)
+        self.record()
 
-def verify_pin(fixtures):
+
+def verify_pin(fixtures,register_only=False):
     pointer=subprocess.check_output(['git','-C',str(REPO),'ls-tree','HEAD','tests/fixtures/1c-fixtures'],text=True,timeout=30).split()
     require(len(pointer)==4 and pointer[:2]==['160000','commit'],'source gitlink absent')
     actual=subprocess.check_output(['git','-C',str(fixtures),'rev-parse','HEAD'],text=True,timeout=30).strip()
     require(actual==pointer[2], 'read-only public fixture pin differs')
     OWN.path_identity(fixtures)
-    owners=[('Catalog','Catalogs','CovTemplate','Reference'),*OWNERS]
+    owners=[('Catalog','Catalogs','CovTemplate','Reference'),*((REGISTER,) if register_only else OWNERS)]
     relevant=[f'coverage/{profile}/combined/native/{path_for(owner)}'
               for profile in REF.PROFILES for owner in owners]
     relevant += [f'coverage/{profile}/combined/native/Catalogs/CovBindingProducts.xml'
@@ -1382,9 +1719,12 @@ def main():
     p.add_argument('--sqlcmd',type=Path,default=shutil.which('sqlcmd'))
     p.add_argument('--recovery-scope',choices=('all','representative'),default='all')
     p.add_argument('--same-owner',action='store_true',help='preserve a second populated Task field during independent add/remove')
+    p.add_argument('--register-only',action='store_true',help='one nonperiodic independent register per database; complete add/retire recovery')
     p.add_argument('--execute',action='store_true')
     p.add_argument('--confirm-owned-targets',action='store_true')
     args=p.parse_args()
+    require(not args.register_only or (args.recovery_scope=='all' and not args.same_owner),
+            'register-only has its own populated anchor and requires full recovery')
     require(__debug__ and os.name=='nt' and LAB.resolve(strict=True).drive.upper()=='F:','owned F lab required')
     verify_cache_schema()
     args.binary=args.binary.resolve(strict=True)
@@ -1394,7 +1734,7 @@ def main():
     build=json.loads(subprocess.check_output([str(args.binary),'build-info'],env=env,timeout=30))
     require(build.get('package')=='ibcmd-rs' and build.get('commit')==args.commit and build.get('dirty') is False,'sealed build differs')
     args.fixtures=args.fixtures.resolve(strict=True)
-    pin=verify_pin(args.fixtures)
+    pin=verify_pin(args.fixtures,args.register_only)
     backends=('mssql','postgres') if args.backend=='all' else (args.backend,)
     if 'mssql' in backends:
         require(args.sqlcmd and args.sqlcmd.is_file(),'MSSQL custody tool unavailable')
@@ -1408,10 +1748,10 @@ def main():
     args.native27=args.native85=args.binary
     profiles=args.profile or REF.PROFILES
     require(len(set(profiles))==len(profiles),'duplicate profile')
-    plans={profile:HELPER.hashes(initial_source(args.fixtures,profile)) for profile in profiles}
+    plans={profile:HELPER.hashes(initial_source(args.fixtures,profile,args.register_only)) for profile in profiles}
     peak=3*SQL.GIB
     eligible=shutil.disk_usage(LAB).free>=SQL.RESERVE+peak
-    print(json.dumps({'cases':len(profiles)*len(backends),'owners':len(OWNERS),'native_invocations':0,
+    print(json.dumps({'cases':len(profiles)*len(backends),'owners':1 if args.register_only else len(OWNERS),'register_only':args.register_only,'native_invocations':0,
                       'eligible':eligible,'recovery_scope':args.recovery_scope}),flush=True)
     if not args.execute:
         return 0
@@ -1422,7 +1762,7 @@ def main():
     require(root_identity[0].parent==OWN.path_identity(LAB)[0],'run escaped owned lab root')
     print(root,flush=True)
     manifest={'build_info':build,'binary_sha256':args.binary_sha256.lower(),'runner_sha256':HELPER.sha(Path(__file__)),
-              'fixture_commit':pin,'native_invocations':0,'recovery_scope':args.recovery_scope,'complete':False,
+              'fixture_commit':pin,'native_invocations':0,'recovery_scope':args.recovery_scope,'register_only':args.register_only,'complete':False,
               'reserve_bytes':SQL.RESERVE,'peak_bytes':peak,'cases':[]}
     SQL.save(root/'manifest.json',manifest)
     for profile in profiles:

@@ -25,6 +25,174 @@ def relations():
         strict=True))
 
 
+def register_source():
+    root,owner=str(uuid.UUID(int=1)),str(uuid.UUID(int=2))
+    def member(kind,spec):
+        name,identity=spec
+        typed=('<Type><Type>xs:string</Type><StringQualifiers><Length>10</Length>'
+               '<AllowedLength>Variable</AllowedLength></StringQualifiers></Type><Master>false</Master>'
+               if kind=='Dimension' else '<Type><Type>cfg:CatalogRef.CovTemplate</Type></Type>')
+        return f'\n\t\t\t<{kind} uuid="{identity}"><Properties><Name>{name}</Name><Synonym/>{typed}<Indexing>DontIndex</Indexing></Properties></{kind}>'
+    xml=(f'<MetaDataObject><InformationRegister uuid="{owner}"><Properties>'
+         '<InformationRegisterPeriodicity>Nonperiodical</InformationRegisterPeriodicity><WriteMode>Independent</WriteMode>'
+         '<EnableTotalsSliceFirst>false</EnableTotalsSliceFirst><EnableTotalsSliceLast>false</EnableTotalsSliceLast>'
+         '<DataHistory>DontUse</DataHistory></Properties><ChildObjects>'+
+         ''.join(member(kind,spec) for kind,spec in [('Resource',RUNNER.REGISTER_RESOURCE),
+                                                   ('Attribute',RUNNER.REGISTER_ANCHOR),
+                                                   ('Dimension',RUNNER.REGISTER_DIMENSION)])+
+         '\n\t\t</ChildObjects></InformationRegister></MetaDataObject>').encode()
+    return {'Configuration.xml':f'<MetaDataObject><Configuration uuid="{root}"></Configuration></MetaDataObject>'.encode(),
+            RUNNER.path_for(RUNNER.REGISTER):xml}
+
+
+class RegisterControls(unittest.TestCase):
+    def test_register_member_order_and_canonical_addition_anchor(self):
+        source=register_source()
+        members=RUNNER.require_register_source(source)
+        self.assertEqual([kind for kind,*_ in members],['Resource','Attribute','Dimension'])
+        donor=(f'<Attribute uuid="{RUNNER.DONOR_ID}">\n<Properties><Name>UnitOfMeasure</Name><Synonym/>'
+               '<Type><Type>cfg:CatalogRef.CovBindingUnits</Type></Type>\n<Use>ForItem</Use>\n'
+               '<Indexing>DontIndex</Indexing></Properties></Attribute>').encode()
+        with patch.object(Path,'read_bytes',return_value=donor):
+            target=RUNNER.add_field(Path('fixture'),'8.3.27.2214',source,RUNNER.REGISTER,RUNNER.REGISTER_ADDITION)
+        self.assertEqual([name for _,name,*_ in RUNNER.owner_members(target,RUNNER.REGISTER)],
+                         [RUNNER.REGISTER_RESOURCE[0],RUNNER.REGISTER_ANCHOR[0],RUNNER.REGISTER_ADDITION[0],RUNNER.REGISTER_DIMENSION[0]])
+        self.assertEqual(RUNNER.without_field(target,RUNNER.REGISTER,RUNNER.REGISTER_ADDITION,source),source)
+        for old,new in ((b'<WriteMode>Independent</WriteMode>',b'<WriteMode>RecorderSubordinate</WriteMode>'),
+                        (b'<Length>10</Length>',b'<Length>11</Length>'),(b'<Master>false</Master>',b'<Master>true</Master>')):
+            bad=dict(source)
+            path=RUNNER.path_for(RUNNER.REGISTER)
+            bad[path]=bad[path].replace(old,new)
+            with self.assertRaises(RuntimeError):
+                RUNNER.require_register_source(bad)
+
+    def test_register_seed_pairs_exact_dimension_resource_anchor_without_rowversion(self):
+        numbers={'dimension':40,'resource':41,'anchor':42}
+        table='_inforg39'
+        records=RUNNER.register_seed_records(numbers)[RUNNER.REGISTER[0]]
+        for backend in ('mssql','postgres'):
+            rows=[{key:RUNNER.row_bytes(value,backend) if isinstance(value,bytes) else value for key,value in record.items()} for record in records]
+            snapshot={'tables':{table:rows}}
+            RUNNER.require_register_seed(snapshot,table,numbers,backend)
+            for column,value in (('_fld40','Key2'),('_fld41rref',rows[1]['_fld41rref']),('_fld42rref',rows[1]['_fld42rref']),('_version',0)):
+                bad=deepcopy(snapshot)
+                bad['tables'][table][0][column]=value
+                with self.assertRaises(RuntimeError):
+                    RUNNER.require_register_seed(bad,table,numbers,backend)
+        with self.assertRaises(RuntimeError):
+            RUNNER.register_seed_records({'dimension':40,'resource':40,'anchor':42})
+
+    def test_register_exact_logical_and_physical_dimension_index(self):
+        numbers={'dimension':40,'resource':41,'anchor':42}
+        table='_inforg39'
+        expected='{"InfoRg39","N",39,"",{3,{"Fld40",0,{1,{"S",2147483658,0,"",0}},"",0},{"Fld41",0,{1,{"R",0,0,"Reference37",3}},"",0},{"Fld42",0,{1,{"R",0,0,"Reference37",3}},"",0}},{0},{1,{"ByDims",1,{1,"Fld40"},1,0,0,{0},0,0}},1,"S",{0},{0},"",0,0}'
+        self.assertEqual(RUNNER.register_schema_entry(39,numbers,'Reference37'),RUNNER.HELPER.brace_tree(expected.encode()))
+        def schema(entry):
+            other='{"Reference37","N",37,"",{0},{0},{0},1,"R",{0},{0},"",0,0}'
+            data=('\ufeff{0,{2,'+other+','+entry+'}}').encode()
+            row=RUNNER.row_bytes(data,'mssql')
+            return {'tables':{'DBSchema':[{'SerializedData':row}], 'SchemaStorage':[{
+                'SchemaID':0,'Status':100,'CurrentSchema':row,
+                'NewGenCreated':RUNNER.row_bytes(RUNNER.EMPTY_GENERATION,'mssql'),
+                'NewGenDropped':RUNNER.row_bytes(RUNNER.EMPTY_GENERATION,'mssql')}]}}
+        RUNNER.require_register_schema(schema(expected),table,'_Reference37',numbers)
+        for altered in (expected.replace('"Fld40"},1,0,0','"Fld41"},1,0,0'),expected.replace('2147483658','2147483659')):
+            with self.assertRaises(RuntimeError):
+                RUNNER.require_register_schema(schema(altered),table,'_Reference37',numbers)
+        ms={'name':table+'_1','column':'_Fld40','unique':True,'kind':'CLUSTERED','primary':False,
+            'included':False,'descending':False,'key_ordinal':1}
+        pg={'indexname':table+'_1','indexdef':f'CREATE UNIQUE INDEX {table}_1 ON public.{table} USING btree (_fld40)'}
+        RUNNER.require_register_index([ms],table,'_fld40','mssql')
+        RUNNER.require_register_index([pg],table,'_fld40','postgres')
+        for altered in ({**ms,'column':'_Fld41'},{**ms,'unique':False},{**ms,'primary':True}):
+            with self.assertRaises(RuntimeError):
+                RUNNER.require_register_index([altered],table,'_fld40','mssql')
+        facts={'name':pg['indexname'],'definition':pg['indexdef'],'unique':True,'clustered':True,'primary':False,'valid':True}
+        RUNNER.require_pg_register_index([facts],table,'_fld40')
+        for altered in ({**facts,'clustered':False},{**facts,'valid':False},{**facts,'primary':True}):
+            with self.assertRaises(RuntimeError):
+                RUNNER.require_pg_register_index([altered],table,'_fld40')
+
+    def test_register_dimension_string_uses_exact_backend_type(self):
+        numbers={'dimension':40,'resource':41,'anchor':42}
+        ms=[{'column':'_Fld40','type':'nvarchar','max_length':20,'nullable':False},
+            *[{'column':name,'type':'binary','max_length':16,'nullable':False,'precision':0,'scale':0}
+              for name in ('_Fld41RRef','_Fld42RRef')]]
+        RUNNER.require_register_columns(ms,numbers,'mssql')
+        with self.assertRaises(RuntimeError):
+            RUNNER.require_register_columns([{**ms[0],'max_length':22},*ms[1:]],numbers,'mssql')
+        pg=[{'column_name':name,'data_type':kind,'udt_name':udt,'udt_schema':schema,
+             'ordinal_position':at,'is_nullable':'NO','column_default':None,'domain_name':None,
+             'domain_schema':None,'is_identity':'NO','is_generated':'NEVER','generation_expression':None}
+            for at,(name,kind,udt,schema) in enumerate([
+                ('_fld40','USER-DEFINED','mvarchar','public'),('_fld41rref','bytea','bytea','pg_catalog'),
+                ('_fld42rref','bytea','bytea','pg_catalog')],1)]
+        RUNNER.require_register_columns(pg,numbers,'postgres')
+        with self.assertRaises(RuntimeError):
+            RUNNER.require_register_columns([{**pg[0],'udt_name':'varchar'},*pg[1:]],numbers,'postgres')
+        facts={'name':'_fld40','type':'mvarchar(10)','not_null':True}
+        RUNNER.require_pg_register_dimension([facts],'_fld40')
+        for wrong in ({**facts,'type':'mvarchar(11)'},{**facts,'not_null':False}):
+            with self.assertRaises(RuntimeError):
+                RUNNER.require_pg_register_dimension([wrong],'_fld40')
+
+    def test_register_deleted_protocol_requires_exact_inline_flag_and_identity(self):
+        attr=RUNNER.REGISTER_ADDITION
+        def snapshot(text):
+            encoder=zlib.compressobj(wbits=-15)
+            data=encoder.compress(text.encode('utf-8-sig'))+encoder.flush()
+            return {'tables':{'ConfigSave':[{'FileName':'deleted','PartNo':0,'DataSize':len(data),'BinaryData':RUNNER.row_bytes(data,'postgres')}]}}
+        RUNNER.require_register_deleted({'tables':{'ConfigSave':[]}},attr,True)
+        RUNNER.require_register_deleted(snapshot(f'1,"{attr[1]}",1'),attr,False)
+        for wire in ('0',f'1,"{attr[1]}",0',f'2,"{attr[1]}",1,"other",0'):
+            with self.assertRaises(RuntimeError):
+                RUNNER.require_register_deleted(snapshot(wire),attr,False)
+
+    def test_register_record_set_key_and_ordered_registry_are_bound(self):
+        source=register_source()
+        root,owner=str(uuid.UUID(int=1)),str(uuid.UUID(int=2))
+        classes=['cf4abeab-37b2-11d4-940f-008048da11f9',RUNNER.OWNER_CLASSES[RUNNER.REGISTER[0]],
+                 *[RUNNER.REGISTER_MEMBER_CLASSES[role] for role in ('Resource','Attribute','Dimension')]]
+        def record(identity,parent,kind,name):
+            return f'{identity},{parent},{kind},"{name}",{{1,0}},0,0'
+        records=[record(root,str(uuid.UUID(int=0)),0,'Configuration'),record(owner,root,1,'CovTemplate'),
+                 *[record(spec[1],owner,kind,spec[0]) for kind,spec in enumerate((RUNNER.REGISTER_RESOURCE,RUNNER.REGISTER_ANCHOR,RUNNER.REGISTER_DIMENSION),2)]]
+        def registry(rows):
+            return ('{4,{5,'+','.join(classes)+'},{'+str(len(rows))+','+','.join(rows)+'}}').encode()
+        before_registry=registry(records)
+        before=(f'<model xmlns="http://v8.1c.ru/8.1/xdto"><package>\r\n'
+                '\t\t<objectType name="InformationRegisterRecord.CovTemplate">\r\n'
+                '\t\t\t<property name="CovDimension" type="xs:string"/>\r\n'
+                f'\t\t\t<property xmlns:d4p1="{RUNNER.CURRENT_CONFIG}" name="{RUNNER.REGISTER_RESOURCE[0]}" type="d4p1:{RUNNER.TARGET}"/>\r\n'
+                f'\t\t\t<property xmlns:d4p1="{RUNNER.CURRENT_CONFIG}" name="{RUNNER.REGISTER_ANCHOR[0]}" type="d4p1:{RUNNER.TARGET}"/>\r\n'
+                '\t\t</objectType>\r\n'
+                '\t\t<objectType name="InformationRegisterRecordSet.CovTemplate">\r\n'
+                '\t\t\t<property name="Filter" type="d4p1:Filter"/>\r\n'
+                '\t\t\t<property name="Record" type="d4p1:InformationRegisterRecord.CovTemplate" lowerBound="0" upperBound="999999999"/>\r\n'
+                '\t\t</objectType>\r\n\t\t<objectType name="InformationRegisterRecordKey.CovTemplate">\r\n'
+                '\t\t\t<property name="CovDimension" type="xs:string" lowerBound="0"/>\r\n'
+                '\t\t</objectType>\r\n</package></model>').encode()
+        with patch.object(RUNNER.SQL,'registry_plain',return_value=before_registry),patch.object(RUNNER,'xdto_xml',return_value=before):
+            RUNNER.require_register_caches({},source)
+        with patch.object(RUNNER.SQL,'registry_plain',return_value=before_registry),patch.object(RUNNER,'xdto_xml',return_value=before.replace(b'lowerBound="0"/>',b'lowerBound="1"/>')):
+            with self.assertRaises(RuntimeError):
+                RUNNER.require_register_caches({},source)
+        attr=RUNNER.REGISTER_ADDITION
+        target=dict(source)
+        path=RUNNER.path_for(RUNNER.REGISTER)
+        target[path]=source[path].replace(b'\n\t\t\t<Dimension',f'\n\t\t\t<Attribute uuid="{attr[1]}"><Properties><Name>{attr[0]}</Name><Synonym/></Properties></Attribute>\n\t\t\t<Dimension'.encode())
+        after_registry=registry(records[:4]+[record(attr[1],owner,3,attr[0])]+records[4:])
+        RUNNER.registry_delta(before_registry,after_registry,RUNNER.REGISTER,attr,source,target,True)
+        RUNNER.registry_delta(after_registry,before_registry,RUNNER.REGISTER,attr,target,source,False)
+        with self.assertRaises(RuntimeError):
+            RUNNER.registry_delta(before_registry,registry(records+[record(attr[1],owner,3,attr[0])]),RUNNER.REGISTER,attr,source,target,True)
+        line=f'\t\t\t<property xmlns:d4p1="{RUNNER.CURRENT_CONFIG}" name="{attr[0]}" type="d4p1:{RUNNER.TARGET}"/>\r\n'.encode()
+        after=before.replace(b'\t\t</objectType>',line+b'\t\t</objectType>',1)
+        RUNNER.xdto_delta(before,after,RUNNER.REGISTER,attr,RUNNER.owner_attributes(source,RUNNER.REGISTER),True)
+        with self.assertRaises(RuntimeError):
+            RUNNER.xdto_delta(before,after.replace(b'lowerBound="0"/>',b'lowerBound="1"/>'),RUNNER.REGISTER,attr,RUNNER.owner_attributes(source,RUNNER.REGISTER),True)
+
+
 class Controls(unittest.TestCase):
     def test_postgres_custody_binds_identity_and_default_occupancy(self):
         row={'oid':'15289','tablespace':'1663','occupied':['1663']}
