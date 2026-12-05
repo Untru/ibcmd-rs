@@ -1621,12 +1621,14 @@ fn plan_with_main_context(
             });
         }
     }
-    if changes.is_empty() && deferred.is_empty() && enums.is_empty() && job_changes.is_empty() {
+    let has_own_schema_changes =
+        !(changes.is_empty() && deferred.is_empty() && enums.is_empty() && job_changes.is_empty());
+    if !has_own_schema_changes && transition.defined_type.is_none() {
         return Ok(None);
     }
     // The platform moves this unchanged system definition before rebuilt own
     // objects; preserving its rows avoids changing unrelated history data.
-    if let Some(i) = before_schema.position("DataHistoryMetadataExt") {
+    if has_own_schema_changes && let Some(i) = before_schema.position("DataHistoryMetadataExt") {
         let entry = before_schema.tables()[i].clone();
         changes.push(TableChange {
             before: Some(entry.clone()),
