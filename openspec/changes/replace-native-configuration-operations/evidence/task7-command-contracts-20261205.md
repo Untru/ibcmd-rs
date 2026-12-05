@@ -7,6 +7,13 @@ The current audit is in [native-dependency-audit](../../../../docs/apply/native-
 
 ## Proven increments
 
+- [Actual compact MSSQL fixture main cycles and CFE save](task7-fixture-cfe-continuation-20261205.md)
+  on both exact builds: two successful main imports/apply/exports,
+  fourteen positive File/PG CFE saves with original packed graph equality
+  and two exact MSSQL missing-extension controls. The installed-extension
+  MSSQL positive, physical creation/deletion and atomic batch publication
+  remain open; the XML/CFE fixtures are not a persisted registry.
+
 - The local settled named PostgreSQL extension export is implemented; the
   [two-profile live replay](own-postgres-named-extension-export-harness-20261205.md)
   proves six complete semantic source trees, eight refusals and unchanged

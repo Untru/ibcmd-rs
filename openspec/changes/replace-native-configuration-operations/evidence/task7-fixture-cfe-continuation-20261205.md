@@ -63,6 +63,23 @@ outputs. Invocations of native ibcmd: zero. This proves exact stored logical
 payload bytes, not native outer container timestamp/layout byte parity.
 MSSQL populated success remains open.
 
+The same sealed candidate also passed two **missing-only MSSQL controls**
+on fresh own-created compact main fixtures (no extension seed/helper).
+Both fixture main imports/applies succeed. The new CFE-save reaches the
+actual local SQL Server adapter, refuses the missing name with exact
+confirmed transaction rollback and stdout/stderr; complete SQL row/catalog
+postimage is unchanged and no CFE exists. This tests the real adapter on
+both profiles, not positive save of an installed extension:
+
+- 27: manifest `fa09d649b741b58144bfebee15573cac6e0c99003ede744c793c85a210c9316e`,
+  case `2188d53a0edf1881ea9a096f9b17152cc48a5518034cd4f67872e63cb8cc2ca5`.
+- 85: manifest `2285f639753d95f482eb74c1a85e3fc635c8d397ba985bcd9a44d9bb24c24428`,
+  case `d4d6ba4265b2b91c97a1a6d58486c1ab5a5f8bc5b76e8ab60272f6dea93598c3`.
+
+59 command/custody/census steps per profile; both owned 67,108,864-byte
+SQL databases dropped, physical directories absent, scratch complete,
+source fixture and executable unchanged. No native invocations.
+
 ## Tested production building blocks; do not equate them with live writes
 
 - The authored unsigned creation graph uses typed default descriptor
@@ -106,3 +123,25 @@ generic OS path validation to core and the storage name to schema:
 493 old baseline records preserved, only one new empty record.
 Independent review approved every increment. No full CI/merge acceptance
 is claimed while the issue remains open.
+
+The CLI help was subsequently corrected to describe the measured active
+CFE scope and explicit unsupported-operation refusal (no fallback);
+its targeted test passes. These later source changes are help/evidence
+only and do not change the tested product storage/SQL route.
+
+## Cleanup
+
+Six owned MSSQL databases across the fixture comparison, corrected matrix
+and missing-only CFE controls were dropped (67,108,864 bytes each), all
+physical directories absent. Two prior unbound diagnostic XML outputs
+(37,610 and 38,752 bytes) are retained with documented missing deletion
+identity, rather than re-adopting them after a refused validation.
+All successful fixture exports, empty bundles, sentinels and scratch were
+removed; both File CFE outputs and all PG CFE outputs removed. Three
+temporary source worktrees retired after source integration. Previous
+tested executable (143,801,344 bytes) removed once the new seal was
+verified. One shared build target (3,259,820,515 bytes / 3,849 files) and
+empty TMP removed with exact owner/path/link/process checks; both absent.
+Only the exact live-tested 30ca candidate (143,974,912 bytes), compact
+reports/scripts and the two small diagnostic outputs are retained.
+F free immediately after cache removal: 259,975,475,200 bytes.
