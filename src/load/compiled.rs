@@ -558,6 +558,14 @@ fn write_edit_with_policy(
     limits: ResourceLimits,
     policy: SourceOperationPolicy,
 ) -> Result<()> {
+    let source_cfe = policy == SourceOperationPolicy::Source
+        && source_cfe_inventory(
+            archive
+                .image()
+                .entries()
+                .iter()
+                .map(|entry| entry.logical_key().as_str()),
+        )?;
     let base_payload = |key: &str| {
         archive
             .image()
@@ -594,13 +602,7 @@ fn write_edit_with_policy(
             versions = without_versions_entries(&versions, |name| is_dropped(dropped, name))?;
         }
         rows.insert("versions".to_owned(), versions);
-    } else if policy == SourceOperationPolicy::Source
-        && archive
-            .image()
-            .entries()
-            .iter()
-            .any(|entry| entry.logical_key().as_str() == "configinfo")
-    {
+    } else if source_cfe {
         // The Source-policy CFE branch requires a complete captured preimage.
         // Retain its entire opaque identity record, not a reconstructed one.
         let configinfo = rewrite_source_configinfo(
@@ -913,6 +915,118 @@ fn with_configinfo(
     ))
 }
 
+/// Main CF and CFE manifests have distinct identities. Inspect the entire
+/// service-row inventory before the writer dispatches on the first hit.
+fn reserved_cfe_service_row(name: &str) -> bool {
+    ["configinfo", "root", "version", "versions"]
+        .iter()
+        .any(|key| key.eq_ignore_ascii_case(name.trim_end_matches(' ')))
+}
+
+fn source_cfe_inventory<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<bool> {
+    use anyhow::{bail, ensure};
+    let mut has_cfe = false;
+    let mut has_main = false;
+    for name in names {
+        super::source_policy_check()?;
+        match name {
+            "configinfo" => has_cfe = true,
+            "root" | "version" | "versions" => has_main = true,
+            alias if reserved_cfe_service_row(alias) => {
+                bail!("ambiguous Source service row {alias}")
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        !(has_cfe && has_main),
+        "mixed main CF and extension CFE service rows"
+    );
+    Ok(has_cfe)
+}
+
+/// This is a span walk, not an independent manifest parser: the caller has
+/// already admitted the fixed header, the UUID/base64 identity record and
+/// the mapping through the shared typed grammar. Header/identity fields of
+/// that grammar cannot contain quoted text or braces inside scalar values.
+/// The mapping's quoted fields need not be rescanned to find its endpoint.
+fn source_manifest_mapping_span(
+    plain: &[u8],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<std::ops::Range<usize>> {
+    use anyhow::ensure;
+    fn delimiter(byte: u8) -> bool {
+        byte.is_ascii_whitespace() || byte == b','
+    }
+    fn skip_delimiters(
+        plain: &[u8],
+        offset: &mut usize,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<()> {
+        while plain.get(*offset).is_some_and(|byte| delimiter(*byte)) {
+            if offset.is_multiple_of(8192) {
+                check()?;
+            }
+            *offset += 1;
+        }
+        Ok(())
+    }
+    check()?;
+    let mut start = 0;
+    while plain[start..].starts_with(super::UTF8_BOM) {
+        if start.is_multiple_of(8192) {
+            check()?;
+        }
+        start += super::UTF8_BOM.len();
+    }
+    for _ in 0..2 {
+        skip_delimiters(plain, &mut start, check)?;
+        ensure!(
+            plain.get(start) == Some(&b'{'),
+            "CFE identity record boundary"
+        );
+        let mut depth = 0usize;
+        loop {
+            if start.is_multiple_of(8192) {
+                check()?;
+            }
+            let byte = *plain.get(start).context("CFE identity record boundary")?;
+            start += 1;
+            match byte {
+                b'{' => {
+                    depth = depth
+                        .checked_add(1)
+                        .ok_or(StorageBuildError::RetainedByteCountOverflow)?
+                }
+                b'}' => {
+                    depth = depth
+                        .checked_sub(1)
+                        .context("CFE identity record boundary")?;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                b'"' => anyhow::bail!("unexpected quoted CFE identity field"),
+                _ => {}
+            }
+        }
+    }
+    skip_delimiters(plain, &mut start, check)?;
+    let mut end = plain.len();
+    while end > start && delimiter(plain[end - 1]) {
+        if end.is_multiple_of(8192) {
+            check()?;
+        }
+        end -= 1;
+    }
+    check()?;
+    ensure!(
+        plain.get(start) == Some(&b'{') && end > start && plain[end - 1] == b'}',
+        "CFE mapping record boundary"
+    );
+    Ok(start..end)
+}
+
 /// Update only the logical mapping of a complete, already decoded CFE
 /// archive. A database caller must still validate the returned archive's
 /// descriptor semantics, profile, and protected preimage before staging it.
@@ -939,14 +1053,6 @@ fn rewrite_source_configinfo<'a>(
         Ok(digest.finalize().into())
     }
 
-    // `root` and `versions` are main CF service rows. Do not let them
-    // enter a CFE through the generic compiled row writer.
-    fn reserved(name: &str) -> bool {
-        ["configinfo", "root", "versions"]
-            .iter()
-            .any(|key| key.eq_ignore_ascii_case(name.trim_end_matches(' ')))
-    }
-
     let mut base = Vec::new();
     let mut packed_root = None;
     for (name, packed) in base_rows {
@@ -957,7 +1063,10 @@ fn rewrite_source_configinfo<'a>(
                 "duplicate CFE configinfo"
             );
         } else {
-            ensure!(!reserved(name), "reserved CFE content row {name}");
+            ensure!(
+                !reserved_cfe_service_row(name),
+                "reserved CFE content row {name}"
+            );
             base.try_reserve(1)
                 .map_err(|error| allocation("CFE manifest preimage", error))?;
             base.push((name, packed));
@@ -977,7 +1086,10 @@ fn rewrite_source_configinfo<'a>(
         "CFE manifest does not cover the complete archive"
     );
     for key in dropped {
-        ensure!(!reserved(key), "cannot remove CFE service row {key}");
+        ensure!(
+            !reserved_cfe_service_row(key),
+            "cannot remove CFE service row {key}"
+        );
     }
 
     let capacity = base
@@ -1005,7 +1117,10 @@ fn rewrite_source_configinfo<'a>(
         }
     }
     for (name, packed) in rows {
-        ensure!(!reserved(name), "cannot replace CFE service row {name}");
+        ensure!(
+            !reserved_cfe_service_row(name),
+            "cannot replace CFE service row {name}"
+        );
         ensure!(
             !is_dropped(dropped, name),
             "CFE row is both replaced and removed: {name}"
@@ -1042,39 +1157,9 @@ fn rewrite_source_configinfo<'a>(
         return copy_source_bytes(packed_root);
     }
 
-    // The shared typed grammar already validated the three records. Locate
-    // the final mapping span with its brace walker, retaining the original
-    // bytes before and after it (including BOM, delimiter and whitespace).
-    let text = std::str::from_utf8(&plain)?;
-    let mut start = text.len() - text.trim_start_matches('\u{feff}').len();
-    let skip_delimiters = |mut offset: usize| -> Result<usize> {
-        while text
-            .as_bytes()
-            .get(offset)
-            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b',')
-        {
-            if offset.is_multiple_of(8192) {
-                super::source_policy_check()?;
-            }
-            offset += 1;
-        }
-        Ok(offset)
-    };
-    for _ in 0..2 {
-        start = skip_delimiters(start)?;
-        start = ibcmd_1c_text::scan_1c_braced_value(text, start)
-            .context("CFE identity record boundary")?;
-    }
-    let start = skip_delimiters(start)?;
-    let end = text
-        .trim_end_matches(|ch: char| ch.is_ascii_whitespace() || ch == ',')
-        .len();
-    ensure!(
-        text.as_bytes().get(start) == Some(&b'{')
-            && end > start
-            && text.as_bytes()[end - 1] == b'}',
-        "CFE mapping record boundary"
-    );
+    // Retain the original bytes before and after the final mapping record,
+    // including the opaque descriptor spelling and trailing whitespace.
+    let span = source_manifest_mapping_span(&plain, &mut super::source_policy_check)?;
 
     fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
         out.try_reserve(bytes.len())
@@ -1085,7 +1170,7 @@ fn rewrite_source_configinfo<'a>(
         }
         Ok(())
     }
-    let mut rewritten = copy_source_bytes(&plain[..start])?;
+    let mut rewritten = copy_source_bytes(&plain[..span.start])?;
     rewritten
         .try_reserve(64)
         .map_err(|error| allocation("CFE manifest count", error))?;
@@ -1117,7 +1202,7 @@ fn rewrite_source_configinfo<'a>(
         )?;
     }
     append(&mut rewritten, b"}")?;
-    append(&mut rewritten, &plain[end..])?;
+    append(&mut rewritten, &plain[span.end..])?;
     let verified = validate_configinfo_manifest_for_admission(&rewritten, &mut check_text)?;
     ensure!(
         verified.identity == manifest.identity && same_mapping(&verified.entries),
@@ -1498,14 +1583,23 @@ mod source_configinfo_tests {
         use std::cell::Cell;
         let (text, _) = fixture(80_327, ROOT);
         let start = text.rfind("{4,").unwrap();
-        let span = source_manifest_mapping_span(text.as_bytes(), &mut || Ok(())).unwrap();
+        let normal_polls = Cell::new(0usize);
+        let span = source_manifest_mapping_span(text.as_bytes(), &mut || {
+            normal_polls.set(normal_polls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(span, start..text.len() - 2);
-        for input in [text.clone(), text + &" ".repeat(128 * 1024)] {
+        assert!(normal_polls.get() > 4);
+        for (input, cancel_at) in [
+            (text.clone(), 4),
+            (text + &" ".repeat(128 * 1024), normal_polls.get() + 2),
+        ] {
             let polls = Cell::new(0usize);
             let error = source_manifest_mapping_span(input.as_bytes(), &mut || {
                 let count = polls.get() + 1;
                 polls.set(count);
-                if count == 4 {
+                if count == cancel_at {
                     Err(StorageBuildError::Interrupted(
                         "test scanner cancellation".into(),
                     ))
@@ -1514,7 +1608,7 @@ mod source_configinfo_tests {
                 }
             })
             .unwrap_err();
-            assert_eq!(polls.get(), 4);
+            assert_eq!(polls.get(), cancel_at);
             assert!(error.to_string().contains("test scanner cancellation"));
         }
     }
