@@ -451,6 +451,26 @@ fn fill_uncontrolled(e: &mut Element) {
                     });
                 }
             }
+            if matches!(
+                e.name.as_str(),
+                "ExchangePlan" | "ChartOfCharacteristicTypes"
+            ) && p.child("InputByString").is_none()
+                && let Some(name) = p.child_text("Name")
+            {
+                let input_fields = ["Description", "Code"]
+                    .into_iter()
+                    .map(|field| Element {
+                        name: "Field".into(),
+                        text: format!("{}.{name}.StandardAttribute.{field}", e.name),
+                        ..Default::default()
+                    })
+                    .collect();
+                p.children.push(Element {
+                    name: "InputByString".into(),
+                    children: input_fields,
+                    ..Default::default()
+                });
+            }
             if e.name == "StyleItem" && p.child("Value").is_none() {
                 let value = match p.child_text("Type") {
                     Some("Color") => Element {
@@ -658,6 +678,33 @@ mod tests {
                 .child_text("Representation"),
             Some("Auto")
         );
+    }
+
+    #[test]
+    fn adopted_reference_metadata_fills_the_native_search_order() {
+        for kind in ["ExchangePlan", "ChartOfCharacteristicTypes"] {
+            let xml = format!(
+                r#"<MetaDataObject version="2.20"><{kind}><Properties>
+                <ObjectBelonging>Adopted</ObjectBelonging><Name>Sample</Name>
+                </Properties></{kind}></MetaDataObject>"#,
+            );
+            let doc = MetadataXml::parse(xml.as_bytes()).unwrap();
+            let mut element = doc.object().unwrap().clone();
+            fill_uncontrolled(&mut element);
+            let fields = element
+                .path(&["Properties", "InputByString"])
+                .unwrap()
+                .children_named("Field")
+                .map(|field| field.text.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                fields,
+                [
+                    format!("{kind}.Sample.StandardAttribute.Description"),
+                    format!("{kind}.Sample.StandardAttribute.Code"),
+                ]
+            );
+        }
     }
 
     #[test]

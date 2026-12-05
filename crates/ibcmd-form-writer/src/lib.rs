@@ -16281,6 +16281,15 @@ fn effective_form_attribute_class<'a>(
         "cfg:DocumentObject"
     } else if declared.is_empty() && properties.use_for_folders_and_items.is_some() {
         "cfg:CatalogObject"
+    } else if declared.is_empty()
+        && properties.report_form_type.is_some()
+        && properties.root_scalars.contains_key("AutoShowState")
+        && properties.root_scalars.contains_key("ReportResultViewMode")
+        && properties
+            .root_scalars
+            .contains_key("ViewModeApplicationOnSetReportResult")
+    {
+        "cfg:ReportObject"
     } else {
         declared
     }
@@ -23391,6 +23400,9 @@ fn parse_metadata_type_pattern_element(
     source: Option<&dyn MetadataSource>,
 ) -> Result<MetadataTypePatternElement> {
     if let Some(type_id) = type_name.trim().strip_prefix(RAW_TYPE_ID_PREFIX) {
+        if !is_uuid_like_ascii(type_id.as_bytes()) {
+            return Err(anyhow!("invalid {kind} TypeId: {type_id}"));
+        }
         return Ok(MetadataTypePatternElement::Reference {
             type_id: type_id.to_ascii_lowercase(),
         });
@@ -23825,9 +23837,10 @@ const FORM_ELEMENT_TYPE_PATH: [&str; 4] = ["Form", "Attributes", "Attribute", "S
 ///
 /// A value list's `<Settings>` carries the same parts with no `<Type>` around
 /// them, so it matches on the tail of each of these.
-const FORM_TYPE_SPEC_TAILS: [&[&str]; 8] = [
+const FORM_TYPE_SPEC_TAILS: [&[&str]; 9] = [
     &["Type", "Type"],
     &["Type", "TypeSet"],
+    &["Type", "TypeId"],
     &["Type", "StringQualifiers", "Length"],
     &["Type", "StringQualifiers", "AllowedLength"],
     &["Type", "NumberQualifiers", "Digits"],
@@ -23985,6 +23998,7 @@ fn apply_form_type_spec_part(spec: &mut FormXmlTypeSpec, part: &str, value: &str
         "Type" | "TypeSet" if !value.is_empty() => {
             spec.types.push(value.to_string());
         }
+        "TypeId" if !value.is_empty() => spec.types.push(format!("{RAW_TYPE_ID_PREFIX}{value}")),
         "Length" => spec.string_length = Some(value.to_string()),
         "AllowedLength" => spec.string_allowed_length = Some(value.to_string()),
         "Digits" => spec.number_digits = Some(value.to_string()),
@@ -24287,6 +24301,39 @@ mod tests {
         r#"xmlns:xs="http://www.w3.org/2001/XMLSchema" "#,
         r#"xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="2.20">"#,
     );
+
+    #[test]
+    fn adopted_report_form_preserves_explicit_report_properties() -> anyhow::Result<()> {
+        let xml = format!(
+            "{FORM_XML_HEAD}<ReportFormType>Main</ReportFormType><AutoShowState>Auto</AutoShowState>\
+             <ReportResultViewMode>Auto</ReportResultViewMode>\
+             <ViewModeApplicationOnSetReportResult>Auto</ViewModeApplicationOnSetReportResult></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        let bag = super::native_root_property_bag(&properties, &Default::default(), "")?;
+        let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        for expected in ["7", "21", "27", "29"] {
+            assert!(keys.contains(&expected));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn form_column_preserves_unresolved_type_id() -> anyhow::Result<()> {
+        let type_id = "11111111-2222-4333-8444-555555555555";
+        let xml = format!(
+            "{FORM_XML_HEAD}<Attributes><Attribute name=\"Rows\" id=\"1\">\
+             <Type><v8:Type>v8:ValueTable</v8:Type></Type><Columns>\
+             <Column name=\"Value\" id=\"2\"><Type><v8:TypeId>{type_id}</v8:TypeId></Type></Column>\
+             </Columns></Attribute></Attributes></Form>"
+        );
+        let properties = super::parse_form_xml_body_properties(xml.as_bytes())?;
+        assert_eq!(
+            properties.attributes[0].columns[0].spec.types,
+            vec![format!("{}{type_id}", super::RAW_TYPE_ID_PREFIX)]
+        );
+        Ok(())
+    }
 
     #[test]
     fn source_only_adopted_document_form_resolves_excluded_deletion_mark() -> anyhow::Result<()> {
