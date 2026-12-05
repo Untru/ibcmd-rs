@@ -2,7 +2,9 @@
 use crate::borrowed_form_calls::Calls;
 use crate::{
     EdtError,
-    borrowed_languages::{attribute, child, leaf_text, namespace, replace_child, serialize},
+    borrowed_languages::{
+        attribute, child, leaf_text, namespace, remove_child, replace_child, serialize, value,
+    },
 };
 use formats_xml::form::{FormDialect, prepare_form_presence, read_form};
 use ibcmd_core::identity::ObjectUuid;
@@ -17,18 +19,14 @@ const LOGFORM: &str = "http://v8.1c.ru/8.3/xcf/logform";
 const EDT_FORM: &str = "http://g5.1c.ru/v8/dt/form";
 const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
-/// Some EDT versions explicitly write false in the same roleless FormField
-/// visibility that the ordinary codec represents as an empty collection.
-pub(crate) fn normalize_explicit_field_visibility(
-    bytes: &[u8],
-) -> Result<Option<Vec<u8>>, EdtError> {
-    if !bytes
-        .windows(b"userVisible".len())
-        .any(|word| word == b"userVisible")
-        || !bytes
-            .windows(b">false<".len())
-            .any(|word| word == b">false<")
-    {
+pub(crate) fn normalize_edt_form(bytes: &[u8]) -> Result<Option<Vec<u8>>, EdtError> {
+    let contains = |token: &[u8]| bytes.windows(token.len()).any(|word| word == token);
+    let explicit_visibility = contains(b"userVisible") && contains(b">false<");
+    let catalog_handler = contains(b"CatalogFormExtInfo") && contains(b"OnCreateAtServer");
+    let auto_fill = contains(b"autoCommandBar") && contains(b"<autoFill>false</autoFill>");
+    let comments = contains(b"<!--");
+    let columns = contains(b"<columns>");
+    if !explicit_visibility && !catalog_handler && !auto_fill && !comments && !columns {
         return Ok(None);
     }
     let document = XmlReader::from_slice(bytes).map_err(EdtError::source)?;
@@ -37,26 +35,136 @@ pub(crate) fn normalize_explicit_field_visibility(
         return Ok(None);
     }
     let mut changed = false;
-    let root = normalize_form_item(root, &mut Vec::new(), &mut changed)?;
-    changed
-        .then(|| serialize(&document.with_root(root)))
-        .transpose()
+    let root = if explicit_visibility || columns {
+        normalize_form_item(root, &mut Vec::new(), &mut changed)?
+    } else {
+        root.clone()
+    };
+    let root = if catalog_handler {
+        move_create_handler(&root, &mut changed)?
+    } else {
+        root
+    };
+    let root = if auto_fill {
+        normalize_auto_fill(&root, &mut changed)?
+    } else {
+        root
+    };
+    let prolog = document.before_root();
+    let prolog_comments = if prolog.iter().all(|node| match node {
+        XmlNode::Comment(_) => true,
+        XmlNode::Text(text) => text.value().trim().is_empty(),
+        _ => false,
+    }) {
+        prolog
+            .iter()
+            .filter(|node| matches!(node, XmlNode::Comment(_)))
+            .count()
+    } else {
+        0
+    };
+    if !changed && prolog_comments == 0 {
+        return Ok(None);
+    }
+    let mut bytes = serialize(&document.with_root(root))?;
+    // Designer has no storage for EDT prolog comments. Only remove the
+    // validated prolog comments; body content stays under the regular codec.
+    for _ in 0..prolog_comments {
+        let start = bytes
+            .windows(4)
+            .position(|word| word == b"<!--")
+            .ok_or_else(|| EdtError::new("could not locate the EDT prolog comment"))?;
+        let end = bytes[start + 4..]
+            .windows(3)
+            .position(|word| word == b"-->")
+            .ok_or_else(|| EdtError::new("could not locate the EDT prolog comment end"))?;
+        bytes.drain(start..start + 7 + end);
+    }
+    Ok(Some(bytes))
 }
 
+fn normalize_auto_fill(form: &XmlElement, changed: &mut bool) -> Result<XmlElement, EdtError> {
+    let Some(bar) = child(form, "autoCommandBar")? else {
+        return Ok(form.clone());
+    };
+    if namespace(&[form, bar], None).is_none_or(str::is_empty)
+        && let Some(flag) = child(bar, "autoFill")?
+        && flag.attributes().is_empty()
+        && leaf_text(flag)? == "false"
+    {
+        // Absent is false in the EDT AutoCommandBar model.
+        *changed = true;
+        return Ok(replace_child(form, remove_child(bar, "autoFill")));
+    }
+    Ok(form.clone())
+}
+
+fn has_edt_form_type(scope: &[&XmlElement], element: &XmlElement, expected: &str) -> bool {
+    namespace(scope, None).is_none_or(str::is_empty)
+        && element.attributes().iter().any(|attr| {
+            matches!(attr.kind(), AttributeKind::Ordinary(name) if name.local() == "type" && namespace(scope, name.prefix()) == Some(XSI))
+                && attr.value().split_once(':').is_some_and(|(prefix, class)| {
+                    class == expected && namespace(scope, Some(prefix)) == Some(EDT_FORM)
+                })
+        })
+}
+
+// Some EDT sources place the common OnCreateAtServer event in catalog
+// ExtInfo. Designer merges both event owners into the same Events list.
+fn move_create_handler(form: &XmlElement, changed: &mut bool) -> Result<XmlElement, EdtError> {
+    let Some(info) = child(form, "extInfo")?
+        .filter(|info| has_edt_form_type(&[form, info], info, "CatalogFormExtInfo"))
+    else {
+        return Ok(form.clone());
+    };
+    if namespace(&[form], None).is_some_and(|ns| !ns.is_empty()) {
+        return Ok(form.clone());
+    }
+    let mut handler = None;
+    let mut remaining = Vec::with_capacity(info.children().len());
+    for node in info.children() {
+        if let XmlNode::Element(event) = node
+            && event.name().raw() == "handlers"
+            && event.attributes().is_empty()
+            && child(event, "event")?
+                .map(leaf_text)
+                .transpose()?
+                .as_deref()
+                == Some("OnCreateAtServer")
+        {
+            if handler.replace(node.clone()).is_some() {
+                return Err(EdtError::new("duplicate catalog OnCreateAtServer handler"));
+            }
+        } else {
+            remaining.push(node.clone());
+        }
+    }
+    let Some(handler) = handler else {
+        return Ok(form.clone());
+    };
+    let form = replace_child(form, info.with_children(remaining));
+    let mut nodes = form.children().to_vec();
+    let at = nodes.iter().rposition(|node| {
+        matches!(node, XmlNode::Element(element) if matches!(
+            element.name().raw(),
+            "title" | "items" | "commandBarLocation" | "showCommandBar" | "autoCommandBar" | "handlers"
+        ))
+    }).map_or(0, |index| index + 1);
+    nodes.insert(at, handler);
+    *changed = true;
+    Ok(form.with_children(nodes))
+}
+
+/// Some EDT versions explicitly write false in the same roleless FormField
+/// visibility that the ordinary codec represents as an empty collection.
 fn normalize_form_item<'a>(
     element: &'a XmlElement,
     scope: &mut Vec<&'a XmlElement>,
     changed: &mut bool,
 ) -> Result<XmlElement, EdtError> {
     scope.push(element);
-    let is_field = element.name().raw() == "items"
-        && namespace(scope, None).is_none_or(str::is_empty)
-        && element.attributes().iter().any(|attr| {
-            matches!(attr.kind(), AttributeKind::Ordinary(name) if name.local() == "type" && namespace(scope, name.prefix()) == Some(XSI))
-                && attr.value().split_once(':').is_some_and(|(prefix, class)| {
-                    class == "FormField" && namespace(scope, Some(prefix)) == Some(EDT_FORM)
-                })
-        });
+    let is_field =
+        element.name().raw() == "items" && has_edt_form_type(scope, element, "FormField");
     let override_visibility = if is_field {
         child(element, "userVisible")?
             .filter(|visibility| roleless_false(scope, visibility))
@@ -64,6 +172,7 @@ fn normalize_form_item<'a>(
     } else {
         None
     };
+    let missing_column_access = column_uses_default_access(scope, element)?;
     let mut nodes = Vec::with_capacity(element.children().len());
     for node in element.children() {
         nodes.push(match node {
@@ -73,6 +182,14 @@ fn normalize_form_item<'a>(
             other => other.clone(),
         });
     }
+    if missing_column_access {
+        for flag in ["view", "edit"] {
+            let access = XmlElement::new(QName::new(flag).map_err(EdtError::source)?)
+                .with_children(vec![XmlNode::Element(value("common", "true")?)]);
+            nodes.push(XmlNode::Element(access));
+        }
+        *changed = true;
+    }
     scope.pop();
     let result = element.with_children(nodes);
     if let Some(visibility) = override_visibility {
@@ -80,6 +197,53 @@ fn normalize_form_item<'a>(
         return Ok(replace_child(&result, visibility));
     }
     Ok(result)
+}
+
+fn column_uses_default_access(
+    scope: &[&XmlElement],
+    element: &XmlElement,
+) -> Result<bool, EdtError> {
+    let [_, owner, _] = scope else {
+        return Ok(false);
+    };
+    if element.name().raw() != "columns"
+        || owner.name().raw() != "attributes"
+        || !element.attributes().is_empty()
+        || namespace(scope, None).is_some_and(|ns| !ns.is_empty())
+        || child(element, "view")?.is_some()
+        || child(element, "edit")?.is_some()
+    {
+        return Ok(false);
+    }
+    let Some(value_type) = child(owner, "valueType")? else {
+        return Ok(false);
+    };
+    if child(value_type, "types")?
+        .map(leaf_text)
+        .transpose()?
+        .as_deref()
+        != Some("ValueTable")
+    {
+        return Ok(false);
+    }
+    // The observed ValueTable column inherits unrestricted attribute access.
+    // Do not infer rights from an explicitly restricted parent.
+    for flag in ["view", "edit"] {
+        let Some(access) = child(owner, flag)? else {
+            return Ok(false);
+        };
+        let flags: Vec<_> = access
+            .children()
+            .iter()
+            .filter(|node| !matches!(node, XmlNode::Text(text) if text.value().trim().is_empty()))
+            .collect();
+        if !access.attributes().is_empty()
+            || !matches!(flags.as_slice(), [XmlNode::Element(value)] if value.name().raw()=="common" && value.attributes().is_empty() && leaf_text(value).is_ok_and(|text|text=="true"))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn roleless_false(scope: &[&XmlElement], visibility: &XmlElement) -> bool {
@@ -304,16 +468,14 @@ fn legacy_calls(current_root: &XmlElement, base_root: &XmlElement) -> Result<Xml
 }
 
 #[cfg(test)]
-mod visibility_tests {
+mod normalization_tests {
     use super::*;
 
     #[test]
     fn normalizes_only_the_explicit_roleless_field_flag() {
         let source =
             include_bytes!("../tests/fixtures/extension-adoption/explicit-field-visibility.form");
-        let output = normalize_explicit_field_visibility(source)
-            .unwrap()
-            .unwrap();
+        let output = normalize_edt_form(source).unwrap().unwrap();
         let output = std::str::from_utf8(&output).unwrap();
         let document = XmlReader::from_slice(output.as_bytes()).unwrap();
         let first_field = document
@@ -334,10 +496,56 @@ mod visibility_tests {
         );
         assert_eq!(output.matches("<common>false</common>").count(), 1);
         assert!(output.contains("<role>Role.ProbeRole</role>"));
-        assert!(
-            normalize_explicit_field_visibility(output.as_bytes())
-                .unwrap()
-                .is_none()
+        assert!(normalize_edt_form(output.as_bytes()).unwrap().is_none());
+    }
+
+    #[test]
+    fn catalog_creation_event_uses_the_common_form_owner() {
+        let source =
+            include_bytes!("../tests/fixtures/extension-adoption/catalog-event-owner.form");
+        let output = normalize_edt_form(source).unwrap().unwrap();
+        let body = read_form(FormDialect::Edt, &output).unwrap();
+        assert_eq!(body.events[0].name, "OnCreateAtServer");
+        assert_eq!(body.events[0].handler, "ProbeCreation");
+        let ext_events = body.root_ext_info.unwrap().events;
+        assert_eq!(ext_events[0].name, "OnReadAtServer");
+        assert_eq!(ext_events[0].handler, "ProbeRead");
+        assert_eq!(ext_events[1].name, "OnWriteAtServer");
+        assert_eq!(ext_events[1].handler, "ProbeWrite");
+        let native_order: Vec<_> =
+            morph1c_core::ir::merge_form_events(&body.events, &ext_events, false)
+                .into_iter()
+                .map(|event| event.name.as_str())
+                .collect();
+        assert_eq!(
+            native_order,
+            ["OnReadAtServer", "OnCreateAtServer", "OnWriteAtServer"]
         );
+        assert!(normalize_edt_form(&output).unwrap().is_none());
+    }
+
+    #[test]
+    fn ordinary_form_defaults_match_the_typed_model() {
+        let source =
+            include_str!("../tests/fixtures/extension-adoption/ordinary-form-defaults.form");
+        let output = normalize_edt_form(source.as_bytes()).unwrap().unwrap();
+        let body = read_form(FormDialect::Edt, &output).unwrap();
+        assert!(!body.auto_command_bar.unwrap().auto_fill);
+        let column = &body.data_attributes[0].columns[0];
+        assert!(column.view_common && column.edit_common);
+        assert!(column.view_roles.is_empty() && column.edit_roles.is_empty());
+        assert!(!String::from_utf8_lossy(&output).contains("<!--"));
+
+        let with_instruction = source.replacen("<!--", "<?probe <!-- literal -->?>\n<!--", 1);
+        let output = normalize_edt_form(with_instruction.as_bytes())
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&output).contains("<?probe <!-- literal -->?>"));
+        assert!(String::from_utf8_lossy(&output).contains("<!-- Source annotation"));
+
+        let restricted = source.replacen("<view><common>true</common></view>", "<view/>", 1);
+        let output = normalize_edt_form(restricted.as_bytes()).unwrap().unwrap();
+        let error = read_form(FormDialect::Edt, &output).err().unwrap();
+        assert!(error.to_string().contains("attribute: no <view>"));
     }
 }

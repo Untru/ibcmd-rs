@@ -335,7 +335,7 @@ impl BorrowedDescriptors {
                     std::borrow::Cow::Owned(fs::read(root.join(path)).map_err(EdtError::source)?)
                 }
             };
-            if let Some(normalized) = borrowed_form::normalize_explicit_field_visibility(&bytes)
+            if let Some(normalized) = borrowed_form::normalize_edt_form(&bytes)
                 .map_err(|error| EdtError::new(format!("{path}: {error}")))?
             {
                 result.form_inputs.insert(path.to_owned(), normalized);
