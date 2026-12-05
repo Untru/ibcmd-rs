@@ -1,6 +1,8 @@
 //! Adopted descriptors whose controlled properties have direct XML projections.
 use crate::{
-    EdtError, borrowed_form,
+    EdtError,
+    borrowed_enum_values::EnumValues,
+    borrowed_form,
     borrowed_languages::{
         attribute, child, insert_before, leaf_text, namespace, remove_child, replace_child,
         require_unqualified_element, required_text, serialize, value,
@@ -28,7 +30,7 @@ struct Shape {
     checked: Option<(&'static str, &'static str)>,
 }
 
-const SHAPES: [Shape; 6] = [
+const SHAPES: [Shape; 10] = [
     Shape {
         kind: "CommandGroup",
         directory: "CommandGroups",
@@ -50,9 +52,29 @@ const SHAPES: [Shape; 6] = [
         checked: None,
     },
     Shape {
+        kind: "Enum",
+        directory: "Enums",
+        checked: None,
+    },
+    Shape {
+        kind: "EventSubscription",
+        directory: "EventSubscriptions",
+        checked: None,
+    },
+    Shape {
         kind: "FunctionalOption",
         directory: "FunctionalOptions",
         checked: Some(("location", "Location")),
+    },
+    Shape {
+        kind: "Report",
+        directory: "Reports",
+        checked: None,
+    },
+    Shape {
+        kind: "Role",
+        directory: "Roles",
+        checked: None,
     },
     Shape {
         kind: "StyleItem",
@@ -60,6 +82,45 @@ const SHAPES: [Shape; 6] = [
         checked: Some(("type", "Type")),
     },
 ];
+
+struct ExtensionBlock {
+    edt: &'static str,
+    designer: &'static str,
+    input: &'static str,
+    output: &'static str,
+}
+
+const ROLE_BLOCKS: &[ExtensionBlock] = &[ExtensionBlock {
+    edt: "rights",
+    designer: "Rights",
+    input: "Rights.rights",
+    output: "Rights.xml",
+}];
+const MANAGER_MODULE: ExtensionBlock = ExtensionBlock {
+    edt: "managerModule",
+    designer: "ManagerModule",
+    input: "ManagerModule.bsl",
+    output: "ManagerModule.bsl",
+};
+const REPORT_BLOCKS: &[ExtensionBlock] = &[
+    ExtensionBlock {
+        edt: "objectModule",
+        designer: "ObjectModule",
+        input: "ObjectModule.bsl",
+        output: "ObjectModule.bsl",
+    },
+    MANAGER_MODULE,
+];
+const ENUM_BLOCKS: &[ExtensionBlock] = &[MANAGER_MODULE];
+
+fn known_blocks(kind: &str) -> &'static [ExtensionBlock] {
+    match kind {
+        "Role" => ROLE_BLOCKS,
+        "Enum" => ENUM_BLOCKS,
+        "Report" => REPORT_BLOCKS,
+        _ => &[],
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct BorrowedDescriptors {
@@ -74,6 +135,9 @@ struct Descriptor {
     base: ObjectUuid,
     input: Vec<u8>,
     extended_content: bool,
+    enum_values: Option<EnumValues>,
+    extended_synonym: bool,
+    extended_blocks: BTreeSet<&'static str>,
 }
 
 impl BorrowedDescriptors {
@@ -123,6 +187,17 @@ impl BorrowedDescriptors {
                         .map_err(|error| EdtError::new(format!("{relative}: {error}")))?;
                     result.base_forms.insert(relative, bytes);
                 }
+                for block in known_blocks(shape.kind) {
+                    let sidecar = format!("{directory}/{folder}/{}", block.input);
+                    if paths.contains(sidecar.as_str())
+                        != descriptor.extended_blocks.contains(block.designer)
+                    {
+                        return Err(EdtError::new(format!(
+                            "{path}: adopted {} state and sidecar disagree ({sidecar})",
+                            block.designer
+                        )));
+                    }
+                }
                 result.descriptors.insert(path.to_owned(), descriptor);
             }
         }
@@ -168,6 +243,19 @@ impl BorrowedDescriptors {
                 .join(format!("{}.xml", entry.name));
             let bytes = fs::read(&path).map_err(EdtError::source)?;
             fs::write(path, entry.designer(&bytes)?).map_err(EdtError::source)?;
+            for block in known_blocks(entry.shape.kind) {
+                let file = root
+                    .join(entry.shape.directory)
+                    .join(&entry.name)
+                    .join("Ext")
+                    .join(block.output);
+                if file.is_file() != entry.extended_blocks.contains(block.designer) {
+                    return Err(EdtError::new(format!(
+                        "generated adopted {} sidecar disagrees with the declared state",
+                        block.designer
+                    )));
+                }
+            }
             if entry.shape.kind == "CommonForm" {
                 let base = format!("CommonForms/{}/BaseForm/Form.form", entry.name);
                 let output = root
@@ -218,16 +306,17 @@ impl Descriptor {
         }
         let controls = controls
             .ok_or_else(|| EdtError::new("adopted descriptor is missing extension controls"))?;
-        let extended_content = Self::validate_controls(shape, root, controls)?;
-        // In the witnessed adopted managed forms EDT can spell the true
+        let (extended_content, extended_synonym, extended_blocks) =
+            Self::validate_controls(shape, root, controls)?;
+        // In the witnessed adopted forms and enumerations EDT can spell the true
         // default explicitly, while Designer omits it. A local override
         // needs a different property-state projection.
-        if shape.kind == "CommonForm"
+        if matches!(shape.kind, "CommonForm" | "Enum")
             && let Some(commands) = child(root, "useStandardCommands")?
             && leaf_text(commands)? != "true"
         {
             return Err(EdtError::new(
-                "unsupported adopted common form command override",
+                "unsupported adopted standard command override",
             ));
         }
         let checked_type = if shape.kind == "DefinedType" {
@@ -251,9 +340,25 @@ impl Descriptor {
                 _ => return Err(EdtError::new("adopted command group has no category value")),
             }
         }
-        let mut sparse = remove_child(&remove_child(root, "extension"), "objectBelonging");
+        let prepared_enum = (shape.kind == "Enum")
+            .then(|| EnumValues::prepare(root))
+            .transpose()?;
+        let codec_root = prepared_enum.as_ref().map_or(root, |(root, _)| root);
+        let mut sparse = remove_child(&remove_child(codec_root, "extension"), "objectBelonging");
         if checked_type.is_some() {
             sparse = remove_child(&sparse, "type");
+        }
+        if shape.kind == "EventSubscription" {
+            let source = child(root, "source")?.ok_or_else(|| {
+                EdtError::new("adopted event subscription lacks its source marker")
+            })?;
+            require_unqualified_element(&[root], source)?;
+            if !leaf_text(source)?.is_empty() {
+                return Err(EdtError::new(
+                    "unsupported nonempty source in adopted event subscription",
+                ));
+            }
+            sparse = remove_child(&sparse, "source");
         }
         let retained = if extended_content {
             Some("content")
@@ -263,19 +368,32 @@ impl Descriptor {
         for node in sparse.children() {
             if let XmlNode::Element(field) = node {
                 require_unqualified_element(&[root], field)?;
-                if !matches!(field.name().raw(), "name" | "comment")
-                    && !matches!(
-                        (shape.kind, field.name().raw()),
-                        ("DefinedType", "producedTypes") | ("CommonForm", "useStandardCommands")
+                let name = field.name().raw();
+                let documented = matches!(name, "name" | "comment")
+                    || matches!(
+                        (shape.kind, name),
+                        ("DefinedType" | "Report" | "Enum", "producedTypes")
+                            | ("CommonForm" | "Enum", "useStandardCommands")
+                            | ("Enum", "enumValues")
                     )
-                    && Some(field.name().raw()) != retained
-                {
+                    || extended_synonym && name == "synonym"
+                    || Some(name) == retained;
+                if !documented {
                     return Err(EdtError::new(format!(
                         "unsupported adopted descriptor property {}",
                         field.name().raw()
                     )));
                 }
             }
+        }
+        if shape.kind == "Enum"
+            && sparse.children().iter().any(
+                |node| matches!(node, XmlNode::Element(field) if field.name().raw() == "synonym"),
+            ) != extended_synonym
+        {
+            return Err(EdtError::new(
+                "adopted enum synonym and extension state disagree",
+            ));
         }
         let mut attrs: Vec<_> = sparse
             .attributes()
@@ -287,6 +405,13 @@ impl Descriptor {
             .cloned()
             .collect();
         let mut nodes = sparse.children().to_vec();
+        if shape.kind == "EventSubscription" {
+            // Notify preserves notification of the inherited source, not an
+            // owned source or handler. The ordinary codec requires all three.
+            for tag in ["source", "event", "handler"] {
+                nodes.push(XmlNode::Element(value(tag, "")?));
+            }
+        }
         if let Some(checked_type) = checked_type {
             nodes.push(XmlNode::Element(checked_type));
         }
@@ -352,6 +477,9 @@ impl Descriptor {
             base,
             input,
             extended_content,
+            enum_values: prepared_enum.map(|(_, values)| values),
+            extended_synonym,
+            extended_blocks,
         }))
     }
 
@@ -359,7 +487,7 @@ impl Descriptor {
         shape: &Shape,
         root: &XmlElement,
         controls: &XmlElement,
-    ) -> Result<bool, EdtError> {
+    ) -> Result<(bool, bool, BTreeSet<&'static str>), EdtError> {
         require_unqualified_element(&[root], controls)?;
         let frames = [root, controls];
         let mut attrs = controls
@@ -382,6 +510,9 @@ impl Descriptor {
         let mut property_checked = false;
         let mut extended_content = false;
         let mut extended_form = false;
+        let mut source_notify = false;
+        let mut extended_synonym = false;
+        let mut extended_blocks = BTreeSet::new();
         for node in controls.children() {
             let field = match node {
                 XmlNode::Element(field) => field,
@@ -396,6 +527,33 @@ impl Descriptor {
             let name = field.name().raw();
             if shape.kind == "DefinedType" && name == "typeExtension" {
                 // The typed control is validated separately, including duplicates.
+                continue;
+            }
+            if let Some(block) = known_blocks(shape.kind)
+                .iter()
+                .find(|block| block.edt == name)
+            {
+                if leaf_text(field)? != "Extended" || !extended_blocks.insert(block.designer) {
+                    return Err(EdtError::new(format!(
+                        "invalid adopted descriptor state for {name}"
+                    )));
+                }
+                continue;
+            }
+            if shape.kind == "Enum" && name == "synonym" {
+                if extended_synonym || leaf_text(field)? != "Extended" {
+                    return Err(EdtError::new("invalid adopted enum synonym state"));
+                }
+                extended_synonym = true;
+                continue;
+            }
+            if shape.kind == "EventSubscription" && name == "source" {
+                if source_notify || leaf_text(field)? != "Notify" {
+                    return Err(EdtError::new(
+                        "invalid adopted event subscription source state",
+                    ));
+                }
+                source_notify = true;
                 continue;
             }
             if shape.kind == "CommonForm" && name == "form" {
@@ -433,12 +591,14 @@ impl Descriptor {
         if !binding_checked
             || property_checked != (shape.checked.is_some() && !extended_content)
             || shape.kind == "CommonForm" && !extended_form
+            || shape.kind == "Role" && !extended_blocks.contains("Rights")
+            || shape.kind == "EventSubscription" && !source_notify
         {
             return Err(EdtError::new(
                 "adopted descriptor is missing a checked property",
             ));
         }
-        Ok(extended_content)
+        Ok((extended_content, extended_synonym, extended_blocks))
     }
 
     fn designer(&self, bytes: &[u8]) -> Result<Vec<u8>, EdtError> {
@@ -470,6 +630,7 @@ impl Descriptor {
         for node in properties.children() {
             if let XmlNode::Element(field) = node
                 && !matches!(field.name().raw(), "Name" | "Comment")
+                && !(self.extended_synonym && field.name().raw() == "Synonym")
                 && Some(field.name().raw()) != retained
             {
                 sparse = remove_child(&sparse, field.name().raw());
@@ -488,42 +649,68 @@ impl Descriptor {
             nodes.insert(indent, XmlNode::Text(ibcmd_xml::XmlText::new("\r\n\t\t\t")));
             sparse = sparse.with_children(nodes);
         }
-        let object = replace_child(object, sparse);
-        let state = if self.extended_content {
-            Some("Content")
+        let mut object = replace_child(object, sparse);
+        if let Some(values) = &self.enum_values {
+            object = values.restore(&object)?;
+        }
+        let mut states: Vec<_> = known_blocks(self.shape.kind)
+            .iter()
+            .filter(|block| self.extended_blocks.contains(block.designer))
+            .map(|block| (block.designer, "Extended"))
+            .collect();
+        if self.extended_content {
+            states.push(("Content", "Extended"));
         } else if self.shape.kind == "CommonForm" {
-            Some("Form")
-        } else {
-            None
-        };
-        let object = if let Some(property) = state {
-            if namespace(&[root, &object], Some("xr")) != Some(XR) {
-                return Err(EdtError::new(
-                    "generated adopted descriptor lacks its state namespace",
-                ));
-            }
-            let state = format!(
-                "<InternalInfo xmlns:xr=\"{XR}\">\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>{property}</xr:Property>\r\n\t\t\t\t<xr:State>Extended</xr:State>\r\n\t\t\t</xr:PropertyState>\r\n\t\t</InternalInfo>"
-            );
-            let state = XmlReader::from_slice(state.as_bytes()).map_err(EdtError::source)?;
-            let state = XmlElement::new(state.root().name().clone())
-                .with_children(state.root().children().to_vec());
-            if let Some(info) = child(&object, "InternalInfo")? {
-                if !info.children().is_empty() {
-                    return Err(EdtError::new(
-                        "unexpected generated adopted descriptor state",
-                    ));
-                }
-                replace_child(&object, state)
-            } else {
-                insert_before(&object, "Properties", state)?
-            }
-        } else if child(&object, "InternalInfo")?.is_none() {
-            let info = XmlReader::from_slice(b"<InternalInfo/>").map_err(EdtError::source)?;
-            insert_before(&object, "Properties", info.root().clone())?
-        } else {
-            object
-        };
+            states.push(("Form", "Extended"));
+        } else if self.shape.kind == "EventSubscription" {
+            states.push(("Source", "Notify"));
+        }
+        let object = attach_states(root, object, &states)?;
         serialize(&document.with_root(replace_child(root, object)))
+    }
+}
+
+fn attach_states(
+    root: &XmlElement,
+    object: XmlElement,
+    states: &[(&str, &str)],
+) -> Result<XmlElement, EdtError> {
+    let current = child(&object, "InternalInfo")?;
+    if states.is_empty() {
+        if current.is_some() {
+            return Ok(object);
+        }
+        let empty = XmlReader::from_slice(b"<InternalInfo/>").map_err(EdtError::source)?;
+        return insert_before(&object, "Properties", empty.root().clone());
+    }
+    if namespace(&[root, &object], Some("xr")) != Some(XR)
+        || current.is_some_and(|info| {
+            info.children().iter().any(|node| {
+            matches!(node, XmlNode::Element(field) if field.name().local() == "PropertyState")
+        })
+        })
+    {
+        return Err(EdtError::new(
+            "unexpected generated adopted descriptor states",
+        ));
+    }
+    let mut source = format!(r#"<InternalInfo xmlns:xr="{XR}">"#);
+    for (property, state) in states {
+        source.push_str(&format!("\r\n\t\t\t<xr:PropertyState>\r\n\t\t\t\t<xr:Property>{property}</xr:Property>\r\n\t\t\t\t<xr:State>{state}</xr:State>\r\n\t\t\t</xr:PropertyState>"));
+    }
+    source.push_str("\r\n\t\t</InternalInfo>");
+    let appended = XmlReader::from_slice(source.as_bytes()).map_err(EdtError::source)?;
+    let generated = appended.root();
+    if let Some(info) = current {
+        let mut nodes = info.children().to_vec();
+        if matches!(nodes.last(), Some(XmlNode::Text(text)) if text.value().trim().is_empty()) {
+            nodes.pop();
+        }
+        nodes.extend_from_slice(generated.children());
+        Ok(replace_child(&object, info.with_children(nodes)))
+    } else {
+        let info =
+            XmlElement::new(generated.name().clone()).with_children(generated.children().to_vec());
+        insert_before(&object, "Properties", info)
     }
 }

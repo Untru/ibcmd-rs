@@ -9,6 +9,7 @@ use std::path::Path;
 
 mod borrowed_common_modules;
 mod borrowed_descriptors;
+mod borrowed_enum_values;
 mod borrowed_form;
 mod borrowed_languages;
 mod borrowed_type;

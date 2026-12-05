@@ -383,6 +383,135 @@ fn edt_extension_adoption_retains_base_form_and_checked_types() {
 }
 
 #[test]
+fn edt_extension_adoption_retains_descriptor_assets() {
+    let fixture = extension_adoption_fixture();
+    let project = fixture.join("edt");
+    let source = read_xml_source(&project, ReaderLimits::default()).unwrap();
+    let config_path = "src/Configuration/Configuration.mdo";
+    let config = std::fs::read_to_string(project.join(config_path))
+        .unwrap()
+        .replace(
+            "</mdclass:Configuration>",
+            concat!(
+                "<enums>Enum.ProbeEnum</enums>",
+                "<eventSubscriptions>EventSubscription.NotifySubscription</eventSubscriptions>",
+                "<reports>Report.InheritedBareReport</reports>",
+                "<reports>Report.InheritedObjectReport</reports>",
+                "<reports>Report.InheritedBothReport</reports>",
+                "<roles>Role.InheritedRole</roles>",
+                "</mdclass:Configuration>",
+            ),
+        );
+    let updated = replace_fixture_source(&source, config_path, config.as_bytes());
+    let assets = read_xml_source(
+        fixture.join("adopted-descriptor-assets"),
+        ReaderLimits::default(),
+    )
+    .unwrap();
+    let mut entries = updated.tree().entries().to_vec();
+    entries.extend(assets.entries().iter().map(|entry| {
+        entry
+            .with_path(SourcePath::new(format!("src/{}", entry.path())).unwrap())
+            .unwrap()
+    }));
+    for (descriptor_path, contents) in [
+        (
+            "ProbeEnum.mdo",
+            &include_bytes!(
+                "../../../tests/fixtures/extension-adoption/adopted-enum/ProbeEnum.mdo"
+            )[..],
+        ),
+        (
+            "ManagerModule.bsl",
+            &include_bytes!(
+                "../../../tests/fixtures/extension-adoption/adopted-enum/ManagerModule.bsl"
+            )[..],
+        ),
+    ] {
+        let path = SourcePath::new(format!("src/Enums/ProbeEnum/{descriptor_path}")).unwrap();
+        entries.push(SourceEntry::from_bytes(path, contents.to_vec()).unwrap());
+    }
+    let input = Project::from_tree(SourceTree::new(entries).unwrap()).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let installed = temp.path().join("edt");
+    publish_new_with_limits(input.tree(), &installed, ReaderLimits::default()).unwrap();
+    let memory = edt_to_xml(&input, &options()).unwrap();
+    let disk = read_directory_source(&installed)
+        .unwrap()
+        .edt_to_xml(&options())
+        .unwrap();
+    let disk_tree = read_xml_source(disk.stage_root(), ReaderLimits::default()).unwrap();
+    assert_adoption_fixture(&disk_tree, &memory.tree);
+    let xml = |path| {
+        let entry = memory
+            .tree
+            .entries()
+            .iter()
+            .find(|entry| entry.path().as_str() == path)
+            .unwrap();
+        std::str::from_utf8(entry.bytes()).unwrap()
+    };
+
+    assert!(xml("Roles/InheritedRole.xml").contains("<xr:Property>Rights</xr:Property>"));
+    assert!(xml("Roles/InheritedRole/Ext/Rights.xml").contains("<name>Administration</name>"));
+    assert!(!xml("Reports/InheritedBareReport.xml").contains("<xr:PropertyState>"));
+    let report = xml("Reports/InheritedObjectReport.xml");
+    assert!(report.contains("<xr:Property>ObjectModule</xr:Property>"));
+    assert!(!report.contains("<xr:Property>ManagerModule</xr:Property>"));
+    let report = xml("Reports/InheritedBothReport.xml");
+    assert!(
+        report
+            .find("<xr:Property>ObjectModule</xr:Property>")
+            .unwrap()
+            < report
+                .find("<xr:Property>ManagerModule</xr:Property>")
+                .unwrap()
+    );
+    assert!(report.contains("dd000001-0000-4000-8000-00000000000c"));
+    assert!(xml("Reports/InheritedBothReport/Ext/ObjectModule.bsl").contains("ProbeObjectModule"));
+    assert!(
+        xml("Reports/InheritedBothReport/Ext/ManagerModule.bsl").contains("ProbeManagerModule")
+    );
+    let subscription = xml("EventSubscriptions/NotifySubscription.xml");
+    assert!(subscription.contains("<xr:Property>Source</xr:Property>"));
+    assert!(subscription.contains("<xr:State>Notify</xr:State>"));
+    assert!(!subscription.contains("<Source>"));
+    assert!(!subscription.contains("<Handler>"));
+    let enumeration = xml("Enums/ProbeEnum.xml");
+    assert!(enumeration.contains("Test enumeration"));
+    assert!(enumeration.contains("Deuxième choix"));
+    assert!(enumeration.contains("b4400000-0000-4000-8000-00000000000b"));
+    assert!(enumeration.contains("<xr:Property>ManagerModule</xr:Property>"));
+    assert!(enumeration.contains("<Name>Other</Name>"));
+    assert!(!enumeration.contains("<UseStandardCommands>"));
+    assert!(
+        memory
+            .tree
+            .entries()
+            .iter()
+            .any(|entry| entry.path().as_str() == "Enums/ProbeEnum/Ext/ManagerModule.bsl")
+    );
+
+    let without_rights = SourceTree::new(
+        input
+            .tree()
+            .entries()
+            .iter()
+            .filter(|entry| entry.path().as_str() != "src/Roles/InheritedRole/Rights.rights")
+            .cloned()
+            .collect(),
+    )
+    .unwrap();
+    let invalid = Project::from_tree(without_rights).unwrap();
+    let error = edt_to_xml(&invalid, &options()).err().unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("adopted Rights state and sidecar disagree")
+    );
+}
+
+#[test]
 fn edt_extension_adoption_retains_functional_option_controls() {
     let fixture = extension_adoption_fixture();
     let project = fixture.join("edt");
