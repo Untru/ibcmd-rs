@@ -280,13 +280,19 @@ impl SchemaPlan {
         })
     }
 
-    /// DDL/data work for the caller's transaction; metadata publication follows.
-    /// Every table uses the measured extension namespace X1.
-    pub fn ddl(&self) -> Result<String> {
+    /// Read-only shape checks, also re-run under the publication transaction.
+    pub fn preflight_sql(&self) -> String {
         let mut sql = String::new();
         for table in &self.tables {
             sql.push_str(&table.preflight());
         }
+        sql
+    }
+
+    /// DDL/data work for the caller's transaction; metadata publication follows.
+    /// Every table uses the measured extension namespace X1.
+    pub fn ddl(&self) -> Result<String> {
+        let mut sql = self.preflight_sql();
         for table in &self.tables {
             sql.push_str(&table.ddl()?);
         }
@@ -374,6 +380,14 @@ fn default_value(column: &Column) -> Result<String> {
 }
 
 impl TablePlan {
+    /// Persistent physical tables modified by this step.
+    pub fn touched_table_names(&self) -> impl Iterator<Item = String> {
+        self.base_relocation
+            .then(|| self.after.name.clone())
+            .into_iter()
+            .chain(std::iter::once(format!("{}X1", self.after.name)))
+    }
+
     fn source_suffix(&self) -> &str {
         if self.base_relocation { "" } else { "X1" }
     }
@@ -710,6 +724,13 @@ mod tests {
         );
 
         let sql = plan.ddl().unwrap();
+        let admission = plan.preflight_sql();
+        assert!(sql.starts_with(&admission));
+        assert!(!admission.contains("DELETE FROM") && !admission.contains("create table"));
+        assert_eq!(
+            plan.tables[0].touched_table_names().collect::<Vec<_>>(),
+            ["_InfoRg1", "_InfoRg1X1"]
+        );
         assert!(sql.contains("OBJECT_ID(N'dbo._InfoRg1',N'U') IS NULL"));
         assert!(sql.contains("create table dbo._InfoRg1X1"));
         assert!(sql.contains("INSERT dbo._InfoRg1X1 ([_Fld1]) SELECT [_Fld1] FROM dbo._InfoRg1 WITH(TABLOCKX,HOLDLOCK)"));

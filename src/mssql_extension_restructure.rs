@@ -60,6 +60,7 @@ const DATA: &[&str] = &[
 #[derive(Clone, Debug)]
 pub struct ExtensionRestructurePlan {
     sql: String,
+    admission_sql: Option<String>,
     objects: Vec<String>,
     tables: Vec<String>,
     pub after_schema: Vec<u8>,
@@ -371,6 +372,7 @@ fn added_defined_type_members(
 
 struct DefinedTypeChange {
     adopted: Uuid,
+    adopted_generated_type: Uuid,
     base: Uuid,
     catalog: String,
     path: String,
@@ -461,8 +463,25 @@ fn classify(base: &Path, next: &Path, old: &[Object], new: &[Object]) -> Result<
                 .next()
                 .and_then(|member| member.strip_prefix("CatalogRef."))
                 .context("defined type addition is not a catalog reference")?;
+            let info = defined_type
+                .child("InternalInfo")
+                .context("defined type has no generated identity")?;
+            let generated: Vec<_> = info.children_named("GeneratedType").collect();
+            let [generated] = generated.as_slice() else {
+                bail!("expected a single generated identity in {path}");
+            };
+            let adopted_generated_type = Uuid::parse_str(
+                generated
+                    .child_text("TypeId")
+                    .context("generated defined-type ID is absent")?,
+            )?;
+            anyhow::ensure!(
+                !adopted_generated_type.is_nil(),
+                "generated defined-type ID is nil"
+            );
             changed.defined_type = Some(DefinedTypeChange {
                 adopted: Uuid::parse_str(&id(defined_type)?)?,
+                adopted_generated_type,
                 base,
                 catalog: catalog.to_owned(),
                 path: path.to_owned(),
@@ -809,6 +828,35 @@ struct MainTypeContext {
     other_extensions: Vec<ExtensionRegistrySnapshot>,
 }
 
+fn reject_unmodeled_type_uses<'a>(
+    label: &str,
+    entries: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    references: &[String],
+    exempt_descriptor: Option<Uuid>,
+) -> Result<()> {
+    for (name, payload) in entries {
+        let Ok(id) = Uuid::parse_str(name) else {
+            continue;
+        };
+        if Some(id) == exempt_descriptor {
+            continue;
+        }
+        let text = String::from_utf8(inflate(payload)?)?.to_ascii_lowercase();
+        anyhow::ensure!(
+            references.iter().all(|reference| !text.contains(reference)),
+            "{label} uses the base defined type in unmodeled descriptor {name}"
+        );
+    }
+    Ok(())
+}
+
+fn extension_descriptor_payloads(image: &StorageImage) -> impl Iterator<Item = (&str, &[u8])> {
+    image
+        .entries()
+        .iter()
+        .map(|entry| (entry.logical_key().as_str(), entry.packed_payload()))
+}
+
 fn check_other_extensions(
     sql: &SqlExec,
     database: &str,
@@ -834,20 +882,12 @@ fn check_other_extensions(
                 MssqlStorageTable::ConfigCas,
                 root,
             )?;
-            for entry in image
-                .entries()
-                .iter()
-                .filter(|entry| Uuid::parse_str(entry.logical_key().as_str()).is_ok())
-            {
-                let text = String::from_utf8(inflate(entry.packed_payload())?)?;
-                let text = text.to_ascii_lowercase();
-                anyhow::ensure!(
-                    references.iter().all(|id| !text.contains(id)),
-                    "active extension {:?} also uses the base defined type in descriptor {}",
-                    extension.name,
-                    entry.logical_key().as_str()
-                );
-            }
+            reject_unmodeled_type_uses(
+                &format!("active extension {:?}", extension.name),
+                extension_descriptor_payloads(&image),
+                &references,
+                None,
+            )?;
         }
         snapshots.push(ExtensionRegistrySnapshot {
             extension_id: extension.physical_registry_id,
@@ -1474,6 +1514,22 @@ pub(crate) fn prepare(
                     main_metadata_fingerprint(sql, database)? == metadata_fingerprint,
                     "main metadata changed during the defined-type dependency scan"
                 );
+                let references = [
+                    change.base.to_string(),
+                    defined_type.generated_type.to_string(),
+                    change.adopted_generated_type.to_string(),
+                ];
+                for (label, image) in [
+                    ("active selected extension", active),
+                    ("proposed selected extension", &proposed),
+                ] {
+                    reject_unmodeled_type_uses(
+                        label,
+                        extension_descriptor_payloads(image),
+                        &references,
+                        Some(change.adopted),
+                    )?;
+                }
                 let other_extensions = check_other_extensions(
                     sql,
                     database,
@@ -1489,7 +1545,7 @@ pub(crate) fn prepare(
             } else {
                 None
             };
-            plan_with_main_context(
+            let plan = plan_with_main_context(
                 &base,
                 &next,
                 active,
@@ -1497,7 +1553,20 @@ pub(crate) fn prepare(
                 extension_id,
                 &s,
                 main.as_ref(),
-            )
+            )?;
+            if let Some(admission) = plan.as_ref().and_then(|plan| plan.admission_sql.as_ref()) {
+                sql.client()
+                    .context("defined-type preflight requires the built-in SQL client")?
+                    .query_rows(
+                        &format!(
+                            "USE {}; SET NOCOUNT ON;\n{admission}",
+                            quote_ident(database)?
+                        ),
+                        &[],
+                    )
+                    .context("defined-type physical preflight failed before staging")?;
+            }
+            Ok(plan)
         },
     )
 }
@@ -1714,7 +1783,7 @@ fn plan_with_main_context(
     let mut tables = plan
         .tables
         .iter()
-        .map(|t| format!("{}X1", t.after.name))
+        .flat_map(ibcmd_restructure::extension::TablePlan::touched_table_names)
         .collect::<Vec<_>>();
     for (o, n) in enums {
         let table = format!(
@@ -1867,6 +1936,7 @@ fn plan_with_main_context(
     }
     Ok(Some(ExtensionRestructurePlan {
         sql: phase,
+        admission_sql: routing.as_ref().map(|_| plan.preflight_sql()),
         objects: labels,
         tables,
         after_schema: plan.after,
@@ -1912,6 +1982,37 @@ mod tests {
         assert_eq!(defined_type.path, path);
         assert_eq!(defined_type.catalog, "ТестРасширение_Свой");
         assert_ne!(defined_type.base, defined_type.adopted);
+    }
+
+    #[test]
+    fn selected_extension_cannot_hide_a_register_using_the_base_defined_type() {
+        let type_id = Uuid::from_u128(1);
+        let adoption_id = Uuid::from_u128(2);
+        let register_id = Uuid::from_u128(3);
+        let references = [type_id.to_string()];
+        let adoption = adoption_id.to_string();
+        let register = register_id.to_string();
+        let descriptor = crate::restructure::names::deflate(
+            format!(r##"{{"Pattern",{{"#",{type_id}}}}}"##).as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            reject_unmodeled_type_uses(
+                "selected extension",
+                [(adoption.as_str(), descriptor.as_slice())],
+                &references,
+                Some(adoption_id),
+            )
+            .is_ok()
+        );
+        let error = reject_unmodeled_type_uses(
+            "selected extension",
+            [(register.as_str(), descriptor.as_slice())],
+            &references,
+            Some(adoption_id),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains(&register));
     }
 
     #[test]
