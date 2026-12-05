@@ -296,16 +296,13 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
     claimed: MssqlNativePlatformProfile,
     options: MssqlNativeProfileVerificationOptions<'_>,
 ) -> Result<MssqlNativeProfileVerification> {
-    let local_endpoint = options
+    let local_port = options
         .ras_endpoint
         .rsplit_once(':')
-        .is_some_and(|(host, port)| {
-            matches!(host, "localhost" | "127.0.0.1" | "[::1]")
-                && port.parse::<u16>().is_ok_and(|value| value != 0)
-        });
-    if !local_endpoint {
-        bail!("configuration module source publication requires a local RAS endpoint");
-    }
+        .filter(|(host, _)| matches!(*host, "localhost" | "127.0.0.1" | "[::1]"))
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .context("configuration module publication requires a local RAS endpoint")?;
     let user = options
         .infobase_user
         .filter(|value| !value.is_empty())
@@ -317,7 +314,29 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
     let cluster_id = options.cluster_id.context("missing --cluster-id")?;
     let infobase_id = options.infobase_id.context("missing --infobase-id")?;
     let verified = (|| -> Result<_> {
+        let local = read_local_configuration_source_ras(options.rac, local_port)?;
         let build = read_rac_agent_build(options.rac, options.ras_endpoint)?;
+        let servers = run_rac_bounded(
+            options.rac,
+            [
+                "server".to_owned(),
+                "list".to_owned(),
+                format!("--cluster={cluster_id}"),
+                options.ras_endpoint.to_owned(),
+            ],
+        )?;
+        let servers = parse_rac_blocks(&servers);
+        let [server] = servers.as_slice() else {
+            bail!("configuration module publication requires a single local cluster server");
+        };
+        if !server
+            .get("agent-host")
+            .is_some_and(|host| host.eq_ignore_ascii_case(&local.hostname))
+            || server.get("agent-port").and_then(|p| p.parse::<u16>().ok())
+                != Some(local.agent_port)
+        {
+            bail!("configuration module publication has a different cluster agent");
+        }
         let registration = run_rac_bounded(
             options.rac,
             [
@@ -341,6 +360,9 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
         {
             bail!("configuration module source publication requires an exact physical SQL target");
         }
+        if read_local_configuration_source_ras(options.rac, local_port)? != local {
+            bail!("configuration module publication lost its local RAS registration");
+        }
         verify_probe(
             claimed,
             &build,
@@ -361,6 +383,84 @@ pub fn verify_mssql_native_profile_for_configuration_module_source(
             )
         )
     })
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct LocalConfigurationSourceRas {
+    hostname: String,
+    agent_port: u16,
+    ras_pid: u32,
+    ras_birth: u64,
+    agent_pid: u32,
+    agent_birth: u64,
+    ras_path: std::path::PathBuf,
+    agent_path: std::path::PathBuf,
+}
+
+#[cfg(not(windows))]
+fn read_local_configuration_source_ras(_: &Path, _: u16) -> Result<LocalConfigurationSourceRas> {
+    bail!("configuration module source publication requires local Windows RAS and ragent")
+}
+
+#[cfg(windows)]
+fn read_local_configuration_source_ras(
+    rac: &Path,
+    ras_port: u16,
+) -> Result<LocalConfigurationSourceRas> {
+    let script = format!(
+        r#"$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+function Listener([uint16]$port,[string]$name) {{
+    $owners=@(Get-NetTCPConnection -State Listen -LocalPort $port |
+        Where-Object LocalAddress -in '127.0.0.1','0.0.0.0','::1','::' |
+        Select-Object -ExpandProperty OwningProcess -Unique)
+    if($owners.Count -ne 1){{throw 'Expected one private native listener'}}
+    $process=Get-CimInstance Win32_Process -Filter ('ProcessId='+[uint32]$owners[0])
+    if($process.Name -ine $name -or !$process.ExecutablePath -or !$process.CreationDate){{
+        throw 'Unexpected native listener owner'
+    }}
+    return $process
+}}
+$ras=Listener {ras_port} 'ras.exe'
+if($ras.CommandLine -notmatch '^\s*(?:"[^"]*ras\.exe"|[^\s]+)\s+cluster\s+--port={ras_port}\s+(?:localhost|127\.0\.0\.1|\[::1\]):(?<port>[0-9]+)\s*$'){{
+    throw 'RAS is not serving an explicitly local native agent'
+}}
+$agentPort=[uint16]$Matches['port']
+$agent=Listener $agentPort 'ragent.exe'
+@{{
+    hostname=$env:COMPUTERNAME; agent_port=$agentPort;
+    ras_pid=[uint32]$ras.ProcessId; ras_birth=$ras.CreationDate.ToFileTimeUtc();
+    agent_pid=[uint32]$agent.ProcessId; agent_birth=$agent.CreationDate.ToFileTimeUtc();
+    ras_path=$ras.ExecutablePath; agent_path=$agent.ExecutablePath
+}} | ConvertTo-Json -Compress"#
+    );
+    let windows =
+        std::env::var_os("SystemRoot").context("Windows system directory is unavailable")?;
+    let mut command =
+        Command::new(Path::new(&windows).join("System32/WindowsPowerShell/v1.0/powershell.exe"));
+    command.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    let output =
+        bounded_output(&mut command).context("could not inspect the local RAS listeners")?;
+    if !output.status.success() {
+        bail!("configuration module publication requires a verified local RAS and ragent");
+    }
+    let local: LocalConfigurationSourceRas =
+        serde_json::from_str(&output.stdout).context("invalid local native RAS observation")?;
+    let rac = rac
+        .canonicalize()
+        .context("local native RAC path is unavailable")?;
+    let directory = rac
+        .parent()
+        .context("local native RAC directory is unavailable")?;
+    for (observed, expected) in [
+        (&local.ras_path, "ras.exe"),
+        (&local.agent_path, "ragent.exe"),
+    ] {
+        if observed.canonicalize()? != directory.join(expected).canonicalize()? {
+            bail!("configuration module publication requires RAS and ragent from the RAC build");
+        }
+    }
+    Ok(local)
 }
 
 /// Internal credentials created by the owned creator. This is neither a
