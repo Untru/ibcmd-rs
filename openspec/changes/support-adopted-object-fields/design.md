@@ -13,3 +13,9 @@ The implementation must preflight the whole transition, apply data and metadata 
 The public adopted-document and additive-attribute fixtures reproduce the current refusal during offline CFE editing. Compiling the edited object as a new descriptor produces the new attribute, but also resets parent and retained-child values absent from the extension XML. In-place compilation must preserve those native values.
 
 For the measured append-only shape, compile a donor descriptor against the source context. Copy the newly encoded owned attribute records into the existing descriptor's attribute collection, preserving the existing owner record, retained members and unrelated collections. Verify both attribute identity sequences and the resulting XML. Removed, reordered, or newly borrowed children are outside this compiler route. This does not establish a live physical transition.
+
+## First catalogue storage relocation
+
+The native WMS states share the same base schema and integration registry identity. In the later state, the extension schema contains the original catalogue descriptor with one appended field. The declared indexes and both tabular-section descriptors match the original entries. The physical X1 tables hold the catalogue and both sections. The original tables still exist and have no rows in the observed later state.
+
+Plan the root and each existing section from the exact active main descriptor. Require the new root descriptor to equal the old descriptor with a single appended field. Use the existing table copy and bidirectional content checks for every modeled table. Keep the main schema unchanged and publish the extension descriptor, allocation and routing together when the complete live path is supported. The compared snapshots establish the table layout. A controlled apply and recovery cycle is still required to establish transition behavior.

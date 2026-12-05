@@ -156,18 +156,33 @@ pub struct SchemaPlan {
 }
 
 impl SchemaPlan {
-    /// Plan the first X1 routing of supported base tables. The caller must
-    /// change service routing in the same transaction as this plan's SQL.
+    /// Plan the first X1 routing of supported base tables. A change that also
+    /// names a base relocation must use the exact active base entry as its
+    /// before image. The caller must publish the matching service routing in
+    /// the same transaction as this plan's SQL.
     pub fn build_with_base_relocations(
         before: &[u8],
         changes: &[TableChange],
         base: &[u8],
         base_tables: &[&str],
     ) -> Result<Self> {
-        let mut plan = Self::build(before, changes)?;
         if base_tables.is_empty() {
-            return Ok(plan);
+            return Self::build(before, changes);
         }
+        let mut ordinary = Vec::new();
+        let mut extensions = BTreeMap::new();
+        for change in changes {
+            let name = TableView::new(&change.after)?.name();
+            if base_tables.contains(&name) {
+                if extensions.insert(name, change).is_some() {
+                    bail!("duplicate change for relocated base table {name}");
+                }
+            } else {
+                ordinary.push(change.clone());
+            }
+        }
+
+        let mut plan = Self::build(before, &ordinary)?;
         let base = DbSchema::parse(base)?;
         let mut extension = DbSchema::parse(&plan.after)?;
         for &name in base_tables {
@@ -188,25 +203,44 @@ impl SchemaPlan {
                 bail!("main schema contains multiple entries for {name}");
             }
             let view = TableView::new(entry)?;
-            validate_base_relocation(&view)?;
-            let physical = physical_tables(&view)?;
-            let [table] = physical.as_slice() else {
-                bail!("base table {name} has subtables");
+            let original = physical_tables(&view)?;
+            let (updated_entry, updated) = if let Some(change) = extensions.remove(name) {
+                if change.before.as_ref() != Some(entry) {
+                    bail!("relocated base table {name} differs from the supplied before image");
+                }
+                let next = TableView::new(&change.after)?;
+                validate_adopted_catalog_append(entry, &view, &change.after, &next)?;
+                (&change.after, physical_tables(&next)?)
+            } else {
+                validate_base_relocation(&view)?;
+                if original.len() != 1 {
+                    bail!("base table {name} has subtables");
+                }
+                (entry, original.clone())
             };
-            validate_addition(None, table)?;
-            if !table
-                .indexes
-                .iter()
-                .any(|index| index.unique && !index.columns.is_empty())
-            {
-                bail!("base table {name} has no modeled unique key");
+            if original.len() != updated.len() {
+                bail!("base relocation changes the physical table set for {name}");
             }
-            plan.tables.push(TablePlan {
-                before: Some(table.clone()),
-                after: table.clone(),
-                base_relocation: true,
-            });
-            extension.insert_rebuilt(entry.clone());
+            for (table, after) in original.into_iter().zip(updated) {
+                if table.name != after.name {
+                    bail!("base relocation changes physical table {}", table.name);
+                }
+                validate_addition(Some(&table), &after)?;
+                if table.inline_pk.is_none()
+                    && !table
+                        .indexes
+                        .iter()
+                        .any(|index| index.unique && !index.columns.is_empty())
+                {
+                    bail!("base table {} has no modeled unique key", table.name);
+                }
+                plan.tables.push(TablePlan {
+                    before: Some(table),
+                    after,
+                    base_relocation: true,
+                });
+            }
+            extension.insert_rebuilt(updated_entry.clone());
         }
         plan.after = extension.to_text();
         Ok(plan)
@@ -309,6 +343,37 @@ fn numbered_name(name: &str, prefix: &str) -> bool {
             && !number.is_empty()
             && number.bytes().all(|byte| byte.is_ascii_digit())
     })
+}
+
+fn validate_adopted_catalog_append(
+    entry: &Brace,
+    before: &TableView<'_>,
+    proposed: &Brace,
+    after: &TableView<'_>,
+) -> Result<()> {
+    let name = before.name();
+    if !numbered_name(name, "Reference")
+        || before.kind() != "N"
+        || !before.owner_name().is_empty()
+        || !before.separators_a()?.is_empty()
+        || !before.separators_b()?.is_empty()
+    {
+        bail!("base table {name} is outside the adopted catalogue layout");
+    }
+    let original = before.fields()?;
+    let fields = after.fields()?;
+    let Some([added]) = fields.strip_prefix(original.as_slice()) else {
+        bail!("adopted catalogue {name} must append one field");
+    };
+    if !numbered_name(&added.name, "Fld") {
+        bail!("adopted catalogue {name} appends an unsupported field");
+    }
+    let mut expected = entry.clone();
+    crate::schema::insert_field(&mut expected, original.len(), added)?;
+    if &expected != proposed {
+        bail!("adopted catalogue {name} changes indexes, subtables or other metadata");
+    }
+    Ok(())
 }
 
 fn validate_base_relocation(view: &TableView<'_>) -> Result<()> {
@@ -805,6 +870,115 @@ mod tests {
         assert!(check < delete);
         assert!(!sql.contains("DROP TABLE"));
         assert!(!sql.contains("sp_rename"));
+    }
+
+    fn catalog_with_sections() -> Brace {
+        let source = br#"{"Reference7","N",7,"",
+{6,
+{"ID",0,{1,{"R",0,0,"Reference7",2}},"",0},
+{"Version",0,{1,{"V",0,0,"",0}},"",0},
+{"Marked",0,{1,{"L",0,0,"",0}},"",0},
+{"Code",0,{1,{"S",12,0,"",0}},"",0},
+{"Description",0,{1,{"S",60,0,"",0}},"",0},
+{"Fld12",0,{1,{"S",8,0,"",0}},"",0}
+},{0},
+{2,
+{"ByCode",0,{2,"Code","ID"},0,0,0,{0},0,0},
+{"ByDescription",0,{2,"Description","ID"},0,0,0,{0},0,0}
+},1,"R",{0},{0},"",0,0}"#;
+        let mut catalog = crate::brace::parse_row(source).unwrap();
+        catalog.as_list_mut().unwrap()[5] = brace_list![
+            Brace::num(2),
+            crate::schema::subtable_entry(
+                "VT20",
+                "Reference7",
+                "LineNo21",
+                &[field("Fld22", 20)],
+                &[]
+            ),
+            crate::schema::subtable_entry(
+                "VT30",
+                "Reference7",
+                "LineNo31",
+                &[field("Fld32", 30)],
+                &[]
+            )
+        ];
+        catalog
+    }
+
+    #[test]
+    fn first_adopted_catalog_field_relocates_existing_rows_and_both_sections() {
+        let catalog = catalog_with_sections();
+        let mut extended = catalog.clone();
+        let new_field =
+            FieldEntry::new("Fld99", false, vec![TypeEntry::new("R", 0, 0, "Enum88", 3)]);
+        crate::schema::insert_field(&mut extended, 6, &new_field).unwrap();
+        let base = DbSchema::from_tables(vec![catalog.clone()]).to_text();
+        let before = DbSchema::empty().to_text();
+        let change = TableChange {
+            before: Some(catalog),
+            after: extended.clone(),
+        };
+
+        let plan =
+            SchemaPlan::build_with_base_relocations(&before, &[change], &base, &["Reference7"])
+                .unwrap();
+        assert_eq!(DbSchema::parse(&plan.after).unwrap().tables(), &[extended]);
+        assert_eq!(plan.tables.len(), 3);
+        let sql = plan.ddl().unwrap();
+        for source in ["_Reference7", "_Reference7_VT20", "_Reference7_VT30"] {
+            let copy = sql.find(&format!("INSERT dbo.{source}X1")).unwrap();
+            let delete = sql.find(&format!("DELETE FROM dbo.{source};")).unwrap();
+            assert!(copy < delete);
+            assert!(sql[copy..delete].contains("Extension data copy contents differ"));
+        }
+        assert!(
+            sql.contains("CONVERT(binary(16),0x) FROM dbo._Reference7 WITH(TABLOCKX,HOLDLOCK)")
+        );
+        assert!(!sql.contains("DROP TABLE"));
+    }
+
+    #[test]
+    fn adopted_catalog_relocation_refuses_changed_sections_or_base_image() {
+        let catalog = catalog_with_sections();
+        let mut extended = catalog.clone();
+        crate::schema::insert_field(&mut extended, 6, &field("Fld99", 25)).unwrap();
+        let base = DbSchema::from_tables(vec![catalog.clone()]).to_text();
+        let before = DbSchema::empty().to_text();
+
+        let wrong_before = TableChange {
+            before: Some(extended.clone()),
+            after: extended.clone(),
+        };
+        assert!(
+            SchemaPlan::build_with_base_relocations(
+                &before,
+                &[wrong_before],
+                &base,
+                &["Reference7"]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("differs from the supplied before image")
+        );
+
+        extended.as_list_mut().unwrap()[5] = brace_list![Brace::num(0)];
+        let removed_sections = TableChange {
+            before: Some(catalog),
+            after: extended,
+        };
+        assert!(
+            SchemaPlan::build_with_base_relocations(
+                &before,
+                &[removed_sections],
+                &base,
+                &["Reference7"]
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("changes indexes, subtables or other metadata")
+        );
     }
 
     #[test]
