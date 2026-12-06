@@ -432,11 +432,12 @@ pub(crate) fn stage_with_client<T>(
         "USE {database_ident};\nSET NOCOUNT ON; SET XACT_ABORT ON; SET LOCK_TIMEOUT 0;\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nBEGIN TRANSACTION;\nDECLARE @cf_lock int;\nEXEC @cf_lock=sys.sp_getapplock @Resource=N'ibcmd-rs:config-apply',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=0;\nIF @cf_lock<0 THROW 57340,'configuration publication lock is busy',1;\n"
     );
     let layout = format!(
-        "{}\nIF EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.ConfigSave',N'U') AND is_disabled=0) THROW 57341,'CF stage refuses unclassified INSERT constraints',1;\n",
-        snapshot::CONFIGSAVE_LAYOUT_GUARD_SQL
+        "{}\n{}\nIF EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.ConfigSave',N'U') AND is_disabled=0) THROW 57341,'CF stage refuses unclassified INSERT constraints',1;\n",
+        snapshot::CONFIGSAVE_LAYOUT_GUARD_SQL,
+        YEAR_OFFSET_LAYOUT_GUARD_SQL,
     );
     // Do not read an externally routed or otherwise unclassified relation
-    // through the pool. Admit all six local table identities before locks,
+    // through the pool. Admit all seven local table identities before locks,
     // recheck under locks, and read on this dedicated held session. The
     // eventual writing transaction binds these same IDs and all row bytes.
     let mut read_work = prefix.clone();
@@ -455,12 +456,13 @@ pub(crate) fn stage_with_client<T>(
         ensure!(observed.is_none(), "duplicate CF source observation");
         let identities = observe_core_ids(session)?;
         let source = snapshot::read_session(session, database)?;
+        let offset = observe_year_offset(session)?;
         source.fingerprint()?;
         check()?;
-        observed = Some((source, identities));
+        observed = Some((source, identities, offset));
         Ok(())
     })?;
-    let (source, identities) = observed.context("missing held CF source observation")?;
+    let (source, identities, offset) = observed.context("missing held CF source observation")?;
     ibcmd_config_apply::config_reset::require_ordinary_stage_context(&source)?;
     source.fingerprint()?;
     let (stage, planned) = plan(&source)?;
@@ -495,10 +497,20 @@ pub(crate) fn stage_with_client<T>(
         work.push_str(&format!("IF NOT EXISTS(SELECT 1 FROM @cf_core_ids WHERE Name=N'{}' AND Id={id}) THROW 57340,'CF source relation identity changed',1;\n",quote_string(name)));
     }
     work.push_str(&scoped(&snapshot::guard_sql(&source)?));
+    // The exact singleton value and relation remain held until COMMIT.
+    // DATEADD itself checks representability in datetime2; calculate the
+    // publication clock before any durable mutation, not after a delete.
+    work.push_str(&scoped(&format!(
+        "DECLARE @cf_offset_count bigint;\nSELECT @cf_offset_count=COUNT_BIG(*) FROM dbo._YearOffset WITH(TABLOCKX,HOLDLOCK) OPTION(EXPAND VIEWS);\nIF @cf_offset_count<>1 OR NOT EXISTS(SELECT 1 FROM dbo._YearOffset WHERE Offset={offset}) THROW 57340,'_YearOffset changed since planning',1;\n"
+    )));
     work.push_str(&recheck_core_ids_sql());
     work.push_str(&scoped(&layout));
+    // Keep the typed clock in a session-local receipt outside the nested
+    // sp_executesql scope, so the precommit observer independently reads the
+    // actual timestamp rather than treating the first written row as proof.
+    work.push_str(&format!("CREATE TABLE #ibcmd_cf_clock(Stamp datetime2(0) NOT NULL);\nINSERT #ibcmd_cf_clock VALUES(CONVERT(datetime2(0),DATEADD(year,{offset},SYSUTCDATETIME())));\n"));
     work.push_str(&scoped(&format!(
-        "IF (SELECT COUNT_BIG(*) FROM #ibcmd_cf_load)<>{after} THROW 57340,'CF upload row count differs',1;\nDELETE FROM dbo.ConfigSave;\nIF ROWCOUNT_BIG()<>{before} THROW 57340,'CF stage deletion count differs',1;\nDECLARE @cf_stamp datetime2(0)=DATEADD(year,2000,SYSUTCDATETIME());\nINSERT INTO dbo.ConfigSave (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) SELECT FileName,@cf_stamp,@cf_stamp,0,DataSize,BinaryData,PartNo FROM #ibcmd_cf_load;\nIF ROWCOUNT_BIG()<>{after} THROW 57340,'CF stage insert count differs',1;\nIF EXISTS(SELECT 1 FROM dbo.ConfigSave WHERE Creation<>@cf_stamp OR Modified<>@cf_stamp) THROW 57340,'CF stage clock differs',1;\n"
+        "IF (SELECT COUNT_BIG(*) FROM #ibcmd_cf_load)<>{after} THROW 57340,'CF upload row count differs',1;\nIF (SELECT COUNT_BIG(*) FROM #ibcmd_cf_clock)<>1 THROW 57340,'CF stage clock receipt differs',1;\nDECLARE @cf_stamp datetime2(0)=(SELECT Stamp FROM #ibcmd_cf_clock);\nDELETE FROM dbo.ConfigSave;\nIF ROWCOUNT_BIG()<>{before} THROW 57340,'CF stage deletion count differs',1;\nINSERT INTO dbo.ConfigSave (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) SELECT FileName,@cf_stamp,@cf_stamp,0,DataSize,BinaryData,PartNo FROM #ibcmd_cf_load;\nIF ROWCOUNT_BIG()<>{after} THROW 57340,'CF stage insert count differs',1;\nIF EXISTS(SELECT 1 FROM dbo.ConfigSave WHERE Creation<>@cf_stamp OR Modified<>@cf_stamp) THROW 57340,'CF stage clock differs',1;\n"
     )));
     work.push_str(&scoped(&layout));
     client.run_local_stage_with_precommit(
@@ -508,35 +520,82 @@ pub(crate) fn stage_with_client<T>(
         check,
         &mut |session| {
             ensure!(
-                observe_core_ids(session)? == identities,
-                "CF core relation identity changed"
+                observe_core_ids(session)? == identities && observe_year_offset(session)? == offset,
+                "CF core relation identity or _YearOffset changed"
             );
             let actual = snapshot::read_session(session, database)?;
-            let clock = &actual
-                .staged
-                .first()
-                .context("CF stage postimage is empty")?
-                .creation;
-            crate::file_infobase::verify_cf_stage_postimage(&source, &actual, &stage.rows, clock)?;
+            let clock = observe_stage_clock(session)?;
+            crate::file_infobase::verify_cf_stage_postimage(&source, &actual, &stage.rows, &clock)?;
             check_custody()
         },
     )?;
     Ok((stage, planned, before))
 }
 
-const CORE_TABLES: [&str; 6] = [
+const CORE_TABLES: [&str; 7] = [
     "Config",
     "ConfigSave",
     "DBSchema",
     "Files",
     "Params",
     "SchemaStorage",
+    "_YearOffset",
 ];
-const CORE_OBJECT_SELECT: &str = "SELECT t.name COLLATE Latin1_General_100_BIN2, CONVERT(bigint,t.object_id) FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name COLLATE Latin1_General_100_BIN2=N'dbo' AND t.name COLLATE Latin1_General_100_BIN2 IN(N'Config',N'ConfigSave',N'DBSchema',N'Files',N'Params',N'SchemaStorage') AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0";
+const CORE_OBJECT_SELECT: &str = "SELECT t.name COLLATE Latin1_General_100_BIN2, CONVERT(bigint,t.object_id) FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name COLLATE Latin1_General_100_BIN2=N'dbo' AND t.name COLLATE Latin1_General_100_BIN2 IN(N'Config',N'ConfigSave',N'DBSchema',N'Files',N'Params',N'SchemaStorage',N'_YearOffset') AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0";
+
+// Ordinary native DDL is `_YearOffset (Offset int not null)`. This read-only
+// member needs a trustworthy typed singleton and complete visible rows; an
+// index or other harmless ordinary read layout does not constrain the value.
+const YEAR_OFFSET_LAYOUT_GUARD_SQL: &str = r#"
+DECLARE @cf_offset_id int=OBJECT_ID(N'dbo._YearOffset',N'U');
+IF @cf_offset_id IS NULL
+ OR EXISTS(SELECT 1 FROM sys.security_predicates WHERE target_object_id=@cf_offset_id)
+ OR EXISTS(SELECT 1 FROM sys.masked_columns WHERE object_id=@cf_offset_id AND is_masked=1)
+ OR (SELECT COUNT_BIG(*) FROM sys.columns WHERE object_id=@cf_offset_id)<>1
+ OR NOT EXISTS(SELECT 1 FROM sys.columns WHERE object_id=@cf_offset_id AND column_id=1 AND name COLLATE Latin1_General_100_BIN2=N'Offset'
+  AND TYPE_NAME(user_type_id)=N'int' AND system_type_id=user_type_id AND is_nullable=0 AND is_computed=0 AND is_identity=0
+  AND is_sparse=0 AND is_column_set=0 AND is_hidden=0 AND is_filestream=0 AND is_rowguidcol=0 AND generated_always_type=0)
+ THROW 57340,'CF stage requires visible ordinary _YearOffset layout',1;
+"#;
+
+const YEAR_OFFSET_SELECT: &str =
+    "SELECT CONVERT(bigint,Offset) FROM dbo._YearOffset OPTION (EXPAND VIEWS)";
+const STAGE_CLOCK_SELECT: &str = "SELECT CONVERT(varchar(33),Stamp,126) FROM #ibcmd_cf_clock";
+
+fn observe_year_offset(session: &mut dyn crate::sql::SqlSession) -> Result<i32> {
+    let mut offset = None;
+    session.read_rows(YEAR_OFFSET_SELECT, &[], &mut |row| {
+        ensure!(
+            row.values.len() == 1 && offset.is_none(),
+            "_YearOffset must contain exactly one value"
+        );
+        offset = Some(i32::try_from(row.i64(0)?)?);
+        Ok(())
+    })?;
+    offset.context("_YearOffset has no value")
+}
+
+fn observe_stage_clock(
+    session: &mut dyn crate::sql::SqlSession,
+) -> Result<ibcmd_config_apply::snapshot::StoredTimestamp> {
+    let mut stamp = None;
+    session.read_rows(STAGE_CLOCK_SELECT, &[], &mut |mut row| {
+        ensure!(
+            row.values.len() == 1 && stamp.is_none(),
+            "CF stage clock receipt differs"
+        );
+        stamp = Some(ibcmd_config_apply::snapshot::StoredTimestamp::SqlServer(
+            row.take_text(0)?,
+        ));
+        Ok(())
+    })?;
+    stamp.context("CF stage clock receipt is missing")
+}
 
 fn capture_core_ids_sql() -> String {
     format!(
-        "DECLARE @cf_core_ids TABLE(Name nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,Id bigint NOT NULL UNIQUE);\nINSERT INTO @cf_core_ids {CORE_OBJECT_SELECT};\nIF (SELECT COUNT_BIG(*) FROM @cf_core_ids)<>6 THROW 57340,'CF requires ordinary core relation identities',1;\n"
+        "DECLARE @cf_core_ids TABLE(Name nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY,Id bigint NOT NULL UNIQUE);\nINSERT INTO @cf_core_ids {CORE_OBJECT_SELECT};\nIF (SELECT COUNT_BIG(*) FROM @cf_core_ids)<>{} THROW 57340,'CF requires ordinary core relation identities',1;\n",
+        CORE_TABLES.len()
     )
 }
 fn recheck_core_ids_sql() -> String {

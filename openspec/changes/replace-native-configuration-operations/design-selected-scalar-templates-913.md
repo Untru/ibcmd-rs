@@ -24,8 +24,13 @@ On SQL Server the explicitly selected ordinary scalar bodies use the same
 held owner/body/versions planner as File and PostgreSQL. A selection of
 those body files alone is distinct from the older whole-owner or other
 family import paths. The direct built-in client stages only the verified
-delta through the same ordinary six-relation preimage and complete
+delta through the same ordinary core-table preimage and complete
 ConfigSave postimage checks as CF staging; existing prepared rows refuse.
 The source custody is rechecked before and after the transactional work.
+The measured ordinary `_YearOffset` identity, layout and exact typed singleton
+remain held with the other core relations in the writing transaction. Compute
+the actual SQL publication clock with that value before any durable DML and
+bind every staged timestamp to the independent session-local receipt, rather
+than assuming a default `+2000` or imposing a new offset limit.
 There is no new generic, dynamic, structural, or unclassified apply
 admission and no change to the older explicit research routes.
