@@ -529,6 +529,9 @@ pub struct StageSourceObjectsReport {
     pub before: StorageTableManifest,
     pub after: StorageTableManifest,
     pub versions_blob: GeneratedBlobReport,
+    /// Identity of the whole base-free stage prepared by the writer.
+    #[serde(skip)]
+    pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
     pub version_replacements: Vec<VersionReplacement>,
     /// What the guard compared with the tree, when it ran.
     pub verification: Option<StageVerification>,
@@ -4460,6 +4463,7 @@ fn stage_source_objects_patch(
             bytes: patched_versions.blob.len(),
             sha256: patched_versions.output_sha256,
         },
+        expected_stage: None,
         version_replacements: patched_versions.replacements,
         verification,
         overrides,
@@ -9793,6 +9797,17 @@ fn bulk_stage_part_count(rows: &[BulkStageRow<'_>]) -> usize {
     rows.iter()
         .map(|row| row.blob.len().div_ceil(CONFIG_ROW_PART_BYTES).max(1))
         .sum()
+}
+
+/// A base-free stage writes all source parts with attributes zero. Derive
+/// its receipt from the very same bulk parts sent to the SQL writer.
+fn base_free_stage_identity(
+    rows: &[BulkStageRow<'_>],
+) -> Result<ibcmd_config_apply::snapshot::StageIdentity> {
+    ibcmd_config_apply::snapshot::StageIdentity::from_parts(rows.iter().flat_map(|row| {
+        bulk_stage_parts(row.blob, CONFIG_ROW_PART_BYTES)
+            .map(move |(part, bytes)| (row.file_name, part as u32, 0, row.blob.len() as u64, bytes))
+    }))
 }
 
 fn write_bulk_stage_rows_in_parts(

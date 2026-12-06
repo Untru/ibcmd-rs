@@ -1,7 +1,7 @@
 //! Combine creation/staging with the own backend executors, retaining the
 //! actual created target and profile in both success and refusal reports.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 use super::{
@@ -115,6 +115,7 @@ fn request_for_created(
     }
     Ok(ApplyRequest {
         common,
+        expected_stage: None,
         force: request.force,
         dynamic: DynamicMode::Disable,
         session_terminate: SessionTerminate::Disable,
@@ -125,20 +126,44 @@ fn request_for_created(
 }
 
 fn execute(request: &CreateRequest, created: &InfobaseCreateReport) -> Result<Value> {
-    let apply_request = request_for_created(request, created)?;
+    use ibcmd_config_apply::snapshot::StageIdentity;
+    let mut apply_request = request_for_created(request, created)?;
+    let has_source = request.import_dir.is_some() || request.load_cf.is_some();
+    let expected = if has_source {
+        let identity = created
+            .import
+            .as_ref()
+            .and_then(|stage| stage.expected_stage)
+            .context("creation did not confirm its prepared configuration stage")?;
+        ensure!(
+            !identity.is_empty(),
+            "creation prepared an empty configuration stage"
+        );
+        identity
+    } else {
+        ensure!(
+            created.dbms.eq_ignore_ascii_case("File") && created.import.is_none(),
+            "combined creation without a configuration source requires a blank File base"
+        );
+        StageIdentity::from_parts(std::iter::empty())?
+    };
+    apply_request.expected_stage = Some(expected);
     if created.dbms.eq_ignore_ascii_case("File") {
-        return Ok(serde_json::to_value(file_apply::execute(&apply_request)?)?);
+        let applied = file_apply::execute(&apply_request)?;
+        ensure!(
+            applied.nothing_to_apply != has_source,
+            "created configuration application result differs from its preparation"
+        );
+        return Ok(serde_json::to_value(applied)?);
     }
     if crate::infobase::is_postgres(&created.dbms) {
-        return Ok(serde_json::to_value(postgres_apply::execute_create(
-            &apply_request.common,
-            created,
-        )?)?);
+        let applied = postgres_apply::execute_create(&apply_request.common, created, expected)?;
+        ensure!(!applied.nothing_to_apply, "created stage was not applied");
+        return Ok(serde_json::to_value(applied)?);
     }
     match apply::execute(&apply_request) {
-        apply::Outcome::Applied(value) | apply::Outcome::NothingToApply(value) => {
-            Ok(serde_json::to_value(value)?)
-        }
+        apply::Outcome::Applied(value) => Ok(serde_json::to_value(value)?),
+        apply::Outcome::NothingToApply(_) => bail!("created stage was not applied"),
         apply::Outcome::Refused(message) | apply::Outcome::Failed(message) => bail!(message),
         apply::Outcome::Cancelled => bail!("exclusive initial application was cancelled"),
     }
@@ -281,6 +306,143 @@ mod tests {
             assert_eq!(request.common.db_name.as_deref(), Some("declared"));
             assert_eq!(request.common.db_server, server);
         }
+    }
+
+    #[test]
+    fn review_binding_combined_file_refuses_lost_or_replaced_stage() {
+        use std::{fs, path::Path};
+
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "ibcmd-create-expected-stage-{}",
+            uuid::Uuid::new_v4()
+        )));
+        fs::create_dir(&dir.0).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase");
+        for (platform, source) in [
+            ("8.3.27.2214", "empty-xml-8.3.27"),
+            ("8.5.1.1529", "empty-xml-8.5.1"),
+        ] {
+            let mut args: Vec<std::ffi::OsString> = [
+                "create",
+                "--apply",
+                "--create-database",
+                "--locale=en_US",
+                "--no-verify",
+            ]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+            args.push(format!("--platform={platform}").into());
+            args.push(format!("--import={}", fixture.join(source).display()).into());
+            for fault in ["none", "lost", "changed-attributes", "changed-bytes"] {
+                let file = dir.0.join(format!("{platform}-{fault}.1CD"));
+                let mut args = args.clone();
+                args.push(format!("--db-path={}", file.display()).into());
+                let Ok(Invocation::Create(request)) = parse_infobase(&args) else {
+                    panic!("combined File route not parsed")
+                };
+                let created =
+                    crate::infobase_create::create_infobase(&super::super::create_args(&request))
+                        .unwrap();
+                if fault != "none" {
+                    let mut reader = ibcmd_filedb::FileDb::open(&file).unwrap();
+                    let mut rows = reader.config_rows("CONFIGSAVE").unwrap();
+                    drop(reader);
+                    if fault == "lost" {
+                        rows.clear();
+                    } else if fault == "changed-attributes" {
+                        // Keep the same versions row and physical name, and
+                        // change a physical part attribute. Its source
+                        // generation alone cannot identify the staged input.
+                        let row = rows
+                            .iter_mut()
+                            .find(|row| row.file_name == "deleted")
+                            .unwrap();
+                        row.attributes ^= 1;
+                    } else {
+                        use std::io::Write;
+                        // Even independently equivalent compressed content
+                        // is not the prepared physical row. Leave the versions
+                        // generation and every logical name unchanged.
+                        let row = rows
+                            .iter_mut()
+                            .find(|row| row.file_name == "deleted")
+                            .unwrap();
+                        let plain = ibcmd_restructure::configuration_service::inflate_complete_row(
+                            &row.binary,
+                        )
+                        .unwrap();
+                        let mut deflate = flate2::write::DeflateEncoder::new(
+                            Vec::new(),
+                            flate2::Compression::none(),
+                        );
+                        deflate.write_all(&plain).unwrap();
+                        let packed = deflate.finish().unwrap();
+                        assert_ne!(packed, row.binary);
+                        row.data_size = packed.len() as u64;
+                        row.binary = packed;
+                    }
+                    ibcmd_filedb::replace_config_table(&file, "CONFIGSAVE", &rows).unwrap();
+                }
+                let before = fs::read(&file).unwrap();
+                let backup = fs::read(ibcmd_filedb::backup_file(&file)).unwrap();
+                let result = execute(&request, &created);
+                if fault == "none" {
+                    assert_eq!(result.unwrap()["nothing_to_apply"], false);
+                    let mut reader = ibcmd_filedb::FileDb::open(&file).unwrap();
+                    assert!(reader.config_rows("CONFIGSAVE").unwrap().is_empty());
+                    assert!(!reader.config_rows("CONFIG").unwrap().is_empty());
+                } else {
+                    let error = result.expect_err("changed preparation must be refused");
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("created stage no longer matches"),
+                        "{platform} {fault}: {error:#}"
+                    );
+                    assert_eq!(fs::read(&file).unwrap(), before);
+                    assert_eq!(fs::read(ibcmd_filedb::backup_file(&file)).unwrap(), backup);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blank_combined_file_creation_remains_an_intentional_noop() {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Scratch(
+            std::env::temp_dir().join(format!("ibcmd-blank-create-apply-{}", uuid::Uuid::new_v4())),
+        );
+        let args = [
+            "create".into(),
+            "--apply".into(),
+            "--create-database".into(),
+            "--platform=8.3.27.2214".into(),
+            format!("--db-path={}", dir.0.display()).into(),
+        ];
+        let Ok(Invocation::Create(request)) = parse_infobase(&args) else {
+            panic!("blank File create not parsed")
+        };
+        let created =
+            crate::infobase_create::create_infobase(&super::super::create_args(&request)).unwrap();
+        let data = ibcmd_filedb::data_file(&dir.0);
+        let before = std::fs::read(&data).unwrap();
+        assert_eq!(
+            execute(&request, &created).unwrap()["nothing_to_apply"],
+            true
+        );
+        assert_eq!(std::fs::read(data).unwrap(), before);
     }
 
     #[test]

@@ -98,5 +98,5 @@ pub(super) fn execute(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no File infobase"))?;
     let profile = super::first_profile::for_existing(common, &config)?;
-    ibcmd_config_apply::file_apply::apply(path, profile)
+    ibcmd_config_apply::file_apply::apply_with_expected_stage(path, profile, request.expected_stage)
 }

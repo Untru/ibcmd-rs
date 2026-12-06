@@ -42,6 +42,84 @@ pub struct StoredRow {
     pub bytes: Vec<u8>,
 }
 
+/// Identity of the exact physical parts prepared by create's staging writer.
+/// The database supplies its own timestamps at insertion; those, and every
+/// other retained input, are bound separately by the apply snapshot's guard.
+/// This receipt binds content, not just the generation UUID or a row count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageIdentity {
+    parts: usize,
+    sha256: [u8; 32],
+}
+
+impl StageIdentity {
+    pub fn from_parts<'a>(
+        parts: impl IntoIterator<Item = (&'a str, u32, u32, u64, &'a [u8])>,
+    ) -> Result<Self> {
+        let mut ordered = Vec::new();
+        for part in parts {
+            crate::cancel::check()?;
+            ordered
+                .try_reserve(1)
+                .context("allocate prepared stage identity")?;
+            ordered.push(part);
+        }
+        ordered.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        ensure!(
+            ordered
+                .windows(2)
+                .all(|pair| (pair[0].0, pair[0].1) != (pair[1].0, pair[1].1)),
+            "duplicate prepared stage part"
+        );
+        let mut hash = Sha256::new();
+        frame(&mut hash, b"ibcmd-prepared-stage-v1");
+        hash.update(u64::try_from(ordered.len())?.to_le_bytes());
+        for &(name, part, attributes, data_size, bytes) in &ordered {
+            crate::cancel::check()?;
+            frame(&mut hash, name.as_bytes());
+            hash.update(part.to_le_bytes());
+            hash.update(attributes.to_le_bytes());
+            hash.update(data_size.to_le_bytes());
+            frame(&mut hash, bytes);
+        }
+        Ok(Self {
+            parts: ordered.len(),
+            sha256: hash.finalize().into(),
+        })
+    }
+
+    pub fn from_stored(rows: &[StoredRow]) -> Result<Self> {
+        Self::from_parts(rows.iter().map(|row| {
+            (
+                row.name.as_str(),
+                row.part,
+                row.attributes,
+                row.data_size,
+                row.bytes.as_slice(),
+            )
+        }))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts == 0
+    }
+
+    /// The combined create/apply route is exclusively a first publication.
+    /// Validate against the exact source that the executor will guard until
+    /// publication; never replace the staging receipt with a later read.
+    pub fn require_first(&self, snapshot: &ConfigurationSnapshot) -> Result<()> {
+        ensure!(
+            snapshot.active.is_empty(),
+            "created base no longer has an empty active configuration"
+        );
+        ensure!(
+            Self::from_stored(&snapshot.staged)? == *self,
+            "created stage no longer matches the prepared configuration"
+        );
+        Ok(())
+    }
+}
+
 /// A schema generation in physical storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaState {
