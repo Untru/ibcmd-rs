@@ -477,11 +477,17 @@ fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
             },
         );
         let control = plan(&control, &options).unwrap();
+        let constant_ids = (0..initial_constants::SCALARS.len() + initial_constants::REFS.len())
+            .map(initial_constants::owner_id)
+            .collect::<std::collections::BTreeSet<_>>();
         let last_constant = control
             .names
             .entries
             .iter()
-            .filter(|entry| entry.kind == ibcmd_restructure::service_cache::CONSTANT_VALUE_KIND)
+            .filter(|entry| {
+                entry.kind == ibcmd_restructure::service_cache::CONSTANT_VALUE_KIND
+                    && constant_ids.contains(&entry.uuid)
+            })
             .map(|entry| entry.number)
             .max()
             .unwrap();
