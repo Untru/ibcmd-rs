@@ -1,0 +1,390 @@
+//! Read-only metadata integrity verification of one complete main configuration.
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_metadata_model::metadata_model::{
+    brace::{Brace, parse_row_strict},
+    export::{names, object_names, owned_object_names},
+    root::{ConfigurationShape, export as root, validate_service_version_plain},
+};
+use ibcmd_restructure::{
+    configuration_service::{
+        inflate_complete_row, parse_native_database_versions_plain, parse_root_plain,
+    },
+    service_cache::configuration_rows as service,
+};
+
+use super::offline_rows::OfflineRows;
+use super::{DumpHooks, FileSink, MssqlDumpConfigArgs, config_dump_info, config_save};
+use crate::legacy_version::InfobaseConfigSourceVersion;
+use crate::sql::{SqlExec, postgres::PgTarget};
+
+type Rows = BTreeMap<String, Vec<u8>>;
+pub(super) type MainTables = (Rows, Rows);
+
+fn memory(rows: Rows) -> OfflineRows {
+    OfflineRows::from_memory(
+        rows.into_iter()
+            .map(|(name, bytes)| (name, Arc::new(bytes))),
+    )
+}
+
+/// The native prepublication copy is not a descriptor of its own. Omit only
+/// a recognized suffix whose complete packed payload equals a staged row.
+fn prepublication_clone_names(active: &Rows, staged: &Rows) -> Result<BTreeSet<String>> {
+    let mut clones = BTreeSet::new();
+    for (name, bytes) in active {
+        if let Some(prepared) = name.strip_suffix(service::STAGE_NEW_SUFFIX) {
+            ensure!(
+                !prepared.is_empty() && staged.get(prepared) == Some(bytes),
+                "unclassified prepublication copy {name}"
+            );
+            clones.insert(name.clone());
+        }
+    }
+    ensure!(
+        clones.is_empty() || staged.contains_key(service::VERSIONS),
+        "prepublication copies have no prepared versions"
+    );
+    Ok(clones)
+}
+
+fn check_dynamic_spelling(rows: &Rows) -> Result<()> {
+    // Reject case aliases that the measured storage resolver cannot select.
+    ensure!(
+        rows.keys().all(|name| {
+            if name.eq_ignore_ascii_case(super::DYNAMIC_UPDATE_MARKER_ROW) {
+                name == super::DYNAMIC_UPDATE_MARKER_ROW
+            } else {
+                !super::dynamic_generation::is_dynamic_generation_alias(&name.to_ascii_lowercase())
+                    || super::dynamic_generation::is_dynamic_generation_alias(name)
+            }
+        }),
+        "unclassified dynamic row spelling"
+    );
+    Ok(())
+}
+
+fn effective(mut active: Rows, mut staged: Rows) -> Result<Rows> {
+    for name in prepublication_clone_names(&active, &staged)? {
+        active.remove(&name);
+    }
+    config_save::refuse_unfinished_operation(active.keys().map(String::as_str))?;
+    config_save::refuse_unfinished_operation(
+        staged
+            .keys()
+            .filter(|name| name.as_str() != service::DELETED)
+            .map(String::as_str),
+    )?;
+    check_dynamic_spelling(&active)?;
+    check_dynamic_spelling(&staged)?;
+    if active.contains_key(super::DYNAMIC_UPDATE_MARKER_ROW) {
+        active = memory(active)
+            .with_staged(Vec::<(String, Arc<Vec<u8>>)>::new(), &[])?
+            .into_rows()?;
+    } else {
+        active.retain(|name, _| !super::dynamic_generation::is_dynamic_generation_alias(name));
+    }
+    let had_stage = !staged.is_empty();
+    staged.retain(|name, _| {
+        name != super::DYNAMIC_UPDATE_MARKER_ROW
+            && !super::dynamic_generation::is_dynamic_generation_alias(name)
+    });
+    ensure!(
+        !had_stage || !staged.is_empty(),
+        "preparation has no effective rows"
+    );
+    if !staged.is_empty() {
+        let versions = staged
+            .get(service::VERSIONS)
+            .context("preparation lacks versions")?;
+        parse_native_database_versions_plain(&inflate_complete_row(versions)?)?;
+        let union = active
+            .keys()
+            .chain(staged.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let unlisted =
+            config_dump_info::unlisted_entries(versions, union.iter().map(String::as_str))?;
+        ensure!(
+            unlisted.iter().all(|name| !staged.contains_key(name)),
+            "preparation contains rows absent from its versions inventory"
+        );
+        let expected = versions.clone();
+        let deleted = staged
+            .get(service::DELETED)
+            .map(|bytes| ibcmd_module_blob::parse_deleted_plain(&inflate_complete_row(bytes)?))
+            .transpose()?
+            .unwrap_or_default();
+        for (_, flag) in &deleted {
+            ibcmd_module_blob::DeletedEntryKind::from_wire(*flag)
+                .with_context(|| format!("unclassified deletion flag {flag}"))?;
+        }
+        active = memory(active)
+            .with_staged(
+                staged
+                    .into_iter()
+                    .map(|(name, bytes)| (name, Arc::new(bytes))),
+                &[],
+            )?
+            .into_rows()?;
+        ensure!(
+            active.get(service::VERSIONS) == Some(&expected),
+            "prepared generation was not selected"
+        );
+        active.remove(service::DELETED);
+        let effective_names = active
+            .keys()
+            .map(|name| name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        for (name, _) in deleted {
+            ensure!(
+                !effective_names.contains(&name),
+                "deletion references an effective configuration row {name}"
+            );
+        }
+    }
+    if !active.is_empty() {
+        let versions = active
+            .get(service::VERSIONS)
+            .context("no effective versions row")?;
+        config_dump_info::read_effective_generation(versions, &active.keys().cloned().collect())?;
+        parse_native_database_versions_plain(&inflate_complete_row(versions)?)?;
+        ensure!(
+            active.contains_key(service::ROOT) && active.contains_key(service::VERSION),
+            "incomplete effective configuration service rows"
+        );
+    }
+    Ok(active)
+}
+
+fn descriptor(rows: &BTreeMap<String, Vec<u8>>, uuid: &str) -> Result<Brace> {
+    let bytes = rows
+        .get(uuid)
+        .with_context(|| format!("declared metadata descriptor {uuid} is absent"))?;
+    parse_row_strict(&inflate_complete_row(bytes)?)
+        .with_context(|| format!("invalid metadata descriptor {uuid}"))
+}
+
+/// The exact declared graph, including owned form/template/subsystem and EDS
+/// descriptor rows, must be closed. Typed names validate the measured layouts;
+/// every recognized child group must have valid counts and UUIDs.
+fn graph(rows: &BTreeMap<String, Vec<u8>>) -> Result<InfobaseConfigSourceVersion> {
+    Ok(descriptor_graph(rows)?.0)
+}
+
+pub(super) fn descriptor_graph(
+    rows: &BTreeMap<String, Vec<u8>>,
+) -> Result<(InfobaseConfigSourceVersion, BTreeSet<String>)> {
+    if rows.is_empty() {
+        return Ok((InfobaseConfigSourceVersion::V2_20, BTreeSet::new()));
+    }
+    // The root service has a legitimate empty signature field on both native
+    // builds. Its own schema reader handles that exact envelope; descriptor
+    // rows still require complete braced syntax.
+    let root_id = parse_root_plain(&inflate_complete_row(
+        rows.get(service::ROOT).context("no effective root row")?,
+    )?)?
+    .configuration_uuid;
+    let configuration = descriptor(rows, &root_id)?;
+    let facts = root::configuration_service_facts(&configuration)?;
+    ensure!(
+        facts.uuid == root_id,
+        "configuration identity differs from root"
+    );
+    let profile = if root::stored_shape(&configuration)? == ConfigurationShape::V76 {
+        "2.21"
+    } else {
+        "2.20"
+    };
+    validate_service_version_plain(
+        &inflate_complete_row(
+            rows.get(service::VERSION)
+                .context("no effective version row")?,
+        )?,
+        facts.compatibility,
+        profile,
+    )?;
+    let mut seen = BTreeSet::from([root_id]);
+    let mut pending = root::top_level_objects(&configuration)?
+        .into_iter()
+        .map(|(kind, id)| (kind, id, None::<String>))
+        .collect::<Vec<_>>();
+    while let Some((kind, id, owner)) = pending.pop() {
+        crate::cancel::check()?;
+        let id = uuid::Uuid::parse_str(&id)?;
+        ensure!(
+            !id.is_nil() && seen.insert(id.to_string()),
+            "duplicate or nil metadata descriptor identity {id}"
+        );
+        let id = id.to_string();
+        let row = descriptor(rows, &id)?;
+        let (identity, full_name) = if let Some(owner) = owner {
+            let object = owned_object_names(&kind, &row, &owner)?;
+            (object.uuid, object.full_name)
+        } else if names::has_names(&kind) {
+            let object = object_names(&kind, &row)?;
+            (object.uuid, object.full_name)
+        } else {
+            let (uuid, name) =
+                names::own_header(&row).context("metadata descriptor has no own header")?;
+            (uuid, format!("{kind}.{name}"))
+        };
+        ensure!(
+            identity.eq_ignore_ascii_case(&id),
+            "metadata descriptor identity differs from its declared UUID {id}"
+        );
+        for (child_kind, child_id) in names::owned_objects_strict(&row)? {
+            pending.push((child_kind.to_owned(), child_id, Some(full_name.clone())));
+        }
+    }
+    Ok((
+        if root::stored_shape(&configuration)? == ConfigurationShape::V76 {
+            InfobaseConfigSourceVersion::V2_21
+        } else {
+            InfobaseConfigSourceVersion::V2_20
+        },
+        seen,
+    ))
+}
+
+/// The immutable captured effective generation and its validated graph.
+pub struct CheckedRows {
+    pub source_version: InfobaseConfigSourceVersion,
+    rows: BTreeMap<String, Arc<Vec<u8>>>,
+}
+
+fn checked(tables: MainTables) -> Result<CheckedRows> {
+    let (active, staged) = tables;
+    let rows = effective(active, staged).context("Нарушена целостность структуры конфигурации")?;
+    let source_version = graph(&rows).context("Нарушена целостность структуры конфигурации")?;
+    Ok(CheckedRows {
+        source_version,
+        rows: rows
+            .into_iter()
+            .map(|(name, bytes)| (name, Arc::new(bytes)))
+            .collect(),
+    })
+}
+
+pub fn capture_local(file: Option<&Path>, postgres: Option<&PgTarget>) -> Result<CheckedRows> {
+    let tables = if let Some(path) = file {
+        super::file_infobase::load_checked_main_tables(path)
+    } else {
+        super::postgres_infobase::load_checked_main_tables(
+            postgres.context("missing local check target")?,
+        )
+    }
+    .context("Нарушена целостность структуры конфигурации")?;
+    checked(tables)
+}
+
+pub fn capture_mssql(
+    sql: &SqlExec,
+    database: &str,
+    counts: config_save::MssqlGenerationCounts,
+) -> Result<CheckedRows> {
+    let tables = config_save::read_mssql_main_tables_for_check(sql, database, counts)
+        .context("Нарушена целостность структуры конфигурации")?;
+    checked(tables)
+}
+
+struct Discard;
+impl FileSink for Discard {
+    fn accept(&self, _path: &Path, _bytes: &[u8]) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl CheckedRows {
+    /// Reuse strict typed root metadata extraction on these same bytes, not
+    /// an actual export. The sink writes nothing, including when conversion fails.
+    pub fn verify(self, mut args: MssqlDumpConfigArgs) -> Result<()> {
+        // A diagnostic export override must never stand in for the captured
+        // infobase's own bytes, or write out a separate research artifact.
+        for variable in [
+            "IBCMD_RS_ROW_OVERRIDE_DIR",
+            "IBCMD_RS_FORM_BODY_OVERRIDE_DIR",
+            "IBCMD_RS_EXTENSION_MODE",
+            "IBCMD_RS_EXTENSION_NORMALIZED_ROWS_OUT",
+            "IBCMD_RS_PROFILE_INDEXES_ONLY",
+        ] {
+            ensure!(
+                std::env::var_os(variable).is_none(),
+                "metadata check cannot use the research override {variable}"
+            );
+        }
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        args.source_version = self.source_version;
+        args.extract_module_text = false;
+        args.extract_metadata_xml = true;
+        args.require_complete_root_metadata = true;
+        args.require_complete_source_assets = false;
+        args.collect_all_source_asset_diagnostics = false;
+        args.no_binary_rows = true;
+        args.include_config_save = false;
+        args.main_configuration = true;
+        args.rows_dir = None;
+        args.file_infobase = None;
+        args.postgres = None;
+        args.postgres_snapshot = None;
+        args.sqlcmd = None;
+        args.bcp_executable = None;
+        args.runtime_journal = None;
+        args.platform = None;
+        args.sql_user = None;
+        args.sql_pwd = None;
+        args.file_names.clear();
+        args.file_name_lists.clear();
+        args.objects.clear();
+        args.base = None;
+        args.sync = false;
+        args.write_binary_rows = false;
+        args.write_manifest = false;
+        super::dump_config_with(
+            &args,
+            DumpHooks {
+                rows_snapshot: Some(Arc::new(self.rows)),
+                sql: Some(SqlExec::detached(
+                    "metadata check uses immutable captured rows",
+                )),
+                sink: Some(Arc::new(Discard)),
+                ..DumpHooks::default()
+            },
+        )
+        .context("Нарушена целостность структуры конфигурации")?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_only_when_no_preparation_exists() {
+        assert!(effective(Rows::new(), Rows::new()).unwrap().is_empty());
+        let partial = Rows::from([(service::ROOT.to_owned(), vec![1])]);
+        assert!(effective(Rows::new(), partial.clone()).is_err());
+        assert!(effective(partial, Rows::new()).is_err());
+    }
+
+    #[test]
+    fn prepublication_copy_must_match_complete_staged_bytes() {
+        let mut active = Rows::from([("root.new".into(), vec![1, 2])]);
+        let mut staged = Rows::from([("root".into(), vec![1, 2])]);
+        assert!(prepublication_clone_names(&active, &staged).is_err());
+        staged.insert(service::VERSIONS.into(), vec![3]);
+        assert_eq!(
+            prepublication_clone_names(&active, &staged).unwrap(),
+            BTreeSet::from(["root.new".into()])
+        );
+        active.insert("root.new".into(), vec![1]);
+        assert!(prepublication_clone_names(&active, &staged).is_err());
+        assert!(effective(Rows::from([("root.NEW".into(), vec![1, 2])]), staged).is_err());
+    }
+}

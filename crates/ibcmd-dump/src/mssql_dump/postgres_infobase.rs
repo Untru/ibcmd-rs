@@ -111,6 +111,29 @@ fn load_snapshot(
     stored_only: bool,
     require_settled: bool,
 ) -> Result<(OfflineRows, BTreeSet<String>)> {
+    protected_snapshot(target, stored_only, |connection| {
+        read_published(connection, stored_only, require_settled)
+    })
+}
+
+/// Metadata check must see both raw preparations before deciding the
+/// effective generation, using the same certified ordinary transaction.
+pub(super) fn load_checked_main_tables(
+    target: &PgTarget,
+) -> Result<super::config_check::MainTables> {
+    protected_snapshot(target, false, |connection| {
+        Ok((
+            read_table(connection, "config")?,
+            read_table(connection, "configsave")?,
+        ))
+    })
+}
+
+fn protected_snapshot<T>(
+    target: &PgTarget,
+    stored_only: bool,
+    read: impl FnOnce(&mut PgConnection) -> Result<T>,
+) -> Result<T> {
     PgClient::new(target.clone()).with_session(|connection| {
         let result: Result<_> = (|| {
             crate::cancel::check()?;
@@ -136,7 +159,7 @@ fn load_snapshot(
             // CONFIG, the CONFIGSAVE census and its lazy payload must belong to
             // the same generation, even when an import/apply commits meanwhile.
             protect_configuration_reads(connection, stored_only, &admitted)?;
-            let rows = read_published(connection, stored_only, require_settled)?;
+            let rows = read(connection)?;
             require_held_snapshot(connection)?;
             crate::cancel::check()?;
             ensure!(connection.transaction_marker() == Some(marker), "PostgreSQL configuration snapshot replaced");
