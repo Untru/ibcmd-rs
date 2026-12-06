@@ -40,12 +40,12 @@ refuse before any write.
 
 #### Scenario: Early PostgreSQL first publication with empty pending relations
 
-- **GIVEN** an explicit supported platform, the exact measured empty core schema and name book, complete physical first copies, only the represented prospective mobile record, and the exact empty declared initial tables
+- **GIVEN** an explicit supported platform, the exact measured empty core schema and name book, complete physical first copies, a represented prospective mobile record (and, if present, the exact prospective DBNames and per-object SI records), and the exact empty declared initial tables without a configuration-generated seed cohort or EDS
 - **WHEN** repair is requested before any old-relation removal
 - **THEN** a single held transaction SHALL remove only the independently proven pending relations and reset the idle schema markers, retaining every other physical row and relation
 - **AND** own first apply SHALL prove the retained stage and core under the same publication locks before resuming, and repair after completion SHALL be a no-op.
 
 Settled SQL no-op support SHALL certify the held complete core storage and
-transaction completion. This bounded slice does not claim interrupted
-SQL publication recovery, populated native seed handling, later File phases
-or full #884 acceptance.
+transaction completion. The bounded PostgreSQL first-publication extension
+does not claim interrupted SQL Server recovery, populated native seed or
+EDS handling, later File/SQL phases or full #884 acceptance.

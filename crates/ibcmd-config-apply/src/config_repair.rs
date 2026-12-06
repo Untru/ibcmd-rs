@@ -1,5 +1,5 @@
-//! Backend admission for native-free repair. File owns the represented
-//! first-creation rollback; SQL currently owns only certified settled no-ops.
+//! Backend admission for native-free repair. File and PostgreSQL own the
+//! bounded empty first-creation rollback; SQL Server admits settled no-ops.
 
 use crate::{
     mssql_config_apply::model::{quote_ident, quote_string},
@@ -49,7 +49,14 @@ pub(crate) fn require_settled_sql(source: &ConfigurationSnapshot) -> Result<()> 
 }
 
 pub fn postgres(client: &PgClient) -> Result<Report> {
-    crate::postgres_apply::repair_settled(client)
+    postgres_with_profile(client, None)
+}
+
+pub fn postgres_with_profile(
+    client: &PgClient,
+    profile: Option<BootstrapProfile>,
+) -> Result<Report> {
+    crate::postgres_apply::repair_first(client, profile)
 }
 
 // Refuse filtered, masked, substituted or unclassified core relations. The

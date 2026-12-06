@@ -5,7 +5,6 @@ mod catalog;
 mod context;
 mod physical;
 mod recovery;
-#[cfg(test)]
 mod repair;
 mod selected_stage;
 pub use selected_stage::stage_selected;
@@ -14,7 +13,7 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
 use ibcmd_restructure::postgres::Renderer;
-use ibcmd_restructure_engine::restructure::bootstrap::BootstrapOptions;
+use ibcmd_restructure_engine::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use serde::Serialize;
 
 use crate::portable;
@@ -50,28 +49,86 @@ pub struct Report {
     pub warnings: Vec<String>,
 }
 
-/// Repair for the genuinely settled SQL state only. The complete actual
-/// catalog is locked before reading the source, and the normal transaction
-/// owner must confirm both the retained preimage and successful completion.
-pub(crate) fn repair_settled(client: &PgClient) -> Result<crate::config_repair::Report> {
+/// A settled no-op or a bounded first-generation rollback. The transaction
+/// owner binds ordinary table identities before payload reads, and confirms
+/// the raw preimage and exact completion before reporting success.
+pub(crate) fn repair_first(
+    client: &PgClient,
+    profile: Option<BootstrapProfile>,
+) -> Result<crate::config_repair::Report> {
+    use crate::snapshot::repair::{Disposition, classify};
+    use crate::sql::postgres::TransactionStatus;
     client.with_session(|connection| {
         let admitted = crate::snapshot::postgres::ordinary_public_relation_ids(
             connection,
             crate::sql::postgres::TransactionStatus::Idle,
         )?;
+        let has_pending = admitted.keys().any(|name| {
+            name.to_ascii_uppercase()
+                .ends_with(ibcmd_restructure_engine::restructure::storage::NEW_GENERATION_SUFFIX)
+        });
         ensure!(
-            !admitted.keys().any(|name| name
-                .to_ascii_uppercase()
-                .ends_with(ibcmd_restructure_engine::restructure::storage::NEW_GENERATION_SUFFIX)),
-            "repair refuses unclassified pending PostgreSQL relation"
+            !has_pending || profile.is_some(),
+            "interrupted PostgreSQL repair requires explicit platform"
         );
-        let transaction = LockedSnapshot::begin_with_bound_inventory(connection, &admitted)?;
-        crate::config_repair::require_settled_sql(transaction.snapshot())?;
+        let mut transaction = LockedSnapshot::begin_with_bound_inventory(connection, &admitted)?;
+        match classify(transaction.snapshot())? {
+            Disposition::Settled => ensure!(
+                !has_pending,
+                "repair refuses unclassified pending PostgreSQL relation"
+            ),
+            Disposition::FirstCopies => {
+                let options = BootstrapOptions {
+                    profile: profile.context(
+                        "PostgreSQL first preparation repair requires explicit platform",
+                    )?,
+                    ..Default::default()
+                };
+                let raw = transaction.snapshot().clone();
+                let at = clock(transaction.connection())?;
+                let _ = repair::project_plan(&raw, &options, &at)?;
+                let core = repair::core_relations()?;
+                ensure!(
+                    core == admitted.keys().cloned().collect(),
+                    "unclassified PostgreSQL first preparation inventory"
+                );
+                repair::require_core(transaction.connection(), &core)?;
+            }
+            Disposition::RollbackCreated(_) => {
+                let options = BootstrapOptions {
+                    profile: profile
+                        .context("interrupted PostgreSQL repair requires explicit platform")?,
+                    ..Default::default()
+                };
+                let preview = transaction.snapshot().clone();
+                transaction.rollback()?;
+                transaction = LockedSnapshot::begin_with_bound_catalog_lockset(
+                    connection,
+                    &admitted,
+                    &repair::catalog_lockset(),
+                )?;
+                transaction.require_preimage(&preview)?;
+                return repair::rollback_created(transaction, &admitted, &options);
+            }
+        }
         transaction.commit(|connection, source| {
             ensure!(
                 &read(connection)? == source,
                 "repair changed the retained PostgreSQL snapshot"
             );
+            // The ordinary census was bound before the held snapshot read.
+            // Avoid expanding the legacy settled no-op protocol: first-copy
+            // states additionally prove their full measured core above.
+            if crate::snapshot::repair::has_clones(source) {
+                ensure!(
+                    crate::snapshot::postgres::ordinary_public_relation_ids(
+                        connection,
+                        TransactionStatus::InTransaction
+                    )? == admitted,
+                    "repair changed PostgreSQL core relation identities"
+                );
+                repair::require_core_catalog(connection, &repair::core_relations()?)?;
+            }
             Ok(())
         })?;
         Ok(crate::config_repair::Report::noop(
@@ -92,9 +149,10 @@ pub fn apply_with_expected_stage(
     client.with_session(|connection| {
         // Discovery precedes BEGIN. The transaction locks every existing
         // public table before its first SELECT and binds its actual inventory.
-        let discovered = physical::relations(connection)?;
-        let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
-        let mut transaction = LockedSnapshot::begin_with_full_inventory(connection, &names)?;
+        use crate::sql::postgres::TransactionStatus;
+        let admitted = crate::snapshot::postgres::ordinary_public_relation_ids(connection, TransactionStatus::Idle)?;
+        let discovered = admitted.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+        let mut transaction = LockedSnapshot::begin_with_bound_inventory(connection, &admitted)?;
         if let Some(expected) = expected_stage {
             expected.require_first(transaction.snapshot())?;
         }
@@ -103,8 +161,11 @@ pub fn apply_with_expected_stage(
         } else {
             Some(options.bootstrap.as_ref().context("PostgreSQL nonempty stage requires an explicit target platform (--platform or an explicit target setting)")?)
         };
-        let state = transaction.snapshot().validate_for_portable_apply()?;
-        let existing = state.staged.is_some() && !state.is_first_application();
+        let resume = crate::snapshot::repair::has_clones(transaction.snapshot());
+        let existing = if resume { false } else {
+            let state = transaction.snapshot().validate_for_portable_apply()?;
+            state.staged.is_some() && !state.is_first_application()
+        };
         let mut report = Report {
             backend: if existing { "postgres-own-change-apply" } else { "postgres-own-first-apply" },
             executed: false,
@@ -119,6 +180,7 @@ pub fn apply_with_expected_stage(
             warnings: Vec::new(),
         };
         if report.nothing_to_apply {
+            ensure!(!resume, "first PostgreSQL copies have no staged origin");
             transaction.commit(|_, _| Ok(()))?;
             return Ok(report);
         }
@@ -129,26 +191,40 @@ pub fn apply_with_expected_stage(
         let clock = clock(transaction.connection())?;
         let bootstrap = bootstrap.context("missing target platform")?;
         let context = if existing { Some(context::PhysicalContext::read(transaction.connection(), bootstrap.profile, &discovered, &core, &preserved)?) } else { None };
-        let plan = if let Some(context) = &context {
+        let (resumed_source, plan) = if resume {
+            let raw = transaction.snapshot().clone();
+            let measured_core = repair::core_relations()?;
+            ensure!(discovered == measured_core, "unclassified PostgreSQL relations after first repair");
+            repair::require_core(transaction.connection(), &measured_core)?;
+            let objects = repair::public_objects(transaction.connection())?;
+            let (projected, plan) = repair::project_plan(&raw, bootstrap, &clock)?;
+            (Some((raw, projected, objects)), plan)
+        } else if let Some(context) = &context {
             let (source, connection) = transaction.source_and_connection()?;
             let facts = context.change(connection, source)?;
-            portable::plan_change(source, &facts, &clock)?
+            (None, portable::plan_change(source, &facts, &clock)?)
         } else {
-            portable::plan_first(transaction.snapshot(), bootstrap, &clock)?
+            (None, portable::plan_first(transaction.snapshot(), bootstrap, &clock)?)
         };
-        plan.require_source(transaction.snapshot())?;
+        plan.require_source(resumed_source.as_ref().map_or(transaction.snapshot(), |(_,projected,_)| projected))?;
         // Structural publication must observe the persistent catalogs under
         // locks before its first SELECT. This preliminary transaction has
         // made no changes; bind its complete source again after rollback.
-        if !plan.created_tables().is_empty() {
+        if resume || !plan.created_tables().is_empty() {
             transaction.rollback()?;
-            transaction = LockedSnapshot::begin_with_catalog_lockset(
+            let catalogs = if resume { repair::catalog_lockset() } else { catalog::PERSISTENT.to_vec() };
+            transaction = LockedSnapshot::begin_with_bound_catalog_lockset(
                 connection,
-                &names,
-                catalog::PERSISTENT,
+                &admitted,
+                &catalogs,
             )?;
-            transaction.require_catalog_lockset(catalog::PERSISTENT)?;
-            plan.require_source(transaction.snapshot())?;
+            transaction.require_catalog_lockset(&catalogs)?;
+            if let Some((raw, projected, objects)) = &resumed_source {
+                transaction.require_preimage(raw)?;
+                plan.require_source(projected)?;
+                repair::require_core(transaction.connection(), &discovered)?;
+                ensure!(repair::public_objects(transaction.connection())?==*objects,"PostgreSQL resume catalog identities changed");
+            } else { plan.require_source(transaction.snapshot())?; }
             physical::canonical_output(transaction.connection())?;
             physical::require_initial_extensions(transaction.connection())?;
             ensure!(
@@ -175,6 +251,11 @@ pub fn apply_with_expected_stage(
             plan.require_source(&current)?;
             context.require_current(transaction.connection())?;
             plan.require_context_binding(&context.binding(&current)?)?;
+        }
+        if let Some((raw, _, objects)) = &resumed_source {
+            transaction.require_preimage(raw)?;
+            ensure!(crate::snapshot::postgres::ordinary_public_relation_ids(transaction.connection(), TransactionStatus::InTransaction)? == admitted, "PostgreSQL resume core identities changed");
+            ensure!(repair::public_objects(transaction.connection())?==*objects,"PostgreSQL resume catalog identities changed before writing");
         }
         physical::validate_write(transaction.snapshot(), plan.output())?;
         // This complete artifact is durable before DDL or row publication.
@@ -214,6 +295,13 @@ pub fn apply_with_expected_stage(
                         catalog::namespace(connection)? == *expected,
                         "PostgreSQL post-publication relation namespace differs"
                     );
+                }
+                if let Some((_, _, objects)) = &resumed_source {
+                    repair::require_core_catalog(connection, &discovered)?;
+                    let post = crate::snapshot::postgres::ordinary_public_relation_ids(connection, TransactionStatus::InTransaction)?;
+                    ensure!(admitted.iter().all(|(name,oid)|post.get(name)==Some(oid)), "PostgreSQL resumed publication replaced a core identity");
+                    let post_objects = repair::public_objects(connection)?;
+                    ensure!(objects.iter().all(|(id,name)|post_objects.get(id)==Some(name)),"PostgreSQL resumed publication replaced a retained catalog object");
                 }
                 let created = plan
                     .created_tables()
