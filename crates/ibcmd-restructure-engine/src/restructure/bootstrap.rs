@@ -140,9 +140,9 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let staged = normalized("ConfigSave", &input.staged_rows)?;
     let params = normalized("Params", &input.params)?;
     let files = normalized("Files", &input.files)?;
-    let schema = DbSchema::parse(&input.schema)?;
+    let schema = DbSchema::parse_strict(&input.schema)?;
     validate_schema_census(&schema)?;
-    let names = DbNames::parse(
+    let names = DbNames::parse_strict(
         &ibcmd_restructure::configuration_service::inflate_complete_row(
             params
                 .get(&protocol::DB_NAMES.to_ascii_lowercase())
@@ -222,6 +222,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     context.names.add(&object_names("Configuration", &root)?);
     let mut identities =
         BTreeSet::from([wire_uuid(&uuid)?, wire_uuid(&root_facts.module_group_uuid)?]);
+    let mut qualified_names = BTreeSet::new();
     for (kind, objects) in &root_facts.children {
         let supported_kind = matches!(
             kind.as_str(),
@@ -245,6 +246,11 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             ensure!(
                 identities.insert(wire_uuid(object)?),
                 "duplicate initial metadata identity"
+            );
+            ensure!(
+                qualified_names.insert(names.full_name.to_lowercase()),
+                "duplicate qualified metadata name {}",
+                names.full_name
             );
             ensure!(
                 names.children.is_empty(),

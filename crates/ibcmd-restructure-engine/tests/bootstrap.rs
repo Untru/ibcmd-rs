@@ -1244,6 +1244,76 @@ fn initial_core_name_ledger_refuses_duplicate_numbers_and_unbounded_entries() {
 }
 
 #[test]
+fn initial_dbnames_requires_complete_serialized_delimiters() {
+    let original = input();
+    assert!(plan(&original, &options()).is_ok());
+    for text in ["{52,,{0}}", "{52,{0},}", "{52{0}}"] {
+        let mut source = original.clone();
+        source
+            .params
+            .insert("DBNames".into(), deflate(text.as_bytes()).unwrap());
+        let error = plan(&source, &options()).unwrap_err();
+        assert!(
+            error.to_string().contains("DBNames has invalid framing"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
+fn initial_dbschema_requires_complete_serialized_delimiters() {
+    let original = input();
+    assert!(plan(&original, &options()).is_ok());
+    for text in ["{0,,{0}}", "{0,{0},}", "{0{0}}"] {
+        let mut source = original.clone();
+        source.schema = text.as_bytes().to_vec();
+        let error = plan(&source, &options()).unwrap_err();
+        assert!(
+            error.to_string().contains("DBSchema has invalid framing"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
+fn initial_qualified_metadata_names_are_case_insensitively_unique() {
+    use ibcmd_metadata_model::metadata_model::{brace::parse_row, export::object_names};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        // Catalog.CovTemplate and Document.CovTemplate are distinct logical
+        // names. Their equal unqualified spelling does not conflict.
+        assert!(plan(&object_input(profile, false, Some(1)), &options).is_ok());
+
+        for variant in [["CovTemplate", "covtemplate"], ["Товар", "товар"]] {
+            let mut source = object_input(profile, false, Some(2));
+            let ids = descriptor_names(&source, "Catalog");
+            assert_eq!(ids.len(), 2);
+            for (id, replacement) in ids.iter().zip(variant) {
+                let bytes = inflate(&source.staged_rows[id]).unwrap();
+                let names = object_names("Catalog", &parse_row(&bytes).unwrap()).unwrap();
+                let (_, name) = names.full_name.split_once('.').unwrap();
+                let changed = String::from_utf8(bytes)
+                    .unwrap()
+                    .replace(&format!("\"{name}\""), &format!("\"{replacement}\""));
+                source
+                    .staged_rows
+                    .insert(id.clone(), deflate(changed.as_bytes()).unwrap());
+            }
+            let error = plan(&source, &options).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("duplicate qualified metadata name"),
+                "{error:#}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mixed_initial_tables_preserve_the_recorded_core_schema_and_allocation_ledger() {
     use ibcmd_restructure_engine::restructure::{names::DbNames, schema::DbSchema};
     let core_schema =

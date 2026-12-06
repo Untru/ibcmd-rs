@@ -35,7 +35,7 @@ changes as one verified operation without invoking native ibcmd.
 
 #### Scenario: Descriptor and identity scope
 
-- **GIVEN** a first stage with an unclassified signature, nested metadata, a malformed descriptor delimiter, aliased metadata/generated UUID or unresolved non-main schema state
+- **GIVEN** a first stage with an unclassified signature, nested metadata, malformed descriptor or DBNames/DBSchema delimiters, aliased metadata/generated UUID, duplicate case-insensitive qualified metadata name or unresolved non-main schema state
 - **WHEN** the shared first plan validates its inputs
 - **THEN** it refuses before returning a publication plan
 - **AND** the source preimage is unchanged and no platform security, licensing or identity state is created or rewritten

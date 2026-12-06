@@ -25,7 +25,7 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::brace::{Brace, parse_row, serialize_row};
+use crate::brace::{Brace, parse_row, parse_row_strict, serialize_row};
 use crate::brace_list;
 
 // ---------------------------------------------------------------------------
@@ -49,6 +49,17 @@ impl DbSchema {
     /// Parses the text (BOM optional): `{0,{<count>,<table>...}}`.
     pub fn parse(text: &[u8]) -> Result<Self> {
         let root = parse_row(text).context("DBSchema is not brace text")?;
+        Self::from_parsed_row(&root)
+    }
+
+    /// Require the complete serialized grammar before using the shared
+    /// semantic model for a configuration publication plan.
+    pub fn parse_strict(text: &[u8]) -> Result<Self> {
+        let root = parse_row_strict(text).context("DBSchema has invalid framing")?;
+        Self::from_parsed_row(&root)
+    }
+
+    fn from_parsed_row(root: &Brace) -> Result<Self> {
         let outer = root.as_list().context("DBSchema is not a list")?;
         let [zero, body] = outer else {
             bail!("DBSchema has {} elements, expected 2", outer.len());
@@ -143,6 +154,21 @@ impl DbSchema {
                 self.tables.insert(last, entry)
             }
             _ => self.tables.push(entry),
+        }
+    }
+}
+
+#[cfg(test)]
+mod parsing_tests {
+    use super::*;
+
+    #[test]
+    fn strict_schema_framing_shares_the_legacy_semantic_model() {
+        let schema = DbSchema::empty();
+        assert_eq!(DbSchema::parse_strict(&schema.to_text()).unwrap(), schema);
+        for text in [b"{0,,{0}}".as_slice(), b"{0,{0},}"] {
+            assert_eq!(DbSchema::parse(text).unwrap(), schema);
+            assert!(DbSchema::parse_strict(text).is_err());
         }
     }
 }

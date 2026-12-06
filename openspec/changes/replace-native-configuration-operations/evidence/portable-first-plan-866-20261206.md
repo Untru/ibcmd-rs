@@ -111,3 +111,43 @@ The host has concurrent work; free-space deltas are observed values rather
 than attribution to one process. Compact committed source/spec/test evidence
 is preserved, and no ephemeral database, source export or compilation cache
 is committed.
+
+## Independent review corrections (#869)
+
+Base `2d84f5953db083a4465c29f397e0bcbe362fc026`. Three pure failing-first
+tests on the preceding implementation reproduced the two findings:
+
+- `cargo test --locked --offline -p ibcmd-restructure-engine --test bootstrap requires_complete_serialized_delimiters -- --nocapture`:
+  0 passed, 2 failed, both with the expected erroneous admission of incomplete
+  DBNames/DBSchema serialization delimiters.
+- `cargo test --locked --offline -p ibcmd-restructure-engine --test bootstrap initial_qualified_metadata_names_are_case_insensitively_unique -- --nocapture`:
+  0 passed, 1 failed on erroneous admission of a same-family case variant.
+
+The shared semantic readers now expose strict opt-in entry points, each
+using the existing complete brace grammar once. Only the first-publication
+caller selects them. The ordinary read-only `parse` and `parse_row` behavior
+stays unchanged. Missing, repeated and trailing delimiters are rejected,
+while both previously measured complete core models remain valid. A set of
+qualified metadata names uses the same Unicode lower-case comparison as the
+existing metadata declaration validators. Same-family spelling variants
+are refused; a Catalog and Document may retain the same unqualified name.
+
+Final tests (all `--locked --offline`):
+
+| Command | Result |
+|---|---|
+| `cargo test -p ibcmd-restructure-engine --test bootstrap` | 29 passed |
+| `cargo test -p ibcmd-restructure --lib` | 55 passed |
+| `cargo test -p ibcmd-config-apply --test first_publication` | 4 passed |
+| Physical-adapter policy guard, existing baseline | passed, baseline unchanged |
+| OpenSpec strict validation | valid |
+
+All new tests are pure in-memory grammar/model checks. No live database,
+platform process, new fixture or protected state operation was used. All
+six owned review scratch namespaces (`tmp-red`, `tmp-name-red`, `tmp-green`,
+`tmp-units`, `tmp-portable`, `tmp-gates`) were checked empty and removed;
+the unique review target (9,103 files, 2,722,973,137 measured file bytes) was
+cleaned and verified absent. Free space immediately before/after target
+cleanup in bytes: C: 34,786,938,880 / 34,786,869,248;
+E: 306,504,126,464 / 306,504,069,120;
+F: 252,625,793,024 / 255,140,110,336. No new blocked residue was created.
