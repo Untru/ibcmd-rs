@@ -745,6 +745,7 @@ pub struct CreateRequest {
     pub force: bool,
     pub verify: bool,
     pub no_verify: bool,
+    pub apply: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1469,11 +1470,20 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
             command,
         });
     }
-    if scan.has(Opt::Apply) {
+    if scan.has(Opt::Apply)
+        && !scan
+            .value(Opt::Dbms)
+            .is_some_and(crate::infobase::is_postgres)
+    {
         return Err(Refusal::Unsupported(
             "Параметр `--apply` команды `infobase create` пока не поддерживается: \
              создайте базу с `--import`/`--load`, затем выполните `config apply`"
                 .to_string(),
+        ));
+    }
+    if scan.has(Opt::Apply) && !scan.has(Opt::Import) && !scan.has(Opt::Load) {
+        return Err(Refusal::NativeMalformed(
+            "Параметр `--apply` PostgreSQL требует `--import` или `--load`".to_string(),
         ));
     }
     if scan.has(Opt::Import) && scan.has(Opt::Load) {
@@ -1523,6 +1533,7 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
         force: scan.has(Opt::Force),
         verify: scan.has(Opt::Verify),
         no_verify: scan.has(Opt::NoVerify),
+        apply: scan.has(Opt::Apply),
     }))
 }
 
@@ -2455,13 +2466,19 @@ mod tests {
                 "--locale=ru_RU",
                 "--create-database",
                 "--import=tree",
+                "--apply",
             ]),
             Ok(Invocation::Create(CreateRequest {
                 create_database: true,
                 date_offset: 2000,
                 import_dir: Some(ref dir),
+                apply: true,
                 ..
             })) if dir == Path::new("tree")
+        ));
+        assert!(matches!(
+            parse(&["create", "--dbms=PostgreSQL", "--apply"]),
+            Err(Refusal::NativeMalformed(_))
         ));
         assert!(matches!(
             parse(&["create", "--db-path=new_ib", "--locale=en_US", "--create-database"]),

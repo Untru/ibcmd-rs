@@ -54,7 +54,7 @@ pub fn infobase_help(program: &str) -> String {
     --dbms=<kind>
         Тип СУБД, в которой размещается информационная база:
         MSSQLServer или PostgreSQL (на PostgreSQL выполняются config
-        export, config import и config load)
+        export, config import, config load и первое config apply)
 
     --database-server=<server> | --db-server=<server>
         Имя сервера СУБД: server, server\\instance, server/instance или
@@ -120,6 +120,10 @@ pub fn infobase_help(program: &str) -> String {
 
         --load=<file>
             После создания загрузить конфигурацию из файла .cf в ConfigSave
+
+        --apply
+            После --import/--load выполнить первое применение PostgreSQL
+            (при явном --dbms=PostgreSQL)
 
     config
         Управление конфигурацией информационной базы
@@ -322,8 +326,8 @@ pub fn infobase_help(program: &str) -> String {
                 Загрузка конфигурации из файла .cf: элементы файла
                 записываются как есть в подготовку загрузки (ConfigSave) вместе
                 со списком строк базы, которых в файле нет; применяет загрузку
-                штатный config apply. Файловая база (--db-path), PostgreSQL и
-                SQL Server
+                config apply (для первого применения PostgreSQL — ibcmd-rs).
+                Файловая база (--db-path), PostgreSQL и SQL Server
 
                 <path>
                     путь к файлу конфигурации
