@@ -670,21 +670,6 @@ impl WriteSession {
         read_rows(&mut pager, &self.tables, table, false)
     }
 
-    /// Read only the exact named CAS bodies from this same write lock.
-    pub fn config_rows_named(
-        &mut self,
-        table: &str,
-        names: &BTreeSet<String>,
-    ) -> Result<Vec<ConfigRow>> {
-        let table = config_table(&self.tables, table)?;
-        Ok(
-            config::read_records_named(&mut self.pager(&self.file)?, &table, names)?
-                .into_iter()
-                .map(|record| record.row)
-                .collect(),
-        )
-    }
-
     /// Complete ordinary registry preimage and generation from this write session.
     pub fn extension_registry_write_snapshot(&mut self) -> Result<ExtensionRegistryWriteSnapshot> {
         extensions::read_write_snapshot(&mut self.pager(&self.file)?, &self.tables, self.collation)
