@@ -151,6 +151,10 @@ and `verify-change` / `review-change` to each integrated increment.
   graph from the same held snapshot and protected destination publication.
   Both dialects are checked locally; live SQL and wider extension states remain.
   [Design](design-postgres-extension-export-897.md).
+- [ ] 7u (#898). Complete settled File/PostgreSQL/MSSQL extension source bundles
+  and the modern named File route using one held inventory and protected tree
+  publication; keep 8.3.27 prepared named compatibility. Live SQL and wider
+  prepared bundle acceptance remain separate. [Design](design-extension-bundle-898.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

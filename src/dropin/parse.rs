@@ -311,6 +311,7 @@ pub enum NodeKind {
     ExportInfo,
     ExportStatus,
     ExportObjects,
+    ExportAllExtensions,
     /// `infobase config import`.
     Import,
     /// `infobase config import files`.
@@ -450,10 +451,13 @@ pub static INFOBASE: Node = Node {
                             options: EXPORT_OBJECTS_OPTIONS,
                             children: &[],
                         },
-                        unsupported(
-                            "all-extensions",
-                            "Экспорт всех расширений конфигурации в XML",
-                        ),
+                        Node {
+                            name: "all-extensions",
+                            summary: "Экспорт всех расширений конфигурации в XML",
+                            kind: NodeKind::ExportAllExtensions,
+                            options: &[],
+                            children: &[],
+                        },
                     ],
                 },
                 Node {
@@ -648,6 +652,13 @@ pub struct ExportRequest {
     pub path: OsString,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportAllExtensionsRequest {
+    pub common: Common,
+    pub threads: Option<usize>,
+    pub path: PathBuf,
+}
+
 /// Native export queries share connection resolution and the export pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportQueryRequest {
@@ -816,6 +827,7 @@ pub enum Invocation {
     Version,
     Create(CreateRequest),
     Export(ExportRequest),
+    ExportAllExtensions(ExportAllExtensionsRequest),
     ExportQuery(ExportQueryRequest),
     Import(ImportRequest),
     ImportFiles(ImportFilesRequest),
@@ -1105,6 +1117,7 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::ExportInfo
         | NodeKind::ExportStatus
         | NodeKind::ExportObjects
+        | NodeKind::ExportAllExtensions
         | NodeKind::Import
         | NodeKind::ImportFiles
         | NodeKind::Apply
@@ -1126,6 +1139,9 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         NodeKind::ExportInfo | NodeKind::ExportStatus | NodeKind::ExportObjects
     ) {
         return parse_export_query(&scan);
+    }
+    if node.kind == NodeKind::ExportAllExtensions {
+        return parse_all_extension_export(&scan);
     }
     if node.kind == NodeKind::Apply {
         return parse_apply(&scan);
@@ -1535,10 +1551,10 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
 /// The main local configuration only. Refuse any selector whose semantics
 /// would switch the target to an unimplemented remote or managed route.
 fn local_main_read(scan: &Scan) -> Result<Common, Refusal> {
-    local_read(scan, false)
+    local_read(scan, false, false)
 }
 
-fn local_read(scan: &Scan, named_save: bool) -> Result<Common, Refusal> {
+fn local_read(scan: &Scan, named_save: bool, takes_path: bool) -> Result<Common, Refusal> {
     if let Some(error) = scan.error.clone() {
         return Err(error);
     }
@@ -1599,10 +1615,61 @@ fn local_read(scan: &Scan, named_save: bool) -> Result<Common, Refusal> {
             }
         }
     }
-    if !named_save && let Some(extra) = scan.arguments.first() {
+    if !takes_path && let Some(extra) = scan.arguments.first() {
         return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
     }
     common(scan)
+}
+
+fn parse_all_extension_export(scan: &Scan) -> Result<Invocation, Refusal> {
+    let common = local_read(scan, false, true)?;
+    for opt in [
+        Opt::Base,
+        Opt::File,
+        Opt::Sync,
+        Opt::Force,
+        Opt::Archive,
+        Opt::IgnoreUnresolvedRefs,
+        Opt::ChartSeriesNames,
+        Opt::Out,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    let path = scan
+        .arguments
+        .first()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| Refusal::MissingValue("каталог выгрузки".into()))?;
+    if let Some(extra) = scan.arguments.get(1) {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    let threads = scan
+        .value(Opt::Threads)
+        .map(|value| {
+            value
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|count| *count > 0)
+                .ok_or_else(|| Refusal::InvalidValue {
+                    option: "--threads".into(),
+                    value: value.into(),
+                })
+        })
+        .transpose()?;
+    Ok(Invocation::ExportAllExtensions(
+        ExportAllExtensionsRequest {
+            common,
+            threads,
+            path,
+        },
+    ))
 }
 
 /// `infobase config save`: one file argument, `--db`, and the connection.
@@ -1624,7 +1691,7 @@ fn parse_save(scan: &Scan) -> Result<Invocation, Refusal> {
                 value: name.into(),
             });
         }
-        local_read(scan, true)?
+        local_read(scan, true, true)?
     } else {
         common(scan)?
     };
@@ -2659,6 +2726,7 @@ mod tests {
                     assert_eq!(result, Err(Refusal::MissingValue("name".into())))
                 }
                 NodeKind::Export
+                | NodeKind::ExportAllExtensions
                 | NodeKind::Import
                 | NodeKind::ImportFiles
                 | NodeKind::Save
@@ -2716,6 +2784,67 @@ mod tests {
         ] {
             assert!(names.iter().any(|name| name == expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn all_extension_export_accepts_only_a_local_whole_directory_bundle() {
+        for target in [
+            vec!["--db-path=local"],
+            vec![
+                "--dbms=PostgreSQL",
+                "--db-server=localhost",
+                "--db-name=local",
+            ],
+            vec![
+                "--dbms=MSSQLServer",
+                "--db-server=localhost",
+                "--db-name=local",
+            ],
+        ] {
+            let mut args = vec!["config", "export", "all-extensions"];
+            args.extend(target);
+            args.push("bundle");
+            assert!(matches!(
+                parse(&args),
+                Ok(Invocation::ExportAllExtensions(_))
+            ));
+        }
+        for option in [
+            "--archive",
+            "--ignore-unresolved-refs",
+            "--extension=One",
+            "--remote=localhost",
+            "--user=someone",
+            "--sqlcmd=unused",
+            "--report=unused",
+            "--base=prior",
+            "--sync",
+            "--threads=0",
+        ] {
+            assert!(
+                parse(&[
+                    "config",
+                    "export",
+                    "all-extensions",
+                    "--db-path=local",
+                    option,
+                    "bundle"
+                ])
+                .is_err(),
+                "{option}"
+            );
+        }
+        assert!(
+            parse(&[
+                "config",
+                "export",
+                "all-extensions",
+                "--db-path=local",
+                "one",
+                "two"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

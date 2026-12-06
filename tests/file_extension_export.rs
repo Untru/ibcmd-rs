@@ -58,6 +58,252 @@ fn hashes(root: &Path) -> BTreeMap<String, String> {
         .collect()
 }
 
+fn export_all(root: &Path, output: &Path, platform: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .env("PATH", "")
+        .args(["infobase", "config", "export", "all-extensions"])
+        .arg(format!("--platform={platform}"))
+        .arg(format!("--db-path={}", root.display()))
+        .arg(output)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn all_file_extensions_match_independent_native_active_trees() {
+    let expected: serde_json::Value =
+        serde_json::from_slice(&fs::read(fixture().join("native-hashes.json")).unwrap()).unwrap();
+    let root = setup("bundle-active", "applied");
+    let before = fs::read(root.0.join("1Cv8.1CD")).unwrap();
+    let output = root.0.join("bundle");
+    let result = export_all(&root.0, &output, "8.3.27.2214");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let names = fs::read_dir(&output)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        names,
+        ["ДругоеРасширение".to_owned(), "ТестРасширение".to_owned()]
+            .into_iter()
+            .collect()
+    );
+    for name in names {
+        assert_eq!(
+            serde_json::to_value(hashes(&output.join(&name))).unwrap(),
+            expected["cases"]["applied"][name.as_str()],
+            "bundle/{name}"
+        );
+    }
+    assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
+    let original = hashes(&output);
+    assert!(!export_all(&root.0, &output, "8.3.27.2214").status.success());
+    assert_eq!(hashes(&output), original);
+    assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
+}
+
+#[test]
+fn all_file_extensions_refuse_prepared_and_export_an_empty_inventory() {
+    for state in ["staged", "mixed"] {
+        let root = setup("bundle-prepared", state);
+        let before = fs::read(root.0.join("1Cv8.1CD")).unwrap();
+        let output = root.0.join("bundle");
+        assert!(!export_all(&root.0, &output, "8.3.27.2214").status.success());
+        assert!(!output.exists());
+        assert_eq!(fs::read(root.0.join("1Cv8.1CD")).unwrap(), before);
+    }
+    let lab = Scratch(std::env::temp_dir().join(format!(
+        "file-extension-bundle-empty-{}",
+        uuid::Uuid::new_v4()
+    )));
+    fs::create_dir(&lab.0).unwrap();
+    let path = lab.0.join("1Cv8.1CD");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(
+        fs::File::open(fixture().parent().unwrap().join("ru-empty.1CD.gz")).unwrap(),
+    )
+    .read_to_end(&mut bytes)
+    .unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let output = lab.0.join("bundle");
+    let result = export_all(&lab.0, &output, "8.3.27.2214");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(output.is_dir() && fs::read_dir(&output).unwrap().next().is_none());
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
+fn modern_file_named_and_bundle_publish_the_observed_80501_cas_tree() {
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    use ibcmd_dump::mssql_dump::cas::{CasHash, CasManifest};
+    use ibcmd_filedb::{Cell, ConfigRow, Mutation, Timestamp};
+    use ibcmd_mssql_extensions::mssql_extension_stage::{
+        ConfigInfoIdentity, ExtensionStageRow, generate_container_configinfo_manifest,
+    };
+    use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
+
+    // Reuse only the existing measured public registry envelope, replace its
+    // CAS reference, and put that synthetic record on a genuinely own-created
+    // modern physical File. No extension activation or security change is
+    // being performed or claimed by this fixture.
+    let seed = setup("modern-envelope", "applied");
+    let mut retained = ibcmd_filedb::FileDb::open(&seed.0).unwrap();
+    let template = retained.extension_registry_inventory().unwrap().remove(0);
+    drop(retained);
+    let lab = Scratch(std::env::temp_dir().join(format!(
+        "file-extension-modern-cas-{}",
+        uuid::Uuid::new_v4()
+    )));
+    fs::create_dir(&lab.0).unwrap();
+    let db = lab.0.join("db");
+    let created = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .env("PATH", "")
+        .args([
+            "infobase",
+            "create",
+            "--platform=8.5.1.1529",
+            "--create-database",
+            "--locale=ru_RU",
+        ])
+        .arg(format!("--db-path={}", db.display()))
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/external");
+    let archive = ibcmd_cf::archive::decode_packed_archive(
+        fs::File::open(fixture_root.join("test_extension/input.cfe")).unwrap(),
+        ResourceLimits::default(),
+        StorageProfileId::parse("storage:fixture-cfe").unwrap(),
+    )
+    .unwrap();
+    let (_, _, entries) = archive.into_parts();
+    let mut logical = entries
+        .into_iter()
+        .map(|entry| entry.into_parts())
+        .collect::<BTreeMap<_, _>>();
+    let manifest = CasManifest::decode_source(&logical.remove("configinfo").unwrap()).unwrap();
+    let identity = ConfigInfoIdentity {
+        storage_format: 80501,
+        configuration_id: manifest.identity().configuration_id,
+        descriptor: manifest.identity().descriptor.clone(),
+    };
+    let stage = logical
+        .iter()
+        .map(|(name, bytes)| ExtensionStageRow::new(name, bytes.clone()))
+        .collect::<Vec<_>>();
+    let packed = ibcmd_module_blob::deflate_raw(
+        &generate_container_configinfo_manifest(&identity, &stage).unwrap(),
+    )
+    .unwrap();
+    let root = CasHash::for_packed_bytes(&packed);
+    let mut blobs = BTreeMap::from([(root, packed)]);
+    for bytes in logical.into_values() {
+        blobs.insert(CasHash::for_packed_bytes(&bytes), bytes);
+    }
+    let stamp = Timestamp::new(2026, 1, 1, 0, 0, 0).unwrap();
+    let mut cas = Vec::new();
+    for (hash, bytes) in blobs {
+        let split = bytes.len() / 2;
+        for (part, payload) in [&bytes[..split], &bytes[split..]].into_iter().enumerate() {
+            cas.push(ConfigRow {
+                file_name: hash.to_hex(),
+                part_no: part as u32,
+                creation: stamp,
+                modified: stamp,
+                attributes: 0,
+                data_size: bytes.len() as u64,
+                binary: payload.to_vec(),
+            });
+        }
+    }
+    let mut info = template.zipped_info.clone();
+    info[L::MAGIC.len()..L::PREFIX_BYTES].copy_from_slice(root.as_bytes());
+    let reader = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let row = reader
+        .table("_EXTENSIONSINFO")
+        .unwrap()
+        .fields
+        .iter()
+        .map(|field| match field.name.as_str() {
+            "_IDRREF" => Cell::Binary(template.physical_id.to_vec()),
+            "_EXTENSIONORDER" => Cell::Number(template.order.to_string()),
+            "_EXTNAME" => Cell::String("Современное".into()),
+            "_UPDATETIME" => Cell::DateTime(stamp),
+            "_EXTENSIONUSEPURPOSE" => Cell::Number(template.purpose.to_string()),
+            "_EXTENSIONSCOPE" => Cell::Number(template.scope.to_string()),
+            "_EXTENSIONZIPPEDINFO" => Cell::Binary(info.clone()),
+            "_MASTERNODE" => Cell::String(L::EMPTY_FILE_MASTER_NODE.into()),
+            "_USEDINDISTRIBUTEDINFOBASE" => Cell::Bool(template.used_in_distributed_infobase),
+            "_VERSION" => Cell::RowVersion([1; 16]),
+            unknown => panic!("unclassified synthetic registry field {unknown}"),
+        })
+        .collect::<Vec<_>>();
+    drop(reader);
+    ibcmd_filedb::open_for_write(&db)
+        .unwrap()
+        .mutate(&[
+            Mutation::Config {
+                table: "CONFIGCAS",
+                rows: &cas,
+            },
+            Mutation::Rows {
+                table: "_EXTENSIONSINFO",
+                rows: &[row],
+            },
+        ])
+        .unwrap();
+    let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+    let expected = hashes(&fixture_root.join("v85_extension/test_extension"));
+    let named = |destination: &Path, platform: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        command
+            .env("PATH", "")
+            .args(["infobase", "config", "export", "--extension=Современное"])
+            .arg(format!("--db-path={}", db.display()));
+        if let Some(platform) = platform {
+            command.arg(format!("--platform={platform}"));
+        }
+        command.arg(destination).output().unwrap()
+    };
+    for (tag, platform) in [("explicit", Some("8.5.1.1529")), ("inferred", None)] {
+        let out = lab.0.join(tag);
+        let run = named(&out, platform);
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(hashes(&out), expected);
+    }
+    let bundle = lab.0.join("bundle");
+    let run = export_all(&db, &bundle, "8.5.1.1529");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(hashes(&bundle.join("Современное")), expected);
+    assert_eq!(fs::read_dir(&bundle).unwrap().count(), 1);
+    let wrong = lab.0.join("wrong");
+    assert!(!named(&wrong, Some("8.3.27.2214")).status.success());
+    assert!(!wrong.exists());
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+}
+
 #[test]
 fn own_named_save_retains_active_cfe_graph_without_platform() {
     use ibcmd_cf::archive::decode_packed_archive;

@@ -577,14 +577,14 @@ pub(crate) fn export_extension_report(
         bail!("refusing to export an extension through an output symlink");
     }
     let postgres = config.postgres()?;
-    let output_dir = if postgres.is_some() {
+    let output_dir = if postgres.is_some() || config.file_infobase.is_some() {
         // Keep the caller's spelling until every linked ancestor has been
         // refused. Canonicalizing before admission would erase that evidence.
         env::current_dir()?.join(output_dir_arg)
     } else {
         absolute_path(output_dir_arg)?
     };
-    if postgres.is_none() && output_dir.exists() {
+    if postgres.is_none() && config.file_infobase.is_none() && output_dir.exists() {
         prepare_output_dir(&output_dir, false)?;
     }
     // An existing directory is empty by now; the tree replaces it.
@@ -598,10 +598,14 @@ pub(crate) fn export_extension_report(
         source_version = observed;
         (report, "postgres-extension-direct")
     } else if let Some(path) = config.file_infobase.as_deref() {
-        (
-            crate::file_extension_export::export(path, extension, &output_dir, source_version)?,
-            "file-infobase-extension",
-        )
+        let (report, observed) = crate::file_extension_export::export(
+            path,
+            extension,
+            &output_dir,
+            config.xml_version_given.then_some(source_version),
+        )?;
+        source_version = observed;
+        (report, "file-infobase-extension")
     } else {
         let dump_args = extension_dump_args(
             config,
@@ -1304,10 +1308,10 @@ fn settle_platform(
                 }
                 return Ok(());
             }
-            // Named PostgreSQL extension dialect and main-reference inventory
+            // Named File/PostgreSQL extension dialect and main-reference inventory
             // must be selected in the same held snapshot as its CAS graph.
             // A separate compatibility probe would observe another generation.
-            if named_extension && is_postgres(&config.dbms) {
+            if named_extension && (is_postgres(&config.dbms) || config.file_infobase.is_some()) {
                 crate::platform::clear_export_platform();
                 let resolved = crate::settings::resolve_platform_with_source(
                     None,

@@ -245,6 +245,16 @@ pub fn named_local_active_digest(
     entries: &[NativeRegistryEntry],
     name: &str,
 ) -> Result<Option<[u8; L::DIGEST_BYTES]>, RegistryInventoryError> {
+    validate_unambiguous_inventory(entries)?;
+    let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
+        return Ok(None);
+    };
+    Ok(Some(local_active_digest(entry)?))
+}
+
+fn validate_unambiguous_inventory(
+    entries: &[NativeRegistryEntry],
+) -> Result<(), RegistryInventoryError> {
     validate_inventory(entries)?;
     let mut folded = BTreeSet::new();
     for entry in entries {
@@ -254,15 +264,32 @@ pub fn named_local_active_digest(
             ));
         }
     }
-    let Some(entry) = entries.iter().find(|entry| entry.name == name) else {
-        return Ok(None);
-    };
+    Ok(())
+}
+
+fn local_active_digest(
+    entry: &NativeRegistryEntry,
+) -> Result<[u8; L::DIGEST_BYTES], RegistryInventoryError> {
     if entry.scope != 1 || entry.distributed || entry.info.digest == [0; L::DIGEST_BYTES] {
         return Err(RegistryInventoryError::Invalid(
             "selected extension has no classified local active CAS image",
         ));
     }
-    Ok(Some(entry.info.digest))
+    Ok(entry.info.digest)
+}
+
+/// A complete bundle refuses any unclassified peer; it never filters a
+/// registered extension out and publishes a partial directory.
+pub fn all_local_active_digests(
+    entries: &[NativeRegistryEntry],
+) -> Result<Vec<(String, [u8; L::DIGEST_BYTES])>, RegistryInventoryError> {
+    validate_unambiguous_inventory(entries)?;
+    let mut roots = entries
+        .iter()
+        .map(|entry| Ok((entry.name.clone(), local_active_digest(entry)?)))
+        .collect::<Result<Vec<_>, RegistryInventoryError>>()?;
+    roots.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(roots)
 }
 
 fn render_entry(output: &mut String, entry: &NativeRegistryEntry, purpose: &str, scope: &str) {
@@ -368,5 +395,49 @@ mod tests {
                 .is_none()
         );
         assert!(render_native_registry(vec![first.clone(), first], None, false).is_err());
+    }
+
+    #[test]
+    fn complete_active_bundle_never_filters_an_unclassified_peer() {
+        let blob = display_fixture(true, "");
+        let first =
+            NativeRegistryEntry::from_fields([1; 16], "E".into(), 1, 1, 1, false, &blob).unwrap();
+        let second =
+            NativeRegistryEntry::from_fields([2; 16], "F".into(), 2, 1, 1, false, &blob).unwrap();
+        assert_eq!(
+            all_local_active_digests(&[second.clone(), first.clone()]).unwrap(),
+            [
+                ("E".into(), [7; L::DIGEST_BYTES]),
+                ("F".into(), [7; L::DIGEST_BYTES])
+            ]
+        );
+        assert!(all_local_active_digests(&[]).unwrap().is_empty());
+        for peer in [
+            NativeRegistryEntry {
+                scope: 2,
+                ..second.clone()
+            },
+            NativeRegistryEntry {
+                distributed: true,
+                ..second.clone()
+            },
+            NativeRegistryEntry {
+                name: "e ".into(),
+                ..second.clone()
+            },
+            NativeRegistryEntry {
+                id: first.id,
+                ..second.clone()
+            },
+        ] {
+            assert!(all_local_active_digests(&[first.clone(), peer]).is_err());
+        }
+        let mut pending = second;
+        pending.info.digest.fill(0);
+        assert!(all_local_active_digests(&[first.clone(), pending.clone()]).is_err());
+        assert_eq!(
+            named_local_active_digest(&[first, pending], "E").unwrap(),
+            Some([7; L::DIGEST_BYTES])
+        );
     }
 }

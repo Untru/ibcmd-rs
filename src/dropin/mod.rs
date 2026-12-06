@@ -36,9 +36,10 @@ mod create_apply;
 mod data_separation;
 mod export_queries;
 mod extension;
-mod extension_output;
+pub(crate) mod extension_bundle;
+pub(crate) mod extension_output;
 mod extension_query;
-mod extension_save;
+pub(crate) mod extension_save;
 mod file_apply;
 mod first_profile;
 mod generation_id;
@@ -133,6 +134,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         }
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
+        Ok(Invocation::ExportAllExtensions(request)) => extension_bundle::run(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
         Ok(Invocation::GenerationId(common)) => generation_id::run(common),
         Ok(Invocation::DataSeparationList(common)) => data_separation::run(common),

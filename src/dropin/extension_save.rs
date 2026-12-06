@@ -12,7 +12,9 @@ use crate::{
         cas::{CasHash, CasManifest},
         config_save::write_rows_cfe_with_policy,
     },
-    mssql_extensions::inventory::{NativeRegistryEntry, named_local_active_digest},
+    mssql_extensions::inventory::{
+        NativeRegistryEntry, all_local_active_digests, named_local_active_digest,
+    },
     source_oracle::{FileIdentity, file_identity, open_parent_guard},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -25,9 +27,51 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) struct ActiveArchive {
-    pub(super) rows: BTreeMap<String, Vec<u8>>,
-    pub(super) version: Version,
+pub(crate) struct ActiveArchive {
+    pub(crate) rows: BTreeMap<String, Vec<u8>>,
+    pub(crate) version: Version,
+}
+
+pub(crate) fn capture_file_export(
+    db: &mut ibcmd_filedb::FileDb,
+    name: &str,
+    requested: Option<Version>,
+) -> Result<(
+    ActiveArchive,
+    crate::mssql_dump::extension::BaseIndexProvider,
+)> {
+    let archive = file::capture_on(db, name, requested)?;
+    let base = crate::mssql_dump::extension::file_active_extension_base_provider(db)?;
+    Ok((archive, base))
+}
+
+pub(crate) fn capture_file_bundle(
+    db: &mut ibcmd_filedb::FileDb,
+    requested: Option<Version>,
+    writer: &mut super::extension_bundle::BundleWriter,
+) -> Result<()> {
+    file::capture_bundle(db, requested, writer)
+}
+
+pub(super) fn export_all_pg(
+    target: &crate::sql::postgres::PgTarget,
+    output: &Path,
+    requested: Option<Version>,
+) -> Result<super::extension_bundle::ExtensionBundleReport> {
+    super::extension_bundle::write_bundle(output, |writer| {
+        sql::capture_pg_bundle(target, requested, writer)
+    })
+}
+
+pub(super) fn export_all_mssql(
+    common: &super::parse::Common,
+    config: &crate::infobase::ConnectionConfig,
+    output: &Path,
+    requested: Option<Version>,
+) -> Result<super::extension_bundle::ExtensionBundleReport> {
+    super::extension_bundle::write_bundle(output, |writer| {
+        sql::capture_mssql_bundle(common, config, requested, writer)
+    })
 }
 
 pub(super) fn capture_pg_export(
@@ -53,11 +97,22 @@ struct CasPart {
 fn selected_digest(entries: &[NativeRegistryEntry], name: &str) -> Result<CasHash> {
     let digest = named_local_active_digest(entries, name)?
         .ok_or_else(|| crate::file_extension_export::MissingExtension(name.into()))?;
+    cas_digest(digest)
+}
+
+fn cas_digest(digest: [u8; 20]) -> Result<CasHash> {
     let hex = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     Ok(CasHash::parse_hex(&hex)?)
+}
+
+fn all_digests(entries: &[NativeRegistryEntry]) -> Result<Vec<(String, CasHash)>> {
+    all_local_active_digests(entries)?
+        .into_iter()
+        .map(|(name, digest)| Ok((name, cas_digest(digest)?)))
+        .collect()
 }
 
 fn assemble(hash: CasHash, mut physical: Vec<CasPart>) -> Result<Vec<u8>> {

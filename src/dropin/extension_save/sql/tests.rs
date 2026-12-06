@@ -17,11 +17,13 @@ enum Fault {
     BasePayload,
     BaseGraph,
     BaseTag,
+    MissingPeer,
 }
 
 struct Fixture {
     packed: BTreeMap<CasHash, Vec<u8>>,
     blob: Vec<u8>,
+    peer: Option<Vec<u8>>,
     base: BTreeMap<String, Vec<u8>>,
     fault: Fault,
 }
@@ -34,6 +36,7 @@ impl Fixture {
             Self {
                 packed,
                 blob,
+                peer: None,
                 base: BTreeMap::new(),
                 fault,
             },
@@ -42,10 +45,9 @@ impl Fixture {
     }
     fn parts(&self, name: &str) -> Result<Vec<CasPart>> {
         let hash = CasHash::parse_hex(name)?;
-        let bytes = self
-            .packed
-            .get(&hash)
-            .context("unexpected fixture CAS address")?;
+        let Some(bytes) = self.packed.get(&hash) else {
+            return Ok(Vec::new());
+        };
         let split = bytes.len() / 2;
         Ok([&bytes[..split], &bytes[split..]]
             .into_iter()
@@ -58,6 +60,32 @@ impl Fixture {
                 bytes: bytes_part.to_vec(),
             })
             .collect())
+    }
+
+    fn registry(&self) -> Vec<(&str, &[u8])> {
+        let mut entries = Vec::new();
+        if !self.blob.is_empty() {
+            entries.push(("E", self.blob.as_slice()));
+        }
+        if let Some(peer) = &self.peer {
+            entries.push(("F", peer.as_slice()));
+        }
+        entries
+    }
+
+    fn with_peer(mut self) -> Self {
+        let mut peer = self.blob.clone();
+        if self.fault == Fault::MissingPeer {
+            peer[Registry::MAGIC.len()..Registry::PREFIX_BYTES].fill(0xab);
+        }
+        self.peer = Some(peer);
+        self
+    }
+
+    fn peer_address(&self) -> Option<String> {
+        self.peer
+            .as_ref()
+            .map(|bytes| hex(&bytes[Registry::MAGIC.len()..Registry::PREFIX_BYTES]))
     }
 
     fn base_parts(&self, descriptors_only: bool) -> Vec<Vec<String>> {
@@ -163,25 +191,44 @@ impl SqlClient for Fixture {
             }
         } else if query.starts_with("SELECT COUNT_BIG(*)") && query.contains("dbo._ExtensionsInfo")
         {
+            let entries = self.registry();
             each(row(vec![
-                number(1),
-                number(2),
-                number(self.blob.len() as i64),
-                number((Registry::EMPTY_FILE_MASTER_NODE.len() * 2) as i64),
+                number(entries.len() as i64),
+                number(if entries.is_empty() { 0 } else { 2 }),
+                number(
+                    entries
+                        .iter()
+                        .map(|(_, blob)| blob.len())
+                        .max()
+                        .unwrap_or(0) as i64,
+                ),
+                number(if entries.is_empty() {
+                    0
+                } else {
+                    (Registry::EMPTY_FILE_MASTER_NODE.len() * 2) as i64
+                }),
             ]))?;
         } else if query.starts_with("SELECT CONVERT(varbinary(max),_IDRRef)") {
-            each(row(vec![
-                binary(&[1; 16]),
-                text("E"),
-                number(1),
-                number(1),
-                number(1),
-                binary(&[0]),
-                binary(&self.blob),
-                text(Registry::EMPTY_FILE_MASTER_NODE),
-            ]))?;
+            for (i, (name, blob)) in self.registry().into_iter().enumerate() {
+                each(row(vec![
+                    binary(&[(i + 1) as u8; 16]),
+                    text(name),
+                    number((i + 1) as i64),
+                    number(1),
+                    number(1),
+                    binary(&[0]),
+                    binary(blob),
+                    text(Registry::EMPTY_FILE_MASTER_NODE),
+                ]))?;
+            }
         } else if query.starts_with("SELECT CONVERT(nvarchar(max),FileName) FROM dbo.") {
-            // Empty main name census.
+            if query.contains("dbo.Config ") {
+                for name in self.base.keys() {
+                    for _ in 0..2 {
+                        each(row(vec![text(name)]))?;
+                    }
+                }
+            }
         } else if query.starts_with("SELECT CONVERT(varbinary(max),SerializedData)") {
             each(row(vec![binary(EMPTY_GENERATION)]))?;
         } else if query.starts_with("SELECT CONVERT(bigint,SchemaID)") {
@@ -192,6 +239,25 @@ impl SqlClient for Fixture {
                 binary(EMPTY_GENERATION),
                 binary(EMPTY_GENERATION),
             ]))?;
+        } else if query.contains("FROM dbo.Config WHERE CHARINDEX")
+            || query.ends_with("FROM dbo.Config OPTION (EXPAND VIEWS)")
+        {
+            let selected = query.contains("CHARINDEX");
+            for fields in self.base_parts(selected) {
+                let mut values = vec![
+                    text(&fields[0]),
+                    number(fields[1].parse()?),
+                    number(fields[2].parse()?),
+                    number(fields[3].parse()?),
+                    number(fields[4].parse()?),
+                ];
+                if selected {
+                    values.push(SqlValue::Binary(crate::sql::postgres::decode_bytea(
+                        fields[5].as_bytes(),
+                    )?));
+                }
+                each(row(values))?;
+            }
         } else if query.starts_with("SELECT COUNT_BIG(*) FROM dbo.ConfigCAS") {
             let [SqlParam::Text(name)] = params else {
                 bail!("missing CAS digest bind");
@@ -323,23 +389,36 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
                 .to_string(),
         ]);
     } else if query.starts_with("SELECT count(*),coalesce") {
+        let entries = fixture.registry();
         result.push(vec![
-            "1".into(),
-            "1".into(),
-            fixture.blob.len().to_string(),
-            Registry::EMPTY_FILE_MASTER_NODE.len().to_string(),
+            entries.len().to_string(),
+            usize::from(!entries.is_empty()).to_string(),
+            entries
+                .iter()
+                .map(|(_, blob)| blob.len())
+                .max()
+                .unwrap_or(0)
+                .to_string(),
+            (if entries.is_empty() {
+                0
+            } else {
+                Registry::EMPTY_FILE_MASTER_NODE.len()
+            })
+            .to_string(),
         ]);
     } else if query.starts_with("SELECT encode(_idrref") {
-        result.push(vec![
-            hex(&[1; 16]),
-            "E".into(),
-            "1".into(),
-            "1".into(),
-            "1".into(),
-            "f".into(),
-            hex(&fixture.blob),
-            Registry::EMPTY_FILE_MASTER_NODE.into(),
-        ]);
+        for (i, (name, blob)) in fixture.registry().into_iter().enumerate() {
+            result.push(vec![
+                hex(&[(i + 1) as u8; 16]),
+                name.into(),
+                (i + 1).to_string(),
+                "1".into(),
+                "1".into(),
+                "f".into(),
+                hex(blob),
+                Registry::EMPTY_FILE_MASTER_NODE.into(),
+            ]);
+        }
     } else if query == "SELECT filename::text FROM ONLY public.config" {
         for name in fixture.base.keys() {
             result.extend([vec![name.clone()], vec![name.clone()]]);
@@ -368,6 +447,11 @@ fn pg_rows(fixture: &Fixture, query: &str, locked: bool) -> Result<Vec<Vec<Strin
             .keys()
             .map(|hash| hash.to_hex())
             .find(|name| query.contains(&format!("'{name}'")))
+            .or_else(|| {
+                fixture
+                    .peer_address()
+                    .filter(|name| query.contains(&format!("'{name}'")))
+            })
             .context("unknown fixture address")?;
         let parts = fixture.parts(&name)?;
         if query.starts_with("SELECT count(*)") {
@@ -603,8 +687,160 @@ fn named_export_fixture(format: u32, fault: Fault) -> Fixture {
     Fixture {
         packed,
         blob,
+        peer: None,
         base,
         fault,
+    }
+}
+
+fn exact_source_tree(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            (
+                entry.path().strip_prefix(root).unwrap().to_owned(),
+                std::fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn postgres_complete_bundle_keeps_one_snapshot_and_never_publishes_a_prefix() {
+    let _engine = ibcmd_cancel::engine();
+    for (format, expected) in [
+        (80327, "external/test_extension/expected"),
+        (80501, "external/v85_extension/test_extension"),
+    ] {
+        let expected = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(expected);
+        for fault in [
+            Fault::None,
+            Fault::MissingPeer,
+            Fault::Commit,
+            Fault::BaseTag,
+            Fault::Prepared,
+        ] {
+            let scratch = crate::test_scratch::TestScratch::new("postgres-extension-bundle");
+            let output = scratch.join("nested/bundle");
+            let fixture = named_export_fixture(format, fault).with_peer();
+            let (result, queries) = with_pg_wire(fixture, |target| {
+                super::super::export_all_pg(target, &output, None)
+            });
+            assert_eq!(queries.iter().filter(|q| q.starts_with("BEGIN")).count(), 1);
+            assert_eq!(
+                queries
+                    .iter()
+                    .filter(|q| q.starts_with("LOCK TABLE"))
+                    .count(),
+                1
+            );
+            if fault == Fault::None {
+                let report = result.unwrap();
+                assert_eq!(
+                    report
+                        .extensions
+                        .iter()
+                        .map(|entry| entry.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["E", "F"]
+                );
+                for name in ["E", "F"] {
+                    assert_eq!(
+                        exact_source_tree(&output.join(name)),
+                        exact_source_tree(&expected)
+                    );
+                }
+                assert_eq!(queries.last().unwrap(), "COMMIT");
+                assert_eq!(
+                    queries
+                        .iter()
+                        .filter(|q| q.contains("FROM ONLY public.config WHERE position("))
+                        .count(),
+                    1
+                );
+            } else {
+                assert!(result.is_err(), "{fault:?}");
+                assert!(!output.parent().unwrap().exists());
+                assert_eq!(
+                    queries.last().unwrap(),
+                    if fault == Fault::Commit {
+                        "COMMIT"
+                    } else {
+                        "ROLLBACK"
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn mssql_complete_bundle_uses_exact_held_base_and_refuses_late_failure() {
+    let _engine = ibcmd_cancel::engine();
+    for (format, expected) in [
+        (80327, "external/test_extension/expected"),
+        (80501, "external/v85_extension/test_extension"),
+    ] {
+        let expected = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(expected);
+        for fault in [
+            Fault::None,
+            Fault::MissingPeer,
+            Fault::BaseHeader,
+            Fault::BasePayload,
+            Fault::Commit,
+            Fault::Prepared,
+        ] {
+            let fixture = named_export_fixture(format, fault).with_peer();
+            let counts = BTreeMap::from([
+                ("Config", (fixture.base.len() * 2) as u64),
+                ("ConfigSave", 0),
+                ("ConfigCAS", (fixture.packed.len() * 2) as u64),
+                ("ConfigCASSave", u64::from(fault == Fault::Prepared)),
+                ("Params", 0),
+                ("DBSchema", 1),
+                ("SchemaStorage", 1),
+                ("_ExtensionsInfo", 2),
+                ("_ExtensionsInfoNGS", 0),
+                ("_ExtensionsRestruct", 0),
+                ("_ExtensionsRestructNGS", 0),
+            ]);
+            let sql = SqlExec::with_client(
+                SqlTarget {
+                    server: "synthetic".into(),
+                    database: Some("fixture".into()),
+                    login: SqlLogin::Integrated,
+                    trust_server_certificate: false,
+                },
+                Box::new(fixture),
+            );
+            let scratch = crate::test_scratch::TestScratch::new("mssql-extension-bundle");
+            let output = scratch.join("nested/bundle");
+            let result = crate::dropin::extension_bundle::write_bundle(&output, |writer| {
+                read_mssql_bundle(&sql, &counts, None, writer)?;
+                // The real dedicated owner confirms rollback before its
+                // callback returns. Model the owner's late refusal here.
+                ensure!(fault != Fault::Commit, "held read rollback receipt refused");
+                Ok(())
+            });
+            if fault == Fault::None {
+                assert_eq!(result.unwrap().extensions.len(), 2);
+                for name in ["E", "F"] {
+                    assert_eq!(
+                        exact_source_tree(&output.join(name)),
+                        exact_source_tree(&expected)
+                    );
+                }
+            } else {
+                assert!(result.is_err(), "{fault:?}");
+                assert!(!output.parent().unwrap().exists());
+            }
+        }
     }
 }
 
