@@ -1073,8 +1073,8 @@ pub use file_infobase::{
     FileInfobaseConfig, file_extension_base_provider, file_infobase_config, file_infobase_effective,
 };
 pub use postgres_infobase::{
-    PostgresExportSnapshot, PostgresExtensionPropertyWriter, PostgresMetadataReader,
-    mutate_postgres_active_extension, read_postgres_active_extension,
+    PostgresExportSnapshot, PostgresExtensionPropertyWriter, PostgresExtensionStageScope,
+    PostgresMetadataReader, mutate_postgres_active_extension, read_postgres_active_extension,
     read_postgres_extension_registry,
 };
 mod form;

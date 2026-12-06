@@ -172,6 +172,10 @@ and `verify-change` / `review-change` to each integrated increment.
   update with bound prior-version stamps, complete settled CAS custody and
   one verified File/PostgreSQL/MSSQL mutation. Reject unclassified scope and
   lifecycle states. [Design](design-extension-update-902.md).
+- [ ] 7ab (#903). Stage complete existing settled local extension bundles and
+  named CFE through one bound File/SQL graph and verified atomic publication;
+  retain active rows and all unrelated metadata. First install, actual SQL
+  acceptance and activation remain distinct. [Design](design-extension-bundle-import-903.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

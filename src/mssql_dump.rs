@@ -22,9 +22,9 @@ pub(crate) use ibcmd_dump::mssql_dump::extract_form_body_xml;
 
 pub(crate) use ibcmd_dump::mssql_dump::{
     ConfigTable, DumpHooks, FileDbReadScope, FileInfobaseConfig, FileSink, NativeInventoryReuse,
-    PostgresExtensionPropertyWriter, StagedRow, StateBase, StateExportReport, StoredActivationRows,
-    active_generation_history, constant_row_always_used, dump_config_with,
-    dump_config_with_descriptor_validation, dump_config_with_selected_validation,
+    PostgresExtensionPropertyWriter, PostgresExtensionStageScope, StagedRow, StateBase,
+    StateExportReport, StoredActivationRows, active_generation_history, constant_row_always_used,
+    dump_config_with, dump_config_with_descriptor_validation, dump_config_with_selected_validation,
     dump_config_with_sql, dynamic_generation_aliases, export_staged_state,
     extract_form_body_xml_strict, extract_inflated_moxel_spreadsheet_xml_with_line_trace,
     extract_moxel_spreadsheet_xml, extract_moxel_spreadsheet_xml_with_line_trace,

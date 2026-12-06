@@ -132,6 +132,7 @@ pub struct NativeRegistryEntry {
     scope: u8,
     distributed: bool,
     info: DisplayEnvelope,
+    empty_profile_marker: bool,
 }
 
 impl NativeRegistryEntry {
@@ -185,8 +186,33 @@ impl NativeRegistryEntry {
             scope,
             distributed,
             info,
+            empty_profile_marker: zipped_info.get(L::PREFIX_BYTES + L::SECURITY_PROFILE)
+                == Some(&L::EMPTY_STRING_MARKER),
         })
     }
+}
+
+/// Complete existing ordinary-local staging identities, without generating
+/// registration data or changing the original envelope. Named security
+/// profiles and other unmeasured registry scopes remain read-only.
+pub(crate) fn local_stage_members(
+    entries: &[NativeRegistryEntry],
+) -> Result<Vec<(String, [u8; 16], [u8; L::DIGEST_BYTES])>, RegistryInventoryError> {
+    let roots = all_local_active_digests(entries)?;
+    let mut result = Vec::new();
+    for (name, digest) in roots {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.name == name)
+            .expect("complete validated inventory");
+        if !entry.empty_profile_marker || !entry.info.security_profile_name.is_empty() {
+            return Err(RegistryInventoryError::Invalid(
+                "named security profile staging is not measured",
+            ));
+        }
+        result.push((name, entry.id, digest));
+    }
+    Ok(result)
 }
 
 fn quoted(value: &str) -> String {

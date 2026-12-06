@@ -87,11 +87,11 @@ pub(super) fn capture_pg_export(
 
 #[derive(Debug)]
 pub(super) struct CasPart {
-    name: String,
-    part: u32,
-    total: u64,
-    attributes: u32,
-    bytes: Vec<u8>,
+    pub(super) name: String,
+    pub(super) part: u32,
+    pub(super) total: u64,
+    pub(super) attributes: u32,
+    pub(super) bytes: Vec<u8>,
 }
 
 fn selected_digest(entries: &[NativeRegistryEntry], name: &str) -> Result<CasHash> {
@@ -100,7 +100,7 @@ fn selected_digest(entries: &[NativeRegistryEntry], name: &str) -> Result<CasHas
     cas_digest(digest)
 }
 
-fn cas_digest(digest: [u8; 20]) -> Result<CasHash> {
+pub(super) fn cas_digest(digest: [u8; 20]) -> Result<CasHash> {
     let hex = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -227,7 +227,7 @@ pub(super) fn read_archive(
     })
 }
 
-fn require_no_dynamic(name: &str) -> Result<()> {
+pub(super) fn require_no_dynamic(name: &str) -> Result<()> {
     use ibcmd_restructure::service_cache::configuration_rows::{
         DYNAMIC_ALIAS_INFIX, DYNAMIC_MARKER, STAGE_NEW_SUFFIX,
     };
@@ -244,7 +244,7 @@ fn require_no_dynamic(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn require_settled_schema(
+pub(super) fn require_settled_schema(
     id: i64,
     status: i64,
     current: &[u8],
@@ -428,4 +428,22 @@ pub(super) fn save(request: &super::parse::SaveRequest) -> Result<SaveReport> {
         bytes_written: report.bytes_written,
         cleanup_warning,
     })
+}
+
+#[cfg(test)]
+pub(super) fn write_test_cfe(rows: BTreeMap<String, Vec<u8>>, output: &Path) -> Result<()> {
+    let mut custody = SaveCustody::new(output.parent().context("test CFE parent absent")?)?;
+    let destination = custody
+        .canonical_parent
+        .join(output.file_name().context("test CFE filename absent")?);
+    let _ = write_rows_cfe_with_policy(
+        rows,
+        &destination,
+        &mut || {
+            crate::cancel::check()
+                .map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+        },
+        &mut custody,
+    )?;
+    Ok(())
 }

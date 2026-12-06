@@ -214,7 +214,25 @@ impl BaseCensus {
 pub fn file_active_extension_base_provider(
     db: &mut ibcmd_filedb::FileDb,
 ) -> Result<BaseIndexProvider> {
-    let headers = db.config_headers("CONFIG")?;
+    file_active_base_from_headers(db.config_headers("CONFIG")?, |names| {
+        Ok(db.config_rows_named("CONFIG", names)?)
+    })
+}
+
+/// Complete base descriptor graph from the existing File writer lock.
+#[doc(hidden)]
+pub fn file_active_extension_base_provider_for_write(
+    db: &mut ibcmd_filedb::WriteSession,
+) -> Result<BaseIndexProvider> {
+    file_active_base_from_headers(db.config_headers("CONFIG")?, |names| {
+        Ok(db.config_rows_named("CONFIG", names)?)
+    })
+}
+
+fn file_active_base_from_headers(
+    headers: Vec<ibcmd_filedb::ConfigRow>,
+    read: impl FnOnce(&BTreeSet<String>) -> Result<Vec<ibcmd_filedb::ConfigRow>>,
+) -> Result<BaseIndexProvider> {
     let mut census = BaseCensus::new(u64::try_from(headers.len())?);
     for row in headers {
         census.add_header(
@@ -228,7 +246,7 @@ pub fn file_active_extension_base_provider(
         )?;
     }
     let selected = census.admit_headers()?;
-    for row in db.config_rows_named("CONFIG", &selected)? {
+    for row in read(&selected)? {
         let octets = u64::try_from(row.binary.len())?;
         census.add_payload(
             row.file_name,
