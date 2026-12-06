@@ -42,7 +42,8 @@ allocation mode, backend or descriptor family was admitted here.
 The existing `tools/own-retained-physical-owners-sql.py --register-only`
 runner has a complete populated register add/retire/recovery path. Its new
 `--run-id` option deterministically declares the exact disposable root,
-database names and physical directory paths before any creation; the
+database names and MSSQL physical directory paths before any creation;
+PostgreSQL confirms the actual server-owned location via its catalog. The
 existing per-database catalog absence, connection and physical ownership
 checks continue to control creation, snapshot, recovery and drop.
 `python -B tools/test-own-retained-physical-owners-sql.py` passed all 35

@@ -96,6 +96,10 @@
   physical image cannot determine the missing runtime, so the documented
   default is retained. Synthetic Configuration/Language selections are not
   yet proven and prevent full closure.
+  [Confirmed transaction and query receipts](evidence/postgres-query-snapshot-receipts-20261206.md)
+  now enforce exact read-only snapshot receipt and row counts before publication;
+  the focused component and CLI regressions pass. The remaining native
+  selection/runtime acceptance above is unchanged.
 - [ ] 7-extension-query. Implement local extension `list` and `info --name`
   with a shared, strict active-registry reader and exact native stdout on
   File, PostgreSQL and MSSQL. Prove empty, prepared, populated, ordering,
@@ -225,13 +229,19 @@ operation, fixture pin and candidate; this does not replace the tasks below.
   proves populated File engine controls, both File CLI lifecycles and four
   populated SQL lifecycles with exact source, repeat and recovery; broader
   owner changes and SQL refusal coverage remain open.
-  - [ ] Retained ordinary independent nonperiodic InformationRegister own
+  - [x] Retained ordinary independent nonperiodic InformationRegister own
     Attribute membership: preserve dimensions, resources, surviving values
     and keys, and bind the complete registry/XDTO and allocation census.
     Qualify populated File/PG/MSSQL add/remove, repeat and recovery on both
     exact profiles. The 1529 initial-live-ledger route excludes historical
     retired Fld entries and does not widen unrelated direct-owner admission;
     subsequent register retirement/reuse and mixed families remain open.
+    [Measured scalar/direct-reference membership matrix](evidence/retained-information-register-reference-20261206.md):
+    populated File on both profiles and four actual MSSQL/PostgreSQL cases
+    passed add, retirement, repeat, exact recovery, retained rows/keys and
+    registry/XDTO checks; independent reviewer verified all receipt hashes.
+    This closes the represented membership cohort, not historical reuse or
+    other register roles. The final integrated matrix remains task 8a.
 - [ ] 3b2b4. Complete own-field retirement for represented retained owners,
   preserve the removal-stage ledger and qualify delayed historical DBNames
   cleanup/reuse in explicit 1529, keeping append-only 27 unchanged. Prove
