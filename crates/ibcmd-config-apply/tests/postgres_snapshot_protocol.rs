@@ -33,6 +33,7 @@ enum Case {
     RepairInterrupted,
     RepairRetainedDrift,
     RepairNonordinary,
+    RepairOidChanged,
 }
 
 impl Case {
@@ -46,6 +47,7 @@ impl Case {
                 | Self::RepairInterrupted
                 | Self::RepairRetainedDrift
                 | Self::RepairNonordinary
+                | Self::RepairOidChanged
         )
     }
 }
@@ -129,6 +131,7 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
     let mut log = Vec::new();
     let mut state = b'I';
     let mut config_reads = 0;
+    let mut oid_reads = 0;
     while let Some((kind, body)) = receive(&mut socket) {
         if kind == b'X' {
             break;
@@ -207,6 +210,27 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
             rows.push(vec!["63"]);
             state = b'I';
             &[25]
+        } else if sql.contains("c.oid::pg_catalog.text") {
+            oid_reads += 1;
+            for (name, oid) in CORE
+                .into_iter()
+                .zip(["101", "102", "103", "104", "105", "106"])
+            {
+                rows.push(vec![
+                    name,
+                    if case == Case::RepairOidChanged && oid_reads > 1 && name == "config" {
+                        "201"
+                    } else {
+                        oid
+                    },
+                    if case == Case::RepairNonordinary && name == "config" {
+                        "f"
+                    } else {
+                        "t"
+                    },
+                ]);
+            }
+            &[25, 25, 16]
         } else if case.apply_noop() && sql.contains("ORDER BY c.relname") {
             for name in CORE {
                 rows.push(vec![name]);
@@ -386,6 +410,7 @@ fn settled_postgres_repair_requires_retained_preimage_and_commit_receipt() {
         Case::RepairInterrupted,
         Case::RepairRetainedDrift,
         Case::RepairNonordinary,
+        Case::RepairOidChanged,
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = PgTarget::new(
@@ -411,6 +436,13 @@ fn settled_postgres_repair_requires_retained_preimage_and_commit_receipt() {
                 );
             } else if case != Case::ApplyBadCommit {
                 assert_eq!(log.last().map(String::as_str), Some("ROLLBACK"));
+                if case == Case::RepairOidChanged {
+                    assert!(
+                        !log.iter()
+                            .any(|query| query.contains("FROM public.config ")),
+                        "repair read payload before OID binding"
+                    );
+                }
             }
         }
         assert!(log.iter().all(|query| {

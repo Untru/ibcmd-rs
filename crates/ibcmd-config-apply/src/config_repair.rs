@@ -57,11 +57,13 @@ pub fn postgres(client: &PgClient) -> Result<Report> {
 // an observed SchemaStorage status. No SQL repair writes are admitted here.
 const CORE_ADMISSION: &str = r#"
 IF ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)<>1
+ OR (EXISTS(SELECT 1 FROM sys.fn_builtin_permissions(N'DATABASE') WHERE permission_name=N'VIEW SECURITY DEFINITION')
+     AND ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW SECURITY DEFINITION'),0)<>1)
  THROW 57340,'repair requires visible storage definitions',1;
 DECLARE @core TABLE(Id int PRIMARY KEY);
 INSERT INTO @core SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id
  WHERE s.name=N'dbo' AND t.name IN(N'Config',N'ConfigSave',N'Params',N'Files',N'DBSchema',N'SchemaStorage')
- AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0;
+ AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0 AND t.is_filetable=0;
 IF (SELECT COUNT_BIG(*) FROM @core)<>6
  THROW 57340,'repair requires ordinary core storage tables',1;
 IF EXISTS(SELECT 1 FROM sys.security_predicates WHERE target_object_id IN(SELECT Id FROM @core))
@@ -72,17 +74,36 @@ IF EXISTS(SELECT 1 FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_
  THROW 57340,'repair refuses unclassified pending SQL relation',1;
 "#;
 
+const CORE_TABLES: [&str; 6] = [
+    "Config",
+    "ConfigSave",
+    "Params",
+    "Files",
+    "DBSchema",
+    "SchemaStorage",
+];
+const CORE_IDS: &str = "SELECT t.name COLLATE Latin1_General_100_BIN2,CONVERT(bigint,t.object_id) FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name COLLATE Latin1_General_100_BIN2=N'dbo' AND t.name COLLATE Latin1_General_100_BIN2 IN(N'Config',N'ConfigSave',N'Params',N'Files',N'DBSchema',N'SchemaStorage') AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0 AND t.is_filetable=0";
+
 fn scoped(statement: &str) -> String {
     format!("EXEC sys.sp_executesql N'{}';\n", quote_string(statement))
 }
 
-fn settled_work(database: &str, source: &ConfigurationSnapshot) -> Result<String> {
+fn settled_work(database: &str) -> Result<String> {
     let db = quote_ident(database)?;
     let mut sql = format!(
         "USE {db};\nSET NOCOUNT ON; SET XACT_ABORT ON; SET LOCK_TIMEOUT 0;\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nBEGIN TRANSACTION;\nDECLARE @repair_lock int;\nEXEC @repair_lock=sys.sp_getapplock @Resource=N'ibcmd-rs:config-apply',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=0;\nIF @repair_lock<0 THROW 57340,'configuration publication lock is busy',1;\n"
     );
     sql.push_str(&scoped(CORE_ADMISSION));
-    sql.push_str(&scoped(&snapshot::mssql::guard_sql(source)?));
+    sql.push_str(&format!(
+        "DECLARE @repair_core TABLE(Name nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL PRIMARY KEY, Id bigint NOT NULL UNIQUE);\nINSERT INTO @repair_core {CORE_IDS};\nIF (SELECT COUNT_BIG(*) FROM @repair_core)<>6 THROW 57340,'repair requires exact core relation identities',1;\n"
+    ));
+    // Compile the table-dependent reads only after ordinary catalog admission.
+    let mut locks = String::from("DECLARE @repair_count bigint;\n");
+    for table in CORE_TABLES {
+        locks.push_str(&format!("SELECT @repair_count=COUNT_BIG(*) FROM dbo.{table} WITH (TABLOCKX, HOLDLOCK) OPTION (EXPAND VIEWS);\n"));
+    }
+    sql.push_str(&scoped(&locks));
+    sql.push_str(&format!("IF EXISTS(SELECT Name,Id FROM @repair_core EXCEPT {CORE_IDS}) OR EXISTS({CORE_IDS} EXCEPT SELECT Name,Id FROM @repair_core) THROW 57340,'repair core relation identity changed',1;\n"));
     sql.push_str(&scoped(CORE_ADMISSION));
     Ok(sql)
 }
@@ -92,18 +113,29 @@ pub fn mssql(client: &dyn SqlClient, database: &str) -> Result<Report> {
         client.dbms() == Dbms::SqlServer,
         "repair requires the built-in SQL Server client"
     );
-    let source = snapshot::mssql::read(client, database)?;
-    require_settled_sql(&source)?;
-    let work = settled_work(database, &source)?;
+    let work = settled_work(database)?;
     crate::cancel::check()?;
     client.run_script_with_precommit(&work, ScriptVariables::Refuse, &mut |session| {
-        let rows = session.query_rows("SELECT COUNT_BIG(*) FROM dbo.SchemaStorage", &[])?;
-        ensure!(
-            rows.len() == 1
-                && rows[0].values.len() == 1
-                && rows[0].i64(0)? == i64::try_from(source.schema_storage.len())?,
-            "repair schema receipt changed"
-        );
+        let source = snapshot::mssql::read_session(session, database)?;
+        require_settled_sql(&source)?;
+        let expected = [
+            source.active.len(),
+            source.staged.len(),
+            source.params.len(),
+            source.files.len(),
+            1,
+            source.schema_storage.len(),
+        ];
+        for (table, count) in CORE_TABLES.into_iter().zip(expected) {
+            let query = format!("SELECT COUNT_BIG(*) FROM dbo.{table} OPTION (EXPAND VIEWS)");
+            let rows = session.query_rows(&query, &[])?;
+            ensure!(
+                rows.len() == 1
+                    && rows[0].values.len() == 1
+                    && rows[0].i64(0)? == i64::try_from(count)?,
+                "repair physical census differs for {table}"
+            );
+        }
         Ok(crate::cancel::check()?)
     })?;
     Ok(Report::noop("mssql-own-settled-repair"))
@@ -122,13 +154,14 @@ mod tests {
         BadPrecommit,
         MissingCommit,
         Interrupted,
+        Nonordinary,
     }
     struct Peer {
         case: Case,
         work_called: AtomicBool,
         pooled_read: AtomicBool,
     }
-    struct Session(i64);
+    struct Session(Case);
     fn emit(values: Vec<SqlValue>, each: &mut dyn FnMut(SqlRow) -> Result<()>) -> Result<()> {
         each(SqlRow {
             result_set: 0,
@@ -142,11 +175,48 @@ mod tests {
             _: &[SqlParam<'_>],
             each: &mut dyn FnMut(SqlRow) -> Result<()>,
         ) -> Result<()> {
+            let empty = || SqlValue::Binary(storage::EMPTY_GENERATION.to_vec());
             ensure!(
-                query == "SELECT COUNT_BIG(*) FROM dbo.SchemaStorage",
-                "unexpected repair precommit"
+                query.contains("OPTION (EXPAND VIEWS)"),
+                "repair read must use base tables"
             );
-            emit(vec![SqlValue::Int(self.0)], each)
+            if query.starts_with("SELECT COUNT_BIG(*) FROM dbo.") {
+                let count = if query.contains("SchemaStorage") {
+                    if self.0 == Case::BadPrecommit { 2 } else { 1 }
+                } else if query.contains("DBSchema") {
+                    1
+                } else {
+                    0
+                };
+                return emit(vec![SqlValue::Int(count)], each);
+            }
+            if query.contains(".dbo.DBSchema") {
+                return emit(vec![empty()], each);
+            }
+            if query.contains(".dbo.SchemaStorage") {
+                let status = if self.0 == Case::Interrupted {
+                    storage::STATUS_CREATED
+                } else {
+                    storage::STATUS_IDLE
+                };
+                return emit(
+                    vec![
+                        SqlValue::Int(0),
+                        SqlValue::Int(status),
+                        empty(),
+                        empty(),
+                        empty(),
+                    ],
+                    each,
+                );
+            }
+            ensure!(
+                ["Config", "ConfigSave", "Params", "Files"]
+                    .iter()
+                    .any(|table| query.contains(&format!(".dbo.{table} ORDER BY"))),
+                "unexpected held repair read"
+            );
+            Ok(())
         }
     }
     impl SqlClient for Peer {
@@ -170,39 +240,12 @@ mod tests {
         }
         fn read_rows(
             &self,
-            query: &str,
+            _: &str,
             _: &[SqlParam<'_>],
-            each: &mut dyn FnMut(SqlRow) -> Result<()>,
+            _: &mut dyn FnMut(SqlRow) -> Result<()>,
         ) -> Result<()> {
             self.pooled_read.store(true, Ordering::SeqCst);
-            let empty = || SqlValue::Binary(storage::EMPTY_GENERATION.to_vec());
-            if query.contains(".dbo.DBSchema") {
-                return emit(vec![empty()], each);
-            }
-            if query.contains(".dbo.SchemaStorage") {
-                let status = if self.case == Case::Interrupted {
-                    storage::STATUS_CREATED
-                } else {
-                    storage::STATUS_IDLE
-                };
-                return emit(
-                    vec![
-                        SqlValue::Int(0),
-                        SqlValue::Int(status),
-                        empty(),
-                        empty(),
-                        empty(),
-                    ],
-                    each,
-                );
-            }
-            ensure!(
-                ["Config", "ConfigSave", "Params", "Files"]
-                    .iter()
-                    .any(|table| query.contains(&format!(".dbo.{table} ORDER BY"))),
-                "unexpected snapshot read"
-            );
-            Ok(())
+            anyhow::bail!("pooled repair read is not allowed")
         }
         fn run_script_with_precommit(
             &self,
@@ -215,6 +258,12 @@ mod tests {
             assert_eq!(work.matches("VIEW DEFINITION").count(), 2);
             assert_eq!(work.matches("sys.security_predicates").count(), 2);
             assert_eq!(work.matches("sys.masked_columns").count(), 2);
+            let preflight = work
+                .find("repair requires ordinary core storage tables")
+                .unwrap();
+            let first_lock = work.find("WITH (TABLOCKX, HOLDLOCK)").unwrap();
+            let recheck = work.find("repair core relation identity changed").unwrap();
+            assert!(preflight < first_lock && first_lock < recheck);
             for table in [
                 "Config",
                 "ConfigSave",
@@ -233,11 +282,11 @@ mod tests {
                     && !work.contains("UPDATE dbo.")
                     && !work.contains("COMMIT TRANSACTION")
             );
-            before_commit(&mut Session(if self.case == Case::BadPrecommit {
-                2
-            } else {
-                1
-            }))?;
+            ensure!(
+                self.case != Case::Nonordinary,
+                "synthetic unclassified relation"
+            );
+            before_commit(&mut Session(self.case))?;
             ensure!(
                 self.case != Case::MissingCommit,
                 "synthetic missing COMMIT receipt"
@@ -256,6 +305,7 @@ mod tests {
             Case::BadPrecommit,
             Case::MissingCommit,
             Case::Interrupted,
+            Case::Nonordinary,
         ] {
             let peer = Peer {
                 case,
@@ -267,10 +317,7 @@ mod tests {
                 !peer.pooled_read.load(Ordering::SeqCst),
                 "settled repair read a core relation before ordinary held admission"
             );
-            assert_eq!(
-                peer.work_called.load(Ordering::SeqCst),
-                case != Case::Interrupted
-            );
+            assert!(peer.work_called.load(Ordering::SeqCst));
             if case == Case::Settled {
                 assert!(result.unwrap().nothing_to_repair);
             } else {

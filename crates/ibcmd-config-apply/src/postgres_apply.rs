@@ -53,16 +53,18 @@ pub struct Report {
 /// owner must confirm both the retained preimage and successful completion.
 pub(crate) fn repair_settled(client: &PgClient) -> Result<crate::config_repair::Report> {
     client.with_session(|connection| {
-        let discovered = physical::relations(connection)?;
-        let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
-        let transaction = LockedSnapshot::begin_with_full_inventory(connection, &names)?;
-        crate::config_repair::require_settled_sql(transaction.snapshot())?;
+        let admitted = crate::snapshot::postgres::ordinary_public_relation_ids(
+            connection,
+            crate::sql::postgres::TransactionStatus::Idle,
+        )?;
         ensure!(
-            !discovered.iter().any(|name| name
+            !admitted.keys().any(|name| name
                 .to_ascii_uppercase()
                 .ends_with(ibcmd_restructure_engine::restructure::storage::NEW_GENERATION_SUFFIX)),
             "repair refuses unclassified pending PostgreSQL relation"
         );
+        let transaction = LockedSnapshot::begin_with_bound_inventory(connection, &admitted)?;
+        crate::config_repair::require_settled_sql(transaction.snapshot())?;
         transaction.commit(|connection, source| {
             ensure!(
                 &read(connection)? == source,
