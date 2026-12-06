@@ -10,7 +10,7 @@
 //! metadata-object slots or per-application identities.
 
 pub use ibcmd_schema::metadata_kind::{
-    CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, LANGUAGE_KIND,
+    CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, LANGUAGE_KIND, StaticRegistryKind,
 };
 
 pub mod configuration_rows {

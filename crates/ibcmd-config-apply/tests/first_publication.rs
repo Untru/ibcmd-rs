@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
+#[path = "../../../tests/support/static_registry_source.rs"]
+mod static_registry_source;
 
 fn row(name: &str, bytes: Vec<u8>, clock: &StoredTimestamp) -> StoredRow {
     StoredRow {
@@ -33,7 +35,7 @@ fn staged_configuration(
     clock: &StoredTimestamp,
     physical: bool,
 ) -> ConfigurationSnapshot {
-    staged_configuration_members(profile, clock, physical, false)
+    staged_configuration_features(profile, clock, physical, false, false).0
 }
 
 fn staged_configuration_members(
@@ -42,6 +44,31 @@ fn staged_configuration_members(
     physical: bool,
     members: bool,
 ) -> ConfigurationSnapshot {
+    staged_configuration_features(profile, clock, physical, members, false).0
+}
+
+fn staged_configuration_with_registry(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+    static_registry: bool,
+) -> (
+    ConfigurationSnapshot,
+    Vec<static_registry_source::StaticOwner>,
+) {
+    staged_configuration_features(profile, clock, physical, false, static_registry)
+}
+
+fn staged_configuration_features(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+    members: bool,
+    static_registry: bool,
+) -> (
+    ConfigurationSnapshot,
+    Vec<static_registry_source::StaticOwner>,
+) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
     let (source, version) = match profile {
@@ -108,6 +135,19 @@ fn staged_configuration_members(
             files.push((source.join(&relative), Arc::new(xml)));
         }
     }
+    let owners = if static_registry {
+        let result = static_registry_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut config,
+            &mut files,
+        );
+        files[0].1 = Arc::new(config.clone());
+        result
+    } else {
+        Vec::new()
+    };
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&config).unwrap();
     let mut staged = vec![
@@ -151,19 +191,99 @@ fn staged_configuration_members(
         row("DBNames", deflate(names).unwrap(), clock),
         row("unrelated-params", vec![7, 8, 9], clock),
     ];
-    ConfigurationSnapshot {
-        active: vec![],
-        staged,
-        params,
-        files: vec![row("unrelated-file", vec![1, 2, 3], clock)],
-        published_schema: schema.clone(),
-        schema_storage: vec![SchemaState {
-            id: 0,
-            status: storage::STATUS_IDLE,
-            current_schema: schema.clone(),
-            new_generation_created: storage::EMPTY_GENERATION.to_vec(),
-            new_generation_dropped: storage::EMPTY_GENERATION.to_vec(),
-        }],
+    (
+        ConfigurationSnapshot {
+            active: vec![],
+            staged,
+            params,
+            files: vec![row("unrelated-file", vec![1, 2, 3], clock)],
+            published_schema: schema.clone(),
+            schema_storage: vec![SchemaState {
+                id: 0,
+                status: storage::STATUS_IDLE,
+                current_schema: schema.clone(),
+                new_generation_created: storage::EMPTY_GENERATION.to_vec(),
+                new_generation_dropped: storage::EMPTY_GENERATION.to_vec(),
+            }],
+        },
+        owners,
+    )
+}
+
+#[test]
+fn first_publication_static_registry_has_identical_portable_sql_semantics() {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
+    use ibcmd_restructure::service_cache::rows::REGISTRY;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for clock in [
+            StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+            StoredTimestamp::SqlServer("4026-12-01T22:30:00".into()),
+        ] {
+            let options = BootstrapOptions {
+                profile,
+                ..Default::default()
+            };
+            let (control, _) = staged_configuration_with_registry(profile, &clock, true, false);
+            let (source, owners) = staged_configuration_with_registry(profile, &clock, true, true);
+            let preimage = source.clone();
+            let before = plan_first(&control, &options, &clock).unwrap();
+            let after = plan_first(&source, &options, &clock).unwrap();
+            assert_eq!(source, preimage);
+            after.require_source(&source).unwrap();
+            assert_eq!(after.output().active, source.staged);
+            assert!(after.output().staged.is_empty());
+            assert_eq!(after.created_tables(), before.created_tables());
+            assert_eq!(after.created_tables().len(), 2);
+            assert_eq!(
+                after.output().published_schema,
+                before.output().published_schema
+            );
+            let payloads = |s: &ConfigurationSnapshot| {
+                s.params
+                    .iter()
+                    .filter(|row| row.name.ends_with(".si") || row.name == "DBNames")
+                    .map(|row| (row.name.clone(), inflate_complete_row(&row.bytes).unwrap()))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            };
+            let mut expected = payloads(before.output());
+            let mut actual = payloads(after.output());
+            let registry = actual.remove(REGISTRY).unwrap();
+            expected.remove(REGISTRY).unwrap();
+            assert_eq!(actual, expected);
+            let row = |name: &str| source.staged.iter().find(|row| row.name == name).unwrap();
+            let root_id = parse_root_plain(&inflate_complete_row(&row("root").bytes).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let tree = ibcmd_restructure::brace::parse_row_strict(
+                &inflate_complete_row(&row(&root_id).bytes).unwrap(),
+            )
+            .unwrap();
+            static_registry_source::assert_registry(&tree, &registry, &owners);
+            assert_eq!(
+                after
+                    .output()
+                    .params
+                    .iter()
+                    .find(|row| row.name == "unrelated-params"),
+                source.params.last()
+            );
+            assert_eq!(
+                after
+                    .output()
+                    .files
+                    .iter()
+                    .find(|row| row.name == "unrelated-file"),
+                source.files.first()
+            );
+            let mut drift = source;
+            drift
+                .staged
+                .iter_mut()
+                .find(|r| r.name == owners[0].uuid)
+                .unwrap()
+                .attributes += 1;
+            assert!(after.require_source(&drift).is_err());
+        }
     }
 }
 

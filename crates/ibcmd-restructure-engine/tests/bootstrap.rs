@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
+#[path = "../../../tests/support/static_registry_source.rs"]
+mod static_registry_source;
 
 fn input() -> BootstrapInput {
     profile_input(BootstrapProfile::Platform85)
@@ -70,6 +72,34 @@ fn member_source_input(
     document: bool,
     members: Option<MemberSource>,
 ) -> BootstrapInput {
+    source_with_features(profile, nondefault, catalogs, document, members, false).0
+}
+
+fn source_with_static_registry(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    static_registry: bool,
+) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
+    source_with_features(
+        profile,
+        nondefault,
+        catalogs,
+        document,
+        None,
+        static_registry,
+    )
+}
+
+fn source_with_features(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    members: Option<MemberSource>,
+    static_registry: bool,
+) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
     let (source, version) = match profile {
@@ -201,6 +231,19 @@ fn member_source_input(
             files.push((source.join(format!("{kind}/{name}.xml")), Arc::new(xml)));
         }
     }
+    let owners = if static_registry {
+        let result = static_registry_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+        result
+    } else {
+        Vec::new()
+    };
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -232,12 +275,316 @@ fn member_source_input(
         "versions".into(),
         deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
     );
-    BootstrapInput {
-        active_rows: BTreeMap::new(),
-        staged_rows,
-        params: BTreeMap::from([("DBNames".into(), deflate(b"{52,{0}}").unwrap())]),
-        files: BTreeMap::new(),
-        schema: b"\xef\xbb\xbf{0,\r\n{0}\r\n}".to_vec(),
+    (
+        BootstrapInput {
+            active_rows: BTreeMap::new(),
+            staged_rows,
+            params: BTreeMap::from([("DBNames".into(), deflate(b"{52,{0}}").unwrap())]),
+            files: BTreeMap::new(),
+            schema: b"\xef\xbb\xbf{0,\r\n{0}\r\n}".to_vec(),
+        },
+        owners,
+    )
+}
+
+#[test]
+fn measured_static_registry_roots_change_only_native_registry_in_both_profiles() {
+    let mut refused = Vec::new();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let (control, _) = source_with_static_registry(profile, false, Some(1), true, false);
+        let (mixed, owners) = source_with_static_registry(profile, false, Some(1), true, true);
+        let control = plan(&control, &options).unwrap();
+        let output = match plan(&mixed, &options) {
+            Ok(output) => output,
+            Err(error) => {
+                refused.push(format!("{profile:?}: {error:#}"));
+                continue;
+            }
+        };
+        assert_eq!(output.schema.to_text(), control.schema.to_text());
+        assert_eq!(output.names.to_text(), control.names.to_text());
+        assert_eq!(output.created_tables, control.created_tables);
+        let payloads = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+            plan.params
+                .iter()
+                .filter(|row| row.name.ends_with(".si") || row.name == "DBNames")
+                .map(|row| (row.name.clone(), inflate(&row.bytes).unwrap()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mut before = payloads(&control);
+        let mut after = payloads(&output);
+        let registry = ibcmd_restructure::service_cache::rows::REGISTRY;
+        let before_registry = before.remove(registry).unwrap();
+        let after_registry = after.remove(registry).unwrap();
+        assert_eq!(before, after, "registry-only families changed other caches");
+        let before = ibcmd_restructure_engine::si::parse(&before_registry).unwrap();
+        let after = ibcmd_restructure_engine::si::parse(&after_registry).unwrap();
+        assert_eq!(after.records.len(), before.records.len() + owners.len());
+        let owner_set = before
+            .records
+            .iter()
+            .map(|r| r.uuid.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let projection = |registry: &ibcmd_restructure_engine::si::SiMain| {
+            registry
+                .records
+                .iter()
+                .filter(|record| owner_set.contains(record.uuid.as_str()))
+                .map(|record| {
+                    (
+                        record.uuid.clone(),
+                        record.name.clone(),
+                        registry.classes[record.kind].clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(projection(&before), projection(&after));
+        let root = ibcmd_restructure::configuration_service::parse_root_plain(
+            &inflate(&mixed.staged_rows["root"]).unwrap(),
+        )
+        .unwrap();
+        let tree = ibcmd_restructure::brace::parse_row_strict(
+            &inflate(&mixed.staged_rows[&root.configuration_uuid]).unwrap(),
+        )
+        .unwrap();
+        static_registry_source::assert_registry(&tree, &after_registry, &owners);
+    }
+    assert!(
+        refused.is_empty(),
+        "measured static registry cohort refused: {refused:?}"
+    );
+}
+
+#[test]
+fn static_registry_and_physical_owner_members_compose_in_one_native_preorder() {
+    use ibcmd_metadata_model::metadata_model::root::export::configuration_service_facts;
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
+    let registry_name = ibcmd_restructure::service_cache::rows::REGISTRY;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let members = Some(MemberSource {
+            line_length: 9,
+            full_types: true,
+        });
+        let (original, _) = source_with_features(profile, false, Some(1), true, members, false);
+        let (mixed, static_owners) =
+            source_with_features(profile, false, Some(1), true, members, true);
+        let control = plan(&original, &options).unwrap();
+        let output = plan(&mixed, &options).unwrap();
+        assert_eq!(output.created_tables, control.created_tables);
+        assert_eq!(output.names.to_text(), control.names.to_text());
+        assert_eq!(output.schema.to_text(), control.schema.to_text());
+        let cache = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+            plan.params
+                .iter()
+                .filter(|row| row.name.ends_with(".si") && row.name != registry_name)
+                .map(|row| (row.name.clone(), inflate(&row.bytes).unwrap()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        assert_eq!(cache(&output), cache(&control));
+        let root_id = parse_root_plain(&inflate_complete_row(&mixed.staged_rows["root"]).unwrap())
+            .unwrap()
+            .configuration_uuid;
+        let root = ibcmd_restructure::brace::parse_row_strict(
+            &inflate_complete_row(&mixed.staged_rows[&root_id]).unwrap(),
+        )
+        .unwrap();
+        let facts = configuration_service_facts(&root).unwrap();
+        let registry = ibcmd_restructure_engine::si::parse(
+            &inflate(
+                &output
+                    .params
+                    .iter()
+                    .find(|row| row.name == registry_name)
+                    .unwrap()
+                    .bytes,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let actual = registry
+            .records
+            .iter()
+            .filter(|row| row.parent == root_id)
+            .map(|row| row.uuid.clone())
+            .collect::<Vec<_>>();
+        let expected = facts
+            .children
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().cloned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual, expected,
+            "root owner order with nested physical members"
+        );
+        for owner in static_owners {
+            let record = registry
+                .records
+                .iter()
+                .find(|row| row.uuid == owner.uuid)
+                .unwrap();
+            assert_eq!(record.parent, root_id);
+            assert!(!registry.records.iter().any(|row| row.parent == owner.uuid));
+        }
+        // Every inline member must remain in its owner's native preorder,
+        // including section attributes, rather than drifting after new static roots.
+        let mut positions = BTreeMap::new();
+        for (index, row) in registry.records.iter().enumerate() {
+            assert!(positions.insert(row.uuid.clone(), index).is_none());
+            if row.parent != ibcmd_restructure::brace::NIL_UUID {
+                assert!(
+                    positions
+                        .get(&row.parent)
+                        .is_some_and(|parent| *parent < index)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn static_registry_refuses_unrepresented_fields_assets_names_and_references() {
+    use ibcmd_restructure::brace::{Brace, parse_row_strict, serialize_row};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let (original, owners) = source_with_static_registry(profile, false, Some(1), true, true);
+        plan(&original, &options).unwrap();
+        let numerators = owners
+            .iter()
+            .filter(|owner| owner.kind == "DocumentNumerator")
+            .collect::<Vec<_>>();
+        let first = numerators[0];
+        let mut changed = original.clone();
+        let mut tree =
+            parse_row_strict(&inflate(&changed.staged_rows[&first.uuid]).unwrap()).unwrap();
+        let Brace::List(items) = &mut tree else {
+            panic!("expected stored descriptor tuple")
+        };
+        items.push(Brace::num(123));
+        changed
+            .staged_rows
+            .insert(first.uuid.clone(), deflate(&serialize_row(&tree)).unwrap());
+        let immutable = changed.staged_rows.clone();
+        assert!(
+            plan(&changed, &options).is_err(),
+            "unrepresented stored field"
+        );
+        assert_eq!(changed.staged_rows, immutable);
+        let mut changed = original.clone();
+        let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(
+            b"Procedure Probe()\nEndProcedure\n",
+            None,
+        )
+        .unwrap()
+        .blob;
+        changed
+            .staged_rows
+            .insert(format!("{}.0", first.uuid), module);
+        regenerate_versions(&mut changed);
+        assert!(
+            format!("{:#}", plan(&changed, &options).unwrap_err())
+                .contains("unmeasured auxiliary asset")
+        );
+        for invalid_name in [numerators[1].name.to_uppercase(), "CON".into()] {
+            let mut changed = original.clone();
+            let text =
+                String::from_utf8(inflate(&changed.staged_rows[&first.uuid]).unwrap()).unwrap();
+            let changed_text = text.replace(
+                &format!("\"{}\"", first.name),
+                &format!("\"{invalid_name}\""),
+            );
+            assert_ne!(text, changed_text);
+            changed.staged_rows.insert(
+                first.uuid.clone(),
+                deflate(changed_text.as_bytes()).unwrap(),
+            );
+            assert!(
+                plan(&changed, &options).is_err(),
+                "invalid owner path/name {invalid_name}"
+            );
+        }
+        let parameter = owners
+            .iter()
+            .find(|owner| owner.kind == "FunctionalOptionsParameter")
+            .unwrap();
+        let document = descriptor_names(&original, "Document").remove(0);
+        let mut changed = original.clone();
+        let text =
+            String::from_utf8(inflate(&changed.staged_rows[&parameter.uuid]).unwrap()).unwrap();
+        let bad = text.replace(&document, &Uuid::from_u128(0xfed008).to_string());
+        assert_ne!(
+            text, bad,
+            "fixture contains the measured document reference"
+        );
+        changed
+            .staged_rows
+            .insert(parameter.uuid.clone(), deflate(bad.as_bytes()).unwrap());
+        assert!(
+            plan(&changed, &options).is_err(),
+            "unbound parameter reference"
+        );
+    }
+}
+
+#[test]
+fn static_registry_palette_style_requires_measured_modern_stored_shape() {
+    let (legacy, legacy_owners) =
+        source_with_static_registry(BootstrapProfile::Platform83, false, Some(1), true, true);
+    let (modern, modern_owners) =
+        source_with_static_registry(BootstrapProfile::Platform85, false, Some(1), true, true);
+    let palette = modern_owners
+        .iter()
+        .find(|owner| owner.kind == "StyleItem" && owner.name == "CovPaletteViolet")
+        .unwrap();
+    let old = legacy_owners
+        .iter()
+        .find(|owner| owner.kind == "StyleItem" && owner.name == "CovTemplate")
+        .unwrap();
+    let plain = String::from_utf8(inflate(&modern.staged_rows[&palette.uuid]).unwrap()).unwrap();
+    fn contains_tuple(
+        tree: &ibcmd_restructure::brace::Brace,
+        target: &ibcmd_restructure::brace::Brace,
+    ) -> bool {
+        tree == target
+            || tree
+                .as_list()
+                .is_some_and(|items| items.iter().any(|item| contains_tuple(item, target)))
+    }
+    let tree = ibcmd_restructure::brace::parse_row_strict(plain.as_bytes()).unwrap();
+    let palette_tuple = ibcmd_restructure::brace::parse_row_strict(b"{4,4,{8},5}").unwrap();
+    assert!(contains_tuple(&tree, &palette_tuple));
+    let modified = plain.replace(&palette.uuid, &old.uuid).replace(
+        &format!("\"{}\"", palette.name),
+        &format!("\"{}\"", old.name),
+    );
+    let mut mismatched = legacy.clone();
+    mismatched
+        .staged_rows
+        .insert(old.uuid.clone(), deflate(modified.as_bytes()).unwrap());
+    plan(&modern, &options()).unwrap();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        plan(&legacy, &options).unwrap();
+        let result = plan(&mismatched, &options);
+        assert!(
+            result.is_err(),
+            "legacy stored shape accepted modern palette payload on {profile:?}"
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("palette StyleItem requires"));
     }
 }
 
