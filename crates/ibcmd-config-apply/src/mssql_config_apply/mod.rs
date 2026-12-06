@@ -46,7 +46,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -149,6 +149,10 @@ pub(crate) type AdoptionReader =
 
 #[derive(Debug, Clone)]
 pub struct ConfigApplyOptions {
+    /// Combined create/application is bound to its own prepared stage, not a
+    /// replacement discovered later by the planner.
+    #[doc(hidden)]
+    pub expected_stage: Option<crate::snapshot::StageIdentity>,
     /// Source apply's original export dependency proof, never caller SQL.
     #[doc(hidden)]
     pub source_preimages: Option<dynamic::SourceOwnerPreimages>,
@@ -264,6 +268,7 @@ impl ConfigApplyOptions {
         activation_rows: &'static dyn crate::mssql_main_activation::MainActivationRowSource,
     ) -> Self {
         Self {
+            expected_stage: None,
             source_preimages: None,
             read_adoptions,
             activation_rows,
@@ -998,6 +1003,10 @@ pub fn plan_with_gate(
     )?;
     let mut report = blank_report(options, &storage, ApplyMode::Exclusive);
     if staged.is_empty() {
+        ensure!(
+            options.expected_stage.is_none(),
+            "created stage no longer matches the prepared configuration"
+        );
         // A build admitted solely for initial publication does not acquire
         // new existing-generation write capabilities. An empty stage remains
         // a read-only no-op, after the normal exact-build storage check.
@@ -1025,6 +1034,10 @@ pub fn plan_with_gate(
         plan.report.timings = timings;
         return Ok(plan);
     }
+    ensure!(
+        options.expected_stage.is_none(),
+        "created base no longer has an empty active configuration"
+    );
     // Registration of a build for initial publication only does not admit
     // a nonempty active configuration into the existing-generation route.
     options.platform_profile.require_config_apply_supported()?;

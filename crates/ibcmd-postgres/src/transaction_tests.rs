@@ -335,6 +335,37 @@ fn both_copy_protocols_consume_their_ready_transaction_state() {
 }
 
 #[test]
+fn binary_copy_requires_one_exact_row_count_receipt() {
+    for (tags, success) in [
+        (vec![b"COPY 1\0".as_slice()], true),
+        (vec![b"COPY 0\0".as_slice()], false),
+        (vec![b"COPY\0".as_slice()], false),
+        (vec![], false),
+        (vec![b"COPY 1\0".as_slice(), b"COPY 1\0".as_slice()], false),
+    ] {
+        let mut messages = vec![
+            frame(b'C', b"BEGIN\0"),
+            frame(b'Z', b"T"),
+            frame(b'G', &[1, 0, 1, 0, 1]),
+        ];
+        messages.extend(tags.into_iter().map(|tag| frame(b'C', tag)));
+        messages.push(frame(b'Z', b"T"));
+        let mut session = connection(messages);
+        session.query("BEGIN", &mut |_| Ok(())).unwrap();
+        let marker = session.transaction_marker();
+        let result = session.copy_binary("COPY synthetic FROM STDIN BINARY", |copy| {
+            copy.row(&[Some(b"x")])
+        });
+        assert_eq!(result.is_ok(), success, "{result:?}");
+        assert_eq!(
+            session.transaction_status(),
+            Some(TransactionStatus::InTransaction)
+        );
+        assert_eq!(session.transaction_marker(), marker);
+    }
+}
+
+#[test]
 fn server_errors_during_commit_are_not_success_even_with_idle_ready() {
     let mut connection = connection(vec![
         frame(b'E', b"SERROR\0C40001\0Mserialization failure\0\0"),

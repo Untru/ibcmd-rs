@@ -1,0 +1,588 @@
+//! Native main-configuration generation identity, without producing an export.
+use anyhow::{Context, Result, bail, ensure};
+use std::sync::{Arc, Mutex};
+
+use super::{EXIT_FAILED, parse::Common, read_requested_password, sql_server_name};
+use crate::infobase::{ConnectionConfig, ConnectionRequest, PlatformNeed, resolve_connection};
+use crate::mssql_dump::config_save::MssqlGenerationCounts;
+use crate::sql::{
+    Dbms, ScriptVariables, SqlClient, SqlExec, SqlOptions, SqlParam, SqlRow, SqlTarget,
+    mssql::{TdsConnection, TdsPool, sql_row},
+};
+
+pub(super) fn run(mut common: Common) -> i32 {
+    if let Err(error) = read_requested_password(&mut common) {
+        eprintln!("[ERROR] {error}");
+        return EXIT_FAILED;
+    }
+    match read(&common) {
+        Ok(value) => {
+            // Windows native stdout has a literal LF followed by the console
+            // terminator. The forty identifier digits are host-independent.
+            if cfg!(windows) {
+                print!("{value}\n\r\n");
+            } else {
+                print!("{value}\n\n");
+            }
+            0
+        }
+        Err(error) => {
+            eprintln!("[ERROR] {error:#}");
+            EXIT_FAILED
+        }
+    }
+}
+
+fn read(common: &Common) -> Result<String> {
+    ensure!(
+        std::env::var_os("IBCMD_RS_ROW_OVERRIDE_DIR").is_none(),
+        "generation identity cannot use a research row override"
+    );
+    let password_env = common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW");
+    let config = resolve_connection(ConnectionRequest {
+        settings: common.settings.as_deref(),
+        native_config: common.native_config.as_deref(),
+        format: None,
+        platform: common.platform,
+        source_version: common.source_version,
+        db_path: common.db_path.as_deref(),
+        dbms: common.dbms.as_deref(),
+        db_server: common.db_server.as_deref(),
+        db_name: common.db_name.as_deref(),
+        db_user: common.db_user.as_deref(),
+        db_pwd: common.db_pwd.as_deref(),
+        db_pwd_env: password_env,
+        need: PlatformNeed::Given,
+    })?;
+    let postgres = config.postgres()?;
+    if config.file_infobase.is_some() || postgres.is_some() {
+        let sql =
+            SqlExec::detached("generation identity from selected local File/PostgreSQL reader");
+        return crate::mssql_dump::config_save::read_generation_id(
+            &sql,
+            &config.db_name,
+            config.file_infobase.as_deref(),
+            postgres.as_ref(),
+        );
+    }
+    with_mssql_reader(common, &config, |sql, counts| {
+        crate::mssql_dump::config_save::read_mssql_generation_id(sql, &config.db_name, counts)
+    })
+}
+
+/// Reuse the same dedicated local metadata-only transaction and checked
+/// physical table count receipts for the declaration inventory.
+pub(super) fn with_mssql_reader<T>(
+    common: &Common,
+    config: &ConnectionConfig,
+    read: impl FnOnce(&SqlExec, MssqlGenerationCounts) -> Result<T>,
+) -> Result<T> {
+    ensure!(
+        config.dbms.eq_ignore_ascii_case("MSSQLServer"),
+        "unsupported local main metadata backend"
+    );
+    let server = sql_server_name(&config.db_server);
+    let sql = SqlExec::from_options(SqlOptions {
+        sqlcmd: None,
+        bcp: None,
+        server: &server,
+        user: config.db_user.as_deref(),
+        password: config.db_pwd.as_deref(),
+        password_env: common.db_pwd_env.as_deref().unwrap_or("IBCMD_DB_PSW"),
+        trust_server_certificate: common.trust_server_certificate,
+    })?;
+    let mut target = sql.target().clone();
+    // Bind the dedicated session's catalog to the selected database.
+    target.database = Some(config.db_name.clone());
+    let connection = TdsPool::new(target.clone(), 1)?.dedicated()?;
+    held_read(target, connection, &config.db_name, read)
+}
+
+// Existing TDS connection, not a new transport. This internal adapter
+// permits the shared inventory/payload reader to use one owned session
+// without changing the other pooled MSSQL read/export routes.
+trait Session: Send + 'static {
+    fn batch(&mut self, statement: &str) -> Result<()>;
+    fn rows(
+        &mut self,
+        statement: &str,
+        params: &[SqlParam<'_>],
+        each: &mut dyn FnMut(SqlRow) -> Result<()>,
+    ) -> Result<()>;
+}
+
+impl Session for TdsConnection {
+    fn batch(&mut self, statement: &str) -> Result<()> {
+        self.run_batch(statement)
+    }
+    fn rows(
+        &mut self,
+        statement: &str,
+        params: &[SqlParam<'_>],
+        each: &mut dyn FnMut(SqlRow) -> Result<()>,
+    ) -> Result<()> {
+        self.query_each(statement, params, |row| each(sql_row(row)))
+    }
+}
+
+struct HeldReader<S>(Arc<Mutex<S>>);
+
+impl<S: Session> SqlClient for HeldReader<S> {
+    fn dbms(&self) -> Dbms {
+        Dbms::SqlServer
+    }
+    fn max_connections(&self) -> usize {
+        1
+    }
+    fn run_script(&self, _: &str, _: ScriptVariables) -> Result<()> {
+        bail!("generation identity session cannot write")
+    }
+    fn execute(&self, _: &str, _: &[SqlParam<'_>]) -> Result<u64> {
+        bail!("generation identity session cannot write")
+    }
+    fn write_rows(&self, _: &str, _: &[&str], _: &[Vec<SqlParam<'_>>]) -> Result<u64> {
+        bail!("generation identity session cannot write")
+    }
+    fn query_json(&self, _: &str) -> Result<Option<String>> {
+        bail!("unexpected generation identity query")
+    }
+    fn read_rows(
+        &self,
+        statement: &str,
+        params: &[SqlParam<'_>],
+        each: &mut dyn FnMut(SqlRow) -> Result<()>,
+    ) -> Result<()> {
+        let mut connection = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("generation read session lost"))?;
+        require_state(&mut *connection, (1, 1))?;
+        connection.rows(statement, params, each)?;
+        require_state(&mut *connection, (1, 1))
+    }
+}
+
+// Capture the caller's state before SELECT, which can see its own
+// autocommit transaction (SQL Server 17.0.1155.3, #817).
+const STATUS: &str = "DECLARE @ibcmd_trancount int=@@TRANCOUNT,@ibcmd_xact_state int=XACT_STATE(); SELECT @ibcmd_trancount,@ibcmd_xact_state";
+const BEGIN: &str =
+    "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; SET LOCK_TIMEOUT 0; BEGIN TRANSACTION;";
+const ROLLBACK: &str = "ROLLBACK TRANSACTION;";
+// The same normal metadata visibility rule as #872: do not infer absence
+// of a security predicate when the login cannot see the database's storage
+// definitions. No authorization or server setting is changed.
+const ADMISSION: &str = "SELECT
+ CONVERT(bigint,CASE WHEN DB_ID()=DB_ID(@P1) THEN 1 ELSE 0 END),
+ CONVERT(bigint,ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)),
+ (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'Config' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0),
+ (SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name=N'ConfigSave' AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0),
+ (SELECT COUNT_BIG(*) FROM sys.security_predicates p JOIN sys.tables t ON t.object_id=p.target_object_id JOIN sys.schemas s ON s.schema_id=t.schema_id WHERE s.name=N'dbo' AND t.name IN(N'Config',N'ConfigSave'))";
+
+fn state(connection: &mut impl Session) -> Result<(i64, i64)> {
+    let mut value = None;
+    connection.rows(STATUS, &[], &mut |row| {
+        ensure!(
+            row.values.len() == 2 && value.is_none(),
+            "invalid MSSQL read transaction receipt"
+        );
+        value = Some((row.i64(0)?, row.i64(1)?));
+        Ok(())
+    })?;
+    value.context("missing MSSQL read transaction receipt")
+}
+
+fn require_state(connection: &mut impl Session, expected: (i64, i64)) -> Result<()> {
+    ensure!(
+        state(connection)? == expected,
+        "MSSQL generation read transaction is not in its expected state"
+    );
+    Ok(())
+}
+
+fn lock_table(connection: &mut impl Session, database: &str, table: &str) -> Result<u64> {
+    // A shared table lock under HOLDLOCK/serializable survives until the
+    // owner's rollback. COUNT_BIG supplies one complete receipt even for an
+    // empty table. No database or server configuration is changed.
+    let database = database.replace(']', "]]");
+    let statement = format!(
+        "SELECT COUNT_BIG(*) FROM [{database}].dbo.[{table}] WITH (TABLOCK,HOLDLOCK) OPTION (EXPAND VIEWS)"
+    );
+    let mut count = None;
+    connection.rows(&statement, &[], &mut |row| {
+        ensure!(
+            row.values.len() == 1 && count.is_none(),
+            "invalid MSSQL configuration lock receipt"
+        );
+        count = Some(row.i64(0)?);
+        Ok(())
+    })?;
+    let count = u64::try_from(count.context("missing MSSQL configuration lock receipt")?)
+        .context("negative MSSQL configuration lock count")?;
+    require_state(connection, (1, 1))?;
+    Ok(count)
+}
+
+fn admitted_tables(connection: &mut impl Session, database: &str) -> Result<(i64, i64)> {
+    let mut observed = None;
+    connection.rows(ADMISSION, &[SqlParam::Text(database)], &mut |row| {
+        ensure!(row.values.len() == 5 && observed.is_none(), "invalid MSSQL configuration catalog receipt");
+        ensure!(row.i64(0)? == 1 && row.i64(1)? == 1, "MSSQL generation identity requires visible storage definitions in the selected database");
+        let config = row.i64(2).context("missing ordinary Config table")?;
+        let saved = row.i64(3).context("missing ordinary ConfigSave table")?;
+        ensure!(config > 0 && saved > 0 && config != saved, "unclassified MSSQL configuration relations");
+        ensure!(row.i64(4)? == 0, "MSSQL generation identity cannot prove complete unfiltered storage visibility");
+        observed = Some((config, saved));
+        Ok(())
+    })?;
+    require_state(connection, (1, 1))?;
+    observed.context("missing MSSQL configuration catalog receipt")
+}
+
+fn held_read<S: Session, T>(
+    target: SqlTarget,
+    session: S,
+    database: &str,
+    read: impl FnOnce(&SqlExec, MssqlGenerationCounts) -> Result<T>,
+) -> Result<T> {
+    ensure!(
+        !database.is_empty() && !database.contains('\0'),
+        "invalid MSSQL generation database name"
+    );
+    let shared = Arc::new(Mutex::new(session));
+    let mut started = false;
+    let result = (|| {
+        let counts = {
+            let mut session = shared
+                .lock()
+                .map_err(|_| anyhow::anyhow!("generation read session lost"))?;
+            require_state(&mut *session, (0, 0))?;
+            started = true;
+            session.batch(BEGIN)?;
+            require_state(&mut *session, (1, 1))?;
+            let admitted = admitted_tables(&mut *session, database)?;
+            let counts = MssqlGenerationCounts {
+                config: lock_table(&mut *session, database, "Config")?,
+                configsave: lock_table(&mut *session, database, "ConfigSave")?,
+            };
+            ensure!(
+                admitted_tables(&mut *session, database)? == admitted,
+                "MSSQL configuration relations changed before held generation read"
+            );
+            counts
+        };
+        let sql = SqlExec::with_client(target, Box::new(HeldReader(Arc::clone(&shared))));
+        let result = read(&sql, counts)?;
+        drop(sql);
+        crate::cancel::check()?;
+        let mut session = shared
+            .lock()
+            .map_err(|_| anyhow::anyhow!("generation read session lost"))?;
+        require_state(&mut *session, (1, 1))?;
+        Ok(result)
+    })();
+    // The session is dedicated: any undrained error/panic drops its socket
+    // and releases the read locks. No result may escape without confirmed
+    // rollback and an idle receipt.
+    let cleanup = if started {
+        (|| {
+            let mut session = shared
+                .lock()
+                .map_err(|_| anyhow::anyhow!("generation read session lost"))?;
+            let current = state(&mut *session)?;
+            if current == (0, 0) {
+                ensure!(
+                    result.is_err(),
+                    "MSSQL generation read transaction ended before rollback"
+                );
+                return Ok(());
+            }
+            ensure!(
+                matches!(current, (1, 1) | (1, -1)),
+                "MSSQL generation read ownership became ambiguous"
+            );
+            session.batch(ROLLBACK)?;
+            require_state(&mut *session, (0, 0))
+        })()
+    } else {
+        Ok(())
+    };
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => {
+            Err(error.context("MSSQL generation read rollback was not confirmed"))
+        }
+        (Err(error), Err(cleanup)) => Err(error.context(format!(
+            "MSSQL generation read rollback not confirmed: {cleanup:#}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sql::{SqlBackend, SqlLogin, SqlValue};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Receipt {
+        Complete,
+        BeginIdle,
+        Filtered,
+        UnknownVisibility,
+        AbsentTable,
+        ExternalTable,
+        RemoteArchiveTable,
+        MissingCatalog,
+        ChangedCatalog,
+        MissingLock,
+        LostRead,
+        UnconfirmedRollback,
+    }
+
+    struct Synthetic {
+        receipt: Receipt,
+        tx: (i64, i64),
+        admission_calls: usize,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Session for Synthetic {
+        fn batch(&mut self, statement: &str) -> Result<()> {
+            self.log.lock().unwrap().push(statement.into());
+            match statement {
+                BEGIN => {
+                    if self.receipt != Receipt::BeginIdle {
+                        self.tx = (1, 1);
+                    }
+                }
+                ROLLBACK => {
+                    if self.receipt != Receipt::UnconfirmedRollback {
+                        self.tx = (0, 0);
+                    }
+                }
+                _ => bail!("unexpected batch"),
+            }
+            Ok(())
+        }
+        fn rows(
+            &mut self,
+            statement: &str,
+            params: &[SqlParam<'_>],
+            each: &mut dyn FnMut(SqlRow) -> Result<()>,
+        ) -> Result<()> {
+            self.log.lock().unwrap().push(statement.into());
+            let values = if statement == STATUS {
+                // SQL Server 17 can report XACT_STATE()=1 for the SELECT
+                // statement itself, even when the caller has no transaction.
+                // A receipt must capture both values before issuing SELECT.
+                let captured = statement.split_once(';').is_some_and(|(capture, select)| {
+                    capture.starts_with("DECLARE ")
+                        && capture.contains("int=@@TRANCOUNT")
+                        && capture.contains("int=XACT_STATE()")
+                        && select.trim_start().starts_with("SELECT @")
+                        && !select.contains("XACT_STATE()")
+                });
+                let xact = if self.tx == (0, 0) && !captured {
+                    1
+                } else {
+                    self.tx.1
+                };
+                vec![SqlValue::Int(self.tx.0), SqlValue::Int(xact)]
+            } else if statement == ADMISSION {
+                assert!(matches!(params, [SqlParam::Text("fixture]db")]));
+                self.admission_calls += 1;
+                if self.receipt == Receipt::MissingCatalog {
+                    return Ok(());
+                }
+                let mut values = vec![
+                    SqlValue::Int(1),
+                    SqlValue::Int(1),
+                    SqlValue::Int(10),
+                    SqlValue::Int(11),
+                    SqlValue::Int(0),
+                ];
+                match self.receipt {
+                    Receipt::Filtered => values[4] = SqlValue::Int(1),
+                    Receipt::UnknownVisibility => values[1] = SqlValue::Int(0),
+                    Receipt::AbsentTable => values[3] = SqlValue::Null,
+                    Receipt::ExternalTable => {
+                        assert_eq!(statement.matches("t.is_external=0").count(), 2);
+                        values[2] = SqlValue::Null;
+                    }
+                    Receipt::RemoteArchiveTable => {
+                        assert_eq!(
+                            statement
+                                .matches("t.is_remote_data_archive_enabled=0")
+                                .count(),
+                            2
+                        );
+                        values[3] = SqlValue::Null;
+                    }
+                    Receipt::ChangedCatalog if self.admission_calls > 1 => {
+                        values[3] = SqlValue::Int(12)
+                    }
+                    _ => {}
+                }
+                values
+            } else if statement.contains("COUNT_BIG(*)") {
+                if self.receipt == Receipt::MissingLock {
+                    return Ok(());
+                }
+                assert!(statement.contains("OPTION (EXPAND VIEWS)"));
+                vec![SqlValue::Int(if statement.contains("[ConfigSave]") {
+                    3
+                } else {
+                    17
+                })]
+            } else if statement == "SELECT synthetic" {
+                if self.receipt == Receipt::LostRead {
+                    self.tx = (0, 0);
+                }
+                vec![SqlValue::Int(42)]
+            } else {
+                bail!("unexpected read")
+            };
+            each(SqlRow {
+                result_set: 0,
+                values,
+            })
+        }
+    }
+
+    #[test]
+    fn generation_id_mssql_owns_both_tables_and_requires_rollback_receipt() {
+        for receipt in [
+            Receipt::Complete,
+            Receipt::BeginIdle,
+            Receipt::Filtered,
+            Receipt::UnknownVisibility,
+            Receipt::AbsentTable,
+            Receipt::ExternalTable,
+            Receipt::RemoteArchiveTable,
+            Receipt::MissingCatalog,
+            Receipt::ChangedCatalog,
+            Receipt::MissingLock,
+            Receipt::LostRead,
+            Receipt::UnconfirmedRollback,
+        ] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let session = Synthetic {
+                receipt,
+                tx: (0, 0),
+                admission_calls: 0,
+                log: Arc::clone(&log),
+            };
+            let target = SqlTarget {
+                server: "synthetic".into(),
+                database: None,
+                login: SqlLogin::Integrated,
+                trust_server_certificate: false,
+            };
+            let result = held_read(target, session, "fixture]db", |sql, counts| {
+                assert_eq!(
+                    counts,
+                    MssqlGenerationCounts {
+                        config: 17,
+                        configsave: 3
+                    }
+                );
+                let SqlBackend::Client(client) = sql.backend() else {
+                    unreachable!()
+                };
+                ensure!(
+                    client.execute("unused", &[]).is_err(),
+                    "read session admitted a write"
+                );
+                Ok(client.query_rows("SELECT synthetic", &[])?[0].i64(0)?)
+            });
+            let log = log.lock().unwrap();
+            if receipt == Receipt::Complete {
+                assert_eq!(result.unwrap(), 42);
+                let lock_config = log
+                    .iter()
+                    .position(|line| {
+                        line.contains("[fixture]]db].dbo.[Config] WITH (TABLOCK,HOLDLOCK)")
+                    })
+                    .unwrap();
+                let lock_save = log
+                    .iter()
+                    .position(|line| {
+                        line.contains("[fixture]]db].dbo.[ConfigSave] WITH (TABLOCK,HOLDLOCK)")
+                    })
+                    .unwrap();
+                let read = log
+                    .iter()
+                    .position(|line| line == "SELECT synthetic")
+                    .unwrap();
+                let rollback = log.iter().position(|line| line == ROLLBACK).unwrap();
+                let catalogs: Vec<_> = log
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, line)| (line == ADMISSION).then_some(index))
+                    .collect();
+                assert_eq!(catalogs.len(), 2);
+                assert!(
+                    catalogs[0] < lock_config
+                        && lock_config < lock_save
+                        && lock_save < catalogs[1]
+                        && catalogs[1] < read
+                        && read < rollback
+                );
+                assert_eq!(log.last().unwrap(), STATUS);
+            } else {
+                assert!(result.is_err());
+                if !matches!(receipt, Receipt::LostRead | Receipt::UnconfirmedRollback) {
+                    assert!(!log.iter().any(|line| line == "SELECT synthetic"));
+                }
+                if matches!(
+                    receipt,
+                    Receipt::Filtered
+                        | Receipt::UnknownVisibility
+                        | Receipt::AbsentTable
+                        | Receipt::ExternalTable
+                        | Receipt::RemoteArchiveTable
+                        | Receipt::MissingCatalog
+                ) {
+                    assert!(!log.iter().any(|line| line.contains("TABLOCK,HOLDLOCK")));
+                    assert!(log.iter().any(|line| line == ROLLBACK));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generation_id_mssql_admits_only_local_ordinary_relations() {
+        assert_eq!(
+            ADMISSION.matches("t.is_external=0").count(),
+            2,
+            "external relation not excluded in both table proofs"
+        );
+        assert_eq!(
+            ADMISSION
+                .matches("t.is_remote_data_archive_enabled=0")
+                .count(),
+            2,
+            "remote archive relation not excluded in both table proofs"
+        );
+    }
+
+    #[test]
+    fn generation_id_mssql_count_locks_the_base_table() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut session = Synthetic {
+            receipt: Receipt::Complete,
+            tx: (1, 1),
+            admission_calls: 0,
+            log: Arc::clone(&log),
+        };
+        lock_table(&mut session, "fixture]db", "Config").unwrap();
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|statement| statement.contains("TABLOCK,HOLDLOCK")
+                    && statement.contains("OPTION (EXPAND VIEWS)")),
+            "base table lock can be replaced by a view"
+        );
+    }
+}

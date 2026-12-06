@@ -308,6 +308,7 @@ pub fn apply_options(
         crate::restructure::extensions::read_adoptions,
         &crate::mssql_dump::StoredActivationRows,
     );
+    options.expected_stage = request.expected_stage;
     options.exclusivity = match request.exclusivity {
         ExclusivityMode::Sql => Exclusivity::SqlSessions,
         ExclusivityMode::Assumed => Exclusivity::Assumed,

@@ -5,7 +5,7 @@
 //! POSIX) for a failed operation; 1 for what ibcmd-rs does not serve.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -182,7 +182,10 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
             NodeKind::ExportObjects => {
                 assert_malformed(&args, "Не указано значение параметра: out");
             }
-            NodeKind::ExportInfo => {
+            NodeKind::ExportInfo
+            | NodeKind::GenerationId
+            | NodeKind::DataSeparationList
+            | NodeKind::Check => {
                 args.push("--db-user=sa");
                 assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
             }
@@ -215,6 +218,15 @@ fn every_native_infobase_command_is_served_or_refused_by_name() {
                 assert_eq!(
                     text(&output.stdout),
                     "[INFO] Обновление конфигурации базы данных...\n"
+                );
+            }
+            NodeKind::Reset => {
+                args.push("--db-user=sa");
+                let output =
+                    assert_exit(&args, FAILED, "не указан пароль пользователя сервера СУБД");
+                assert_eq!(
+                    text(&output.stdout),
+                    "[INFO] Возврат к конфигурации базы данных...\n"
                 );
             }
         }
@@ -441,6 +453,57 @@ fn an_extension_export_is_served_and_refuses_a_non_empty_directory_as_well() {
 }
 
 #[test]
+fn data_separation_list_reads_an_empty_file_infobase_without_mutation() {
+    let scratch = TempDir::new("data-separation-empty");
+    let input =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase/empty.1CD.gz");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(fs::File::open(input).unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let db = scratch.path().join("1Cv8.1CD");
+    fs::write(&db, &bytes).unwrap();
+    for profile in ["8.3.27.2214", "8.5.1.1529"] {
+        let output = run(&[
+            "infobase",
+            "config",
+            "data-separation",
+            "list",
+            &format!("--platform={profile}"),
+            &format!("--db-path={}", scratch.arg()),
+        ]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        assert_eq!(fs::read(&db).unwrap(), bytes);
+        assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn data_separation_list_refuses_application_authentication_before_access() {
+    let args = [
+        "infobase",
+        "config",
+        "data-separation",
+        "list",
+        "--db-path=missing",
+        "--user=unused",
+    ];
+    let output = assert_refused(&args, "--user");
+    assert!(output.stdout.is_empty());
+    let args = [
+        "infobase",
+        "config",
+        "data-separation",
+        "list",
+        "--remote=unused",
+    ];
+    let output = assert_refused(&args, "--remote");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn import_reports_a_missing_tree_in_the_platforms_words() {
     let out = TempDir::new("missing-tree");
     let missing = out.path().join("no-such-tree");
@@ -557,6 +620,24 @@ fn postgres_save_validates_its_target_and_preserves_prior_output() {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
     assert_eq!(report["operation"], "infobase config save");
     assert_eq!(report["ok"], false);
+}
+
+#[test]
+fn mssql_create_apply_reaches_target_validation_before_any_connection() {
+    let output = run(&[
+        "infobase",
+        "create",
+        "--dbms=MSSQLServer",
+        "--db-server=127.0.0.1,0",
+        "--create-database",
+        "--load=not-opened.cf",
+        "--apply",
+    ]);
+    assert_eq!(output.status.code(), Some(FAILED), "{output:?}");
+    assert!(
+        text(&output.stderr).contains("не указана информационная база"),
+        "{output:?}"
+    );
 }
 
 #[test]

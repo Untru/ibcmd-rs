@@ -88,6 +88,10 @@ pub struct InfobaseConfigImportReport {
     pub target_config_rows: i64,
     pub staged_rows_before: i64,
     pub staged_rows_after: i64,
+    /// In-process identity from the original staging plan; never read back
+    /// from a possibly replaced ConfigSave for combined creation/application.
+    #[serde(skip)]
+    pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
     pub scripts: Vec<PathBuf>,
     /// What the guard compared with the tree before the stage was written
     /// (absent when it did not run: a stage compiled from the tree, or
@@ -666,7 +670,7 @@ fn extension_dump_args(
 
 /// The export of the connection's database into `output_dir`.
 #[allow(clippy::too_many_arguments)]
-fn dump_args(
+pub(crate) fn dump_args(
     config: &ConnectionConfig,
     postgres_snapshot: Option<crate::mssql_dump::PostgresExportSnapshot>,
     sqlcmd: Option<&Path>,
@@ -788,6 +792,7 @@ pub fn load_config(args: &InfobaseConfigLoadArgs) -> Result<InfobaseConfigImport
         target_config_rows: -1,
         staged_rows_before: loaded.config_save_rows_before,
         staged_rows_after: loaded.config_save_rows_after,
+        expected_stage: Some(loaded.expected_stage),
         scripts: Vec::new(),
         verification: None,
         overrides: None,
@@ -824,7 +829,6 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         return crate::file_infobase::import(&config, args).map(finish_report);
     }
     if config.postgres()?.is_some() {
-        refuse_postgres_files(args)?;
         return crate::postgres_infobase::import(&config, args).map(finish_report);
     }
     ensure_mssql(&config.dbms)?;
@@ -916,6 +920,7 @@ pub fn import_config(args: &InfobaseConfigImportArgs) -> Result<InfobaseConfigIm
         target_config_rows,
         staged_rows_before: report.before.row_count,
         staged_rows_after: report.after.row_count,
+        expected_stage: report.expected_stage,
         scripts: report.scripts,
         verification: report.verification,
         overrides: report.overrides,
@@ -1540,20 +1545,6 @@ pub(crate) fn is_postgres(dbms: &str) -> bool {
     dbms.eq_ignore_ascii_case("PostgreSQL")
 }
 
-/// `import files` on PostgreSQL, the DBMS named by the settings too: the
-/// PostgreSQL import replaces the whole stage, so a file list is refused
-/// rather than ignored.
-fn refuse_postgres_files(args: &InfobaseConfigImportArgs) -> Result<()> {
-    if args.files.is_empty() {
-        return Ok(());
-    }
-    Err(crate::mssql::files_stage::FilesRefused {
-        message: crate::dropin::postgres_refusal("infobase config import files"),
-        unsupported: true,
-    }
-    .into())
-}
-
 pub(crate) fn ensure_mssql(dbms: &str) -> Result<()> {
     if dbms.eq_ignore_ascii_case("MSSQLServer") || dbms.eq_ignore_ascii_case("MSSQL") {
         return Ok(());
@@ -1796,19 +1787,6 @@ mod tests {
             "Constants/UseFeature.xml"
         )));
         assert!(!is_internal_dump_path(Path::new("ConfigDumpInfo.xml")));
-    }
-
-    #[test]
-    fn import_files_on_postgres_is_refused_not_widened() {
-        let mut args = import_args();
-        assert!(refuse_postgres_files(&args).is_ok());
-        args.files = vec!["Catalogs/Валюты.xml".to_string()];
-        let error = refuse_postgres_files(&args).unwrap_err();
-        let refused = error
-            .downcast_ref::<crate::mssql::files_stage::FilesRefused>()
-            .unwrap();
-        assert!(refused.unsupported);
-        assert!(refused.message.contains("для PostgreSQL не поддерживается"));
     }
 
     fn import_args() -> InfobaseConfigImportArgs {

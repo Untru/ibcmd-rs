@@ -1,9 +1,12 @@
-//! Own PostgreSQL first publication. Configuration semantics come only from
+//! Own PostgreSQL configuration publication. Configuration semantics come only from
 //! `portable`; this adapter owns physical locks, writes and postconditions.
 
 mod catalog;
+mod context;
 mod physical;
 mod recovery;
+mod selected_stage;
+pub use selected_stage::stage_selected;
 
 use std::path::PathBuf;
 
@@ -14,7 +17,7 @@ use serde::Serialize;
 
 use crate::portable;
 use crate::snapshot::{
-    StoredTimestamp,
+    StageIdentity, StoredTimestamp,
     postgres::{LockedSnapshot, read},
 };
 use crate::sql::postgres::{PgClient, PgConnection};
@@ -42,23 +45,36 @@ pub struct Report {
     pub files_rows: usize,
     pub created_tables: usize,
     pub recovery_dir: Option<PathBuf>,
+    pub warnings: Vec<String>,
 }
 
 pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
+    apply_with_expected_stage(client, options, None)
+}
+
+pub fn apply_with_expected_stage(
+    client: &PgClient,
+    options: &Options,
+    expected_stage: Option<StageIdentity>,
+) -> Result<Report> {
     client.with_session(|connection| {
         // Discovery precedes BEGIN. The transaction locks every existing
         // public table before its first SELECT and binds its actual inventory.
         let discovered = physical::relations(connection)?;
         let names = discovered.iter().map(String::as_str).collect::<Vec<_>>();
         let mut transaction = LockedSnapshot::begin_with_full_inventory(connection, &names)?;
+        if let Some(expected) = expected_stage {
+            expected.require_first(transaction.snapshot())?;
+        }
         let bootstrap = if transaction.snapshot().staged.is_empty() {
             None
         } else {
             Some(options.bootstrap.as_ref().context("PostgreSQL nonempty stage requires an explicit target platform (--platform or an explicit target setting)")?)
         };
-        transaction.snapshot().validate()?;
+        let state = transaction.snapshot().validate_for_portable_apply()?;
+        let existing = state.staged.is_some() && !state.is_first_application();
         let mut report = Report {
-            backend: "postgres-own-first-apply",
+            backend: if existing { "postgres-own-change-apply" } else { "postgres-own-first-apply" },
             executed: false,
             rehearsal: options.rehearse,
             nothing_to_apply: transaction.snapshot().staged.is_empty(),
@@ -68,6 +84,7 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
             files_rows: transaction.snapshot().files.len(),
             created_tables: 0,
             recovery_dir: None,
+            warnings: Vec::new(),
         };
         if report.nothing_to_apply {
             transaction.commit(|_, _| Ok(()))?;
@@ -78,7 +95,15 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         let core = physical::require_core_layout(transaction.connection())?;
         let preserved = physical::preserved(transaction.connection(), &discovered)?;
         let clock = clock(transaction.connection())?;
-        let plan = portable::plan_first(transaction.snapshot(), bootstrap.context("missing target platform")?, &clock)?;
+        let bootstrap = bootstrap.context("missing target platform")?;
+        let context = if existing { Some(context::PhysicalContext::read(transaction.connection(), bootstrap.profile, &discovered, &core, &preserved)?) } else { None };
+        let plan = if let Some(context) = &context {
+            let (source, connection) = transaction.source_and_connection()?;
+            let facts = context.change(connection, source)?;
+            portable::plan_change(source, &facts, &clock)?
+        } else {
+            portable::plan_first(transaction.snapshot(), bootstrap, &clock)?
+        };
         plan.require_source(transaction.snapshot())?;
         // Structural publication must observe the persistent catalogs under
         // locks before its first SELECT. This preliminary transaction has
@@ -111,6 +136,14 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         } else {
             None
         };
+        if let Some(context) = &context {
+            // Establish the plan's source and full backend binding once again
+            // under the same held locks before any durable artifact or writes.
+            let current = read(transaction.connection())?;
+            plan.require_source(&current)?;
+            context.require_current(transaction.connection())?;
+            plan.require_context_binding(&context.binding(&current)?)?;
+        }
         physical::validate_write(transaction.snapshot(), plan.output())?;
         // This complete artifact is durable before DDL or row publication.
         let mut recovery = recovery::save(
@@ -137,6 +170,9 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         let verify_and_seal =
             |connection: &mut PgConnection, recovery: &recovery::Artifact| -> Result<()> {
                 verify(connection, &plan, &preserved, &core, &discovered, &renderer)?;
+                if let Some(context) = &context {
+                    context.require_database(connection)?;
+                }
                 if let Some(expected) = &expected_namespace {
                     ensure!(
                         catalog::namespace(connection)? == *expected,
@@ -153,6 +189,7 @@ pub fn apply(client: &PgClient, options: &Options) -> Result<Report> {
         report.active_rows = plan.output().active.len();
         report.params_rows = plan.output().params.len();
         report.files_rows = plan.output().files.len();
+        report.warnings = plan.warnings().to_vec();
         if options.rehearse {
             verify_and_seal(transaction.connection(), &recovery)?;
             transaction.rollback()?;
@@ -223,7 +260,11 @@ fn verify(
 ) -> Result<()> {
     crate::cancel::check()?;
     let actual = read(connection)?;
-    actual.validate()?;
+    if plan.context_binding().is_some() {
+        actual.validate_for_portable_apply()?;
+    } else {
+        actual.validate()?;
+    }
     ensure!(
         actual.fingerprint()? == plan.output().fingerprint()?,
         "PostgreSQL publication differs from the complete planned postimage"

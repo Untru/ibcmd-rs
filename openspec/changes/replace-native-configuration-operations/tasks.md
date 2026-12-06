@@ -73,6 +73,35 @@ and `verify-change` / `review-change` to each integrated increment.
   read receipts, reusing the existing native output and selection contract.
   Verify synthetic both-profile routes without native tools; actual
   disposable PostgreSQL acceptance remains required.
+- [ ] 7b (#877). Apply normal checked Source accounting to the complete CF
+  database load; convert the measured native/own archived version inventories
+  to strict complete database row inventories. Verify both profiles on
+  small retained fixtures without platform tools, preservation on refusal,
+  and shared synthetic staging for SQL; retain the live acceptance gap.
+- [ ] 7c (#879). Compose own create and first apply on MSSQLServer alongside
+  File and PostgreSQL, pinning the actual target/profile and preserving the
+  creation report on refusal. Complete acceptance on disposable real SQL bases.
+- [ ] 7d (#876). Reset the complete ordinary prepared main configuration
+  using held File/SQL snapshots. Confirm unchanged retained data and
+  postconditions before publication, including real SQL acceptance.
+- [ ] 7e (#875). Read the checked effective main configuration generation
+  identifier on File, PostgreSQL and MSSQL without export or modification.
+  Preserve complete physical admission and complete real SQL acceptance.
+- [ ] 7f (#882). Implement the documented declarative separator inventory on
+  all three backends and both profiles with protected read-only admission,
+  exact metadata identity and refusal tests. Native stdout serialization
+  and wider state acceptance remain separate. [Design](design-data-separation-list.md).
+- [ ] 7g (#880). Publish changes of existing ordinary modules on File and
+  PostgreSQL with exact held snapshots and retained application records.
+  Measured native counted-prefix inventory compatibility is implemented;
+  broader native database compatibility and real SQL acceptance remain.
+  [Counted-prefix evidence](evidence/existing-module-native-counted-prefix-880-20261206.md).
+- [ ] 7h (#881). Stage selected existing module files on File and PostgreSQL
+  without full-tree reconstruction, preserving unselected rows; complete
+  other selected-owner families and live SQL acceptance separately.
+- [ ] 7i (#885). Check read-only main metadata integrity on all storage types,
+  preserving complete preparation and active state; reuse the existing typed
+  graph and configuration snapshots. [Design](design-portable-config-check.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

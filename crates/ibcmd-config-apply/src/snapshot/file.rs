@@ -149,6 +149,32 @@ fn schema_states(columns: &Columns, rows: &[Row]) -> Result<Vec<SchemaState>> {
 /// Read and validate all configuration inputs while retaining the same writer
 /// lock. No second descriptor or path-based reader is opened.
 pub fn read(session: &mut WriteSession) -> Result<FileSnapshot> {
+    let result = read_physical(session)?;
+    result.configuration.validate()?;
+    Ok(result)
+}
+
+/// Same descriptor-owned physical preimages for ordinary selected staging.
+/// Its source planner checks native map dialect independently of apply.
+pub fn read_for_selected_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
+    let result = read_physical(session)?;
+    result.configuration.validate_selected_storage()?;
+    Ok(result)
+}
+
+/// Full physical source for a CF replacement. Unlike an apply, a load
+/// replaces its prior stage rather than interpreting or publishing it.
+pub fn read_for_cf_stage(session: &mut WriteSession) -> Result<FileSnapshot> {
+    let result = read_physical(session)?;
+    crate::config_reset::require_ordinary_stage_context(&result.configuration)?;
+    Ok(result)
+}
+
+/// Reset discards a complete prepared stage, rather than applying it. Its
+/// semantic admission is separate from apply (notably a same-generation
+/// ordinary stage may be discarded). The whole descriptor and all physical
+/// row groups remain bound exactly as in `read`.
+pub(crate) fn read_physical(session: &mut WriteSession) -> Result<FileSnapshot> {
     let source_identity = session.snapshot()?;
     session.validate_table_layouts(&["DBSCHEMA", "SCHEMASTORAGE"])?;
     let active = session
@@ -196,7 +222,6 @@ pub fn read(session: &mut WriteSession) -> Result<FileSnapshot> {
         published_schema,
         schema_storage,
     };
-    configuration.validate()?;
     let configuration_fingerprint = configuration.fingerprint()?;
     let result = FileSnapshot {
         configuration,

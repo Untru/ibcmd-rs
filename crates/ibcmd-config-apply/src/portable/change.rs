@@ -1,0 +1,192 @@
+//! Existing ordinary publication, bound to a backend-owned physical context.
+
+use std::collections::BTreeSet;
+
+use anyhow::{Context, Result, ensure};
+use ibcmd_apply_check::apply_check::roles::{DYNAMIC_MARKER, DYNAMIC_UPDATE_INFIX};
+use ibcmd_restructure::{
+    configuration_service::inflate_complete_row,
+    names::DbNames,
+    service_cache::{DB_NAMES, DB_NAMES_EXTENSION_PREFIX, MOBILE_VERSIONS, configuration_rows},
+};
+use ibcmd_restructure_engine::restructure::{
+    bootstrap::BootstrapProfile, caches::names_tables::kind_names,
+};
+use uuid::Uuid;
+
+use super::{
+    CONFIG_ROW_PART_BYTES, PublicationPlan,
+    check::{Rows, check_change},
+    same_backend,
+};
+use crate::snapshot::{ConfigurationSnapshot, StoredRow, StoredTimestamp};
+
+/// Only a held backend reader in this crate can construct these facts.
+/// The semantic source fingerprint alone does not prove that registration
+/// records, service layouts or unrelated application tables were read.
+#[derive(Clone, Debug)]
+pub struct ChangeContext {
+    source: [u8; 32],
+    publication_binding: String,
+    profile: BootstrapProfile,
+    registration_work: bool,
+    mobile_generation: Uuid,
+}
+
+impl ChangeContext {
+    pub(crate) fn verified(
+        source: &ConfigurationSnapshot,
+        publication_binding: String,
+        profile: BootstrapProfile,
+        registration_work: bool,
+    ) -> Result<Self> {
+        Ok(Self {
+            source: source.fingerprint()?,
+            publication_binding,
+            profile,
+            registration_work,
+            mobile_generation: Uuid::new_v4(),
+        })
+    }
+}
+
+/// Real DBNames books are read from the held snapshot, not inferred from
+/// the absence of changes in the metadata graph.
+pub(crate) fn registration_work(source: &ConfigurationSnapshot) -> Result<bool> {
+    let params = Rows::new(&source.params)?;
+    ensure!(
+        params.contains(DB_NAMES),
+        "existing configuration has no main DBNames"
+    );
+    // The existing derived-cache schema owns the metadata-family to
+    // DBNames storage-role mapping; don't introduce a second name rule.
+    let registration_role = kind_names("ExchangePlan")
+        .context("missing ExchangePlan storage role")?
+        .1;
+    let mut work = false;
+    for name in params.names().filter(|name| {
+        name.eq_ignore_ascii_case(DB_NAMES)
+            || name.starts_with(&DB_NAMES_EXTENSION_PREFIX.to_ascii_lowercase())
+    }) {
+        let packed = params.stored(name).context("context DBNames vanished")?;
+        let names = DbNames::parse_strict(&inflate_complete_row(&packed)?)?;
+        work |= names
+            .entries
+            .iter()
+            .any(|entry| entry.kind.eq_ignore_ascii_case(registration_role));
+    }
+    Ok(work)
+}
+
+/// The measured ordinary module transition. Unclassified metadata, asset,
+/// registration, dynamic and removal operations must take separate routes.
+pub fn plan_change(
+    source: &ConfigurationSnapshot,
+    context: &ChangeContext,
+    now: &StoredTimestamp,
+) -> Result<PublicationPlan> {
+    ensure!(
+        source.fingerprint()? == context.source,
+        "existing publication context belongs to a different snapshot"
+    );
+    let state = source.validate_for_portable_apply()?;
+    ensure!(
+        state.active.is_some(),
+        "existing publication requires an applied configuration"
+    );
+    let staged = state.staged.context("existing publication has no stage")?;
+    ensure!(
+        source.schema_storage.iter().all(|row| row.id == 0),
+        "unresolved non-main schema requires an extension transition"
+    );
+    let params = Rows::new(&source.params)?;
+    ensure!(
+        !params.contains(DYNAMIC_MARKER)
+            && !params
+                .names()
+                .any(|name| name.contains(DYNAMIC_UPDATE_INFIX)),
+        "existing dynamic-generation transition requires its shared folding plan"
+    );
+    ensure!(
+        !context.registration_work,
+        "existing application nodes require a shared change-registration transition"
+    );
+    check_change(source, context.profile)?;
+    for row in source
+        .active
+        .iter()
+        .chain(&source.staged)
+        .chain(&source.params)
+        .chain(&source.files)
+    {
+        ensure!(
+            same_backend(&row.creation, now) && same_backend(&row.modified, now),
+            "publication clock belongs to a different storage backend"
+        );
+    }
+    let mut output = source.clone();
+    let replaced = output
+        .staged
+        .iter()
+        .map(|row| row.name.to_lowercase())
+        .collect::<BTreeSet<_>>();
+    output
+        .active
+        .retain(|row| !replaced.contains(&row.name.to_lowercase()));
+    output.active.append(&mut output.staged);
+    output
+        .active
+        .retain(|row| !row.name.eq_ignore_ascii_case(configuration_rows::DELETED));
+    let mut warnings = Vec::new();
+    if let Some(mobile) = Rows::new(&source.files)?.stored(MOBILE_VERSIONS) {
+        let next = crate::mssql_config_apply::versions::mobile_versions_prepend(
+            &mobile,
+            context.mobile_generation,
+        )?;
+        replace_mobile(&mut output.files, &next, now)?;
+    } else {
+        warnings
+            .push("Files.MobileVersions.dat is absent; mobile clients get no new version".into());
+    }
+    output.validate_for_portable_apply()?;
+    output.fingerprint()?;
+    Ok(PublicationPlan {
+        source: context.source,
+        output,
+        created_tables: Vec::new(),
+        preserved_platform_state: vec!["application and extension records"],
+        generation: staged,
+        context: Some(context.publication_binding.clone()),
+        warnings,
+    })
+}
+
+fn replace_mobile(rows: &mut Vec<StoredRow>, bytes: &[u8], now: &StoredTimestamp) -> Result<()> {
+    let original = rows
+        .iter()
+        .filter(|row| row.name.eq_ignore_ascii_case(MOBILE_VERSIONS))
+        .cloned()
+        .collect::<Vec<_>>();
+    let first = original
+        .iter()
+        .find(|row| row.part == 0)
+        .context("MobileVersions.dat has no first part")?;
+    rows.retain(|row| !row.name.eq_ignore_ascii_case(MOBILE_VERSIONS));
+    for (part, chunk) in bytes.chunks(CONFIG_ROW_PART_BYTES).enumerate() {
+        let part = u32::try_from(part)?;
+        let header = original
+            .iter()
+            .find(|row| row.part == part)
+            .unwrap_or(first);
+        rows.push(StoredRow {
+            name: first.name.clone(),
+            part,
+            creation: now.clone(),
+            modified: now.clone(),
+            attributes: header.attributes,
+            data_size: u64::try_from(bytes.len())?,
+            bytes: chunk.to_vec(),
+        });
+    }
+    Ok(())
+}

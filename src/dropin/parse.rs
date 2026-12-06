@@ -265,6 +265,13 @@ const SAVE_OPTIONS: &[OptSpec] = &[
 /// extension's is refused.
 const LOAD_OPTIONS: &[OptSpec] = &[valued(Opt::Extension, &["extension"], Some('e'))];
 
+// The platform accepts an extension selector for this command, but the
+// current own check establishes only the main configuration graph.
+const CHECK_OPTIONS: &[OptSpec] = &[
+    valued(Opt::Extension, &["extension"], Some('e')),
+    flag(Opt::Force, &["force"], Some('F')),
+];
+
 const APPLY_OPTIONS: &[OptSpec] = &[
     valued(Opt::Extension, &["extension"], Some('e')),
     flag(Opt::Force, &["force"], Some('F')),
@@ -302,6 +309,13 @@ pub enum NodeKind {
     Save,
     /// `infobase config load`.
     Load,
+    /// `infobase config reset`.
+    Reset,
+    /// `infobase config generation-id`.
+    GenerationId,
+    /// `infobase config data-separation list` (declared metadata only).
+    DataSeparationList,
+    Check,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -365,7 +379,13 @@ pub static INFOBASE: Node = Node {
                     options: SAVE_OPTIONS,
                     children: &[],
                 },
-                unsupported("check", "Проверка конфигурации"),
+                Node {
+                    name: "check",
+                    summary: "Проверка конфигурации",
+                    kind: NodeKind::Check,
+                    options: CHECK_OPTIONS,
+                    children: &[],
+                },
                 Node {
                     name: "apply",
                     summary: "Обновление конфигурации базы данных",
@@ -373,7 +393,13 @@ pub static INFOBASE: Node = Node {
                     options: APPLY_OPTIONS,
                     children: &[],
                 },
-                unsupported("reset", "Возврат к конфигурации базы данных"),
+                Node {
+                    name: "reset",
+                    summary: "Возврат к конфигурации базы данных",
+                    kind: NodeKind::Reset,
+                    options: LOAD_OPTIONS,
+                    children: &[],
+                },
                 unsupported(
                     "repair",
                     "Восстановление конфигурации после незавершенной операции",
@@ -440,12 +466,15 @@ pub static INFOBASE: Node = Node {
                 Node {
                     name: "data-separation",
                     summary: "Получение информации о разделителях информационной базы",
-                    kind: NodeKind::Unsupported,
+                    kind: NodeKind::Group,
                     options: &[],
-                    children: &[unsupported(
-                        "list",
-                        "Вывод списка разделителей информационной базы",
-                    )],
+                    children: &[Node {
+                        name: "list",
+                        summary: "Вывод списка имён разделителей информационной базы",
+                        kind: NodeKind::DataSeparationList,
+                        options: &[],
+                        children: &[],
+                    }],
                 },
                 Node {
                     name: "extension",
@@ -460,10 +489,13 @@ pub static INFOBASE: Node = Node {
                         unsupported("delete", "Удаление расширения"),
                     ],
                 },
-                unsupported(
-                    "generation-id",
-                    "Получить идентификатор поколения конфигурации",
-                ),
+                Node {
+                    name: "generation-id",
+                    summary: "Получить идентификатор поколения конфигурации",
+                    kind: NodeKind::GenerationId,
+                    options: LOAD_OPTIONS,
+                    children: &[],
+                },
                 unsupported("sign", "Цифровая подпись конфигурации/расширения"),
             ],
         },
@@ -514,9 +546,6 @@ pub enum Refusal {
     UnsupportedDbms(String),
     /// A DBMS the platform does not know either.
     UnknownDbms(String),
-    /// `--db-path` with a command ibcmd-rs does not run on a file infobase
-    /// yet (only `config export` and `config import` do).
-    FileInfobase,
     /// An import from a `.zip`.
     ImportArchive(PathBuf),
     /// A value of the wrong shape.
@@ -682,6 +711,8 @@ pub enum ExclusivityMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyRequest {
     pub common: Common,
+    /// Internal only: ordinary config apply has no expected staging receipt.
+    pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
     /// `--force`/`-F`: confirm the warnings.
     pub force: bool,
     pub dynamic: DynamicMode,
@@ -760,6 +791,10 @@ pub enum Invocation {
     Apply(ApplyRequest),
     Save(SaveRequest),
     Load(LoadRequest),
+    Reset(Common),
+    GenerationId(Common),
+    DataSeparationList(Common),
+    Check(Common),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1041,7 +1076,11 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::ImportFiles
         | NodeKind::Apply
         | NodeKind::Save
-        | NodeKind::Load => {}
+        | NodeKind::Load
+        | NodeKind::Reset
+        | NodeKind::GenerationId
+        | NodeKind::DataSeparationList
+        | NodeKind::Check => {}
     }
     if node.kind == NodeKind::Create {
         return parse_create(&scan);
@@ -1063,6 +1102,18 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::Load {
         return parse_load(&scan);
+    }
+    if node.kind == NodeKind::Reset {
+        return parse_reset(&scan);
+    }
+    if node.kind == NodeKind::GenerationId {
+        return local_main_read(&scan).map(Invocation::GenerationId);
+    }
+    if node.kind == NodeKind::DataSeparationList {
+        return local_main_read(&scan).map(Invocation::DataSeparationList);
+    }
+    if node.kind == NodeKind::Check {
+        return local_main_read(&scan).map(Invocation::Check);
     }
     let postgres_cli = scan
         .value(Opt::Dbms)
@@ -1337,6 +1388,7 @@ fn parse_apply(scan: &Scan) -> Result<Invocation, Refusal> {
     // apply decides, from the platform and the stage, whether it can be carried out.
     Ok(Invocation::Apply(ApplyRequest {
         common,
+        expected_stage: None,
         force: scan.has(Opt::Force),
         dynamic,
         session_terminate,
@@ -1418,6 +1470,72 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
     }))
 }
 
+/// The main local configuration only. Refuse any selector whose semantics
+/// would switch the target to an unimplemented remote or managed route.
+fn local_main_read(scan: &Scan) -> Result<Common, Refusal> {
+    if let Some(error) = scan.error.clone() {
+        return Err(error);
+    }
+    for opt in [
+        Opt::Pid,
+        Opt::Remote,
+        Opt::Rac,
+        Opt::RasEndpoint,
+        Opt::ClusterId,
+        Opt::InfobaseId,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedServer(spelled.to_string()));
+        }
+    }
+    for opt in [
+        Opt::Extension,
+        Opt::Sqlcmd,
+        Opt::User,
+        Opt::Password,
+        Opt::Report,
+        Opt::System,
+        Opt::Lock,
+        Opt::UsersData,
+        Opt::SessionData,
+        Opt::SttData,
+        Opt::LogData,
+        Opt::FtextData,
+        Opt::Ftext2Data,
+        Opt::OpenidData,
+        Opt::BinDataStrg,
+        Opt::ClntNotifData,
+        Opt::WebsocketData,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    if scan.has(Opt::DbPath) {
+        for opt in [
+            Opt::DbUser,
+            Opt::DbPwd,
+            Opt::RequestDbPwd,
+            Opt::DbPwdEnv,
+            Opt::TrustServerCertificate,
+        ] {
+            if let Some(spelled) = scan.spelled(opt) {
+                return Err(Refusal::UnsupportedOption {
+                    option: spelled.to_string(),
+                    command: scan.command(),
+                });
+            }
+        }
+    }
+    if let Some(extra) = scan.arguments.first() {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    common(scan)
+}
+
 /// `infobase config save`: one file argument, `--db`, and the connection.
 /// The words of a missing path are this program's (the platform's own for
 /// `config save` are not measured).
@@ -1472,14 +1590,12 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
     }
     if scan.has(Opt::Apply)
         && !scan.has(Opt::DbPath)
-        && !scan
-            .value(Opt::Dbms)
-            .is_some_and(crate::infobase::is_postgres)
+        && scan.value(Opt::Dbms).is_some_and(|dbms| {
+            !crate::infobase::is_postgres(dbms) && crate::infobase::ensure_mssql(dbms).is_err()
+        })
     {
         return Err(Refusal::Unsupported(
-            "Параметр `--apply` команды `infobase create` пока не поддерживается: \
-             создайте базу с `--import`/`--load`, затем выполните `config apply`"
-                .to_string(),
+            "Параметр `--apply` команды `infobase create` поддерживается для File, MSSQLServer и PostgreSQL".to_string(),
         ));
     }
     if scan.has(Opt::Apply)
@@ -1488,12 +1604,13 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
         && !scan.has(Opt::Load)
     {
         return Err(Refusal::NativeMalformed(
-            "Параметр `--apply` PostgreSQL требует `--import` или `--load`".to_string(),
+            "Параметр `--apply` для SQL-базы требует `--import` или `--load`".to_string(),
         ));
     }
-    if scan.has(Opt::Apply) && scan.has(Opt::DbPath) && scan.has(Opt::Sqlcmd) {
+    if scan.has(Opt::Apply) && scan.has(Opt::Sqlcmd) {
         return Err(Refusal::Unsupported(
-            "Параметр `--sqlcmd` не поддерживается с File `infobase create --apply`".to_string(),
+            "Параметр `--sqlcmd` не поддерживается с собственным `infobase create --apply`"
+                .to_string(),
         ));
     }
     if scan.has(Opt::Import) && scan.has(Opt::Load) {
@@ -1560,6 +1677,71 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
 }
 
 /// `infobase config load <file>`: as `config save`, without `--db`.
+/// Reset never replaces a managed, remote, extension or platform-authenticated
+/// target with a different local database.
+fn parse_reset(scan: &Scan) -> Result<Invocation, Refusal> {
+    if let Some(error) = scan.error.clone() {
+        return Err(error);
+    }
+    for opt in [Opt::Pid, Opt::Remote] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedServer(spelled.to_string()));
+        }
+    }
+    for opt in [
+        Opt::Extension,
+        Opt::Sqlcmd,
+        Opt::User,
+        Opt::Password,
+        Opt::Report,
+        Opt::Rac,
+        Opt::RasEndpoint,
+        Opt::ClusterId,
+        Opt::InfobaseId,
+        Opt::System,
+        Opt::Lock,
+        Opt::Data,
+        Opt::Temp,
+        Opt::UsersData,
+        Opt::SessionData,
+        Opt::SttData,
+        Opt::LogData,
+        Opt::FtextData,
+        Opt::Ftext2Data,
+        Opt::OpenidData,
+        Opt::BinDataStrg,
+        Opt::ClntNotifData,
+        Opt::WebsocketData,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    if scan.has(Opt::DbPath) {
+        for opt in [
+            Opt::DbUser,
+            Opt::DbPwd,
+            Opt::DbPwdEnv,
+            Opt::RequestDbPwd,
+            Opt::TrustServerCertificate,
+        ] {
+            if let Some(spelled) = scan.spelled(opt) {
+                return Err(Refusal::UnsupportedOption {
+                    option: spelled.to_string(),
+                    command: scan.command(),
+                });
+            }
+        }
+    }
+    if let Some(extra) = scan.arguments.first() {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    Ok(Invocation::Reset(common(scan)?))
+}
+
 fn parse_load(scan: &Scan) -> Result<Invocation, Refusal> {
     if let Some(error) = scan.error.clone() {
         return Err(error);
@@ -2386,6 +2568,16 @@ mod tests {
                     assert!(matches!(result, Ok(Invocation::ExportQuery(_))))
                 }
                 NodeKind::ExportStatus | NodeKind::ExportObjects => assert!(result.is_err()),
+                NodeKind::Reset => assert!(matches!(result, Ok(Invocation::Reset(_)))),
+                NodeKind::GenerationId => {
+                    assert!(matches!(result, Ok(Invocation::GenerationId(_))))
+                }
+                NodeKind::DataSeparationList => {
+                    assert!(matches!(result, Ok(Invocation::DataSeparationList(_))))
+                }
+                NodeKind::Check => {
+                    assert!(matches!(result, Ok(Invocation::Check(_))))
+                }
                 NodeKind::Export
                 | NodeKind::Import
                 | NodeKind::ImportFiles
@@ -2447,8 +2639,45 @@ mod tests {
     }
 
     #[test]
+    fn generation_id_never_ignores_a_remote_target_selector() {
+        for option in [
+            "--pid=123",
+            "--remote=http://localhost",
+            "--rac=unused-rac",
+            "--ras-endpoint=localhost:1545",
+            "--cluster-id=00000000-0000-4000-8000-000000000001",
+            "--infobase-id=00000000-0000-4000-8000-000000000002",
+        ] {
+            assert!(
+                matches!(
+                    parse(&["config", "generation-id", "--db-path=local", option]),
+                    Err(Refusal::UnsupportedServer(_))
+                ),
+                "{option}"
+            );
+        }
+        for option in [
+            "--extension=unused",
+            "--user=unused",
+            "--password=unused",
+            "--sqlcmd=unused",
+            "--report=unused",
+            "--db-user=unused",
+            "--db-pwd=unused",
+        ] {
+            assert!(
+                matches!(
+                    parse(&["config", "generation-id", "--db-path=local", option]),
+                    Err(Refusal::UnsupportedOption { .. })
+                ),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_commands_are_refused_whatever_their_options() {
-        assert_eq!(
+        assert!(matches!(
             parse(&[
                 "config",
                 "check",
@@ -2458,11 +2687,9 @@ mod tests {
                 "--force",
                 "--extension=E",
             ]),
-            Err(Refusal::UnsupportedCommand(
-                "infobase config check".to_string()
-            ))
-        );
-        assert_eq!(
+            Err(Refusal::UnsupportedOption { .. })
+        ));
+        assert!(matches!(
             parse(&[
                 "create",
                 "--dbms=MSSQLServer",
@@ -2473,12 +2700,8 @@ mod tests {
                 "--apply",
                 "--force",
             ]),
-            Err(Refusal::Unsupported(
-                "Параметр `--apply` команды `infobase create` пока не поддерживается: \
-                 создайте базу с `--import`/`--load`, затем выполните `config apply`"
-                    .to_string()
-            ))
-        );
+            Ok(Invocation::Create(CreateRequest { apply: true, .. }))
+        ));
         assert!(matches!(
             parse(&[
                 "create",

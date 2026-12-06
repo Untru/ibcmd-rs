@@ -6,6 +6,7 @@
 //! uses (the same in 2.20 and 2.21).
 
 use anyhow::{Result, anyhow, bail};
+use ibcmd_schema::common_attribute::{self as common_layout, DataSeparation};
 use ibcmd_schema::defined_type::DefinedTypeLayout;
 
 use crate::metadata_model::brace::Brace;
@@ -315,7 +316,7 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
         ),
         leaf(
             "DataSeparation",
-            code_text(&fields[5], &[("Separate", 0), ("DontUse", 1)])?,
+            common_attribute_separation(fields)?.xml_name(),
         ),
         leaf(
             "SeparatedDataUse",
@@ -364,6 +365,62 @@ fn common_attribute(payload: &Brace, context: &ExportContext) -> Result<Element>
         &head.uuid,
         [attribute_properties(body, true, tail, owner, context)?],
     ))
+}
+
+/// Read only the declared identity and separation flag from a validated
+/// ordinary CommonAttribute descriptor; never fetch values or session data.
+pub fn common_attribute_separator_identity(row: &Brace) -> Result<(String, String, bool)> {
+    let root = list(row)?;
+    if root.len() != 3 || item(root, 0)? != &Brace::num(1) || item(root, 2)? != &Brace::num(0) {
+        bail!("invalid ordinary CommonAttribute descriptor envelope");
+    }
+    let fields = record(
+        item(root, 1)?,
+        common_layout::DESCRIPTOR_VERSION,
+        common_layout::KIND,
+    )?;
+    if fields.len() != common_layout::DESCRIPTOR_FIELDS {
+        bail!("invalid CommonAttribute descriptor width");
+    }
+    let body = item(fields, common_layout::BODY_SLOT)?;
+    let slots = list(body)?;
+    if slots.len() != common_layout::BODY_FIELDS
+        || item(slots, 0)? != &Brace::num(common_layout::BODY_VERSION)
+    {
+        bail!("invalid ordinary CommonAttribute body");
+    }
+    let typed = list(item(slots, common_layout::TYPED_HEADER_SLOT)?)?;
+    if typed.len() != common_layout::TYPED_HEADER_FIELDS
+        || item(typed, 0)? != &Brace::num(common_layout::TYPED_HEADER_VERSION)
+    {
+        bail!("invalid ordinary CommonAttribute typed header");
+    }
+    list(item(typed, common_layout::TYPED_HEADER_PATTERN)?)?;
+    let identity = list(item(
+        list(item(typed, common_layout::TYPED_HEADER_IDENTITY)?)?,
+        common_layout::HEADER_IDENTITY_SLOT,
+    )?)?;
+    if identity.len() != common_layout::HEADER_IDENTITY_FIELDS
+        || item(identity, common_layout::HEADER_IDENTITY_VERSION)? != &Brace::num(1)
+        || item(identity, common_layout::HEADER_IDENTITY_RESERVED)? != &Brace::num(0)
+    {
+        bail!("invalid ordinary CommonAttribute header identity");
+    }
+    let head = crate::metadata_model::export::values::attribute_header(body)?;
+    Ok((
+        head.uuid,
+        head.name,
+        common_attribute_separation(fields)? == DataSeparation::Separate,
+    ))
+}
+
+fn common_attribute_separation(fields: &[Brace]) -> Result<DataSeparation> {
+    use crate::metadata_model::export::values::UnsupportedDescriptorValue;
+    let node = item(fields, DataSeparation::SLOT)?;
+    let code =
+        number(node).map_err(|_| UnsupportedDescriptorValue::NonNumericEnumeration(short(node)))?;
+    DataSeparation::from_code(code)
+        .ok_or_else(|| UnsupportedDescriptorValue::Enumeration(code).into())
 }
 
 /// `{2,<md base>,<Location>,{0,<n>,{"#",3ea29ea5-...,{0,<metadata ref>}}...},

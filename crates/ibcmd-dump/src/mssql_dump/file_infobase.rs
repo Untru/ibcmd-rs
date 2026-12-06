@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_filedb::{ConfigRow, FileDb};
 
 use super::offline_rows::OfflineRows;
@@ -126,17 +126,73 @@ pub(super) fn load_from_reader(db: &mut FileDb) -> Result<OfflineRows> {
 /// Retains the original CONFIG inventory separately from the published view:
 /// a staged `deleted` row is not an unfinished operation in stored CONFIG.
 pub(super) fn load_with_stored_names(db_path: &Path) -> Result<(OfflineRows, BTreeSet<String>)> {
+    load_with_assembler(db_path, assemble)
+}
+
+/// Generation identity must bind the original physical DataSize census
+/// before the ordinary effective view assembles rows in memory.
+pub(super) fn load_generation_with_stored_names(
+    db_path: &Path,
+) -> Result<(OfflineRows, BTreeSet<String>)> {
+    load_with_assembler(db_path, assemble_checked)
+}
+
+/// Read only the ordinary active metadata of one locked File descriptor.
+/// A prepared stage is not a settled declaration inventory.
+pub(super) fn load_settled_main(db_path: &Path) -> Result<(OfflineRows, BTreeSet<String>)> {
+    crate::cancel::check()?;
+    let mut db = open(db_path)?;
+    ensure!(
+        db.config_headers("CONFIGSAVE")?.is_empty(),
+        "prepared main configuration is not admitted for separator inventory"
+    );
+    let config = assemble_checked(db.config_rows("CONFIG")?, "CONFIG")?;
+    let names = config.keys().cloned().collect();
+    Ok((
+        OfflineRows::from_memory(
+            config
+                .into_iter()
+                .map(|(name, bytes)| (name, Arc::new(bytes))),
+        ),
+        names,
+    ))
+}
+
+/// One locked descriptor supplies both complete physical main tables.
+pub(super) fn load_checked_main_tables(db_path: &Path) -> Result<super::config_check::MainTables> {
+    crate::cancel::check()?;
+    let mut db = open(db_path)?;
+    Ok((
+        assemble_checked(db.config_rows("CONFIG")?, "CONFIG")?,
+        assemble_checked(db.config_rows("CONFIGSAVE")?, "CONFIGSAVE")?,
+    ))
+}
+
+type Assemble = fn(Vec<ConfigRow>, &str) -> Result<BTreeMap<String, Vec<u8>>>;
+
+fn load_with_assembler(
+    db_path: &Path,
+    assemble: Assemble,
+) -> Result<(OfflineRows, BTreeSet<String>)> {
     let mut db = open(db_path)?;
     let config = assemble(
         db.config_rows("CONFIG").map_err(|err| anyhow!("{err}"))?,
         "CONFIG",
     )?;
     let stored_names = config.keys().cloned().collect();
-    let published = published_rows(&mut db, config)?;
+    let published = published_rows_with_assembler(&mut db, config, assemble)?;
     Ok((published, stored_names))
 }
 
 fn published_rows(db: &mut FileDb, config: BTreeMap<String, Vec<u8>>) -> Result<OfflineRows> {
+    published_rows_with_assembler(db, config, assemble)
+}
+
+fn published_rows_with_assembler(
+    db: &mut FileDb,
+    config: BTreeMap<String, Vec<u8>>,
+    assemble: Assemble,
+) -> Result<OfflineRows> {
     let saved_names: BTreeSet<String> = db
         .config_headers("CONFIGSAVE")
         .map_err(|err| anyhow!("{err}"))?
@@ -371,11 +427,75 @@ fn check_file_base_metadata_budget(
     Ok(())
 }
 
+/// Stored rows by name, each assembled from its parts in order.
+fn assemble(rows: Vec<ConfigRow>, table: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    assemble_parts(
+        rows.into_iter()
+            .map(|row| (row.file_name, row.part_no, row.binary)),
+        table,
+    )
+}
+
+fn assemble_checked(rows: Vec<ConfigRow>, table: &str) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut lengths = BTreeMap::<String, (u64, u64)>::new();
+    let mut folded = BTreeMap::<String, String>::new();
+    for row in &rows {
+        crate::cancel::check()?;
+        if let Some(name) = folded.insert(row.file_name.to_lowercase(), row.file_name.clone()) {
+            ensure!(name == row.file_name, "{table}: aliased stored row names");
+        }
+        let (declared, actual) = lengths
+            .entry(row.file_name.clone())
+            .or_insert((row.data_size, 0));
+        ensure!(
+            *declared == row.data_size,
+            "{table}: conflicting DataSize for {}",
+            row.file_name
+        );
+        *actual = actual
+            .checked_add(u64::try_from(row.binary.len())?)
+            .context("stored row length overflow")?;
+    }
+    for (name, (declared, actual)) in lengths {
+        ensure!(
+            declared == actual,
+            "{table}: DataSize differs from assembled length for {name}"
+        );
+    }
+    assemble(rows, table)
+}
+
+/// The rows of a configuration table by name, each with its parts joined in
+/// part order; a part stored twice or a gap in the parts is refused.
+pub(super) fn assemble_parts(
+    rows: impl IntoIterator<Item = (String, u32, Vec<u8>)>,
+    table: &str,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut parts = BTreeMap::<String, BTreeMap<u32, Vec<u8>>>::new();
+    for (file_name, part_no, binary) in rows {
+        if parts
+            .entry(file_name.clone())
+            .or_default()
+            .insert(part_no, binary)
+            .is_some()
+        {
+            bail!("{table}: строка {file_name} часть {part_no} записана дважды");
+        }
+    }
+    parts
+        .into_iter()
+        .map(|(name, parts)| {
+            for (expected, part_no) in parts.keys().enumerate() {
+                if *part_no as usize != expected {
+                    bail!("{table}: у строки {name} часть {part_no} на месте части {expected}");
+                }
+            }
+            Ok((name, parts.into_values().flatten().collect()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
-#[expect(
-    clippy::items_after_test_module,
-    reason = "moved verbatim in #559; cleanup later"
-)]
 mod extension_base_budget_tests {
     use super::*;
     use std::io::Read;
@@ -425,41 +545,37 @@ mod extension_base_budget_tests {
     }
 }
 
-/// Stored rows by name, each assembled from its parts in order.
-fn assemble(rows: Vec<ConfigRow>, table: &str) -> Result<BTreeMap<String, Vec<u8>>> {
-    assemble_parts(
-        rows.into_iter()
-            .map(|row| (row.file_name, row.part_no, row.binary)),
-        table,
-    )
-}
+#[cfg(test)]
+mod generation_assembly_tests {
+    use super::*;
+    use ibcmd_filedb::Timestamp;
 
-/// The rows of a configuration table by name, each with its parts joined in
-/// part order; a part stored twice or a gap in the parts is refused.
-pub(super) fn assemble_parts(
-    rows: impl IntoIterator<Item = (String, u32, Vec<u8>)>,
-    table: &str,
-) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut parts = BTreeMap::<String, BTreeMap<u32, Vec<u8>>>::new();
-    for (file_name, part_no, binary) in rows {
-        if parts
-            .entry(file_name.clone())
-            .or_default()
-            .insert(part_no, binary)
-            .is_some()
-        {
-            bail!("{table}: строка {file_name} часть {part_no} записана дважды");
+    #[test]
+    fn generation_id_checks_original_file_data_sizes_before_flattening() {
+        let part = |name: &str, part_no, data_size, bytes: &[u8]| ConfigRow {
+            file_name: name.into(),
+            part_no,
+            data_size,
+            binary: bytes.to_vec(),
+            creation: Timestamp([0; 7]),
+            modified: Timestamp([0; 7]),
+            attributes: 0,
+        };
+        assert_eq!(
+            assemble_checked(
+                vec![part("a", 1, 3, &[2]), part("a", 0, 3, &[0, 1])],
+                "synthetic"
+            )
+            .unwrap()["a"],
+            [0, 1, 2]
+        );
+        for bad in [
+            vec![part("a", 0, 4, &[0])],
+            vec![part("a", 0, 2, &[0]), part("a", 1, 3, &[1])],
+            vec![part("a", 1, 1, &[0])],
+            vec![part("a", 0, 1, &[0]), part("A", 0, 1, &[1])],
+        ] {
+            assert!(assemble_checked(bad, "synthetic").is_err());
         }
     }
-    parts
-        .into_iter()
-        .map(|(name, parts)| {
-            for (expected, part_no) in parts.keys().enumerate() {
-                if *part_no as usize != expected {
-                    bail!("{table}: у строки {name} часть {part_no} на месте части {expected}");
-                }
-            }
-            Ok((name, parts.into_values().flatten().collect()))
-        })
-        .collect()
 }

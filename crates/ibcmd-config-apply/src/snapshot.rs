@@ -42,6 +42,84 @@ pub struct StoredRow {
     pub bytes: Vec<u8>,
 }
 
+/// Identity of the exact physical parts prepared by create's staging writer.
+/// The database supplies its own timestamps at insertion; those, and every
+/// other retained input, are bound separately by the apply snapshot's guard.
+/// This receipt binds content, not just the generation UUID or a row count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StageIdentity {
+    parts: usize,
+    sha256: [u8; 32],
+}
+
+impl StageIdentity {
+    pub fn from_parts<'a>(
+        parts: impl IntoIterator<Item = (&'a str, u32, u32, u64, &'a [u8])>,
+    ) -> Result<Self> {
+        let mut ordered = Vec::new();
+        for part in parts {
+            crate::cancel::check()?;
+            ordered
+                .try_reserve(1)
+                .context("allocate prepared stage identity")?;
+            ordered.push(part);
+        }
+        ordered.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        ensure!(
+            ordered
+                .windows(2)
+                .all(|pair| (pair[0].0, pair[0].1) != (pair[1].0, pair[1].1)),
+            "duplicate prepared stage part"
+        );
+        let mut hash = Sha256::new();
+        frame(&mut hash, b"ibcmd-prepared-stage-v1");
+        hash.update(u64::try_from(ordered.len())?.to_le_bytes());
+        for &(name, part, attributes, data_size, bytes) in &ordered {
+            crate::cancel::check()?;
+            frame(&mut hash, name.as_bytes());
+            hash.update(part.to_le_bytes());
+            hash.update(attributes.to_le_bytes());
+            hash.update(data_size.to_le_bytes());
+            frame(&mut hash, bytes);
+        }
+        Ok(Self {
+            parts: ordered.len(),
+            sha256: hash.finalize().into(),
+        })
+    }
+
+    pub fn from_stored(rows: &[StoredRow]) -> Result<Self> {
+        Self::from_parts(rows.iter().map(|row| {
+            (
+                row.name.as_str(),
+                row.part,
+                row.attributes,
+                row.data_size,
+                row.bytes.as_slice(),
+            )
+        }))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parts == 0
+    }
+
+    /// The combined create/apply route is exclusively a first publication.
+    /// Validate against the exact source that the executor will guard until
+    /// publication; never replace the staging receipt with a later read.
+    pub fn require_first(&self, snapshot: &ConfigurationSnapshot) -> Result<()> {
+        ensure!(
+            snapshot.active.is_empty(),
+            "created base no longer has an empty active configuration"
+        );
+        ensure!(
+            Self::from_stored(&snapshot.staged)? == *self,
+            "created stage no longer matches the prepared configuration"
+        );
+        Ok(())
+    }
+}
+
 /// A schema generation in physical storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaState {
@@ -80,6 +158,32 @@ pub struct ConfigurationState {
 impl ConfigurationState {
     pub fn is_first_application(&self) -> bool {
         matches!(self.active, ActiveConfiguration::Uninitialized) && self.staged.is_some()
+    }
+}
+
+/// Only the generation identities needed by the portable dispatcher. Native
+/// counted-prefix maps have a different declared-count contract; do not
+/// manufacture a strict `VersionsRow` with a guessed count or stored order.
+pub(crate) struct PortableConfigurationState {
+    pub(crate) active: Option<uuid::Uuid>,
+    pub(crate) staged: Option<uuid::Uuid>,
+}
+
+impl PortableConfigurationState {
+    pub(crate) fn is_first_application(&self) -> bool {
+        self.active.is_none() && self.staged.is_some()
+    }
+}
+
+impl From<ConfigurationState> for PortableConfigurationState {
+    fn from(state: ConfigurationState) -> Self {
+        Self {
+            active: match state.active {
+                ActiveConfiguration::Uninitialized => None,
+                ActiveConfiguration::Applied(versions) => Some(versions.generation),
+            },
+            staged: state.staged.map(|versions| versions.generation),
+        }
     }
 }
 
@@ -131,6 +235,10 @@ fn group_rows<'a>(table: &str, rows: &'a [StoredRow]) -> Result<RowGroups<'a>> {
     Ok(groups)
 }
 
+pub(crate) fn validate_parts(table: &str, rows: &[StoredRow]) -> Result<()> {
+    group_rows(table, rows).map(|_| ())
+}
+
 fn logical_row(groups: &RowGroups<'_>, name: &str) -> Option<Vec<u8>> {
     groups.get(name).map(|parts| {
         parts
@@ -156,6 +264,56 @@ fn read_versions(groups: &RowGroups<'_>, table: &str) -> Result<VersionsRow> {
 }
 
 impl ConfigurationSnapshot {
+    /// Selected ordinary import needs physical service preimages and an idle
+    /// schema, not the apply planner's stricter counted `versions` dialect.
+    /// The source compiler validates the native inventory it actually stages.
+    pub fn validate_selected_storage(&self) -> Result<()> {
+        self.fingerprint()?;
+        crate::config_reset::require_ordinary_stage_context(self)?;
+        ensure!(
+            self.active
+                .iter()
+                .all(|row| !row.name.eq_ignore_ascii_case("DynamicallyUpdated")),
+            "selected ordinary import found dynamic generation state"
+        );
+        Ok(())
+    }
+
+    /// Portable dispatch admits a native counted-prefix map only for an
+    /// existing ordinary configuration. The first/generated and dynamic
+    /// snapshot contract remains the exact-count `validate` path.
+    pub(crate) fn validate_for_portable_apply(&self) -> Result<PortableConfigurationState> {
+        match self.validate() {
+            Ok(state) => Ok(state.into()),
+            Err(error) if self.active.is_empty() => Err(error),
+            Err(strict) => {
+                let (active, staged) = crate::config_reset::admit_ordinary_maps(self)
+                    .with_context(|| format!("ordinary native apply admission after strict snapshot rejection: {strict:#}"))?;
+                let active = active.context(
+                    "native module publication requires an existing ordinary configuration",
+                )?;
+                crate::portable::validate_native_inventory_bindings(
+                    self,
+                    &active,
+                    staged.as_ref(),
+                )?;
+                let active = uuid::Uuid::parse_str(&active.generation)?;
+                ensure!(!active.is_nil(), "ordinary native active generation is nil");
+                let staged = staged
+                    .map(|versions| uuid::Uuid::parse_str(&versions.generation))
+                    .transpose()?;
+                ensure!(
+                    staged.is_none_or(|generation| !generation.is_nil() && generation != active),
+                    "ordinary native staged generation is nil or reuses the active generation"
+                );
+                Ok(PortableConfigurationState {
+                    active: Some(active),
+                    staged,
+                })
+            }
+        }
+    }
+
     /// Validate initial/applied state, without admitting any schema mutation.
     pub fn validate(&self) -> Result<ConfigurationState> {
         let config = group_rows("Config", &self.active)?;
@@ -216,7 +374,7 @@ impl ConfigurationSnapshot {
         Ok(ConfigurationState { active, staged })
     }
 
-    fn validate_schema(&self) -> Result<()> {
+    pub(crate) fn validate_schema(&self) -> Result<()> {
         let mut ids = BTreeSet::new();
         let mut main = None;
         for row in &self.schema_storage {

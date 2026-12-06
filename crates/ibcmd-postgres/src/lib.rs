@@ -12,7 +12,7 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use sha2::{Digest, Sha256};
 
 /// Where a PostgreSQL database is and who logs in.
@@ -563,7 +563,7 @@ impl PgConnection {
                 _ => continue,
             }
         };
-        let sent = (|| {
+        let sent = (|| -> Result<u64> {
             let count = response.get(1..3).context("short CopyInResponse")?;
             let columns = u16::from_be_bytes(count.try_into()?);
             if response[0] != 1
@@ -573,24 +573,37 @@ impl PgConnection {
                 bail!("expected binary PostgreSQL COPY columns");
             }
             self.send(b'd', b"PGCOPY\n\xff\r\n\0\0\0\0\0\0\0\0\0")?;
-            produce(&mut BinaryCopy {
+            let mut copy = BinaryCopy {
                 connection: self,
                 columns,
                 buffer: Vec::new(),
-            })?;
+                rows: 0,
+            };
+            produce(&mut copy)?;
+            let rows = copy.rows;
             self.send(b'd', &(-1i16).to_be_bytes())?;
-            self.send(b'c', &[])
+            self.send(b'c', &[])?;
+            Ok(rows)
         })();
-        if let Err(error) = sent {
-            self.send(b'f', b"client aborted COPY\0")?;
-            let _ = self.finish_copy();
-            return Err(error);
-        }
-        self.finish_copy()
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(error) => {
+                self.send(b'f', b"client aborted COPY\0")?;
+                let _ = self.finish_copy();
+                return Err(error);
+            }
+        };
+        let completion = self.finish_copy()?;
+        ensure!(
+            completion.as_deref() == Some(format!("COPY {sent}").as_str()),
+            "binary PostgreSQL COPY completion does not confirm {sent} rows: {completion:?}"
+        );
+        Ok(())
     }
 
-    fn finish_copy(&mut self) -> Result<()> {
+    fn finish_copy(&mut self) -> Result<Option<String>> {
         let mut failure = None;
+        let mut completion = None;
         loop {
             let message = self.read_message()?;
             match message.tag {
@@ -600,7 +613,18 @@ impl PgConnection {
                         error_text(&message.body)
                     ))
                 }
-                b'Z' => return failure.map_or(Ok(()), Err),
+                b'C' => match completion_tag(&message.body) {
+                    Ok(tag) if completion.is_none() => completion = Some(tag.to_owned()),
+                    Ok(_) => {
+                        failure.get_or_insert_with(|| {
+                            anyhow!("multiple PostgreSQL COPY completion receipts")
+                        });
+                    }
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                },
+                b'Z' => return failure.map_or(Ok(completion), Err),
                 _ => {}
             }
         }
@@ -681,6 +705,7 @@ pub struct BinaryCopy<'a> {
     connection: &'a mut PgConnection,
     columns: u16,
     buffer: Vec<u8>,
+    rows: u64,
 }
 
 impl BinaryCopy<'_> {
@@ -701,7 +726,12 @@ impl BinaryCopy<'_> {
                 self.buffer.extend_from_slice(bytes);
             }
         }
-        self.connection.send(b'd', &self.buffer)
+        self.connection.send(b'd', &self.buffer)?;
+        self.rows = self
+            .rows
+            .checked_add(1)
+            .context("binary COPY row count overflow")?;
+        Ok(())
     }
 }
 

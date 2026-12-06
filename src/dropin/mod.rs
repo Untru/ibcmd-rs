@@ -31,14 +31,18 @@
 //! 1 for `config apply` only when its metadata check finds errors).
 
 pub mod apply;
-mod create_file_apply;
+mod check;
+mod create_apply;
+mod data_separation;
 mod export_queries;
 mod extension;
 mod file_apply;
 mod first_profile;
+mod generation_id;
 pub mod help;
 pub mod parse;
 mod postgres_apply;
+mod reset;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -82,7 +86,6 @@ pub fn refusal_exit_code(refusal: &Refusal) -> i32 {
         | Refusal::UnsupportedOption { .. }
         | Refusal::UnsupportedServer(_)
         | Refusal::UnsupportedDbms(_)
-        | Refusal::FileInfobase
         | Refusal::ImportArchive(_)
         | Refusal::Unsupported(_) => EXIT_UNSUPPORTED,
     }
@@ -119,20 +122,17 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         }
         // Route the own supported PostgreSQL commands explicitly. A refusal
         // never launches an external implementation.
-        Ok(Invocation::ImportFiles(request)) if is_postgres(&request.common) => {
-            refuse_postgres("infobase config import files")
-        }
         Ok(Invocation::Apply(request)) if postgres_apply::requested(&request.common) => {
             postgres_apply::run(request)
         }
         Ok(Invocation::Create(request)) => run_create(request),
         Ok(Invocation::Export(request)) => run_export(request),
         Ok(Invocation::ExportQuery(request)) => export_queries::run(request),
+        Ok(Invocation::GenerationId(common)) => generation_id::run(common),
+        Ok(Invocation::DataSeparationList(common)) => data_separation::run(common),
+        Ok(Invocation::Check(common)) => check::run(common),
         Ok(Invocation::Import(request)) => run_import(request),
         // Ordinary first File apply uses its own descriptor-bound executor.
-        Ok(Invocation::ImportFiles(request)) if request.common.db_path.is_some() => {
-            refuse_file_infobase()
-        }
         Ok(Invocation::Apply(request)) if request.common.db_path.is_some() => {
             file_apply::run(request)
         }
@@ -140,6 +140,7 @@ pub fn run_infobase(args: &[OsString]) -> i32 {
         Ok(Invocation::Apply(request)) => apply::run(request),
         Ok(Invocation::Save(request)) => run_save(request),
         Ok(Invocation::Load(request)) => run_load(request),
+        Ok(Invocation::Reset(common)) => reset::run(common),
         Err(refusal) => {
             print_refusal(&refusal, &program_name());
             refusal_exit_code(&refusal)
@@ -153,26 +154,6 @@ fn is_postgres(common: &parse::Common) -> bool {
         .dbms
         .as_deref()
         .is_some_and(crate::infobase::is_postgres)
-}
-
-fn refuse_postgres(command: &str) -> i32 {
-    let refusal = Refusal::Unsupported(postgres_refusal(command));
-    print_refusal(&refusal, &program_name());
-    refusal_exit_code(&refusal)
-}
-
-/// A command ibcmd-rs does not run on PostgreSQL yet, from the `--dbms`
-/// flag here or from the settings in the library (`infobase::import_config`).
-pub(crate) fn postgres_refusal(command: &str) -> String {
-    format!(
-        "Команда `{command}` для PostgreSQL не поддерживается в этой версии ibcmd-rs: на PostgreSQL выполняются config export, config import и config load; доступна также config save"
-    )
-}
-
-fn refuse_file_infobase() -> i32 {
-    let refusal = Refusal::FileInfobase;
-    print_refusal(&refusal, &program_name());
-    refusal_exit_code(&refusal)
 }
 
 /// `ibcmd server ...` and the platform's other modes: refused.
@@ -240,11 +221,6 @@ pub fn refusal_message(refusal: &Refusal, program: &str) -> (String, bool) {
             "СУБД `{dbms}` не поддерживается в этой версии ibcmd-rs: поддерживаются MSSQLServer и PostgreSQL"
         ),
         Refusal::UnknownDbms(dbms) => format!("Указанный тип СУБД не поддерживается: '{dbms}'"),
-        Refusal::FileInfobase => {
-            "Эта операция для файловой информационной базы (--db-path) пока не реализована собственным инструментом; \
-поддерживаются полный config export/import/save/load и первичное config apply"
-                .to_string()
-        }
         Refusal::ImportArchive(path) => format!(
             "Импорт конфигурации из архива ({}) {PLANNED}",
             path.display()
@@ -680,19 +656,15 @@ fn run_create(mut request: CreateRequest) -> i32 {
         std::env::var_os("IBCMD_RS_VERBOSE").is_none_or(|value| value != "1"),
     );
     CREATE.start();
-    if request.apply && request.common.db_path.is_none() && !is_postgres(&request.common) {
-        return CREATE.refuse_with(
-            "create --apply пока поддерживается для File и явного PostgreSQL",
-            report.as_deref(),
-        );
-    }
     if request.apply
-        && request.common.db_path.is_none()
-        && let Err(error) = postgres_apply::require_unmanaged_main(&request.common)
+        && let Err(error) = create_apply::preflight(&request.common)
     {
         return CREATE.refuse_with(&format!("{error:#}"), report.as_deref());
     }
     if request.apply {
+        if let Err(error) = create_apply::bind_sql_target(&mut request.common) {
+            return CREATE.fail_with(&format!("{error:#}"), report.as_deref());
+        }
         match first_profile::for_create(&request.common) {
             Ok(Some(platform)) => request.common.platform = Some(platform),
             Ok(None) => {}
@@ -701,21 +673,7 @@ fn run_create(mut request: CreateRequest) -> i32 {
     }
     let args = create_args(&request);
     match crate::infobase_create::create_infobase(&args) {
-        Ok(value) if request.apply && request.common.db_path.is_some() => {
-            create_file_apply::finish(&request, value)
-        }
-        Ok(value) if request.apply => {
-            let result =
-                postgres_apply::execute_create(&request.common, &value).and_then(|applied| {
-                    let mut json = serde_json::to_value(&value)?;
-                    json["apply"] = serde_json::to_value(&applied)?;
-                    Ok(json)
-                });
-            match result {
-                Ok(json) => CREATE.succeed(report.as_deref(), &json),
-                Err(error) => CREATE.fail_with(&format!("База создана и конфигурация загружена, но применение не подтверждено: {error:#}"), report.as_deref()),
-            }
-        }
+        Ok(value) if request.apply => create_apply::finish(&request, value),
         Ok(value) => CREATE.succeed(report.as_deref(), &value),
         Err(error) => CREATE.fail_with(&format!("{error:#}"), report.as_deref()),
     }
@@ -1223,7 +1181,6 @@ mod tests {
         for refusal in [
             Refusal::UnsupportedCommand("infobase config check".to_string()),
             Refusal::UnsupportedDbms("PostgreSQL".to_string()),
-            Refusal::FileInfobase,
             Refusal::Unsupported("Параметр `--sqlcmd` не поддерживается".to_string()),
         ] {
             assert_eq!(refusal_exit_code(&refusal), EXIT_UNSUPPORTED, "{refusal:?}");

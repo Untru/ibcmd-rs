@@ -19610,6 +19610,7 @@ pub mod metadata_child_storage_facts {
         }
     }
 }
+pub mod common_attribute;
 /// Closed legacy record revisions and normalized configuration coordinates.
 pub mod metadata_kind;
 pub mod metadata_record_upgrades;

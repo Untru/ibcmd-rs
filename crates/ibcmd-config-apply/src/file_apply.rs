@@ -9,10 +9,10 @@ use anyhow::{Context, Result, ensure};
 use ibcmd_filedb::{Cell, ConfigRow, Mutation, Row, Timestamp, WriteSession, open_for_write};
 use serde::Serialize;
 
-use crate::portable::{PublicationPlan, plan_first};
+use crate::portable::{ChangeContext, PublicationPlan, plan_change, plan_first};
 use crate::restructure::bootstrap::{BootstrapOptions, BootstrapProfile};
 use crate::snapshot::{
-    ActiveConfiguration, ConfigurationSnapshot, StoredRow, StoredTimestamp,
+    ConfigurationSnapshot, PortableConfigurationState, StageIdentity, StoredRow, StoredTimestamp,
     file::{self, FileSnapshot},
 };
 
@@ -29,6 +29,7 @@ pub struct FileApplyReport {
     pub created_tables: usize,
     pub backup: Option<PathBuf>,
     pub preserved_platform_state: Vec<String>,
+    pub warnings: Vec<String>,
 }
 
 fn report(snapshot: &ConfigurationSnapshot) -> FileApplyReport {
@@ -44,40 +45,83 @@ fn report(snapshot: &ConfigurationSnapshot) -> FileApplyReport {
         created_tables: 0,
         backup: None,
         preserved_platform_state: Vec::new(),
+        warnings: Vec::new(),
     }
 }
 
 /// Plan from the same physical descriptor that will publish the result.
 pub fn apply(path: &Path, profile: Option<BootstrapProfile>) -> Result<FileApplyReport> {
+    apply_with_expected_stage(path, profile, None)
+}
+
+pub fn apply_with_expected_stage(
+    path: &Path,
+    profile: Option<BootstrapProfile>,
+    expected_stage: Option<StageIdentity>,
+) -> Result<FileApplyReport> {
     let mut session = open_for_write(path)?;
-    let source = file::read(&mut session)?;
-    let state = source.configuration.validate()?;
+    let source = file::read_physical(&mut session)?;
+    if let Some(expected) = expected_stage {
+        expected.require_first(&source.configuration)?;
+    }
+    let state = source.configuration.validate_for_portable_apply()?;
     if state.staged.is_none() {
         let mut result = report(&source.configuration);
         result.nothing_to_apply = true;
-        result.generation = match state.active {
-            ActiveConfiguration::Applied(versions) => Some(versions.generation.to_string()),
-            ActiveConfiguration::Uninitialized => None,
-        };
+        result.generation = state.active.map(|generation| generation.to_string());
         return Ok(result);
     }
-    ensure!(
-        state.is_first_application(),
-        "File first publication requires an empty active configuration; an existing-configuration change is not admitted"
-    );
     // Compatibility and the stored descriptor tuple are not the target
     // platform: 8.5.1 can apply configurations at 8.3.27 compatibility.
     // The empty-stage return above is independent of the publication profile.
     let profile = profile.context(
-        "first File publication requires an explicit target platform (--platform=8.3.27 or --platform=8.5.1, or an explicit target setting); XML source version and configuration compatibility do not identify it",
+        "nonempty File stage requires an explicit target platform (--platform=8.3.27 or --platform=8.5.1, or an explicit target setting); XML source version and configuration compatibility do not identify it",
     )?;
     let options = BootstrapOptions {
         profile,
         ..BootstrapOptions::default()
     };
     let now = StoredTimestamp::File(Timestamp::now_local()?.0);
-    let plan = plan_first(&source.configuration, &options, &now)?;
+    let plan = if state.is_first_application() {
+        plan_first(&source.configuration, &options, &now)?
+    } else {
+        let context = read_change_context(&mut session, &source, profile)?;
+        plan_change(&source.configuration, &context, &now)?
+    };
     apply_plan(session, &source, &plan)
+}
+
+/// Read real registration and extension-state facts through the same locked
+/// File descriptor; the opaque context is bound to its entire physical source.
+pub fn read_change_context(
+    session: &mut WriteSession,
+    source: &FileSnapshot,
+    profile: BootstrapProfile,
+) -> Result<ChangeContext> {
+    source.require_current(session)?;
+    // Existing active/pending extension publication is a separate transition.
+    initial::require_environment(session, &source.configuration)?;
+    let mut work = crate::portable::registration_work(&source.configuration)?;
+    for role in ["_ConfigChngR", "_ConfigChngR_ExtProps"] {
+        let names = session
+            .tables()
+            .filter(|table| table.name.eq_ignore_ascii_case(role))
+            .map(|table| table.name.clone())
+            .collect::<Vec<_>>();
+        ensure!(
+            names.len() <= 1,
+            "ambiguous File registration relation {role}"
+        );
+        if let Some(name) = names.first() {
+            work |= !session.rows(name)?.is_empty();
+        }
+    }
+    ChangeContext::verified(
+        &source.configuration,
+        source.source_identity().to_owned(),
+        profile,
+        work,
+    )
 }
 
 /// The backend consumes a shared semantic plan; it does not manufacture schema
@@ -89,18 +133,27 @@ pub fn apply_plan(
 ) -> Result<FileApplyReport> {
     source.require_current(&session)?;
     plan.require_source(&source.configuration)?;
+    plan.require_context_binding(source.source_identity())?;
+    let first = source
+        .configuration
+        .validate_for_portable_apply()?
+        .is_first_application();
     ensure!(
-        source.configuration.validate()?.is_first_application(),
-        "File executor only admits a first configuration publication"
+        first || plan.context_binding().is_some(),
+        "existing File plan has no bound backend context"
     );
     initial::require_environment(&mut session, &source.configuration)?;
     let output = plan.output();
-    let state = output.validate()?;
+    let state = if first {
+        PortableConfigurationState::from(output.validate()?)
+    } else {
+        output.validate_for_portable_apply()?
+    };
     ensure!(
         output.staged.is_empty(),
         "File publication plan leaves a pending stage"
     );
-    let generation_matches = matches!(state.active, ActiveConfiguration::Applied(ref versions) if versions.generation == plan.generation());
+    let generation_matches = state.active == Some(plan.generation());
     ensure!(
         generation_matches,
         "File publication output has a different active generation"
@@ -121,23 +174,33 @@ pub fn apply_plan(
             table: "CONFIGSAVE",
             rows: &stage,
         },
-        Mutation::Config {
+    ];
+    // Preserve pages of unmodified service tables in an existing publication,
+    // rather than rewriting an unchanged physical preimage.
+    if first || output.params != source.configuration.params {
+        mutations.push(Mutation::Config {
             table: "PARAMS",
             rows: &params,
-        },
-        Mutation::Config {
+        });
+    }
+    if first || output.files != source.configuration.files {
+        mutations.push(Mutation::Config {
             table: "FILES",
             rows: &files,
-        },
-        Mutation::Rows {
+        });
+    }
+    if first || output.schema_storage != source.configuration.schema_storage {
+        mutations.push(Mutation::Rows {
             table: "SCHEMASTORAGE",
             rows: &schemas,
-        },
-        Mutation::Rows {
+        });
+    }
+    if first || output.published_schema != source.configuration.published_schema {
+        mutations.push(Mutation::Rows {
             table: "DBSCHEMA",
             rows: &published,
-        },
-    ];
+        });
+    }
     for definition in &definitions {
         ensure!(
             !session
@@ -154,6 +217,7 @@ pub fn apply_plan(
     let mut result = report(output);
     result.generation = Some(plan.generation().to_string());
     result.created_tables = definitions.len();
+    result.warnings = plan.warnings().to_vec();
     result.preserved_platform_state = plan
         .preserved_platform_state()
         .iter()

@@ -22,7 +22,12 @@ pub(super) fn run(request: ApplyRequest) -> i32 {
             println!("[INFO] Обновление конфигурации базы данных не требуется");
             0
         }
-        Ok(value) => APPLY.succeed(report, &value),
+        Ok(value) => {
+            for warning in &value.warnings {
+                eprintln!("[WARN] {warning}");
+            }
+            APPLY.succeed(report, &value)
+        }
         Err(error) => APPLY.fail_with(&format!("{error:#}"), report),
     }
 }
@@ -93,5 +98,5 @@ pub(super) fn execute(
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("no File infobase"))?;
     let profile = super::first_profile::for_existing(common, &config)?;
-    ibcmd_config_apply::file_apply::apply(path, profile)
+    ibcmd_config_apply::file_apply::apply_with_expected_stage(path, profile, request.expected_stage)
 }

@@ -529,6 +529,9 @@ pub struct StageSourceObjectsReport {
     pub before: StorageTableManifest,
     pub after: StorageTableManifest,
     pub versions_blob: GeneratedBlobReport,
+    /// Identity of the whole base-free stage prepared by the writer.
+    #[serde(skip)]
+    pub(crate) expected_stage: Option<ibcmd_config_apply::snapshot::StageIdentity>,
     pub version_replacements: Vec<VersionReplacement>,
     /// What the guard compared with the tree, when it ran.
     pub verification: Option<StageVerification>,
@@ -4460,6 +4463,7 @@ fn stage_source_objects_patch(
             bytes: patched_versions.blob.len(),
             sha256: patched_versions.output_sha256,
         },
+        expected_stage: None,
         version_replacements: patched_versions.replacements,
         verification,
         overrides,
@@ -7366,16 +7370,37 @@ fn pack_module_body_source_with_source(
 ) -> Result<PreparedModuleBody> {
     let bytes = read_stage_source(source, path)
         .with_context(|| format!("failed to read module body source {}", path.display()))?;
+    pack_module_body_bytes(path, body_id, axes, &bytes)
+}
+
+/// A selected module uses precisely the same compiler as the MSSQL stage,
+/// but consumes the bytes already held by the selected import operation.
+pub(crate) fn pack_selected_module_body(
+    path: &Path,
+    body_id: &str,
+    metadata_xml: &[u8],
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
+    let axes = mssql_compile_axes_from_metadata_xml(metadata_xml)?;
+    Ok(pack_module_body_bytes(path, body_id, &axes, bytes)?.blob)
+}
+
+fn pack_module_body_bytes(
+    path: &Path,
+    body_id: &str,
+    axes: &CompileAxes,
+    bytes: &[u8],
+) -> Result<PreparedModuleBody> {
     let is_container = path.extension().and_then(|extension| extension.to_str()) == Some("bin");
     let classification = compile_mssql_source(
         axes,
         body_id,
         &path.to_string_lossy(),
         if is_container {
-            SourcePayload::ModuleContainer { container: &bytes }
+            SourcePayload::ModuleContainer { container: bytes }
         } else {
             SourcePayload::ModuleText {
-                text: &bytes,
+                text: bytes,
                 info: None,
             }
         },
@@ -7392,7 +7417,7 @@ fn pack_module_body_source_with_source(
         }
     };
     let text_bytes = if is_container {
-        pack_module_blob_container_bytes(&bytes)?.text_bytes
+        pack_module_blob_container_bytes(bytes)?.text_bytes
     } else {
         bytes.len()
     };
@@ -7640,7 +7665,7 @@ fn source_xml_version(path: &Path) -> Result<Option<String>> {
         .with_context(|| format!("failed to read source XML version from {}", path.display()))
 }
 
-fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>> {
+pub(crate) fn source_xml_version_from_bytes(xml: &[u8]) -> Result<Option<String>> {
     let mut reader = Reader::from_reader(xml);
     let mut buffer = Vec::new();
 
@@ -9772,6 +9797,17 @@ fn bulk_stage_part_count(rows: &[BulkStageRow<'_>]) -> usize {
     rows.iter()
         .map(|row| row.blob.len().div_ceil(CONFIG_ROW_PART_BYTES).max(1))
         .sum()
+}
+
+/// A base-free stage writes all source parts with attributes zero. Derive
+/// its receipt from the very same bulk parts sent to the SQL writer.
+fn base_free_stage_identity(
+    rows: &[BulkStageRow<'_>],
+) -> Result<ibcmd_config_apply::snapshot::StageIdentity> {
+    ibcmd_config_apply::snapshot::StageIdentity::from_parts(rows.iter().flat_map(|row| {
+        bulk_stage_parts(row.blob, CONFIG_ROW_PART_BYTES)
+            .map(move |(part, bytes)| (row.file_name, part as u32, 0, row.blob.len() as u64, bytes))
+    }))
 }
 
 fn write_bulk_stage_rows_in_parts(

@@ -9,6 +9,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+#[path = "support/selected_postgres.rs"]
+mod selected_postgres;
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase")
 }
@@ -175,6 +178,435 @@ fn run_without_platform_with_config(args: &[std::ffi::OsString], config: Option<
     command.output().expect("run platform-free ibcmd-rs")
 }
 
+#[test]
+fn own_portable_import_files_stages_only_existing_module_on_both_profiles() {
+    const OWNER: &str = "CommonModules/ФайловаяБазаПроверка.xml";
+    const BODY: &str = "CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl";
+    const UUID: &str = "6d1c2a0e-1cd0-4f00-9a00-000000000001";
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("selected-module");
+        let source = dir.join("source");
+        let template = fixtures().join(if modern {
+            "tiny-source"
+        } else {
+            "empty-xml-8.3.27"
+        });
+        for (relative, bytes) in files(&template) {
+            let path = source.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        if !modern {
+            let path = source.join("Configuration.xml");
+            let root = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                root.replace(
+                    "</ChildObjects>",
+                    "<CommonModule>ФайловаяБазаПроверка</CommonModule></ChildObjects>",
+                ),
+            )
+            .unwrap();
+            let owner = fs::read_to_string(fixtures().join("tiny-source").join(OWNER)).unwrap();
+            fs::create_dir_all(source.join(BODY).parent().unwrap()).unwrap();
+            fs::write(
+                source.join(OWNER),
+                owner
+                    .replace("version=\"2.21\"", "version=\"2.20\"")
+                    .replace(
+                        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                        "",
+                    ),
+            )
+            .unwrap();
+            fs::copy(fixtures().join("tiny-source").join(BODY), source.join(BODY)).unwrap();
+        }
+        let db = dir.join("base");
+        let dbarg = db_path(&db);
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            source.clone().into_os_string(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--dynamic=disable".into(),
+        ]));
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        let before_rows = stored.config_rows("CONFIG").unwrap();
+        assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        drop(stored);
+        let postgres_preimage = {
+            let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+            ibcmd_config_apply::snapshot::file::read_for_selected_stage(&mut session)
+                .unwrap()
+                .configuration
+        };
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let sparse = dir.join("sparse");
+        fs::create_dir_all(sparse.join(BODY).parent().unwrap()).unwrap();
+        let original_owner = fs::read_to_string(source.join(OWNER)).unwrap();
+        let changed_owner = original_owner.replace(
+            "<Comment/>",
+            "<Comment>unselected descriptor edit</Comment>",
+        );
+        fs::write(sparse.join(OWNER), &changed_owner).unwrap();
+        let mut body = fs::read(source.join(BODY)).unwrap();
+        body.extend_from_slice(b"\r\n// selected import\r\n");
+        fs::write(sparse.join(BODY), &body).unwrap();
+        let mut base = std::ffi::OsString::from("--base-dir=");
+        base.push(&sparse);
+        let args = vec![
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            "files".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            base,
+            "--partial".into(),
+            BODY.into(),
+        ];
+        // A source owner with the wrong identity cannot stage a body into an
+        // unrelated existing Config row, even with verification disabled.
+        let wrong_owner = changed_owner.replace(UUID, "6d1c2a0e-1cd0-4f00-9a00-000000000002");
+        fs::write(sparse.join(OWNER), wrong_owner).unwrap();
+        let old_backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+        let mut unchecked = args.clone();
+        unchecked.insert(unchecked.len() - 1, "--no-check".into());
+        assert!(!run_without_platform(&unchecked).status.success());
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+            old_backup
+        );
+        fs::write(sparse.join(OWNER), &changed_owner).unwrap();
+        // Refusal must use the Params identity, not just a Config inventory.
+        let dynamic = dir.join("dynamic-params-base");
+        fs::create_dir(&dynamic).unwrap();
+        fs::write(dynamic.join("1Cv8.1CD"), &before).unwrap();
+        let mut params = ibcmd_filedb::FileDb::open(&dynamic)
+            .unwrap()
+            .config_rows("PARAMS")
+            .unwrap();
+        let mut alias = params.first().unwrap().clone();
+        alias.file_name = "sample_DYNUPDATE_history".into();
+        params.push(alias);
+        ibcmd_filedb::open_for_write(&dynamic)
+            .unwrap()
+            .replace("PARAMS", &params)
+            .unwrap();
+        let dynamic_before = fs::read(dynamic.join("1Cv8.1CD")).unwrap();
+        let dynamic_backup = fs::read(ibcmd_filedb::backup_file(&dynamic)).unwrap();
+        let mut dynamic_args = args.clone();
+        dynamic_args[4] = db_path(&dynamic);
+        assert!(
+            !run_without_platform(&dynamic_args).status.success(),
+            "unresolved Params dynamic alias admitted"
+        );
+        assert_eq!(fs::read(dynamic.join("1Cv8.1CD")).unwrap(), dynamic_before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&dynamic)).unwrap(),
+            dynamic_backup
+        );
+        let malformed = dir.join("zero-versions-count");
+        fs::create_dir(&malformed).unwrap();
+        fs::write(malformed.join("1Cv8.1CD"), &before).unwrap();
+        let mut rows = before_rows.clone();
+        let versions = rows
+            .iter_mut()
+            .find(|row| row.file_name == "versions")
+            .unwrap();
+        let plain = ibcmd_module_blob::inflate_raw(&versions.binary).unwrap();
+        let mut text = String::from_utf8(plain).unwrap();
+        let start = text.find("{1,").unwrap() + 3;
+        let end = start + text[start..].find(',').unwrap();
+        text.replace_range(start..end, "0");
+        versions.binary = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+        versions.data_size = versions.binary.len() as u64;
+        ibcmd_filedb::open_for_write(&malformed)
+            .unwrap()
+            .replace("CONFIG", &rows)
+            .unwrap();
+        let malformed_before = fs::read(malformed.join("1Cv8.1CD")).unwrap();
+        let malformed_backup = fs::read(ibcmd_filedb::backup_file(&malformed)).unwrap();
+        let mut malformed_args = args.clone();
+        malformed_args[4] = db_path(&malformed);
+        assert!(
+            !run_without_platform(&malformed_args).status.success(),
+            "zero versions count admitted"
+        );
+        assert_eq!(
+            fs::read(malformed.join("1Cv8.1CD")).unwrap(),
+            malformed_before
+        );
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&malformed)).unwrap(),
+            malformed_backup
+        );
+        ok(&run_without_platform(&args));
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert_eq!(stored.config_rows("CONFIG").unwrap(), before_rows);
+        let staged = stored.config_rows("CONFIGSAVE").unwrap();
+        let actual: std::collections::BTreeSet<_> =
+            staged.iter().map(|row| row.file_name.as_str()).collect();
+        let module_body = format!("{UUID}.0");
+        assert_eq!(
+            actual,
+            [UUID, module_body.as_str(), "root", "version", "versions"]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            staged.iter().find(|r| r.file_name == UUID).unwrap().binary,
+            before_rows
+                .iter()
+                .find(|r| r.file_name == UUID)
+                .unwrap()
+                .binary
+        );
+        let active_entries = before_rows
+            .iter()
+            .map(|row| (row.file_name.clone(), row.binary.clone()))
+            .collect::<Vec<_>>();
+        let mut effective = active_entries.iter().cloned().collect::<BTreeMap<_, _>>();
+        effective.extend(
+            staged
+                .iter()
+                .map(|row| (row.file_name.clone(), row.binary.clone())),
+        );
+        let old_versions = ibcmd_dump::mssql_dump::stored_config_versions(&active_entries).unwrap();
+        let new_versions = ibcmd_dump::mssql_dump::stored_config_versions(
+            &effective.into_iter().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(old_versions.len(), new_versions.len());
+        for (name, generation) in old_versions {
+            if name == UUID || name == module_body {
+                assert_ne!(generation, new_versions[&name]);
+            } else {
+                assert_eq!(generation, new_versions[&name]);
+            }
+        }
+        drop(stored);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        exercise_postgres_selected(platform, &sparse, BODY, postgres_preimage, &staged);
+        let exported = dir.join("export");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            exported.clone().into_os_string(),
+        ]));
+        assert!(
+            fs::read_to_string(exported.join(BODY))
+                .unwrap()
+                .contains("// selected import")
+        );
+        assert!(
+            !fs::read_to_string(exported.join(OWNER))
+                .unwrap()
+                .contains("unselected descriptor edit")
+        );
+        let staged_file = fs::read(db.join("1Cv8.1CD")).unwrap();
+        assert!(!run_without_platform(&args).status.success());
+        let mut missing = args.clone();
+        *missing.last_mut().unwrap() = "CommonModules/Absent/Ext/Module.bsl".into();
+        ok(&run_without_platform(&missing));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), staged_file);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+
+        // A listed measured descriptor expands to the bodies in its source
+        // directory. Start from the same active configuration, not the
+        // occupied stage, and verify the two selected files are reproduced.
+        let second = dir.join("descriptor-base");
+        fs::create_dir(&second).unwrap();
+        fs::write(second.join("1Cv8.1CD"), &before).unwrap();
+        let mut descriptor = args.clone();
+        descriptor[4] = db_path(&second);
+        *descriptor.last_mut().unwrap() = OWNER.into();
+        ok(&run_without_platform(&descriptor));
+        let mut stored = ibcmd_filedb::FileDb::open(&second).unwrap();
+        assert_eq!(stored.config_rows("CONFIG").unwrap(), before_rows);
+        assert_eq!(
+            stored
+                .config_rows("CONFIGSAVE")
+                .unwrap()
+                .iter()
+                .map(|r| r.file_name.clone())
+                .collect::<std::collections::BTreeSet<_>>(),
+            actual.into_iter().map(str::to_owned).collect()
+        );
+        drop(stored);
+        let descriptor_export = dir.join("descriptor-export");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            db_path(&second),
+            platform_arg,
+            descriptor_export.clone().into_os_string(),
+        ]));
+        assert!(
+            fs::read_to_string(descriptor_export.join(OWNER))
+                .unwrap()
+                .contains("unselected descriptor edit")
+        );
+        assert!(
+            fs::read_to_string(descriptor_export.join(BODY))
+                .unwrap()
+                .contains("// selected import")
+        );
+    }
+}
+
+fn exercise_postgres_selected(
+    platform: &str,
+    sparse: &Path,
+    body: &str,
+    preimage: ibcmd_config_apply::snapshot::ConfigurationSnapshot,
+    file_stage: &[ibcmd_filedb::ConfigRow],
+) {
+    use selected_postgres::Case;
+    for case in [
+        Case::Complete,
+        Case::UncountedNativeTail,
+        Case::InvalidInventory,
+        Case::ZeroVersionsCount,
+        Case::NilGeneration,
+        Case::SignedRoot,
+        Case::DynamicParamsAlias,
+        Case::InvalidRelation,
+        Case::Occupied,
+        Case::WrongCopiedCount,
+        Case::WrongPostimage,
+        Case::RolledBackCommit,
+    ] {
+        let (address, worker) = selected_postgres::start(preimage.clone(), case);
+        let mut base = std::ffi::OsString::from("--base-dir=");
+        base.push(sparse);
+        let output = run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            "files".into(),
+            "--dbms=PostgreSQL".into(),
+            format!("--db-server={address}").into(),
+            "--db-name=synthetic_selected".into(),
+            "--db-user=synthetic".into(),
+            "--db-pwd=synthetic".into(),
+            format!("--platform={platform}").into(),
+            base,
+            "--partial".into(),
+            body.into(),
+        ]);
+        if matches!(case, Case::Complete | Case::UncountedNativeTail) {
+            ok(&output);
+        } else {
+            assert!(!output.status.success(), "{case:?} unexpectedly succeeded");
+        }
+        let receipt = worker.join().unwrap();
+        assert!(receipt.queries.iter().all(|query| {
+            [
+                "SELECT",
+                "BEGIN",
+                "LOCK TABLE",
+                "SET LOCAL",
+                "COPY public.\"configsave\"",
+                "COMMIT",
+                "ROLLBACK",
+            ]
+            .iter()
+            .any(|prefix| query.starts_with(prefix))
+        }));
+        match case {
+            Case::InvalidRelation => {
+                assert_eq!(receipt.queries.len(), 1);
+                assert!(receipt.copied.is_empty());
+            }
+            Case::Occupied
+            | Case::InvalidInventory
+            | Case::NilGeneration
+            | Case::SignedRoot
+            | Case::DynamicParamsAlias
+            | Case::ZeroVersionsCount => {
+                assert!(receipt.copied.is_empty());
+                assert_eq!(receipt.queries.last().map(String::as_str), Some("ROLLBACK"));
+            }
+            _ => {
+                assert_eq!(receipt.copied.len(), file_stage.len());
+                for pg in receipt.copied {
+                    let file = file_stage
+                        .iter()
+                        .find(|row| row.file_name == pg.name && row.part_no == pg.part)
+                        .expect("unexpected selected PostgreSQL row");
+                    if pg.name != "versions" {
+                        assert_eq!(pg.bytes, file.binary);
+                        assert_eq!(pg.data_size, file.data_size);
+                    } else if case == Case::UncountedNativeTail {
+                        assert_eq!(
+                            selected_postgres::versions_count(&pg.bytes) + 1,
+                            selected_postgres::versions_count(&file.binary)
+                        );
+                    }
+                    assert_eq!(pg.attributes, file.attributes);
+                }
+                assert_eq!(
+                    receipt.queries.last().map(String::as_str),
+                    Some(
+                        if matches!(
+                            case,
+                            Case::Complete | Case::UncountedNativeTail | Case::RolledBackCommit
+                        ) {
+                            "COMMIT"
+                        } else {
+                            "ROLLBACK"
+                        }
+                    )
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn postgres_import_files_all_missing_partial_never_connects() {
+    let root = scratch("postgres-selected-noop");
+    let mut base = std::ffi::OsString::from("--base-dir=");
+    base.push(&root.0);
+    // No PostgreSQL service is needed to report a missing selection.
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "import".into(),
+        "files".into(),
+        "--dbms=PostgreSQL".into(),
+        "--db-server=127.0.0.1:1".into(),
+        "--db-name=synthetic_noop".into(),
+        base,
+        "--partial".into(),
+        "CommonModules/Absent/Ext/Module.bsl".into(),
+    ]));
+}
+
 fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {
     let fixture = fixtures();
     let src = dir.join("source");
@@ -260,6 +692,22 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
             "--locale=en_US".into(),
             "--create-database".into(),
         ]));
+        let check_metadata = || {
+            let file = db.join("1Cv8.1CD");
+            let before = fs::read(&file).unwrap();
+            let backup = ibcmd_filedb::backup_file(&db);
+            let backup_before = fs::read(&backup).ok();
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "check".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+            ]));
+            assert_eq!(fs::read(file).unwrap(), before);
+            assert_eq!(fs::read(backup).ok(), backup_before);
+        };
+        check_metadata();
         ok(&run_without_platform(&[
             "infobase".into(),
             "config".into(),
@@ -268,6 +716,7 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
             platform_arg.clone(),
             source.into_os_string(),
         ]));
+        check_metadata();
         let staged_export = dir.join("staged");
         ok(&run_without_platform(&[
             "infobase".into(),
@@ -319,6 +768,7 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
             assert_eq!(stored.verify_table_indexes(&name).unwrap(), 0);
         }
         drop(stored);
+        check_metadata();
         let active_export = dir.join("active");
         ok(&run_without_platform(&[
             "infobase".into(),
@@ -332,6 +782,366 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
         let active = fs::read(db.join("1Cv8.1CD")).unwrap();
         ok(&run_without_platform(&args));
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), active);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+    }
+}
+
+#[test]
+fn own_file_existing_module_apply_on_both_exact_profiles() {
+    exercise_file_existing_module_apply(false);
+}
+
+#[test]
+fn own_file_existing_module_apply_accepts_native_counted_prefix_on_both_profiles() {
+    exercise_file_existing_module_apply(true);
+}
+
+/// Reproduce the native ordinary database map from #390: no embedded
+/// service pairs and a measured one-/two-pair count deficit. Every physical
+/// object and body entry is retained; this is not a generated first map.
+fn native_counted_prefix(rows: &mut [ibcmd_filedb::ConfigRow], deficit: usize) {
+    let row = rows
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    let plain =
+        ibcmd_restructure::configuration_service::inflate_complete_row(&row.binary).unwrap();
+    let mut versions =
+        ibcmd_restructure::configuration_service::parse_versions_plain(&plain).unwrap();
+    versions
+        .entries
+        .retain(|name, _| !matches!(name.as_str(), "root" | "version" | "versions"));
+    let count = versions.entries.len() + 1 - deficit;
+    assert!(count > 0);
+    let mut text = format!("\u{feff}{{1,{count},\"\",{}", versions.generation);
+    for (name, generation) in versions.entries {
+        text.push_str(&format!(",\"{name}\",{generation}"));
+    }
+    text.push('}');
+    row.binary = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+    row.data_size = row.binary.len() as u64;
+}
+
+fn assert_refused_apply_preserves_file(db: &Path, platform: &std::ffi::OsString) {
+    let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let backup = fs::read(ibcmd_filedb::backup_file(db)).unwrap();
+    let result = run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "apply".into(),
+        db_path(db),
+        platform.clone(),
+        "--dynamic=disable".into(),
+    ]);
+    assert!(
+        !result.status.success(),
+        "inconsistent ordinary stage was published"
+    );
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(db)).unwrap(), backup);
+}
+
+fn corrupt_native_prefix(
+    rows: &mut [ibcmd_filedb::ConfigRow],
+    what: &str,
+    active_generation: &str,
+) {
+    let row = rows
+        .iter_mut()
+        .find(|row| row.file_name == "versions")
+        .unwrap();
+    let plain =
+        ibcmd_restructure::configuration_service::inflate_complete_row(&row.binary).unwrap();
+    let mut text = String::from_utf8(plain).unwrap();
+    match what {
+        "count" => {
+            let map =
+                ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
+                    text.as_bytes(),
+                )
+                .unwrap();
+            let start = text.find("{1,").unwrap() + 3;
+            let end = start + text[start..].find(',').unwrap();
+            text.replace_range(start..end, &(map.entries.len() + 2).to_string());
+        }
+        "unbound" => {
+            assert_eq!(text.pop(), Some('}'));
+            text.push_str(
+                ",\"00000000-0000-4000-8000-000000000099\",00000000-0000-4000-8000-000000000098}",
+            );
+        }
+        "reuse" => {
+            let start = text.find(",\"\",").unwrap() + 4;
+            text.replace_range(start..start + 36, active_generation);
+        }
+        _ => unreachable!(),
+    }
+    row.binary = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+    row.data_size = row.binary.len() as u64;
+}
+
+fn exercise_file_existing_module_apply(native_prefix: bool) {
+    use ibcmd_filedb::{
+        Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
+    };
+    for platform in ["8.3.27.2214", "8.5.1.1529"] {
+        let dir = scratch("existing-module-apply");
+        let db = dir.join("base");
+        let dbarg = db_path(&db);
+        let platformarg = std::ffi::OsString::from(format!("--platform={platform}"));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platformarg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        let source = dir.join("source");
+        let mut input = files(&fixtures().join("tiny-source"));
+        if platform.starts_with("8.3.") {
+            input.retain(|path, _| path.starts_with("CommonModules/"));
+            input.extend(files(&fixtures().join("empty-xml-8.3.27")));
+            input.remove("ConfigDumpInfo.xml");
+            let configuration = input.get_mut("Configuration.xml").unwrap();
+            *configuration = String::from_utf8(configuration.clone())
+                .unwrap()
+                .replace(
+                    "</ChildObjects>",
+                    "<CommonModule>ФайловаяБазаПроверка</CommonModule></ChildObjects>",
+                )
+                .into_bytes();
+        }
+        for (path, mut content) in input {
+            if platform.starts_with("8.3.") && path.ends_with(".xml") {
+                content = String::from_utf8(content)
+                    .unwrap()
+                    .replace("version=\"2.21\"", "version=\"2.20\"")
+                    .replace(
+                        " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                        "",
+                    )
+                    .into_bytes();
+            }
+            let target = source.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, content).unwrap();
+        }
+        let import = |path: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                dbarg.clone(),
+                platformarg.clone(),
+                path.to_owned().into_os_string(),
+            ])
+        };
+        let apply = || {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                dbarg.clone(),
+                platformarg.clone(),
+                "--dynamic=disable".into(),
+            ])
+        };
+        let export = |path: &Path| {
+            run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                dbarg.clone(),
+                platformarg.clone(),
+                path.to_owned().into_os_string(),
+            ])
+        };
+        ok(&import(&source));
+        if native_prefix {
+            // Native prefix admission only applies to an existing ordinary
+            // database; an own generated first map must retain exact count.
+            let rejected = dir.join("native-prefix-first-refusal");
+            fs::create_dir(&rejected).unwrap();
+            fs::copy(db.join("1Cv8.1CD"), rejected.join("1Cv8.1CD")).unwrap();
+            let mut session = ibcmd_filedb::open_for_write(&rejected).unwrap();
+            let mut stage = session.config_rows("CONFIGSAVE").unwrap();
+            native_counted_prefix(&mut stage, 1);
+            session.replace("CONFIGSAVE", &stage).unwrap();
+            assert_refused_apply_preserves_file(&rejected, &platformarg);
+        }
+        ok(&apply());
+
+        // Ordinary unrelated user data and an index must be preserved exactly.
+        let definition = TableDefinition {
+            name: "APPLYCONTROL".into(),
+            fields: vec![Field {
+                name: "ID".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            }],
+            indexes: vec![IndexDefinition {
+                name: "CONTROLKEY".into(),
+                unique: true,
+                fields: vec![IndexField {
+                    name: "ID".into(),
+                    length: 16,
+                }],
+            }],
+        };
+        let control = vec![vec![Cell::Binary(vec![17; 16])]];
+        ibcmd_filedb::open_for_write(&db)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &control,
+            }])
+            .unwrap();
+        let baseline = dir.join("before-export");
+        ok(&export(&baseline));
+        let expected_before = files(&baseline);
+        let (path, content) = expected_before
+            .iter()
+            .find(|(path, _)| path.ends_with("/Module.bsl"))
+            .unwrap();
+        let text = String::from_utf8(content.clone()).unwrap();
+        let changed = text.replace("Возврат 42;", "Возврат 43;");
+        assert_ne!(text, changed);
+        fs::write(baseline.join(path), changed.as_bytes()).unwrap();
+        // Import the fresh own export using normal verification (not a native fallback).
+        ok(&import(&baseline));
+        if native_prefix {
+            let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+            let mut active = session.config_rows("CONFIG").unwrap();
+            let mut staged = session.config_rows("CONFIGSAVE").unwrap();
+            native_counted_prefix(&mut active, 1);
+            native_counted_prefix(&mut staged, 2);
+            session
+                .replace_tables(&[("CONFIG", &active), ("CONFIGSAVE", &staged)])
+                .unwrap();
+            let active_versions = active
+                .iter()
+                .find(|row| row.file_name == "versions")
+                .unwrap();
+            let active_map =
+                ibcmd_restructure::configuration_service::parse_native_database_versions_plain(
+                    &ibcmd_restructure::configuration_service::inflate_complete_row(
+                        &active_versions.binary,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            for what in ["count", "unbound", "reuse", "compatibility"] {
+                let rejected = dir.join(format!("native-prefix-{what}-refusal"));
+                fs::create_dir(&rejected).unwrap();
+                fs::copy(db.join("1Cv8.1CD"), rejected.join("1Cv8.1CD")).unwrap();
+                let mut session = ibcmd_filedb::open_for_write(&rejected).unwrap();
+                let mut active = session.config_rows("CONFIG").unwrap();
+                let mut stage = session.config_rows("CONFIGSAVE").unwrap();
+                if what == "compatibility" {
+                    let wrong = if platform.starts_with("8.3.") {
+                        "{{216,0,{80324,0}}}"
+                    } else {
+                        "{{216,0,{80327,0}}}"
+                    };
+                    for row in active
+                        .iter_mut()
+                        .chain(&mut stage)
+                        .filter(|row| row.file_name == "version")
+                    {
+                        row.binary = ibcmd_module_blob::deflate_raw(wrong.as_bytes()).unwrap();
+                        row.data_size = row.binary.len() as u64;
+                    }
+                } else {
+                    corrupt_native_prefix(&mut stage, what, &active_map.generation);
+                }
+                session
+                    .replace_tables(&[("CONFIG", &active), ("CONFIGSAVE", &stage)])
+                    .unwrap();
+                assert_refused_apply_preserves_file(&rejected, &platformarg);
+            }
+        }
+        let staged_export = dir.join("staged-export");
+        ok(&export(&staged_export));
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        let params = stored.config_rows("PARAMS").unwrap();
+        let schema = stored.rows("DBSCHEMA").unwrap();
+        let schema_storage = stored.rows("SCHEMASTORAGE").unwrap();
+        let mut staged = stored.config_rows("CONFIGSAVE").unwrap();
+        let mut expected_active = stored.config_rows("CONFIG").unwrap();
+        let renamed = staged
+            .iter()
+            .map(|row| row.file_name.to_lowercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        expected_active.retain(|row| !renamed.contains(&row.file_name.to_lowercase()));
+        staged.retain(|row| !row.file_name.eq_ignore_ascii_case("deleted"));
+        expected_active.extend(staged);
+        let original_files = stored.config_rows("FILES").unwrap();
+        let mobile = original_files
+            .iter()
+            .filter(|r| r.file_name.eq_ignore_ascii_case("MobileVersions.dat"))
+            .cloned()
+            .collect::<Vec<_>>();
+        let retained_files = original_files
+            .into_iter()
+            .filter(|r| !r.file_name.eq_ignore_ascii_case("MobileVersions.dat"))
+            .collect::<Vec<_>>();
+        assert_eq!(stored.verify_table_indexes("APPLYCONTROL").unwrap(), 1);
+        drop(stored);
+
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&apply());
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        let mut actual_active = stored.config_rows("CONFIG").unwrap();
+        let sort = |rows: &mut Vec<ibcmd_filedb::ConfigRow>| {
+            rows.sort_by_key(|r| (r.file_name.to_lowercase(), r.part_no))
+        };
+        sort(&mut expected_active);
+        sort(&mut actual_active);
+        assert_eq!(
+            actual_active, expected_active,
+            "{platform} exact stage headers and retained rows"
+        );
+        assert_eq!(stored.config_rows("PARAMS").unwrap(), params);
+        assert_eq!(stored.rows("DBSCHEMA").unwrap(), schema);
+        assert_eq!(stored.rows("SCHEMASTORAGE").unwrap(), schema_storage);
+        let mut next_files = stored.config_rows("FILES").unwrap();
+        let next_mobile = next_files
+            .iter()
+            .filter(|r| r.file_name.eq_ignore_ascii_case("MobileVersions.dat"))
+            .cloned()
+            .collect::<Vec<_>>();
+        next_files.retain(|r| !r.file_name.eq_ignore_ascii_case("MobileVersions.dat"));
+        assert_eq!(next_files, retained_files);
+        assert!(!mobile.is_empty());
+        assert_ne!(next_mobile, mobile);
+        assert_eq!(stored.rows("APPLYCONTROL").unwrap(), control);
+        assert_eq!(stored.verify_table_indexes("APPLYCONTROL").unwrap(), 1);
+        drop(stored);
+        let output = dir.join("active-export");
+        ok(&export(&output));
+        assert_same_tree(&staged_export, &output, &[]);
+        assert_eq!(fs::read(output.join(path)).unwrap(), changed.as_bytes());
+        let applied = fs::read(db.join("1Cv8.1CD")).unwrap();
+        if native_prefix {
+            // Empty-stage native repeat is read-only and does not infer or
+            // require the target profile used for the preceding publication.
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                dbarg.clone(),
+                "--dynamic=disable".into(),
+            ]));
+        } else {
+            ok(&apply());
+        }
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), applied);
         assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
     }
 }
@@ -1600,6 +2410,509 @@ fn a_cf_loaded_into_a_file_infobase_is_staged_whole() {
     let out = dir.join("xml");
     ok(&export(&db, &out));
     assert_same_tree(&fixtures().join("tiny-xml"), &out, &["ConfigDumpInfo.xml"]);
+}
+
+/// The ordinary database command cannot discover a native platform or use
+/// the user's configured default target during these regressions.
+fn cf_source_command(case: &Path, args: &[std::ffi::OsString]) -> Output {
+    let settings = case.join("empty.toml");
+    fs::write(&settings, b"").unwrap();
+    Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+        .current_dir(case)
+        .env("PATH", "")
+        .env("IBCMD_RS_CONFIG", settings)
+        .env_remove("IBCMD_RS_PLATFORM")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn packed_cf_rows(path: &Path) -> (u32, BTreeMap<String, Vec<u8>>) {
+    use ibcmd_cf::archive::decode_packed_archive;
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    let source = fs::File::open(path).unwrap();
+    let limits = ResourceLimits::for_input_bytes(source.metadata().unwrap().len());
+    let archive = decode_packed_archive(
+        source,
+        limits,
+        StorageProfileId::parse("storage:test").unwrap(),
+    )
+    .unwrap();
+    let (metadata, _, entries) = archive.into_parts();
+    (
+        metadata.storage_version(),
+        entries
+            .into_iter()
+            .map(|entry| entry.into_parts())
+            .collect(),
+    )
+}
+
+fn load_cf_without_native(case: &Path, db: &Path, cf: &Path, platform: &str) -> Output {
+    cf_source_command(
+        case,
+        &[
+            "infobase".into(),
+            "config".into(),
+            "load".into(),
+            db_path(db),
+            format!("--platform={platform}").into(),
+            cf.as_os_str().to_owned(),
+        ],
+    )
+}
+
+#[test]
+fn ordinary_cf_load_expands_native_service_versions() {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    let dir = scratch("native-cf-service-versions");
+    let cf = fixtures().join("tiny.cf");
+    let (_, archived) = packed_cf_rows(&cf);
+    let original =
+        parse_versions_plain(&inflate_complete_row(&archived["versions"]).unwrap()).unwrap();
+    assert!(!original.entries.contains_key("versions"));
+    let db = infobase(&dir, "empty");
+    ok(&load_cf_without_native(&dir, &db, &cf, "8.5.1.1529"));
+    let mut staged = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = staged.config_rows("CONFIGSAVE").unwrap();
+    for (name, bytes) in &archived {
+        let row = rows.iter().find(|row| &row.file_name == name).unwrap();
+        if name != "versions" {
+            assert_eq!(&row.binary, bytes);
+        }
+    }
+    let versions = rows.iter().find(|row| row.file_name == "versions").unwrap();
+    let converted = parse_versions_plain(&inflate_complete_row(&versions.binary).unwrap()).unwrap();
+    converted
+        .validate_exact_inventory(&archived.keys().cloned().collect())
+        .unwrap();
+    assert_eq!(converted.generation, original.generation);
+    for (name, version) in &original.entries {
+        assert_eq!(&converted.entries[name], version);
+    }
+    let nil = ibcmd_restructure::brace::NIL_UUID;
+    assert_eq!(converted.entries["root"], nil);
+    assert_eq!(converted.entries["version"], nil);
+    assert_ne!(converted.entries["versions"], nil);
+    assert_ne!(converted.entries["versions"], original.generation);
+}
+
+#[test]
+fn ordinary_cf_load_roundtrips_retained_native_and_own_archives_on_both_profiles() {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_versions_plain};
+    let dir = scratch("cf-load-both-profiles");
+    let inputs = [
+        (
+            "8.3.27.2214",
+            fixtures().join("../external/config_compat/c10_e27/input.cf"),
+        ),
+        ("8.5.1.1529", fixtures().join("tiny.cf")),
+    ];
+    for (platform, native_cf) in inputs {
+        let case = dir.join(platform);
+        fs::create_dir(&case).unwrap();
+        let reference = case.join("cf-export");
+        ok(&cf_source_command(
+            &case,
+            &[
+                "cf".into(),
+                "export".into(),
+                format!("--platform={platform}").into(),
+                native_cf.as_os_str().to_owned(),
+                reference.as_os_str().to_owned(),
+            ],
+        ));
+        let native_input = fs::read(&native_cf).unwrap();
+        let own_cf = case.join("own.cf");
+        for (index, input) in [&native_cf, &own_cf].into_iter().enumerate() {
+            let db = case.join(format!("db-{index}"));
+            ok(&cf_source_command(
+                &case,
+                &[
+                    "infobase".into(),
+                    "create".into(),
+                    "--create-database".into(),
+                    db_path(&db),
+                    format!("--platform={platform}").into(),
+                ],
+            ));
+            let (_, archive) = packed_cf_rows(input);
+            let input_before = fs::read(input).unwrap();
+            ok(&load_cf_without_native(&case, &db, input, platform));
+            let mut image = ibcmd_filedb::FileDb::open(&db).unwrap();
+            let rows = image.config_rows("CONFIGSAVE").unwrap();
+            for (name, bytes) in archive
+                .iter()
+                .filter(|(name, _)| name.as_str() != "deleted" && name.as_str() != "versions")
+            {
+                let row = rows.iter().find(|row| &row.file_name == name).unwrap();
+                assert_eq!(&row.binary, bytes, "{platform}: {name}");
+            }
+            let stages: std::collections::BTreeSet<_> = rows
+                .iter()
+                .filter(|row| row.file_name != "deleted")
+                .map(|row| row.file_name.clone())
+                .collect();
+            let expected_names: std::collections::BTreeSet<_> = archive
+                .keys()
+                .filter(|name| name.as_str() != "deleted")
+                .cloned()
+                .collect();
+            assert_eq!(stages, expected_names);
+            let versions = rows.iter().find(|row| row.file_name == "versions").unwrap();
+            let version_map =
+                parse_versions_plain(&inflate_complete_row(&versions.binary).unwrap()).unwrap();
+            version_map
+                .validate_exact_inventory(&expected_names)
+                .unwrap();
+            assert_ne!(
+                version_map.entries["versions"],
+                ibcmd_restructure::brace::NIL_UUID
+            );
+            drop(image);
+            let output = case.join(format!("from-db-{index}"));
+            ok(&cf_source_command(
+                &case,
+                &[
+                    "infobase".into(),
+                    "config".into(),
+                    "export".into(),
+                    db_path(&db),
+                    format!("--platform={platform}").into(),
+                    output.as_os_str().to_owned(),
+                ],
+            ));
+            assert_same_tree(&reference, &output, &["ConfigDumpInfo.xml"]);
+            assert_eq!(fs::read(input).unwrap(), input_before);
+            if index == 0 {
+                ok(&cf_source_command(
+                    &case,
+                    &[
+                        "infobase".into(),
+                        "config".into(),
+                        "save".into(),
+                        db_path(&db),
+                        format!("--platform={platform}").into(),
+                        own_cf.as_os_str().to_owned(),
+                    ],
+                ));
+            }
+        }
+        assert_eq!(fs::read(&native_cf).unwrap(), native_input);
+    }
+}
+
+#[test]
+fn ordinary_cf_load_consumes_only_measured_native_archive_counter_and_rejects_unknowns() {
+    use ibcmd_restructure::{
+        brace::{Brace, NIL_UUID, parse_row_strict, serialize_row},
+        configuration_service::{inflate_complete_row, parse_root_plain, parse_versions_plain},
+    };
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+    let dir = scratch("archive-counter-boundary");
+    let db = infobase(&dir, "empty");
+    let cf = fixtures().join("tiny.cf");
+    let (archive_version, entries) = packed_cf_rows(&cf);
+    let original_plain = inflate_complete_row(&entries["versions"]).unwrap();
+    let original_versions = parse_versions_plain(&original_plain).unwrap();
+    let tree = parse_row_strict(&original_plain).unwrap();
+    let fields = tree.as_list().unwrap();
+    let original_count: usize = fields[1].as_atom().unwrap().parse().unwrap();
+    assert!(original_count > 2);
+    let mut deficit = tree.clone();
+    deficit.as_list_mut().unwrap()[1] = Brace::atom(original_count - 2);
+    let pack = |bytes: &[u8]| ibcmd_module_blob::deflate_raw(bytes).unwrap();
+    let build = |rows: &BTreeMap<String, Vec<u8>>| {
+        write_format15_to_vec(&Format15Document::new(
+            archive_version,
+            rows.iter()
+                .map(|(name, blob)| Format15Element::named(name, Some(blob.clone())))
+                .collect(),
+        ))
+        .unwrap()
+    };
+    let mut native_deficit = entries.clone();
+    native_deficit.insert("versions".into(), pack(&serialize_row(&deficit)));
+    assert!(parse_versions_plain(&serialize_row(&deficit)).is_err());
+    let deficit_cf = dir.join("measured-deficit.cf");
+    fs::write(&deficit_cf, build(&native_deficit)).unwrap();
+    ok(&load_cf_without_native(
+        &dir,
+        &db,
+        &deficit_cf,
+        "8.5.1.1529",
+    ));
+    let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = stored.config_rows("CONFIGSAVE").unwrap();
+    let converted = rows.iter().find(|row| row.file_name == "versions").unwrap();
+    let converted =
+        parse_versions_plain(&inflate_complete_row(&converted.binary).unwrap()).unwrap();
+    for (index, pair) in fields[4..].chunks_exact(2).enumerate() {
+        let name = pair[0].as_str().unwrap().to_ascii_lowercase();
+        let expected = if index + 1 < original_count - 2 {
+            &original_versions.entries[&name]
+        } else {
+            NIL_UUID
+        };
+        assert_eq!(converted.entries[&name], expected, "{name}");
+        let body = rows
+            .iter()
+            .find(|row| row.file_name.eq_ignore_ascii_case(&name))
+            .unwrap();
+        assert_eq!(body.binary, entries[&body.file_name]);
+    }
+    converted
+        .validate_exact_inventory(&entries.keys().cloned().collect())
+        .unwrap();
+    drop(stored);
+    let original_file = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let old_backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+    let root = parse_root_plain(&inflate_complete_row(&entries["root"]).unwrap()).unwrap();
+    for fault in [
+        "unknown-counter",
+        "nil-generation",
+        "missing-body",
+        "case-collision",
+        "non-main",
+        "wrong-owner",
+        "unknown-version",
+        "version-owner-mismatch",
+    ] {
+        let mut corrupted = entries.clone();
+        match fault {
+            "unknown-counter" => {
+                let mut wrong = tree.clone();
+                wrong.as_list_mut().unwrap()[1] = Brace::atom(original_count - 1);
+                corrupted.insert("versions".into(), pack(&serialize_row(&wrong)));
+            }
+            "nil-generation" => {
+                let mut wrong = tree.clone();
+                wrong.as_list_mut().unwrap()[3] = Brace::atom(NIL_UUID);
+                corrupted.insert("versions".into(), pack(&serialize_row(&wrong)));
+            }
+            "missing-body" => {
+                let name = fields[4..]
+                    .chunks_exact(2)
+                    .map(|pair| pair[0].as_str().unwrap())
+                    .find(|name| !name.eq_ignore_ascii_case(&root.configuration_uuid))
+                    .unwrap();
+                assert!(corrupted.remove(name).is_some());
+            }
+            "case-collision" => {
+                corrupted.insert("ROOT".into(), entries["root"].clone());
+            }
+            "non-main" => {
+                corrupted.insert("configinfo".into(), pack(b"{}"));
+            }
+            "wrong-owner" => {
+                corrupted.insert(
+                    "root".into(),
+                    pack(b"{2,6d1c2a0e-1cd0-4f00-9a00-000000000001,}"),
+                );
+            }
+            "unknown-version" => {
+                corrupted.insert("version".into(), pack(b"{{999,0,{80327,0}}}"));
+            }
+            "version-owner-mismatch" => {
+                let mut version =
+                    parse_row_strict(&inflate_complete_row(&entries["version"]).unwrap()).unwrap();
+                let compatibility = &mut version.as_list_mut().unwrap()[0].as_list_mut().unwrap()
+                    [2]
+                .as_list_mut()
+                .unwrap()[0];
+                *compatibility = Brace::atom(if compatibility.as_atom() == Some("80327") {
+                    80501
+                } else {
+                    80327
+                });
+                corrupted.insert("version".into(), pack(&serialize_row(&version)));
+            }
+            _ => unreachable!(),
+        }
+        let bad = dir.join(format!("{fault}.cf"));
+        let bad_bytes = build(&corrupted);
+        fs::write(&bad, &bad_bytes).unwrap();
+        let refusal = load_cf_without_native(&dir, &db, &bad, "8.5.1.1529");
+        assert!(!refusal.status.success(), "{fault}: {refusal:?}");
+        assert_eq!(
+            fs::read(db.join("1Cv8.1CD")).unwrap(),
+            original_file,
+            "{fault}"
+        );
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+            old_backup,
+            "{fault}"
+        );
+        assert_eq!(fs::read(&bad).unwrap(), bad_bytes);
+    }
+}
+
+#[test]
+fn ordinary_cf_load_refuses_matched_unfinished_archive_rows_and_keeps_preimages() {
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+    let dir = scratch("ordinary-cf-unfinished-markers");
+    // The target already has a published configuration and a previous
+    // prepared stage/backup. A matching versions entry is not proof of an
+    // ordinary archive when the row is unfinished platform operation state.
+    let db = infobase(&dir, "tiny");
+    let archive = fixtures().join("tiny.cf");
+    ok(&load_cf_without_native(&dir, &db, &archive, "8.5.1.1529"));
+    let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+    let (version, entries) = packed_cf_rows(&archive);
+    let write = |name: &str, rows: &BTreeMap<String, Vec<u8>>| {
+        let path = dir.join(name);
+        let bytes = write_format15_to_vec(&Format15Document::new(
+            version,
+            rows.iter()
+                .map(|(name, data)| Format15Element::named(name, Some(data.clone())))
+                .collect(),
+        ))
+        .unwrap();
+        fs::write(&path, &bytes).unwrap();
+        (path, bytes)
+    };
+    for marker in [
+        "commit",
+        "dynamicCommit",
+        "dbStruFinal",
+        "convertPhase",
+        "erase_save",
+        "6d1c2a0e-1cd0-4f00-9a00-000000000001.new",
+        "DynamicallyUpdated",
+        "x_dynupdate_x",
+        "Deleted",
+    ] {
+        let mut changed = entries.clone();
+        changed.insert(marker.into(), ibcmd_module_blob::deflate_raw(b"0").unwrap());
+        let map = ibcmd_module_blob::patch_versions_blob_bytes_allowing_additions(
+            &entries["versions"],
+            &[marker.into()],
+            false,
+        )
+        .unwrap();
+        changed.insert("versions".into(), map.blob);
+        let (bad, bytes) = write("bad.cf", &changed);
+        let result = load_cf_without_native(&dir, &db, &bad, "8.5.1.1529");
+        assert!(
+            !result.status.success(),
+            "matched unfinished archive {marker} was staged: {result:?}"
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before, "{marker}");
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&db)).unwrap(),
+            backup,
+            "{marker}"
+        );
+        assert_eq!(fs::read(&bad).unwrap(), bytes);
+    }
+    // An archive with an otherwise complete map must not write a differently
+    // spelled name onto the target's already-existing logical identity.
+    let mut changed = entries.clone();
+    let owner = "6d1c2a0e-1cd0-4f00-9a00-000000000001";
+    let bytes = changed.remove(owner).unwrap();
+    changed.insert(owner.to_ascii_uppercase(), bytes);
+    let (bad, bytes) = write("case-alias.cf", &changed);
+    let result = load_cf_without_native(&dir, &db, &bad, "8.5.1.1529");
+    assert!(
+        !result.status.success(),
+        "cross-table case alias was staged"
+    );
+    assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+    assert_eq!(fs::read(&bad).unwrap(), bytes);
+    // Canonical archived deleted is measured by config save; it is not a
+    // metadata asset and must be replaced by a list for this destination.
+    let mut canonical = entries;
+    canonical.insert(
+        "deleted".into(),
+        ibcmd_module_blob::deflate_raw(b"1,\"absent-from-target\",0").unwrap(),
+    );
+    let (valid, _) = write("ordinary-with-deleted.cf", &canonical);
+    ok(&load_cf_without_native(&dir, &db, &valid, "8.5.1.1529"));
+    let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = stored.config_rows("CONFIGSAVE").unwrap();
+    let deleted = rows.iter().find(|row| row.file_name == "deleted").unwrap();
+    assert_eq!(
+        ibcmd_restructure::configuration_service::inflate_complete_row(&deleted.binary).unwrap(),
+        b"\xef\xbb\xbf0"
+    );
+}
+
+#[test]
+fn ordinary_cf_load_accepts_complete_high_compression_source() {
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+    let dir = scratch("high-compression-cf-source");
+    let cf = fixtures().join("tiny.cf");
+    let (version, mut entries) = packed_cf_rows(&cf);
+    let module_key = "6d1c2a0e-1cd0-4f00-9a00-000000000001.0";
+    let text = format!("\u{feff}{}", "// source resource policy\r\n".repeat(90_000));
+    let module = ibcmd_module_blob::pack_raw_deflated_blob_from_bytes(text.as_bytes()).unwrap();
+    assert!(text.len() > module.blob.len() * 200);
+    entries.insert(module_key.into(), module.blob);
+    let versions = ibcmd_module_blob::patch_versions_blob_bytes(
+        &entries["versions"],
+        &[module_key.to_owned()],
+        true,
+    )
+    .unwrap();
+    entries.insert("versions".to_owned(), versions.blob);
+    let build = |entries: &BTreeMap<String, Vec<u8>>| {
+        write_format15_to_vec(&Format15Document::new(
+            version,
+            entries
+                .iter()
+                .map(|(name, bytes)| Format15Element::named(name, Some(bytes.clone())))
+                .collect(),
+        ))
+        .unwrap()
+    };
+    let input = dir.join("source.cf");
+    let source_bytes = build(&entries);
+    fs::write(&input, &source_bytes).unwrap();
+    let db = infobase(&dir, "empty");
+    ok(&load_cf_without_native(&dir, &db, &cf, "8.5.1.1529"));
+    let output = load_cf_without_native(&dir, &db, &input, "8.5.1.1529");
+    ok(&output);
+    let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+    let rows = stored.config_rows("CONFIGSAVE").unwrap();
+    for (name, expected) in &entries {
+        let actual = rows.iter().find(|row| &row.file_name == name).unwrap();
+        if name != "versions" {
+            assert_eq!(&actual.binary, expected);
+        }
+    }
+    let module = rows.iter().find(|row| row.file_name == module_key).unwrap();
+    assert_eq!(
+        ibcmd_module_blob::unpack_plain_text_module_body(&module.binary).unwrap(),
+        text.as_bytes()
+    );
+    drop(stored);
+    let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+    let backup = fs::read(ibcmd_filedb::backup_file(&db)).unwrap();
+    for trailing in [false, true] {
+        let mut damaged = entries.clone();
+        let last = damaged.get_mut("versions").unwrap();
+        if trailing {
+            last.push(0);
+        } else {
+            last.pop();
+        }
+        let bad = dir.join(format!("damaged-{trailing}.cf"));
+        let bad_bytes = build(&damaged);
+        fs::write(&bad, &bad_bytes).unwrap();
+        let refusal = load_cf_without_native(&dir, &db, &bad, "8.5.1.1529");
+        assert!(!refusal.status.success(), "{refusal:?}");
+        assert!(
+            String::from_utf8_lossy(&refusal.stderr).contains("element versions"),
+            "{refusal:?}"
+        );
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), backup);
+        assert_eq!(fs::read(&bad).unwrap(), bad_bytes);
+        assert_eq!(fs::read(&input).unwrap(), source_bytes);
+    }
 }
 
 #[test]

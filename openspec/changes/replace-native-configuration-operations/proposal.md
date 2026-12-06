@@ -19,6 +19,9 @@ recovery states; extension routes also require the external `rac` program.
   one locked descriptor, one work copy, complete verification, one publication
   and one pre-operation backup for all selected CONFIG-family tables.
 - Retain the single-table API on the same publication path.
+- Replace normal CF database-load resource quotas with checked Source
+  accounting, and convert complete measured archive versions maps before
+  staging across all three database backends (#877).
 - Keep the complete backend-independent apply plan, File/PG executors and
   remaining MSSQL classes as open acceptance work. This first increment does
   not enable `config apply` for File or PostgreSQL.
