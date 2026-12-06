@@ -697,3 +697,17 @@ fn measured_mssql_identical_selected_preparation_only_consumes_its_namespace() {
         assert_eq!(session.gate, 2);
     }
 }
+
+#[test]
+fn exact_1529_identical_preparation_with_legacy_marker_refuses_without_writes() {
+    let _engine = ibcmd_cancel::engine();
+    let mut captured = fixture(Version::V2_21, true);
+    let selected = captured.selected.as_mut().unwrap();
+    selected.new_digest = selected.old_digest;
+    let mut session = FakeSession::new(&captured, Fault::None);
+    assert!(apply_held(&mut session, "synthetic", &captured, "One", Version::V2_21).is_err());
+    assert_eq!(session.writes, 0);
+    assert_eq!(session.cas, captured.cas);
+    assert_eq!(session.registry, captured.registry);
+    assert_eq!(session.stage, captured.stage);
+}
