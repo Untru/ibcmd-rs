@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod characteristics;
+pub mod command_service_cache;
 pub mod common_resource;
 pub mod configuration_mobile;
 pub mod configuration_rights;

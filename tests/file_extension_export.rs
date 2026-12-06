@@ -99,8 +99,14 @@ fn all_file_extensions_match_independent_native_active_trees() {
             .into_iter()
             .collect()
     );
-    let report: serde_json::Value = serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
-    let reported_names = report["extensions"].as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>();
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(&report_path).unwrap()).unwrap();
+    let reported_names = report["extensions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_owned())
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(reported_names, names);
     for name in names {
         assert_eq!(

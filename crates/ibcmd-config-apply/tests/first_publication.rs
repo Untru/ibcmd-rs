@@ -15,6 +15,8 @@ mod accumulation_register_source;
 mod defined_type_source;
 #[path = "../../../tests/support/information_register_source.rs"]
 mod information_register_source;
+#[path = "../../../tests/common/initial_commands.rs"]
+mod initial_commands;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
 #[path = "../../../tests/support/static_registry_source.rs"]
@@ -96,7 +98,7 @@ fn staged_configuration_cohort(
         members,
         static_registry,
         defined,
-        (None, None),
+        (None, None, false),
     )
 }
 
@@ -107,9 +109,10 @@ fn staged_configuration_additions(
     members: bool,
     static_registry: bool,
     defined: Option<defined_type_source::Case>,
-    registers: (
+    additions: (
         Option<information_register_source::Case>,
         Option<accumulation_register_source::Case>,
+        bool,
     ),
 ) -> (
     ConfigurationSnapshot,
@@ -122,6 +125,7 @@ fn staged_configuration_additions(
         BootstrapProfile::Platform85 => (fixtures.join("tiny-source"), "2.21"),
     };
     let mut config = std::fs::read(source.join("Configuration.xml")).unwrap();
+    let (information_registers, accumulation_registers, commands) = additions;
     if physical {
         config = String::from_utf8(config)
             .unwrap()
@@ -205,7 +209,7 @@ fn staged_configuration_additions(
         );
         files[0].1 = Arc::new(config.clone());
     }
-    if let Some(case) = registers.0 {
+    if let Some(case) = information_registers {
         information_register_source::append(
             &source,
             &fixtures.join("../1c-fixtures/coverage"),
@@ -216,7 +220,7 @@ fn staged_configuration_additions(
         );
         files[0].1 = Arc::new(config.clone());
     }
-    if let Some(case) = registers.1 {
+    if let Some(case) = accumulation_registers {
         accumulation_register_source::append(
             &source,
             &fixtures.join("../1c-fixtures/coverage"),
@@ -226,6 +230,16 @@ fn staged_configuration_additions(
             case,
         );
         files[0].1 = Arc::new(config.clone());
+    }
+    if commands {
+        initial_commands::append(
+            &fixtures,
+            &source,
+            profile == BootstrapProfile::Platform85,
+            physical,
+            &mut config,
+            &mut files,
+        );
     }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&config).unwrap();
@@ -249,6 +263,28 @@ fn staged_configuration_additions(
                 ibcmd_module_blob::pack_module_blob_bytes_base_free(&module, None).unwrap();
             staged.push(row(&format!("{}.0", entry.uuid), packed.blob, clock));
         }
+    }
+    if commands {
+        let module =
+            ibcmd_module_blob::pack_module_blob_bytes_base_free(initial_commands::MODULE, None)
+                .unwrap();
+        staged.push(row(
+            &format!("{}.2", Uuid::from_u128(initial_commands::COMMAND_BASE)),
+            module.blob,
+            clock,
+        ));
+        staged.push(row(
+            &format!("{}.0", Uuid::from_u128(initial_commands::PICTURE_ID)),
+            deflate(
+                format!(
+                    "{{1,{{0,0,-1,-1}},{{{{#base64:{}}}}}}}",
+                    initial_commands::PNG_BASE64
+                )
+                .as_bytes(),
+            )
+            .unwrap(),
+            clock,
+        ));
     }
     let names = staged.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
     staged.push(row(
@@ -318,6 +354,7 @@ fn first_publication_accumulation_registers_share_typed_backend_plans() {
                     (
                         mixed.then_some(information_register_source::Case::Recorders),
                         Some(case),
+                        false,
                     ),
                 );
                 let before = source.clone();
@@ -425,7 +462,7 @@ fn first_publication_information_registers_share_exact_backend_plans() {
                     case == Case::Complete,
                     false,
                     None,
-                    (Some(case), None),
+                    (Some(case), None, false),
                 );
                 let preimage = source.clone();
                 let plan = plan_first(
@@ -474,6 +511,97 @@ fn first_publication_information_registers_share_exact_backend_plans() {
                 let mut drift = source;
                 drift.staged[0].attributes += 1;
                 assert!(plan.require_source(&drift).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn first_publication_commands_exact_portable_backend_plans() {
+    use ibcmd_restructure::{
+        configuration_service::inflate_complete_row,
+        service_cache::{CACHE_E05C0074, rows},
+    };
+    use std::collections::BTreeMap;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for (physical, accumulation) in [
+            (false, None),
+            (true, None),
+            (true, Some(accumulation_register_source::Case::SplitMembers)),
+        ] {
+            let mut canonical = None;
+            for clock in [
+                StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+                StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+                StoredTimestamp::SqlServer("4026-12-01T22:30:00".into()),
+            ] {
+                let options = BootstrapOptions {
+                    profile,
+                    ..Default::default()
+                };
+                let (control, _) = staged_configuration_additions(
+                    profile,
+                    &clock,
+                    physical,
+                    false,
+                    false,
+                    None,
+                    (None, accumulation, false),
+                );
+                let (source, _) = staged_configuration_additions(
+                    profile,
+                    &clock,
+                    physical,
+                    false,
+                    false,
+                    None,
+                    (None, accumulation, true),
+                );
+                let preimage = source.clone();
+                let before = plan_first(&control, &options, &clock).unwrap();
+                let after = plan_first(&source, &options, &clock).unwrap();
+                after.require_source(&source).unwrap();
+                assert_eq!(source, preimage);
+                let output = after.output();
+                assert_eq!(output.active, source.staged);
+                assert!(output.staged.is_empty());
+                assert_eq!(output.published_schema, before.output().published_schema);
+                assert_eq!(after.created_tables(), before.created_tables());
+                assert_eq!(after.initial_rows(), before.initial_rows());
+                assert!(source.files.iter().all(|r| output.files.contains(r)));
+                assert!(output.params.contains(source.params.last().unwrap()));
+                let payloads = |s: &ConfigurationSnapshot| {
+                    s.params
+                        .iter()
+                        .filter(|r| r.name.ends_with(".si") || r.name == "DBNames")
+                        .map(|r| (r.name.clone(), inflate_complete_row(&r.bytes).unwrap()))
+                        .collect::<BTreeMap<_, _>>()
+                };
+                let old = payloads(before.output());
+                let new = payloads(output);
+                assert_eq!(
+                    new.iter()
+                        .filter(|(k, v)| old[*k] != **v)
+                        .map(|(k, _)| k.as_str())
+                        .collect::<Vec<_>>(),
+                    [rows::REGISTRY, rows::HELP_PROPS, CACHE_E05C0074]
+                );
+                if let Some(expected) = &canonical {
+                    assert_eq!(&new, expected);
+                } else {
+                    canonical = Some(new);
+                }
+                let state = output.validate().unwrap();
+                assert!(state.staged.is_none());
+                assert!(plan_first(output, &options, &clock).is_err());
+                let mut drift = source;
+                let module = format!("{}.2", Uuid::from_u128(initial_commands::COMMAND_BASE));
+                let malformed = deflate(b"{not-a-module}").unwrap();
+                let r = drift.staged.iter_mut().find(|r| r.name == module).unwrap();
+                r.data_size = malformed.len() as u64;
+                r.bytes = malformed;
+                assert!(after.require_source(&drift).is_err());
+                assert!(plan_first(&drift, &options, &clock).is_err());
             }
         }
     }

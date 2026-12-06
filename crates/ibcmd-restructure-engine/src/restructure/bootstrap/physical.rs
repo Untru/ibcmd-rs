@@ -3,7 +3,7 @@
 use crate::metadata_model::brace::{Brace, NIL_UUID};
 use crate::restructure::caches::{
     facts::tabular_class,
-    help_props::HelpProps,
+    help_props::{Entry as HelpEntry, HelpProps},
     members::catalog_attribute_nullable,
     names_tables::{NamesTables, NewTable},
     order::iteration_order,
@@ -57,6 +57,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub configuration_uuid: &'a str,
     pub information_registers: &'a [information_registers::InformationRegister],
     pub accumulation_registers: &'a [accumulation_registers::AccumulationRegister],
+    pub command_group_help: &'a [HelpEntry],
 }
 
 pub(super) fn build(
@@ -76,6 +77,7 @@ pub(super) fn build(
         configuration_uuid,
         information_registers,
         accumulation_registers,
+        command_group_help,
     } = input;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
@@ -120,6 +122,18 @@ pub(super) fn build(
             generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
             service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
             service.insert(rows::TYPE_SETS, sets.render());
+        }
+        if !command_group_help.is_empty() {
+            let mut help = command_group_help.to_vec();
+            let [global] =
+                <[_; 1]>::try_from(HelpProps::parse(&service[rows::HELP_PROPS])?.entries)
+                    .map_err(|_| anyhow::anyhow!("unrepresented initial global property seed"))?;
+            ensure!(
+                global.key == NIL_UUID,
+                "missing initial global property owner"
+            );
+            help.push(global);
+            service.insert(rows::HELP_PROPS, ordered_help(help)?.render());
         }
         return Ok(PhysicalBootstrap {
             schema,
@@ -618,6 +632,7 @@ pub(super) fn build(
     // before deferred enum; keep the previous Enum-only route unchanged.
     help.entries.extend(register_help);
     help.entries.extend(deferred_enum_help);
+    help.entries.extend_from_slice(command_group_help);
     constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
     let index = ordered_type_index(sections)?;
@@ -625,19 +640,7 @@ pub(super) fn build(
     let [global] = <[_; 1]>::try_from(global_help)
         .map_err(|_| anyhow::anyhow!("unrepresented initial global property seed"))?;
     type_dependencies.append(&mut help.entries, global)?;
-    let help_order = iteration_order(help.entries.iter().map(|entry| entry.key.as_str()))?;
-    let help = HelpProps {
-        entries: help_order
-            .into_iter()
-            .map(|key| {
-                help.entries
-                    .iter()
-                    .find(|entry| entry.key == key)
-                    .expect("input property")
-                    .clone()
-            })
-            .collect(),
-    };
+    let help = ordered_help(help.entries)?;
     service.insert(rows::TYPE_INDEX, index.render());
     let mut recorders = Vec::new();
     for register in information_registers {
@@ -691,6 +694,30 @@ pub(super) fn build(
         names: running.names_after,
         tables,
         initial_rows,
+    })
+}
+
+fn ordered_help(entries: Vec<HelpEntry>) -> Result<HelpProps> {
+    let order = iteration_order(entries.iter().map(|entry| entry.key.as_str()))?
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let mut by_key = BTreeMap::new();
+    for entry in entries {
+        ensure!(
+            by_key.insert(entry.key.clone(), entry).is_none(),
+            "duplicate initial HelpProps owner"
+        );
+    }
+    Ok(HelpProps {
+        entries: order
+            .into_iter()
+            .map(|key| {
+                by_key
+                    .remove(&key)
+                    .context("missing initial HelpProps owner")
+            })
+            .collect::<Result<_>>()?,
     })
 }
 

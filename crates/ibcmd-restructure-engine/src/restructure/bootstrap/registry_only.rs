@@ -1,6 +1,7 @@
 //! Closed, fully reconstructed initial descriptors. Static owners contribute
 //! only a registry row; generated and singleton owners return typed facts.
 use anyhow::{Context, Result, ensure};
+use ibcmd_compiler_families::compiler::families::assets::{SourceAssetRegistry, SourceAssetRole};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
     brace::{Brace, parse_row_strict},
@@ -13,7 +14,9 @@ use ibcmd_metadata_model::metadata_model::{
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
     service_cache::{
-        CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND, StaticRegistryKind,
+        CONSTANT_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, FUNCTIONAL_OPTION_KIND,
+        StaticRegistryKind,
+        command_service_cache::{COMMAND_GROUP_KIND, COMMON_COMMAND_KIND},
     },
 };
 use std::{
@@ -24,6 +27,7 @@ use std::{
 
 use super::{
     accumulation_registers::{self, AccumulationRegister},
+    command_groups, common_commands,
     constants::{self, Constant},
     functional_options::{self, FunctionalOption},
     generated_types::Generated,
@@ -34,7 +38,11 @@ pub(super) fn admitted(kind: &str) -> bool {
     StaticRegistryKind::from_kind(kind).is_some()
         || matches!(
             kind,
-            DEFINED_TYPE_KIND | CONSTANT_KIND | FUNCTIONAL_OPTION_KIND
+            DEFINED_TYPE_KIND
+                | CONSTANT_KIND
+                | FUNCTIONAL_OPTION_KIND
+                | COMMAND_GROUP_KIND
+                | COMMON_COMMAND_KIND
         )
         || kind == information_registers::KIND
         || kind == accumulation_registers::KIND
@@ -60,6 +68,8 @@ pub(super) struct VerifiedDescriptor {
     pub functional_option: Option<FunctionalOption>,
     pub information_register: Option<InformationRegister>,
     pub accumulation_register: Option<AccumulationRegister>,
+    pub command_group: Option<ibcmd_metadata_model::metadata_model::common::CommandGroup>,
+    pub common_command: Option<ibcmd_metadata_model::metadata_model::common::CommonCommand>,
 }
 
 /// Require complete stored AST identity after a typed roundtrip in the
@@ -302,6 +312,12 @@ pub(super) fn verify(
                 anyhow::bail!("unclassified register descriptor");
             }
         }
+        let command_group = (candidate.kind == COMMAND_GROUP_KIND)
+            .then(|| command_groups::decode(&candidate.xml, &candidate.path, &compiler))
+            .transpose()?;
+        let common_command = (candidate.kind == COMMON_COMMAND_KIND)
+            .then(|| common_commands::decode(&candidate.xml, &candidate.path, &compiler))
+            .transpose()?;
         let header = candidate.header;
         ensure!(
             headers
@@ -314,6 +330,8 @@ pub(super) fn verify(
                         functional_option,
                         information_register,
                         accumulation_register,
+                        command_group,
+                        common_command,
                     }
                 )
                 .is_none(),
@@ -321,9 +339,14 @@ pub(super) fn verify(
         );
     }
     for name in staged.keys() {
-        if let Some((owner, _)) = name.rsplit_once('.') {
+        if let Some((owner, suffix)) = name.rsplit_once('.')
+            && let Some(descriptor) = headers.get(owner)
+        {
             ensure!(
-                !headers.contains_key(owner),
+                descriptor.common_command.is_some()
+                    && SourceAssetRegistry
+                        .route_by_suffix(COMMON_COMMAND_KIND, suffix)
+                        .is_some_and(|route| route.role() == SourceAssetRole::CommandModule),
                 "registry-only owner has an unmeasured auxiliary asset"
             );
         }

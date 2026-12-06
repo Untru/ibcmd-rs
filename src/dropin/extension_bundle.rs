@@ -258,11 +258,8 @@ pub(super) fn run(mut request: super::parse::ExportAllExtensionsRequest) -> i32 
         title: "Экспорт всех расширений конфигурации в XML",
         ended: "завершен",
     };
-    let report = match OutputReport::prepare(
-        &request.path,
-        request.common.report.as_deref(),
-        true,
-    ) {
+    let report = match OutputReport::prepare(&request.path, request.common.report.as_deref(), true)
+    {
         Ok(report) => report,
         Err(error) => return OPERATION.fail_with(&format!("{error:#}"), None),
     };

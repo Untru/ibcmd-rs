@@ -9,6 +9,7 @@
 //! `docs/apply/derived-caches.md`. These are native protocol facts, not EDT
 //! metadata-object slots or per-application identities.
 
+pub use ibcmd_schema::command_service_cache;
 pub use ibcmd_schema::common_resource::ScalarTemplateKind;
 pub use ibcmd_schema::functional_option_cache;
 pub use ibcmd_schema::metadata_kind::{

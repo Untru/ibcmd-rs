@@ -2834,10 +2834,20 @@ mod tests {
             );
         }
         let Invocation::ExportAllExtensions(request) = parse(&[
-            "config", "export", "all-extensions", "--db-path=local",
-            "--report=receipt.json", "bundle",
-        ]).unwrap() else { panic!("expected complete extension export with a report") };
-        assert_eq!(request.common.report.as_deref(), Some(std::path::Path::new("receipt.json")));
+            "config",
+            "export",
+            "all-extensions",
+            "--db-path=local",
+            "--report=receipt.json",
+            "bundle",
+        ])
+        .unwrap() else {
+            panic!("expected complete extension export with a report")
+        };
+        assert_eq!(
+            request.common.report.as_deref(),
+            Some(std::path::Path::new("receipt.json"))
+        );
         assert!(
             parse(&[
                 "config",

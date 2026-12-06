@@ -663,7 +663,15 @@ fn complete_extension_bundle_report_is_protected_even_on_refusal() {
     let destination = root.path().join("bundle");
     let invoke = |report: &Path| {
         let flag = format!("--report={}", report.display());
-        run(&["infobase", "config", "export", "all-extensions", &absent_db, &flag, destination.to_str().unwrap()])
+        run(&[
+            "infobase",
+            "config",
+            "export",
+            "all-extensions",
+            &absent_db,
+            &flag,
+            destination.to_str().unwrap(),
+        ])
     };
     let inside = destination.join("receipt.json");
     let failure = invoke(&inside);

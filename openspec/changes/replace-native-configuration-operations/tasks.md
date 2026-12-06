@@ -159,6 +159,15 @@ and `verify-change` / `review-change` to each integrated increment.
   publication through the complete portable plan and guarded transaction;
   retain the generic/native-parity profile boundary and nonordinary refusals.
   [Design](design-mssql-portable-existing-module-906.md).
+- [ ] 7w (#900). Publish admitted ordinary accumulation registers, their
+  typed physical tables, recorder links and configuration service caches.
+  Keep live SQL and unmeasured register layouts separate.
+  [Design](design-initial-accumulation-register-900.md).
+- [ ] 7z (#901). Publish measured initial CommandGroup and CommonCommand
+  metadata, properties and command module, with existing closed graph and
+  physical publication guards. Verify real File XML/CF and synthetic SQL;
+  live SQL and command help/interface/owned commands remain separate.
+  [Design](design-initial-commands-901.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,
