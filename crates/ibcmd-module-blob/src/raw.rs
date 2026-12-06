@@ -2,12 +2,10 @@
 //! the reports print, and a raw-deflated body packed from its plain bytes or
 //! digested by its plain bytes or its first base64 payload.
 
-use std::io::{Read, Write};
+use std::io::Read;
 
 use anyhow::{Context, Result, anyhow};
-use flate2::Compression;
 use flate2::read::DeflateDecoder;
-use flate2::write::DeflateEncoder;
 use ibcmd_1c_text::decode_base64_mime_lenient;
 use sha2::{Digest, Sha256};
 
@@ -62,9 +60,7 @@ pub fn inflate_raw(input: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn deflate_raw(input: &[u8]) -> Result<Vec<u8>> {
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(input)?;
-    encoder.finish().context("failed to finish deflate stream")
+    ibcmd_native_deflate::encode(input).context("failed to encode native deflate stream")
 }
 
 pub fn hex_sha256(bytes: &[u8]) -> String {
@@ -75,6 +71,31 @@ pub fn hex_sha256(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn encodes_the_native_stream_across_output_chunks() -> anyhow::Result<()> {
+        // Generated data, with a stream long enough to distinguish zlib's
+        // memory settings and cross multiple writes to the output buffer.
+        let mut state = 7_u32;
+        let plain: Vec<_> = (0..300_000)
+            .map(|index| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                if index % 7 == 0 {
+                    0
+                } else {
+                    (state >> 24) as u8
+                }
+            })
+            .collect();
+        let encoded = super::deflate_raw(&plain)?;
+        assert_eq!(
+            super::hex_sha256(&encoded),
+            "EFD81928C4AE5EAC8827C06060884788661781BC9C537AB8CC8A1CCFEE824405"
+        );
+        assert_eq!(super::inflate_raw(&encoded)?, plain);
+        assert_eq!(super::deflate_raw(&[])?, [3, 0]);
+        Ok(())
+    }
+
     #[test]
     fn packs_raw_deflated_blob_from_bytes() -> anyhow::Result<()> {
         let bytes = b"<?xml version=\"1.0\"?><Definition><Item name=\"A\"/></Definition>";

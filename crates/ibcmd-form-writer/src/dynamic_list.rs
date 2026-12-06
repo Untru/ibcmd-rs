@@ -1,18 +1,17 @@
 //! A dynamic list's settings bag -- member 14 of its attribute's `{9,…}`
 //! record -- built from `Form.xml` and the configuration alone.
 //!
-//! Two parts of the bag are not a function of the source: the field map
-//! (`FieldsMapItem…`, `ReqMapFieldId…`) and `ServerState`. The export reads
-//! the map only through the references into it, and prints `ServerState` as
-//! the `<Settings>` children it decodes, so a map numbered from the form's own
-//! references and a `ServerState` re-spelled from those children export back
-//! to the same `Form.xml`: 273 of 273 BSP and 3 869 of 3 869 ERP УХ
-//! dynamic-list forms (`findings/rt-dynamic-list.md`).
+//! The export reads the field map (`FieldsMapItem…`, `ReqMapFieldId…`) through
+//! the references into it and writes `ServerState` as the `<Settings>`
+//! children it decodes. The writer recovers native field IDs for supported
+//! flat queries and reconstructs the remaining maps from form references
+//! (`findings/rt-dynamic-list.md`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow};
-use ibcmd_1c_text::format_1c_string as quoted;
+use ibcmd_1c_text::{format_1c_string as quoted, platform_base64, platform_base64_token};
+use ibcmd_metadata_source::MetadataSource;
 
 const CORE: &str = "http://v8.1c.ru/8.1/data/core";
 const SCHEMA: &str = "http://v8.1c.ru/8.1/data-composition-system/schema";
@@ -82,6 +81,7 @@ pub(crate) struct ListPath {
     pub(crate) marker: bool,
     pub(crate) rest: String,
     pub(crate) twin: Option<String>,
+    pub(crate) via_current_row: bool,
 }
 
 pub(crate) fn parse_list_path(text: &str, list: &str, tables: &[String]) -> Option<ListPath> {
@@ -99,12 +99,15 @@ pub(crate) fn parse_list_path(text: &str, list: &str, tables: &[String]) -> Opti
         }
     }
     let head = format!("{list}.");
-    let rest = match body.strip_prefix(&head) {
-        Some(rest) => rest.to_string(),
-        None => tables.iter().find_map(|table| {
-            body.strip_prefix(&format!("Items.{table}.CurrentData."))
-                .map(str::to_string)
-        })?,
+    let (rest, via_current_row) = match body.strip_prefix(&head) {
+        Some(rest) => (rest.to_string(), false),
+        None => (
+            tables.iter().find_map(|table| {
+                body.strip_prefix(&format!("Items.{table}.CurrentData."))
+                    .map(str::to_string)
+            })?,
+            true,
+        ),
     };
     if rest.is_empty() {
         return None;
@@ -113,7 +116,12 @@ pub(crate) fn parse_list_path(text: &str, list: &str, tables: &[String]) -> Opti
         Some(rest) => rest.to_string(),
         None => twin,
     });
-    Some(ListPath { marker, rest, twin })
+    Some(ListPath {
+        marker,
+        rest,
+        twin,
+        via_current_row,
+    })
 }
 
 fn prefixes(rest: &str) -> Vec<String> {
@@ -150,6 +158,49 @@ pub(crate) struct FieldMap {
 }
 
 impl FieldMap {
+    /// The native writer walks the remaining query fields in sorted order
+    /// for each new name it binds. It consumes an id for each field visited
+    /// but keeps only the match. The unbound fields stay in the search.
+    pub(crate) fn from_query_fields(
+        fields: BTreeSet<String>,
+        references: &[(bool, ListPath)],
+    ) -> Option<Self> {
+        if fields.iter().any(|name| {
+            !name
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ('А'..='я').contains(&ch))
+        }) {
+            return None;
+        }
+        let field_count = fields.len();
+        let mut available = fields
+            .into_iter()
+            .map(|name| (name.to_lowercase(), name))
+            .collect::<BTreeMap<_, _>>();
+        if available.len() != field_count {
+            return None;
+        }
+        let mut map = Self::default();
+        let mut next_id = 0;
+        for (_, path) in references {
+            if path.marker || path.rest.contains('.') {
+                return None;
+            }
+            if pseudo_id(&path.rest).is_some() || map.id_of(&path.rest, &None).is_some() {
+                continue;
+            }
+            let key = path.rest.to_lowercase();
+            if available.get(&key)? != &path.rest {
+                return None;
+            }
+            next_id += available.range::<String, _>(..=&key).count();
+            available.remove(&key);
+            map.add(&path.rest, None, None);
+            map.entries.last_mut()?.id = next_id;
+        }
+        Some(map)
+    }
+
     fn add(&mut self, name: &str, variant: Variant, secondary: Option<String>) -> usize {
         self.add_entry(name, variant, secondary, false)
     }
@@ -421,9 +472,7 @@ fn deindent(text: &str, shift: usize) -> Result<String> {
                 if count < shift {
                     return Err(anyhow!("a settings block is not indented as measured"));
                 }
-                for (_, whitespace) in &chars[index..newline_end] {
-                    out.push(*whitespace);
-                }
+                out.push_str("\r\n");
                 out.push_str(&"\t".repeat(count - shift));
                 index = tabs;
             }
@@ -889,21 +938,28 @@ fn direct_children(inner: &str) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut current: Option<(String, usize)> = None;
+    let start_with_indent = |start| {
+        let line = inner[..start].rfind('\n').map_or(0, |at| at + 1);
+        if inner[line..start].trim().is_empty() {
+            line
+        } else {
+            start
+        }
+    };
     for tag in &tags {
         if tag.closing {
             depth = depth.saturating_sub(1);
             if depth == 0
                 && let Some((name, start)) = current.take()
             {
-                let line = inner[..start].rfind('\n').map_or(0, |at| at + 1);
-                out.push((name, inner[line..tag.end].to_string()));
+                out.push((name, inner[start_with_indent(start)..tag.end].to_string()));
             }
             continue;
         }
         if depth == 0 {
             if tag.self_closing {
-                let line = inner[..tag.start].rfind('\n').map_or(0, |at| at + 1);
-                out.push((tag.name.clone(), inner[line..tag.end].to_string()));
+                let start = start_with_indent(tag.start);
+                out.push((tag.name.clone(), inner[start..tag.end].to_string()));
                 continue;
             }
             current = Some((tag.name.clone(), tag.start));
@@ -973,20 +1029,171 @@ fn inner_of(raw: &str) -> Option<&str> {
     Some(&raw[open_end + 1..close])
 }
 
-fn base64_mime(bytes: &[u8]) -> String {
-    let encoded = ibcmd_1c_text::encode_base64(bytes);
-    encoded
-        .as_bytes()
-        .chunks(64)
-        .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
-        .collect::<Vec<_>>()
-        .join("\r\n")
+type XmlChildren = [(String, String)];
+
+const CATALOG: &str = "Catalog";
+const DOCUMENT: &str = "Document";
+const ATTRIBUTE: &str = "Attribute";
+const FOLDER_HIERARCHY: &str = "HierarchyFoldersAndItems";
+const DELETION_MARK: &str = "DeletionMark";
+
+fn element<'a>(children: &'a XmlChildren, name: &str) -> Option<&'a str> {
+    children
+        .iter()
+        .find(|(child, _)| child == name)
+        .map(|(_, raw)| raw.as_str())
+}
+
+fn scalar(children: &XmlChildren, name: &str) -> Option<String> {
+    element(children, name).map(text_of)
+}
+
+pub(crate) fn native_query_fields(
+    form: &str,
+    attribute: &str,
+    source: Option<&dyn MetadataSource>,
+) -> Option<BTreeSet<String>> {
+    let children = direct_children(settings_inner(form, attribute).ok()?).ok()?;
+    if scalar(&children, "AutoFillAvailableFields").as_deref() == Some("false")
+        || element(&children, "CalculatedField").is_some()
+    {
+        return None;
+    }
+    match scalar(&children, "ManualQuery").as_deref() {
+        Some("true") => manual_query_fields(&children),
+        Some("false") => {
+            let table = scalar(&children, "MainTable")?;
+            let name = table.strip_prefix("Catalog.")?;
+            if name.is_empty() || name.contains(['.', '/', '\\']) {
+                return None;
+            }
+            let source = source?;
+            let path = source
+                .source_root()
+                .join("Catalogs")
+                .join(format!("{name}.xml"));
+            let xml = source.read_source(&path).ok()?;
+            catalog_query_fields(std::str::from_utf8(&xml).ok()?, name)
+        }
+        _ => None,
+    }
+}
+
+/// Top-level fields of the manual queries whose native allocation is known.
+/// The main table's unaliased standard fields use their canonical names.
+fn manual_query_fields(children: &XmlChildren) -> Option<BTreeSet<String>> {
+    use ibcmd_form_body::form_body::{
+        form_dynamic_list_std_attribute_pairs, parse_form_dynamic_list_query_selection_diagnostic,
+    };
+
+    let query =
+        parse_form_dynamic_list_query_selection_diagnostic(&scalar(children, "QueryText")?)?;
+    if !query.stars().is_empty() || query.extension().is_some() || query.aliases().is_empty() {
+        return None;
+    }
+    let mut fields = query.aliases().clone();
+    if let Some(main_table) = scalar(children, "MainTable").filter(|name| !name.is_empty()) {
+        let (kind, table) = main_table.split_once('.')?;
+        if !matches!(kind, CATALOG | DOCUMENT) || table.contains('.') {
+            return None;
+        }
+        let mut sources = query
+            .sources()
+            .iter()
+            .filter(|(reference, _)| reference.as_deref() == Some(main_table.as_str()));
+        let (_, source_alias) = sources.next()?;
+        let source_alias = source_alias.as_deref()?;
+        if sources.next().is_some() {
+            return None;
+        }
+        let pairs = form_dynamic_list_std_attribute_pairs(kind)?;
+        let mut projects_deletion_mark = false;
+        for (alias, name, result) in query.plain_path_occurrences() {
+            if !alias.eq_ignore_ascii_case(source_alias) {
+                continue;
+            }
+            let Some((_, canonical)) = pairs.iter().find(|(local, canonical)| {
+                name.to_lowercase() == local.to_lowercase() || name.eq_ignore_ascii_case(canonical)
+            }) else {
+                continue;
+            };
+            projects_deletion_mark |= *canonical == DELETION_MARK;
+            if name.to_lowercase() == result.to_lowercase() && result != *canonical {
+                if fields.contains(*canonical) {
+                    return None;
+                }
+                fields.remove(result);
+                fields.insert((*canonical).to_owned());
+            }
+        }
+        // The implicit deletion marker is present even when the query
+        // merely projects other fields from the main table.
+        if !projects_deletion_mark {
+            fields.insert(DELETION_MARK.to_owned());
+        }
+    } else if !query.sources().is_empty() {
+        return None;
+    }
+    Some(fields)
+}
+
+/// An automatic catalog query searches the catalog's own scalar fields.
+/// Owner-dependent queries have a separate, unmeasured field universe.
+pub(crate) fn catalog_query_fields(xml: &str, name: &str) -> Option<BTreeSet<String>> {
+    use ibcmd_form_body::MetadataTableStandardAttributes;
+
+    let root = direct_children(xml).ok()?;
+    let metadata = direct_children(inner_of(element(&root, "MetaDataObject")?)?).ok()?;
+    let catalog = direct_children(inner_of(element(&metadata, CATALOG)?)?).ok()?;
+    let properties = direct_children(inner_of(element(&catalog, "Properties")?)?).ok()?;
+    if scalar(&properties, "Name")?.as_str() != name
+        || element(&properties, "Owners")
+            .and_then(inner_of)
+            .is_some_and(|owners| !owners.trim().is_empty())
+    {
+        return None;
+    }
+    let declared = MetadataTableStandardAttributes {
+        code_length: Some(scalar(&properties, "CodeLength")?.parse().ok()?),
+        description_length: Some(scalar(&properties, "DescriptionLength")?.parse().ok()?),
+        hierarchical: Some(scalar(&properties, "Hierarchical")?.parse().ok()?),
+        folder_hierarchy: Some(scalar(&properties, "HierarchyType")? == FOLDER_HIERARCHY),
+        ..Default::default()
+    };
+    let mut fields = [
+        "Code",
+        DELETION_MARK,
+        "Description",
+        "IsFolder",
+        "Parent",
+        "Predefined",
+        "PredefinedDataName",
+        "Ref",
+    ]
+    .into_iter()
+    .filter(|field| declared.declares(field))
+    .map(str::to_owned)
+    .collect::<BTreeSet<_>>();
+    if let Some(children) = element(&catalog, "ChildObjects").and_then(inner_of) {
+        for (_, child) in direct_children(children)
+            .ok()?
+            .into_iter()
+            .filter(|(tag, _)| tag == ATTRIBUTE)
+        {
+            let attribute = direct_children(inner_of(&child)?).ok()?;
+            let properties = direct_children(inner_of(element(&attribute, "Properties")?)?).ok()?;
+            if scalar(&properties, "PasswordMode").as_deref() != Some("true") {
+                fields.insert(scalar(&properties, "Name")?);
+            }
+        }
+    }
+    Some(fields)
 }
 
 fn document_field(kind: &str, document: &str) -> String {
     let mut payload = vec![0xEF, 0xBB, 0xBF];
     payload.extend_from_slice(document.as_bytes());
-    format!("{{\"#\",{kind},{{#base64:{}}}}}", base64_mime(&payload))
+    format!("{{\"#\",{kind},{}}}", platform_base64_token(&payload))
 }
 
 const DOCUMENT_HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n";
@@ -1067,7 +1274,7 @@ fn server_state(
         position += size;
     }
     raw.extend_from_slice(b"  ");
-    Ok(format!("{{\"S\",\"{}\"}}", base64_mime(&raw)))
+    Ok(format!("{{\"S\",\"{}\"}}", platform_base64(&raw)))
 }
 
 const MAIN_TABLE_REF: &str = "fc01b5df-97fe-449b-83d4-218a090e681e";
@@ -1511,6 +1718,61 @@ fn format_settings_bag(pairs: Vec<(String, String)>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_server_state_matches_native_storage() -> Result<()> {
+        let native_body = ibcmd_1c_text::decode_base64_mime_lenient(include_str!(
+            "../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/form-body-unpacked.bin.b64"
+        ))
+        .expect("native form fixture is base64");
+        let native_body = std::str::from_utf8(&native_body)?;
+        let (_, native_value) = native_body.split_once("\"ServerState\",").unwrap();
+        let native_value = native_value.trim_start().split_once('}').unwrap().0;
+        let configuration = ListConfiguration {
+            type_id: &|name, _| Err(anyhow!("unexpected type lookup: {name}")),
+            style_item: &|_| None,
+            object: &|name| Err(anyhow!("unexpected object lookup: {name}")),
+        };
+        assert_eq!(
+            server_state(&[], &configuration)?,
+            format!("{native_value}}}")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_table_omits_default_bag_entries() -> Result<()> {
+        let xml = include_bytes!(
+            "../../../tests/fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/seed/Catalogs/CorpusList/Forms/ListForm/Ext/Form.xml"
+        );
+        let form = crate::parse_form_xml_body_properties(xml)?;
+        let mut table = form
+            .child_items
+            .into_iter()
+            .find(|item| item.tag == "Table")
+            .unwrap();
+        let items = BTreeMap::new();
+        let bag = crate::native_table_property_bag(&table, &items, None)?;
+        let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            ["5", "6", "7", "8", "9", "10", "11", "12", "14", "20"]
+        );
+
+        table.row_filter_nil = Some(true);
+        table.user_settings_group = Some("101:02023637-7868-4a5f-8576-835a76e0c9ba".to_owned());
+        let bag = crate::native_table_property_bag(&table, &items, None)?;
+        let keys = bag.iter().map(|(key, _)| *key).collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "16", "20"
+            ]
+        );
+        assert_eq!(bag[8].1, "{\"U\"}");
+        assert_eq!(bag[10].1, "{\"N\",101}");
+        Ok(())
+    }
 
     #[test]
     fn inherited_main_table_survives_an_unsupported_list_presentation() -> Result<()> {
