@@ -99,11 +99,16 @@ fn run(request: &super::super::parse::ApplyRequest, config: &ConnectionConfig) -
         !config.xml_version_given || config.legacy_source_version()? == version,
         "requested extension apply source/profile differs"
     );
-    let path = config
-        .file_infobase
-        .as_deref()
-        .context("ordinary direct SQL extension apply is not admitted in this File increment")?;
-    super::file::apply_existing(path, name, version, common.temp.as_deref())
+    if let Some(path) = &config.file_infobase {
+        return super::file::apply_existing(path, name, version, common.temp.as_deref());
+    }
+    if config.postgres()?.is_some() {
+        anyhow::bail!(
+            "ordinary PostgreSQL extension apply requires independent lifecycle storage evidence; no state was written"
+        );
+    }
+    crate::infobase::ensure_mssql(&config.dbms)?;
+    super::mssql::apply_existing(common, config, name, version, common.temp.as_deref())
 }
 
 pub(super) struct Selected {
@@ -120,6 +125,12 @@ impl Selected {
     pub fn changed(&self) -> bool {
         self.old_digest != self.new_digest
     }
+}
+
+/// The separately witnessed MSSQL 27 lifecycle row; File has no such
+/// admitted row and this does not establish any PostgreSQL marker format.
+pub(super) fn mssql_final_marker(id: [u8; 16]) -> String {
+    format!("dbStruFinal{}", extension_namespace_prefix(id))
 }
 
 /// The current stage writer uses one complete part per logical body. A

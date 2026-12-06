@@ -126,6 +126,21 @@ pub(in crate::dropin) fn mssql_settled(
     client: &mut dyn SqlSession,
     counts: &BTreeMap<&'static str, u64>,
 ) -> Result<()> {
+    mssql_settled_state(client, counts, false)
+}
+
+pub(in crate::dropin) fn mssql_settled_for_activation(
+    client: &mut dyn SqlSession,
+    counts: &BTreeMap<&'static str, u64>,
+) -> Result<()> {
+    mssql_settled_state(client, counts, true)
+}
+
+fn mssql_settled_state(
+    client: &mut dyn SqlSession,
+    counts: &BTreeMap<&'static str, u64>,
+    allow_prepared_extension: bool,
+) -> Result<()> {
     for table in [
         "ConfigSave",
         "ConfigCASSave",
@@ -133,6 +148,9 @@ pub(in crate::dropin) fn mssql_settled(
         "_ExtensionsRestruct",
         "_ExtensionsRestructNGS",
     ] {
+        if allow_prepared_extension && table == "ConfigCASSave" {
+            continue;
+        }
         ensure!(
             counts.get(table) == Some(&0),
             "prepared or unfinished extension/main state"

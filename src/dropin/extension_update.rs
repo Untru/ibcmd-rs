@@ -1,6 +1,6 @@
 //! Own settled local extension property mutation, on the same protected CAS
 //! graph and physical registry preimage as the active source readers.
-mod sql;
+pub(super) mod sql;
 
 use super::{
     EXIT_FAILED,
