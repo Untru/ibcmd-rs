@@ -97,6 +97,9 @@ and `verify-change` / `review-change` to each integrated increment.
 - [ ] 7h (#881). Stage selected existing module files on File and PostgreSQL
   without full-tree reconstruction, preserving unselected rows; complete
   other selected-owner families and live SQL acceptance separately.
+- [ ] 7i (#885). Check read-only main metadata integrity on all storage types,
+  preserving complete preparation and active state; reuse the existing typed
+  graph and configuration snapshots. [Design](design-portable-config-check.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

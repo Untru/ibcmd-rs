@@ -7,6 +7,139 @@ fn tiny() -> Vec<u8> {
 }
 
 #[test]
+fn config_check_is_read_only_and_rejects_missing_effective_descriptor() {
+    use std::io::Read;
+    use std::process::Command;
+
+    let scratch = common::temp_dir("check-file-main");
+    std::fs::create_dir(&*scratch).unwrap();
+    let db = scratch.join("1Cv8.1CD");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(&include_bytes!("fixtures/file-infobase/tiny.1CD.gz")[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    std::fs::write(&db, &bytes).unwrap();
+    let fixture_rows = ibcmd_filedb::FileDb::open(&db)
+        .unwrap()
+        .config_rows("CONFIG")
+        .unwrap();
+    let descriptor = "6d1c2a0e-1cd0-4f00-9a00-000000000001";
+    assert!(fixture_rows.iter().any(|row| row.file_name == descriptor));
+    let missing = fixture_rows
+        .iter()
+        .filter(|row| row.file_name != descriptor)
+        .cloned()
+        .collect::<Vec<_>>();
+    let check = |force: bool| {
+        let before = std::fs::read(&db).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+        command
+            .args(["infobase", "config", "check"])
+            .arg(format!("--db-path={}", scratch.display()))
+            .current_dir(&*scratch)
+            .env("PATH", "");
+        if force {
+            command.arg("--force");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert!(!scratch.join("configuration-check").exists());
+        output
+    };
+    let assert_pass = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .collect::<Vec<_>>(),
+            vec![
+                "[INFO] Проверка корректности метаданных...",
+                "[INFO] Проверка корректности метаданных успешно завершена",
+            ]
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    assert_pass(check(false));
+    assert_pass(check(true));
+    for table in ["CONFIG", "CONFIGSAVE"] {
+        std::fs::write(&db, &bytes).unwrap();
+        if table == "CONFIGSAVE" {
+            ibcmd_filedb::open_for_write(&db)
+                .unwrap()
+                .replace("CONFIG", &[])
+                .unwrap();
+            ibcmd_filedb::open_for_write(&db)
+                .unwrap()
+                .replace("CONFIGSAVE", &fixture_rows)
+                .unwrap();
+            assert_pass(check(false));
+            // Measured native check: redundant/absent deletions are harmless;
+            // malformed counts, unknown flags and still-declared row names aren't.
+            for (plain, valid) in [
+                (format!("\u{feff}1,\"{descriptor}\",0"), false),
+                (format!("\u{feff}1,\"{descriptor}\",1"), false),
+                ("\u{feff}2,\"absent\",0".to_owned(), false),
+                ("\u{feff}1,\"absent\",42".to_owned(), false),
+                ("\u{feff}1,\"absent\",1".to_owned(), true),
+                ("\u{feff}2,\"absent\",0,\"absent\",0".to_owned(), true),
+            ] {
+                let mut stage = fixture_rows.clone();
+                let mut deleted = stage
+                    .iter()
+                    .find(|row| row.file_name == "versions")
+                    .unwrap()
+                    .clone();
+                deleted.file_name = "deleted".to_owned();
+                deleted.binary = ibcmd_module_blob::deflate_raw(plain.as_bytes()).unwrap();
+                deleted.data_size = deleted.binary.len() as u64;
+                stage.push(deleted);
+                ibcmd_filedb::open_for_write(&db)
+                    .unwrap()
+                    .replace("CONFIGSAVE", &stage)
+                    .unwrap();
+                let result = check(false);
+                if valid {
+                    assert_pass(result);
+                } else {
+                    assert!(!result.status.success(), "accepted invalid deletion list");
+                    assert!(
+                        String::from_utf8_lossy(&result.stderr)
+                            .contains("Нарушена целостность структуры конфигурации")
+                    );
+                }
+            }
+        }
+        ibcmd_filedb::open_for_write(&db)
+            .unwrap()
+            .replace(table, &missing)
+            .unwrap();
+        let output = check(false);
+        assert!(
+            !output.status.success(),
+            "missing {table} descriptor accepted"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("Нарушена целостность структуры конфигурации")
+        );
+    }
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(&include_bytes!("fixtures/file-infobase/empty.1CD.gz")[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    std::fs::write(&db, &bytes).unwrap();
+    assert_pass(check(false));
+}
+
+#[test]
 fn config_reset_discards_complete_file_stage_without_changing_retained_rows() {
     use std::{io::Read, process::Command};
     let fixtures =
