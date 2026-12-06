@@ -324,6 +324,19 @@ pub(crate) fn plan_cf_stage_entries(
     entries: BTreeMap<String, Vec<u8>>,
 ) -> Result<(Stage, usize)> {
     let stored_names = ibcmd_config_apply::config_reset::ordinary_active_inventory(active)?;
+    let spelling = stored_names
+        .iter()
+        .map(|name| (name.to_lowercase(), name))
+        .collect::<BTreeMap<_, _>>();
+    for name in entries.keys() {
+        crate::cancel::check()?;
+        ensure!(
+            spelling
+                .get(&name.to_lowercase())
+                .is_none_or(|stored| *stored == name),
+            "CF row name differs from the existing physical identity: {name}"
+        );
+    }
     let deleted = stored_names
         .iter()
         .filter(|name| !entries.contains_key(*name))

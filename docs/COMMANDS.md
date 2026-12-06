@@ -722,7 +722,7 @@ ibcmd-rs infobase-config-export --dbms=MSSQLServer --db-server=sql01 --db-name=M
 ### Что пока не поддерживается
 
 Исходная карта команд и внешних зависимостей по File / PostgreSQL / MSSQL:
-[аудит независимости #817](apply/native-dependency-audit.md) (срез v0.7.0).
+[аудит независимости #817](apply/native-dependency-audit.md) (история и текущее состояние инкрементов).
 Загрузка в `ConfigSave` не означает применения схемы; собственный полный
 цикл без платформы остаётся открытой приёмкой этой задачи.
 

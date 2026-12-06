@@ -211,6 +211,10 @@ pub(super) fn descriptor_graph(
         rows.get(service::ROOT).context("no effective root row")?,
     )?)?
     .configuration_uuid;
+    ensure!(
+        !uuid::Uuid::parse_str(&root_id)?.is_nil(),
+        "effective configuration owner identity is nil"
+    );
     let configuration = descriptor(rows, &root_id)?;
     let facts = root::configuration_service_facts(&configuration)?;
     ensure!(

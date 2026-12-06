@@ -346,6 +346,10 @@ pub fn convert_cf_versions_for_database_with_check(
         generation: uuid(generation, "configuration generation")?,
         entries: versions_entries_checked(pairs, VersionsCountContract::Exact, check)?,
     };
+    ensure!(
+        map.generation != NIL_UUID,
+        "CF versions generation identity is nil"
+    );
     let complete_count = pairs.len() / 2 + 1;
     let incomplete = count != complete_count;
     ensure!(
