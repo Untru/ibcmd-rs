@@ -778,6 +778,7 @@ dependencies = [
  "ibcmd-compiler",
  "ibcmd-compiler-families",
  "ibcmd-dynamic-generation",
+ "ibcmd-filedb",
  "ibcmd-form-body",
  "ibcmd-metadata-blob",
  "ibcmd-metadata-model",
