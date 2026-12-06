@@ -103,6 +103,19 @@ pub fn constant_xdto_types(name: &str, value: &str) -> anyhow::Result<String> {
     ))
 }
 
+#[cfg(test)]
+#[test]
+fn constant_xdto_prefix_uses_measured_xml_name_domain() {
+    for name in ["1Leading", "-Dash", "Name.With.Dot", "Константа"] {
+        let value = constant_xdto_types(name, "value").unwrap();
+        assert!(value.contains(&format!("ConstantValueManager.{name}")));
+        assert!(value.contains(&format!("ConstantValueKey.{name}")));
+    }
+    for name in ["", "Hash#Inside", "white space", "Namespace:Name"] {
+        assert!(constant_xdto_types(name, "value").is_err());
+    }
+}
+
 pub mod rows {
     pub const TYPE_INDEX: &str = "2203278d-ef4f-4f68-98f1-feb257d53ecc.si";
     pub const NAMES_TABLES: &str = "a07b62f0-1f01-484a-93d9-d42764cedac0.si";

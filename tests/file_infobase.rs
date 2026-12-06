@@ -781,7 +781,7 @@ fn own_file_first_constants_and_functional_options_on_both_profiles() {
             "import".into(),
             db_path(&db),
             platform_arg.clone(),
-            source.into_os_string(),
+            source.clone().into_os_string(),
         ]));
         let staged = dir.join("staged");
         let export = |path: &Path, output: &Path| {
@@ -905,6 +905,42 @@ fn own_file_first_constants_and_functional_options_on_both_profiles() {
         let cf_export = dir.join("cf-export");
         export(&cfdb, &cf_export);
         assert_same_tree(&active, &cf_export, &["ConfigDumpInfo.xml"]);
+        // A fully staged option with a valid but non-Boolean location must
+        // fail in the own apply route without changing its file or backup.
+        let descriptor = source.join("FunctionalOptions/GeneratedOptionA.xml");
+        let xml = fs::read_to_string(&descriptor).unwrap().replace(
+            "<Location>Constant.GeneratedFlag</Location>",
+            "<Location>Constant.GeneratedText</Location>",
+        );
+        fs::write(descriptor, xml).unwrap();
+        let bad = dir.join("bad-option");
+        create(&bad);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            db_path(&bad),
+            platform_arg.clone(),
+            source.into_os_string(),
+        ]));
+        let before = fs::read(bad.join("1Cv8.1CD")).unwrap();
+        let backup = ibcmd_filedb::backup_file(&bad);
+        let prior = fs::read(&backup).ok();
+        let result = run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            db_path(&bad),
+            platform_arg.clone(),
+            "--dynamic=disable".into(),
+        ]);
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("functional option requires a boolean store")
+        );
+        assert_eq!(fs::read(bad.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(fs::read(backup).ok(), prior);
     }
 }
 
