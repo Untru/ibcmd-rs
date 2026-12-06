@@ -23,6 +23,14 @@ pub enum ObjectKind {
 }
 
 impl ObjectKind {
+    /// The shared metadata-family identity, for typed descriptor/cache routing.
+    pub fn metadata_kind(self) -> &'static str {
+        match self {
+            Self::Catalog => ibcmd_restructure::service_cache::CATALOG_KIND,
+            Self::Document => ibcmd_restructure::service_cache::DOCUMENT_KIND,
+        }
+    }
+
     /// The kind in `DBNames` that names the main table (`Reference20`, `Document39`).
     pub fn table_kind(self) -> &'static str {
         match self {

@@ -1,0 +1,273 @@
+//! Initial tables and caches, built from the complete staged metadata traversal.
+
+use crate::metadata_model::brace::{Brace, NIL_UUID};
+use crate::restructure::caches::{
+    help_props::HelpProps,
+    names_tables::{NamesTables, NewTable},
+    order::iteration_order,
+    owner_map::{Entry as OwnerEntry, OwnerMap},
+    plan::{catalog_shape, document_shape, reference_type_slots, rows},
+    root::{class_of_kind, collections, kind_of_class},
+    synonyms::Synonyms,
+    type_index::{Entry, Section, TypeIndex},
+    type_sets::TypeSets,
+    xdto_types::{
+        Family, InitialObject, XdtoModel, document_standard_properties, standard_properties,
+    },
+};
+use crate::restructure::{
+    create,
+    names::DbNames,
+    object::ObjectKind,
+    plan::{Inputs, Running, StagedImage},
+    schema::{DbSchema, PhysicalTable},
+};
+use anyhow::{Context as _, Result, ensure};
+use std::collections::BTreeMap;
+
+pub(super) struct PhysicalBootstrap {
+    pub schema: DbSchema,
+    pub names: DbNames,
+    pub tables: Vec<PhysicalTable>,
+}
+
+pub(super) fn build(
+    staged: &BTreeMap<String, &Vec<u8>>,
+    root: &Brace,
+    root_row: &[u8],
+    names: DbNames,
+    mut schema: DbSchema,
+    service: &mut BTreeMap<&'static str, Vec<u8>>,
+) -> Result<PhysicalBootstrap> {
+    let image = StagedImage {
+        new_files: staged.keys().cloned().collect(),
+        new_descriptors: staged
+            .iter()
+            .filter(|(name, _)| uuid::Uuid::parse_str(name).is_ok())
+            .map(|(name, row)| (name.clone(), (*row).clone()))
+            .collect(),
+        ..Default::default()
+    };
+    let created = create::find_created(&image)?;
+    if created.is_empty() {
+        return Ok(PhysicalBootstrap {
+            schema,
+            names,
+            tables: vec![],
+        });
+    }
+    // The complete first traversal is known. No one-per-kind incremental limitation applies.
+    let all = collections(root);
+    let mut keyed = Vec::new();
+    for item in created {
+        let class = class_of_kind(&item.facts.kind).context("unknown initial physical kind")?;
+        let collection = all
+            .iter()
+            .find(|collection| collection.class == class)
+            .context("physical object has no root collection")?;
+        let position = collection
+            .objects
+            .iter()
+            .position(|uuid| uuid == &item.uuid)
+            .context("physical object is unlisted in its root collection")?;
+        keyed.push(((item.kind, position), item));
+    }
+    keyed.sort_by_key(|(key, _)| *key);
+    let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
+    for item in &created {
+        ensure!(
+            item.members.attributes.is_empty() && item.members.sections.is_empty(),
+            "initial nested schema/cache generation for {} {} is not implemented",
+            item.facts.kind,
+            item.facts.name
+        );
+    }
+    let allocation_count = created
+        .len()
+        .checked_add(
+            created
+                .iter()
+                .filter(|item| item.kind == ObjectKind::Catalog)
+                .count(),
+        )
+        .and_then(|n| n.checked_add(1))
+        .context("initial DBNames allocation count overflow")?;
+    let next = names
+        .max
+        .checked_add(1)
+        .context("DBNames counter exhausted")?;
+    next.checked_add(allocation_count as u64)
+        .filter(|end| *end <= i64::MAX as u64)
+        .context("initial DBNames counter overflow")?;
+    let mut running = Running {
+        next,
+        names_after: names,
+    };
+    create::allocate(&mut running, &created)?;
+    for item in &created {
+        if item.kind == ObjectKind::Catalog {
+            running.reserve();
+        }
+    }
+    // A first physical metadata traversal reserves the constants singleton name,
+    // even with an empty Constants collection (four independent native probes).
+    running.allocate(NIL_UUID, "Consts")?;
+    let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
+    for item in &created {
+        let number = running
+            .names_after
+            .number_of(&item.uuid, item.kind.table_kind())
+            .context("initial object has no table number")?;
+        table_names.entries.push(
+            NewTable {
+                kind: &item.facts.kind,
+                name: &item.facts.name,
+                object: &item.uuid,
+                table_number: number,
+                ref_type_id: &item.facts.generated_type("Ref")?.type_id,
+                predecessor: None,
+                successor: None,
+            }
+            .entry()?,
+        );
+    }
+    service.insert(rows::NAMES_TABLES, table_names.render());
+    let inputs = Inputs {
+        root_row: root_row.to_vec(),
+        staged: image,
+        cache_rows: vec![(rows::NAMES_TABLES.to_owned(), table_names.render())],
+        ..Default::default()
+    };
+    let context = create::context(&inputs)?;
+    let mut tables = vec![];
+    for item in &created {
+        let (object, entry) = create::plan_created(&running, &schema, &inputs, &context, item)?;
+        schema.insert_rebuilt(entry);
+        tables.extend(object.tables.into_iter().map(|table| table.table));
+    }
+    let mut sections = Vec::new();
+    let mut owner_entries = Vec::new();
+    let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
+    let global_help = std::mem::take(&mut help.entries);
+    let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
+    let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
+    let mut xdto = Vec::new();
+    for object_kind in [ObjectKind::Catalog, ObjectKind::Document] {
+        let kind = object_kind.metadata_kind();
+        let items = created
+            .iter()
+            .filter(|item| item.kind == object_kind)
+            .collect::<Vec<_>>();
+        if items.is_empty() {
+            continue;
+        }
+        let insertion = items
+            .iter()
+            .map(|item| item.uuid.as_str())
+            .collect::<Vec<_>>();
+        let order = iteration_order(insertion.iter().copied())?;
+        let entries = order
+            .into_iter()
+            .map(|uuid| {
+                let item = items
+                    .iter()
+                    .find(|item| item.uuid == uuid)
+                    .expect("input object");
+                Ok(Entry {
+                    object: item.uuid.clone(),
+                    types: reference_type_slots(&item.facts)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        sections.push(Section {
+            class: class_of_kind(kind).context("physical class")?.to_owned(),
+            entries,
+        });
+        for item in items {
+            let facts = &item.facts;
+            let types = reference_type_slots(facts)?
+                .into_iter()
+                .map(|slot| (slot.index, slot.type_id))
+                .collect::<Vec<_>>();
+            sets.add_object(kind, &types)?;
+            for property in [
+                "ListPresentation",
+                "ExtendedListPresentation",
+                "ObjectPresentation",
+                "ExtendedObjectPresentation",
+                "Explanation",
+            ] {
+                let pairs = facts.localized(property)?;
+                if !pairs.is_empty() {
+                    synonyms.add_object(property, &facts.uuid, &pairs, &all, &kind_of_class)?;
+                }
+            }
+            let (family, standard_lines) = if object_kind == ObjectKind::Catalog {
+                owner_entries.push(OwnerEntry {
+                    object: facts.uuid.clone(),
+                    owners: facts.references("Owners")?,
+                });
+                help.entries.push(HelpProps::catalog_entry(facts, false)?);
+                (
+                    Family::Catalog,
+                    standard_properties(&facts.name, catalog_shape(facts)?),
+                )
+            } else {
+                help.entries.push(HelpProps::document_entry(facts, false)?);
+                (
+                    Family::Document,
+                    document_standard_properties(&facts.name, document_shape(facts)?),
+                )
+            };
+            xdto.push(InitialObject {
+                family,
+                name: &facts.name,
+                standard_lines,
+                attribute_lines: vec![],
+                section_blocks: vec![],
+            });
+        }
+    }
+    let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
+    let index = TypeIndex {
+        sections: section_order
+            .into_iter()
+            .map(|class| {
+                sections
+                    .iter()
+                    .find(|section| section.class == class)
+                    .expect("input section")
+                    .clone()
+            })
+            .collect(),
+    };
+    // Native inserts global type-pattern properties after the metadata walk.
+    help.entries.extend(global_help);
+    let help_order = iteration_order(help.entries.iter().map(|entry| entry.key.as_str()))?;
+    let help = HelpProps {
+        entries: help_order
+            .into_iter()
+            .map(|key| {
+                help.entries
+                    .iter()
+                    .find(|entry| entry.key == key)
+                    .expect("input property")
+                    .clone()
+            })
+            .collect(),
+    };
+    service.insert(rows::TYPE_INDEX, index.render());
+    service.insert(
+        rows::OWNER_MAP,
+        OwnerMap::initial_catalogs(owner_entries)?.render(),
+    );
+    service.insert(rows::TYPE_SETS, sets.render());
+    service.insert(rows::HELP_PROPS, help.render());
+    service.insert(rows::SYNONYMS, synonyms.render());
+    service.insert(rows::XDTO, XdtoModel::initial_objects(&xdto)?.render());
+    Ok(PhysicalBootstrap {
+        schema,
+        names: running.names_after,
+        tables,
+    })
+}

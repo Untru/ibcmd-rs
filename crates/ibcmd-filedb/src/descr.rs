@@ -191,7 +191,7 @@ impl Field {
 }
 
 /// One table of the infobase.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table {
     pub name: String,
     pub fields: Vec<Field>,
@@ -401,8 +401,8 @@ pub(crate) fn read_tables(pager: &mut Pager<'_>) -> Result<(String, BTreeMap<Str
 pub(crate) fn check_mutation_definitions(
     pager: &mut Pager<'_>,
     names: &std::collections::BTreeSet<&str>,
-) -> Result<()> {
-    read_tables_checked(pager, names).map(|_| ())
+) -> Result<(String, BTreeMap<String, Table>)> {
+    read_tables_checked(pager, names)
 }
 
 fn read_tables_checked(
@@ -665,6 +665,22 @@ mod tests {
             table.field_offset("PARTNO").unwrap().0,
             1 + 258 + 7 + 7 + 3 + 11 + 8
         );
+    }
+
+    #[test]
+    fn physical_table_descriptions_have_complete_value_equality() {
+        let first = parse_table(CONFIG).unwrap();
+        let second = parse_table(CONFIG).unwrap();
+        assert_eq!(first, second);
+        let mut different_order = second.clone();
+        different_order.fields.reverse();
+        assert_ne!(first, different_order);
+        let mut different_pages = second.clone();
+        different_pages.records_page += 1;
+        assert_ne!(first, different_pages);
+        let mut different_index = second;
+        different_index.indexes[0].unique = true;
+        assert_ne!(first, different_index);
     }
 
     #[test]

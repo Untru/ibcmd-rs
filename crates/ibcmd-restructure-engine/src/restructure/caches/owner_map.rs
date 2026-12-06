@@ -26,6 +26,29 @@ pub struct OwnerMap {
 }
 
 impl OwnerMap {
+    /// Initial catalog-owner map. The register/composite-type sections are empty;
+    /// native first-apply probes on both supported profiles establish this order.
+    pub fn initial_catalogs(entries: Vec<Entry>) -> Result<Self> {
+        let order = iteration_order(entries.iter().map(|entry| entry.object.as_str()))?;
+        let ordered = order
+            .into_iter()
+            .map(|key| {
+                entries
+                    .iter()
+                    .find(|entry| entry.object == key)
+                    .expect("input key")
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        Ok(Self {
+            sections: vec![
+                vec![Brace::num(0)],
+                vec![Brace::num(0)],
+                Self::render_flat(&ordered),
+            ],
+        })
+    }
+
     pub fn parse(text: &[u8]) -> Result<Self> {
         let tree = parse_row(text).context("42ed49cc is not brace text")?;
         let outer = tree.as_list().context("42ed49cc is not a list")?;

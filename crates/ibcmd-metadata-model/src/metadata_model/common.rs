@@ -91,6 +91,32 @@ pub struct Header {
     pub comment: String,
 }
 
+/// Check the textual domains used by metadata registry serialization. Display
+/// text remains unrestricted; object names and language tags are identifiers.
+pub fn validate_registry_identity(name: &str, synonyms: &[(String, String)]) -> Result<()> {
+    let mut chars = name.chars();
+    anyhow::ensure!(
+        chars
+            .next()
+            .is_some_and(|first| first.is_alphabetic() || first == '_')
+            && chars.all(|ch| ch.is_alphanumeric() || ch == '_'),
+        "metadata name is not a 1C identifier"
+    );
+    let mut languages = std::collections::BTreeSet::new();
+    anyhow::ensure!(
+        synonyms.iter().all(|(language, _)| {
+            let mut parts = language.split(['-', '_']);
+            parts.next().is_some_and(|first| {
+                !first.is_empty() && first.bytes().all(|ch| ch.is_ascii_alphabetic())
+            }) && parts
+                .all(|part| !part.is_empty() && part.bytes().all(|ch| ch.is_ascii_alphanumeric()))
+                && languages.insert(language.as_str())
+        }),
+        "metadata synonym language is malformed, empty or duplicated"
+    );
+    Ok(())
+}
+
 impl Header {
     pub fn from_properties(uuid: &str, properties: &Element) -> Self {
         Self {

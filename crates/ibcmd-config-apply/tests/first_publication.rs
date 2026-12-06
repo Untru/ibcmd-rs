@@ -1,0 +1,278 @@
+use std::{path::PathBuf, sync::Arc};
+
+use ibcmd_config_apply::{
+    portable::plan_first,
+    restructure::bootstrap::{BootstrapOptions, BootstrapProfile},
+    snapshot::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp},
+};
+use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+use ibcmd_restructure_engine::restructure::{names::deflate, storage};
+use uuid::Uuid;
+
+fn row(name: &str, bytes: Vec<u8>, clock: &StoredTimestamp) -> StoredRow {
+    StoredRow {
+        name: name.into(),
+        part: 0,
+        creation: clock.clone(),
+        modified: clock.clone(),
+        attributes: 9,
+        data_size: bytes.len() as u64,
+        bytes,
+    }
+}
+
+fn first_stage(profile: BootstrapProfile, clock: &StoredTimestamp) -> ConfigurationSnapshot {
+    staged_configuration(profile, clock, false)
+}
+
+fn staged_configuration(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+) -> ConfigurationSnapshot {
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
+    let (source, version) = match profile {
+        BootstrapProfile::Platform83 => (fixtures.join("empty-xml-8.3.27"), "2.20"),
+        BootstrapProfile::Platform85 => (fixtures.join("tiny-source"), "2.21"),
+    };
+    let mut config = std::fs::read(source.join("Configuration.xml")).unwrap();
+    if physical {
+        config = String::from_utf8(config)
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<Catalog>CovTemplate</Catalog><Document>CovTemplate</Document></ChildObjects>",
+            )
+            .into_bytes();
+    }
+    let mut files = vec![(source.join("Configuration.xml"), Arc::new(config.clone()))];
+    for collection in ["Languages", "CommonModules"] {
+        let directory = source.join(collection);
+        if directory.exists() {
+            for item in std::fs::read_dir(directory).unwrap() {
+                let path = item.unwrap().path();
+                if path.extension().is_some_and(|ext| ext == "xml") {
+                    let bytes = std::fs::read(&path).unwrap();
+                    files.push((path, Arc::new(bytes)));
+                }
+            }
+        }
+    }
+    if physical {
+        let coverage = fixtures.join("../1c-fixtures/coverage");
+        for (family, folder) in [("Catalogs", "catalogs"), ("Documents", "documents")] {
+            let native = match profile {
+                BootstrapProfile::Platform83 => coverage.join("8.3.27.2342").join(folder),
+                BootstrapProfile::Platform85 => coverage.join("8.5.1.1529/combined"),
+            };
+            let relative = format!("{family}/CovTemplate.xml");
+            files.push((
+                source.join(&relative),
+                Arc::new(std::fs::read(native.join("native").join(relative)).unwrap()),
+            ));
+        }
+    }
+    let context = DescriptorContext::with_files(&source, version, &files).unwrap();
+    let facts = root::configuration_facts(&config).unwrap();
+    let mut staged = vec![
+        row("root", deflate(&root::root_row(&facts)).unwrap(), clock),
+        row(
+            "version",
+            deflate(&root::version_row(&facts).unwrap()).unwrap(),
+            clock,
+        ),
+    ];
+    for entry in context.index.objects.values() {
+        let xml = &files.iter().find(|(p, _)| p == &entry.path).unwrap().1;
+        let plain = compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap();
+        staged.push(row(&entry.uuid, deflate(&plain).unwrap(), clock));
+        if entry.kind == "CommonModule" {
+            let module =
+                std::fs::read(source.join("CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl"))
+                    .unwrap();
+            let packed =
+                ibcmd_module_blob::pack_module_blob_bytes_base_free(&module, None).unwrap();
+            staged.push(row(&format!("{}.0", entry.uuid), packed.blob, clock));
+        }
+    }
+    let names = staged.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    staged.push(row(
+        "versions",
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+        clock,
+    ));
+    let schema = if physical {
+        include_bytes!("../../../docs/apply/evidence/native-create-8.3.27/DBSchema.txt").to_vec()
+    } else {
+        storage::EMPTY_GENERATION.to_vec()
+    };
+    let names = if physical {
+        include_bytes!("../../../docs/apply/evidence/native-create-8.3.27/DBNames.txt").as_slice()
+    } else {
+        b"{52,{0}}"
+    };
+    let params = vec![
+        row("DBNames", deflate(names).unwrap(), clock),
+        row("unrelated-params", vec![7, 8, 9], clock),
+    ];
+    ConfigurationSnapshot {
+        active: vec![],
+        staged,
+        params,
+        files: vec![row("unrelated-file", vec![1, 2, 3], clock)],
+        published_schema: schema.clone(),
+        schema_storage: vec![SchemaState {
+            id: 0,
+            status: storage::STATUS_IDLE,
+            current_schema: schema.clone(),
+            new_generation_created: storage::EMPTY_GENERATION.to_vec(),
+            new_generation_dropped: storage::EMPTY_GENERATION.to_vec(),
+        }],
+    }
+}
+
+#[test]
+fn first_publication_binds_physical_tables_and_schema_to_the_same_output() {
+    use ibcmd_restructure::names::DbNames;
+    use ibcmd_restructure::schema::DbSchema;
+    let clock = StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into());
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let source = staged_configuration(profile, &clock, true);
+        let before = source.clone();
+        let options = BootstrapOptions {
+            profile,
+            ..Default::default()
+        };
+        let plan = plan_first(&source, &options, &clock).unwrap();
+        assert_eq!(source, before);
+        assert_eq!(plan.created_tables().len(), 2);
+        assert_eq!(
+            plan.output().schema_storage[0].current_schema,
+            plan.output().published_schema
+        );
+        assert_eq!(
+            DbSchema::parse(&plan.output().published_schema)
+                .unwrap()
+                .len(),
+            DbSchema::parse(&source.published_schema).unwrap().len() + 2
+        );
+        let names = plan
+            .output()
+            .params
+            .iter()
+            .find(|r| r.name == "DBNames")
+            .unwrap();
+        let after = DbNames::parse_row(&names.bytes).unwrap();
+        let before_names = DbNames::parse_row(&source.params[0].bytes).unwrap();
+        assert!(after.entries.starts_with(&before_names.entries));
+        assert_eq!(after.max, before_names.max + 4);
+        assert!(
+            plan.output()
+                .params
+                .iter()
+                .any(|r| r.name == "DBNamesVersion-DBNames")
+        );
+        plan.require_source(&source).unwrap();
+    }
+}
+
+#[test]
+fn first_publication_binds_complete_stage_and_preserves_unrelated_bytes() {
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for clock in [
+            StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+            StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+            StoredTimestamp::SqlServer("2026-12-01T22:30:00".into()),
+        ] {
+            let source = first_stage(profile, &clock);
+            let preimage = source.clone();
+            let options = BootstrapOptions {
+                profile,
+                ..Default::default()
+            };
+            let plan = plan_first(&source, &options, &clock).unwrap();
+            plan.require_source(&source).unwrap();
+            assert_eq!(source, preimage);
+            assert!(plan.output().staged.is_empty());
+            assert_eq!(plan.output().active, preimage.staged);
+            assert!(plan.created_tables().is_empty());
+            assert_eq!(
+                plan.output()
+                    .params
+                    .iter()
+                    .filter(|r| r.name.ends_with(".si"))
+                    .count(),
+                16
+            );
+            assert_eq!(
+                plan.output()
+                    .params
+                    .iter()
+                    .find(|r| r.name == "unrelated-params"),
+                preimage.params.last()
+            );
+            assert_eq!(
+                plan.output()
+                    .files
+                    .iter()
+                    .find(|r| r.name == "unrelated-file"),
+                preimage.files.first()
+            );
+            assert!(
+                plan.output()
+                    .files
+                    .iter()
+                    .any(|r| r.name == "MobileVersions.dat")
+            );
+            assert!(!plan.preserved_platform_state().is_empty());
+            assert!(plan_first(plan.output(), &options, &clock).is_err());
+            let mut drift = source;
+            drift.staged[0].attributes += 1;
+            assert!(plan.require_source(&drift).is_err());
+        }
+    }
+}
+
+#[test]
+fn first_publication_refuses_nonempty_deletion_stage_and_wrong_backend_clock() {
+    let clock = StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]);
+    let source = first_stage(BootstrapProfile::Platform85, &clock);
+    let options = BootstrapOptions::default();
+    assert!(
+        plan_first(
+            &source,
+            &options,
+            &StoredTimestamp::SqlServer("clock".into())
+        )
+        .is_err()
+    );
+    let mut malformed = source.clone();
+    malformed
+        .staged
+        .push(row("deleted", deflate(b"{1,unexpected}").unwrap(), &clock));
+    assert!(plan_first(&malformed, &options, &clock).is_err());
+    let mut empty_marker = source;
+    empty_marker
+        .staged
+        .push(row("deleted", deflate(b"0").unwrap(), &clock));
+    let plan = plan_first(&empty_marker, &options, &clock).unwrap();
+    assert!(!plan.output().active.iter().any(|r| r.name == "deleted"));
+}
+
+#[test]
+fn first_publication_refuses_unresolved_schema_and_preserves_schema_framing() {
+    let clock = StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]);
+    let mut source = first_stage(BootstrapProfile::Platform85, &clock);
+    let options = BootstrapOptions::default();
+    source.published_schema.extend_from_slice(b"\r\n");
+    source.schema_storage[0].current_schema = source.published_schema.clone();
+    let plan = plan_first(&source, &options, &clock).unwrap();
+    assert_eq!(plan.output().published_schema, source.published_schema);
+    assert_eq!(plan.output().schema_storage, source.schema_storage);
+    source.schema_storage.push(SchemaState {
+        id: 1,
+        ..source.schema_storage[0].clone()
+    });
+    assert!(plan_first(&source, &options, &clock).is_err());
+}

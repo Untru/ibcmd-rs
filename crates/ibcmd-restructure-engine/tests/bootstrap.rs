@@ -1,0 +1,1368 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+use ibcmd_restructure_engine::restructure::bootstrap::{
+    BootstrapInput, BootstrapOptions, BootstrapProfile, plan,
+};
+use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+fn input() -> BootstrapInput {
+    profile_input(BootstrapProfile::Platform85)
+}
+
+fn profile_input(profile: BootstrapProfile) -> BootstrapInput {
+    property_input(profile, false)
+}
+
+fn localized_variant(xml: String) -> String {
+    let start = xml.find("<Synonym").unwrap();
+    let end = if xml[start..].starts_with("<Synonym/>") {
+        start + "<Synonym/>".len()
+    } else {
+        start + xml[start..].find("</Synonym>").unwrap() + "</Synonym>".len()
+    };
+    let mut changed = xml;
+    changed.replace_range(start..end, concat!(
+        "<Synonym><v8:item><v8:lang>en</v8:lang><v8:content>EN &amp; \"quotes\"</v8:content></v8:item>",
+        "<v8:item><v8:lang>ru</v8:lang><v8:content>RU &amp; \"quotes\"</v8:content></v8:item></Synonym>"
+    ));
+    changed
+}
+
+fn property_input(profile: BootstrapProfile, nondefault: bool) -> BootstrapInput {
+    object_input(profile, nondefault, None)
+}
+
+fn object_input(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+) -> BootstrapInput {
+    single_source_input(profile, nondefault, catalogs, true)
+}
+
+fn single_source_input(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+) -> BootstrapInput {
+    let fixtures =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
+    let (source, version) = match profile {
+        BootstrapProfile::Platform83 => (fixtures.join("empty-xml-8.3.27"), "2.20"),
+        BootstrapProfile::Platform85 => (fixtures.join("tiny-source"), "2.21"),
+    };
+    let mut configuration = std::fs::read(source.join("Configuration.xml")).unwrap();
+    if profile == BootstrapProfile::Platform83 {
+        configuration = String::from_utf8(configuration)
+            .unwrap()
+            .replace(
+                "</ChildObjects>",
+                "<CommonModule>ФайловаяБазаПроверка</CommonModule></ChildObjects>",
+            )
+            .into_bytes();
+    }
+    if nondefault {
+        configuration = localized_variant(
+            String::from_utf8(configuration)
+                .unwrap()
+                .replace(
+                    "<IncludeHelpInContents>false",
+                    "<IncludeHelpInContents>true",
+                )
+                .replace("<ScriptVariant>English", "<ScriptVariant>Russian"),
+        )
+        .into_bytes();
+    }
+    if let Some(count) = catalogs {
+        let mut extra = String::new();
+        if count > 0 {
+            extra.push_str("<Catalog>CovTemplate</Catalog>");
+        }
+        if count > 1 {
+            extra.push_str("<Catalog>CovUseStandardCommands_false</Catalog>");
+        }
+        if document {
+            extra.push_str("<Document>CovTemplate</Document>");
+        }
+        configuration = String::from_utf8(configuration)
+            .unwrap()
+            .replace("</ChildObjects>", &(extra + "</ChildObjects>"))
+            .into_bytes();
+    }
+    let mut files = vec![(
+        source.join("Configuration.xml"),
+        Arc::new(configuration.clone()),
+    )];
+    for language in std::fs::read_dir(source.join("Languages")).unwrap() {
+        let path = language.unwrap().path();
+        if path.extension().is_some_and(|ext| ext == "xml") {
+            let mut xml = std::fs::read(&path).unwrap();
+            if nondefault {
+                xml = localized_variant(String::from_utf8(xml).unwrap()).into_bytes();
+            }
+            files.push((path, Arc::new(xml)));
+        }
+    }
+    let module_path = source.join("CommonModules/ФайловаяБазаПроверка.xml");
+    let mut module = std::fs::read_to_string(
+        fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка.xml"),
+    )
+    .unwrap()
+    .replace("version=\"2.21\"", &format!("version=\"{version}\""));
+    if nondefault {
+        module = localized_variant(module)
+            .replace("<Global>false", "<Global>true")
+            .replace(
+                "<ClientManagedApplication>false",
+                "<ClientManagedApplication>true",
+            )
+            .replace("<Privileged>false", "<Privileged>true")
+            .replace(
+                "<ReturnValuesReuse>DontUse",
+                "<ReturnValuesReuse>DuringSession",
+            );
+    }
+    files.push((module_path, Arc::new(module.into_bytes())));
+    if let Some(count) = catalogs {
+        let coverage = fixtures.join("../1c-fixtures/coverage");
+        let native = match profile {
+            BootstrapProfile::Platform83 => coverage.join("8.3.27.2342"),
+            BootstrapProfile::Platform85 => coverage.join("8.5.1.1529/combined"),
+        };
+        for (kind, folder, name) in [
+            ("Catalogs", "catalogs", "CovTemplate"),
+            ("Documents", "documents", "CovTemplate"),
+            ("Catalogs", "catalogs", "CovUseStandardCommands_false"),
+        ] {
+            if (kind == "Catalogs" && count == 0)
+                || (kind == "Documents" && !document)
+                || (count < 2 && name != "CovTemplate")
+            {
+                continue;
+            }
+            let native = if profile == BootstrapProfile::Platform83 {
+                native.join(folder)
+            } else {
+                native.clone()
+            };
+            let xml = std::fs::read(native.join(format!("native/{kind}/{name}.xml"))).unwrap();
+            files.push((source.join(format!("{kind}/{name}.xml")), Arc::new(xml)));
+        }
+    }
+    let context = DescriptorContext::with_files(&source, version, &files).unwrap();
+    let facts = root::configuration_facts(&configuration).unwrap();
+    let mut staged_rows = BTreeMap::new();
+    staged_rows.insert("root".into(), deflate(&root::root_row(&facts)).unwrap());
+    for entry in context.index.objects.values() {
+        let xml = files
+            .iter()
+            .find(|(path, _)| path == &entry.path)
+            .unwrap()
+            .1
+            .clone();
+        let plain = compile_descriptor(&entry.kind, &entry.path, &xml, &context).unwrap();
+        staged_rows.insert(entry.uuid.clone(), deflate(&plain).unwrap());
+        if entry.kind == "CommonModule" {
+            let text = std::fs::read(
+                fixtures.join("tiny-source/CommonModules/ФайловаяБазаПроверка/Ext/Module.bsl"),
+            )
+            .unwrap();
+            let module = ibcmd_module_blob::pack_module_blob_bytes_base_free(&text, None).unwrap();
+            staged_rows.insert(format!("{}.0", entry.uuid), module.blob);
+        }
+    }
+    staged_rows.insert(
+        "version".into(),
+        deflate(&root::version_row(&facts).unwrap()).unwrap(),
+    );
+    let names = staged_rows.keys().cloned().collect::<Vec<_>>();
+    staged_rows.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+    );
+    BootstrapInput {
+        active_rows: BTreeMap::new(),
+        staged_rows,
+        params: BTreeMap::from([("DBNames".into(), deflate(b"{52,{0}}").unwrap())]),
+        files: BTreeMap::new(),
+        schema: b"\xef\xbb\xbf{0,\r\n{0}\r\n}".to_vec(),
+    }
+}
+
+#[test]
+fn localized_nondefault_module_and_root_flags_match_both_native_references() {
+    for (profile, expected) in [
+        (
+            BootstrapProfile::Platform83,
+            "443fb74d20e12048602b4de99c732f27beaaf8ec424306c4dee7976ec686208f",
+        ),
+        (
+            BootstrapProfile::Platform85,
+            "7beb9cfb4aa64801ffa17931596de01db6041526ff336da370fd118ed3942672",
+        ),
+    ] {
+        let mut options = options();
+        options.profile = profile;
+        let before = plan(&profile_input(profile), &options).unwrap();
+        let changed = plan(&property_input(profile, true), &options).unwrap();
+        for row in &changed.params {
+            if row.name == "1a621f0f-5568-4183-bd9f-f6ef670e7090.si" {
+                let text = inflate(&row.bytes).unwrap();
+                assert_eq!(format!("{:x}", Sha256::digest(&text)), expected);
+                let parsed = ibcmd_restructure_engine::si::parse(&text).unwrap();
+                let source = std::str::from_utf8(&text).unwrap();
+                assert_eq!(source.matches("EN & \"\"quotes\"\"").count(), 3);
+                assert_eq!(parsed.records.len(), 3);
+            } else if row.name != "siVersions" {
+                let old = before
+                    .params
+                    .iter()
+                    .find(|old| old.name == row.name)
+                    .unwrap();
+                assert_eq!(inflate(&row.bytes).unwrap(), inflate(&old.bytes).unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn the_27_registry_matches_its_independent_native_first_apply() {
+    let mut options = options();
+    options.profile = BootstrapProfile::Platform83;
+    let result = plan(&profile_input(BootstrapProfile::Platform83), &options).unwrap();
+    let registry = result
+        .params
+        .iter()
+        .find(|row| row.name == "1a621f0f-5568-4183-bd9f-f6ef670e7090.si")
+        .unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(inflate(&registry.bytes).unwrap())),
+        "0e291eab0c040538b9d1074c81ddc3e2b8559da57ecd98bb72c3ff1d923e9c9c"
+    );
+    options.profile = BootstrapProfile::Platform83;
+    assert!(plan(&input(), &options).is_err());
+}
+
+fn options() -> BootstrapOptions {
+    BootstrapOptions {
+        profile: BootstrapProfile::Platform85,
+        mobile_generation: Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap(),
+        cache_generations: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn first_apply_builds_the_sixteen_service_rows_not_just_config_promotion() {
+    let result = plan(&input(), &options()).unwrap();
+    assert_eq!(result.params.len(), 17);
+    assert_eq!(result.files.len(), 1);
+    assert_eq!(result.created_tables.len(), 0);
+    assert_eq!(result.files[0].name, "MobileVersions.dat");
+    assert_eq!(
+        result.files[0].bytes,
+        b"\xef\xbb\xbf{1,11111111-1111-4111-8111-111111111111}"
+    );
+    let registry = result
+        .params
+        .iter()
+        .find(|row| row.name == "1a621f0f-5568-4183-bd9f-f6ef670e7090.si")
+        .unwrap();
+    let plain = inflate(&registry.bytes).unwrap();
+    let main = ibcmd_restructure_engine::si::parse(&plain).unwrap();
+    assert_eq!(
+        main.classes,
+        [
+            "cf4abeab-37b2-11d4-940f-008048da11f9",
+            "9cd510ce-abfc-11d4-9434-004095e12fc7",
+            "0fe48980-252d-11d6-a3c7-0050bae0a776"
+        ]
+    );
+    assert_eq!(main.records.len(), 3);
+    assert_eq!(main.records[0].name, "Configuration");
+    assert_eq!(main.records[1].name, "English");
+    assert_eq!(main.records[2].name, "ФайловаяБазаПроверка");
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&plain)),
+        "003fc09093c8b93c89e04623bbfbb2df107114d349a86d8be39fa7084add148b"
+    );
+}
+
+#[test]
+fn seed_cache_bodies_match_the_independent_27_and_85_measurements() {
+    let result = plan(&input(), &options()).unwrap();
+    for (name, expected) in [
+        (
+            "0b698dcd-501d-42d9-892d-5a9157bc996a.si",
+            "4cd8bbc6f5e968624d15c37f21dd76ee0178957e3622c76ae017ed8a2ff1f94b",
+        ),
+        (
+            "2203278d-ef4f-4f68-98f1-feb257d53ecc.si",
+            "d88494315e2937c4b3604235ddc47f263ae763ab2429501da9f8cbd0efb4e3b6",
+        ),
+        (
+            "215d232c-9c9e-4f7c-8a87-142cd3797264.si",
+            "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+        ),
+        (
+            "42ed49cc-765d-4314-bc2d-af425af7bf13.si",
+            "09bde39394fb740132e9b4d93298b3e7d9695ae69c906577473d1b7e20ef2e65",
+        ),
+        (
+            "59274b8d-4447-4bf4-9d29-bfa099a1de37.si",
+            "f374722114f1b795936758ed74803bcc8918b8444ea37c4cfd21bb191e5c9c92",
+        ),
+        (
+            "a07b62f0-1f01-484a-93d9-d42764cedac0.si",
+            "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+        ),
+        (
+            "c40aafd6-c889-4229-807a-851d0bc5bc97.si",
+            "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+        ),
+        (
+            "c77bc206-5935-48ea-b32e-508a572d94f4.si",
+            "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+        ),
+        (
+            "cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si",
+            "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+        ),
+        (
+            "e05c0074-0404-4b7a-835e-9cacd405960e.si",
+            "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+        ),
+        (
+            "c4629235-4823-4320-b8b5-1d08f4c6d612.si",
+            "053a732ae3fd6c437fd7ead78b5315d4098e84790a9280a4afb500137a47bc14",
+        ),
+        (
+            "ea13a2c9-0c2f-40fa-b855-710387e3271d.si",
+            "525e4ca526e2bac5b668b5ac97c7fe6e19f5289e51a94e455f81e3caca333b31",
+        ),
+        (
+            "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si",
+            "53868d60053416cd1d325fe324998e0a8212f85a7aacc54d41e0b6f3baa6a755",
+        ),
+        (
+            "facbfffe-feb2-4d30-8930-a557b185e5c4.si",
+            "17b783add738e5c487b8521bbae9581b40177ce9661ab9aa39bba402c0c39595",
+        ),
+        (
+            "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si",
+            "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+        ),
+    ] {
+        let row = result.params.iter().find(|row| row.name == name).unwrap();
+        assert_eq!(
+            format!("{:x}", Sha256::digest(inflate(&row.bytes).unwrap())),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_existing_or_incomplete_configuration_is_not_bootstrapped() {
+    let original = input();
+    let mut existing = original.clone();
+    existing.active_rows.insert("damaged".into(), vec![]);
+    assert!(plan(&existing, &options()).is_err());
+    for name in [
+        "root",
+        "version",
+        "versions",
+        "afb733a6-eae8-418b-b73c-fb9eb581e093",
+    ] {
+        let mut broken = original.clone();
+        broken.staged_rows.remove(name);
+        assert!(plan(&broken, &options()).is_err(), "accepted absent {name}");
+    }
+    let mut used = original;
+    used.params.insert("siVersions".into(), vec![]);
+    assert!(plan(&used, &options()).is_err());
+}
+
+#[test]
+fn declared_module_assets_are_preserved_but_unknown_rows_are_refused() {
+    let mut original = input();
+    let asset = "6d1c2a0e-1cd0-4f00-9a00-000000000001.0";
+    let module =
+        ibcmd_module_blob::pack_module_blob_bytes_base_free(b"\xef\xbb\xbf// Module\r\n", None)
+            .unwrap();
+    original.staged_rows.insert(asset.into(), module.blob);
+    let result = plan(&original, &options()).unwrap();
+    assert_eq!(result.asset_rows, [asset]);
+    let protected_shape =
+        ibcmd_module_blob::pack_module_blob_bytes_base_free(&[0xff, 0x00, 0x91], None).unwrap();
+    original
+        .staged_rows
+        .insert(asset.into(), protected_shape.blob);
+    assert_eq!(plan(&original, &options()).unwrap().asset_rows, [asset]);
+    original.staged_rows.insert(
+        asset.into(),
+        deflate(b"\xef\xbb\xbf// Plain module\r\n").unwrap(),
+    );
+    assert_eq!(plan(&original, &options()).unwrap().asset_rows, [asset]);
+    for name in [
+        "unclassified",
+        "33333333-3333-4333-8333-333333333333",
+        "33333333-3333-4333-8333-333333333333.0",
+        "6d1c2a0e-1cd0-4f00-9a00-000000000001.99",
+    ] {
+        let mut bad = original.clone();
+        bad.staged_rows.insert(name.into(), vec![]);
+        assert!(plan(&bad, &options()).is_err(), "accepted {name}");
+    }
+}
+
+#[test]
+fn explicit_cache_generations_make_the_entire_plan_reproducible() {
+    let input = input();
+    let initial = plan(&input, &options()).unwrap();
+    let mut options = options();
+    for row in initial
+        .params
+        .iter()
+        .filter(|row| row.name.ends_with(".si"))
+    {
+        options
+            .cache_generations
+            .insert(row.name.clone(), Uuid::new_v4());
+    }
+    let one = plan(&input, &options).unwrap();
+    let two = plan(&input, &options).unwrap();
+    assert_eq!(one.params, two.params);
+    assert_eq!(one.files, two.files);
+    assert_eq!(one.preserved_platform_state.len(), 3);
+    options
+        .cache_generations
+        .insert("missing.si".into(), Uuid::new_v4());
+    assert!(plan(&input, &options).is_err());
+}
+
+#[test]
+fn malformed_module_framing_stops_bootstrap() {
+    let mut input = input();
+    input
+        .staged_rows
+        .insert("6d1c2a0e-1cd0-4f00-9a00-000000000001.0".into(), vec![42]);
+    assert!(plan(&input, &options()).is_err());
+    let mut module = deflate(b"\xef\xbb\xbf// Plain module\r\n").unwrap();
+    module.push(42);
+    input
+        .staged_rows
+        .insert("6d1c2a0e-1cd0-4f00-9a00-000000000001.0".into(), module);
+    assert!(plan(&input, &options()).is_err());
+}
+
+#[test]
+fn initial_catalogs_and_documents_match_native_on_both_profiles() {
+    for (profile, count, expected_registry, expected_types) in [
+        (
+            BootstrapProfile::Platform83,
+            1,
+            "6513220c21e85916aae143820c869589d4c3990b4992cbb212c471158f97889b",
+            "1e5e2df819e30a6d3fbf29f877decab2b59cc1b6ef17b3138882ee7bded4d18c",
+        ),
+        (
+            BootstrapProfile::Platform83,
+            2,
+            "7f4b27c9e5b499c301f3ccdc722c5df765fd6ca5c7c735b6f86a23a3b8433b29",
+            "3c35bb89d0f0e151a262e0f99712cc254963b08a66e630a10300e4157c1733aa",
+        ),
+        (
+            BootstrapProfile::Platform85,
+            1,
+            "d0c3e065d12e7c95c9e5744024663af7289d5997714e0b3618c16bcfa4358904",
+            "aefa45a4426444b5b29da93b40ea29408b10573aa0752a707c8cade34e5b2d5b",
+        ),
+        (
+            BootstrapProfile::Platform85,
+            2,
+            "4cc80825a2dfc1e2914e637acfd403e73c647bc6ffeee7585406f387ffff2f11",
+            "327b76e8c4c35ed41c0d5195f9058ccaa13beafa1dc22ecde786e3865d72fb6e",
+        ),
+    ] {
+        let mut options = options();
+        options.profile = profile;
+        let result = plan(&object_input(profile, false, Some(count)), &options).unwrap();
+        assert_eq!(result.created_tables.len(), count + 1);
+        assert_eq!(result.names.max, 54 + count as u64 * 2);
+        assert_eq!(
+            result
+                .names
+                .number_of("00000000-0000-0000-0000-000000000000", "Consts"),
+            Some(result.names.max)
+        );
+        let expected_schema = if count == 1 {
+            vec![
+                "d77aa8bdb9a449e171ac3691a78d2d3cbfb5d456eb730c4d88a2a71863b55e4b",
+                "c246825a260a2b10c53884ce79cf89ff7521d373982dfa1909d41da9aca869a7",
+            ]
+        } else {
+            vec![
+                "d77aa8bdb9a449e171ac3691a78d2d3cbfb5d456eb730c4d88a2a71863b55e4b",
+                "6ae90e56218b059576f51420185fa3935baf00af9f56dc8fa137d359b98a7d0b",
+                "e1b00ed4dc93ec7e292630b87d4ef43a9a15000ec3dbb635f295db3f1912bb95",
+            ]
+        };
+        let actual_schema = result
+            .schema
+            .tables()
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{:x}",
+                    Sha256::digest(ibcmd_metadata_model::metadata_model::brace::serialize_row(
+                        entry
+                    ))
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual_schema, expected_schema,
+            "{profile:?}/{count} schema entries"
+        );
+        let all_expected: &[(&str, &str)] = match (profile, count) {
+            (BootstrapProfile::Platform83, 1) => &[
+                (
+                    "0b698dcd-501d-42d9-892d-5a9157bc996a.si",
+                    "4cd8bbc6f5e968624d15c37f21dd76ee0178957e3622c76ae017ed8a2ff1f94b",
+                ),
+                (
+                    "1a621f0f-5568-4183-bd9f-f6ef670e7090.si",
+                    "6513220c21e85916aae143820c869589d4c3990b4992cbb212c471158f97889b",
+                ),
+                (
+                    "215d232c-9c9e-4f7c-8a87-142cd3797264.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "2203278d-ef4f-4f68-98f1-feb257d53ecc.si",
+                    "1e5e2df819e30a6d3fbf29f877decab2b59cc1b6ef17b3138882ee7bded4d18c",
+                ),
+                (
+                    "42ed49cc-765d-4314-bc2d-af425af7bf13.si",
+                    "97e94b893d5702fe542e449b34cf8b2bae6745f7ecac651d35fd55651a212ecc",
+                ),
+                (
+                    "59274b8d-4447-4bf4-9d29-bfa099a1de37.si",
+                    "f374722114f1b795936758ed74803bcc8918b8444ea37c4cfd21bb191e5c9c92",
+                ),
+                (
+                    "a07b62f0-1f01-484a-93d9-d42764cedac0.si",
+                    "9ca89fe58f376de515d521d6cecc4f5dcb593d8a2c2ccb2e29011b709c048612",
+                ),
+                (
+                    "c40aafd6-c889-4229-807a-851d0bc5bc97.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "c4629235-4823-4320-b8b5-1d08f4c6d612.si",
+                    "864990e2d07585a8637442d9b5024dfbf34993749d47fdbd7727592a88aca660",
+                ),
+                (
+                    "c77bc206-5935-48ea-b32e-508a572d94f4.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "e05c0074-0404-4b7a-835e-9cacd405960e.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "ea13a2c9-0c2f-40fa-b855-710387e3271d.si",
+                    "c09766aebc3cc399db7a7e26cc2993c9876073c0107545d4ed84dc8d469c99f6",
+                ),
+                (
+                    "facbfffe-feb2-4d30-8930-a557b185e5c4.si",
+                    "17b783add738e5c487b8521bbae9581b40177ce9661ab9aa39bba402c0c39595",
+                ),
+                (
+                    "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si",
+                    "9a21cf78b1dc8f3874563ecfb4d75878f4fe81cf450dd433b57a7efa5152e9d9",
+                ),
+            ],
+            (BootstrapProfile::Platform83, 2) => &[
+                (
+                    "0b698dcd-501d-42d9-892d-5a9157bc996a.si",
+                    "4cd8bbc6f5e968624d15c37f21dd76ee0178957e3622c76ae017ed8a2ff1f94b",
+                ),
+                (
+                    "1a621f0f-5568-4183-bd9f-f6ef670e7090.si",
+                    "7f4b27c9e5b499c301f3ccdc722c5df765fd6ca5c7c735b6f86a23a3b8433b29",
+                ),
+                (
+                    "215d232c-9c9e-4f7c-8a87-142cd3797264.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "2203278d-ef4f-4f68-98f1-feb257d53ecc.si",
+                    "3c35bb89d0f0e151a262e0f99712cc254963b08a66e630a10300e4157c1733aa",
+                ),
+                (
+                    "42ed49cc-765d-4314-bc2d-af425af7bf13.si",
+                    "d949a5f23a2fd073b3b5d3e7789b5d5b9f213447b9f37b8e12ec5b5e34c927c5",
+                ),
+                (
+                    "59274b8d-4447-4bf4-9d29-bfa099a1de37.si",
+                    "f374722114f1b795936758ed74803bcc8918b8444ea37c4cfd21bb191e5c9c92",
+                ),
+                (
+                    "a07b62f0-1f01-484a-93d9-d42764cedac0.si",
+                    "448a90ed4363ad603132abbd8fbd93507ff18b502a1c52b4dc2a9335f46bd9da",
+                ),
+                (
+                    "c40aafd6-c889-4229-807a-851d0bc5bc97.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "c4629235-4823-4320-b8b5-1d08f4c6d612.si",
+                    "8f58c3400cbc1ca20520101c9d72d2aec031960024a71c65eec09d456b863f36",
+                ),
+                (
+                    "c77bc206-5935-48ea-b32e-508a572d94f4.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "e05c0074-0404-4b7a-835e-9cacd405960e.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "ea13a2c9-0c2f-40fa-b855-710387e3271d.si",
+                    "71e76bc0f9af1332c20da4f71d3d5c7cb36008fbd8d5c0d604362e815b422e9d",
+                ),
+                (
+                    "facbfffe-feb2-4d30-8930-a557b185e5c4.si",
+                    "17b783add738e5c487b8521bbae9581b40177ce9661ab9aa39bba402c0c39595",
+                ),
+                (
+                    "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si",
+                    "f5883bd4bee1852bfcd1b6ad10aadad7cae7e247e077e49593fdf2fc25c7d685",
+                ),
+            ],
+            (BootstrapProfile::Platform85, 1) => &[
+                (
+                    "0b698dcd-501d-42d9-892d-5a9157bc996a.si",
+                    "4cd8bbc6f5e968624d15c37f21dd76ee0178957e3622c76ae017ed8a2ff1f94b",
+                ),
+                (
+                    "1a621f0f-5568-4183-bd9f-f6ef670e7090.si",
+                    "d0c3e065d12e7c95c9e5744024663af7289d5997714e0b3618c16bcfa4358904",
+                ),
+                (
+                    "215d232c-9c9e-4f7c-8a87-142cd3797264.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "2203278d-ef4f-4f68-98f1-feb257d53ecc.si",
+                    "aefa45a4426444b5b29da93b40ea29408b10573aa0752a707c8cade34e5b2d5b",
+                ),
+                (
+                    "42ed49cc-765d-4314-bc2d-af425af7bf13.si",
+                    "2fe4095bfc8c941be083a21b8822dd2321bb8160fc8114659bd0a271d5afc59f",
+                ),
+                (
+                    "59274b8d-4447-4bf4-9d29-bfa099a1de37.si",
+                    "f374722114f1b795936758ed74803bcc8918b8444ea37c4cfd21bb191e5c9c92",
+                ),
+                (
+                    "a07b62f0-1f01-484a-93d9-d42764cedac0.si",
+                    "a6f73e312234a5a1828805b49542902c97f4a504e08f7a1f27f0403746731d78",
+                ),
+                (
+                    "c40aafd6-c889-4229-807a-851d0bc5bc97.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "c4629235-4823-4320-b8b5-1d08f4c6d612.si",
+                    "e79981475d61b079a55fcdd452836bc8e2c428167306c521e2af5283f7eb3246",
+                ),
+                (
+                    "c77bc206-5935-48ea-b32e-508a572d94f4.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "e05c0074-0404-4b7a-835e-9cacd405960e.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "ea13a2c9-0c2f-40fa-b855-710387e3271d.si",
+                    "c09766aebc3cc399db7a7e26cc2993c9876073c0107545d4ed84dc8d469c99f6",
+                ),
+                (
+                    "facbfffe-feb2-4d30-8930-a557b185e5c4.si",
+                    "17b783add738e5c487b8521bbae9581b40177ce9661ab9aa39bba402c0c39595",
+                ),
+                (
+                    "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si",
+                    "9aabef7be04f84d11b5b08afee14af4a420e3be2d9eff02684e72a0b198cbb42",
+                ),
+            ],
+            (BootstrapProfile::Platform85, 2) => &[
+                (
+                    "0b698dcd-501d-42d9-892d-5a9157bc996a.si",
+                    "4cd8bbc6f5e968624d15c37f21dd76ee0178957e3622c76ae017ed8a2ff1f94b",
+                ),
+                (
+                    "1a621f0f-5568-4183-bd9f-f6ef670e7090.si",
+                    "4cc80825a2dfc1e2914e637acfd403e73c647bc6ffeee7585406f387ffff2f11",
+                ),
+                (
+                    "215d232c-9c9e-4f7c-8a87-142cd3797264.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "2203278d-ef4f-4f68-98f1-feb257d53ecc.si",
+                    "327b76e8c4c35ed41c0d5195f9058ccaa13beafa1dc22ecde786e3865d72fb6e",
+                ),
+                (
+                    "42ed49cc-765d-4314-bc2d-af425af7bf13.si",
+                    "446f8efd183e2f4da276fb59675353f375721f8540b034cd33fa82fd5e711703",
+                ),
+                (
+                    "59274b8d-4447-4bf4-9d29-bfa099a1de37.si",
+                    "f374722114f1b795936758ed74803bcc8918b8444ea37c4cfd21bb191e5c9c92",
+                ),
+                (
+                    "a07b62f0-1f01-484a-93d9-d42764cedac0.si",
+                    "df64d6fc65fff16a7d7a5c0ac88c0d0c89c3a8287cd3a392b42e823f79ad3440",
+                ),
+                (
+                    "c40aafd6-c889-4229-807a-851d0bc5bc97.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "c4629235-4823-4320-b8b5-1d08f4c6d612.si",
+                    "45ba6024828b734bc95b41c6fd38d1a95a83f6af3be4edb56c73870d1017273c",
+                ),
+                (
+                    "c77bc206-5935-48ea-b32e-508a572d94f4.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "cf8b5e0f-5e46-4cf4-bc6f-204eae2c4e8a.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "e05c0074-0404-4b7a-835e-9cacd405960e.si",
+                    "0d3ba39df3aa1298eaa8edff205b6d1d8addc68e413402874543b1ada1f6a621",
+                ),
+                (
+                    "ea13a2c9-0c2f-40fa-b855-710387e3271d.si",
+                    "71e76bc0f9af1332c20da4f71d3d5c7cb36008fbd8d5c0d604362e815b422e9d",
+                ),
+                (
+                    "facbfffe-feb2-4d30-8930-a557b185e5c4.si",
+                    "17b783add738e5c487b8521bbae9581b40177ce9661ab9aa39bba402c0c39595",
+                ),
+                (
+                    "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si",
+                    "5d8e9ed595a54055e766a5562ec3673556947e2aedcfa872abb0c977a7c40f00",
+                ),
+                (
+                    "fe8acd6a-22c9-4b5a-aeae-232a1c8324cb.si",
+                    "64f6988d8fa39051f7f8b23a1d97303308b6b0c584fa4d4a744deec64854fa84",
+                ),
+            ],
+            _ => unreachable!(),
+        };
+        assert_eq!(all_expected.len(), 16);
+        for (name, expected) in all_expected {
+            let row = result.params.iter().find(|row| row.name == *name).unwrap();
+            assert_eq!(
+                format!("{:x}", Sha256::digest(inflate(&row.bytes).unwrap())),
+                *expected,
+                "{profile:?}/{count}/{name}"
+            );
+        }
+        for (name, expected) in [
+            ("1a621f0f-5568-4183-bd9f-f6ef670e7090.si", expected_registry),
+            ("2203278d-ef4f-4f68-98f1-feb257d53ecc.si", expected_types),
+        ] {
+            let row = result.params.iter().find(|row| row.name == name).unwrap();
+            assert_eq!(
+                format!("{:x}", Sha256::digest(inflate(&row.bytes).unwrap())),
+                expected,
+                "{profile:?}/{count}/{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn either_initial_physical_family_matches_native_without_a_neighbour() {
+    for (profile, catalogs, document, expected) in [
+        (
+            BootstrapProfile::Platform83,
+            1,
+            false,
+            "5d6b55a6f8810f81594327c11dd172a1799a252aa13a0545a76ee728c807b051",
+        ),
+        (
+            BootstrapProfile::Platform83,
+            0,
+            true,
+            "fa2f312f0cd6db69f3eca45007049cbdbf9e731028b0120630824b6dda727b3b",
+        ),
+        (
+            BootstrapProfile::Platform85,
+            1,
+            false,
+            "3d9f285d53a58c9e2120c0bb6ada37b4c6fd818dd5208b8289670f7eaf3fae56",
+        ),
+        (
+            BootstrapProfile::Platform85,
+            0,
+            true,
+            "fb357e0aa1da089cd5faca3a166bc5fe68bb9227a9dd09232098147d7e5674f5",
+        ),
+    ] {
+        let mut options = options();
+        options.profile = profile;
+        let result = plan(
+            &single_source_input(profile, false, Some(catalogs), document),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(result.created_tables.len(), 1);
+        assert_eq!(result.names.max, if document { 54 } else { 55 });
+        let rows = result
+            .params
+            .iter()
+            .filter(|row| row.name.ends_with(".si"))
+            .map(|row| (&row.name, inflate(&row.bytes).unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(rows.len(), 16);
+        let mut hash = Sha256::new();
+        for (name, data) in rows {
+            hash.update((name.len() as u64).to_le_bytes());
+            hash.update(name.as_bytes());
+            hash.update((data.len() as u64).to_le_bytes());
+            hash.update(data);
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            expected,
+            "{profile:?}/{catalogs}/{document}"
+        );
+    }
+}
+
+#[test]
+fn initial_allocation_refuses_an_exhausted_counter_before_output() {
+    let mut input = object_input(BootstrapProfile::Platform85, false, Some(1));
+    input.params.insert(
+        "DBNames".into(),
+        deflate(b"{18446744073709551615,{0}}").unwrap(),
+    );
+    assert!(
+        plan(&input, &options())
+            .unwrap_err()
+            .to_string()
+            .contains("counter exhausted")
+    );
+}
+
+#[test]
+fn malformed_configuration_service_rows_are_not_published() {
+    for row in ["version", "versions"] {
+        for bytes in [vec![42], deflate(b"*").unwrap()] {
+            let mut input = input();
+            input.staged_rows.insert(row.into(), bytes);
+            assert!(
+                plan(&input, &options()).is_err(),
+                "accepted malformed {row}"
+            );
+        }
+    }
+}
+
+fn regenerate_versions(input: &mut BootstrapInput) {
+    let names = input.staged_rows.keys().cloned().collect::<Vec<_>>();
+    input.staged_rows.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+    );
+}
+
+#[test]
+fn configuration_service_inventory_is_complete_and_optional_bodies_stay_optional() {
+    let mut missing_version = input();
+    let names = missing_version
+        .staged_rows
+        .keys()
+        .filter(|name| !name.ends_with(".0"))
+        .cloned()
+        .collect::<Vec<_>>();
+    missing_version.staged_rows.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+    );
+    assert!(plan(&missing_version, &options()).is_err());
+    missing_version
+        .staged_rows
+        .retain(|name, _| !name.ends_with(".0"));
+    regenerate_versions(&mut missing_version);
+    assert!(plan(&missing_version, &options()).is_ok());
+    let mut unbound = input();
+    let mut names = unbound.staged_rows.keys().cloned().collect::<Vec<_>>();
+    names.push("not-stored".into());
+    unbound.staged_rows.insert(
+        "versions".into(),
+        deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap(),
+    );
+    assert!(plan(&unbound, &options()).is_err());
+}
+
+#[test]
+fn every_stored_metadata_and_service_stream_must_end_exactly() {
+    let original = input();
+    for (name, bytes) in &original.staged_rows {
+        for truncate in [false, true] {
+            let mut input = original.clone();
+            let mut malformed = bytes.clone();
+            if truncate {
+                malformed.pop();
+            } else {
+                malformed.push(42);
+            }
+            input.staged_rows.insert(name.clone(), malformed);
+            assert!(
+                plan(&input, &options()).is_err(),
+                "accepted {name}, truncated={truncate}"
+            );
+        }
+    }
+}
+
+#[test]
+fn version_profile_must_match_the_configuration_descriptor() {
+    for body in [
+        "{{216,0,{80327,0}}}",
+        "{{999,0,{80501,0}}}",
+        "{{217,0,{80501,1,{00000000-0000-0000-0000-000000000000}}}}",
+    ] {
+        let mut input = input();
+        input
+            .staged_rows
+            .insert("version".into(), deflate(body.as_bytes()).unwrap());
+        assert!(plan(&input, &options()).is_err(), "accepted {body}");
+    }
+}
+
+#[test]
+fn dbnames_compressed_stream_must_end_exactly() {
+    let mut input = input();
+    input.params.get_mut("DBNames").unwrap().push(42);
+    assert!(plan(&input, &options()).is_err());
+}
+
+#[test]
+fn native_linux_85_legacy_version_is_admitted_without_rewriting_it() {
+    let mut input = input();
+    let legacy = deflate(b"{{216,0,{80501,0}}}").unwrap();
+    input.staged_rows.insert("version".into(), legacy.clone());
+    assert!(plan(&input, &options()).is_ok());
+    assert_eq!(input.staged_rows["version"], legacy);
+    let mut old_profile = options();
+    old_profile.profile = BootstrapProfile::Platform83;
+    assert!(plan(&input, &old_profile).is_err());
+}
+
+#[test]
+fn native_initial_versions_may_omit_embedded_service_names() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize_row};
+    let mut input = input();
+    let mut tree = parse_row(&inflate(&input.staged_rows["versions"]).unwrap()).unwrap();
+    let Brace::List(ref mut fields) = tree else {
+        unreachable!()
+    };
+    let mut kept = fields[..4].to_vec();
+    for pair in fields[4..].chunks_exact(2) {
+        if !["root", "version", "versions"].contains(&pair[0].as_str().unwrap()) {
+            kept.extend_from_slice(pair);
+        }
+    }
+    kept[1] = Brace::num((kept.len() / 2 - 1) as i64);
+    input.staged_rows.insert(
+        "versions".into(),
+        deflate(&serialize_row(&Brace::List(kept))).unwrap(),
+    );
+    assert!(plan(&input, &options()).is_ok());
+}
+
+#[test]
+fn catalog_and_document_declared_script_assets_preserve_their_payloads() {
+    use ibcmd_compiler_families::compiler::families::assets::{
+        SourceAssetRegistry, SourceAssetRole,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut input = object_input(profile, false, Some(1));
+        let mut options = options();
+        options.profile = profile;
+        let before = plan(&input, &options).unwrap();
+        let body = input
+            .staged_rows
+            .iter()
+            .find(|(name, _)| name.ends_with(".0"))
+            .unwrap()
+            .1
+            .clone();
+        let mut added = Vec::new();
+        for kind in ["Catalog", "Document"] {
+            let uuids = descriptor_names(&input, kind);
+            assert_eq!(uuids.len(), 1);
+            for route in SourceAssetRegistry.routes_for_family(kind).filter(|route| {
+                matches!(
+                    route.role(),
+                    SourceAssetRole::ObjectModule | SourceAssetRole::ManagerModule
+                )
+            }) {
+                let name = format!("{}{}", uuids[0], route.suffix());
+                input.staged_rows.insert(name.clone(), body.clone());
+                added.push(name);
+            }
+        }
+        assert_eq!(added.len(), 4);
+        regenerate_versions(&mut input);
+        let after = plan(&input, &options).unwrap();
+        for name in added {
+            assert!(after.asset_rows.contains(&name));
+            assert_eq!(input.staged_rows[&name], body);
+        }
+        assert_eq!(after.schema, before.schema);
+        assert_eq!(after.names, before.names);
+        for row in after.params.iter().filter(|row| row.name.ends_with(".si")) {
+            assert_eq!(
+                inflate(&row.bytes).unwrap(),
+                inflate(
+                    &before
+                        .params
+                        .iter()
+                        .find(|other| other.name == row.name)
+                        .unwrap()
+                        .bytes
+                )
+                .unwrap()
+            );
+        }
+    }
+}
+
+fn descriptor_names(input: &BootstrapInput, kind: &str) -> Vec<String> {
+    use ibcmd_restructure_engine::restructure::{
+        caches::root::{class_of_kind, collections},
+        plan::configuration_uuid,
+    };
+    let root = configuration_uuid(&input.staged_rows["root"]).unwrap();
+    let tree = ibcmd_metadata_model::metadata_model::brace::parse_row(
+        &inflate(&input.staged_rows[&root]).unwrap(),
+    )
+    .unwrap();
+    collections(&tree)
+        .into_iter()
+        .find(|collection| Some(collection.class.as_str()) == class_of_kind(kind))
+        .unwrap()
+        .objects
+}
+
+#[test]
+fn initial_descriptor_identity_must_match_its_stored_row() {
+    let mut input = object_input(BootstrapProfile::Platform85, false, Some(2));
+    let keys = descriptor_names(&input, "Catalog");
+    let first = inflate(&input.staged_rows[&keys[0]]).unwrap();
+    let second = inflate(&input.staged_rows[&keys[1]]).unwrap();
+    input.staged_rows.insert(
+        keys[0].clone(),
+        deflate(
+            String::from_utf8(first)
+                .unwrap()
+                .replace(&keys[0], &keys[1])
+                .as_bytes(),
+        )
+        .unwrap(),
+    );
+    input.staged_rows.insert(
+        keys[1].clone(),
+        deflate(
+            String::from_utf8(second)
+                .unwrap()
+                .replace(&keys[1], &keys[0])
+                .as_bytes(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        plan(&input, &options()).is_err(),
+        "published descriptors with swapped identities"
+    );
+}
+
+#[test]
+fn initial_descriptor_unknown_tag_must_not_skip_physical_generation() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize_row};
+    let mut input = object_input(BootstrapProfile::Platform85, false, Some(1));
+    let name = descriptor_names(&input, "Catalog").pop().unwrap();
+    let mut tree = parse_row(&inflate(&input.staged_rows[&name]).unwrap()).unwrap();
+    let Brace::List(outer) = &mut tree else {
+        unreachable!()
+    };
+    let Brace::List(owner) = &mut outer[1] else {
+        unreachable!()
+    };
+    owner[0] = Brace::num(999);
+    input
+        .staged_rows
+        .insert(name, deflate(&serialize_row(&tree)).unwrap());
+    assert!(
+        plan(&input, &options()).is_err(),
+        "published physical metadata with an unknown record tag"
+    );
+}
+
+#[test]
+fn initial_root_envelope_is_checked_in_full() {
+    use ibcmd_metadata_model::metadata_model::brace::{Brace, parse_row, serialize_row};
+    let mut input = input();
+    let mut tree = parse_row(&inflate(&input.staged_rows["root"]).unwrap()).unwrap();
+    let Brace::List(outer) = &mut tree else {
+        unreachable!()
+    };
+    outer[0] = Brace::num(999);
+    input
+        .staged_rows
+        .insert("root".into(), deflate(&serialize_row(&tree)).unwrap());
+    assert!(
+        plan(&input, &options()).is_err(),
+        "published an unknown root envelope"
+    );
+}
+
+#[test]
+fn first_scope_does_not_publish_unclassified_signature_or_wrong_module_owner() {
+    let mut signed = input();
+    let id = ibcmd_restructure_engine::restructure::plan::configuration_uuid(
+        &signed.staged_rows["root"],
+    )
+    .unwrap();
+    signed.staged_rows.insert(
+        "root".into(),
+        deflate(format!("{{2,{id},{{1}}}}").as_bytes()).unwrap(),
+    );
+    assert!(plan(&signed, &options()).is_err());
+
+    let mut source = input();
+    let id = ibcmd_restructure_engine::restructure::plan::configuration_uuid(
+        &source.staged_rows["root"],
+    )
+    .unwrap();
+    let facts = root::export::configuration_service_facts(
+        &ibcmd_metadata_model::metadata_model::brace::parse_row(
+            &inflate(&source.staged_rows[&id]).unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let body = deflate(b"\xef\xbb\xbf// Module\r\n").unwrap();
+    use ibcmd_compiler_families::compiler::families::assets::{
+        SourceAssetRegistry, SourceAssetRole,
+    };
+    let route = SourceAssetRegistry
+        .routes_for_family("Configuration")
+        .find(|route| route.role() == SourceAssetRole::ManagedApplicationModule)
+        .unwrap();
+    let name = format!("{}{}", facts.module_group_uuid, route.suffix());
+    source.staged_rows.insert(name.clone(), body.clone());
+    regenerate_versions(&mut source);
+    assert!(
+        plan(&source, &options())
+            .unwrap()
+            .asset_rows
+            .contains(&name)
+    );
+    source.staged_rows.remove(&name);
+    source
+        .staged_rows
+        .insert(format!("{id}{}", route.suffix()), body);
+    regenerate_versions(&mut source);
+    assert!(plan(&source, &options()).is_err());
+}
+
+#[test]
+fn initial_core_name_ledger_refuses_duplicate_numbers_and_unbounded_entries() {
+    for text in [
+        "{52,{2,{00000000-0000-0000-0000-000000000000,\"A\",2},{00000000-0000-0000-0000-000000000000,\"B\",2}}}",
+        "{52,{1,{00000000-0000-0000-0000-000000000000,\"A\",53}}}",
+    ] {
+        let mut input = input();
+        input
+            .params
+            .insert("DBNames".into(), deflate(text.as_bytes()).unwrap());
+        assert!(plan(&input, &options()).is_err());
+    }
+    let mut input = input();
+    input
+        .params
+        .insert("DBNamesVersion-DBNames".into(), b"invalid".to_vec());
+    assert!(plan(&input, &options()).is_err());
+    input.params.remove("DBNamesVersion-DBNames");
+    input.params.insert(
+        "DBNamesVersion-DBNames-Ext-opaque".into(),
+        b"unresolved".to_vec(),
+    );
+    assert!(plan(&input, &options()).is_err());
+}
+
+#[test]
+fn initial_dbnames_requires_complete_serialized_delimiters() {
+    let original = input();
+    assert!(plan(&original, &options()).is_ok());
+    for text in ["{52,,{0}}", "{52,{0},}", "{52{0}}"] {
+        let mut source = original.clone();
+        source
+            .params
+            .insert("DBNames".into(), deflate(text.as_bytes()).unwrap());
+        let error = plan(&source, &options()).unwrap_err();
+        assert!(
+            error.to_string().contains("DBNames has invalid framing"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
+fn initial_dbschema_requires_complete_serialized_delimiters() {
+    let original = input();
+    assert!(plan(&original, &options()).is_ok());
+    for text in ["{0,,{0}}", "{0,{0},}", "{0{0}}"] {
+        let mut source = original.clone();
+        source.schema = text.as_bytes().to_vec();
+        let error = plan(&source, &options()).unwrap_err();
+        assert!(
+            error.to_string().contains("DBSchema has invalid framing"),
+            "{error:#}"
+        );
+    }
+}
+
+#[test]
+fn initial_qualified_metadata_names_are_case_insensitively_unique() {
+    use ibcmd_metadata_model::metadata_model::{brace::parse_row, export::object_names};
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        // Catalog.CovTemplate and Document.CovTemplate are distinct logical
+        // names. Their equal unqualified spelling does not conflict.
+        assert!(plan(&object_input(profile, false, Some(1)), &options).is_ok());
+
+        for variant in [["CovTemplate", "covtemplate"], ["Товар", "товар"]] {
+            let mut source = object_input(profile, false, Some(2));
+            let ids = descriptor_names(&source, "Catalog");
+            assert_eq!(ids.len(), 2);
+            for (id, replacement) in ids.iter().zip(variant) {
+                let bytes = inflate(&source.staged_rows[id]).unwrap();
+                let names = object_names("Catalog", &parse_row(&bytes).unwrap()).unwrap();
+                let (_, name) = names.full_name.split_once('.').unwrap();
+                let changed = String::from_utf8(bytes)
+                    .unwrap()
+                    .replace(&format!("\"{name}\""), &format!("\"{replacement}\""));
+                source
+                    .staged_rows
+                    .insert(id.clone(), deflate(changed.as_bytes()).unwrap());
+            }
+            let error = plan(&source, &options).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("duplicate qualified metadata name"),
+                "{error:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_initial_tables_preserve_the_recorded_core_schema_and_allocation_ledger() {
+    use ibcmd_restructure_engine::restructure::{names::DbNames, schema::DbSchema};
+    let core_schema =
+        include_bytes!("../../../docs/apply/evidence/native-create-8.3.27/DBSchema.txt");
+    let core_names =
+        include_bytes!("../../../docs/apply/evidence/native-create-8.3.27/DBNames.txt");
+    let schema_before = DbSchema::parse(core_schema).unwrap();
+    let names_before = DbNames::parse(core_names).unwrap();
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut source = object_input(profile, false, Some(2));
+        source.schema = core_schema.to_vec();
+        source
+            .params
+            .insert("DBNames".into(), deflate(core_names).unwrap());
+        source.params.insert(
+            "DBNamesVersion-DBNames".into(),
+            ibcmd_restructure_engine::restructure::names::version_row(&Uuid::new_v4().to_string()),
+        );
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let result = plan(&source, &options).unwrap();
+        assert_eq!(result.created_tables.len(), 3);
+        assert_eq!(result.schema.len(), schema_before.len() + 3);
+        assert!(result.names.entries.starts_with(&names_before.entries));
+        assert_eq!(result.names.max, names_before.max + 6);
+        for index in 0..schema_before.len() {
+            let name = schema_before.view(index).unwrap().name();
+            let actual = result.schema.position(name).unwrap();
+            assert_eq!(
+                result.schema.tables()[actual],
+                schema_before.tables()[index]
+            );
+        }
+    }
+}
+
+#[test]
+fn initial_generated_type_identity_cannot_alias_metadata() {
+    use ibcmd_metadata_model::metadata_model::{brace::parse_row, export::object_names};
+    let mut input = object_input(BootstrapProfile::Platform85, false, Some(1));
+    let id = descriptor_names(&input, "Catalog").pop().unwrap();
+    let bytes = inflate(&input.staged_rows[&id]).unwrap();
+    let names = object_names("Catalog", &parse_row(&bytes).unwrap()).unwrap();
+    let generated = &names.types[0].type_id;
+    let changed = String::from_utf8(bytes).unwrap().replace(generated, &id);
+    input
+        .staged_rows
+        .insert(id, deflate(changed.as_bytes()).unwrap());
+    assert!(plan(&input, &options()).is_err());
+}

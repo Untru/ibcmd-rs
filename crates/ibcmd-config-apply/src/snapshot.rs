@@ -7,12 +7,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_restructure::configuration_service::inflate_complete_row;
 use ibcmd_restructure_engine::restructure::{plan::configuration_uuid, storage};
 use sha2::{Digest, Sha256};
 
-use crate::mssql_config_apply::versions::{VersionsRow, parse_dynamic_history, parse_versions};
+use crate::mssql_config_apply::versions::{
+    VersionsRow, parse_dynamic_history, parse_versions_plain,
+};
 
+pub mod file;
 pub mod mssql;
+pub mod postgres;
 
 /// Preserve the physical representation, including the backend that owns it.
 /// Converting a File BCD value into SQL text is an executor decision, not a
@@ -138,7 +143,8 @@ fn logical_row(groups: &RowGroups<'_>, name: &str) -> Option<Vec<u8>> {
 fn read_versions(groups: &RowGroups<'_>, table: &str) -> Result<VersionsRow> {
     let bytes = logical_row(groups, "versions")
         .with_context(|| format!("{table} holds no versions row"))?;
-    let versions = parse_versions(&bytes).with_context(|| format!("{table}.versions"))?;
+    let plain = inflate_complete_row(&bytes).with_context(|| format!("{table}.versions stream"))?;
+    let versions = parse_versions_plain(&plain).with_context(|| format!("{table}.versions"))?;
     let mut names = BTreeSet::new();
     for (name, _) in &versions.entries {
         ensure!(

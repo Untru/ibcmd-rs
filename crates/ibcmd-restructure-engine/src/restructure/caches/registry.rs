@@ -28,7 +28,7 @@ use crate::restructure::caches::members::{
 use crate::restructure::caches::root::class_of_kind;
 
 /// The registry row.
-pub const REGISTRY_ROW: &str = "1a621f0f-5568-4183-bd9f-f6ef670e7090.si";
+pub const REGISTRY_ROW: &str = ibcmd_restructure::service_cache::rows::REGISTRY;
 
 fn escaped(text: &str) -> String {
     text.replace('"', "\"\"")

@@ -15,7 +15,7 @@ use flate2::Compression;
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
 
-use crate::brace::{Brace, parse_row, serialize_row};
+use crate::brace::{Brace, parse_row, parse_row_strict, serialize_row};
 use crate::brace_list;
 
 /// One `{<uuid>,"<kind>",<number>}` entry.
@@ -38,6 +38,17 @@ impl DbNames {
     /// Parses the inflated text (BOM optional).
     pub fn parse(text: &[u8]) -> Result<Self> {
         let root = parse_row(text).context("DBNames is not brace text")?;
+        Self::from_parsed_row(&root)
+    }
+
+    /// Require the complete serialized grammar before using the shared
+    /// semantic model for a configuration publication plan.
+    pub fn parse_strict(text: &[u8]) -> Result<Self> {
+        let root = parse_row_strict(text).context("DBNames has invalid framing")?;
+        Self::from_parsed_row(&root)
+    }
+
+    fn from_parsed_row(root: &Brace) -> Result<Self> {
         let outer = root.as_list().context("DBNames is not a list")?;
         let [max, table] = outer else {
             bail!("DBNames has {} elements, expected 2", outer.len());
@@ -205,6 +216,17 @@ mod tests {
         assert_eq!(names.max, 10824);
         assert_eq!(names.entries.len(), 3);
         assert_eq!(names.to_text(), SAMPLE.as_bytes());
+    }
+
+    #[test]
+    fn strict_names_framing_shares_the_legacy_semantic_model() {
+        let names = DbNames::parse(SAMPLE.as_bytes()).unwrap();
+        assert_eq!(DbNames::parse_strict(SAMPLE.as_bytes()).unwrap(), names);
+        let empty = DbNames::parse(b"{52,{0}}").unwrap();
+        for text in [b"{52,,{0}}".as_slice(), b"{52,{0},}"] {
+            assert_eq!(DbNames::parse(text).unwrap(), empty);
+            assert!(DbNames::parse_strict(text).is_err());
+        }
     }
 
     #[test]

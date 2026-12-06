@@ -1,0 +1,200 @@
+# First-configuration service-cache generation
+
+Historical measurement: 2026-12-01, native platforms 8.3.27.2214 and
+8.5.1.1150, SQL Server 2025. The candidate create/import executable was
+the published v0.7.0 Windows artifact, SHA-256
+`114dba8651455e1ae69f15276b66fd6922c6a8cc3d206812adaef6b181469ed5`.
+Candidate processes had empty PATH and no native-discovery variables.
+Native apply was a separate reference operation on disposable synthetic
+databases, never a fallback in the candidate implementation.
+
+## Inputs and independent observations
+
+The 8.5 source was the tracked synthetic `file-infobase/tiny-source`.
+The 8.3 source combined tracked `empty-xml-8.3.27` with the same synthetic
+CommonModule in XML 2.20, retaining the 8.3 configuration and language
+identities. Source import verification remained enabled; the unused 8.5
+palette namespace was removed from the 2.20 module XML to match that
+dialect's native output. Both sources contain one language and one common
+module. No typical application's objects were copied.
+
+Each reference sequence was own create → own import → full table snapshot
+→ native exclusive apply → full table snapshot → native apply again → full
+table snapshot. Both native applies and repeats returned 0. Each exact
+disposable database was dropped after checking both physical file paths.
+
+Both profiles retained all 72 physical tables. Config grew from 0 to 7
+rows and ConfigSave became empty. Params gained 16 service-information
+rows and siVersions; Files gained MobileVersions.dat. The 15 non-registry
+service bodies are identical between profiles after inflation. Registry
+differences are the configuration/language identities and metadata names
+of the corresponding synthetic source. Both full post-apply snapshots
+were byte-identical to their repeated-apply snapshot.
+
+An additional independent variant on each platform enabled CommonModule
+Global, ClientManagedApplication and Privileged, selected DuringSession
+return-value reuse, enabled the configuration's IncludeHelpInContents and
+used Russian ScriptVariant. Configuration, language and module synonyms
+contained both `en`/`ru`, ampersands and quoted text. Source import
+verification and native apply/repeat succeeded. All fifteen non-registry
+cache bodies remained byte-identical to the corresponding default case.
+The changed registry is checked independently by its inflated SHA-256:
+`443fb74d20e12048602b4de99c732f27beaaf8ec424306c4dee7976ec686208f`
+(8.3) and
+`7beb9cfb4aa64801ffa17931596de01db6041526ff336da370fd118ed3942672`
+(8.5). Both repeated snapshots were again identical. These are measured
+variants, not a claim of exhaustive property-combination coverage.
+
+| Reference | Before snapshot SHA-256 | After/repeat snapshot SHA-256 |
+|---|---|---|
+| 8.3.27.2214 | `5a55f8f4d8270cf20bcf07e91646514d409c962a0c791fee49a65d782123f1a6` | `662950fa166c20a05912076636ef45a879dcc1b2a726ca83b94150e44d4f4a49` |
+| 8.5.1.1150 | `2335b599327920af4f8627696d34ea91476a978cdcd8f047f24a6020539dd9aa` | `b9f53d9fb3f973311122e1810ba37bb7de2caa7ce1f5603345f6665090b85221` |
+
+These private snapshot identities bind the oracle receipts. The snapshots
+and native work directories are not repository fixtures.
+
+## Implemented portable component
+
+`ibcmd-restructure-engine::restructure::bootstrap` creates the initial
+service rows, siVersions and MobileVersions.dat for a configuration of
+languages and common modules. Root facts reuse the metadata model's
+validated properties decoder. Registry traversal uses the shared XML
+metadata order: raw storage-collection order puts CommonModule before
+Language, whereas both native registries put Language first. Declared
+module assets remain unchanged, including protected payloads; unknown or
+orphaned rows are refused. Names belonging to an existing application,
+existing service caches, and a nonempty Config cannot enter this bootstrap.
+
+Declared module bodies are checked using the existing raw-text/container
+codecs before entering the plan. Container text is retained as bytes, so
+protected payloads need not be interpreted as UTF-8. A malformed byte row
+failed the new regression test before the framing check was added; both
+accepted encodings and a non-UTF-8 text container are covered.
+
+The generated 16 inflated cache bodies, including both profile-specific
+registry results, are checked against the independent native hashes in
+`crates/ibcmd-restructure-engine/tests/bootstrap.rs`. Every cache receives
+a version entry; explicit generation IDs make the entire plan reproducible.
+
+The plan explicitly preserves platform licensing records, instance
+identities in ibparams/locale and platform host descriptions in
+DbCopiesInfoBaseUse. The native reference also changes that housekeeping;
+the generator neither copies signed opaque values nor invents their
+licensing semantics.
+
+## Initial catalogs and documents
+
+Eight additional independently measured first-apply cases use only public,
+synthetic Coverage metadata XML: an empty Catalog, an empty Document, one
+of each, and two Catalogs plus one Document, on each supported platform.
+Own create/import run with the native executable absent from PATH; native
+apply and repeat are separate reference steps. Every step exited zero,
+every after snapshot exactly equals its repeat snapshot, and all eight
+owned disposable SQL databases were dropped successfully.
+
+| Profile | Metadata | Reference | Tables before / after | Final DBNames counter |
+|---|---|---|---|---|
+| 8.3.27.2214 | Catalog | `9b05558a` | 72 / 73 | 55 |
+| 8.3.27.2214 | Document | `afecf230` | 72 / 73 | 54 |
+| 8.3.27.2214 | Catalog + Document | `a5896b33` | 72 / 74 | 56 |
+| 8.3.27.2214 | two Catalogs + Document | `4f1502f7` | 72 / 75 | 58 |
+| 8.5.1.1150 | Catalog | `078eebb0` | 72 / 73 | 55 |
+| 8.5.1.1150 | Document | `0c87eed0` | 72 / 73 | 54 |
+| 8.5.1.1150 | Catalog + Document | `3d949a46` | 72 / 74 | 56 |
+| 8.5.1.1150 | two Catalogs + Document | `163caa41` | 72 / 75 | 58 |
+
+The metadata traversal allocates all main-table numbers first, reserves a
+number per Catalog and allocates the `Consts` singleton name even without
+Constants. Language/CommonModule-only configurations do not allocate it.
+The initial property cache inserts global properties after the metadata
+walk. The complete known insertion history allows exact hash-container
+ordering; incremental insertion's approximate ordering is not used.
+
+The second component constructs real physical tables using the existing
+schema and physical-table model. It constructs NamesTables, TypeIndex,
+OwnerMap, TypeSets, HelpProps, presentations and XDTO from their typed
+models, without fabricating an old configuration or predecessor. The table
+entry and XDTO block writers are shared with existing incremental callers.
+All sixteen inflated SI rows match independent native hashes in all four
+mixed-family cases, and all generated schema-entry hashes match both
+profiles. A separate private comparison seeded the plan with the actual
+before service schema/names: its full resulting DbSchema and DbNames models
+are equal to native after in all four mixed-family cases. The full
+canonical schema hashes are:
+
+- one Catalog + Document: `7b80b481c29caee39b375ce9480e171431e6bd16a7fe11cd31d667c46afb0de5`;
+- two Catalogs + Document: `2dd61bdd997e9cf3debfb1c2d4787a6950c28ab823326518b186298915cb8543`.
+
+This is initial generation only. Attribute/tabular-section caches, other
+families and additional object assets remain explicit errors until their
+complete rules are implemented and verified; the planner does not report
+them as successful configuration promotion.
+
+## Service-row admission
+
+A failing-first regression reproduced that the public planner accepted a
+`ConfigSave.version` containing only byte `42`. Admission now checks a
+complete raw-DEFLATE stream for required service rows, each admitted
+metadata descriptor, DBNames and compressed module containers. Truncation
+and trailing compressed bytes fail before a plan is returned; decompression
+uses bounded streaming chunks without a document-size cap.
+
+Portable typed `version`/ordinary `versions` readers validate the entire
+structured record, known format identity, counts, UUID syntax, duplicate
+features and duplicate names. The metadata-model writer and reader share
+`version_storage_format`; admission also checks descriptor compatibility,
+selected profile and feature IDs against the existing platform registry.
+The ordinary initial versions inventory binds every descriptor and present
+asset. Required root/version/versions rows must physically exist, but
+native maps may omit their embedded service-version entries.
+Absent optional module bodies stay optional when the map agrees.
+
+The tracked native Linux 8.5.1.1150 `tiny.1CD.gz` fixture provides a
+reader counterexample to the writer's format choice: its compatibility is
+80501, format is 216 and feature list is empty. Admission accepts that
+proven legacy representation on the 8.5 profile without rewriting it; the
+writer continues to choose its existing format. The writer's selected
+format is not an exclusive reader rule. Both a direct service-reader test
+and the public bootstrap-planner test cover this native representation,
+while the 8.3 profile still rejects its newer compatibility.
+
+All twelve completed SQL reference runs accepted the own-import writer's
+expanded map: declared count equals all pairs (including the generation
+pair), and named entries cover every stored row. Those runs do not prove
+that native-produced maps always include embedded services. The unchanged
+tracked native Linux `tiny.1CD.gz` is the counterexample: its map omits
+root/version/versions. The reader accepts both proven forms while refusing
+missing descriptor/body versions and unbound rows. Virtual nested entries
+and dynamic updates still require classification when those families are
+implemented; this parser does not discard or invent them. A validated empty `deleted` stage
+marker is consumed by the portable publication kernel, with the original
+snapshot still fingerprinted, before calling this initial planner.
+
+## Descriptor and script-asset admission
+
+Further red-first regressions demonstrated that positional ObjectFacts
+alone was insufficient admission: swapped descriptor identities, an unknown
+Catalog record tag and an unknown root-envelope tag were accepted. Initial
+admission now builds the shared name index from all declared descriptors,
+checks stored identities and runs the metadata-model decoder for physical
+families before using their positional facts. Every admitted physical object
+must receive a planned table name. Root-v2 framing is checked in full with
+the shared text splitter retaining its trailing empty signature field; a
+known opaque signature field is retained rather than interpreted or forged.
+
+Catalog and Document ObjectModule/ManagerModule assets now use their
+existing SourceAssetRegistry routes and module codecs, the same roles the
+incremental create planner already treats as unchanged payloads. Both
+profiles test all four declared object/manager routes, unchanged payloads,
+unchanged schema/names and all sixteen unchanged cache bodies. Protected
+module payload handling keeps its existing byte-preserving behavior. This
+step uses captured references and existing codecs; it creates no new native
+session or database.
+
+## Acceptance still open
+
+This portable metadata/service generator is not an executor or proof of
+the complete apply cycle. Nested members and other metadata families,
+real backend publication and application-startup checks remain work under
+#817. They must be implemented and verified; promotion of Config rows
+alone does not satisfy that acceptance.

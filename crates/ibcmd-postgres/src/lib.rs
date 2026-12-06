@@ -9,6 +9,7 @@
 
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -68,7 +69,36 @@ impl PgTarget {
 
 /// One open session.
 pub struct PgConnection {
-    stream: BufReader<Box<dyn Transport>>,
+    stream: Option<BufReader<Box<dyn Transport>>>,
+    transaction_status: Option<TransactionStatus>,
+    open_transaction_marker: Option<TransactionMarker>,
+}
+
+#[cfg(test)]
+mod transaction_tests;
+
+/// The backend's last fully consumed ReadyForQuery status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionStatus {
+    Idle,
+    InTransaction,
+    FailedTransaction,
+}
+
+/// Opaque client observation of transaction lifecycle, not a server XID or
+/// an authorization token. Only equality is meaningful to a transaction owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransactionMarker(u64);
+
+fn next_transaction_marker() -> Result<TransactionMarker> {
+    // Unique across connections: replacing a connection must not accidentally
+    // match the marker of the original owner's transaction.
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map(TransactionMarker)
+    .map_err(|_| anyhow!("PostgreSQL transaction marker exhausted"))
 }
 
 trait Transport: Read + Write + Send + Sync {}
@@ -122,10 +152,45 @@ impl PgConnection {
             Box::new(stream)
         };
         let mut connection = Self {
-            stream: BufReader::with_capacity(1 << 20, stream),
+            stream: Some(BufReader::with_capacity(1 << 20, stream)),
+            transaction_status: None,
+            open_transaction_marker: None,
         };
         connection.startup(target)?;
         Ok(connection)
+    }
+
+    /// None means a command is unfinished, the protocol is undrained, or the
+    /// connection has failed. It is never evidence of an idle transaction.
+    pub fn transaction_status(&self) -> Option<TransactionStatus> {
+        self.transaction_status
+    }
+
+    /// Observed identity of the current drained transaction block. Ordinary
+    /// statements retain it, even when that block has failed. A completed
+    /// lifecycle command invalidates it, including ROLLBACK TO SAVEPOINT
+    /// whose completion tag is indistinguishable from full ROLLBACK.
+    pub fn transaction_marker(&self) -> Option<TransactionMarker> {
+        match self.transaction_status {
+            Some(TransactionStatus::InTransaction | TransactionStatus::FailedTransaction) => {
+                self.open_transaction_marker
+            }
+            _ => None,
+        }
+    }
+
+    /// Close an unusable or undrained session immediately. Closing its socket
+    /// makes PostgreSQL roll back an open transaction; it cannot be reused.
+    pub fn disconnect(&mut self) {
+        self.transaction_status = None;
+        self.open_transaction_marker = None;
+        self.stream = None;
+    }
+
+    fn stream_mut(&mut self) -> Result<&mut BufReader<Box<dyn Transport>>> {
+        self.stream
+            .as_mut()
+            .context("PostgreSQL session is disconnected")
     }
 
     fn startup(&mut self, target: &PgTarget) -> Result<()> {
@@ -143,8 +208,8 @@ impl PgConnection {
         body.push(0);
         let mut packet = ((body.len() + 4) as u32).to_be_bytes().to_vec();
         packet.extend_from_slice(&body);
-        self.stream.get_mut().write_all(&packet)?;
-        self.stream.get_mut().flush()?;
+        self.stream_mut()?.get_mut().write_all(&packet)?;
+        self.stream_mut()?.get_mut().flush()?;
         loop {
             let message = self.read_message()?;
             match message.tag {
@@ -153,7 +218,12 @@ impl PgConnection {
                     "PostgreSQL refused the login: {}",
                     error_text(&message.body)
                 ),
-                b'Z' => return Ok(()),
+                b'Z' => {
+                    if self.transaction_status != Some(TransactionStatus::Idle) {
+                        bail!("PostgreSQL login did not finish in idle state");
+                    }
+                    return Ok(());
+                }
                 // ParameterStatus, BackendKeyData, NoticeResponse.
                 b'S' | b'K' | b'N' => {}
                 tag => bail!("unexpected PostgreSQL message `{}` at login", tag as char),
@@ -271,10 +341,25 @@ impl PgConnection {
         sql: &str,
         each: &mut dyn FnMut(Vec<Option<Vec<u8>>>) -> Result<()>,
     ) -> Result<()> {
+        self.query_with_tags(sql, each).map(|_| ())
+    }
+
+    /// Simple query with the server's CommandComplete tags. In particular,
+    /// COMMIT in a failed transaction reports ROLLBACK, even without an error
+    /// response; a transaction owner must not treat that as a successful commit.
+    pub fn query_with_tags(
+        &mut self,
+        sql: &str,
+        each: &mut dyn FnMut(Vec<Option<Vec<u8>>>) -> Result<()>,
+    ) -> Result<Vec<String>> {
+        if sql.contains('\0') {
+            bail!("PostgreSQL statement contains NUL");
+        }
         let mut body = Vec::new();
         put_cstr(&mut body, sql);
         self.send(b'Q', &body)?;
         let mut failure = None;
+        let mut tags = Vec::new();
         loop {
             let message = self.read_message()?;
             match message.tag {
@@ -288,11 +373,12 @@ impl PgConnection {
                         anyhow!("PostgreSQL query failed: {}", error_text(&message.body))
                     });
                 }
+                b'C' => tags.push(completion_tag(&message.body)?.to_owned()),
                 b'G' => self.send(b'f', b"use the binary COPY API\0")?,
                 b'H' => {
                     failure = Some(anyhow!("COPY TO STDOUT is unsupported by query"));
                 }
-                b'Z' => return failure.map_or(Ok(()), Err),
+                b'Z' => return failure.map_or(Ok(tags), Err),
                 // RowDescription, CommandComplete, EmptyQueryResponse,
                 // NoticeResponse, ParameterStatus; a DataRow after a failure.
                 _ => {}
@@ -306,8 +392,21 @@ impl PgConnection {
         &mut self,
         sql: &str,
         params: &[(u32, &[u8])],
-        mut each: impl FnMut(&[u32], Vec<Option<Vec<u8>>>) -> Result<()>,
+        each: impl FnMut(&[u32], Vec<Option<Vec<u8>>>) -> Result<()>,
     ) -> Result<u64> {
+        self.query_params_with_tag(sql, params, each)
+            .map(|(count, _)| count)
+    }
+
+    /// Execute one parameterized statement and retain the exact completion.
+    /// The legacy affected-row count cannot distinguish `SELECT 0` from an
+    /// empty query; transaction owners must verify the tag as well.
+    pub fn query_params_with_tag(
+        &mut self,
+        sql: &str,
+        params: &[(u32, &[u8])],
+        mut each: impl FnMut(&[u32], Vec<Option<Vec<u8>>>) -> Result<()>,
+    ) -> Result<(u64, Option<String>)> {
         if sql.contains('\0') {
             bail!("PostgreSQL statement contains NUL");
         }
@@ -330,6 +429,8 @@ impl PgConnection {
         self.send(b'H', &[])?;
         let mut columns = Vec::new();
         let mut affected = 0;
+        let mut completion = None;
+        let mut syncing = false;
         let mut failure = None;
         loop {
             let message = self.read_message()?;
@@ -341,26 +442,48 @@ impl PgConnection {
                     }
                 }
                 b'C' => {
+                    if syncing {
+                        self.disconnect();
+                        bail!("repeated PostgreSQL extended query completion");
+                    }
+                    let tag = completion_tag(&message.body)?;
                     self.send(b'S', &[])?;
-                    affected = std::str::from_utf8(&message.body)?
-                        .trim_end_matches('\0')
+                    syncing = true;
+                    affected = tag
                         .rsplit(' ')
                         .next()
                         .and_then(|count| count.parse().ok())
                         .unwrap_or(0);
+                    completion = Some(tag.to_owned());
                 }
                 b'E' => {
-                    self.send(b'S', &[])?;
+                    if !syncing {
+                        self.send(b'S', &[])?;
+                        syncing = true;
+                    }
                     failure.get_or_insert_with(|| {
                         anyhow!("PostgreSQL query failed: {}", error_text(&message.body))
                     });
                 }
-                b'I' => self.send(b'S', &[])?,
+                b'I' => {
+                    if syncing {
+                        self.disconnect();
+                        bail!("repeated PostgreSQL extended query completion");
+                    }
+                    self.send(b'S', &[])?;
+                    syncing = true;
+                }
                 b'G' => self.send(b'f', b"use the binary COPY API\0")?,
                 b'H' => {
                     failure = Some(anyhow!("COPY TO STDOUT is unsupported by query_params"));
                 }
-                b'Z' => return failure.map_or(Ok(affected), Err),
+                b'Z' => {
+                    if !syncing {
+                        self.disconnect();
+                        bail!("PostgreSQL extended query ended before Sync");
+                    }
+                    return failure.map_or(Ok((affected, completion)), Err);
+                }
                 _ => {}
             }
         }
@@ -484,21 +607,23 @@ impl PgConnection {
     }
 
     fn send(&mut self, tag: u8, body: &[u8]) -> Result<()> {
+        self.transaction_status = None;
         let length = i32::try_from(body.len())
             .ok()
             .and_then(|n| n.checked_add(4))
             .context("PostgreSQL message too large")?;
         let mut header = [tag; 5];
         header[1..].copy_from_slice(&length.to_be_bytes());
-        self.stream.get_mut().write_all(&header)?;
-        self.stream.get_mut().write_all(body)?;
-        self.stream.get_mut().flush()?;
+        self.stream_mut()?.get_mut().write_all(&header)?;
+        self.stream_mut()?.get_mut().write_all(body)?;
+        self.stream_mut()?.get_mut().flush()?;
         Ok(())
     }
 
     fn read_message(&mut self) -> Result<Message> {
+        self.transaction_status = None;
         let mut head = [0u8; 5];
-        self.stream
+        self.stream_mut()?
             .read_exact(&mut head)
             .context("PostgreSQL closed the connection")?;
         let length = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
@@ -506,9 +631,49 @@ impl PgConnection {
             bail!("malformed PostgreSQL message length {length}");
         }
         let mut body = vec![0u8; length - 4];
-        self.stream.read_exact(&mut body)?;
+        self.stream_mut()?.read_exact(&mut body)?;
+        // A simple query may contain several commands including transaction
+        // boundaries while the final ReadyForQuery status is still T. Observe
+        // every backend receipt, not merely the transition to or from Idle.
+        if head[0] == b'C'
+            && matches!(
+                body.as_slice(),
+                b"BEGIN\0"
+                    | b"START TRANSACTION\0"
+                    | b"COMMIT\0"
+                    | b"ROLLBACK\0"
+                    | b"PREPARE TRANSACTION\0"
+            )
+        {
+            self.open_transaction_marker = None;
+        }
+        if head[0] == b'Z' {
+            let status = match body.as_slice() {
+                [b'I'] => TransactionStatus::Idle,
+                [b'T'] => TransactionStatus::InTransaction,
+                [b'E'] => TransactionStatus::FailedTransaction,
+                _ => bail!("invalid PostgreSQL ReadyForQuery transaction status"),
+            };
+            if status == TransactionStatus::Idle {
+                self.open_transaction_marker = None;
+            } else if self.open_transaction_marker.is_none() {
+                self.open_transaction_marker = Some(next_transaction_marker()?);
+            }
+            self.transaction_status = Some(status);
+        }
         Ok(Message { tag: head[0], body })
     }
+}
+
+fn completion_tag(body: &[u8]) -> Result<&str> {
+    let tag = body
+        .strip_suffix(&[0])
+        .context("unterminated PostgreSQL completion tag")?;
+    let tag = std::str::from_utf8(tag).context("invalid PostgreSQL completion tag")?;
+    if tag.is_empty() || tag.contains('\0') {
+        bail!("invalid PostgreSQL completion tag");
+    }
+    Ok(tag)
 }
 
 /// Row encoder for a server-accepted binary COPY.
@@ -543,8 +708,10 @@ impl BinaryCopy<'_> {
 impl Drop for PgConnection {
     fn drop(&mut self) {
         // Terminate.
-        let _ = self.stream.get_mut().write_all(&[b'X', 0, 0, 0, 4]);
-        let _ = self.stream.get_mut().flush();
+        if let Some(stream) = &mut self.stream {
+            let _ = stream.get_mut().write_all(&[b'X', 0, 0, 0, 4]);
+            let _ = stream.get_mut().flush();
+        }
     }
 }
 
@@ -912,5 +1079,33 @@ mod tests {
             assert_eq!(base64_decode(&base64_encode(bytes)).unwrap(), bytes);
         }
         assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+    }
+}
+#[test]
+fn login_refuses_malformed_ready_for_query_status() {
+    use std::net::TcpListener;
+    for status in [b"A".as_slice(), b"", b"II"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = listener.local_addr().unwrap().to_string();
+        let status = status.to_vec();
+        let worker = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut length = [0; 4];
+            socket.read_exact(&mut length).unwrap();
+            let mut startup = vec![0; u32::from_be_bytes(length) as usize - 4];
+            socket.read_exact(&mut startup).unwrap();
+            socket.write_all(b"R\0\0\0\x08\0\0\0\0Z").unwrap();
+            socket
+                .write_all(&(4 + status.len() as u32).to_be_bytes())
+                .unwrap();
+            socket.write_all(&status).unwrap();
+        });
+        let target = PgTarget::new(&server, "synthetic", None, None).unwrap();
+        let result = PgConnection::connect(&target);
+        worker.join().unwrap();
+        assert!(
+            result.is_err(),
+            "a malformed ReadyForQuery must not establish a usable session"
+        );
     }
 }

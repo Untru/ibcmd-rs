@@ -50,6 +50,38 @@ pub struct XdtoModel {
     pub xml: String,
 }
 
+/// Complete type definitions in the metadata traversal order.
+pub struct InitialObject<'a> {
+    pub family: Family,
+    pub name: &'a str,
+    pub standard_lines: Vec<String>,
+    pub attribute_lines: Vec<String>,
+    pub section_blocks: Vec<String>,
+}
+
+fn object_block(definition: &InitialObject<'_>) -> String {
+    let mut block = definition.section_blocks.concat();
+    let object = definition.family.object();
+    let name = definition.name;
+    block.push_str(&format!("\t\t<objectType name=\"{object}.{name}\">\r\n"));
+    for line in definition
+        .standard_lines
+        .iter()
+        .chain(&definition.attribute_lines)
+    {
+        block.push_str(line);
+    }
+    block.push_str("\t\t</objectType>\r\n");
+    block
+}
+
+fn reference_line(family: Family, name: &str) -> String {
+    let reference = family.reference();
+    format!(
+        "\t\t<valueType xmlns:d3p1=\"{ENTERPRISE}\" name=\"{reference}.{name}\" base=\"d3p1:AnyDBRef\"/>\r\n"
+    )
+}
+
 /// What decides the standard properties of `CatalogObject.X`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogShape {
@@ -70,6 +102,31 @@ impl XdtoModel {
             bom: true,
             xml: xml.into(),
         }
+    }
+
+    /// Build the first model without pretending an old neighbour exists.
+    /// Native writes all value types before all object/section blocks.
+    pub fn initial_objects(objects: &[InitialObject<'_>]) -> Result<Self> {
+        let mut model = Self::from_xml(ibcmd_restructure::service_cache::EMPTY_XDTO_XML);
+        let close = "\t</package>";
+        let at = model
+            .xml
+            .find(close)
+            .context("initial model has no package end")?;
+        let mut types = String::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for object in objects {
+            ensure!(
+                seen.insert(format!("{}.{}", object.family.object(), object.name)),
+                "duplicate initial XDTO object"
+            );
+            types.push_str(&reference_line(object.family, object.name));
+        }
+        for object in objects {
+            types.push_str(&object_block(object));
+        }
+        model.xml.insert_str(at, &types);
+        Ok(model)
     }
 
     /// Reads an inflated row.
@@ -268,23 +325,15 @@ impl XdtoModel {
         {
             bail!("the model has the types of {object}.{name} already");
         }
-        // the block: row types, then the object
-        let mut block = String::new();
-        for section in section_blocks {
-            block.push_str(section);
-        }
-        block.push_str(&format!("\t\t<objectType name=\"{object}.{name}\">\r\n"));
-        for line in standard_lines {
-            block.push_str(line);
-        }
-        for line in attribute_lines {
-            block.push_str(line);
-        }
-        block.push_str("\t\t</objectType>\r\n");
+        let block = object_block(&InitialObject {
+            family,
+            name,
+            standard_lines: standard_lines.to_vec(),
+            attribute_lines: attribute_lines.to_vec(),
+            section_blocks: section_blocks.to_vec(),
+        });
         let reference = family.reference();
-        let value_type = format!(
-            "\t\t<valueType xmlns:d3p1=\"{ENTERPRISE}\" name=\"{reference}.{name}\" base=\"d3p1:AnyDBRef\"/>\r\n"
-        );
+        let value_type = reference_line(family, name);
 
         // positions are computed on the unchanged text; insert the later one first
         let block_at = self.block_position(family, predecessor, successor)?;

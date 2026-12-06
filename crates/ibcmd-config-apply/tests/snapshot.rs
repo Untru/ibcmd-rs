@@ -167,6 +167,22 @@ fn malformed_versions_and_duplicate_entries_are_not_an_initial_stage() {
 }
 
 #[test]
+fn snapshot_versions_require_the_complete_compressed_stream() {
+    let mut s = snapshot();
+    let version = s.staged.iter_mut().find(|r| r.name == "versions").unwrap();
+    version.bytes.push(42);
+    version.data_size = version.bytes.len() as u64;
+    assert!(s.validate().is_err());
+
+    let mut s = snapshot();
+    let version = s.staged.iter_mut().find(|r| r.name == "versions").unwrap();
+    version.bytes =
+        deflate_row(b"{1,18446744073709551615,\"\",11111111-1111-4111-8111-111111111111}").unwrap();
+    version.data_size = version.bytes.len() as u64;
+    assert!(s.validate().is_err());
+}
+
+#[test]
 fn a_dynamic_marker_does_not_turn_a_lost_configuration_into_first_apply() {
     let mut s = snapshot();
     s.params.push(row(

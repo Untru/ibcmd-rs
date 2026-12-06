@@ -37,6 +37,11 @@ and `verify-change` / `review-change` to each integrated increment.
   mutations from `mssql_config_apply` and `ibcmd-restructure-engine`.
   Existing MSSQL admission, row headers and recovery tests must still pass.
   Depends on 3a.
+  - [x] 3b-first (#866). Implement the bounded shared first-publication plan
+    for Languages, CommonModules and simple Catalog/Document roots, with
+    typed cache and schema output, complete snapshot checks and explicit
+    preservation/refusals. [Pure verification](evidence/portable-first-plan-866-20261206.md).
+    This does not complete the parent executor, migration or recovery tasks.
 - [ ] 4a. Extend `crates/ibcmd-filedb/src/` with general table records and
   schema mutations needed by service and application tables, joining
   CONFIG-family changes in the same locked, verified private generation.
