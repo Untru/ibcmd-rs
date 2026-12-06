@@ -230,11 +230,6 @@ impl XdtoModel {
         enumerations: &[InitialEnumeration<'_>],
     ) -> Result<Self> {
         let mut model = Self::from_xml(ibcmd_restructure::service_cache::EMPTY_XDTO_XML);
-        let close = "\t</package>";
-        let at = model
-            .xml
-            .find(close)
-            .context("initial model has no package end")?;
         let mut types = String::new();
         let mut seen = std::collections::BTreeSet::new();
         for object in objects {
@@ -257,20 +252,35 @@ impl XdtoModel {
         for object in objects {
             types.push_str(&object_block(object));
         }
-        model.xml.insert_str(at, &types);
+        model.append_initial_types(&types)?;
         Ok(model)
     }
 
     pub(crate) fn append_initial_constant(&mut self, name: &str, value: &str) -> Result<()> {
+        self.append_initial_types(&ibcmd_restructure::service_cache::constant_xdto_types(
+            name, value,
+        )?)
+    }
+
+    fn append_initial_types(&mut self, types: &str) -> Result<()> {
         let at = self
             .xml
             .find(ibcmd_restructure::service_cache::XDTO_PACKAGE_END)
-            .context("initial XDTO model has no package end")?;
-        self.xml.insert_str(
-            at,
-            &ibcmd_restructure::service_cache::constant_xdto_types(name, value)?,
-        );
+            .context("initial model has no package end")?;
+        self.xml.insert_str(at, types);
         Ok(())
+    }
+
+    pub(crate) fn append_initial_information_register(
+        &mut self,
+        name: &str,
+        properties: &[String],
+        keys: &[String],
+    ) -> Result<()> {
+        let block = ibcmd_restructure::service_cache::information_register_xdto_types(
+            name, properties, keys,
+        )?;
+        self.append_initial_types(&block)
     }
 
     /// Reads an inflated row.
@@ -822,6 +832,27 @@ pub fn attribute_property(
     nullable: bool,
     refs: &RefNames<'_>,
 ) -> Result<String> {
+    attribute_property_with_binary(name, pattern, nullable, refs, false)
+}
+
+/// Register fields include the measured plain BinaryData property. Other
+/// first-publication families retain their existing attribute domain.
+pub(crate) fn information_register_property(
+    name: &str,
+    pattern: &Brace,
+    nullable: bool,
+    refs: &RefNames<'_>,
+) -> Result<String> {
+    attribute_property_with_binary(name, pattern, nullable, refs, true)
+}
+
+fn attribute_property_with_binary(
+    name: &str,
+    pattern: &Brace,
+    nullable: bool,
+    refs: &RefNames<'_>,
+    binary: bool,
+) -> Result<String> {
     let items = pattern.as_list().context("a pattern is not a list")?;
     if items.first().and_then(Brace::as_str) != Some("Pattern") {
         bail!("not a type pattern");
@@ -851,6 +882,12 @@ pub fn attribute_property(
         .first()
         .and_then(Brace::as_str)
         .context("a pattern item has no tag")?;
+    if binary
+        && fields.len() == 1
+        && tag == ibcmd_restructure::schema::information_register_layout::BINARY_PATTERN_TAG
+    {
+        return Ok(primitive_property(name, "xs:base64Binary", nullable));
+    }
     Ok(match tag {
         "B" => primitive_property(name, "xs:boolean", nullable),
         "S" => primitive_property(name, "xs:string", nullable),

@@ -8,6 +8,7 @@ mod constants;
 mod enumerations;
 mod functional_options;
 mod generated_types;
+mod information_registers;
 mod physical;
 mod registry_only;
 mod resources;
@@ -348,6 +349,19 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                         "duplicate qualified metadata name {name}"
                     );
                 }
+            } else if kind == information_registers::KIND {
+                // The closed register decoder independently verifies the exact
+                // member census; bind every member in the global identity graph.
+                for (name, id) in &names.children {
+                    ensure!(
+                        identities.insert(wire_uuid(id)?),
+                        "duplicate initial metadata identity"
+                    );
+                    ensure!(
+                        qualified_names.insert(name.to_lowercase()),
+                        "duplicate qualified metadata name {name}"
+                    );
+                }
             } else {
                 ensure!(
                     names.children.is_empty(),
@@ -396,6 +410,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
     let mut physical_objects = Vec::new();
     let mut common_resources = BTreeMap::new();
     let mut enumerations = Vec::new();
+    let mut information_registers = Vec::new();
     let mut descriptors = BTreeSet::from([uuid.clone()]);
     let mut kinds = BTreeMap::from([(
         root_facts.module_group_uuid.clone(),
@@ -444,6 +459,16 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
                     }
                     if let Some(option) = verified.functional_option {
                         functional_options.push(option);
+                    }
+                    if let Some(register) = verified.information_register {
+                        ensure!(
+                            register.header.uuid == object,
+                            "information register identity differs from staged owner"
+                        );
+                        records.extend(register.records(&mut classes, &uuid)?);
+                        information_registers.try_reserve(1)?;
+                        information_registers.push(register);
+                        continue;
                     }
                     verified.header
                 }
@@ -619,6 +644,7 @@ pub fn plan(input: &BootstrapInput, options: &BootstrapOptions) -> Result<Bootst
             constants: &constants,
             functional_options: &functional_options,
             configuration_uuid: &uuid,
+            information_registers: &information_registers,
         },
         names,
         schema,

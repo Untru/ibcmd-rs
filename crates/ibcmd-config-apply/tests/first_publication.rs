@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 #[path = "../../../tests/support/defined_type_source.rs"]
 mod defined_type_source;
+#[path = "../../../tests/support/information_register_source.rs"]
+mod information_register_source;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
 #[path = "../../../tests/support/static_registry_source.rs"]
@@ -81,6 +83,29 @@ fn staged_configuration_cohort(
     members: bool,
     static_registry: bool,
     defined: Option<defined_type_source::Case>,
+) -> (
+    ConfigurationSnapshot,
+    Vec<static_registry_source::StaticOwner>,
+) {
+    staged_configuration_additions(
+        profile,
+        clock,
+        physical,
+        members,
+        static_registry,
+        defined,
+        None,
+    )
+}
+
+fn staged_configuration_additions(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+    members: bool,
+    static_registry: bool,
+    defined: Option<defined_type_source::Case>,
+    registers: Option<information_register_source::Case>,
 ) -> (
     ConfigurationSnapshot,
     Vec<static_registry_source::StaticOwner>,
@@ -175,6 +200,17 @@ fn staged_configuration_cohort(
         );
         files[0].1 = Arc::new(config.clone());
     }
+    if let Some(case) = registers {
+        information_register_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut config,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(config.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&config).unwrap();
     let mut staged = vec![
@@ -235,6 +271,87 @@ fn staged_configuration_cohort(
         },
         owners,
     )
+}
+
+#[test]
+fn first_publication_information_registers_share_exact_backend_plans() {
+    use ibcmd_restructure::configuration_service::inflate_complete_row;
+    use information_register_source::Case;
+    use std::collections::BTreeMap;
+
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        for case in [
+            Case::Plain,
+            Case::Periodic,
+            Case::Recorders,
+            Case::Types,
+            Case::Complete,
+        ] {
+            let mut reference = None;
+            for clock in [
+                StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+                StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+                StoredTimestamp::SqlServer("4026-12-01T22:30:00".into()),
+            ] {
+                let (source, _) = staged_configuration_additions(
+                    profile,
+                    &clock,
+                    case == Case::Complete,
+                    case == Case::Complete,
+                    false,
+                    None,
+                    Some(case),
+                );
+                let preimage = source.clone();
+                let plan = plan_first(
+                    &source,
+                    &BootstrapOptions {
+                        profile,
+                        ..Default::default()
+                    },
+                    &clock,
+                )
+                .unwrap();
+                plan.require_source(&source).unwrap();
+                assert_eq!(source, preimage);
+                let output = plan.output();
+                assert_eq!(output.active, source.staged);
+                assert!(output.staged.is_empty());
+                assert_eq!(
+                    output.schema_storage[0].current_schema,
+                    output.published_schema
+                );
+                assert!(source.files.iter().all(|row| output.files.contains(row)));
+                assert!(output.params.contains(source.params.last().unwrap()));
+                let payloads = output
+                    .params
+                    .iter()
+                    .filter(|r| r.name.ends_with(".si") || r.name == "DBNames")
+                    .map(|r| (r.name.clone(), inflate_complete_row(&r.bytes).unwrap()))
+                    .collect::<BTreeMap<_, _>>();
+                assert_eq!(payloads.len(), 17);
+                assert!(
+                    plan.created_tables()
+                        .iter()
+                        .any(|table| table.name.starts_with("_InfoRg"))
+                );
+                assert!(plan.initial_rows().is_empty());
+                let model = (
+                    plan.created_tables().to_vec(),
+                    output.published_schema.clone(),
+                    payloads,
+                );
+                if let Some(expected) = &reference {
+                    assert_eq!(&model, expected, "{profile:?}/{case:?}/{clock:?}");
+                } else {
+                    reference = Some(model);
+                }
+                let mut drift = source;
+                drift.staged[0].attributes += 1;
+                assert!(plan.require_source(&drift).is_err());
+            }
+        }
+    }
 }
 
 #[test]

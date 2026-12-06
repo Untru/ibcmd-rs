@@ -35,7 +35,7 @@ use ibcmd_restructure::service_cache::{
 };
 use std::collections::BTreeMap;
 
-use super::{constants, generated_types, type_dependencies::Dependencies};
+use super::{constants, generated_types, information_registers, type_dependencies::Dependencies};
 
 pub(super) struct PhysicalBootstrap {
     pub schema: DbSchema,
@@ -52,6 +52,7 @@ pub(super) struct PhysicalInput<'a, 'b> {
     pub constants: &'a [super::constants::Constant],
     pub functional_options: &'a [super::functional_options::FunctionalOption],
     pub configuration_uuid: &'a str,
+    pub information_registers: &'a [information_registers::InformationRegister],
 }
 
 pub(super) fn build(
@@ -69,6 +70,7 @@ pub(super) fn build(
         constants,
         functional_options,
         configuration_uuid,
+        information_registers,
     } = input;
     let image = StagedImage {
         new_files: staged.keys().cloned().collect(),
@@ -81,7 +83,11 @@ pub(super) fn build(
     };
     let created = create::find_created(&image)?;
     let all = collections(root);
-    if created.is_empty() && enumerations.is_empty() && constants.is_empty() {
+    if created.is_empty()
+        && enumerations.is_empty()
+        && constants.is_empty()
+        && information_registers.is_empty()
+    {
         ensure!(
             functional_options.is_empty(),
             "functional option location has no represented physical store"
@@ -133,7 +139,19 @@ pub(super) fn build(
     }
     keyed.sort_by_key(|(key, _)| *key);
     let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
-    let type_dependencies = Dependencies::build(&created, constants, &generated_owners)?;
+    information_registers::bind_recorders(information_registers, &created)?;
+    let type_dependencies = Dependencies::build(
+        &created,
+        constants,
+        &generated_owners,
+        information_registers,
+    )?;
+    let register_allocations = information_registers
+        .iter()
+        .try_fold(0usize, |sum, register| {
+            sum.checked_add(register.allocation_count()?)
+        })
+        .context("initial information register allocation overflow")?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -153,6 +171,7 @@ pub(super) fn build(
         })
         .and_then(|count| count.checked_add(enumerations.len()))
         .and_then(|count| count.checked_add(constants.len().checked_mul(2)?))
+        .and_then(|count| count.checked_add(register_allocations))
         .context("initial DBNames allocation count overflow")?;
     let next = names
         .max
@@ -191,6 +210,9 @@ pub(super) fn build(
     for item in constants {
         running.allocate(&item.uuid, CONSTANT_TABLE_KIND)?;
         running.allocate(&item.uuid, CONSTANT_VALUE_KIND)?;
+    }
+    for register in information_registers {
+        register.allocate(&mut running)?;
     }
     for item in &created {
         if item.kind == ObjectKind::Catalog {
@@ -236,6 +258,9 @@ pub(super) fn build(
             }
             .entry()?,
         );
+    }
+    for register in information_registers {
+        register.append_names(&running.names_after, &mut table_names)?;
     }
     constants::append_names(
         constants,
@@ -300,6 +325,15 @@ pub(super) fn build(
         &mut tables,
         &mut initial_rows,
     )?;
+    for register in information_registers {
+        register.append_tables(
+            &running.names_after,
+            &context.refs,
+            &created,
+            &mut schema,
+            &mut tables,
+        )?;
+    }
     let mut sections = Vec::new();
     let mut owner_entries = Vec::new();
     let mut help = HelpProps::parse(&service[rows::HELP_PROPS])?;
@@ -457,6 +491,15 @@ pub(super) fn build(
             });
         }
     }
+    let mut register_help = Vec::new();
+    information_registers::append_caches(
+        information_registers,
+        &all,
+        &mut sections,
+        &mut sets,
+        &mut synonyms,
+        &mut register_help,
+    )?;
     if !enumerations.is_empty() {
         let order = iteration_order(enumerations.iter().map(|item| item.facts.uuid.as_str()))?;
         sections.push(Section {
@@ -484,6 +527,7 @@ pub(super) fn build(
                 .collect::<Result<Vec<_>>>()?,
         });
     }
+    let mut deferred_enum_help = Vec::new();
     for enumeration in enumerations {
         let facts = &enumeration.facts;
         sets.add_object(
@@ -493,7 +537,17 @@ pub(super) fn build(
                 .map(|slot| (slot.index, slot.type_id))
                 .collect::<Vec<_>>(),
         )?;
-        help.entries.push(HelpProps::enum_entry(facts)?);
+        let entry = HelpProps::enum_entry(facts)?;
+        if information_registers.is_empty()
+            || entry
+                .props
+                .iter()
+                .any(|(key, _)| key == ibcmd_restructure::service_cache::ENUM_QUICK_CHOICE_PROPERTY)
+        {
+            help.entries.push(entry);
+        } else {
+            deferred_enum_help.push(entry);
+        }
         for property in [
             "ListPresentation",
             "ExtendedListPresentation",
@@ -505,6 +559,10 @@ pub(super) fn build(
             }
         }
     }
+    // Native register owner-property phase is after quick-choice enum and
+    // before deferred enum; keep the previous Enum-only route unchanged.
+    help.entries.extend(register_help);
+    help.entries.extend(deferred_enum_help);
     constants::append_caches(constants, &all, &mut sections, &mut sets, &mut synonyms)?;
     generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
     let index = ordered_type_index(sections)?;
@@ -526,9 +584,15 @@ pub(super) fn build(
             .collect(),
     };
     service.insert(rows::TYPE_INDEX, index.render());
+    let mut recorders = Vec::new();
+    for register in information_registers {
+        if let Some(owner) = register.recorder_owner(&created)? {
+            recorders.push(owner);
+        }
+    }
     service.insert(
         rows::OWNER_MAP,
-        OwnerMap::initial_catalogs(owner_entries)?.render(),
+        OwnerMap::initial_relations(recorders, owner_entries)?.render(),
     );
     service.insert(rows::TYPE_SETS, sets.render());
     service.insert(rows::HELP_PROPS, help.render());
@@ -551,6 +615,9 @@ pub(super) fn build(
         })
         .collect::<Vec<_>>();
     let mut model = XdtoModel::initial_objects_and_enumerations(&xdto, &enum_types)?;
+    for register in information_registers {
+        register.append_xdto(&created, &refs, &mut model)?;
+    }
     constants::append_xdto(constants, &refs, &mut model)?;
     service.insert(rows::XDTO, model.render());
     Ok(PhysicalBootstrap {

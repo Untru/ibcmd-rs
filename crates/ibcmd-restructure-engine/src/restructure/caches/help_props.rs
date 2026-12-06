@@ -168,7 +168,7 @@ impl HelpProps {
         match facts.number("QuickChoice")? {
             0 => {}
             1 => props.push((
-                "10".into(),
+                ibcmd_restructure::service_cache::ENUM_QUICK_CHOICE_PROPERTY.into(),
                 Brace::List(vec![Brace::str("B"), Brace::num(1)]),
             )),
             _ => bail!("invalid enum QuickChoice flag"),

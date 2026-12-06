@@ -14,6 +14,10 @@ use uuid::Uuid;
 mod defined_type_source;
 #[path = "bootstrap/defined_types.rs"]
 mod defined_types;
+#[path = "../../../tests/support/information_register_source.rs"]
+mod information_register_source;
+#[path = "bootstrap/information_registers.rs"]
+mod information_registers;
 #[path = "../../../tests/common/initial_constants.rs"]
 mod initial_constants;
 #[path = "../../../tests/common/initial_enums.rs"]
@@ -188,6 +192,7 @@ struct SourceAdditions {
     resources: bool,
     constants: bool,
     defined: Option<defined_type_source::Case>,
+    information_registers: Option<information_register_source::Case>,
 }
 
 fn source_with_additions(
@@ -383,6 +388,17 @@ fn source_with_additions(
         );
         files[0].1 = Arc::new(configuration.clone());
     }
+    if let Some(case) = additions.information_registers {
+        information_register_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&configuration).unwrap();
     let mut staged_rows = BTreeMap::new();
@@ -443,6 +459,7 @@ fn initial_common_resources_bind_scalar_assets_in_both_profiles() {
             enums: true,
             constants: true,
             defined: Some(defined_type_source::Case::Standalone),
+            information_registers: Some(information_register_source::Case::Plain),
             ..Default::default()
         };
         let (control, _) = source_with_additions(profile, false, Some(1), true, members, additions);
