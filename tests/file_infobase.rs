@@ -11,6 +11,8 @@ use std::process::{Command, Output};
 
 #[path = "support/selected_postgres.rs"]
 mod selected_postgres;
+#[path = "support/static_registry_source.rs"]
+mod static_registry_source;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/file-infobase")
@@ -696,6 +698,168 @@ fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
         assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), active);
         assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
     }
+}
+
+#[test]
+fn own_file_first_apply_publishes_static_registry_cohort_on_both_profiles() {
+    use ibcmd_restructure::configuration_service::{inflate_complete_row, parse_root_plain};
+    use ibcmd_restructure::service_cache::rows::REGISTRY;
+    let mut refused = Vec::new();
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let mut control = None;
+        for mixed in [false, true] {
+            let dir = scratch("own-first-static-registry");
+            let source = ordinary_first_source(&dir, modern);
+            let mut owners = Vec::new();
+            if mixed {
+                let root_path = source.join("Configuration.xml");
+                let mut root = fs::read(&root_path).unwrap();
+                let mut files = Vec::new();
+                owners = static_registry_source::append(
+                    &source,
+                    &fixtures().join("../1c-fixtures/coverage"),
+                    modern,
+                    &mut root,
+                    &mut files,
+                );
+                fs::write(root_path, root).unwrap();
+                for (path, bytes) in files {
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, bytes.as_slice()).unwrap();
+                }
+            }
+            let db = dir.join("base");
+            let dbarg = db_path(&db);
+            let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "create".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+                "--locale=en_US".into(),
+                "--create-database".into(),
+            ]));
+            let before_import = fs::read(db.join("1Cv8.1CD")).unwrap();
+            let pre_import_backup = fs::read(ibcmd_filedb::backup_file(&db)).ok();
+            let imported = run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "import".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+                source.into_os_string(),
+            ]);
+            if !imported.status.success() && mixed {
+                assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before_import);
+                assert_eq!(
+                    fs::read(ibcmd_filedb::backup_file(&db)).ok(),
+                    pre_import_backup
+                );
+                refused.push(format!(
+                    "{platform} import: {}",
+                    String::from_utf8_lossy(&imported.stderr)
+                ));
+                continue;
+            }
+            ok(&imported);
+            let staged_export = dir.join("staged");
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+                staged_export.clone().into_os_string(),
+            ]));
+            let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+            let backup_path = ibcmd_filedb::backup_file(&db);
+            let old_backup = fs::read(&backup_path).unwrap();
+            let report_file = dir.join("apply.json");
+            let mut reportarg = std::ffi::OsString::from("--report=");
+            reportarg.push(&report_file);
+            let args = vec![
+                "infobase".into(),
+                "config".into(),
+                "apply".into(),
+                dbarg.clone(),
+                platform_arg.clone(),
+                "--dynamic=disable".into(),
+                reportarg,
+            ];
+            let result = run_without_platform(&args);
+            if !result.status.success() && mixed {
+                assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), before);
+                assert_eq!(fs::read(&backup_path).unwrap(), old_backup);
+                refused.push(format!(
+                    "{platform}: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                ));
+                continue;
+            }
+            ok(&result);
+            let report: serde_json::Value =
+                serde_json::from_slice(&fs::read(&report_file).unwrap()).unwrap();
+            assert_eq!(report["created_tables"], 2);
+            assert_eq!(fs::read(&backup_path).unwrap(), before);
+            let mut session = ibcmd_filedb::open_for_write(&db).unwrap();
+            let snapshot = ibcmd_config_apply::snapshot::file::read(&mut session)
+                .unwrap()
+                .configuration;
+            drop(session);
+            assert!(snapshot.staged.is_empty());
+            let row = |name: &str| {
+                snapshot
+                    .active
+                    .iter()
+                    .find(|row| row.name == name && row.part == 0)
+                    .unwrap()
+            };
+            let root_id = parse_root_plain(&inflate_complete_row(&row("root").bytes).unwrap())
+                .unwrap()
+                .configuration_uuid;
+            let tree = ibcmd_restructure::brace::parse_row_strict(
+                &inflate_complete_row(&row(&root_id).bytes).unwrap(),
+            )
+            .unwrap();
+            let mut payloads = snapshot
+                .params
+                .iter()
+                .filter(|row| row.name.ends_with(".si") || row.name == "DBNames")
+                .map(|row| {
+                    assert_eq!(row.part, 0);
+                    (row.name.clone(), inflate_complete_row(&row.bytes).unwrap())
+                })
+                .collect::<BTreeMap<_, _>>();
+            let registry = payloads.remove(REGISTRY).unwrap();
+            assert_eq!(payloads.len(), 16); // fifteen other SI plus DBNames
+            static_registry_source::assert_registry(&tree, &registry, &owners);
+            if mixed {
+                let (before_payloads, before_schema) = control.as_ref().unwrap();
+                assert_eq!(&payloads, before_payloads);
+                assert_eq!(&snapshot.published_schema, before_schema);
+            } else {
+                control = Some((payloads, snapshot.published_schema));
+            }
+            let active_export = dir.join("active");
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                dbarg,
+                platform_arg,
+                active_export.clone().into_os_string(),
+            ]));
+            assert_same_tree(&staged_export, &active_export, &["ConfigDumpInfo.xml"]);
+            let active = fs::read(db.join("1Cv8.1CD")).unwrap();
+            ok(&run_without_platform(&args));
+            assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), active);
+            assert_eq!(fs::read(&backup_path).unwrap(), before);
+        }
+    }
+    assert!(
+        refused.is_empty(),
+        "measured static registry File cohort refused: {refused:?}"
+    );
 }
 
 #[test]

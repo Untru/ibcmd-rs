@@ -33,6 +33,20 @@ changes as one verified operation without invoking native ibcmd.
 - **AND** an unimplemented family fails before any writes and remains incomplete acceptance work
 - **AND** the executor cannot substitute configuration-row promotion for those changes
 
+#### Scenario: Measured initial static registry-only descriptors
+
+- **GIVEN** a complete ordinary stage containing the measured descriptor-only
+  DocumentNumerator, FunctionalOptionsParameter, Interface, StyleItem and
+  profile-appropriate PaletteColor families with their closed references
+- **WHEN** the portable first plan verifies the complete AST against the
+  actual stored root layout and constructs the registry
+- **THEN** each admitted owner has exactly its measured flags and position
+  in root traversal and first-use class order
+- **AND** no other SI payload, DBNames, physical schema or platform-owned
+  state is generated on behalf of these registry-only owners
+- **AND** unclassified fields, paths, names, child objects, generated types,
+  auxiliary assets or unbound references refuse before any publication
+
 #### Scenario: Descriptor and identity scope
 
 - **GIVEN** a first stage with an unclassified signature, nested metadata, malformed descriptor or DBNames/DBSchema delimiters, aliased metadata/generated UUID, duplicate case-insensitive qualified metadata name or unresolved non-main schema state
