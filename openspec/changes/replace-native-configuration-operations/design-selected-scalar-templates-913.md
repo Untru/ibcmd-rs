@@ -19,3 +19,20 @@ selected profiles, complete prior/next body framing, selected source
 custody, exact staged/output rows, nonmutation on refusals and repeat.
 Live SQL acceptance is a separate gate; no native invocation or synthetic
 opaque service records are part of this change.
+
+The bounded checkpoint owns File and PostgreSQL selected import and apply
+for these three scalar cases. The shared ordinary copy admission also
+checks the existing exact 8.5.1.1529 SQL Server portable **apply plan**;
+that rendered-plan/preimage test is not a held SQL Server selected import,
+execution or 8.3.27 generic-route acceptance. No additional generic SQL
+Server capability is introduced. Keep #913 open for the independently
+proved full selected SQL Server lifecycle.
+
+Every staged body of a CommonTemplate listed by the actual retained root
+is verified before the generic byte-equality shortcut. Thus neither an
+identical malformed frame nor an identical unknown suffix can ride a
+different ordinary change. Non-nil owner and body versions are required
+for every verified template; actual changed bytes additionally require
+both stamps to advance. Same-byte verified scalar copies are not counted
+as real changed bodies. The shared complete apply-check resolves the same
+owner graph independently.

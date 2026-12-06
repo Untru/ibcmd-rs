@@ -8,6 +8,10 @@ body transitions with exact owner/type/body and version-inventory binding.
 The typed scalar codec SHALL verify the prior and next stored payload,
 including the exact measured zero-byte binary envelope.
 
+The bounded implementation covers File and PostgreSQL selected import and
+apply; SQL Server selected import and actual apply acceptance remain
+separate. No new generic SQL Server capability is granted by this requirement.
+
 #### Scenario: Existing selected scalar body edit
 
 - **GIVEN** an ordinary applied configuration and explicitly supported target profile, empty stage, unchanged retained CommonTemplate descriptor and existing scalar body
@@ -20,3 +24,9 @@ including the exact measured zero-byte binary envelope.
 - **GIVEN** a changed owner identity/type, missing prior body, descriptor edit, unmeasured template kind, invalid payload or dynamic/structural state
 - **WHEN** a selected stage or ordinary publication is requested
 - **THEN** the operation SHALL refuse before publishing any change and preserve the prior backup.
+
+#### Scenario: Identical staged body in a mixed ordinary change
+
+- **GIVEN** a real measured ordinary body edit and another staged CommonTemplate body with identical prior and next bytes
+- **WHEN** the complete stage is judged for publication
+- **THEN** the identical template SHALL still pass the exact retained owner, typed suffix, complete payload and version membership proof; invalid or unknown frames SHALL refuse the entire stage.
