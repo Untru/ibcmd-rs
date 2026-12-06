@@ -971,14 +971,43 @@ fn load_onto_base_inner(
             return Err(error);
         }
     } else {
+        // Validate the compiled candidate on the destination filesystem before
+        // exposing it. Keep the original filename suffix for the exporter.
+        // Only the bounded standalone diagnostic route may skip verification.
+        let verify = policy == SourceOperationPolicy::Source
+            || main.is_some()
+            || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
+        let staging = if verify {
+            let parent = output
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Some(Scratch::new(Some(parent), ".ibcmd-load")?)
+        } else {
+            None
+        };
+        let candidate = match &staging {
+            Some(directory) => {
+                directory.join(output.file_name().context("missing output filename")?)
+            }
+            None => output.to_path_buf(),
+        };
+
         let external = !main_only
-            && external::load_external(edited, base, output, source_version, &diff, &mut report)?
-                .is_some();
+            && external::load_external(
+                edited,
+                base,
+                &candidate,
+                source_version,
+                &diff,
+                &mut report,
+            )?
+            .is_some();
         if !external {
             compiled::load_compiled(
                 edited,
                 base,
-                output,
+                &candidate,
                 &diff,
                 &keys,
                 &mut report,
@@ -987,18 +1016,10 @@ fn load_onto_base_inner(
                 main,
             )?;
         }
-        // A compile the file does not export back from is refused, the file
-        // removed: the compiler does not write every property of every body
-        // yet, and a load must never lose an edit or a neighbour quietly.
-        // IBCMD_RS_LOAD_NO_VERIFY=1 keeps an unverified file, for diagnosing
-        // what the compiler misses; never for real use.
-        let verify = policy == SourceOperationPolicy::Source
-            || main.is_some()
-            || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
         if verify {
-            match verify_loaded(
+            compiled_keys = Some(verify_loaded(
                 edited,
-                output,
+                &candidate,
                 source_version,
                 &diff,
                 &report,
@@ -1006,15 +1027,13 @@ fn load_onto_base_inner(
                 policy,
                 main,
                 scratch_parent,
-            ) {
-                Ok(keys) => compiled_keys = Some(keys),
-                Err(error) => {
-                    if scratch_parent.is_none() {
-                        let _ = fs::remove_file(output);
-                    }
-                    return Err(error);
-                }
+            )?);
+            if policy == SourceOperationPolicy::Source {
+                source_policy_check().map_err(anyhow::Error::new)?;
             }
+            fs::hard_link(&candidate, output).with_context(|| {
+                format!("failed to publish verified file `{}`", output.display())
+            })?;
         }
     }
     // The index follows the file just written: the next edit of this tree

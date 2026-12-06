@@ -10,6 +10,12 @@ The extension update planner SHALL support an owned field added to an adopted ca
 - **WHEN** the extension is staged and activated through ibcmd-rs
 - **THEN** all original rows and reference identities remain usable, the new field has the witnessed default, and the resulting schema and metadata match the supported transition.
 
+#### Scenario: New catalogue adoption with an owned enumeration reference
+
+- **GIVEN** a witnessed catalogue adoption with borrowed members and a new owned enumeration in the same proposed update
+- **WHEN** the planner verifies the active catalogue, its borrowed identities and the new enumeration
+- **THEN** the plan adds the reciprocal borrowed mappings, allocates and seeds the enumeration in descriptor order, and relocates the catalogue with its original rows and its new reference field in the publication transaction.
+
 #### Scenario: Unknown or conflicting transition
 
 - **GIVEN** an ambiguous identity, unmeasured profile or dependency, unsupported field change, or unexpected physical schema

@@ -1302,6 +1302,73 @@ pub fn base_index_provider(
     Arc::new(move || fetch_base_indexes(&sql, &database, source_version).ok())
 }
 
+#[doc(hidden)]
+pub struct BaseDescriptorSources {
+    pub references: BTreeMap<String, String>,
+    pub descriptors: BTreeMap<String, (PathBuf, Vec<u8>)>,
+}
+
+/// Read selected base descriptors using the same catalogue owner and type
+/// indexes as the main-configuration exporter.
+#[doc(hidden)]
+pub fn read_base_descriptor_sources(
+    sql: &SqlExec,
+    database: &str,
+    ids: &std::collections::BTreeSet<String>,
+    version: InfobaseConfigSourceVersion,
+) -> Result<BaseDescriptorSources> {
+    let rows = super::fetch::fetch_metadata_rows(sql, database, "Config")?;
+    let texts = super::build_metadata_text_rows(&rows);
+    let objects = super::refs::build_metadata_object_reference_indexes_from_texts(&texts);
+    if ids.is_empty() {
+        return Ok(BaseDescriptorSources {
+            references: objects.references,
+            descriptors: BTreeMap::new(),
+        });
+    }
+    let types = super::build_metadata_type_indexes_from_texts(&texts);
+    let forms = super::build_complete_form_source_reference_index(&texts);
+    let templates = super::refs::build_template_source_reference_index_from_texts(&rows, &texts);
+    let type_leaves =
+        super::build_metadata_type_set_leaf_index_from_texts(&texts, &types.references);
+    let mut descriptors = BTreeMap::new();
+    for row in texts.iter().filter(|row| ids.contains(&row.file_name)) {
+        let source = super::extract_metadata_source_xml_from_text_row_with_object_ref_resolutions(
+            row,
+            &types.references,
+            &types.reference_collisions,
+            &objects.references,
+            &objects.resolutions,
+            &objects.references,
+            &objects.references,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &forms,
+            &templates,
+            &BTreeMap::new(),
+            version,
+            &type_leaves,
+        )
+        .with_context(|| format!("cannot export the active base descriptor {}", row.file_name))?;
+        anyhow::ensure!(
+            descriptors
+                .insert(row.file_name.clone(), (source.relative_path, source.xml))
+                .is_none(),
+            "active base descriptor {} is ambiguous",
+            row.file_name,
+        );
+    }
+    anyhow::ensure!(
+        ids.iter().all(|id| descriptors.contains_key(id)),
+        "an active base descriptor is absent"
+    );
+    Ok(BaseDescriptorSources {
+        references: objects.references,
+        descriptors,
+    })
+}
+
 /// The indexes of [`fetch_base_indexes`] over metadata rows already read.
 #[expect(private_interfaces, reason = "moved verbatim in #559; cleanup later")]
 pub(crate) fn base_indexes_from_rows(
