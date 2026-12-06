@@ -276,6 +276,19 @@ pub(crate) fn verify_staged_state(
     base: StateBase<'_>,
     staged: &[StagedRow<'_>],
 ) -> Result<StageVerification> {
+    let _engine = ibcmd_cancel::engine();
+    verify_staged_state_locked(request, base, staged)
+}
+
+/// For editor partial import, whose whole preflight already owns the engine.
+/// Do not reacquire the non-reentrant lock. In both entry points the staged
+/// export's process-wide offline rows and storage views are exclusively owned
+/// until the comparison completes.
+pub(crate) fn verify_staged_state_locked(
+    request: &GuardRequest<'_>,
+    base: StateBase<'_>,
+    staged: &[StagedRow<'_>],
+) -> Result<StageVerification> {
     let started = Instant::now();
     let (outcome, export) = compare_state(request, base, staged).map_err(|error| {
         let advice = if request.kind == StageKind::SparsePatch {
@@ -328,6 +341,7 @@ pub(super) fn compare_tree_with_target(
     sql: &SqlExec,
     manifest: &SourceManifest,
 ) -> Result<TargetComparison> {
+    let _engine = ibcmd_cancel::engine();
     let started = Instant::now();
     let base_dir = std::env::var_os("IBCMD_RS_BASE_ROWS_DIR").map(PathBuf::from);
     let request = GuardRequest {
@@ -1761,6 +1775,7 @@ mod tests {
 
     /// The tree the model exports for `rows` alone.
     fn exported_tree(rows: &BTreeMap<String, Vec<u8>>, folder: &Path) {
+        let _engine = ibcmd_cancel::engine();
         let output_root = std::env::temp_dir().join("ibcmd-rs-verified-state");
         let sink = Arc::new(WriteTo {
             output_root: output_root.clone(),
