@@ -594,8 +594,15 @@ pub(super) fn insert_initial_records(
         .enumerate()
         .map(|(index, column)| -> Result<String> {
             let cast = match column.sql_type {
-                SqlType::Reference => "bytea",
-                SqlType::Numeric(_, 0) => "numeric",
+                SqlType::Reference | SqlType::Binary(1 | 4 | 16) | SqlType::VarBinaryMax => {
+                    "bytea".to_owned()
+                }
+                SqlType::Numeric(_, _) => "numeric".to_owned(),
+                SqlType::Boolean
+                | SqlType::NChar(_)
+                | SqlType::NVarChar(_)
+                | SqlType::NVarCharMax
+                | SqlType::DateTime2 => renderer.column_type(column)?,
                 _ => anyhow::bail!(
                     "unmeasured PostgreSQL initial record column {}",
                     column.name
@@ -616,15 +623,36 @@ pub(super) fn insert_initial_records(
         for value in row {
             numbers.push(match value {
                 InitialValue::UnsignedDecimal(number) => Some(number.to_string()),
-                InitialValue::Reference(_) => None,
+                InitialValue::ZeroDecimal => Some("0".into()),
+                InitialValue::Boolean(value) => Some(value.to_string()),
+                InitialValue::EmptyString | InitialValue::EmptyFixedString => Some(String::new()),
+                InitialValue::EmptyDateTime => {
+                    Some(ibcmd_restructure::initial::EMPTY_POSTGRES_DATETIME_PARAMETER.into())
+                }
+                InitialValue::Reference(_)
+                | InitialValue::Binary16(_)
+                | InitialValue::ZeroReferenceType
+                | InitialValue::UndefinedValueStorage
+                | InitialValue::UndefinedType
+                | InitialValue::ConstantRecordKey => None,
             });
         }
         let mut params = Vec::new();
         params.try_reserve_exact(row.len())?;
         for (value, number) in row.iter().zip(&numbers) {
             params.push(match value {
-                InitialValue::Reference(bytes) => SqlParam::Binary(bytes),
-                InitialValue::UnsignedDecimal(_) => SqlParam::Text(
+                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
+                    SqlParam::Binary(bytes)
+                }
+                InitialValue::ZeroReferenceType => SqlParam::Binary(&[0; 4]),
+                InitialValue::UndefinedType => SqlParam::Binary(&[1]),
+                InitialValue::ConstantRecordKey => {
+                    SqlParam::Binary(ibcmd_restructure::initial::CONSTANT_RECORD_KEY_BYTES)
+                }
+                InitialValue::UndefinedValueStorage => {
+                    SqlParam::Binary(ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES)
+                }
+                _ => SqlParam::Text(
                     number
                         .as_deref()
                         .context("missing initial numeric parameter")?,
@@ -654,8 +682,17 @@ pub(super) fn verify_initial_records(
         .iter()
         .zip(group.columns())
         .map(|(name, column)| match column.sql_type {
-            SqlType::Reference => Ok(name.clone()),
-            SqlType::Numeric(_, 0) => Ok(format!("{name}::text")),
+            SqlType::Reference | SqlType::Binary(1 | 4 | 16) | SqlType::VarBinaryMax => {
+                Ok(name.clone())
+            }
+            SqlType::Numeric(_, _)
+            | SqlType::Boolean
+            | SqlType::NChar(_)
+            | SqlType::NVarChar(_)
+            | SqlType::NVarCharMax => Ok(format!("{name}::text")),
+            SqlType::DateTime2 => Ok(format!(
+                "to_char({name}, 'YYYY-MM-DD\"T\"HH24:MI:SS.US AD')"
+            )),
             _ => anyhow::bail!(
                 "unmeasured PostgreSQL initial record column {}",
                 column.name
@@ -683,9 +720,41 @@ pub(super) fn verify_initial_records(
         );
         for (index, value) in target.iter().enumerate() {
             let matches = match value {
-                InitialValue::Reference(bytes) => row.take_binary(index)?.as_slice() == bytes,
+                InitialValue::Reference(bytes) | InitialValue::Binary16(bytes) => {
+                    row.take_binary(index)?.as_slice() == bytes
+                }
                 InitialValue::UnsignedDecimal(number) => {
                     row.take_text(index)?.parse::<u64>()? == *number
+                }
+                InitialValue::ZeroDecimal => {
+                    let SqlType::Numeric(_, scale) = group.columns()[index].sql_type else {
+                        anyhow::bail!("zero decimal seed column differs")
+                    };
+                    ibcmd_restructure::initial::postgres_zero_decimal(&row.take_text(index)?, scale)
+                }
+                InitialValue::Boolean(value) => row.take_text(index)? == value.to_string(),
+                InitialValue::EmptyString => row.take_text(index)?.is_empty(),
+                InitialValue::EmptyFixedString => {
+                    let SqlType::NChar(width) = group.columns()[index].sql_type else {
+                        anyhow::bail!("fixed string seed column differs")
+                    };
+                    let text = row.take_text(index)?;
+                    (text.is_empty() || text.len() == width as usize)
+                        && text.bytes().all(|b| b == b' ')
+                }
+                InitialValue::EmptyDateTime => {
+                    row.take_text(index)?
+                        == ibcmd_restructure::initial::EMPTY_POSTGRES_DATETIME_TEXT
+                }
+                InitialValue::ZeroReferenceType => row.take_binary(index)?.as_slice() == [0; 4],
+                InitialValue::UndefinedType => row.take_binary(index)?.as_slice() == [1],
+                InitialValue::ConstantRecordKey => {
+                    row.take_binary(index)?.as_slice()
+                        == ibcmd_restructure::initial::CONSTANT_RECORD_KEY_BYTES
+                }
+                InitialValue::UndefinedValueStorage => {
+                    row.take_binary(index)?.as_slice()
+                        == ibcmd_restructure::initial::UNDEFINED_VALUE_STORAGE_BYTES
                 }
             };
             ensure!(

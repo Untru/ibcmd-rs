@@ -135,6 +135,11 @@ and `verify-change` / `review-change` to each integrated increment.
   standalone compatibility byte/ratio quotas. Verify File XML/CF and shared
   plans; live SQL and other resource families/lifecycles remain open.
   [Design](design-first-common-resources-896.md).
+- [ ] 7r (#894). Publish measured initial Constant singleton records and
+  FunctionalOption Boolean stores/content. Reuse the bound typed first
+  plan and DefinedType dependencies; verify real File XML/CF and synthetic
+  SQL postimages, keeping live SQL and populated recovery acceptance separate.
+  [Design](design-initial-constant-894.md).
 - [ ] 8a. Run create → import/load → apply → export → modify → apply →
   export → repeat on disposable File/PostgreSQL/MSSQL bases for 8.3.27
   and 8.5.1, with candidate PATH excluding native tools. Check schema,

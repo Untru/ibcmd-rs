@@ -14,6 +14,9 @@ pub const ENUM_VALUE_KIND: &str = "EnumValue";
 pub const LANGUAGE_KIND: &str = "Language";
 pub const COMMON_MODULE_KIND: &str = "CommonModule";
 pub const DEFINED_TYPE_KIND: &str = "DefinedType";
+pub const CONSTANT_KIND: &str = "Constant";
+pub const CONSTANT_CLASS: &str = "0195e80c-b157-11d4-9435-004095e12fc7";
+pub const FUNCTIONAL_OPTION_KIND: &str = "FunctionalOption";
 
 /// Measured descriptor-only static root families. This classification is
 /// not itself initial publication admission: the planner still proves the

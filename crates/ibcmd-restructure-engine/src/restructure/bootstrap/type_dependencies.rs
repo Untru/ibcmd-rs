@@ -14,7 +14,7 @@ use crate::restructure::{
     create::Created,
 };
 
-use super::generated_types::Generated;
+use super::{constants::Constant, generated_types::Generated};
 
 pub(super) struct Dependencies {
     uses: Vec<(String, Vec<String>)>,
@@ -63,7 +63,11 @@ impl Dependencies {
     /// The measured native traversal is Catalog then Document in complete
     /// root collection order. Attribute, section and enclosing owner uses
     /// retain repeated occurrences across distinct members.
-    pub(super) fn build(created: &[Created], generated: &[Generated]) -> Result<Self> {
+    pub(super) fn build(
+        created: &[Created],
+        constants: &[Constant],
+        generated: &[Generated],
+    ) -> Result<Self> {
         let mut uses = Vec::<(String, Vec<String>)>::new();
         let mut dependants = Vec::<(String, Vec<String>)>::new();
         if generated.is_empty() {
@@ -126,6 +130,14 @@ impl Dependencies {
                     )?;
                 }
             }
+        }
+        // Measured singleton consumers follow physical member traversal;
+        // their direct declaration is preserved even after domain lowering.
+        for constant in constants {
+            add_use(
+                &[&constant.uuid],
+                direct_refs(constant.type_pattern(), &declared)?,
+            )?;
         }
         Ok(Self { uses, dependants })
     }

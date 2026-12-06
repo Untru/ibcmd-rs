@@ -261,6 +261,18 @@ impl XdtoModel {
         Ok(model)
     }
 
+    pub(crate) fn append_initial_constant(&mut self, name: &str, value: &str) -> Result<()> {
+        let at = self
+            .xml
+            .find(ibcmd_restructure::service_cache::XDTO_PACKAGE_END)
+            .context("initial XDTO model has no package end")?;
+        self.xml.insert_str(
+            at,
+            &ibcmd_restructure::service_cache::constant_xdto_types(name, value)?,
+        );
+        Ok(())
+    }
+
     /// Reads an inflated row.
     pub fn parse(row_text: &[u8]) -> Result<Self> {
         let (bom, text) = match row_text.strip_prefix(&[0xEF, 0xBB, 0xBF]) {

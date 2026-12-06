@@ -198,6 +198,29 @@ declared target before creation and preserve the actual created profile.
 - **AND** a subsequent apply refusal retains the created database and reports
   both outcomes, without silently switching to another backend
 
+### Requirement: Publish measured initial singleton Constants and FunctionalOptions
+
+The portable first-publication planner SHALL generate a complete typed
+singleton relation for each admitted Constant. The executor SHALL bind
+each seed, relation definition and complete postimage to the same held
+source and ordinary publication guard. FunctionalOptions SHALL require
+an admitted Boolean Constant location and a closed registered content graph.
+
+#### Scenario: Ordinary singleton first application
+
+- **GIVEN** a first ordinary stage containing measured Constant types and optionally FunctionalOptions stored in Boolean Constants, including a declared Boolean type
+- **WHEN** the first configuration is applied
+- **THEN** adjacent table/field allocations, native default cells and singleton record keys, indexes, generated types, declared-type use, visibility and service caches verify before publication
+- **AND** visible Content targets follow measured registry/hash traversal without losing the complete descriptor, unrelated records or the original preimage
+- **AND** repeating the exclusive apply with no stage changes no state
+
+#### Scenario: Unrepresented singleton or option state
+
+- **GIVEN** a malformed or unrepresented Constant descriptor, unsupported form or history effect, unresolved/non-Boolean option location, unadmitted content identity or a changed seed preimage/postimage
+- **WHEN** the planner or executor checks the first stage
+- **THEN** it refuses without publication or loss of unrelated data
+- **AND** populated pending-generation repair, register-backed stores and later structural changes remain outside this contract
+
 ### Requirement: Preserve platform-owned housekeeping explicitly
 
 The portable plan SHALL distinguish generated configuration service state
