@@ -36,10 +36,24 @@ pub(super) fn require_empty_extensions(client: &dyn SqlClient, database: &str) -
 const STORAGE_TABLES: &str = "N'Config',N'ConfigSave',N'Params',N'Files',N'DBSchema',N'SchemaStorage',N'IBVersion',N'_YearOffset',N'ConfigCAS',N'ConfigCASSave',N'_ExtensionsInfo',N'_ExtensionsInfoNGS',N'_ExtensionsRestruct',N'_ExtensionsRestructNGS'";
 
 /// Exact measured schema of the two service tables written by the initial
-/// executor. Both admitted own-created platform profiles use
+/// executor, and the four empty extension registries it must not touch.
+/// Both admitted own-created platform profiles use
 /// docs/apply/evidence/native-create-8.3.27/ddl-ru_RU.sql.
 fn service_column_signatures() -> Vec<String> {
-    [
+    fn plain(
+        table: &str,
+        ordinal: i32,
+        column: &str,
+        ty: &str,
+        width: i32,
+        precision: i32,
+    ) -> String {
+        // Scale, nullable, identity, computed, rowguid, sparse, column set,
+        // filestream, generated, hidden and default are all zero; the type
+        // is the underlying system type, not an alias.
+        format!("{table}|{ordinal}|{column}|{ty}|{width}|{precision}|0|0|0|0|0|0|0|0|0|0|0|1")
+    }
+    let mut result = [
         ("DBSchema", 1, "SerializedData", "varbinary", -1, 0),
         ("SchemaStorage", 1, "SchemaID", "int", 4, 10),
         ("SchemaStorage", 2, "Status", "int", 4, 10),
@@ -49,17 +63,43 @@ fn service_column_signatures() -> Vec<String> {
     ]
     .into_iter()
     .map(|(table, ordinal, column, ty, width, precision)| {
-        // Scale, nullable, identity, computed, rowguid, sparse, column set,
-        // filestream, generated, hidden and default are all zero; the type
-        // is the underlying system type, not an alias.
-        format!("{table}|{ordinal}|{column}|{ty}|{width}|{precision}|0|0|0|0|0|0|0|0|0|0|0|1")
+        plain(table, ordinal, column, ty, width, precision)
     })
-    .collect()
+    .collect::<Vec<_>>();
+    for table in ["_ExtensionsInfo", "_ExtensionsInfoNGS"] {
+        for (ordinal, column, ty, width, precision) in [
+            (1, "_IDRRef", "binary", 16, 0),
+            (2, "_ExtensionOrder", "numeric", 5, 9),
+            (3, "_ExtName", "nvarchar", 510, 0),
+            (4, "_UpdateTime", "datetime2", 6, 19),
+            (5, "_ExtensionUsePurpose", "numeric", 5, 2),
+            (6, "_ExtensionScope", "numeric", 5, 2),
+            (7, "_ExtensionZippedInfo", "varbinary", -1, 0),
+            (8, "_MasterNode", "nvarchar", -1, 0),
+            (9, "_UsedInDistributedInfoBase", "binary", 1, 0),
+            (10, "_Version", "timestamp", 8, 0),
+        ] {
+            result.push(plain(table, ordinal, column, ty, width, precision));
+        }
+    }
+    for table in ["_ExtensionsRestruct", "_ExtensionsRestructNGS"] {
+        for (ordinal, column, ty, width, precision) in [
+            (1, "_ExtDataID", "binary", 16, 0),
+            (2, "_RestructData", "varbinary", -1, 0),
+            (3, "_RestructDataInt", "numeric", 5, 9),
+            (4, "_RestructDataType", "numeric", 5, 9),
+        ] {
+            result.push(plain(table, ordinal, column, ty, width, precision));
+        }
+    }
+    result
 }
+
+const SERVICE_TABLES: &str = "N'DBSchema',N'SchemaStorage',N'_ExtensionsInfo',N'_ExtensionsInfoNGS',N'_ExtensionsRestruct',N'_ExtensionsRestructNGS'";
 
 fn service_columns_query(prefix: &str) -> String {
     format!(
-        "SELECT CONCAT(t.name,N'|',c.column_id,N'|',c.name,N'|',TYPE_NAME(c.user_type_id),N'|',c.max_length,N'|',c.precision,N'|',c.scale,N'|',CONVERT(int,c.is_nullable),N'|',CONVERT(int,c.is_identity),N'|',CONVERT(int,c.is_computed),N'|',CONVERT(int,c.is_rowguidcol),N'|',CONVERT(int,c.is_sparse),N'|',CONVERT(int,c.is_column_set),N'|',CONVERT(int,c.is_filestream),N'|',c.generated_always_type,N'|',CONVERT(int,c.is_hidden),N'|',c.default_object_id,N'|',CASE WHEN c.system_type_id=c.user_type_id THEN 1 ELSE 0 END) AS service_column FROM {prefix}sys.tables t JOIN {prefix}sys.schemas s ON s.schema_id=t.schema_id JOIN {prefix}sys.columns c ON c.object_id=t.object_id WHERE s.name=N'dbo' AND t.name IN(N'DBSchema',N'SchemaStorage')"
+        "SELECT CONCAT(t.name,N'|',c.column_id,N'|',c.name,N'|',TYPE_NAME(c.user_type_id),N'|',c.max_length,N'|',c.precision,N'|',c.scale,N'|',CONVERT(int,c.is_nullable),N'|',CONVERT(int,c.is_identity),N'|',CONVERT(int,c.is_computed),N'|',CONVERT(int,c.is_rowguidcol),N'|',CONVERT(int,c.is_sparse),N'|',CONVERT(int,c.is_column_set),N'|',CONVERT(int,c.is_filestream),N'|',c.generated_always_type,N'|',CONVERT(int,c.is_hidden),N'|',c.default_object_id,N'|',CASE WHEN c.system_type_id=c.user_type_id THEN 1 ELSE 0 END) AS service_column FROM {prefix}sys.tables t JOIN {prefix}sys.schemas s ON s.schema_id=t.schema_id JOIN {prefix}sys.columns c ON c.object_id=t.object_id WHERE s.name=N'dbo' AND t.name IN({SERVICE_TABLES})"
     )
 }
 
@@ -69,7 +109,7 @@ fn require_service_columns(mut actual: Vec<String>) -> Result<()> {
     actual.sort_unstable();
     ensure!(
         actual == expected,
-        "first publication schema service columns differ from the measured DDL"
+        "first publication schema service or extension registry columns differ from the measured DDL"
     );
     Ok(())
 }
@@ -82,8 +122,61 @@ fn service_columns_guard_sql() -> String {
         .collect::<Vec<_>>()
         .join(",");
     let body = format!(
-        "IF @@TRANCOUNT=0 THROW 57304,'schema service guard requires a transaction',1;\nDECLARE @expected TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @expected VALUES {values};\nDECLARE @actual TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @actual {};\nIF (SELECT COUNT_BIG(*) FROM @actual)<>{} OR EXISTS(SELECT Line FROM @actual EXCEPT SELECT Line FROM @expected) OR EXISTS(SELECT Line FROM @expected EXCEPT SELECT Line FROM @actual) THROW 57304,'first publication schema service columns differ from the measured DDL',1;\n",
+        "IF @@TRANCOUNT=0 THROW 57304,'schema service guard requires a transaction',1;\nDECLARE @expected TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @expected VALUES {values};\nDECLARE @actual TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @actual {};\nIF (SELECT COUNT_BIG(*) FROM @actual)<>{} OR EXISTS(SELECT Line FROM @actual EXCEPT SELECT Line FROM @expected) OR EXISTS(SELECT Line FROM @expected EXCEPT SELECT Line FROM @actual) THROW 57304,'first publication schema service or extension registry columns differ from the measured DDL',1;\n",
         service_columns_query(""),
+        expected.len()
+    );
+    format!("EXEC sys.sp_executesql N'{}';\n", quote_string(&body))
+}
+
+/// Compare measured ordinary keys, not server-assigned primary key names.
+/// The physical digest additionally binds the actual index names and IDs.
+fn service_key_signatures() -> Vec<String> {
+    let mut keys = [
+        ("SchemaStorage", "SchemaID"),
+        ("_ExtensionsInfo", "_IDRRef"),
+        ("_ExtensionsInfoNGS", "_IDRRef"),
+    ]
+    .into_iter()
+    .map(|(table, column)| format!("{table}|PRIMARY|1|1|1|0|0|0|1|{column}|0|0"))
+    .collect::<Vec<_>>();
+    for table in ["_ExtensionsRestruct", "_ExtensionsRestructNGS"] {
+        keys.push(format!("{table}|{table}_1|2|0|0|0|0|0|1|_ExtDataID|0|0"));
+        keys.push(format!("{table}|{table}_2|2|0|0|0|0|0|1|_ExtDataID|0|0"));
+        keys.push(format!(
+            "{table}|{table}_2|2|0|0|0|0|0|2|_RestructDataType|0|0"
+        ));
+    }
+    keys
+}
+
+fn service_keys_query(prefix: &str) -> String {
+    format!(
+        "SELECT CONCAT(t.name,N'|',CASE WHEN i.is_primary_key=1 THEN N'PRIMARY' ELSE i.name END,N'|',i.type,N'|',CONVERT(int,i.is_unique),N'|',CONVERT(int,i.is_primary_key),N'|',CONVERT(int,i.is_disabled),N'|',CONVERT(int,i.is_hypothetical),N'|',CONVERT(int,i.has_filter),N'|',k.key_ordinal,N'|',COALESCE(c.name,N'<unclassified>'),N'|',CONVERT(int,k.is_descending_key),N'|',CONVERT(int,k.is_included_column)) AS service_key FROM {prefix}sys.tables t JOIN {prefix}sys.schemas s ON s.schema_id=t.schema_id JOIN {prefix}sys.indexes i ON i.object_id=t.object_id LEFT JOIN {prefix}sys.index_columns k ON k.object_id=i.object_id AND k.index_id=i.index_id LEFT JOIN {prefix}sys.columns c ON c.object_id=k.object_id AND c.column_id=k.column_id WHERE s.name=N'dbo' AND t.name IN({SERVICE_TABLES}) AND i.index_id>0"
+    )
+}
+
+fn require_service_keys(mut actual: Vec<String>) -> Result<()> {
+    let mut expected = service_key_signatures();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    ensure!(
+        actual == expected,
+        "first publication schema service or extension registry keys differ from measured DDL"
+    );
+    Ok(())
+}
+
+fn service_keys_guard_sql() -> String {
+    let expected = service_key_signatures();
+    let values = expected
+        .iter()
+        .map(|line| format!("(N'{}')", quote_string(line)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let body = format!(
+        "IF @@TRANCOUNT=0 THROW 57304,'schema keys guard requires a transaction',1;\nDECLARE @expected TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @expected VALUES {values};\nDECLARE @actual TABLE(Line nvarchar(max) COLLATE Latin1_General_100_BIN2 NOT NULL);\nINSERT INTO @actual {};\nIF (SELECT COUNT_BIG(*) FROM @actual)<>{} OR EXISTS(SELECT Line FROM @actual EXCEPT SELECT Line FROM @expected) OR EXISTS(SELECT Line FROM @expected EXCEPT SELECT Line FROM @actual) THROW 57304,'first publication schema service or extension registry keys differ from measured DDL',1;\n",
+        service_keys_query(""),
         expected.len()
     );
     format!("EXEC sys.sp_executesql N'{}';\n", quote_string(&body))
@@ -163,6 +256,16 @@ impl Layout {
                 .map(|row| Ok(row.text(0)?.to_owned()))
                 .collect::<Result<Vec<_>>>()?,
         )?;
+        let key_rows = client.query_rows(
+            &service_keys_query(&format!("{}.", quote_ident(database)?)),
+            &[],
+        )?;
+        require_service_keys(
+            key_rows
+                .iter()
+                .map(|row| Ok(row.text(0)?.to_owned()))
+                .collect::<Result<Vec<_>>>()?,
+        )?;
         let rows = client.query_rows(&query(&format!("{}.", quote_ident(database)?)), &[])?;
         ensure!(
             rows.len() == 1 && rows[0].i64(1)? == 1,
@@ -204,6 +307,7 @@ impl Layout {
         body.push_str(&environment_sql(self.physical_ddl));
         body.push_str(&crate::mssql_platform_profile::storage_column_precondition_sql());
         body.push_str(&service_columns_guard_sql());
+        body.push_str(&service_keys_guard_sql());
         body.push_str(&format!("DECLARE @layout TABLE(Digest varchar(64),IdentityRows bigint,IBVersion int,PlatformVersionReq int);\nINSERT INTO @layout EXEC sys.sp_executesql N'{}';\nIF NOT EXISTS(SELECT 1 FROM @layout WHERE Digest='{}' AND IdentityRows=1 AND IBVersion={} AND PlatformVersionReq={}) THROW 57304,'physical storage layout or platform identity changed since planning',1;\n",quote_string(&query("")),self.digest,self.ib_version,self.platform_version_req));
         format!("EXEC sys.sp_executesql N'{}';\n", quote_string(&body))
     }
@@ -266,5 +370,40 @@ mod tests {
         assert!(sql.contains("c.is_identity"));
         assert!(sql.contains("c.is_computed"));
         assert!(sql.contains("c.generated_always_type"));
+    }
+
+    #[test]
+    fn empty_registry_layout_does_not_admit_unmeasured_columns_or_keys() {
+        let columns = service_column_signatures();
+        assert_eq!(columns.len(), 34);
+        let without = columns
+            .iter()
+            .filter(|line| !line.starts_with("_ExtensionsInfoNGS|10|"))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(require_service_columns(without).is_err());
+        let wrong = columns
+            .iter()
+            .map(|line| {
+                line.replace(
+                    "_RestructDataType|numeric|5|9",
+                    "_RestructDataType|int|4|10",
+                )
+            })
+            .collect();
+        assert!(require_service_columns(wrong).is_err());
+        let keys = service_key_signatures();
+        assert_eq!(keys.len(), 9);
+        require_service_keys(keys.clone()).unwrap();
+        assert!(require_service_keys(keys[..8].to_vec()).is_err());
+        let wrong_key = keys
+            .iter()
+            .map(|line| line.replace("|2|_RestructDataType|0|0", "|2|_RestructDataInt|0|0"))
+            .collect();
+        assert!(require_service_keys(wrong_key).is_err());
+        assert!(
+            service_keys_guard_sql()
+                .contains("SELECT Line FROM @expected EXCEPT SELECT Line FROM @actual")
+        );
     }
 }

@@ -266,6 +266,59 @@ impl SqlClient for Mock {
             ] {
                 emit(vec![text(format!("{header}|0|0|0|0|0|0|0|0|0|0|0|1"))])?;
             }
+            for table in ["_ExtensionsInfo", "_ExtensionsInfoNGS"] {
+                for header in [
+                    "1|_IDRRef|binary|16|0",
+                    "2|_ExtensionOrder|numeric|5|9",
+                    "3|_ExtName|nvarchar|510|0",
+                    "4|_UpdateTime|datetime2|6|19",
+                    "5|_ExtensionUsePurpose|numeric|5|2",
+                    "6|_ExtensionScope|numeric|5|2",
+                    "7|_ExtensionZippedInfo|varbinary|-1|0",
+                    "8|_MasterNode|nvarchar|-1|0",
+                    "9|_UsedInDistributedInfoBase|binary|1|0",
+                    "10|_Version|timestamp|8|0",
+                ] {
+                    emit(vec![text(format!(
+                        "{table}|{header}|0|0|0|0|0|0|0|0|0|0|0|1"
+                    ))])?;
+                }
+            }
+            for table in ["_ExtensionsRestruct", "_ExtensionsRestructNGS"] {
+                for header in [
+                    "1|_ExtDataID|binary|16|0",
+                    "2|_RestructData|varbinary|-1|0",
+                    "3|_RestructDataInt|numeric|5|9",
+                    "4|_RestructDataType|numeric|5|9",
+                ] {
+                    emit(vec![text(format!(
+                        "{table}|{header}|0|0|0|0|0|0|0|0|0|0|0|1"
+                    ))])?;
+                }
+            }
+            return Ok(());
+        }
+        if query.contains("AS service_key") {
+            for (table, column) in [
+                ("SchemaStorage", "SchemaID"),
+                ("_ExtensionsInfo", "_IDRRef"),
+                ("_ExtensionsInfoNGS", "_IDRRef"),
+            ] {
+                emit(vec![text(format!(
+                    "{table}|PRIMARY|1|1|1|0|0|0|1|{column}|0|0"
+                ))])?;
+            }
+            for table in ["_ExtensionsRestruct", "_ExtensionsRestructNGS"] {
+                for (index, ordinal, column) in [
+                    (1, 1, "_ExtDataID"),
+                    (2, 1, "_ExtDataID"),
+                    (2, 2, "_RestructDataType"),
+                ] {
+                    emit(vec![text(format!(
+                        "{table}|{table}_{index}|2|0|0|0|0|0|{ordinal}|{column}|0|0"
+                    ))])?;
+                }
+            }
             return Ok(());
         }
         if query.starts_with("SELECT FileName, PartNo, CONVERT(varchar(33), Creation, 126)") {
