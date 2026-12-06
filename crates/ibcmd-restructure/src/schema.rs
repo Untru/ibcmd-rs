@@ -1256,6 +1256,18 @@ pub fn declared_indexes(
     table: &TableView<'_>,
     owner: Option<&TableView<'_>>,
 ) -> Result<Vec<IndexDef>> {
+    Ok(declared_indexes_lossless(table, owner)?
+        .into_iter()
+        .map(|index| cut_index(index.name, index.unique, index.clustered, index.columns))
+        .collect())
+}
+
+/// Declared key columns before any server-specific count or uniqueness lowering.
+/// Backends must apply only their own evidenced physical limits.
+pub fn declared_indexes_lossless(
+    table: &TableView<'_>,
+    owner: Option<&TableView<'_>>,
+) -> Result<Vec<IndexDef>> {
     let fields = table.fields()?;
     let mut out = Vec::new();
     match owner {
@@ -1270,12 +1282,12 @@ pub fn declared_indexes(
                 for name in &index.fields {
                     columns.extend(field_column_names(&fields, name)?);
                 }
-                out.push(cut_index(
-                    format!("{sql_name}_{}", position + 1),
-                    index.unique,
-                    index.clustered,
+                out.push(IndexDef {
+                    name: format!("{sql_name}_{}", position + 1),
+                    unique: index.unique,
+                    clustered: index.clustered,
                     columns,
-                ));
+                });
             }
         }
         Some(owner) => {
@@ -1295,12 +1307,12 @@ pub fn declared_indexes(
                         columns.extend(field_column_names(&fields, name)?);
                     }
                 }
-                out.push(cut_index(
-                    format!("{sql_name}_{}", position + 1),
-                    index.unique,
-                    index.clustered,
+                out.push(IndexDef {
+                    name: format!("{sql_name}_{}", position + 1),
+                    unique: index.unique,
+                    clustered: index.clustered,
                     columns,
-                ));
+                });
             }
         }
     }

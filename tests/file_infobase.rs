@@ -143,6 +143,327 @@ fn assert_same_tree(expected: &Path, actual: &Path, ignored: &[&str]) {
     );
 }
 
+fn run_without_platform(args: &[std::ffi::OsString]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"));
+    command.args(args).env("PATH", "");
+    for (key, _) in std::env::vars_os() {
+        let name = key.to_string_lossy().to_ascii_uppercase();
+        if name.starts_with("IBCMD_")
+            || name.starts_with("V8")
+            || name.starts_with("ONEC")
+            || name.starts_with("JAVA_")
+            || name.starts_with("JDK_")
+            || name.starts_with("EDT_")
+        {
+            command.env_remove(key);
+        }
+    }
+    command.output().expect("run platform-free ibcmd-rs")
+}
+
+fn ordinary_first_source(dir: &Path, modern: bool) -> PathBuf {
+    let fixture = fixtures();
+    let src = dir.join("source");
+    let template = fixture.join(if modern {
+        "tiny-source"
+    } else {
+        "empty-xml-8.3.27"
+    });
+    fs::create_dir_all(src.join("Languages")).unwrap();
+    for entry in fs::read_dir(template.join("Languages")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().extension().is_some_and(|ext| ext == "xml") {
+            fs::copy(entry.path(), src.join("Languages").join(entry.file_name())).unwrap();
+        }
+    }
+    let module = "CommonModules/ФайловаяБазаПроверка";
+    fs::create_dir_all(src.join(module).join("Ext")).unwrap();
+    let module_xml = format!("{module}.xml");
+    let mut descriptor = fs::read_to_string(fixture.join("tiny-source").join(&module_xml)).unwrap();
+    if !modern {
+        descriptor = descriptor
+            .replace("version=\"2.21\"", "version=\"2.20\"")
+            .replace(
+                " xmlns:pal=\"http://v8.1c.ru/8.1/data/ui/colors/palette\"",
+                "",
+            );
+    }
+    fs::write(src.join(&module_xml), descriptor).unwrap();
+    fs::copy(
+        fixture
+            .join("tiny-source")
+            .join(module)
+            .join("Ext/Module.bsl"),
+        src.join(module).join("Ext/Module.bsl"),
+    )
+    .unwrap();
+    let root = fs::read_to_string(template.join("Configuration.xml")).unwrap();
+    let mut children = String::new();
+    if !modern {
+        children.push_str("<CommonModule>ФайловаяБазаПроверка</CommonModule>");
+    }
+    children
+        .push_str("<Catalog>CovTemplate</Catalog><Document>CovTemplate</Document></ChildObjects>");
+    fs::write(
+        src.join("Configuration.xml"),
+        root.replace("</ChildObjects>", &children),
+    )
+    .unwrap();
+    let coverage = fixture.join("../1c-fixtures/coverage").join(if modern {
+        "8.5.1.1529/combined"
+    } else {
+        "8.3.27.2342"
+    });
+    for (family, older) in [("Catalogs", "catalogs"), ("Documents", "documents")] {
+        let native = if modern {
+            coverage.clone()
+        } else {
+            coverage.join(older)
+        };
+        fs::create_dir(src.join(family)).unwrap();
+        fs::copy(
+            native.join("native").join(family).join("CovTemplate.xml"),
+            src.join(family).join("CovTemplate.xml"),
+        )
+        .unwrap();
+    }
+    src
+}
+
+#[test]
+fn own_file_first_apply_publishes_ordinary_configuration_on_both_profiles() {
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("own-first-apply");
+        let source = ordinary_first_source(&dir, modern);
+        let db = dir.join("base");
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        let dbarg = db_path(&db);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--locale=en_US".into(),
+            "--create-database".into(),
+        ]));
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "import".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            source.into_os_string(),
+        ]));
+        let staged_export = dir.join("staged");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            staged_export.clone().into_os_string(),
+        ]));
+        let before = fs::read(db.join("1Cv8.1CD")).unwrap();
+        let report_file = dir.join("apply.json");
+        let mut reportarg = std::ffi::OsString::from("--report=");
+        reportarg.push(&report_file);
+        let args = vec![
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            dbarg.clone(),
+            platform_arg.clone(),
+            "--dynamic=disable".into(),
+            reportarg,
+        ];
+        ok(&run_without_platform(&args));
+        let report: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report_file).unwrap()).unwrap();
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["created_tables"], 2);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+        let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
+        assert!(stored.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert!(!stored.config_rows("CONFIG").unwrap().is_empty());
+        let params = stored.config_rows("PARAMS").unwrap();
+        assert_eq!(
+            params
+                .iter()
+                .filter(|row| row.file_name.ends_with(".si"))
+                .count(),
+            16
+        );
+        assert!(params.iter().any(|row| row.file_name == "siVersions"));
+        let names: Vec<_> = stored
+            .tables()
+            .filter(|t| t.name.starts_with("_Reference") || t.name.starts_with("_Document"))
+            .map(|t| t.name.clone())
+            .collect();
+        assert_eq!(names.len(), 2);
+        for name in names {
+            assert!(stored.rows(&name).unwrap().is_empty());
+            assert_eq!(stored.verify_table_indexes(&name).unwrap(), 0);
+        }
+        drop(stored);
+        let active_export = dir.join("active");
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "export".into(),
+            dbarg,
+            platform_arg,
+            active_export.clone().into_os_string(),
+        ]));
+        assert_same_tree(&staged_export, &active_export, &["ConfigDumpInfo.xml"]);
+        let active = fs::read(db.join("1Cv8.1CD")).unwrap();
+        ok(&run_without_platform(&args));
+        assert_eq!(fs::read(db.join("1Cv8.1CD")).unwrap(), active);
+        assert_eq!(fs::read(ibcmd_filedb::backup_file(&db)).unwrap(), before);
+    }
+}
+
+#[test]
+fn create_import_or_load_and_apply_use_own_file_executor_on_exact_paths() {
+    for (platform, modern) in [("8.3.27.2214", false), ("8.5.1.1529", true)] {
+        let dir = scratch("create-and-apply");
+        let source = ordinary_first_source(&dir, modern);
+        let first = dir.join("custom.1CD");
+        let second = dir.join("loaded");
+        let cf = dir.join("active.cf");
+        let report = dir.join("creation.json");
+        let platform_arg = std::ffi::OsString::from(format!("--platform={platform}"));
+        let mut import_arg = std::ffi::OsString::from("--import=");
+        import_arg.push(source);
+        let mut reportarg = std::ffi::OsString::from("--report=");
+        reportarg.push(&report);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&first),
+            platform_arg.clone(),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+            import_arg,
+            "--apply".into(),
+            reportarg,
+        ]));
+        let created: serde_json::Value =
+            serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(created["ok"], true);
+        assert_eq!(created["create"]["database_created"], true);
+        assert_eq!(created["apply"]["nothing_to_apply"], false);
+        assert!(
+            !dir.join("1Cv8.1CD").exists(),
+            "applied the wrong default file instead of the requested leaf"
+        );
+        let mut file = ibcmd_filedb::FileDb::open(&first).unwrap();
+        assert!(file.config_rows("CONFIGSAVE").unwrap().is_empty());
+        assert!(!file.config_rows("CONFIG").unwrap().is_empty());
+        drop(file);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "save".into(),
+            db_path(&first),
+            platform_arg.clone(),
+            "--db".into(),
+            cf.clone().into_os_string(),
+        ]));
+        let mut load = std::ffi::OsString::from("--load=");
+        load.push(&cf);
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "create".into(),
+            db_path(&second),
+            platform_arg.clone(),
+            "--create-database".into(),
+            "--locale=en_US".into(),
+            load,
+            "--apply".into(),
+        ]));
+        let first_export = dir.join("first");
+        let second_export = dir.join("second");
+        for (base, export) in [(&first, &first_export), (&second, &second_export)] {
+            ok(&run_without_platform(&[
+                "infobase".into(),
+                "config".into(),
+                "export".into(),
+                db_path(base),
+                platform_arg.clone(),
+                export.clone().into_os_string(),
+            ]));
+        }
+        assert_same_tree(&first_export, &second_export, &["ConfigDumpInfo.xml"]);
+        let before = fs::read(second.join("1Cv8.1CD")).unwrap();
+        let backup = fs::read(ibcmd_filedb::backup_file(&second)).unwrap();
+        ok(&run_without_platform(&[
+            "infobase".into(),
+            "config".into(),
+            "apply".into(),
+            db_path(&second),
+            platform_arg,
+            "--dynamic=disable".into(),
+        ]));
+        assert_eq!(fs::read(second.join("1Cv8.1CD")).unwrap(), before);
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&second)).unwrap(),
+            backup
+        );
+    }
+}
+
+#[test]
+fn create_and_apply_retains_created_stage_when_first_plan_refuses() {
+    let dir = scratch("create-apply-refusal");
+    let db = dir.join("base");
+    let report = dir.join("create.json");
+    // Use the retained fixture's exact stored CF, not a new XML compiler
+    // roundtrip: the refusal under test must occur after successful staging.
+    let donor = infobase(&dir, "default-button");
+    let cf = dir.join("unsupported.cf");
+    ok(&run_without_platform(&[
+        "infobase".into(),
+        "config".into(),
+        "save".into(),
+        db_path(&donor),
+        "--platform=8.5.1.1529".into(),
+        "--db".into(),
+        cf.clone().into_os_string(),
+    ]));
+    let mut load = std::ffi::OsString::from("--load=");
+    load.push(cf);
+    let mut reportarg = std::ffi::OsString::from("--report=");
+    reportarg.push(&report);
+    let result = run_without_platform(&[
+        "infobase".into(),
+        "create".into(),
+        db_path(&db),
+        "--platform=8.5.1.1529".into(),
+        "--create-database".into(),
+        "--locale=en_US".into(),
+        load,
+        "--apply".into(),
+        reportarg,
+    ]);
+    assert!(
+        !result.status.success(),
+        "unadmitted CommonForm was applied"
+    );
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(value["ok"], false);
+    assert_eq!(
+        value["create"]["database_created"],
+        true,
+        "{value}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(value["apply"]["ok"], false);
+    let mut file = ibcmd_filedb::FileDb::open(&db).unwrap();
+    assert!(file.config_rows("CONFIG").unwrap().is_empty());
+    assert!(!file.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert!(ibcmd_filedb::backup_file(&db).exists());
+}
+
 #[test]
 fn the_export_reproduces_the_platforms_export_of_the_file() {
     let dir = scratch("export");

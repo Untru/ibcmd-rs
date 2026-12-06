@@ -742,6 +742,7 @@ pub struct CreateRequest {
     pub source_format: ImportSourceFormat,
     pub source_profile: Option<String>,
     pub load_cf: Option<PathBuf>,
+    pub apply: bool,
     pub force: bool,
     pub verify: bool,
     pub no_verify: bool,
@@ -1469,11 +1470,16 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
             command,
         });
     }
-    if scan.has(Opt::Apply) {
+    if scan.has(Opt::Apply) && !scan.has(Opt::DbPath) {
         return Err(Refusal::Unsupported(
             "Параметр `--apply` команды `infobase create` пока не поддерживается: \
              создайте базу с `--import`/`--load`, затем выполните `config apply`"
                 .to_string(),
+        ));
+    }
+    if scan.has(Opt::Apply) && scan.has(Opt::Sqlcmd) {
+        return Err(Refusal::Unsupported(
+            "Параметр `--sqlcmd` не поддерживается с File `infobase create --apply`".to_string(),
         ));
     }
     if scan.has(Opt::Import) && scan.has(Opt::Load) {
@@ -1511,6 +1517,17 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
     }
     let (source_format, source_profile) = parse_import_source_format(scan)?;
     let common = common(scan)?;
+    if scan.has(Opt::Apply)
+        && (common.user.is_some()
+            || common.password.is_some()
+            || common.request_db_pwd
+            || common.db_pwd.is_some()
+            || common.db_pwd_env.is_some())
+    {
+        return Err(Refusal::Unsupported(
+            "File `infobase create --apply` не принимает параметры учётных данных".to_string(),
+        ));
+    }
     Ok(Invocation::Create(CreateRequest {
         common,
         locale: scan.value(Opt::Locale).map(str::to_string),
@@ -1520,6 +1537,7 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
         source_format,
         source_profile,
         load_cf: scan.value(Opt::Load).map(PathBuf::from),
+        apply: scan.has(Opt::Apply),
         force: scan.has(Opt::Force),
         verify: scan.has(Opt::Verify),
         no_verify: scan.has(Opt::NoVerify),
@@ -2470,6 +2488,10 @@ mod tests {
                 create_database: true,
                 ..
             })) if loc == "en_US"
+        ));
+        assert!(matches!(
+            parse(&["create", "--db-path=new_ib", "--import=tree", "--apply"]),
+            Ok(Invocation::Create(CreateRequest { apply: true, .. }))
         ));
         assert_eq!(
             parse(&["create", "--db-path=new_ib", "--restore=dump.dt"]),

@@ -34,6 +34,316 @@ fn fixture(name: &str) -> Scratch {
     scratch
 }
 
+fn staged_tiny() -> Scratch {
+    let tiny = fixture("tiny");
+    let rows = FileDb::open(&tiny.0)
+        .unwrap()
+        .config_rows("CONFIG")
+        .unwrap();
+    let empty = fixture("empty");
+    open_for_write(&empty.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &rows)
+        .unwrap();
+    empty
+}
+
+fn refusal_preserves_file(
+    scratch: &Scratch,
+    reason: &str,
+    run: impl FnOnce() -> anyhow::Result<ibcmd_config_apply::file_apply::FileApplyReport>,
+) {
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let backup = ibcmd_filedb::backup_file(&scratch.0);
+    fs::write(&backup, b"prior backup").unwrap();
+    let error = run().unwrap_err();
+    assert!(format!("{error:#}").contains(reason), "{error:#}");
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(fs::read(backup).unwrap(), b"prior backup");
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 2);
+}
+
+#[test]
+fn first_file_apply_refuses_unresolved_cas_even_through_public_plan_executor() {
+    use ibcmd_config_apply::{
+        file_apply, portable::plan_first, restructure::bootstrap::BootstrapOptions,
+    };
+    for table in ["CONFIGCAS", "CONFIGCASSAVE"] {
+        for direct in [false, true] {
+            let scratch = staged_tiny();
+            // Deliberately invalid inert test marker, not an extension payload.
+            let pending = [ConfigRow {
+                file_name: "unclassified-marker".into(),
+                part_no: 0,
+                creation: Timestamp([0; 7]),
+                modified: Timestamp([0; 7]),
+                attributes: 0,
+                data_size: 1,
+                binary: vec![42],
+            }];
+            open_for_write(&scratch.0)
+                .unwrap()
+                .replace(table, &pending)
+                .unwrap();
+            refusal_preserves_file(&scratch, "unresolved", || {
+                if direct {
+                    let mut session = open_for_write(&scratch.0)?;
+                    let source = file::read(&mut session)?;
+                    let plan = plan_first(
+                        &source.configuration,
+                        &BootstrapOptions::default(),
+                        &StoredTimestamp::File(Timestamp::now_utc().0),
+                    )?;
+                    file_apply::apply_plan(session, &source, &plan)
+                } else {
+                    file_apply::apply(&scratch.0, None)
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn first_file_apply_refuses_unclassified_empty_registry_definition() {
+    use ibcmd_filedb::{Field, FieldKind, Mutation, TableDefinition};
+    for table in [
+        "_EXTENSIONSINFO",
+        "_EXTENSIONSINFONGS",
+        "_EXTENSIONSRESTRUCT",
+        "_EXTENSIONSRESTRUCTNGS",
+    ] {
+        let scratch = staged_tiny();
+        let definition = TableDefinition {
+            name: table.into(),
+            fields: vec![Field {
+                name: "UNCLASSIFIED".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            }],
+            indexes: vec![],
+        };
+        open_for_write(&scratch.0)
+            .unwrap()
+            .mutate(&[Mutation::Define {
+                definition: &definition,
+                rows: &[],
+            }])
+            .unwrap();
+        refusal_preserves_file(&scratch, "registry layout", || {
+            ibcmd_config_apply::file_apply::apply(&scratch.0, None)
+        });
+    }
+}
+
+#[test]
+fn first_file_apply_refuses_nonempty_registry_and_non_main_schema() {
+    use ibcmd_filedb::{Cell, FieldKind, Mutation};
+    for name in [
+        "_EXTENSIONSINFO",
+        "_EXTENSIONSINFONGS",
+        "_EXTENSIONSRESTRUCT",
+        "_EXTENSIONSRESTRUCTNGS",
+        "SCHEMASTORAGE",
+    ] {
+        let scratch = staged_tiny();
+        let mut session = open_for_write(&scratch.0).unwrap();
+        let table = session.table(name).unwrap().clone();
+        let mut rows = session.rows(name).unwrap();
+        if name == "SCHEMASTORAGE" {
+            let mut extra = rows.first().unwrap().clone();
+            let id = table
+                .fields
+                .iter()
+                .position(|field| field.name == "SCHEMAID")
+                .unwrap();
+            extra[id] = Cell::Number("1".into());
+            rows.push(extra);
+        } else {
+            // A deliberately inert, unclassified row, not a generated or
+            // usable extension descriptor. Its presence must block apply.
+            rows.push(
+                table
+                    .fields
+                    .iter()
+                    .map(|field| match field.kind {
+                        FieldKind::Binary => Cell::Binary(vec![17; field.length as usize]),
+                        FieldKind::Bool => Cell::Bool(false),
+                        FieldKind::Numeric => Cell::Number("0".into()),
+                        FieldKind::FixedString | FieldKind::VarString | FieldKind::Text => {
+                            Cell::String(String::new())
+                        }
+                        FieldKind::Image => Cell::Binary(vec![42]),
+                        FieldKind::DateTime => Cell::DateTime(Timestamp([0; 7])),
+                        FieldKind::RowVersion => Cell::RowVersion([1; 16]),
+                    })
+                    .collect(),
+            );
+        }
+        session
+            .mutate(&[Mutation::Rows {
+                table: name,
+                rows: &rows,
+            }])
+            .unwrap();
+        refusal_preserves_file(&scratch, "unresolved", || {
+            ibcmd_config_apply::file_apply::apply(&scratch.0, None)
+        });
+    }
+}
+
+#[test]
+fn first_file_publication_preserves_unrelated_application_records_and_repeat_is_read_only() {
+    use ibcmd_filedb::{
+        Cell, Field, FieldKind, IndexDefinition, IndexField, Mutation, TableDefinition,
+    };
+    let scratch = staged_tiny();
+    let definition = TableDefinition {
+        name: "APPLICATIONCONTROL".into(),
+        fields: vec![
+            Field {
+                name: "ID".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            },
+            Field {
+                name: "PAYLOAD".into(),
+                kind: FieldKind::Image,
+                nullable: false,
+                length: 0,
+                precision: 0,
+                case_insensitive: false,
+            },
+        ],
+        indexes: vec![IndexDefinition {
+            name: "CONTROLKEY".into(),
+            unique: true,
+            fields: vec![IndexField {
+                name: "ID".into(),
+                length: 16,
+            }],
+        }],
+    };
+    let rows = [vec![
+        Cell::Binary(vec![17; 16]),
+        Cell::Binary(vec![23; 40_000]),
+    ]];
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &definition,
+            rows: &rows,
+        }])
+        .unwrap();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let report = ibcmd_config_apply::file_apply::apply(
+        &scratch.0,
+        Some(ibcmd_config_apply::restructure::bootstrap::BootstrapProfile::Platform85),
+    )
+    .unwrap();
+    assert!(!report.nothing_to_apply);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        before
+    );
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    assert_eq!(db.rows("APPLICATIONCONTROL").unwrap(), rows);
+    assert_eq!(db.verify_table_indexes("APPLICATIONCONTROL").unwrap(), 1);
+    assert!(db.config_rows("CONFIGSAVE").unwrap().is_empty());
+    assert!(
+        db.config_rows("PARAMS")
+            .unwrap()
+            .iter()
+            .any(|row| row.file_name == "siVersions")
+    );
+    drop(db);
+    let active = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    assert!(
+        ibcmd_config_apply::file_apply::apply(&scratch.0, None)
+            .unwrap()
+            .nothing_to_apply
+    );
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), active);
+    assert_eq!(
+        fs::read(ibcmd_filedb::backup_file(&scratch.0)).unwrap(),
+        before
+    );
+}
+
+#[test]
+fn malformed_first_stage_preserves_file_and_prior_backup() {
+    let scratch = staged_tiny();
+    let mut rows = FileDb::open(&scratch.0)
+        .unwrap()
+        .config_rows("CONFIGSAVE")
+        .unwrap();
+    let version = rows
+        .iter_mut()
+        .find(|row| row.file_name == "version")
+        .unwrap();
+    version.binary = vec![42];
+    version.data_size = 1;
+    open_for_write(&scratch.0)
+        .unwrap()
+        .replace("CONFIGSAVE", &rows)
+        .unwrap();
+    refusal_preserves_file(&scratch, "version", || {
+        ibcmd_config_apply::file_apply::apply(&scratch.0, None)
+    });
+}
+
+#[test]
+fn first_publication_plan_cannot_cross_physical_file_identities() {
+    use ibcmd_config_apply::{
+        file_apply, portable::plan_first, restructure::bootstrap::BootstrapOptions,
+    };
+    let first = staged_tiny();
+    let other = staged_tiny();
+    let mut session = open_for_write(&first.0).unwrap();
+    let source = file::read(&mut session).unwrap();
+    let plan = plan_first(
+        &source.configuration,
+        &BootstrapOptions::default(),
+        &StoredTimestamp::File(Timestamp::now_utc().0),
+    )
+    .unwrap();
+    drop(session);
+    refusal_preserves_file(&other, "source snapshot", || {
+        file_apply::apply_plan(open_for_write(&other.0)?, &source, &plan)
+    });
+}
+
+#[test]
+fn interrupted_recovery_artifact_is_not_overwritten_by_file_apply() {
+    let scratch = staged_tiny();
+    let before = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    let backup = ibcmd_filedb::backup_file(&scratch.0);
+    fs::write(&backup, b"prior backup").unwrap();
+    let mut pending = backup.as_os_str().to_owned();
+    pending.push(".new");
+    fs::write(&pending, b"interrupted recovery generation").unwrap();
+    let error = ibcmd_config_apply::file_apply::apply(
+        &scratch.0,
+        Some(ibcmd_config_apply::restructure::bootstrap::BootstrapProfile::Platform85),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("pre-existing backup work file"),
+        "{error:#}"
+    );
+    assert_eq!(fs::read(scratch.0.join("1Cv8.1CD")).unwrap(), before);
+    assert_eq!(fs::read(backup).unwrap(), b"prior backup");
+    assert_eq!(
+        fs::read(pending).unwrap(),
+        b"interrupted recovery generation"
+    );
+}
+
 #[test]
 fn locked_tiny_and_empty_snapshots_preserve_physical_source_identity() {
     for name in ["tiny", "empty"] {
