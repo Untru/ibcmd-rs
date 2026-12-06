@@ -27,6 +27,8 @@ mod dynamic_metadata;
 mod dynamic_overlay;
 pub mod dynamic_platform85;
 pub mod errors;
+#[cfg(test)]
+mod first_route_tests;
 pub mod gate;
 pub mod model;
 pub mod objects;

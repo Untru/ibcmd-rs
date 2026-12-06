@@ -1,0 +1,147 @@
+//! Pure checked first-publication route using only synthetic in-memory metadata.
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
+
+use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor, root};
+use ibcmd_restructure::names::deflate;
+use ibcmd_restructure_engine::restructure::storage;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::*;
+use crate::{
+    mssql_main_activation::{MainActivationRowSource, MainStorageRow},
+    snapshot::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp},
+    sql::{Dbms, ScriptVariables, SqlLogin, SqlRow, SqlTarget, SqlValue},
+};
+
+const CLOCK: &str = "4026-12-01T23:00:00";
+
+#[derive(Debug)]
+struct UnusedActivation;
+impl MainActivationRowSource for UnusedActivation {
+    fn fetch_rows(&self, _: &SqlExec, _: &str, _: &str, _: &BTreeSet<String>) -> Result<Vec<MainStorageRow>> {
+        bail!("initial apply must not read an existing activation")
+    }
+}
+
+struct NeverGate;
+impl StructuralGate for NeverGate {
+    fn name(&self) -> &'static str { "never" }
+    fn check(&self, _: &GateInput<'_>) -> Result<GateVerdict> { bail!("first publication used the existing-change gate") }
+}
+
+fn stored(name: &str, bytes: Vec<u8>) -> StoredRow {
+    let clock = StoredTimestamp::SqlServer(CLOCK.into());
+    StoredRow { name: name.into(), part: 0, creation: clock.clone(), modified: clock, attributes: 0,
+        data_size: bytes.len() as u64, bytes }
+}
+
+fn stage() -> ConfigurationSnapshot {
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
+    let source = fixtures.join("empty-xml-8.3.27");
+    let config = std::fs::read(source.join("Configuration.xml")).unwrap();
+    let mut files = vec![(source.join("Configuration.xml"), Arc::new(config.clone()))];
+    for entry in std::fs::read_dir(source.join("Languages")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "xml") {
+            let bytes = std::fs::read(&path).unwrap();
+            files.push((path, Arc::new(bytes)));
+        }
+    }
+    let context = DescriptorContext::with_files(&source, "2.20", &files).unwrap();
+    let facts = root::configuration_facts(&config).unwrap();
+    let mut staged = vec![stored("root", deflate(&root::root_row(&facts)).unwrap()), stored("version", deflate(&root::version_row(&facts).unwrap()).unwrap())];
+    for entry in context.index.objects.values() {
+        let xml = &files.iter().find(|(path,_)| path == &entry.path).unwrap().1;
+        let bytes = compile_descriptor(&entry.kind, &entry.path, xml, &context).unwrap();
+        staged.push(stored(&entry.uuid, deflate(&bytes).unwrap()));
+    }
+    let names = staged.iter().map(|row| row.name.clone()).collect::<Vec<_>>();
+    staged.push(stored("versions", deflate(&root::versions_row(&names, || Uuid::new_v4().to_string())).unwrap()));
+    let schema = storage::EMPTY_GENERATION.to_vec();
+    ConfigurationSnapshot {
+        active: vec![], staged, params: vec![stored("DBNames", deflate(b"{52,{0}}").unwrap()), stored("unrelated-param", b"synthetic".to_vec())],
+        files: vec![stored("unrelated-file", b"synthetic".to_vec())],
+        published_schema: schema.clone(),
+        schema_storage: vec![SchemaState { id: 0, status: storage::STATUS_IDLE, current_schema: schema.clone(), new_generation_created: schema.clone(), new_generation_dropped: schema }],
+    }
+}
+
+fn text(s: impl Into<String>) -> SqlValue { SqlValue::Text(s.into()) }
+fn integer(n: i64) -> SqlValue { SqlValue::Int(n) }
+fn timestamp(row: &StoredTimestamp) -> String {
+    let StoredTimestamp::SqlServer(value) = row else { panic!("SQL Server fixture clock") };
+    value.clone()
+}
+fn values(row: &StoredRow, meta: bool) -> Vec<SqlValue> {
+    if meta {
+        vec![text(&row.name), integer(i64::from(row.part)), integer(row.data_size as i64), integer(row.bytes.len() as i64), integer(i64::from(row.attributes)), text(timestamp(&row.creation).replace('T', " ")), text(timestamp(&row.modified).replace('T', " ")), text(model::hex_lower(&Sha256::digest(&row.bytes)))]
+    } else {
+        vec![text(&row.name), integer(i64::from(row.part)), text(timestamp(&row.creation)), text(timestamp(&row.modified)), integer(i64::from(row.attributes)), integer(row.data_size as i64), SqlValue::Binary(row.bytes.clone()), integer(row.bytes.len() as i64)]
+    }
+}
+
+struct Mock { source: ConfigurationSnapshot }
+impl SqlClient for Mock {
+    fn dbms(&self) -> Dbms { Dbms::SqlServer }
+    fn max_connections(&self) -> usize { 1 }
+    fn run_script(&self, _: &str, _: ScriptVariables) -> Result<()> { bail!("dry-run fixture must not publish") }
+    fn execute(&self, _: &str, _: &[SqlParam<'_>]) -> Result<u64> { bail!("dry-run fixture must not mutate") }
+    fn query_json(&self, _: &str) -> Result<Option<String>> { bail!("first fixture must not use JSON query") }
+    fn write_rows(&self, _: &str, _: &[&str], _: &[Vec<SqlParam<'_>>]) -> Result<u64> { bail!("dry-run fixture must not mutate") }
+    fn read_rows(&self, query: &str, _: &[SqlParam<'_>], each: &mut dyn FnMut(SqlRow)->Result<()>) -> Result<()> {
+        let mut emit = |values| each(SqlRow { result_set: 0, values });
+        if query.contains("N'IDENTITY|'") {
+            emit(vec![text("IDENTITY|7|80313")])?;
+            let columns = ["1|FileName|nvarchar|256|0|0|0", "2|Creation|datetime2|6|19|0|0", "3|Modified|datetime2|6|19|0|0", "4|Attributes|smallint|2|5|0|0", "5|DataSize|bigint|8|19|0|0", "6|BinaryData|varbinary|-1|0|0|0", "7|PartNo|int|4|10|0|0"];
+            for table in ["Config", "ConfigCAS", "ConfigCASSave", "ConfigSave", "Params"] {
+                for col in columns { emit(vec![text(format!("COLUMN|{table}|{col}"))])?; }
+            }
+            return Ok(());
+        }
+        if query.ends_with(".dbo.ConfigSave ORDER BY FileName, PartNo") && query.contains("HASHBYTES") {
+            for row in &self.source.staged { emit(values(row, true))?; }
+            return Ok(());
+        }
+        if query.starts_with("SELECT COUNT_BIG(*) FROM ") && query.ends_with(".dbo.Config") {
+            return emit(vec![integer(self.source.active.len() as i64)]);
+        }
+        if query.starts_with("SELECT FileName, PartNo, CONVERT(varchar(33), Creation, 126)") {
+            for (name, rows) in [("Config", &self.source.active), ("ConfigSave", &self.source.staged), ("Params", &self.source.params), ("Files", &self.source.files)] {
+                if query.ends_with(&format!(".dbo.{name} ORDER BY FileName, PartNo")) {
+                    for row in rows { emit(values(row, false))?; }
+                    return Ok(());
+                }
+            }
+        }
+        if query.starts_with("SELECT SerializedData FROM ") { return emit(vec![SqlValue::Binary(self.source.published_schema.clone())]); }
+        if query.starts_with("SELECT SchemaID, Status, CurrentSchema, NewGenCreated, NewGenDropped FROM ") {
+            for state in &self.source.schema_storage { emit(vec![integer(state.id),integer(state.status),SqlValue::Binary(state.current_schema.clone()),SqlValue::Binary(state.new_generation_created.clone()),SqlValue::Binary(state.new_generation_dropped.clone())])?; }
+            return Ok(());
+        }
+        if query.contains(".dbo._YearOffset") && query.starts_with("SELECT Offset FROM ") {return emit(vec![integer(2000)]);}
+        if query.contains("DATEADD(year,") && query.contains("SYSDATETIME()") {return emit(vec![text(CLOCK)]);}
+        if query.contains("ROOT('storage')") {return emit(vec![text("0".repeat(64)),integer(1),integer(7),integer(80313)]);}
+        if query.contains("COUNT_BIG(*) FROM") && [".dbo.ConfigCAS", ".dbo.ConfigCASSave", ".dbo._ExtensionsInfo", ".dbo._ExtensionsInfoNGS", ".dbo._ExtensionsRestruct", ".dbo._ExtensionsRestructNGS"].iter().any(|name| query.ends_with(name)) {return emit(vec![integer(0)]);}
+        bail!("unexpected non-first planning read: {query}")
+    }
+}
+
+fn mock(source: ConfigurationSnapshot) -> SqlExec {
+    SqlExec::with_client(SqlTarget { server: "synthetic".into(), database: Some("synthetic".into()), login: SqlLogin::Integrated, trust_server_certificate: false }, Box::new(Mock { source }))
+}
+
+#[test]
+fn first_route_uses_common_plan_instead_of_existing_change_gate() {
+    let source = stage();
+    let sql = mock(source);
+    let mut options = ConfigApplyOptions::new("synthetic", MssqlNativePlatformProfile::Platform8_3_27_2214, |_,_| bail!("unused adoption reader"), &UnusedActivation);
+    options.dry_run = true;
+    let plan = plan_with_gate(&sql, &options, &NeverGate).unwrap();
+    assert!(plan.report.new_generation.is_some());
+    let script = plan.script.expect("common first-publication transaction");
+    assert!(script.contains("BEGIN TRANSACTION"));
+    assert!(script.contains("COMMIT TRANSACTION"));
+    assert!(script.contains("DELETE FROM dbo.ConfigSave"));
+    assert!(script.contains("snapshot guard requires a transaction"));
+}
