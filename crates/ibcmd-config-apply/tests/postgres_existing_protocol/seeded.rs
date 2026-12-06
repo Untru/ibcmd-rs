@@ -508,6 +508,16 @@ fn serve_seeded(mut socket: TcpStream, durable: &mut SeedDb, case: SeedCase) -> 
                 .contains("current_setting('max_identifier_length')")
             {
                 (&[25], one("63".into()))
+            } else if sql.contains("c.oid::pg_catalog.text") {
+                (
+                    &[25, 25, 16],
+                    working
+                        .relations()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, name)| vec![name, (101 + i).to_string(), "t".into()])
+                        .collect(),
+                )
             } else if sql.contains("ORDER BY c.relname") {
                 (
                     &[25],

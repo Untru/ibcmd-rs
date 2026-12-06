@@ -15,6 +15,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
     None,
+    Populated,
     Preimage,
     Drop,
     Update,
@@ -170,6 +171,9 @@ fn serve(
         }else{
             let mut rows=Vec::new();
             let oids:&[u32]=if sql.contains("current_setting"){rows.push(strings(&["63"]));&[25]}
+            else if sql.starts_with("SELECT count(*) FROM public."){
+                assert_eq!(fault,Fault::Populated);rows.push(strings(&["1"]));&[20]
+            }
             else if sql.contains("c.oid::pg_catalog.text"){
                 for (name,id) in &ids {rows.push(vec![name.clone(),if fault==Fault::Oid&&updated&&name=="config"{(id+1000).to_string()}else{id.to_string()},"t".into()]);}&[25,25,16]
             }else if sql.contains("FROM pg_catalog.pg_class"){
@@ -196,6 +200,7 @@ fn held_pending_drop_and_marker_receipts_fail_closed() {
     for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
         for fault in [
             Fault::None,
+            Fault::Populated,
             Fault::Preimage,
             Fault::Drop,
             Fault::Update,
@@ -221,13 +226,26 @@ fn held_pending_drop_and_marker_receipts_fail_closed() {
             });
             let target = PgTarget::new(&address, "synthetic", None, None).unwrap();
             let mut connection = PgConnection::connect(&target).unwrap();
-            let tx = LockedSnapshot::begin_with_bound_catalog_lockset(
+            let mut tx = LockedSnapshot::begin_with_bound_catalog_lockset(
                 &mut connection,
                 &ids,
                 &catalog_lockset(),
             )
             .unwrap();
-            let result = commit_pending(tx, raw, prepared, &ids, |_| Ok(()));
+            let result = if fault == Fault::Populated {
+                let table = prepared.models.values().next().unwrap();
+                let error = physical::verify_pending_empty(
+                    tx.connection(),
+                    table,
+                    &Renderer::new(63).unwrap(),
+                )
+                .unwrap_err();
+                assert!(format!("{error:#}").contains("not empty"));
+                drop(tx);
+                Err(error)
+            } else {
+                commit_pending(tx, raw, prepared, &ids, |_| Ok(()))
+            };
             drop(connection);
             let log = worker.join().unwrap();
             if fault == Fault::None {
@@ -245,7 +263,7 @@ fn held_pending_drop_and_marker_receipts_fail_closed() {
                     "{fault:?} {result:?}"
                 );
             }
-            if fault == Fault::Preimage {
+            if matches!(fault, Fault::Preimage | Fault::Populated) {
                 assert!(!log.iter().any(|q| q.starts_with("DROP TABLE")));
             }
             if fault == Fault::Drop {
