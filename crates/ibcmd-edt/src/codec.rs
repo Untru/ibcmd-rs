@@ -1070,9 +1070,20 @@ pub(crate) fn canonical_inventory_with_policy(
     let mut uuids = BTreeSet::new();
     let mut metadata_paths = BTreeSet::new();
     let mut named_owners = Vec::new();
+    // External-source standalone descriptors form a closed three-level
+    // graph. Track their exact paths separately from generic asset owners;
+    // a missing or undeclared child must not silently acquire no owner.
+    let mut external_descriptors = BTreeMap::new();
+    let mut external_declarations = BTreeMap::new();
     for file_index in 0..inventory.len() {
         let e = inventory.file(file_index);
         if !inventory.metadata_file(file_index)? {
+            if ibcmd_xml::metadata::external_source_descriptor_kind(e.path).is_some() {
+                return Err(EdtError::new(format!(
+                    "{}: external descriptor path does not contain metadata",
+                    e.path
+                )));
+            }
             continue;
         }
         metadata_paths.insert(e.path);
@@ -1101,6 +1112,19 @@ pub(crate) fn canonical_inventory_with_policy(
             EdtError::new(format!("{}: canonical metadata bridge: {error}", e.path))
         })?;
         let root = envelope.root().identity().uuid();
+        if let Some(graph) =
+            ibcmd_xml::metadata::external_source_descriptor_graph(&doc, e.path, operation)
+                .map_err(|error| EdtError::new(format!("{}: {error}", e.path)))?
+        {
+            external_descriptors.insert(e.path, (root, graph.requires_owner));
+            for child in graph.children {
+                if external_declarations.insert(child.clone(), root).is_some() {
+                    return Err(EdtError::new(format!(
+                        "{child}: duplicate external descriptor declaration"
+                    )));
+                }
+            }
+        }
         let stem = e.path.strip_suffix(".xml").unwrap_or(e.path);
         owners.insert(stem.to_string(), root);
         // Link separately stored metadata only through validated, explicit
@@ -1135,7 +1159,6 @@ pub(crate) fn canonical_inventory_with_policy(
                     "Template" => "Templates",
                     "Subsystem" => "Subsystems",
                     "Recalculation" => "Recalculations",
-                    "Table" => "Tables",
                     _ => continue,
                 };
                 let name = child
@@ -1205,6 +1228,23 @@ pub(crate) fn canonical_inventory_with_policy(
         }
     }
     let mut declared_owners = BTreeMap::new();
+    for (path, owner) in &external_declarations {
+        let (child, requires_owner) = external_descriptors.get(path.as_str()).ok_or_else(|| {
+            EdtError::new(format!("{path}: declared external descriptor is absent"))
+        })?;
+        if !requires_owner || declared_owners.insert(*child, *owner).is_some() {
+            return Err(EdtError::new(format!(
+                "{path}: conflicting external descriptor ownership"
+            )));
+        }
+    }
+    for (path, (_, requires_owner)) in external_descriptors {
+        if requires_owner && !external_declarations.contains_key(path) {
+            return Err(EdtError::new(format!(
+                "{path}: external descriptor is not declared by its schema-defined parent"
+            )));
+        }
+    }
     for (stem, owner) in named_owners {
         if let Some(child) = owners.get(&stem)
             && let Some(previous) = declared_owners.insert(*child, owner)
@@ -2457,6 +2497,202 @@ mod tests {
             configuration.objects()[1].owner(),
             Some(configuration.objects()[0].identity().uuid())
         );
+    }
+
+    fn external_graph_options(dialect: &str) -> ConversionOptions {
+        ConversionOptions {
+            edt_version: "2025.2.3".into(),
+            xml_dialect: dialect.into(),
+            runtime_version: Some(if dialect == "2.20" { "8.3.27" } else { "8.5.1" }.into()),
+        }
+    }
+
+    #[test]
+    fn external_graph_inventory_preserves_cube_and_dimension_table_owners() {
+        for (profile, dialect) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/1c-fixtures/coverage")
+                .join(profile)
+                .join("corpus-nested-external-data-source/native");
+            let tree = bounded::read_tree(&root, large_limits()).unwrap();
+            let config = canonical(&tree, &external_graph_options(dialect)).unwrap();
+            let disk = crate::disk::Inventory::scan(&root).unwrap();
+            let source_model = canonical_inventory_with_policy(
+                &disk,
+                &external_graph_options(dialect),
+                ibcmd_core::source_policy::SourceOperationPolicy::Source,
+            )
+            .unwrap();
+            let identities = |model: &CanonicalConfiguration| {
+                model
+                    .objects()
+                    .iter()
+                    .map(|object| {
+                        (
+                            object.identity().uuid(),
+                            (
+                                object.kind().as_str().to_owned(),
+                                object.owner(),
+                                object.assets().len(),
+                            ),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            assert_eq!(
+                identities(&config),
+                identities(&source_model),
+                "{profile}: source directory inventory"
+            );
+            let find = |path: &str| {
+                let uuid = tree
+                    .entries()
+                    .iter()
+                    .find(|e| e.path().as_str() == path)
+                    .unwrap_or_else(|| panic!("missing fixture {path}"))
+                    .uuid()
+                    .expect("metadata identity");
+                config
+                    .objects()
+                    .iter()
+                    .find(|obj| obj.identity().uuid() == uuid)
+                    .unwrap_or_else(|| panic!("unaccounted descriptor {path}"))
+            };
+            for entry in tree.entries() {
+                let path = entry.path().as_str();
+                let (base, kind) =
+                    if let Some((base, child)) = path.rsplit_once("/DimensionTables/") {
+                        if child.contains('/') || !child.ends_with(".xml") {
+                            continue;
+                        }
+                        (base, "DimensionTable")
+                    } else if let Some((base, child)) = path.rsplit_once("/Cubes/") {
+                        if child.contains('/') || !child.ends_with(".xml") {
+                            continue;
+                        }
+                        (base, "Cube")
+                    } else if let Some((base, child)) = path.rsplit_once("/Tables/") {
+                        if child.contains('/') || !child.ends_with(".xml") {
+                            continue;
+                        }
+                        (base, "Table")
+                    } else {
+                        continue;
+                    };
+                assert_eq!(find(path).kind().as_str(), kind, "{profile}: {path}");
+                assert_eq!(
+                    find(path).owner(),
+                    Some(find(&format!("{base}.xml")).identity().uuid()),
+                    "{profile}: {path}"
+                );
+                assert!(
+                    config
+                        .objects()
+                        .iter()
+                        .flat_map(|object| object.assets())
+                        .all(|asset| asset.sha256() != entry.digest()),
+                    "{profile}: {path} was also recorded as an opaque asset"
+                );
+            }
+            // The measured Full cube has both an inline Dimension and Resource.
+            let cube = find("ExternalDataSources/CovNestedEDS_Full/Cubes/CovCube.xml");
+            let inline = config
+                .objects()
+                .iter()
+                .filter(|obj| obj.owner() == Some(cube.identity().uuid()))
+                .map(|obj| obj.kind().as_str())
+                .collect::<BTreeSet<_>>();
+            assert!(
+                inline.contains("Dimension")
+                    && inline.contains("Resource")
+                    && inline.contains("DimensionTable")
+            );
+        }
+    }
+
+    #[test]
+    fn external_graph_inventory_rejects_inconsistent_standalone_declarations() {
+        let root = |children: &str| {
+            format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><ExternalDataSource uuid="11111111-1111-4111-8111-111111111111"><Properties><Name>X</Name></Properties><ChildObjects>{children}</ChildObjects></ExternalDataSource></MetaDataObject>"#
+            )
+        };
+        let table = |kind: &str, name: &str| {
+            format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><{kind} uuid="22222222-2222-4222-8222-222222222222"><Properties><Name>{name}</Name></Properties></{kind}></MetaDataObject>"#
+            )
+        };
+        for (label, children, sidecar) in [
+            ("missing", "<Table>Y</Table>", None),
+            (
+                "undeclared",
+                "",
+                Some(("ExternalDataSources/X/Tables/Y.xml", "Table", "Y")),
+            ),
+            (
+                "wrong name",
+                "<Table>Y</Table>",
+                Some(("ExternalDataSources/X/Tables/Y.xml", "Table", "Z")),
+            ),
+            (
+                "wrong kind",
+                "<Table>Y</Table>",
+                Some(("ExternalDataSources/X/Tables/Y.xml", "Cube", "Y")),
+            ),
+            (
+                "duplicate declaration",
+                "<Table>Y</Table><Table>Y</Table>",
+                Some(("ExternalDataSources/X/Tables/Y.xml", "Table", "Y")),
+            ),
+            (
+                "foreign namespace",
+                "<f:Table xmlns:f='urn:not-metadata'>Y</f:Table>",
+                Some(("ExternalDataSources/X/Tables/Y.xml", "Table", "Y")),
+            ),
+            ("escaped name", "<Table>../Y</Table>", None),
+            (
+                "inline standalone",
+                "<Table uuid='22222222-2222-4222-8222-222222222222'><Properties><Name>Y</Name></Properties></Table>",
+                None,
+            ),
+            (
+                "misplaced",
+                "<Table>Y</Table>",
+                Some(("ExternalDataSources/Z/Tables/Y.xml", "Table", "Y")),
+            ),
+            (
+                "wrong chain",
+                "",
+                Some((
+                    "ExternalDataSources/X/Tables/Y/DimensionTables/D.xml",
+                    "DimensionTable",
+                    "D",
+                )),
+            ),
+        ] {
+            let mut entries = vec![body("ExternalDataSources/X.xml", &root(children))];
+            if let Some((path, kind, name)) = sidecar {
+                entries.push(body(path, &table(kind, name)));
+            }
+            let tree = SourceTree::new(entries).unwrap();
+            assert!(
+                canonical(&tree, &external_graph_options("2.21")).is_err(),
+                "{label}"
+            );
+        }
+        let tree = SourceTree::new(vec![
+            body("ExternalDataSources/X.xml", &root("<Table>Y</Table>")),
+            body("ExternalDataSources/X/Tables/Y.xml", "<NotMetadata/>"),
+        ])
+        .unwrap();
+        assert!(canonical(&tree, &external_graph_options("2.21")).is_err());
+
+        let tree = SourceTree::new(vec![
+            body("ExternalDataSources/X.xml", &root("<Cube>C</Cube>")),
+            body("ExternalDataSources/X/Cubes/C.xml", r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.21"><Cube uuid="22222222-2222-4222-8222-222222222222"><Properties><Name>C</Name></Properties><ChildObjects><DimensionTable>D</DimensionTable></ChildObjects></Cube></MetaDataObject>"#),
+        ])
+        .unwrap();
+        assert!(canonical(&tree, &external_graph_options("2.21")).is_err());
     }
 
     #[test]

@@ -283,6 +283,22 @@ fn child_of(tag: &str) -> Option<Child> {
 /// Judges one change of a descriptor of `kind`.
 pub fn decide(kind: &str, change: &Change) -> Decision {
     let names = change.names();
+    if let ["Properties", property] = names.as_slice()
+        && crate::metadata_model::specialized_owned_form_references::declared_property(
+            kind, property,
+        )
+    {
+        // The service planner still binds the exact old/new Form identities
+        // and HelpProps preimage. Do not let the generic presentation or
+        // no-storage rules silently admit an unverified specialty role.
+        return if crate::metadata_model::specialized_owned_form_references::measured_property(
+            kind, property,
+        ) {
+            safe(RuleId::PresentationProperty)
+        } else {
+            structure(RuleId::PropertyNotCovered)
+        };
+    }
     if owns_no_stored_data(kind) {
         return safe(RuleId::KindOwnsNoStoredData);
     }
@@ -438,6 +454,34 @@ mod tests {
         ChangeOp::Modified {
             old: "a".to_string(),
             new: "b".to_string(),
+        }
+    }
+
+    #[test]
+    fn specialty_owned_form_roles_are_explicitly_classified() {
+        for (kind, field) in [
+            ("SettingsStorage", "DefaultLoadForm"),
+            ("SettingsStorage", "DefaultSaveForm"),
+            ("InformationRegister", "DefaultRecordForm"),
+            ("InformationRegister", "AuxiliaryListForm"),
+            ("DocumentJournal", "DefaultForm"),
+            ("FilterCriterion", "DefaultForm"),
+            ("AccountingRegister", "DefaultListForm"),
+        ] {
+            assert_eq!(
+                decide(kind, &change(&["Properties", field], modified())).class,
+                Class::Safe
+            );
+        }
+        for (kind, field) in [
+            ("SettingsStorage", "AuxiliaryLoadForm"),
+            ("DocumentJournal", "AuxiliaryForm"),
+            ("FilterCriterion", "AuxiliaryForm"),
+        ] {
+            assert_eq!(
+                decide(kind, &change(&["Properties", field], modified())).class,
+                Class::Structure
+            );
         }
     }
 

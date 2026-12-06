@@ -34,7 +34,8 @@ const DB_SCHEMA_BYTES: &[u8] =
 const DB_NAMES_BYTES: &[u8] =
     include_bytes!("../docs/apply/evidence/native-create-8.3.27/DBNames.txt");
 const FILE_EMPTY_RU_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/ru-empty.1CD.gz");
-const FILE_EMPTY_EN_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/empty.1CD.gz");
+const FILE_EMPTY_POSIX_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/empty.1CD.gz");
+const FILE_EMPTY_EN_GZ: &[u8] = include_bytes!("../tests/fixtures/file-infobase/en-empty.1CD.gz");
 
 const NEW_GEN_EMPTY: &[u8] = b"\xef\xbb\xbf{0,\r\n{0}\r\n}";
 const IB_VERSION: i32 = 7;
@@ -57,7 +58,7 @@ pub struct InfobaseCreateArgs {
     pub db_pwd_env: String,
     pub sqlcmd: Option<PathBuf>,
     pub trust_server_certificate: bool,
-    /// `ru_RU` (default) or `en_US`.
+    /// `ru_RU` (default), `en_US`, or `en_US_POSIX` for File.
     pub locale: Option<String>,
     /// Date offset in years (MSSQL `_YearOffset`, default 2000).
     pub date_offset: i32,
@@ -97,6 +98,7 @@ pub struct InfobaseCreateReport {
 enum LocaleKind {
     RuRu,
     EnUs,
+    EnUsPosix,
 }
 
 impl LocaleKind {
@@ -113,8 +115,9 @@ impl LocaleKind {
             {
                 Ok(Self::EnUs)
             }
+            Some(value) if value.eq_ignore_ascii_case("en_us_posix") => Ok(Self::EnUsPosix),
             Some(other) => bail!(
-                "локейл '{other}' пока не поддерживается в ibcmd-rs infobase create (поддерживаются ru_RU и en_US)"
+                "локейл '{other}' пока не поддерживается в ibcmd-rs infobase create (поддерживаются ru_RU, en_US и en_US_POSIX для File)"
             ),
         }
     }
@@ -123,14 +126,16 @@ impl LocaleKind {
         match self {
             Self::RuRu => "ru_RU",
             Self::EnUs => "en_US",
+            Self::EnUsPosix => "en_US_POSIX",
         }
     }
 
-    fn mssql_collation(self) -> &'static str {
-        match self {
+    fn mssql_collation(self) -> Result<&'static str> {
+        Ok(match self {
             Self::RuRu => "Cyrillic_General_CI_AS",
             Self::EnUs => "Latin1_General_CI_AS",
-        }
+            Self::EnUsPosix => bail!("локейл en_US_POSIX для MSSQL ещё не измерен"),
+        })
     }
 }
 
@@ -230,6 +235,10 @@ pub fn create_infobase(args: &InfobaseCreateArgs) -> Result<InfobaseCreateReport
         _ => None,
     };
     let locale = LocaleKind::parse(args.locale.as_deref())?;
+    ensure!(
+        locale != LocaleKind::EnUsPosix || args.db_path.is_some(),
+        "локейл en_US_POSIX сейчас реализован для файловых баз (--db-path), не для SQL"
+    );
     let platform_8_5 = wants_platform_8_5(args)
         || (args.platform.is_none()
             && args.source_version.is_none()
@@ -373,6 +382,7 @@ fn create_file_infobase(
     let seed_gz = match locale {
         LocaleKind::RuRu => FILE_EMPTY_RU_GZ,
         LocaleKind::EnUs => FILE_EMPTY_EN_GZ,
+        LocaleKind::EnUsPosix => FILE_EMPTY_POSIX_GZ,
     };
     let mut decoder = GzDecoder::new(seed_gz);
     let mut raw = Vec::new();
@@ -393,7 +403,7 @@ fn create_file_infobase(
     })?;
 
     let now = Timestamp::now_utc();
-    let params_rows = initial
+    let mut params_rows = initial
         .params
         .iter()
         .map(|(name, bytes)| ConfigRow {
@@ -421,17 +431,105 @@ fn create_file_infobase(
         .collect::<Vec<_>>();
 
     let patch_result = (|| -> Result<()> {
-        let session = ibcmd_filedb::open_for_write(&data_file)
+        let mut session = ibcmd_filedb::open_for_write(&data_file)
             .map_err(|err| anyhow!("не удалось открыть новую 1Cv8.1CD для инициализации: {err}"))?;
-        session
-            .replace("PARAMS", &params_rows)
-            .map_err(|err| anyhow!("не удалось записать PARAMS в новую 1Cv8.1CD: {err}"))?;
-        let session = ibcmd_filedb::open_for_write(&data_file).map_err(|err| {
-            anyhow!("не удалось повторно открыть новую 1Cv8.1CD для записи FILES: {err}")
+        let source = ibcmd_config_apply::snapshot::file::read(&mut session)?.configuration;
+        ensure!(
+            source.active.is_empty() && source.staged.is_empty(),
+            "File create seed contains a configuration"
+        );
+        ensure!(
+            matches!(source.schema_storage.as_slice(), [main] if main.id == 0 && main.status == ibcmd_restructure_engine::restructure::storage::STATUS_IDLE),
+            "File create seed has an unexpected schema generation"
+        );
+        let seed_names = session
+            .config_rows("PARAMS")?
+            .into_iter()
+            .filter(|row| row.file_name.eq_ignore_ascii_case("DBNames"))
+            .collect::<Vec<_>>();
+        let [seed_names] = seed_names.as_slice() else {
+            bail!("File create seed has no single complete DBNames row")
+        };
+        let seed_plain =
+            ibcmd_restructure::configuration_service::inflate_complete_row(&seed_names.binary)?;
+        verify_file_initial_name_binding(&source.published_schema, &seed_plain)?;
+
+        let mut schema_rows = Vec::new();
+        let mut storage_rows = Vec::new();
+        // Windows native File 27/85 share the captured Windows SQL system
+        // numbering. The older bundled ru/POSIX seeds were created on Linux
+        // with a different native allocation order. Both service structures
+        // must be changed together, not just the names half of that pair.
+        if cfg!(windows) {
+            verify_file_initial_name_binding(DB_SCHEMA_BYTES, DB_NAMES_BYTES)?;
+            verify_file_seed_names_shape(&seed_plain, DB_NAMES_BYTES)?;
+            if source.published_schema != DB_SCHEMA_BYTES {
+                verify_file_seed_physical_shape(&source.published_schema, DB_SCHEMA_BYTES)?;
+                schema_rows = session.rows("DBSCHEMA")?;
+                storage_rows = session.rows("SCHEMASTORAGE")?;
+                let [schema] = schema_rows.as_mut_slice() else {
+                    bail!("File seed has no single DBSchema row")
+                };
+                let [storage] = storage_rows.as_mut_slice() else {
+                    bail!("File seed has no single main SchemaStorage state")
+                };
+                let schema_field = session
+                    .table("DBSCHEMA")
+                    .context("File seed has no DBSchema table")?
+                    .fields
+                    .iter()
+                    .position(|f| f.name.eq_ignore_ascii_case("SERIALIZEDDATA"))
+                    .context("File seed has no serialized schema field")?;
+                let current_field = session
+                    .table("SCHEMASTORAGE")
+                    .context("File seed has no SchemaStorage table")?
+                    .fields
+                    .iter()
+                    .position(|f| f.name.eq_ignore_ascii_case("CURRENTSCHEMA"))
+                    .context("File seed has no current schema field")?;
+                let previous = ibcmd_filedb::Cell::Binary(source.published_schema);
+                ensure!(
+                    schema.get(schema_field) == Some(&previous)
+                        && storage.get(current_field) == Some(&previous),
+                    "File seed schema images differ"
+                );
+                schema[schema_field] = ibcmd_filedb::Cell::Binary(DB_SCHEMA_BYTES.to_vec());
+                storage[current_field] = ibcmd_filedb::Cell::Binary(DB_SCHEMA_BYTES.to_vec());
+            }
+        } else {
+            // Retain the measured bundled seed's own paired native order on
+            // other hosts. Never replace its names with an unrelated SQL map.
+            let names = params_rows
+                .iter_mut()
+                .find(|row| row.file_name.eq_ignore_ascii_case("DBNames"))
+                .context("File create missing generated names row")?;
+            names.binary = seed_names.binary.clone();
+            names.data_size = names.binary.len() as u64;
+        }
+        use ibcmd_filedb::Mutation;
+        let mut mutations = vec![
+            Mutation::Config {
+                table: "PARAMS",
+                rows: &params_rows,
+            },
+            Mutation::Config {
+                table: "FILES",
+                rows: &files_rows,
+            },
+        ];
+        if !schema_rows.is_empty() {
+            mutations.push(Mutation::Rows {
+                table: "DBSCHEMA",
+                rows: &schema_rows,
+            });
+            mutations.push(Mutation::Rows {
+                table: "SCHEMASTORAGE",
+                rows: &storage_rows,
+            });
+        }
+        session.mutate(&mutations).map_err(|err| {
+            anyhow!("не удалось инициализировать служебные структуры новой 1Cv8.1CD: {err}")
         })?;
-        session
-            .replace("FILES", &files_rows)
-            .map_err(|err| anyhow!("не удалось записать FILES в новую 1Cv8.1CD: {err}"))?;
         Ok(())
     })();
 
@@ -456,6 +554,77 @@ fn create_file_infobase(
         ibparams_profile: initial.ibparams_profile,
         import: None,
     })
+}
+
+fn verify_file_initial_name_binding(schema: &[u8], names: &[u8]) -> Result<()> {
+    use ibcmd_restructure::{brace::NIL_UUID, names::DbNames, schema::DbSchema};
+    let schema = DbSchema::parse(schema)?;
+    let names = DbNames::parse(names)?;
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut numbers = std::collections::BTreeSet::new();
+    for entry in &names.entries {
+        ensure!(
+            entry.uuid == NIL_UUID
+                && kinds.insert(entry.kind.as_str())
+                && numbers.insert(entry.number)
+                && entry.number <= names.max,
+            "File seed has invalid or duplicate global names"
+        );
+    }
+    for index in 0..schema.len() {
+        let table = schema.view(index)?;
+        ensure!(
+            names.number_of(NIL_UUID, table.name()) == Some(table.number()?),
+            "File seed DBNames numbering differs from DBSchema for {}",
+            table.name()
+        );
+    }
+    Ok(())
+}
+
+fn verify_file_seed_names_shape(seed: &[u8], wanted: &[u8]) -> Result<()> {
+    use ibcmd_restructure::names::DbNames;
+    let seed = DbNames::parse(seed)?;
+    let wanted = DbNames::parse(wanted)?;
+    let kinds = |names: &DbNames| {
+        names
+            .entries
+            .iter()
+            .map(|entry| (entry.uuid.clone(), entry.kind.clone()))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    ensure!(
+        seed.max == wanted.max && kinds(&seed) == kinds(&wanted),
+        "File seed global names inventory differs from the native creation profile"
+    );
+    Ok(())
+}
+
+fn verify_file_seed_physical_shape(seed: &[u8], wanted: &[u8]) -> Result<()> {
+    use ibcmd_restructure::schema::{DbSchema, physical_tables};
+    let seed = DbSchema::parse(seed)?;
+    let wanted = DbSchema::parse(wanted)?;
+    ensure!(
+        seed.len() == wanted.len(),
+        "File seed schema inventory differs from the native creation profile"
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for index in 0..wanted.len() {
+        let table = wanted.view(index)?;
+        ensure!(
+            seen.insert(table.name()),
+            "Duplicate native creation table {}",
+            table.name()
+        );
+        let prior = seed.named(table.name())?;
+        ensure!(
+            prior.same_definition_except_number(&table)
+                && physical_tables(&prior)? == physical_tables(&table)?,
+            "File seed physical shape differs from the native creation profile for {}",
+            table.name()
+        );
+    }
+    Ok(())
 }
 
 fn quote_mssql_ident(ident: &str) -> Result<String> {
@@ -506,7 +675,7 @@ fn create_mssql_infobase(
     })?;
     let base_target = sql.target().clone();
     let quoted_db = quote_mssql_ident(&config.db_name)?;
-    let target_collation = locale.mssql_collation();
+    let target_collation = locale.mssql_collation()?;
 
     let master_client = MssqlClient::new(
         SqlTarget {
@@ -708,6 +877,7 @@ fn pick_postgres_locale(admin: &PgClient, locale: LocaleKind) -> Result<(String,
                 Ok(("en_US.UTF-8".to_string(), "en_US.UTF-8".to_string()))
             }
         }
+        LocaleKind::EnUsPosix => bail!("локейл en_US_POSIX для PostgreSQL ещё не измерен"),
     }
 }
 
@@ -895,29 +1065,7 @@ mod tests {
     fn creates_file_infobase_and_initializes_unique_params() {
         let dir = crate::test_scratch::TestScratch::new("infobase_create_file");
         let db_dir = dir.join("new-ib");
-        let args = InfobaseCreateArgs {
-            settings: None,
-            native_config: None,
-            platform: None,
-            source_version: None,
-            db_path: Some(db_dir.clone()),
-            dbms: None,
-            db_server: None,
-            db_name: None,
-            db_user: None,
-            db_pwd: None,
-            db_pwd_env: "IBCMD_DB_PSW".to_string(),
-            sqlcmd: None,
-            trust_server_certificate: false,
-            locale: Some("ru_RU".to_string()),
-            date_offset: 2000,
-            create_database: true,
-            import_dir: None,
-            edt_source_profile: None,
-            load_cf: None,
-            verify: InfobaseImportVerify::Auto,
-            script_output: None,
-        };
+        let args = file_args(db_dir.clone(), "ru_RU");
         let report = create_infobase(&args).unwrap();
         assert_eq!(report.backend, "file-infobase-create");
         assert!(report.database_created);
@@ -938,5 +1086,176 @@ mod tests {
         );
         // Second create on same path must refuse cleanly.
         assert!(create_infobase(&args).is_err());
+    }
+
+    fn file_args(db_dir: PathBuf, locale: &str) -> InfobaseCreateArgs {
+        InfobaseCreateArgs {
+            settings: None,
+            native_config: None,
+            platform: None,
+            source_version: None,
+            db_path: Some(db_dir),
+            dbms: None,
+            db_server: None,
+            db_name: None,
+            db_user: None,
+            db_pwd: None,
+            db_pwd_env: "IBCMD_DB_PSW".to_string(),
+            sqlcmd: None,
+            trust_server_certificate: false,
+            locale: Some(locale.to_string()),
+            date_offset: 2000,
+            create_database: true,
+            import_dir: None,
+            edt_source_profile: None,
+            load_cf: None,
+            verify: InfobaseImportVerify::Auto,
+            script_output: None,
+        }
+    }
+
+    #[test]
+    fn creates_the_measured_posix_file_locale_without_relabeling_the_seed() {
+        let dir = crate::test_scratch::TestScratch::new("infobase_create_posix");
+        for (name, version) in [
+            ("27", InfobaseConfigSourceVersion::V2_20),
+            ("85", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let db_dir = dir.join(name);
+            let mut args = file_args(db_dir.clone(), "en_US_POSIX");
+            args.source_version = Some(version);
+            let report = create_infobase(&args).unwrap();
+            assert_eq!(report.locale, "en_US_POSIX");
+            let mut db = ibcmd_filedb::FileDb::open(&db_dir).unwrap();
+            assert_eq!(db.locale(), "en_US_POSIX");
+            let params = db.config_rows("PARAMS").unwrap();
+            let locale = params
+                .iter()
+                .find(|row| row.file_name == "locale.inf")
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&locale.binary)
+                    .unwrap()
+                    .contains("\"en_US_POSIX\"")
+            );
+            assert_eq!(params.len(), 6);
+            for table in ["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"] {
+                db.verify_index(table).unwrap();
+            }
+            assert!(!ibcmd_filedb::backup_file(&db_dir).exists());
+        }
+    }
+
+    #[test]
+    fn creates_the_measured_english_file_locale_not_posix() {
+        let dir = crate::test_scratch::TestScratch::new("infobase_create_english");
+        for (name, version) in [
+            ("27", InfobaseConfigSourceVersion::V2_20),
+            ("85", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            let path = dir.join(name);
+            let mut args = file_args(path.clone(), "en_US");
+            args.source_version = Some(version);
+            let report = create_infobase(&args).unwrap();
+            assert_eq!(report.locale, "en_US");
+            let mut db = ibcmd_filedb::FileDb::open(&path).unwrap();
+            assert_eq!(db.locale(), "en_US");
+            let params = db.config_rows("PARAMS").unwrap();
+            let locale = params
+                .iter()
+                .find(|row| row.file_name == "locale.inf")
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&locale.binary)
+                    .unwrap()
+                    .contains("\"en_US\"")
+            );
+            for table in ["CONFIG", "CONFIGSAVE", "PARAMS", "FILES"] {
+                db.verify_index(table).unwrap();
+            }
+            assert!(!ibcmd_filedb::backup_file(&path).exists());
+        }
+    }
+
+    #[test]
+    fn file_create_keeps_native_schema_and_names_in_the_same_numbering() {
+        use ibcmd_filedb::Cell;
+        use ibcmd_restructure::{
+            brace::NIL_UUID, configuration_service::inflate_complete_row, names::DbNames,
+            schema::DbSchema,
+        };
+        let scratch = crate::test_scratch::TestScratch::new("infobase_create_schema_numbering");
+        for (label, version) in [
+            ("27", InfobaseConfigSourceVersion::V2_20),
+            ("85", InfobaseConfigSourceVersion::V2_21),
+        ] {
+            for locale in ["en_US_POSIX", "ru_RU", "en_US"] {
+                let mut args = file_args(scratch.join(format!("{label}-{locale}")), locale);
+                args.source_version = Some(version);
+                create_infobase(&args).unwrap();
+                let mut session =
+                    ibcmd_filedb::open_for_write(args.db_path.as_ref().unwrap()).unwrap();
+                let snapshot = ibcmd_config_apply::snapshot::file::read(&mut session).unwrap();
+                let schema_bytes = &snapshot.configuration.published_schema;
+                let schema = DbSchema::parse(schema_bytes).unwrap();
+                let params = session.config_rows("PARAMS").unwrap();
+                let names_bytes = inflate_complete_row(
+                    &params
+                        .iter()
+                        .find(|r| r.file_name.eq_ignore_ascii_case("DBNames"))
+                        .unwrap()
+                        .binary,
+                )
+                .unwrap();
+                let names = DbNames::parse(&names_bytes).unwrap();
+                for table in schema.tables() {
+                    let record = table.as_list().unwrap();
+                    let name = record[0].as_str().unwrap();
+                    let number: u64 = record[2].as_atom().unwrap().parse().unwrap();
+                    assert_eq!(
+                        names.number_of(NIL_UUID, name),
+                        Some(number),
+                        "{label}/{locale}: {name} numbering mismatch"
+                    );
+                }
+                // Both measured Windows native versions use the same shared
+                // canonical schema/names pair as the captured SQL create.
+                #[cfg(windows)]
+                {
+                    assert_eq!(schema_bytes, DB_SCHEMA_BYTES, "{label}/{locale}");
+                    assert_eq!(names_bytes, DB_NAMES_BYTES, "{label}/{locale}");
+                }
+                let storage = session.rows("SCHEMASTORAGE").unwrap();
+                let current = session
+                    .table("SCHEMASTORAGE")
+                    .unwrap()
+                    .fields
+                    .iter()
+                    .position(|f| f.name.eq_ignore_ascii_case("CURRENTSCHEMA"))
+                    .unwrap();
+                assert_eq!(storage.len(), 1);
+                assert_eq!(storage[0][current], Cell::Binary(schema_bytes.clone()));
+            }
+        }
+    }
+
+    #[test]
+    fn posix_file_locale_does_not_select_an_unmeasured_sql_collation() {
+        let dir = crate::test_scratch::TestScratch::new("infobase_create_posix_sql_refusal");
+        for dbms in ["MSSQLServer", "PostgreSQL"] {
+            let mut args = file_args(dir.join(dbms), "en_US_POSIX");
+            args.db_path = None;
+            args.dbms = Some(dbms.to_owned());
+            let error = create_infobase(&args).unwrap_err();
+            assert!(error.to_string().contains("не для SQL"), "{error:#}");
+        }
+        assert_eq!(
+            LocaleKind::EnUs.mssql_collation().unwrap(),
+            "Latin1_General_CI_AS"
+        );
+        assert_eq!(
+            LocaleKind::RuRu.mssql_collation().unwrap(),
+            "Cyrillic_General_CI_AS"
+        );
     }
 }

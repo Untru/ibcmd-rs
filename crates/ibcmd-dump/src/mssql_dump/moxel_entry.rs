@@ -8,6 +8,7 @@
 //! items through this module, as it reached them when the decoder lived in
 //! `mssql_dump/moxel.rs`.
 
+use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
 use std::collections::BTreeMap;
 
 pub(crate) use ibcmd_moxel::*;
@@ -88,20 +89,50 @@ pub fn try_extract_moxel_spreadsheet_xml_with_generated_types_and_policy(
     generated_types: &BTreeMap<String, String>,
     policy: MoxelChartSeriesAutomaticName,
 ) -> Result<String, MxlDiagnostic> {
-    let body = ibcmd_compiler::compiler::bodies::mxl::decode_compatible_mxl(bytes)
-        .map_err(|error| binary_container_diagnostic(error.to_string()))?;
+    try_extract_moxel_spreadsheet_xml_with_source_policy(
+        bytes,
+        object_refs,
+        generated_types,
+        policy,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+pub(super) fn try_extract_moxel_spreadsheet_xml_with_source_policy(
+    bytes: &[u8],
+    object_refs: &BTreeMap<String, String>,
+    generated_types: &BTreeMap<String, String>,
+    chart_policy: MoxelChartSeriesAutomaticName,
+    source_policy: SourceOperationPolicy,
+) -> Result<String, MxlDiagnostic> {
+    let mut check = || {
+        crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+    };
+    let body = ibcmd_compiler::compiler::bodies::mxl::decode_compatible_mxl_with_policy(
+        bytes,
+        source_policy,
+        &mut check,
+    )
+    .map_err(|error| binary_container_diagnostic(error.to_string()))?;
     // An 8.5 spreadsheet spells its colour and font tuples one revision later.
     let text =
         super::form::layout_8_5_1::rewrite_primitives_8_5_1_in_place(body.native_body_text());
-    extract_moxel_body_xml_with_policy(
+    if source_policy == SourceOperationPolicy::Source {
+        check().map_err(|error| binary_container_diagnostic(error.to_string()))?;
+    }
+    let xml = extract_moxel_body_xml_with_policy(
         &text,
         object_refs,
         generated_types,
         super::builtin_type_reference,
         ibcmd_1c_vocab::standard_picture_name,
         None,
-        policy.into(),
-    )
+        chart_policy.into(),
+    )?;
+    if source_policy == SourceOperationPolicy::Source {
+        check().map_err(|error| binary_container_diagnostic(error.to_string()))?;
+    }
+    Ok(xml)
 }
 
 #[doc(hidden)]

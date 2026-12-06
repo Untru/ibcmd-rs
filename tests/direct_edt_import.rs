@@ -226,14 +226,14 @@ fn bound_edt_extension_refuses_main_import_without_mutating_target() {
 }
 
 #[test]
-fn native_1150_edt_pictures_import_with_verification_and_reject_1529_atomically() {
+fn native_1150_edt_pictures_import_with_verification_on_both_builds() {
     let temp = TempDir::new("edt-1150-picture-profile");
     let source = coverage_paths::root()
         .join("coverage/8.5.1.1150/corpus-nested-composition-contexts/native");
     let project = temp.path().join("project");
-    let converted = Command::new(ibcmd_rs_bin())
+    let converted = isolated_edt_command(&temp)
         .arg("convert")
-        .arg(source)
+        .arg(&source)
         .arg(&project)
         .args([
             "--source-format=xml",
@@ -258,9 +258,62 @@ fn native_1150_edt_pictures_import_with_verification_and_reject_1529_atomically(
         );
         fs::remove_dir_all(provenance).unwrap();
     }
+    let source_before = snapshot_tree(&project);
+    let verify_report = |report: &Path| {
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
+        let verified = &value["verification"];
+        assert!(verified["checked_files"].as_u64().unwrap() > 0);
+        assert_eq!(verified["checked_files"], verified["identical_files"]);
+    };
+
+    // Compare every DCS body in the compact donor, not merely the presence
+    // or spelling of the three normalized empty Picture elements.
+    let bodies = |root: &Path| -> BTreeMap<PathBuf, Vec<u8>> {
+        snapshot_tree(root)
+            .into_iter()
+            .filter_map(|(path, (_, bytes))| {
+                (path.starts_with("CommonTemplates") && path.ends_with("Ext/Template.xml"))
+                    .then(|| (path, bytes.unwrap()))
+            })
+            .collect()
+    };
+    let original_bodies = bodies(&source);
+    assert_eq!(original_bodies.len(), 17);
+    let current_native = coverage_paths::root().join("coverage/8.5.1.1529/combined/native");
+    let current_bodies = original_bodies
+        .keys()
+        .map(|path| (path.clone(), fs::read(current_native.join(path)).unwrap()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        original_bodies
+            .iter()
+            .filter_map(|(path, bytes)| {
+                (current_bodies.get(path) != Some(bytes)).then_some(path.clone())
+            })
+            .collect::<Vec<_>>(),
+        vec![PathBuf::from(
+            "CommonTemplates/CovCompositionStandardPictures/Ext/Template.xml"
+        )]
+    );
+    let export_bodies = |database: &Path, platform: &str, output: &str| {
+        let output = temp.path().join(output);
+        let exported = isolated_edt_command(&temp)
+            .args(["infobase", "config", "export"])
+            .arg(format!("--platform={platform}"))
+            .arg(format!("--db-path={}", database.display()))
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            exported.status.success(),
+            "export {platform}: {}",
+            String::from_utf8_lossy(&exported.stderr)
+        );
+        bodies(&output)
+    };
 
     let database = temp.path().join("database");
-    let created = Command::new(ibcmd_rs_bin())
+    let created = isolated_edt_command(&temp)
         .args([
             "infobase",
             "create",
@@ -276,7 +329,7 @@ fn native_1150_edt_pictures_import_with_verification_and_reject_1529_atomically(
         String::from_utf8_lossy(&created.stderr)
     );
     let report = temp.path().join("verified.json");
-    let imported = Command::new(ibcmd_rs_bin())
+    let imported = isolated_edt_command(&temp)
         .args([
             "infobase",
             "config",
@@ -296,10 +349,11 @@ fn native_1150_edt_pictures_import_with_verification_and_reject_1529_atomically(
         "verified1150 import: {}",
         String::from_utf8_lossy(&imported.stderr)
     );
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(report).unwrap()).unwrap();
-    let verified = &value["verification"];
-    assert!(verified["checked_files"].as_u64().unwrap() > 0);
-    assert_eq!(verified["checked_files"], verified["identical_files"]);
+    verify_report(&report);
+    assert_eq!(
+        export_bodies(&database, "8.5.1.1150", "export1150"),
+        original_bodies
+    );
     assert!(!project.join("Configuration.xml").exists());
 
     // A build supplied through connection settings has the same authority
@@ -311,13 +365,13 @@ fn native_1150_edt_pictures_import_with_verification_and_reject_1529_atomically(
     )
     .unwrap();
     let settings_database = temp.path().join("settings-database");
-    let created = Command::new(ibcmd_rs_bin())
+    let created = isolated_edt_command(&temp)
         .args(["infobase", "create", "--create-database"])
         .arg(format!("--db-path={}", settings_database.display()))
         .output()
         .unwrap();
     assert!(created.status.success());
-    let imported = Command::new(ibcmd_rs_bin())
+    let imported = isolated_edt_command(&temp)
         .args([
             "infobase",
             "config",
@@ -336,10 +390,28 @@ fn native_1150_edt_pictures_import_with_verification_and_reject_1529_atomically(
         "settings1150 import: {}",
         String::from_utf8_lossy(&imported.stderr)
     );
+    assert_eq!(
+        export_bodies(&settings_database, "8.5.1.1150", "export-settings1150"),
+        original_bodies
+    );
 
-    let data = database.join("1Cv8.1CD");
-    let before = fs::read(&data).unwrap();
-    let incompatible = Command::new(ibcmd_rs_bin())
+    // Native 1529 accepts precisely this historical stored-empty value and
+    // publishes the readable namespace; it does not require a manually
+    // rewritten EDT project. Use a separate exact-profile infobase.
+    let database1529 = temp.path().join("database1529");
+    let created = isolated_edt_command(&temp)
+        .args([
+            "infobase",
+            "create",
+            "--create-database",
+            "--platform=8.5.1.1529",
+        ])
+        .arg(format!("--db-path={}", database1529.display()))
+        .output()
+        .unwrap();
+    assert!(created.status.success());
+    let report1529 = temp.path().join("verified1529.json");
+    let imported = isolated_edt_command(&temp)
         .args([
             "infobase",
             "config",
@@ -349,19 +421,68 @@ fn native_1150_edt_pictures_import_with_verification_and_reject_1529_atomically(
             "--platform=8.5.1.1529",
             "--verify",
         ])
-        .arg(format!("--db-path={}", database.display()))
-        .arg(project)
+        .arg(format!("--db-path={}", database1529.display()))
+        .arg(format!("--report={}", report1529.display()))
+        .arg(&project)
+        .output()
+        .unwrap();
+    assert!(
+        imported.status.success(),
+        "verified1529 import: {}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    verify_report(&report1529);
+    assert_eq!(
+        export_bodies(&database1529, "8.5.1.1529", "export1529"),
+        current_bodies
+    );
+    assert_eq!(snapshot_tree(&project), source_before);
+
+    // The measured equivalence is for empty pictures without attributes or
+    // payload beyond xsi:type. An unknown attribute is not normalized away.
+    let typed_body =
+        project.join("src/CommonTemplates/CovCompositionStandardPictures/Template.dcs");
+    let valid = fs::read_to_string(&typed_body).unwrap();
+    let malformed = valid.replacen(
+        r#"<dcscor:value xsi:type="v8ui:Picture"/>"#,
+        r#"<dcscor:value xsi:type="v8ui:Picture" unexpected="unmodeled"/>"#,
+        1,
+    );
+    assert_ne!(valid, malformed);
+    fs::write(typed_body, malformed).unwrap();
+    let malformed_before = snapshot_tree(&project);
+    let data = database1529.join("1Cv8.1CD");
+    let before = fs::read(&data).unwrap();
+    let incompatible = isolated_edt_command(&temp)
+        .args([
+            "infobase",
+            "config",
+            "import",
+            "--source-format=edt",
+            "--source-profile=edt-2025.2.3-xml-2.21",
+            "--platform=8.5.1.1529",
+            "--verify",
+        ])
+        .arg(format!("--db-path={}", database1529.display()))
+        .arg(&project)
         .output()
         .unwrap();
     assert!(
         !incompatible.status.success(),
-        "1529 must refuse classic1150 empty pictures"
+        "1529 must refuse unmodeled picture attributes"
+    );
+    let diagnostic = String::from_utf8_lossy(&incompatible.stderr);
+    assert!(
+        diagnostic.contains("picture value has unmodeled attributes")
+            && diagnostic.contains("CovCompositionStandardPictures"),
+        "unexpected malformed Picture refusal: {diagnostic}"
     );
     assert_eq!(
         fs::read(data).unwrap(),
         before,
         "incompatible verified import must be atomic"
     );
+    assert_eq!(snapshot_tree(&project), malformed_before);
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {

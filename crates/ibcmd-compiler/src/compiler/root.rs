@@ -9,6 +9,7 @@ use flate2::Compression;
 use flate2::write::DeflateEncoder;
 use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::identity::ObjectUuid;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_core::storage::{
     MultipartIdentity, StorageBuildError, StorageKey, StoragePatchBuildError, StoragePatchEntry,
     StoragePatchOutcome, StoragePatchTarget, StorageProvenance,
@@ -21,7 +22,8 @@ use super::version::{SpecialEntryProfile, SpecialEntryProfileError};
 
 const UTF8_BOM: &[u8; 3] = b"\xef\xbb\xbf";
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
-const DESIGN_TIME_REFERENCE_CLASS_UUID: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
+const DESIGN_TIME_REFERENCE_CLASS_UUID: &str =
+    ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout::REFERENCE_CLASS_ID;
 const USE_PURPOSE_CLASS_UUID: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
 const COMPATIBILITY_OPTION_CLASS_UUID: &str = "e4c53f94-e5f7-4a34-8c10-218bd811cae1";
 const MAX_CONFIGURATION_LANGUAGE_BYTES: usize = 64;
@@ -500,13 +502,41 @@ pub fn compile_root(
     graph: &BootstrapGraph,
     profile: &SpecialEntryProfile,
 ) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    compile_root_with_policy(graph, profile, SourceOperationPolicy::Bounded, &mut || {
+        Ok(())
+    })
+}
+
+/// Compiles the same root with an explicit operation policy.
+pub fn compile_root_with_policy(
+    graph: &BootstrapGraph,
+    profile: &SpecialEntryProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    check()?;
     ensure_graph_profile(graph, profile)?;
     graph.validate_special_references()?;
-    let mut plaintext = Vec::with_capacity(80);
-    plaintext.extend_from_slice(UTF8_BOM);
-    write!(&mut plaintext, "{{2,{},}}", graph.configuration_uuid())
-        .expect("writing to Vec cannot fail");
-    compiled_special_entry(SpecialEntryKind::Root, &plaintext, profile)
+    let plaintext = match policy {
+        SourceOperationPolicy::Bounded => {
+            let mut plaintext = Vec::with_capacity(80);
+            plaintext.extend_from_slice(UTF8_BOM);
+            write!(&mut plaintext, "{{2,{},}}", graph.configuration_uuid())
+                .expect("writing to Vec cannot fail");
+            plaintext
+        }
+        SourceOperationPolicy::Source => {
+            let mut plaintext = CheckedText::new(check);
+            write!(
+                &mut plaintext,
+                "\u{feff}{{2,{},}}",
+                graph.configuration_uuid()
+            )
+            .expect("text sink retains its first failure");
+            plaintext.finish()?.into_bytes()
+        }
+    };
+    compiled_special_entry_with_policy(SpecialEntryKind::Root, &plaintext, profile, policy, check)
 }
 
 /// Compiles the exact profile-backed Configuration metadata body without a
@@ -521,6 +551,26 @@ pub fn compile_configuration_body(
     profile: &SpecialEntryProfile,
     properties: &ConfigurationBodyProperties,
 ) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    compile_configuration_body_with_policy(
+        identities,
+        graph,
+        profile,
+        properties,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Compiles the same Configuration body with checked source resource accounting.
+pub fn compile_configuration_body_with_policy(
+    identities: &BootstrapIdentities,
+    graph: &BootstrapGraph,
+    profile: &SpecialEntryProfile,
+    properties: &ConfigurationBodyProperties,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    check()?;
     ensure_graph_profile(graph, profile)?;
     graph.validate_special_references()?;
     if identities.configuration_uuid() != graph.configuration_uuid() {
@@ -528,24 +578,51 @@ pub fn compile_configuration_body(
             "identity and storage graphs name different Configuration UUIDs",
         );
     }
-    validate_configuration_properties(identities, graph, properties)?;
-    let families = collect_configuration_families(identities, graph)?;
+    validate_configuration_properties(identities, graph, properties, policy)?;
+    let families = collect_configuration_families(identities, graph, check)?;
     let section_ids = configuration_section_ids(graph, profile);
 
-    let mut plaintext = String::new();
+    let plaintext = match policy {
+        SourceOperationPolicy::Bounded => {
+            let mut plaintext = String::new();
+            render_configuration(&mut plaintext, graph, properties, &families, &section_ids);
+            plaintext.into_bytes()
+        }
+        SourceOperationPolicy::Source => {
+            let mut plaintext = CheckedText::new(check);
+            render_configuration(&mut plaintext, graph, properties, &families, &section_ids);
+            plaintext.finish()?.into_bytes()
+        }
+    };
+
+    let key = graph.configuration_uuid().to_string();
+    let bytes = raw_deflate_with_policy(&plaintext, policy, check)?;
+    Ok(StoragePatchEntry::new(
+        StoragePatchTarget::new(
+            StorageKey::new_with_policy(&key, policy, check)?,
+            MultipartIdentity::single(),
+            special_provenance(profile, "configuration-body")?,
+        ),
+        StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)?,
+    ))
+}
+
+fn render_configuration(
+    plaintext: &mut impl TextSink,
+    graph: &BootstrapGraph,
+    properties: &ConfigurationBodyProperties,
+    families: &[Vec<Vec<ObjectUuid>>],
+    section_ids: &[String; 7],
+) {
     plaintext.push('\u{feff}');
-    write!(
-        &mut plaintext,
-        "{{2,\r\n{{{}}},7",
-        graph.configuration_uuid()
-    )
-    .expect("writing to String cannot fail");
+    write!(plaintext, "{{2,\r\n{{{}}},7", graph.configuration_uuid())
+        .expect("writing to String cannot fail");
     for (index, section) in CONFIGURATION_SECTIONS.iter().enumerate() {
         plaintext.push_str(",\r\n{");
         plaintext.push_str(section.class_id);
         plaintext.push_str(",\r\n");
         push_configuration_section(
-            &mut plaintext,
+            plaintext,
             section,
             &section_ids[index],
             &families[index],
@@ -554,17 +631,6 @@ pub fn compile_configuration_body(
         plaintext.push('}');
     }
     plaintext.push_str(",\r\n{{0,\"\",\"\"}}\r\n}");
-
-    let key = graph.configuration_uuid().to_string();
-    let bytes = raw_deflate(plaintext.as_bytes())?;
-    Ok(StoragePatchEntry::new(
-        StoragePatchTarget::new(
-            StorageKey::new(&key)?,
-            MultipartIdentity::single(),
-            special_provenance(profile, "configuration-body")?,
-        ),
-        StoragePatchOutcome::compiled(bytes)?,
-    ))
 }
 
 fn configuration_section_ids(graph: &BootstrapGraph, profile: &SpecialEntryProfile) -> [String; 7] {
@@ -584,6 +650,7 @@ fn configuration_section_ids(graph: &BootstrapGraph, profile: &SpecialEntryProfi
 fn collect_configuration_families(
     identities: &BootstrapIdentities,
     graph: &BootstrapGraph,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> Result<Vec<Vec<Vec<ObjectUuid>>>, SpecialEntryBuildError> {
     let mut families = CONFIGURATION_SECTIONS
         .iter()
@@ -591,6 +658,7 @@ fn collect_configuration_families(
         .collect::<Vec<_>>();
 
     for object in identities.objects() {
+        check()?;
         if object.uuid() == identities.configuration_uuid() {
             if object.kind().as_str() != "Configuration" || object.owner().is_some() {
                 return invalid_configuration(
@@ -626,6 +694,9 @@ fn collect_configuration_families(
                 kind: object.kind().as_str().to_owned(),
             });
         };
+        families[section_index][slot_index]
+            .try_reserve(1)
+            .map_err(|error| allocation("Configuration family inventory", error))?;
         families[section_index][slot_index].push(object.uuid());
     }
 
@@ -641,6 +712,7 @@ fn validate_configuration_properties(
     identities: &BootstrapIdentities,
     graph: &BootstrapGraph,
     properties: &ConfigurationBodyProperties,
+    policy: SourceOperationPolicy,
 ) -> Result<(), SpecialEntryBuildError> {
     if properties.name.is_empty() {
         return invalid_configuration("Properties/Name is empty");
@@ -656,7 +728,7 @@ fn validate_configuration_properties(
             properties.update_catalog_address.as_str(),
         ),
     ] {
-        validate_configuration_text(path, value)?;
+        validate_configuration_text(path, value, policy)?;
     }
     for (path, values) in [
         ("Properties/Synonym", properties.synonyms.as_slice()),
@@ -678,7 +750,13 @@ fn validate_configuration_properties(
             properties.configuration_information_address.as_slice(),
         ),
     ] {
-        validate_localized_strings(path, values)?;
+        validate_localized_strings(
+            path,
+            values
+                .iter()
+                .map(|value| (value.language.as_str(), value.content.as_str())),
+            policy,
+        )?;
     }
     for (path, value) in [
         (
@@ -759,14 +837,13 @@ fn validate_configuration_properties(
         {
             return invalid_configuration("mobile permission ID is unknown or duplicated");
         }
-        let description = message
-            .description
-            .iter()
-            .map(|(language, content)| ConfigurationLocalizedString::new(language, content))
-            .collect::<Vec<_>>();
         validate_localized_strings(
             "Properties/UsedMobileApplicationFunctionalities/permissionMessage",
-            &description,
+            message
+                .description
+                .iter()
+                .map(|(language, content)| (language.as_str(), content.as_str())),
+            policy,
         )?;
     }
     Ok(())
@@ -849,8 +926,12 @@ fn validate_evidenced_property_digits(
     Ok(())
 }
 
-fn validate_configuration_text(path: &str, value: &str) -> Result<(), SpecialEntryBuildError> {
-    if value.len() > MAX_CANONICAL_TEXT_BYTES {
+fn validate_configuration_text(
+    path: &str,
+    value: &str,
+    policy: SourceOperationPolicy,
+) -> Result<(), SpecialEntryBuildError> {
+    if policy == SourceOperationPolicy::Bounded && value.len() > MAX_CANONICAL_TEXT_BYTES {
         invalid_configuration(&format!(
             "{path} has {} UTF-8 bytes, exceeding {MAX_CANONICAL_TEXT_BYTES}",
             value.len()
@@ -860,24 +941,24 @@ fn validate_configuration_text(path: &str, value: &str) -> Result<(), SpecialEnt
     }
 }
 
-fn validate_localized_strings(
+fn validate_localized_strings<'a>(
     path: &str,
-    values: &[ConfigurationLocalizedString],
+    values: impl IntoIterator<Item = (&'a str, &'a str)>,
+    policy: SourceOperationPolicy,
 ) -> Result<(), SpecialEntryBuildError> {
     let mut languages = BTreeSet::new();
-    for (index, value) in values.iter().enumerate() {
-        if value.language.is_empty() || value.language.len() > MAX_CONFIGURATION_LANGUAGE_BYTES {
+    for (index, (language, content)) in values.into_iter().enumerate() {
+        if language.is_empty() || language.len() > MAX_CONFIGURATION_LANGUAGE_BYTES {
             return invalid_configuration(&format!(
                 "{path}[{index}]/lang is empty or exceeds {MAX_CONFIGURATION_LANGUAGE_BYTES} bytes"
             ));
         }
-        if !languages.insert(value.language.as_str()) {
+        if !languages.insert(language) {
             return invalid_configuration(&format!(
-                "{path}[{index}] duplicates language `{}`",
-                value.language
+                "{path}[{index}] duplicates language `{language}`"
             ));
         }
-        validate_configuration_text(&format!("{path}[{index}]/content"), &value.content)?;
+        validate_configuration_text(&format!("{path}[{index}]/content"), content, policy)?;
     }
     Ok(())
 }
@@ -916,7 +997,7 @@ fn invalid_configuration<T>(reason: &str) -> Result<T, SpecialEntryBuildError> {
 }
 
 fn push_configuration_section(
-    output: &mut String,
+    output: &mut impl TextSink,
     section: &ConfigurationSectionLayout,
     object_id: &str,
     families: &[Vec<ObjectUuid>],
@@ -956,7 +1037,7 @@ fn push_configuration_section(
 }
 
 fn push_configuration_family_tail(
-    output: &mut String,
+    output: &mut impl TextSink,
     section: &ConfigurationSectionLayout,
     families: &[Vec<ObjectUuid>],
 ) {
@@ -975,145 +1056,192 @@ fn push_configuration_family_tail(
 }
 
 fn push_configuration_properties(
-    output: &mut String,
+    output: &mut impl TextSink,
     object_id: &str,
     properties: &ConfigurationBodyProperties,
 ) {
-    let mut fields = Vec::with_capacity(61);
-    fields.push("68".to_owned());
-    fields.push(format!(
-        "{{0,{}}}",
-        configuration_header(object_id, properties)
-    ));
-    fields.push(quoted_1c(&properties.name_prefix));
-    fields.push(properties.default_run_mode.native_code().to_owned());
-    fields.push(localized_1c(&properties.brief_information));
-    fields.push(localized_1c(&properties.detailed_information));
-    fields.push(localized_1c(&properties.copyright));
-    fields.push(localized_1c(&properties.vendor_information_address));
-    fields.push(localized_1c(&properties.configuration_information_address));
-    fields.push(uuid_or_nil(properties.default_style));
-    fields.push(uuid_or_nil(properties.default_language));
-    fields.push(NIL_UUID.to_owned());
-    fields.push(NIL_UUID.to_owned());
+    let mut fields = ConfigurationTuple::new(output);
+    fields.raw("68");
+    push_configuration_header(fields.next_field(), object_id, properties);
+    fields.quoted(&properties.name_prefix);
+    fields.raw(properties.default_run_mode.native_code());
+    fields.localized(&properties.detailed_information);
+    fields.localized(&properties.brief_information);
+    fields.localized(&properties.copyright);
+    fields.localized(&properties.vendor_information_address);
+    fields.localized(&properties.configuration_information_address);
+    fields.raw(&uuid_or_nil(properties.default_style));
+    fields.raw(&uuid_or_nil(properties.default_language));
+    fields.raw(NIL_UUID);
+    fields.raw(&uuid_or_nil(properties.default_roles.first().copied()));
     // Tuple field 13. Corpus-proven to carry `IncludeHelpInContents`; this
     // compiler has always written `ScriptVariant`'s legacy code here, so the
     // legacy byte only survives when no evidenced value was supplied (and
     // `validate_configuration_properties` has already refused any input where
     // the two projections would disagree on this byte).
-    fields.push(digit_or(
+    fields.raw(&digit_or(
         properties
             .evidenced_property_digits
             .include_help_in_contents,
         properties.script_variant.native_code(),
     ));
-    fields.push(quoted_1c(&properties.vendor));
-    fields.push(quoted_1c(&properties.version));
-    fields.push(quoted_1c(&properties.update_catalog_address));
-    fields.push("1".to_owned());
-    fields.push("{0,0}".to_owned());
-    fields.push("1".to_owned());
-    fields.push("{0,0}".to_owned());
-    fields.push("1".to_owned());
-    fields.extend(
-        properties
-            .settings_storages
-            .iter()
-            .map(|value| uuid_or_nil(*value)),
-    );
+    fields.quoted(&properties.vendor);
+    fields.quoted(&properties.version);
+    fields.quoted(&properties.update_catalog_address);
+    fields.raw("1");
+    fields.raw("{0,0}");
+    fields.raw("1");
+    fields.raw("{0,0}");
+    fields.raw("1");
+    for value in &properties.settings_storages {
+        fields.raw(&uuid_or_nil(*value));
+    }
     // Genuine {68,...} config_compat tuples independently bind the own
     // compatibility to field 26 and the requested extension compatibility to
     // field 43 (21/24, 19/12, 10/27). A native export's extension property may
     // name its reading edition; it must never overwrite the own compatibility.
-    fields.push(properties.compatibility_mode.to_string());
-    fields.push("{0,0}".to_owned());
+    fields.raw(&properties.compatibility_mode.to_string());
+    fields.raw("{0,0}");
     // Tuple fields 28/29: `UseManagedFormInOrdinaryApplication` and
     // `UseOrdinaryFormInManagedApplication`. The legacy constant already
     // equals the proven platform default here.
-    fields.push(digit_or(
+    fields.raw(&digit_or(
         properties
             .evidenced_property_digits
             .use_managed_form_in_ordinary_application,
         "0",
     ));
-    fields.push(digit_or(
+    fields.raw(&digit_or(
         properties
             .evidenced_property_digits
             .use_ordinary_form_in_managed_application,
         "0",
     ));
-    fields.push(NIL_UUID.to_owned());
-    fields.push(NIL_UUID.to_owned());
-    fields.push(NIL_UUID.to_owned());
-    fields.push(configuration_use_purpose(
+    fields.raw(NIL_UUID);
+    fields.raw(NIL_UUID);
+    fields.raw(NIL_UUID);
+    fields.raw(&configuration_use_purpose(
         properties.use_platform_application,
     ));
-    fields.push(NIL_UUID.to_owned());
-    fields.push(NIL_UUID.to_owned());
+    fields.raw(NIL_UUID);
+    fields.raw(NIL_UUID);
     // Tuple field 36: `ModalityUseMode`. The legacy constant `1` is NOT the
     // platform default (the evidenced all-default tuple carries `2`), so an
     // evidenced value materially corrects this byte.
-    fields.push(digit_or(
+    fields.raw(&digit_or(
         properties.evidenced_property_digits.modality_use_mode,
         "1",
     ));
-    fields.push(NIL_UUID.to_owned());
+    fields.raw(NIL_UUID);
     // Tuple field 38: `InterfaceCompatibilityMode`. The legacy constant
     // already equals the proven platform default.
-    fields.push(digit_or(
+    fields.raw(&digit_or(
         properties
             .evidenced_property_digits
             .interface_compatibility_mode,
         "2",
     ));
-    fields.push(configuration_default_roles(&properties.default_roles));
-    fields.push(configuration_compatibility_options());
+    push_configuration_default_roles(fields.next_field(), &properties.default_roles);
+    fields.raw(&configuration_compatibility_options());
     // Tuple field 41: `SynchronousPlatformExtensionAndAddInCallUseMode`. The
     // legacy constant `0` is NOT the platform default (`2`).
-    fields.push(digit_or(
+    fields.raw(&digit_or(
         properties
             .evidenced_property_digits
             .synchronous_platform_extension_and_add_in_call_use_mode,
         "0",
     ));
-    fields.push(quoted_1c(""));
-    fields.push(properties.extension_compatibility_mode.to_string());
-    fields.push("1".to_owned());
-    fields.push("0".to_owned());
-    fields.push(NIL_UUID.to_owned());
-    fields.push(NIL_UUID.to_owned());
-    fields.push(NIL_UUID.to_owned());
-    fields.push("1".to_owned());
-    fields.push(NIL_UUID.to_owned());
-    fields.push(configuration_client_capabilities(
+    fields.quoted("");
+    fields.raw(&properties.extension_compatibility_mode.to_string());
+    fields.raw("1");
+    fields.raw("0");
+    fields.raw(NIL_UUID);
+    fields.raw(NIL_UUID);
+    fields.raw(NIL_UUID);
+    fields.raw("1");
+    fields.raw(NIL_UUID);
+    push_configuration_client_capabilities(
+        fields.next_field(),
         &properties.mobile_permission_messages,
-    ));
-    fields.push("{0,0}".to_owned());
-    fields.push(configuration_mobile_capabilities(
+    );
+    fields.raw("{0,0}");
+    push_configuration_mobile_capabilities(
+        fields.next_field(),
         &properties.enabled_mobile_functionalities,
         &properties.mobile_permission_messages,
-    ));
-    fields.push("{0}".to_owned());
-    fields.push(NIL_UUID.to_owned());
-    fields.push(quoted_1c(""));
-    fields.push("0".to_owned());
-    fields.push("1".to_owned());
-    fields.push("{0}".to_owned());
-    fields.push("1".to_owned());
-    debug_assert_eq!(fields.len(), 61);
-
-    output.push('{');
-    output.push_str(&fields.join(",\r\n"));
-    output.push('}');
+    );
+    fields.raw("{0}");
+    fields.raw(NIL_UUID);
+    fields.quoted("");
+    fields.raw("0");
+    fields.raw("1");
+    fields.raw("{0}");
+    fields.raw("1");
+    fields.finish();
 }
 
-fn configuration_header(object_id: &str, properties: &ConfigurationBodyProperties) -> String {
-    format!(
-        "{{3,{{1,0,{object_id}}},{},{},{},0,0,{NIL_UUID},0}}",
-        quoted_1c(&properties.name),
-        localized_1c(&properties.synonyms),
-        quoted_1c(&properties.comment),
-    )
+/// Emit the fixed native tuple in place. The Source sink owns the only
+/// growing text buffer; bounded compatibility uses exactly the same writer.
+struct ConfigurationTuple<'a, T> {
+    output: &'a mut T,
+    count: usize,
+}
+
+impl<'a, T: TextSink> ConfigurationTuple<'a, T> {
+    fn new(output: &'a mut T) -> Self {
+        output.push('{');
+        Self { output, count: 0 }
+    }
+
+    fn next_field(&mut self) -> &mut T {
+        if self.count != 0 {
+            self.output.push_str(",\r\n");
+        }
+        self.count += 1;
+        self.output
+    }
+
+    fn raw(&mut self, value: &str) {
+        self.next_field().push_str(value);
+    }
+
+    fn quoted(&mut self, value: &str) {
+        push_quoted_1c(self.next_field(), value);
+    }
+
+    fn localized(&mut self, values: &[ConfigurationLocalizedString]) {
+        push_localized_1c(
+            self.next_field(),
+            values
+                .iter()
+                .map(|value| (value.language.as_str(), value.content.as_str())),
+        );
+    }
+
+    fn finish(self) {
+        debug_assert_eq!(self.count, 61);
+        self.output.push('}');
+    }
+}
+
+fn push_configuration_header(
+    output: &mut impl TextSink,
+    object_id: &str,
+    properties: &ConfigurationBodyProperties,
+) {
+    write!(output, "{{0,{{3,{{1,0,{object_id}}},").expect("text sink retains its first failure");
+    push_quoted_1c(output, &properties.name);
+    output.push(',');
+    push_localized_1c(
+        output,
+        properties
+            .synonyms
+            .iter()
+            .map(|value| (value.language.as_str(), value.content.as_str())),
+    );
+    output.push(',');
+    push_quoted_1c(output, &properties.comment);
+    write!(output, ",0,0,{NIL_UUID},0}}}}").expect("text sink retains its first failure");
 }
 
 /// Emits an evidenced single-byte tuple field, or the pre-evidence constant
@@ -1133,17 +1261,16 @@ fn configuration_use_purpose(enabled: bool) -> String {
     }
 }
 
-fn configuration_default_roles(roles: &[ObjectUuid]) -> String {
-    let mut output = format!("{{0,{}", roles.len());
+fn push_configuration_default_roles(output: &mut impl TextSink, roles: &[ObjectUuid]) {
+    write!(output, "{{0,{}", roles.len()).expect("text sink retains its first failure");
     for role in roles {
         write!(
-            &mut output,
+            output,
             ",{{\"#\",{DESIGN_TIME_REFERENCE_CLASS_UUID},{{1,{role}}}}}"
         )
         .expect("writing to String cannot fail");
     }
     output.push('}');
-    output
 }
 
 fn configuration_compatibility_options() -> String {
@@ -1193,67 +1320,63 @@ fn configuration_compatibility_options() -> String {
     output
 }
 
-fn configuration_client_capabilities(
+fn push_configuration_client_capabilities(
+    output: &mut impl TextSink,
     messages: &[ibcmd_xml::metadata::ConfigurationMobilePermissionMessage],
-) -> String {
+) {
     const IDS: [u32; 35] = [
         1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
         29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
     ];
-    let mut output = format!("{{2,{}", IDS.len());
+    write!(output, "{{2,{}", IDS.len()).expect("text sink retains its first failure");
     for id in IDS {
         if let Some(message) = messages.iter().find(|message| {
             ibcmd_schema::configuration_mobile::legacy_permission_id(message.permission) == Some(id)
         }) {
-            write!(
-                &mut output,
-                ",{{{id},0,1,{}}}",
-                permission_description_1c(&message.description)
-            )
-            .expect("writing to String cannot fail");
+            write!(output, ",{{{id},0,1,").expect("text sink retains its first failure");
+            push_permission_description_1c(output, &message.description);
+            output.push('}');
         } else {
-            write!(&mut output, ",{{{id},0,0}}").expect("writing to String cannot fail");
+            write!(output, ",{{{id},0,0}}").expect("text sink retains its first failure");
         }
     }
     output.push('}');
-    output
 }
 
-fn configuration_mobile_capabilities(
+fn push_configuration_mobile_capabilities(
+    output: &mut impl TextSink,
     enabled: &[u32],
     messages: &[ibcmd_xml::metadata::ConfigurationMobilePermissionMessage],
-) -> String {
-    let enabled = enabled.iter().copied().collect::<BTreeSet<_>>();
-    let ids = mobile_functionality_ids().collect::<Vec<_>>();
-    let mut output = format!("{{2,{}", ids.len());
-    for id in ids {
+) {
+    write!(
+        output,
+        "{{2,{}",
+        ibcmd_schema::configuration_mobile::FUNCTIONALITIES.len()
+    )
+    .expect("text sink retains its first failure");
+    for id in mobile_functionality_ids() {
         write!(
-            &mut output,
+            output,
             ",{{{id},{}}}",
             if enabled.contains(&id) { 1 } else { 0 }
         )
-        .expect("writing to String cannot fail");
+        .expect("text sink retains its first failure");
     }
-    write!(&mut output, ",{}", messages.len()).expect("writing to String cannot fail");
+    write!(output, ",{}", messages.len()).expect("text sink retains its first failure");
     for message in messages {
-        write!(
-            &mut output,
-            ",{{{},{}}}",
-            message.permission,
-            permission_description_1c(&message.description)
-        )
-        .expect("writing to String cannot fail");
+        write!(output, ",{{{},", message.permission).expect("text sink retains its first failure");
+        push_permission_description_1c(output, &message.description);
+        output.push('}');
     }
     output.push('}');
-    output
 }
 
-fn permission_description_1c(values: &[(String, String)]) -> String {
-    localized_1c(
-        &values
+fn push_permission_description_1c(output: &mut impl TextSink, values: &[(String, String)]) {
+    push_localized_1c(
+        output,
+        values
             .iter()
-            .map(|(lang, content)| ConfigurationLocalizedString::new(lang, content))
-            .collect::<Vec<_>>(),
+            .map(|(language, content)| (language.as_str(), content.as_str())),
     )
 }
 
@@ -1263,29 +1386,32 @@ fn mobile_functionality_ids() -> impl Iterator<Item = u32> {
         .map(|(id, _)| *id)
 }
 
-fn localized_1c(values: &[ConfigurationLocalizedString]) -> String {
-    let mut output = format!("{{{}", values.len());
-    for value in values {
+fn push_localized_1c<'a>(
+    output: &mut impl TextSink,
+    values: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+) {
+    write!(output, "{{{}", values.len()).expect("text sink retains its first failure");
+    for (language, content) in values {
         output.push(',');
-        output.push_str(&quoted_1c(&value.language));
+        push_quoted_1c(output, language);
         output.push(',');
-        output.push_str(&quoted_1c(&value.content));
+        push_quoted_1c(output, content);
     }
     output.push('}');
-    output
 }
 
-fn quoted_1c(value: &str) -> String {
-    let mut output = String::with_capacity(value.len() + 2);
+fn push_quoted_1c(output: &mut impl TextSink, value: &str) {
     output.push('"');
-    for character in value.chars() {
-        if character == '"' {
-            output.push('"');
-        }
-        output.push(character);
+    let mut start = 0;
+    for (index, _) in value.match_indices('"') {
+        // Copy complete UTF-8 spans, including each original quote, then
+        // double just that quote. No extra escaped String is constructed.
+        output.push_str(&value[start..=index]);
+        output.push('"');
+        start = index + 1;
     }
+    output.push_str(&value[start..]);
     output.push('"');
-    output
 }
 
 fn uuid_or_nil(value: Option<ObjectUuid>) -> String {
@@ -1314,14 +1440,31 @@ pub(crate) fn compiled_special_entry(
     plaintext: &[u8],
     profile: &SpecialEntryProfile,
 ) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
-    let bytes = raw_deflate(plaintext)?;
+    compiled_special_entry_with_policy(
+        kind,
+        plaintext,
+        profile,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+pub(crate) fn compiled_special_entry_with_policy(
+    kind: SpecialEntryKind,
+    plaintext: &[u8],
+    profile: &SpecialEntryProfile,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<StoragePatchEntry, SpecialEntryBuildError> {
+    check()?;
+    let bytes = raw_deflate_with_policy(plaintext, policy, check)?;
     Ok(StoragePatchEntry::new(
         StoragePatchTarget::new(
             StorageKey::new(kind.key())?,
             MultipartIdentity::single(),
             special_provenance(profile, kind.key())?,
         ),
-        StoragePatchOutcome::compiled(bytes)?,
+        StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)?,
     ))
 }
 
@@ -1334,6 +1477,104 @@ pub(crate) fn special_provenance(
         profile.profile_id().as_str()
     ))
 }
+
+fn raw_deflate_with_policy(
+    plaintext: &[u8],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>, SpecialEntryBuildError> {
+    if policy == SourceOperationPolicy::Bounded {
+        return raw_deflate(plaintext);
+    }
+    ibcmd_module_blob::deflate_raw_with_compression_checked(
+        plaintext,
+        Compression::best(),
+        &mut || check().map_err(Into::into),
+    )
+    .map_err(checked_deflate_error)
+}
+
+fn checked_deflate_error(error: anyhow::Error) -> SpecialEntryBuildError {
+    match error.downcast::<StorageBuildError>() {
+        Ok(error) => SpecialEntryBuildError::Storage(error),
+        Err(error) => match error.downcast::<io::Error>() {
+            Ok(error) if error.kind() == io::ErrorKind::OutOfMemory => {
+                SpecialEntryBuildError::Storage(StorageBuildError::AllocationFailed {
+                    resource: "bootstrap raw deflate output",
+                    reason: error.to_string(),
+                })
+            }
+            Ok(error) => SpecialEntryBuildError::Deflate(error),
+            Err(error) => SpecialEntryBuildError::Deflate(io::Error::other(error.to_string())),
+        },
+    }
+}
+
+pub(crate) fn allocation(
+    resource: &'static str,
+    error: std::collections::TryReserveError,
+) -> StorageBuildError {
+    StorageBuildError::AllocationFailed {
+        resource,
+        reason: error.to_string(),
+    }
+}
+
+trait TextSink: fmt::Write {
+    fn push_str(&mut self, value: &str) {
+        self.write_str(value)
+            .expect("text sink retains its first failure");
+    }
+    fn push(&mut self, value: char) {
+        self.write_char(value)
+            .expect("text sink retains its first failure");
+    }
+}
+impl TextSink for String {}
+
+/// The formatter remains infallible to its existing callers; publication must
+/// consume `finish`, which returns the first resource or cancellation failure.
+pub(crate) struct CheckedText<'a> {
+    text: String,
+    error: Option<StorageBuildError>,
+    check: &'a mut dyn FnMut() -> Result<(), StorageBuildError>,
+}
+impl<'a> CheckedText<'a> {
+    pub(crate) fn new(check: &'a mut dyn FnMut() -> Result<(), StorageBuildError>) -> Self {
+        Self {
+            text: String::new(),
+            error: None,
+            check,
+        }
+    }
+    pub(crate) fn finish(self) -> Result<String, StorageBuildError> {
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(self.text),
+        }
+    }
+    fn reserve(&mut self, additional: usize) -> Result<(), StorageBuildError> {
+        self.text
+            .try_reserve(additional)
+            .map_err(|error| allocation("Configuration service plaintext", error))
+    }
+    fn append(&mut self, value: &str) -> Result<(), StorageBuildError> {
+        (self.check)()?;
+        self.reserve(value.len())?;
+        // Input is valid UTF-8; chunk only the byte copy, not the string boundary.
+        self.text.push_str(value);
+        Ok(())
+    }
+}
+impl fmt::Write for CheckedText<'_> {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        if self.error.is_none() {
+            self.error = self.append(value).err();
+        }
+        Ok(())
+    }
+}
+impl TextSink for CheckedText<'_> {}
 
 fn raw_deflate(plaintext: &[u8]) -> Result<Vec<u8>, SpecialEntryBuildError> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
@@ -1358,6 +1599,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use ibcmd_core::artifact::ProfileId;
+
     use ibcmd_core::diagnostic::{ObjectPath, PathSegment, PropertyPath};
     use ibcmd_core::identity::{LogicalIdentity, ObjectUuid};
     use ibcmd_core::model::{
@@ -1370,6 +1612,34 @@ mod tests {
     use crate::compiler::identity::{BootstrapIdentities, collect_bootstrap_identities};
 
     use super::*;
+
+    #[test]
+    fn checked_text_never_publishes_partial_cancellation_or_capacity_failure() {
+        let mut calls = 0;
+        let mut callback = || {
+            calls += 1;
+            if calls == 2 {
+                Err(StorageBuildError::Interrupted("controlled".into()))
+            } else {
+                Ok(())
+            }
+        };
+        let mut text = CheckedText::new(&mut callback);
+        write!(&mut text, "first").unwrap();
+        write!(&mut text, "second").unwrap();
+        write!(&mut text, "third").unwrap();
+        assert!(matches!(
+            text.finish(),
+            Err(StorageBuildError::Interrupted(_))
+        ));
+        assert_eq!(calls, 2, "the first failure is sticky");
+        let mut check = || Ok(());
+        let mut text = CheckedText::new(&mut check);
+        assert!(matches!(
+            text.reserve(usize::MAX),
+            Err(StorageBuildError::AllocationFailed { .. })
+        ));
+    }
 
     const CONFIGURATION_UUID: &str = "10000000-0000-4000-8000-000000000001";
     const ALL_ROOT_FAMILIES: [&str; 48] = [
@@ -1480,6 +1750,25 @@ mod tests {
     }
 
     #[test]
+    fn checked_deflate_error_preserves_other_io_and_original_cancellation() {
+        for kind in [
+            io::ErrorKind::WriteZero,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::Other,
+        ] {
+            let mapped = checked_deflate_error(io::Error::new(kind, "original IO cause").into());
+            let SpecialEntryBuildError::Deflate(error) = mapped else {
+                panic!("non-resource IO became a resource error: {mapped}");
+            };
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.to_string(), "original IO cause");
+        }
+        let original = StorageBuildError::Interrupted("original cancellation".into());
+        let mapped = checked_deflate_error(original.clone().into());
+        assert!(matches!(mapped, SpecialEntryBuildError::Storage(error) if error == original));
+    }
+
+    #[test]
     fn root_plaintext_matches_exact_native_golden_and_is_deterministic() {
         let graph = graph();
         let first = compile_root(&graph, &profile()).unwrap();
@@ -1518,6 +1807,245 @@ mod tests {
     }
 
     #[test]
+    fn configuration_scalar_information_patch_preserves_the_rest_of_the_tuple() {
+        use ibcmd_restructure::brace::{self, Brace};
+        let (identities, graph) = fixture(&[]);
+        let mut properties = ConfigurationBodyProperties::minimal("Demo", 80_327);
+        properties.vendor = "prior vendor".into();
+        properties.version = "1.0".into();
+        properties.update_catalog_address = "https://old.example.invalid".into();
+        let entry =
+            compile_configuration_body(&identities, &graph, &profile(), &properties).unwrap();
+        let base = entry.outcome().compiled_payload().unwrap().bytes();
+        let source = |properties: &str| {
+            format!(
+                r#"<MetaDataObject><Configuration uuid="{CONFIGURATION_UUID}"><Properties><Name>Demo</Name><Comment/><Synonym/>{properties}</Properties></Configuration></MetaDataObject>"#
+            )
+        };
+        let edited = source(
+            "<Vendor>Новый &amp; &quot;vendor&quot;</Vendor><Version>2.0.1</Version><UpdateCatalogAddress>https://example.invalid/catalog?a=1&amp;b=2</UpdateCatalogAddress>",
+        );
+        let packed =
+            ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml(base, edited.as_bytes())
+                .unwrap();
+        let before = brace::parse_row(&inflate_for_test(base)).unwrap();
+        let after = brace::parse_row(&inflate_for_test(&packed.blob)).unwrap();
+        let original = before.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+        let actual = after.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+        assert_eq!(actual[14].as_str(), Some("Новый & \"vendor\""));
+        assert_eq!(actual[15].as_str(), Some("2.0.1"));
+        assert_eq!(
+            actual[16].as_str(),
+            Some("https://example.invalid/catalog?a=1&b=2")
+        );
+        for (i, (old, new)) in original.iter().zip(actual).enumerate() {
+            if ![14, 15, 16].contains(&i) {
+                assert_eq!(old, new, "unrelated property {i}");
+            }
+        }
+        let only_vendor = ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml(
+            &packed.blob,
+            source("<Vendor/>").as_bytes(),
+        )
+        .unwrap();
+        let cleared = brace::parse_row(&inflate_for_test(&only_vendor.blob)).unwrap();
+        let values = cleared.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+        assert_eq!(values[14].as_str(), Some(""));
+        assert_eq!(values[15], actual[15]);
+        assert_eq!(values[16], actual[16]);
+        assert!(
+            ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml(
+                base,
+                source("<Vendor><Unexpected/></Vendor>").as_bytes()
+            )
+            .is_err()
+        );
+        assert!(
+            ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml(
+                base,
+                source("<Version>one</Version><Version>two</Version>").as_bytes()
+            )
+            .is_err()
+        );
+        let mut malformed = before.clone();
+        let mut tuple = &mut malformed;
+        for index in [3, 1, 1] {
+            tuple = &mut tuple.as_list_mut().unwrap()[index];
+        }
+        tuple.as_list_mut().unwrap()[14] = Brace::num(7);
+        let malformed = ibcmd_module_blob::deflate_raw(&brace::serialize_row(&malformed)).unwrap();
+        assert!(
+            ibcmd_metadata_blob::pack_simple_metadata_blob_from_xml(&malformed, edited.as_bytes())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn configuration_default_roles_emit_the_ordered_pair_in_both_policies() {
+        let (identities, graph) = fixture(&["Role", "Role"]);
+        let first = uuid(2);
+        let second = uuid(3);
+        for roles in [vec![], vec![first], vec![second, first]] {
+            let mut properties = ConfigurationBodyProperties::minimal("Demo", 80_327);
+            properties.default_roles = roles.clone();
+            for policy in [
+                SourceOperationPolicy::Bounded,
+                SourceOperationPolicy::Source,
+            ] {
+                let entry = compile_configuration_body_with_policy(
+                    &identities,
+                    &graph,
+                    &profile(),
+                    &properties,
+                    policy,
+                    &mut || Ok(()),
+                )
+                .unwrap();
+                let plain = inflate_for_test(entry.outcome().compiled_payload().unwrap().bytes());
+                let row = ibcmd_restructure::brace::parse_row(&plain).unwrap();
+                let tuple = row.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+                let expected_first = roles
+                    .first()
+                    .map_or_else(|| NIL_UUID.to_owned(), |id| id.to_string());
+                assert_eq!(
+                    tuple[12].as_atom(),
+                    Some(expected_first.as_str()),
+                    "redundant native default Role identity"
+                );
+                let list = tuple[39].as_list().unwrap();
+                assert_eq!(list.len(), roles.len() + 2);
+                assert_eq!(list[0].as_atom(), Some("0"));
+                assert_eq!(list[1].as_atom(), Some(roles.len().to_string().as_str()));
+                for (item, expected) in list[2..].iter().zip(&roles) {
+                    assert_eq!(
+                        item.at(&[2, 1]).unwrap().as_atom(),
+                        Some(expected.to_string().as_str())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn existing_configuration_source_default_role_list_replaces_only_the_pair() {
+        use ibcmd_metadata_blob::{
+            MetadataSourceContext, pack_simple_metadata_blob_from_xml_with_source,
+        };
+        use std::{collections::HashMap, path::PathBuf, sync::Arc};
+        let (identities, graph) = fixture(&["Role", "Role"]);
+        let root = PathBuf::from("in-memory-role-source");
+        let first = uuid(2);
+        let second = uuid(3);
+        let descriptor = |name: &str, id: ObjectUuid| {
+            Arc::new(format!(r#"<MetaDataObject><Role uuid="{id}"><Properties><Name>{name}</Name><Comment/><Synonym/></Properties></Role></MetaDataObject>"#).into_bytes())
+        };
+        let context = MetadataSourceContext::with_preloaded(
+            root.clone(),
+            Arc::new(HashMap::from([
+                (root.join("Roles/First.xml"), descriptor("First", first)),
+                (root.join("Roles/Second.xml"), descriptor("Second", second)),
+                (root.join("Roles/Alias.xml"), descriptor("Alias", second)),
+                (
+                    root.join("Roles/Wrong.xml"),
+                    descriptor("DifferentName", second),
+                ),
+            ])),
+        );
+        let props = ConfigurationBodyProperties::minimal("Demo", 80_327);
+        let entry = compile_configuration_body(&identities, &graph, &profile(), &props).unwrap();
+        let base = entry.outcome().compiled_payload().unwrap().bytes();
+        let root_xml = |members: &str, roles: &str| {
+            format!(
+                r#"<MetaDataObject xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Configuration uuid="{CONFIGURATION_UUID}"><Properties><Name>Demo</Name><Synonym/><Comment/><DefaultRoles>{roles}</DefaultRoles></Properties><ChildObjects>{members}</ChildObjects></Configuration></MetaDataObject>"#
+            )
+        };
+        let item = |name: &str| format!(r#"<xr:Item xsi:type="xr:MDObjectRef">{name}</xr:Item>"#);
+        let members = "<Role>First</Role><Role>Second</Role>";
+        let ordered = item("Role.Second") + &item("Role.First");
+        let changed = pack_simple_metadata_blob_from_xml_with_source(
+            base,
+            root_xml(members, &ordered).as_bytes(),
+            Some(&context),
+        )
+        .unwrap();
+        let before = ibcmd_restructure::brace::parse_row(&inflate_for_test(base)).unwrap();
+        let after = ibcmd_restructure::brace::parse_row(&inflate_for_test(&changed.blob)).unwrap();
+        let original = before.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+        let actual = after.at(&[3, 1, 1]).unwrap().as_list().unwrap();
+        assert_eq!(actual[12].as_atom(), Some(second.to_string().as_str()));
+        assert_eq!(
+            actual[39].at(&[2, 2, 1]).unwrap().as_atom(),
+            Some(second.to_string().as_str())
+        );
+        assert_eq!(
+            actual[39].at(&[3, 2, 1]).unwrap().as_atom(),
+            Some(first.to_string().as_str())
+        );
+        assert_eq!(actual[39].as_list().unwrap().len(), 4);
+        for (i, (old, new)) in original.iter().zip(actual).enumerate() {
+            if i != 12 && i != 39 {
+                assert_eq!(old, new, "unrelated property {i}");
+            }
+        }
+        let cleared = pack_simple_metadata_blob_from_xml_with_source(
+            &changed.blob,
+            root_xml(members, "").as_bytes(),
+            Some(&context),
+        )
+        .unwrap();
+        assert_eq!(
+            ibcmd_restructure::brace::parse_row(&inflate_for_test(&cleared.blob)).unwrap(),
+            before
+        );
+        for (members, roles) in [
+            (members, item("Role.First") + &item("Role.First")),
+            (members, item("Role.Unknown")),
+            (members, item("Catalog.First")),
+            ("<Role>First</Role><Role>First</Role>", item("Role.First")),
+            ("<Role>Wrong</Role>", item("Role.Wrong")),
+            (
+                "<Role>Second</Role><Role>Alias</Role>",
+                item("Role.Second") + &item("Role.Alias"),
+            ),
+            (members, "<Unexpected>Role.First</Unexpected>".into()),
+        ] {
+            assert!(
+                pack_simple_metadata_blob_from_xml_with_source(
+                    base,
+                    root_xml(members, &roles).as_bytes(),
+                    Some(&context)
+                )
+                .is_err(),
+                "invalid default roles: {members} / {roles}"
+            );
+        }
+
+        // Invalid redundant UUID or counted preimage cannot be silently fixed
+        // by accepting an otherwise valid edited source.
+        use ibcmd_restructure::brace::{self, Brace};
+        for (slot, invalid) in [
+            (12, Brace::atom(first.to_string())),
+            (39, Brace::list(vec![Brace::num(0), Brace::num(1)])),
+        ] {
+            let mut malformed = before.clone();
+            let mut tuple = &mut malformed;
+            for index in [3, 1, 1] {
+                tuple = &mut tuple.as_list_mut().unwrap()[index];
+            }
+            tuple.as_list_mut().unwrap()[slot] = invalid;
+            let packed = ibcmd_module_blob::deflate_raw(&brace::serialize_row(&malformed)).unwrap();
+            assert!(
+                pack_simple_metadata_blob_from_xml_with_source(
+                    &packed,
+                    root_xml(members, &ordered).as_bytes(),
+                    Some(&context)
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn configuration_body_is_complete_deterministic_and_inventory_exact() {
         let (identities, graph) = fixture(&ALL_ROOT_FAMILIES);
         let by_kind = |kind: &str| {
@@ -1535,13 +2063,34 @@ mod tests {
         properties.default_language = Some(by_kind("Language"));
         properties.settings_storages[0] = Some(by_kind("SettingsStorage"));
         properties.default_roles = vec![by_kind("Role")];
-        properties.enabled_mobile_functionalities = vec![0, 41];
+        properties.enabled_mobile_functionalities = vec![0, 18, 41];
+        properties.mobile_permission_messages =
+            vec![ibcmd_xml::metadata::ConfigurationMobilePermissionMessage {
+                permission: 12,
+                description: vec![
+                    ("en".into(), "Camera \"permission\"".into()),
+                    ("ru".into(), "Камера".into()),
+                ],
+            }];
 
         let first =
             compile_configuration_body(&identities, &graph, &profile(), &properties).unwrap();
         let second =
             compile_configuration_body(&identities, &graph, &profile(), &properties).unwrap();
         assert_eq!(first, second);
+        let source = compile_configuration_body_with_policy(
+            &identities,
+            &graph,
+            &profile(),
+            &properties,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            first, source,
+            "small bounded and Source outputs must agree exactly"
+        );
         assert_eq!(first.target().key().as_str(), CONFIGURATION_UUID);
         let plain = inflate_for_test(first.outcome().compiled_payload().unwrap().bytes());
         let text = std::str::from_utf8(&plain).unwrap();
@@ -1607,6 +2156,86 @@ mod tests {
         assert_eq!(contained_ids.len(), 7);
         assert_eq!(slot_count, 48);
         assert_eq!(actual_objects, expected_objects);
+    }
+
+    #[test]
+    fn source_configuration_body_preserves_large_authored_text() {
+        let (identities, graph) = fixture(&["Language"]);
+        let mut properties = ConfigurationBodyProperties::minimal("SourcePropertyFixture", 80_327);
+        let mut content = "x".repeat(MAX_CANONICAL_TEXT_BYTES);
+        content.push_str("\"текст\"\r\n終");
+        properties.detailed_information = vec![ConfigurationLocalizedString::new("en", &content)];
+        properties.comment = content.clone();
+
+        assert!(matches!(
+            compile_configuration_body(&identities, &graph, &profile(), &properties),
+            Err(SpecialEntryBuildError::InvalidConfigurationModel { reason })
+                if reason.contains("Properties/Comment") && reason.contains("exceeding")
+        ));
+        let entry = compile_configuration_body_with_policy(
+            &identities,
+            &graph,
+            &profile(),
+            &properties,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let packed = entry.outcome().compiled_payload().unwrap();
+        let plain = inflate_for_test(packed.bytes());
+        let text = std::str::from_utf8(&plain).unwrap();
+        let expected = format!("\"{}\"", content.replace('"', "\"\""));
+        assert_eq!(text.matches(&expected).count(), 2);
+        assert!(text.contains(&format!("{{1,\"en\",{expected}}}")));
+        let root = braced_fields(text.trim_start_matches('\u{feff}'));
+        assert_eq!(root.len(), 11);
+        let fields = properties_tuple_fields(text);
+        use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as Layout;
+        assert_eq!(fields.len(), 61);
+        assert_eq!(
+            fields[Layout::DETAILED_INFORMATION],
+            format!("{{1,\"en\",{expected}}}").replace("\r\n", "")
+        );
+        assert_eq!(fields[Layout::BRIEF_INFORMATION], "{0}");
+
+        properties.comment.clear();
+        assert!(matches!(
+            compile_configuration_body(&identities, &graph, &profile(), &properties),
+            Err(SpecialEntryBuildError::InvalidConfigurationModel { reason })
+                if reason.contains("Properties/DetailedInformation[0]/content")
+        ));
+        properties.detailed_information.clear();
+        properties.mobile_permission_messages =
+            vec![ibcmd_xml::metadata::ConfigurationMobilePermissionMessage {
+                permission: 12,
+                description: vec![("ru".into(), content.clone())],
+            }];
+        assert!(matches!(
+            compile_configuration_body(&identities, &graph, &profile(), &properties),
+            Err(SpecialEntryBuildError::InvalidConfigurationModel { reason })
+                if reason.contains("permissionMessage[0]/content")
+        ));
+        let entry = compile_configuration_body_with_policy(
+            &identities,
+            &graph,
+            &profile(),
+            &properties,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let plain = inflate_for_test(entry.outcome().compiled_payload().unwrap().bytes());
+        let text = std::str::from_utf8(&plain).unwrap();
+        assert_eq!(text.matches(&format!("{{1,\"ru\",{expected}}}")).count(), 2);
+        properties.mobile_permission_messages[0]
+            .description
+            .push(("ru".into(), "duplicate".into()));
+        assert!(matches!(
+            compile_configuration_body_with_policy(&identities, &graph, &profile(), &properties,
+                SourceOperationPolicy::Source, &mut || Ok(())),
+            Err(SpecialEntryBuildError::InvalidConfigurationModel { reason })
+                if reason.contains("duplicates language `ru`")
+        ));
     }
 
     #[test]

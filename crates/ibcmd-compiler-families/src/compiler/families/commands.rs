@@ -296,6 +296,28 @@ pub fn compile_command_metadata(
     axes: &CompileAxes,
     profile: &CommandMetadataProfile,
 ) -> Result<StoragePatchEntry, CommandMetadataBuildError> {
+    compile_command_metadata_with_policy(
+        validated,
+        graph,
+        object_uuid,
+        axes,
+        profile,
+        ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Compiles with an explicit source resource policy; native admission is unchanged.
+pub fn compile_command_metadata_with_policy(
+    validated: &ValidatedConfiguration<'_>,
+    graph: &BootstrapGraph,
+    object_uuid: ObjectUuid,
+    axes: &CompileAxes,
+    profile: &CommandMetadataProfile,
+    policy: ibcmd_core::source_policy::SourceOperationPolicy,
+    check: &mut dyn FnMut() -> std::result::Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> Result<StoragePatchEntry, CommandMetadataBuildError> {
+    check()?;
     validate_coordinates(graph, axes, profile)?;
     let object_index = validated
         .graph()
@@ -318,14 +340,22 @@ pub fn compile_command_metadata(
         .primary_object_entry(object_uuid)
         .ok_or(CommandMetadataBuildError::MissingPrimaryRoute(object_uuid))?;
     let bytes = encode_command_metadata_blob(&value, profile)?;
-    let provenance = StorageProvenance::new(&format!(
-        "bootstrap:{}:metadata:{}",
-        profile.profile_id,
-        profile.family.as_str()
-    ))?;
+    let provenance = StorageProvenance::new_with_policy(
+        &format!(
+            "bootstrap:{}:metadata:{}",
+            profile.profile_id,
+            profile.family.as_str()
+        ),
+        policy,
+        check,
+    )?;
     Ok(StoragePatchEntry::new(
-        StoragePatchTarget::new(route.key().clone(), MultipartIdentity::single(), provenance),
-        StoragePatchOutcome::compiled(bytes)?,
+        StoragePatchTarget::new(
+            route.key().try_clone_owned(check)?,
+            MultipartIdentity::single(),
+            provenance,
+        ),
+        StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)?,
     ))
 }
 

@@ -23,8 +23,6 @@ use crate::mssql_extensions::{MssqlExtensionInfo, list_extensions};
 use crate::sql::{SqlExec, SqlOptions};
 
 /// Bounds of a staged namespace (the activation layer's).
-const MAX_STAGED_ROWS: usize = 100_000;
-const MAX_STAGED_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Serialize)]
 pub struct MssqlExtensionDumpReport {
@@ -196,13 +194,11 @@ pub(crate) fn fetch_extension_image(
             "{}__",
             extension_namespace_prefix(extension.physical_registry_id)
         );
-        crate::mssql_dump::fetch_extension_activation_rows(
+        crate::mssql_dump::fetch_extension_activation_rows_unbounded(
             sql,
             database,
             "ConfigCASSave",
             &prefix,
-            MAX_STAGED_ROWS,
-            MAX_STAGED_BYTES,
         )?
         .into_iter()
         .map(|row| {
@@ -258,7 +254,11 @@ pub(crate) fn staged_cas_rows(
         if part_no != 0 {
             bail!("staged row {logical_name:?} has PartNo {part_no}; only PartNo 0 is supported");
         }
-        let hash = CasHash::for_packed_bytes(&packed);
+        let hash = CasHash::for_packed_bytes_checked(&packed, &mut || {
+            crate::cancel::check().map_err(|error| {
+                crate::mssql_dump::cas::CasGraphError::Interrupted(error.to_string())
+            })
+        })?;
         if logical_name == "configinfo" {
             root = Some(hash);
         }

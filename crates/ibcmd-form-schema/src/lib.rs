@@ -9,7 +9,28 @@
 //! depends on none of them, so it builds once and in parallel with the root
 //! crate.
 
+mod control_kind;
+pub use control_kind::FormControlKind;
+mod control_frame;
+pub use control_frame::{
+    FormControlFramingSchema, FormControlMemberKind, FormEmbeddedControlKind,
+    FormGroupLocalizedTextRole,
+};
+mod event_collection;
+pub use event_collection::{FormEventCollectionSchema, FormEventHandlerSlots};
+mod body_envelope;
 pub mod embedded_spreadsheet;
+mod root_records;
+pub use root_records::{
+    FormRootObjectActionDefaults, FormRootPropertyKind, FormRootTrailerRecords,
+    FormRootTrailerRole, FormRootVariant,
+};
+mod root_prefix;
+pub use body_envelope::{
+    FormBodyEnvelopeSchema, FormBodyFieldRole, FormBodyRootKind, form_body_initial_footer,
+    form_body_section_records,
+};
+pub use root_prefix::{FormRootMemberKind, FormRootPrefixSchema};
 
 /// Placeholder for a trailing member a short record or property-bag revision
 /// does not carry.  Deliberately unparseable as a 1C scalar, quoted string or
@@ -40,10 +61,16 @@ pub fn is_empty_form_data_path(path: &str) -> bool {
 }
 
 mod root_v85_trailer;
-pub use root_v85_trailer::{FormRootV85TrailerMember, FormRootV85TrailerSchema};
+pub use root_v85_trailer::{
+    FormRootV85AppendedRole, FormRootV85TrailerMember, FormRootV85TrailerSchema,
+};
 
 mod table_hierarchy;
 pub use table_hierarchy::FormTableHierarchyPanelLocationSchema;
+mod modern_scalars;
+pub use modern_scalars::{
+    MODERN_FORM_SCALARS, ModernScalarMember, ModernScalarRule, complete_modern_scalar_child_order,
+};
 
 /// Selection's boolean Use member in a settings-composer binding. Both
 /// public deep-binding native records store this member after Settings/Selection.
@@ -2002,12 +2029,39 @@ pub struct FormCommandSchema<'a> {
 
 impl<'a> FormCommandSchema<'a> {
     pub const ACTION_XML_NAME: &'static str = "Action";
+    pub const LEGACY_REVISION: &'static str = "9";
+    pub const MODERN_REVISION: &'static str = "11";
     pub const ACTION_BINDING_COUNT_SLOT: usize = 15;
     pub const PRIMARY_ACTION_CALL_TYPE_SLOT: usize = 16;
 
     /// Number of members in an 8.3.27 command with the given action-binding count.
     pub fn member_count_8_3_27(bindings: usize) -> Option<usize> {
         19usize.checked_add(bindings.checked_sub(1)?.checked_mul(2)?)
+    }
+
+    /// Validate the revision-specific command length and modern trailing
+    /// ActionPurpose/SelectedRowsUse without accepting the truncated layout.
+    pub fn exact_member_layout(fields: &[&str], bindings: usize) -> bool {
+        let Some(member_count) = Self::member_count_8_3_27(bindings) else {
+            return false;
+        };
+        if fields
+            .get(Self::ACTION_BINDING_COUNT_SLOT)
+            .and_then(|field| field.trim().parse::<usize>().ok())
+            != Some(bindings)
+        {
+            return false;
+        }
+        match fields.first().map(|field| field.trim()) {
+            Some(Self::LEGACY_REVISION) => fields.len() == member_count,
+            Some(Self::MODERN_REVISION) => {
+                member_count.checked_add(2) == Some(fields.len())
+                    && fields[member_count..]
+                        .iter()
+                        .all(|field| matches!(field.trim(), "0" | "1" | "2"))
+            }
+            _ => false,
+        }
     }
 
     /// Slot 15 is the command's action-binding count, and each binding past
@@ -2029,15 +2083,12 @@ impl<'a> FormCommandSchema<'a> {
         picture_value: &[&str],
         picture_reference: &[&str],
     ) -> Option<Self> {
-        if !matches!(fields.first().map(|field| field.trim()), Some("9" | "11")) {
-            return None;
-        }
         let bindings = fields
             .get(Self::ACTION_BINDING_COUNT_SLOT)
             .and_then(|field| field.trim().parse::<usize>().ok())
             .filter(|bindings| *bindings >= 1)?;
         let member_count = Self::member_count_8_3_27(bindings)?;
-        if fields.len() != member_count {
+        if !Self::exact_member_layout(fields, bindings) {
             return None;
         }
         for index in 0..bindings.checked_sub(1)? {
@@ -2074,7 +2125,10 @@ impl<'a> FormCommandSchema<'a> {
             return None;
         }
 
-        let current_row_use = match fields.last().map(|field| field.trim()) {
+        let current_row_use = match fields
+            .get(member_count.checked_sub(1)?)
+            .map(|field| field.trim())
+        {
             Some("0") => Some(FormCommandCurrentRowUse::Use),
             Some("1") => Some(FormCommandCurrentRowUse::DontUse),
             Some("2") => None,
@@ -2283,6 +2337,20 @@ impl FormRootMobileDeviceCommandBarContentSchema {
     /// previously required matched none of the 25-trailer forms among them,
     /// silently dropping the whole block.
     pub const CONTENT_TRAILER_SLOT: usize = 22;
+    pub const COUNT_SLOT: usize = 1;
+    pub const FIRST_ITEM_SLOT: usize = 2;
+    pub fn item_id<'a>(presentation: &str, value: &[&'a str]) -> Option<&'a str> {
+        match value {
+            [kind, id]
+                if presentation.trim() == "\"\""
+                    && kind.trim() == "\"N\""
+                    && id.trim().parse::<u64>().is_ok() =>
+            {
+                Some(id.trim())
+            }
+            _ => None,
+        }
+    }
 
     /// The content block is validated against the trailer's declared
     /// optional-block count, not against a fixed trailer length.
@@ -4527,21 +4595,8 @@ impl FormFieldSchema {
     }
 
     pub fn supports_item_tag(item_tag: &str) -> bool {
-        matches!(
-            item_tag,
-            "LabelField"
-                | "InputField"
-                | "CheckBoxField"
-                | "PictureField"
-                | "RadioButtonField"
-                | "SpreadSheetDocumentField"
-                | "TextDocumentField"
-                | "CalendarField"
-                | "GraphicalSchemaField"
-                | "HTMLDocumentField"
-                | "FormattedDocumentField"
-                | "PeriodField"
-        )
+        FormControlKind::from_xml_tag(item_tag)
+            .is_some_and(FormControlKind::is_legacy_standard_field)
     }
 
     pub fn from_raw_layout(
@@ -6194,7 +6249,7 @@ pub struct FormCommandBarSchema;
 
 impl FormCommandBarSchema {
     pub const OPTIONS_SLOT: usize = 20;
-    const CHILD_COUNT_SLOT: usize = 21;
+    const CHILD_COUNT_SLOT: usize = FormControlFramingSchema::GROUP_CHILD_COUNT_SLOT;
     const ENABLED_SLOT: usize = 10;
     const WIDTH_SLOT: usize = 12;
     const HEIGHT_SLOT: usize = 13;
@@ -6566,6 +6621,10 @@ impl FormRootPropertyBagSchema {
 
     pub const fn entry_count(self) -> usize {
         self.entry_count
+    }
+
+    pub const fn value_slot(self, entry_index: usize) -> usize {
+        Self::FIRST_ENTRY_SLOT + entry_index * 2 + 1
     }
 
     pub const fn key_slot(self, entry_index: usize) -> usize {

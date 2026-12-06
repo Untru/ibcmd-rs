@@ -41,6 +41,14 @@ Importing that classic source with explicit1529 must still fail. The test
 compares all `1Cv8.1CD` bytes before and after that refusal. It also verifies
 that no user-visible XML tree was added to the EDT project.
 
+This was the earlier measured verification policy, superseded for the exact
+stored-empty standard appearance Picture by the subsequent actual native
+1529 import controls in #817. See
+`../../replace-native-configuration-operations/evidence/dcs-parameter-storage-canonicalization-20261203.md`
+and `../../replace-native-configuration-operations/evidence/ci-cache-edt-regressions-20261203.md`.
+The former cross-build refusal is now an exact native positive readback;
+an unknown picture attribute remains an atomic refusal.
+
 These are exporter and real file-import verification results against pinned
 native source. They are not a claim of a new native apply run, live PostgreSQL
 acceptance or full ERP UH performance measurement. Those separate #773 items

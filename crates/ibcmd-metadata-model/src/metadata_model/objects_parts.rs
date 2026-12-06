@@ -7,15 +7,11 @@
 //! simple-objects track (`types.rs`, `attribute.rs`); they are reached only
 //! through the functions of `shared` below.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
-
 use anyhow::{Context, Result, anyhow, bail};
 
 use super::{line_number_marker, standard_markers};
 use crate::metadata_model::brace::{Brace, NIL_UUID};
-use crate::metadata_model::xml::{Element, MetadataXml};
+use crate::metadata_model::xml::Element;
 use crate::metadata_model::{DescriptorContext, ObjectXml, localized, md_base, native_text};
 use ibcmd_restructure::brace_list;
 
@@ -50,6 +46,12 @@ const LOCALIZED_STRING: &str = "87024738-fc2a-4436-ada1-df79d395c424";
 pub struct Compat(pub u32, pub u32, pub u32);
 
 impl Compat {
+    /// The shared descriptor revision boundary used by the writer and reader.
+    #[doc(hidden)]
+    pub fn since_8_5_1(self) -> bool {
+        self >= Self(8, 5, 1)
+    }
+
     /// `Version8_3_24` -> `Compat(8, 3, 24)`.
     #[doc(hidden)]
     pub fn parse(text: &str) -> Option<Self> {
@@ -66,51 +68,18 @@ impl Compat {
     }
 }
 
-/// The compatibility mode of the tree's `Configuration.xml`, read once per
-/// state of the file. `DontUse` (or no file) means the platform's own: the
+/// The compatibility mode of the same immutable indexed descriptor tree.
+/// `DontUse` (or no configuration) means the platform's own: the
 /// release the registry maps the XML dialect to.
 #[doc(hidden)]
 pub fn compatibility(context: &DescriptorContext) -> Compat {
-    type Key = (PathBuf, Option<std::time::SystemTime>, u64);
-    static CACHE: OnceLock<Mutex<HashMap<Key, Compat>>> = OnceLock::new();
-    let path = context.root.join("Configuration.xml");
-    let metadata = std::fs::metadata(&path).ok();
-    let key: Key = (
-        path.clone(),
-        metadata
-            .as_ref()
-            .and_then(|metadata| metadata.modified().ok()),
-        metadata
-            .as_ref()
-            .map(|metadata| metadata.len())
-            .unwrap_or_default(),
-    );
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(value) = cache.lock().ok().and_then(|map| map.get(&key).copied()) {
-        return value;
-    }
     let [major, minor, patch] = context.platform().release();
-    let default = Compat(major, minor, patch);
-    let value = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| MetadataXml::parse(&bytes).ok())
-        .and_then(|doc| {
-            doc.object()
-                .ok()
-                .and_then(|object| {
-                    object
-                        .path(&["Properties", "CompatibilityMode"])
-                        .or_else(|| {
-                            object.path(&["Properties", "ConfigurationExtensionCompatibilityMode"])
-                        })
-                })
-                .and_then(|mode| Compat::parse(&mode.text))
-        })
-        .unwrap_or(default);
-    if let Ok(mut map) = cache.lock() {
-        map.insert(key, value);
-    }
-    value
+    context
+        .index
+        .compatibility_mode
+        .as_deref()
+        .and_then(Compat::parse)
+        .unwrap_or(Compat(major, minor, patch))
 }
 
 #[expect(
@@ -150,7 +119,7 @@ impl<'a> Obj<'a> {
 
     /// Compatibility 8.5.1 or later.
     pub fn since_8_5_1(&self) -> bool {
-        self.compat >= Compat(8, 5, 1)
+        self.compat.since_8_5_1()
     }
 
     pub fn kind(&self) -> &str {
@@ -1431,6 +1400,10 @@ mod tests {
     fn enum_value_colours_are_auto_or_palette() {
         assert_eq!(text(&enum_value_color("auto").unwrap()), "{4,4,{0},4}");
         assert_eq!(text(&enum_value_color("pal:Red").unwrap()), "{4,4,{2},5}");
+        assert_eq!(
+            text(&enum_value_color("pal:Violet").unwrap()),
+            "{4,4,{8},5}"
+        );
         assert!(enum_value_color("web:Red").is_err());
     }
 

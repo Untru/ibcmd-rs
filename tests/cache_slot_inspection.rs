@@ -278,6 +278,14 @@ fn actual_exchange_plan_retains_conditional_not_stored_and_present_tail() {
         let (record, _) = owner_record(&f.row).unwrap();
         let i = RecordMap::inspect("ExchangePlan", record).unwrap();
         for branch in i.observations() {
+            let node = branch
+                .slots()
+                .iter()
+                .find(|slot| slot.role() == OwnerSlotRole::ThisNode)
+                .unwrap();
+            assert_eq!(node.role().name(), Some("ThisNode"));
+            assert_eq!(node.presence(), SlotPresence::Present);
+            assert_eq!(node.actual()[0].as_atom(), Some(OWN_UUID));
             let tail = branch.slots().last().unwrap();
             assert_eq!(tail.role(), OwnerSlotRole::Constant(1));
             assert_eq!(tail.gates(), &[SlotGate::Modern]);

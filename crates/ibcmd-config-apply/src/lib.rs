@@ -6,7 +6,10 @@
 //! root re-exports each at its old path. The developer command,
 //! `run_command`, stays in the root.
 
+pub mod file_apply;
 pub mod mssql_config_apply;
+pub mod portable;
+pub mod postgres_apply;
 pub mod restructure;
 pub mod snapshot;
 
@@ -29,3 +32,14 @@ pub use ibcmd_metadata_model::brace_list;
 // The scratch-path guard of the moved unit tests; a copy of `ibcmd-filedb`'s.
 #[cfg(test)]
 mod test_scratch;
+
+#[cfg(test)]
+#[path = "../tests/support/styles.rs"]
+mod style_fixture;
+
+#[cfg(test)]
+#[path = "../tests/support/role_rights.rs"]
+mod role_fixture;
+#[cfg(test)]
+#[path = "../tests/support/templates.rs"]
+mod template_fixture;

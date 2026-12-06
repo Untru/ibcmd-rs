@@ -1,7 +1,22 @@
 //! Shared native descriptor layouts and extension adoption identities.
 
+pub mod adoption;
+pub use ibcmd_schema::extension_adoption::{
+    ExtensionHeaderLayout as MetadataHeaderLayout, HeaderSpelling,
+};
+mod tabular_section;
+pub use tabular_section::LineNumberLength;
+mod enumeration;
+pub use enumeration::enumeration_values;
+mod owned_form;
+pub use owned_form::{
+    OwnedFormEnvelope, OwnedFormRecord, OwnedForms, owned_command_members, owned_form_record,
+    owned_form_record_for, owned_form_record_with_envelope, owned_forms, owner_collections,
+    validate_complete_member_collections,
+};
+
 /// How a family wraps a tabular section record `{11,...}`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TsWrapper {
     /// `{v,<ts>}`
     Bare(i64),
@@ -156,7 +171,14 @@ pub const TS_ATTRIBUTES: &str = "888744e1-b616-11d4-9436-004095e12fc7";
 
 // Enumerations as the rows store them.
 pub const EDIT_TYPE: Codes = &[("InList", 0), ("InDialog", 1), ("BothWays", 2)];
-pub const CHOICE_MODE: Codes = &[("FromForm", 0), ("QuickChoice", 1), ("BothWays", 2)];
+pub const CHOICE_MODE_FROM_FORM: i64 = 0;
+pub const CHOICE_MODE_QUICK_CHOICE: i64 = 1;
+pub const CHOICE_MODE_BOTH_WAYS: i64 = 2;
+pub const CHOICE_MODE: Codes = &[
+    ("FromForm", CHOICE_MODE_FROM_FORM),
+    ("QuickChoice", CHOICE_MODE_QUICK_CHOICE),
+    ("BothWays", CHOICE_MODE_BOTH_WAYS),
+];
 pub const CODE_TYPE: Codes = &[("Number", 0), ("String", 1)];
 pub const DEFAULT_PRESENTATION: Codes = &[("AsCode", 0), ("AsDescription", 1)];
 /// A Task has no code, so its own set is `AsNumber`, `AsDescription`, and its
@@ -880,8 +902,9 @@ static BUSINESS_PROCESS: Layout = Layout {
     ],
 };
 
-/// Task, tag 33, 52 slots, six collections. Slots 13 and 14 are nil in
-/// every row but one (BSP 8.5 `ЗадачаИсполнителя`), and no XML carries them.
+/// Task, tag 33, 52 slots, six collections. The two reserved UUID positions
+/// have no XML representation. Native CF promotion may preserve their atoms;
+/// first-publication equality handles only the measured dormant positions.
 static TASK: Layout = Layout {
     slots: &[
         Tag(33, 33, 33),

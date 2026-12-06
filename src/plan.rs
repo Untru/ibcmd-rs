@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use quick_xml::Reader;
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesRef, BytesStart, Event};
 use serde::{Deserialize, Serialize};
 
 use crate::source::{SourceFile, SourceKind, SourceManifest, scan_sources_with_prefixes};
@@ -1380,6 +1380,15 @@ fn parse_xml_path_shape(xml: &[u8]) -> Result<XmlPathShape> {
                     value.text.push_str(text.xml_content()?.as_ref());
                 }
             }
+            Ok(Event::GeneralRef(reference)) => {
+                append_xml_reference(
+                    &mut values
+                        .last_mut()
+                        .context("XML reference outside an element")?
+                        .text,
+                    &reference,
+                )?;
+            }
             Ok(Event::CData(text)) => {
                 if let Some(value) = values.last_mut() {
                     value.text.push_str(text.xml_content()?.as_ref());
@@ -1396,6 +1405,26 @@ fn parse_xml_path_shape(xml: &[u8]) -> Result<XmlPathShape> {
         }
     }
     Ok(shape)
+}
+
+/// quick-xml emits references separately from Text. Resolve exactly one
+/// standard XML entity or character reference; never drop unknown text or
+/// expand a document-defined entity. Escaped literal reference spellings
+/// remain literal in the comparison value.
+fn append_xml_reference(text: &mut String, reference: &BytesRef<'_>) -> Result<()> {
+    if let Some(character) = reference.resolve_char_ref()? {
+        anyhow::ensure!(
+            matches!(character, '\u{9}' | '\u{a}' | '\u{d}' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'),
+            "invalid XML character reference"
+        );
+        text.push(character);
+    } else {
+        let name = reference.decode()?;
+        let value =
+            quick_xml::escape::resolve_xml_entity(&name).context("unknown XML entity reference")?;
+        text.push_str(value);
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_indexed_xml_values(xml: &[u8]) -> Result<BTreeMap<String, String>> {
@@ -1451,6 +1480,14 @@ pub(crate) fn parse_indexed_xml_values(xml: &[u8]) -> Result<BTreeMap<String, St
                 if let Some(current) = text_stack.last_mut() {
                     current.push_str(text.xml_content()?.as_ref());
                 }
+            }
+            Ok(Event::GeneralRef(reference)) => {
+                append_xml_reference(
+                    text_stack
+                        .last_mut()
+                        .context("XML reference outside an element")?,
+                    &reference,
+                )?;
             }
             Ok(Event::CData(text)) => {
                 if let Some(current) = text_stack.last_mut() {
@@ -1938,6 +1975,40 @@ mod tests {
             values.get("Form[1]/Commands[1]/Command[2]/Representation[1]"),
             Some(&"TextPicture".to_string())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn xml_source_comparison_preserves_general_character_references() -> anyhow::Result<()> {
+        // Native WebSocket header text can contain quotes, ampersands and
+        // escaped arbitrary Unicode. CDATA and entity text carry the same
+        // character values, not a different descriptor. Entity text must
+        // be resolved exactly once, and unsupported entities must refuse.
+        let escaped = br#"<root><Header>quote &quot; test &amp; &lt; &gt; &apos; &#1040; &#x0411; &amp;quot;</Header></root>"#;
+        let cdata =
+            "<root><Header><![CDATA[quote \" test & < > ' А Б &quot;]]></Header></root>".as_bytes();
+        let expected = "quote \" test & < > ' А Б &quot;";
+        let indexed = parse_indexed_xml_values(escaped)?;
+        assert_eq!(
+            indexed.get("root[1]/Header[1]").map(String::as_str),
+            Some(expected)
+        );
+        assert_eq!(indexed, parse_indexed_xml_values(cdata)?);
+        let shape = parse_xml_path_shape(escaped)?;
+        assert_eq!(
+            shape.paths["root/Header"].fingerprints,
+            parse_xml_path_shape(cdata)?.paths["root/Header"].fingerprints
+        );
+        let different = br#"<root><Header>quote &apos; test &amp; &lt; &gt; &apos; &#1040; &#x0411; &amp;quot;</Header></root>"#;
+        assert_ne!(indexed, parse_indexed_xml_values(different)?);
+        for invalid in [
+            br#"<root>&unknown;</root>"#.as_slice(),
+            br#"<root>&#0;</root>"#.as_slice(),
+            br#"<root>&#x1;</root>"#.as_slice(),
+        ] {
+            assert!(parse_indexed_xml_values(invalid).is_err());
+            assert!(parse_xml_path_shape(invalid).is_err());
+        }
         Ok(())
     }
 

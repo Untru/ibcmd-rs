@@ -12,6 +12,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, anyhow, bail};
+pub use ibcmd_schema::configuration_root::{
+    ConfigurationDefaultRolesLayout, ConfigurationTextPropertiesLayout,
+};
 
 use super::{
     ConfigurationShape, DESIGN_TIME_REFERENCE_CLASS_ID, FUNCTIONALITIES, SECTIONS,
@@ -19,11 +22,13 @@ use super::{
     permissions_of,
 };
 use crate::metadata_model::brace::{Brace, NIL_UUID, serialize};
-use crate::metadata_model::export::values::{header, localized_element, reference_name};
+use crate::metadata_model::export::values::{Header, header, localized_element, reference_name};
 use crate::metadata_model::export::{
     Build, ExportContext, ObjectNames, atom, el, item, leaf, list, number, short, string, xml_text,
 };
 use crate::metadata_model::xml::Element;
+
+pub use ibcmd_schema::configuration_root::UnsignedConfigurationFooter;
 
 /// The row taken apart: its identity, the seven sections' contained objects
 /// and slots, and the properties tuple.
@@ -34,7 +39,10 @@ struct RootRow<'a> {
     /// (kind, uuids) of every non-empty slot, in stored order.
     objects: Vec<(&'static str, Vec<String>)>,
     tuple: &'a [Brace],
+    /// Actual slots validated by the section-specific reader.
+    membership_slots: Vec<&'a Brace>,
     shape: ConfigurationShape,
+    properties_header: Header,
 }
 
 fn identity_of(node: &Brace) -> Result<String> {
@@ -78,7 +86,9 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
     }
     let mut contained = Vec::with_capacity(SECTIONS.len());
     let mut objects = Vec::new();
+    let mut membership_slots = Vec::new();
     let mut tuple = None;
+    let mut properties_header = None;
     for (index, section) in SECTIONS.iter().enumerate() {
         let node = list(item(items, 3 + index)?)?;
         let class_id = atom(item(node, 0)?)?;
@@ -99,8 +109,13 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
                 tuple = Some(properties);
                 // The properties header is keyed by the module group.
                 let first = list(item(properties, 1)?)?;
+                if atom(item(first, 0)?)? != "0" {
+                    bail!("the Configuration header wrapper does not open with 0");
+                }
                 let head = header(item(first, 1)?)?;
-                (head.uuid.to_ascii_lowercase(), &body[2..])
+                let object_id = head.uuid.to_ascii_lowercase();
+                properties_header = Some(head);
+                (object_id, &body[2..])
             }
             Wrapper::Directory => {
                 if atom(item(body, 0)?)? != "6" {
@@ -144,6 +159,7 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
             );
         }
         for slot in slots {
+            membership_slots.push(slot);
             let slot = list(slot)?;
             let class_id = atom(item(slot, 0)?)?;
             let n = number(item(slot, 1)?)? as usize;
@@ -185,8 +201,189 @@ fn read_row(row: &Brace) -> Result<RootRow<'_>> {
         contained,
         objects,
         tuple,
+        membership_slots,
         shape,
+        properties_header: properties_header
+            .ok_or_else(|| anyhow!("the Configuration row has no properties header"))?,
     })
+}
+
+/// Whether two Configuration descriptors differ only in declared membership
+/// and measured unsigned footer stamps. Compare all other stored fields,
+/// including wrappers and properties; only the actual slots identified by
+/// the schema's section reader may vary.
+pub fn configuration_nonmembership_unchanged(before: &Brace, after: &Brace) -> Result<bool> {
+    compare_configuration_shell(before, after, false)
+}
+
+/// Exact ordered main-configuration default Role UUIDs. The redundant first
+/// member must agree and every target must be uniquely declared in the same
+/// root. Do not resolve a reference using another generation's names.
+pub fn configuration_default_role_ids(row: &Brace) -> Result<Vec<String>> {
+    use ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout as Layout;
+    let root = read_row(row)?;
+    let mut declared = BTreeSet::new();
+    let mut groups = root
+        .objects
+        .iter()
+        .filter(|(kind, _)| *kind == Layout::KIND);
+    if let Some((_, ids)) = groups.next()
+        && (groups.next().is_some() || ids.iter().any(|id| !declared.insert(id.as_str())))
+    {
+        bail!("default Role target membership is ambiguous");
+    }
+    let source = list(item(root.tuple, Layout::REFERENCES)?)?;
+    let [tag, count, entries @ ..] = source else {
+        bail!("default Role list has no complete envelope");
+    };
+    let count = usize::try_from(number(count)?)?;
+    if atom(tag)? != Layout::LIST_TAG || count != entries.len() {
+        bail!("default Role list count or tag is invalid");
+    }
+    let mut roles = Vec::new();
+    roles.try_reserve_exact(count)?;
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        let [marker, class, target] = list(entry)? else {
+            bail!("default Role reference has an unknown envelope");
+        };
+        let [target_tag, id] = list(target)? else {
+            bail!("default Role target has an unknown envelope");
+        };
+        let id = atom(id)?.to_ascii_lowercase();
+        if string(marker)? != Layout::REFERENCE_MARKER
+            || atom(class)? != Layout::REFERENCE_CLASS_ID
+            || atom(target_tag)? != Layout::TARGET_TAG
+            || !ibcmd_1c_text::is_uuid_like_ascii(id.as_bytes())
+            || id == NIL_UUID
+            || !declared.contains(id.as_str())
+            || !seen.insert(id.clone())
+        {
+            bail!(
+                "default Role target is invalid, duplicated or not declared in this Configuration"
+            );
+        }
+        roles.push(id);
+    }
+    if atom(item(root.tuple, Layout::FIRST_ROLE)?)?.to_ascii_lowercase()
+        != roles.first().map_or(NIL_UUID, String::as_str)
+    {
+        bail!("first default Role identity disagrees with the ordered list");
+    }
+    Ok(roles)
+}
+
+/// Compare all root fields other than actual membership slots and the two
+/// explicitly validated default Role fields. An unrelated root property or
+/// unrecognized footer cannot be hidden by a default-Role change.
+pub fn configuration_nonmembership_except_default_roles_unchanged(
+    before: &Brace,
+    after: &Brace,
+) -> Result<bool> {
+    configuration_default_role_ids(before)?;
+    configuration_default_role_ids(after)?;
+    compare_configuration_shell(before, after, true)
+}
+
+fn compare_configuration_shell(
+    before: &Brace,
+    after: &Brace,
+    ignore_default_roles: bool,
+) -> Result<bool> {
+    let previous = read_row(before)?;
+    let next = read_row(after)?;
+    let positions = |row: &RootRow<'_>| {
+        row.membership_slots
+            .iter()
+            .map(|node| std::ptr::from_ref(*node))
+            .collect::<BTreeSet<_>>()
+    };
+    let old_slots = positions(&previous);
+    let new_slots = positions(&next);
+    let defaults = |row: &RootRow<'_>| -> Result<BTreeSet<*const Brace>> {
+        use ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout as Layout;
+        if !ignore_default_roles {
+            return Ok(BTreeSet::new());
+        }
+        Ok(BTreeSet::from([
+            std::ptr::from_ref(item(row.tuple, Layout::FIRST_ROLE)?),
+            std::ptr::from_ref(item(row.tuple, Layout::REFERENCES)?),
+        ]))
+    };
+    let old_defaults = defaults(&previous)?;
+    let new_defaults = defaults(&next)?;
+    let (old_footer, old_prefix) = list(before)?
+        .split_last()
+        .ok_or_else(|| anyhow!("Configuration descriptor footer missing"))?;
+    let (new_footer, new_prefix) = list(after)?
+        .split_last()
+        .ok_or_else(|| anyhow!("Configuration descriptor footer missing"))?;
+    if old_prefix.len() != new_prefix.len()
+        || (old_footer != new_footer
+            && (unsigned_configuration_footer(old_footer).is_none()
+                || unsigned_configuration_footer(new_footer).is_none()))
+    {
+        return Ok(false);
+    }
+    let mut pending = old_prefix.iter().zip(new_prefix).collect::<Vec<_>>();
+    while let Some((left, right)) = pending.pop() {
+        match (
+            old_defaults.contains(&std::ptr::from_ref(left)),
+            new_defaults.contains(&std::ptr::from_ref(right)),
+        ) {
+            (true, true) => continue,
+            (true, false) | (false, true) => return Ok(false),
+            (false, false) => {}
+        }
+        match (
+            old_slots.contains(&std::ptr::from_ref(left)),
+            new_slots.contains(&std::ptr::from_ref(right)),
+        ) {
+            (true, true) => {
+                if list(left)?.first() != list(right)?.first() {
+                    return Ok(false);
+                }
+            }
+            (true, false) | (false, true) => return Ok(false),
+            (false, false) => match (left.as_list(), right.as_list()) {
+                (Some(a), Some(b)) if a.len() == b.len() => pending.extend(a.iter().zip(b)),
+                (None, None) if left == right => {}
+                _ => return Ok(false),
+            },
+        }
+    }
+    Ok(true)
+}
+
+/// Split only a recognized Configuration descriptor envelope. The footer
+/// is deliberately returned unclassified, so callers can distinguish an
+/// unknown/signature-bearing footer from a row of an unrelated layout.
+pub fn configuration_descriptor_footer(row: &Brace) -> Option<(&[Brace], &Brace)> {
+    read_row(row).ok()?;
+    let (footer, prefix) = row.as_list()?.split_last()?;
+    Some((prefix, footer))
+}
+
+/// Read the exact unsigned footer shapes; accept no additional fields,
+/// nonempty string, quoted integer, or unmeasured stamp encoding.
+pub fn unsigned_configuration_footer(footer: &Brace) -> Option<UnsignedConfigurationFooter> {
+    let (header, stamp) = match footer.as_list()? {
+        [header] => (header, None),
+        [header, stamp] => {
+            let [value] = stamp.as_list()? else {
+                return None;
+            };
+            (header, Some(value.as_atom()?))
+        }
+        _ => return None,
+    };
+    let [tag, Brace::Str(first), Brace::Str(second)] = header.as_list()? else {
+        return None;
+    };
+    if !first.is_empty() || !second.is_empty() {
+        return None;
+    }
+    UnsignedConfigurationFooter::from_parts(tag.as_atom()?, stamp)
 }
 
 /// A Configuration row a later platform staged, in the `{68}` shape, whose
@@ -216,7 +413,7 @@ pub fn fold_split_compatibility(row: &Brace) -> Option<(Brace, u32)> {
     if parsed.shape != ConfigurationShape::V68 {
         return None;
     }
-    let compatibility = packed(parsed.tuple, 26).ok()?;
+    let compatibility = stored_compatibility(parsed.tuple).ok()?;
     let extension = packed(parsed.tuple, 43).ok()?;
     if extension <= compatibility {
         return None;
@@ -247,6 +444,68 @@ pub fn top_level_objects(row: &Brace) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
+/// Configuration facts used by service-information writers. The root UUID
+/// identifies the configuration; its properties header identifies the
+/// contained module group and must not replace that UUID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigurationServiceFacts {
+    pub uuid: String,
+    /// Checked contained properties/module-group identity which owns Configuration assets.
+    pub module_group_uuid: String,
+    pub name: String,
+    pub default_language_uuid: String,
+    pub synonym: Brace,
+    pub include_help_in_contents: bool,
+    pub compatibility: u32,
+    /// Top-level child groups in the shared XML metadata order. Each group
+    /// retains the descriptor's own object order.
+    pub children: Vec<(String, Vec<String>)>,
+}
+
+pub fn configuration_service_facts(row: &Brace) -> Result<ConfigurationServiceFacts> {
+    let root = read_row(row)?;
+    let mut children = Vec::with_capacity(root.objects.len());
+    let mut seen = BTreeSet::new();
+    for (kind, objects) in root.objects {
+        let (rank, _) = ibcmd_schema::configuration_root::child_xml_kind(kind)
+            .ok_or_else(|| anyhow!("no XML metadata order for {kind}"))?;
+        if !seen.insert(kind) {
+            bail!("two slots list {kind} objects");
+        }
+        children.push((rank, kind.to_owned(), objects));
+    }
+    children.sort_by_key(|(rank, _, _)| *rank);
+    let module_group_uuid = root.properties_header.uuid.to_ascii_lowercase();
+    let group = ibcmd_core::identity::ObjectUuid::parse(&module_group_uuid)
+        .map_err(|_| anyhow!("Configuration module group has an invalid UUID"))?;
+    if group.to_string() == NIL_UUID {
+        bail!("Configuration module group has a nil UUID");
+    }
+    if children
+        .iter()
+        .any(|(_, _, objects)| objects.iter().any(|object| object == &module_group_uuid))
+    {
+        bail!("Configuration module group conflicts with a declared descriptor identity");
+    }
+    Ok(ConfigurationServiceFacts {
+        uuid: root.uuid,
+        module_group_uuid,
+        name: root.properties_header.name,
+        default_language_uuid: atom(item(
+            root.tuple,
+            ibcmd_schema::configuration_root::DEFAULT_LANGUAGE_SLOT,
+        )?)?
+        .to_ascii_lowercase(),
+        synonym: root.properties_header.synonym,
+        include_help_in_contents: include_help_flag(root.tuple)?.parse()?,
+        compatibility: stored_compatibility(root.tuple)?,
+        children: children
+            .into_iter()
+            .map(|(_, kind, objects)| (kind, objects))
+            .collect(),
+    })
+}
+
 /// What the Configuration row contributes to a name index: itself (under
 /// the name `Configuration`, as the tree's index keys it). The objects it
 /// lists are named by their own rows; `top_level_objects` says which rows
@@ -257,6 +516,13 @@ pub(crate) fn names(row: &Brace) -> Result<ObjectNames> {
         type_definition: None,
         uuid: row.uuid,
         full_name: "Configuration".to_string(),
+        root_reference_name: (!row.properties_header.name.is_empty()).then(|| {
+            format!(
+                "{}{}",
+                ConfigurationTextPropertiesLayout::READABLE_REFERENCE_PREFIX,
+                row.properties_header.name
+            )
+        }),
         children: Vec::new(),
         types: Vec::new(),
         string_types: Vec::new(),
@@ -316,6 +582,10 @@ fn flag(tuple: &[Brace], index: usize) -> Result<&'static str> {
     }
 }
 
+fn include_help_flag(tuple: &[Brace]) -> Result<&'static str> {
+    flag(tuple, 13)
+}
+
 fn code(tuple: &[Brace], index: usize, table: &[(&'static str, &str)]) -> Result<&'static str> {
     let value = atom(item(tuple, index)?)?;
     table
@@ -347,6 +617,10 @@ fn packed(tuple: &[Brace], index: usize) -> Result<u32> {
         .ok_or_else(|| anyhow!("Configuration field {index} holds {value}, not a platform version"))
 }
 
+fn stored_compatibility(tuple: &[Brace]) -> Result<u32> {
+    packed(tuple, 26)
+}
+
 /// The top-level objects by kind in `<ChildObjects>` order, as XML elements.
 fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> {
     let mut groups = Vec::with_capacity(row.objects.len());
@@ -370,7 +644,10 @@ fn child_objects(row: &RootRow<'_>, context: &ExportContext) -> Result<Element> 
             let name = full
                 .strip_prefix(kind)
                 .and_then(|rest| rest.strip_prefix('.'))
-                .filter(|name| !name.is_empty() && !name.contains('.'))
+                // The root collection itself determines ownership. A stored
+                // short name can contain a literal dot; splitting the string
+                // cannot establish metadata nesting.
+                .filter(|name| ibcmd_1c_text::is_source_path_segment(name))
                 .ok_or_else(|| anyhow!("{uuid} is {full}, not a top-level {kind}"))?;
             element.children.push(leaf(kind, name));
         }
@@ -442,12 +719,8 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         }
     }
 
-    // The header, keyed by the module group.
-    let first = list(item(t, 1)?)?;
-    if atom(item(first, 0)?)? != "0" {
-        bail!("the Configuration header wrapper does not open with 0");
-    }
-    let head = header(item(first, 1)?)?;
+    // The header, keyed by the module group, was checked by read_row.
+    let head = &parsed.properties_header;
 
     // Compatibility: fields 26 and 43 hold the same value in every row
     // `root.rs` writes and in every corpus; the 60-field shape is read at 43,
@@ -459,7 +732,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     // in field 43 (80324 and 80327 in the stage of the БСП demo, twice). The
     // platform prints field 26 as `CompatibilityMode` and field 43 as
     // `ConfigurationExtensionCompatibilityMode`.
-    let compat_26 = packed(t, 26)?;
+    let compat_26 = stored_compatibility(t)?;
     let compat_43 = packed(t, 43)?;
     let staged = compat_43 > compat_26
         && shape == ConfigurationShape::V68
@@ -490,7 +763,8 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     };
 
     // Default roles; field 12 keeps the first of them.
-    let roles_node = list(item(t, 39)?)?;
+    use ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout as RolesLayout;
+    let roles_node = list(item(t, RolesLayout::REFERENCES)?)?;
     if atom(item(roles_node, 0)?)? != "0" {
         bail!("the default roles list does not open with 0");
     }
@@ -526,7 +800,7 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
         roles.push(name);
     }
     let main_role = role_uuids.first().map_or(NIL_UUID, String::as_str);
-    expect(t, 12, main_role)?;
+    expect(t, RolesLayout::FIRST_ROLE, main_role)?;
 
     // Use purposes.
     let purposes = list(item(t, 33)?)?;
@@ -786,13 +1060,25 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
                 .map(|role| leaf("xr:Item", role).attr("type", "xr:MDObjectRef")),
         ),
     );
-    push(leaf("Vendor", xml_text(string(item(t, 14)?)?)));
-    push(leaf("Version", xml_text(string(item(t, 15)?)?)));
+    push(leaf(
+        "Vendor",
+        xml_text(string(item(t, ConfigurationTextPropertiesLayout::VENDOR)?)?),
+    ));
+    push(leaf(
+        "Version",
+        xml_text(string(item(
+            t,
+            ConfigurationTextPropertiesLayout::VERSION,
+        )?)?),
+    ));
     push(leaf(
         "UpdateCatalogAddress",
-        xml_text(string(item(t, 16)?)?),
+        xml_text(string(item(
+            t,
+            ConfigurationTextPropertiesLayout::UPDATE_CATALOG_ADDRESS,
+        )?)?),
     ));
-    push(leaf("IncludeHelpInContents", flag(t, 13)?));
+    push(leaf("IncludeHelpInContents", include_help_flag(t)?));
     push(leaf("UseManagedFormInOrdinaryApplication", flag(t, 28)?));
     push(leaf("UseOrdinaryFormInManagedApplication", flag(t, 29)?));
     push(el("AdditionalFullTextSearchDictionaries"));
@@ -904,16 +1190,34 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
     ));
     push(leaf(
         "DefaultLanguage",
-        nil_or_reference(t, 10, "Language", context)?,
+        nil_or_reference(
+            t,
+            ibcmd_schema::configuration_root::DEFAULT_LANGUAGE_SLOT,
+            "Language",
+            context,
+        )?,
     ));
-    // Field 4 is the detailed text, 5 the brief one.
-    push(localized_element("BriefInformation", item(t, 5)?)?);
-    push(localized_element("DetailedInformation", item(t, 4)?)?);
-    push(localized_element("Copyright", item(t, 6)?)?);
-    push(localized_element("VendorInformationAddress", item(t, 7)?)?);
+    // The physical detailed/brief order differs from Designer XML.
+    use ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout as TextLayout;
+    push(localized_element(
+        "BriefInformation",
+        item(t, TextLayout::BRIEF_INFORMATION)?,
+    )?);
+    push(localized_element(
+        "DetailedInformation",
+        item(t, TextLayout::DETAILED_INFORMATION)?,
+    )?);
+    push(localized_element(
+        "Copyright",
+        item(t, TextLayout::COPYRIGHT)?,
+    )?);
+    push(localized_element(
+        "VendorInformationAddress",
+        item(t, TextLayout::VENDOR_INFORMATION_ADDRESS)?,
+    )?);
     push(localized_element(
         "ConfigurationInformationAddress",
-        item(t, 8)?,
+        item(t, TextLayout::CONFIGURATION_INFORMATION_ADDRESS)?,
     )?);
     push(leaf("DataLockControlMode", "Managed"));
     push(leaf("ObjectAutonumerationMode", "NotAutoFree"));
@@ -953,11 +1257,12 @@ pub(crate) fn decode(row: &Brace, context: &ExportContext) -> Result<Element> {
 mod tests {
     use std::fs;
 
-    use super::super::super::brace::parse_row;
+    use super::super::super::brace::{Brace, parse_row};
     use super::super::super::export::{ExportContext, NameIndex, export_descriptor, object_names};
     use super::super::super::objects::parts::compatibility;
     use super::super::super::{DescriptorContext, compile_descriptor};
     use super::super::{FUNCTIONALITIES, SECTIONS};
+    use super::configuration_service_facts;
     use super::top_level_objects;
 
     const NAMESPACES: &str = r#"xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:app="http://v8.1c.ru/8.2/managed-application/core" xmlns:cfg="http://v8.1c.ru/8.1/data/enterprise/current-config" xmlns:cmi="http://v8.1c.ru/8.2/managed-application/cmi" xmlns:ent="http://v8.1c.ru/8.1/data/enterprise" xmlns:lf="http://v8.1c.ru/8.2/managed-application/logform" xmlns:style="http://v8.1c.ru/8.1/data/ui/style" xmlns:sys="http://v8.1c.ru/8.1/data/ui/fonts/system" xmlns:v8="http://v8.1c.ru/8.1/data/core" xmlns:v8ui="http://v8.1c.ru/8.1/data/ui" xmlns:web="http://v8.1c.ru/8.1/data/ui/colors/web" xmlns:win="http://v8.1c.ru/8.1/data/ui/colors/windows" xmlns:xen="http://v8.1c.ru/8.3/xcf/enums" xmlns:xpr="http://v8.1c.ru/8.3/xcf/predef" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance""#;
@@ -1136,9 +1441,34 @@ mod tests {
         ));
         assert_eq!(exported.replace("Version8_3_24", "Version8_3_27"), xml);
         let tree = parse_row(&row).unwrap();
+        let service = configuration_service_facts(&tree).unwrap();
+        assert_eq!(service.uuid, "11111111-1111-1111-1111-111111111111");
+        assert_eq!(service.name, "C");
+        assert!(service.include_help_in_contents);
+        assert_eq!(service.compatibility, 80327);
+        assert_eq!(
+            service.children,
+            [("Language".into(), vec![language_uuid.into()])]
+        );
+        assert_eq!(
+            service.synonym,
+            Brace::List(vec![
+                Brace::num(1),
+                Brace::str("ru"),
+                Brace::str("Конфигурация \"C\""),
+            ])
+        );
+        assert!(configuration_service_facts(&Brace::List(vec![])).is_err());
         let names = object_names("Configuration", &tree).unwrap();
         assert_eq!(names.uuid, "11111111-1111-1111-1111-111111111111");
         assert_eq!(names.full_name, "Configuration");
+        let mut row_names = NameIndex::default();
+        row_names.add(&names);
+        assert_eq!(row_names.name(&names.uuid), Some("Configuration"));
+        assert_eq!(
+            row_names.metadata_reference_name(&names.uuid),
+            Some("Configuration.C")
+        );
         assert_eq!(
             top_level_objects(&tree).unwrap(),
             vec![("Language".to_string(), language_uuid.to_string())]

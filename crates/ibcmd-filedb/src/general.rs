@@ -28,6 +28,22 @@ pub enum Cell {
 
 pub type Row = Vec<Cell>;
 
+/// Version of a record inserted into a newly defined File records object.
+/// Both native eight-byte portions contain the first content generation and
+/// zero-based live-record traversal ordinal (measured File 8.3.27 rebuilds).
+/// The caller must enumerate physical live records, independently of indexes.
+pub fn regenerated_row_version(ordinal: usize) -> Result<[u8; 16]> {
+    let ordinal = u32::try_from(ordinal)
+        .map_err(|_| refused("File record-version ordinal exceeds the native u32 wire field"))?;
+    let mut version = [0; 16];
+    for half in version.chunks_exact_mut(8) {
+        let (generation, sequence) = half.split_at_mut(4);
+        generation.copy_from_slice(&Object::first_written_counter().to_le_bytes());
+        sequence.copy_from_slice(&ordinal.to_le_bytes());
+    }
+    Ok(version)
+}
+
 fn refused(message: impl Into<std::string::String>) -> Error {
     Error::Refused(message.into())
 }
@@ -502,15 +518,49 @@ fn key(table: &Table, index: &IndexDefinition, row: &Row, collation: Collation) 
             .position(|field| field.name == component.name)
             .ok_or_else(|| corrupt("unknown index field"))?;
         let field = &table.fields[at];
-        if field.nullable {
-            return Err(refused(format!(
-                "{}: nullable index encoding needs native evidence",
-                index.name
-            )));
-        }
         let cell = row
             .get(at)
             .ok_or_else(|| refused("index record has too few fields"))?;
+        if field.nullable {
+            // The two exact runtime profiles independently establish the
+            // nullable numeric registration component, the collated variable
+            // text component (including NULL), and non-null boolean values.
+            // A NULL boolean or another layout still needs its own evidence.
+            let numeric =
+                field.kind == FieldKind::Numeric && field.length == 10 && field.precision == 0;
+            let variable_text = field.kind == FieldKind::VarString && field.case_insensitive;
+            let boolean = field.kind == FieldKind::Bool && cell != &Null;
+            if !(numeric || variable_text || boolean) {
+                return Err(refused(format!(
+                    "{}: nullable index encoding needs native evidence",
+                    index.name
+                )));
+            }
+            capacity += 1;
+            if cell == &Null {
+                key.push(0);
+                if numeric {
+                    // A full signed numeric zero payload follows the marker.
+                    let payload_width = field.size() - 1;
+                    key.push(1);
+                    key.resize(key.len() + payload_width - 1, 0);
+                    capacity += payload_width;
+                } else {
+                    // NULL text is followed by an empty collated key, not
+                    // per-component zero-padding. Later key components retain
+                    // their original placement and only the full key pads.
+                    let length = if component.length == 0 {
+                        field.length
+                    } else {
+                        component.length.min(field.length)
+                    };
+                    index::append_text_key(collation, "", &mut key)?;
+                    capacity += length as usize * 3 + 2;
+                }
+                continue;
+            }
+            key.push(1);
+        }
         match (field.kind, cell) {
             (FieldKind::Binary, Binary(bytes)) => {
                 capacity += bytes.len();
@@ -556,13 +606,7 @@ fn key(table: &Table, index: &IndexDefinition, row: &Row, collation: Collation) 
                     component.length.min(field.length)
                 };
                 let text: std::string::String = value.chars().take(length as usize).collect();
-                let encoded = index::config_key(collation, &text, 0)?;
-                let end = encoded
-                    .iter()
-                    .position(|b| *b == 1)
-                    .ok_or_else(|| corrupt("missing collation separator"))?
-                    + 3;
-                key.extend_from_slice(&encoded[..end]);
+                index::append_text_key(collation, &text, &mut key)?;
                 capacity += length as usize * 3 + 2;
             }
             _ => {
@@ -700,10 +744,16 @@ pub(crate) fn replace(
     let size = table.record_size();
     let offsets = layout(table);
     let mut records = Object::open(pager, table.records_page)?;
-    let count = (rows.len() + 1).max(
-        usize::try_from(records.len).map_err(|_| refused("record object exceeds address space"))?
-            / size,
-    );
+    let unwritten = records.len == 0 && rows.is_empty();
+    let count = if unwritten {
+        0
+    } else {
+        (rows.len() + 1).max(
+            usize::try_from(records.len)
+                .map_err(|_| refused("record object exceeds address space"))?
+                / size,
+        )
+    };
     u32::try_from(count).map_err(|_| refused("record count exceeds native width"))?;
     let mut content = vec![
         0;
@@ -730,13 +780,15 @@ pub(crate) fn replace(
             }
         }
     }
-    content[0] = 1;
     let first = if rows.len() + 1 < count {
         rows.len() as u32 + 1
     } else {
         0
     };
-    content[1..5].copy_from_slice(&first.to_le_bytes());
+    if !unwritten {
+        content[0] = 1;
+        content[1..5].copy_from_slice(&first.to_le_bytes());
+    }
     for n in rows.len() + 1..count {
         let at = n * size;
         content[at] = 1;
@@ -783,7 +835,9 @@ pub(crate) fn replace(
         None
     };
     let mut pages = BTreeSet::new();
-    records.rewrite(pager, &content)?;
+    if !unwritten {
+        records.rewrite(pager, &content)?;
+    }
     pages.extend(records.owned_pages());
     if let (Some(object), Some(data)) = (&mut blobs, blob_content) {
         object.rewrite(pager, &data)?;
@@ -799,20 +853,20 @@ pub(crate) fn replace(
 
 pub(crate) fn create(pager: &mut Pager<'_>, definition: &TableDefinition) -> Result<Table> {
     validate(definition)?;
-    let records = Object::create(pager, &[])?;
+    let records = Object::allocate(pager)?;
     let blob = if definition
         .fields
         .iter()
         .any(|f| matches!(f.kind, FieldKind::Image | FieldKind::Text))
     {
-        Object::create(pager, &vec![0; blob::BLOCK])?.header_page
+        Object::allocate(pager)?.header_page
     } else {
         0
     };
     let index = if definition.indexes.is_empty() {
         0
     } else {
-        Object::create(pager, &[])?.header_page
+        Object::allocate(pager)?.header_page
     };
     Ok(Table {
         name: definition.name.clone(),
@@ -842,6 +896,224 @@ pub(crate) fn binary_bytes(rows: &[Row]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::IndexField;
+
+    #[test]
+    fn nullable_registration_message_index_matches_both_runtime_profiles() {
+        let field = |name: &str, kind, length, nullable| Field {
+            name: name.into(),
+            kind,
+            nullable,
+            length,
+            precision: 0,
+            case_insensitive: false,
+        };
+        let binary = |name, length| field(name, FieldKind::Binary, length, false);
+        let definition = IndexDefinition {
+            name: "BYNODEMESSAGE".into(),
+            unique: true,
+            fields: [
+                ("NODETYPE", 4),
+                ("NODE", 16),
+                ("MESSAGE", 0),
+                ("OBJECT", 16),
+            ]
+            .into_iter()
+            .map(|(name, length)| IndexField {
+                name: name.into(),
+                length,
+            })
+            .collect(),
+        };
+        let table = Table {
+            name: "REGISTRATION".into(),
+            fields: vec![
+                binary("NODETYPE", 4),
+                binary("NODE", 16),
+                field("MESSAGE", FieldKind::Numeric, 10, true),
+                binary("OBJECT", 16),
+            ],
+            index_names: vec![definition.name.clone()],
+            indexes: vec![definition],
+            records_page: 0,
+            blob_page: 0,
+            index_page: 0,
+        };
+        let definition = &table.indexes[0];
+        // Independent 8.3.27.2214 and 8.5.1.1529 native runtime data
+        // registration indexes: the same seven-byte MessageNo component,
+        // between NodeRRef and the registered object's sixteen bytes.
+        let prefix = vec![0, 0, 0, 53]
+            .into_iter()
+            .chain([0x42; 16])
+            .collect::<Vec<_>>();
+        let suffix = [0x71; 16];
+        let witness = [
+            (Null, [0, 1, 0, 0, 0, 0, 0]),
+            (Number("7".into()), [1, 0x10, 0, 0, 0, 0, 0x70]),
+        ];
+        for (message, component) in witness {
+            let row = vec![
+                Binary(vec![0, 0, 0, 53]),
+                Binary(vec![0x42; 16]),
+                message,
+                Binary(suffix.to_vec()),
+            ];
+            let expected = prefix
+                .iter()
+                .copied()
+                .chain(component)
+                .chain(suffix)
+                .collect::<Vec<_>>();
+            assert_eq!(index_width(&table, definition).unwrap(), expected.len());
+            assert_eq!(
+                key(&table, definition, &row, Collation::Russian).unwrap(),
+                expected
+            );
+        }
+    }
+
+    fn indexed_text(length: u32, kind: FieldKind) -> Table {
+        let definition = IndexDefinition {
+            name: "BYTEXT".into(),
+            unique: true,
+            fields: vec![
+                IndexField {
+                    name: "VALUE".into(),
+                    length,
+                },
+                IndexField {
+                    name: "ID".into(),
+                    length: 16,
+                },
+            ],
+        };
+        Table {
+            name: "TESTDATA".into(),
+            fields: vec![
+                Field {
+                    name: "VALUE".into(),
+                    kind,
+                    nullable: false,
+                    length,
+                    precision: 0,
+                    case_insensitive: true,
+                },
+                Field {
+                    name: "ID".into(),
+                    kind: FieldKind::Binary,
+                    nullable: false,
+                    length: 16,
+                    precision: 0,
+                    case_insensitive: false,
+                },
+            ],
+            index_names: vec![definition.name.clone()],
+            indexes: vec![definition],
+            records_page: 0,
+            blob_page: 0,
+            index_page: 0,
+        }
+    }
+
+    #[test]
+    fn empty_indexed_text_preserves_the_next_component() {
+        // Native exchange-plan self-node CODE/DESCRIPTION keys contain 01 00,
+        // immediately followed by the record identity, then zero padding.
+        for kind in [FieldKind::FixedString, FieldKind::VarString] {
+            for length in [9, 25] {
+                let table = indexed_text(length, kind);
+                let row = vec![String("".into()), Binary(vec![0x42; 16])];
+                let mut expected = vec![1, 0];
+                expected.extend_from_slice(&[0x42; 16]);
+                expected.resize(length as usize * 3 + 2 + 16, 0);
+                for collation in [Collation::Posix, Collation::Russian] {
+                    assert_eq!(
+                        key(&table, &table.indexes[0], &row, collation).unwrap(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indexed_text_preserves_all_secondary_runs_and_field_capacity() {
+        // The same measured secondary compression as CONFIG names, but an
+        // ordinary string field is not limited to the FILENAME field width.
+        for (length, secondary) in [(65, &[0x45, 0x05][..]), (130, &[0x45, 0x45, 0x06][..])] {
+            let table = indexed_text(length, FieldKind::VarString);
+            let row = vec![String("A".repeat(length as usize)), Binary(vec![0x42; 16])];
+            let mut expected = [0x28, 0x25].repeat(length as usize);
+            expected.push(1);
+            expected.extend_from_slice(secondary);
+            expected.push(0);
+            expected.extend_from_slice(&[0x42; 16]);
+            expected.resize(length as usize * 3 + 2 + 16, 0);
+            assert_eq!(
+                key(&table, &table.indexes[0], &row, Collation::Posix).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn nullable_variable_text_preserves_following_components() {
+        // Independently observed on both exact File runtime fixture profiles:
+        // NULL has a null marker and an empty collated text value. The next
+        // component follows that value, not the field's maximum capacity.
+        let mut table = indexed_text(128, FieldKind::VarString);
+        table.fields[0].nullable = true;
+        for (value, prefix) in [(Null, vec![0, 1, 0]), (String("".into()), vec![1, 1, 0])] {
+            let row = vec![value, Binary(vec![0x42; 16])];
+            let mut expected = prefix;
+            expected.extend([0x42; 16]);
+            expected.resize(1 + 128 * 3 + 2 + 16, 0);
+            assert_eq!(
+                key(&table, &table.indexes[0], &row, Collation::Russian).unwrap(),
+                expected
+            );
+            assert_eq!(
+                index_width(&table, &table.indexes[0]).unwrap(),
+                expected.len()
+            );
+        }
+    }
+
+    #[test]
+    fn nullable_boolean_nonnull_key_keeps_its_presence_marker() {
+        let mut table = indexed_text(0, FieldKind::Bool);
+        table.fields[0].nullable = true;
+        table.fields[0].case_insensitive = false;
+        for flag in [false, true] {
+            let row = vec![Bool(flag), Binary(vec![0x42; 16])];
+            let mut expected = vec![1, u8::from(flag)];
+            expected.extend([0x42; 16]);
+            assert_eq!(
+                key(&table, &table.indexes[0], &row, Collation::Russian).unwrap(),
+                expected
+            );
+            assert_eq!(
+                index_width(&table, &table.indexes[0]).unwrap(),
+                expected.len()
+            );
+        }
+        // No NULL boolean key was produced by either runtime control.
+        assert!(
+            key(
+                &table,
+                &table.indexes[0],
+                &vec![Null, Binary(vec![0x42; 16])],
+                Collation::Russian
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod general_verifier_tests {
     use super::*;
     use crate::{FileDb, IndexField, Mutation, open_for_write, test_scratch::TestScratch};
     use std::{

@@ -24,7 +24,9 @@
 //! * an empty string holds the default of the new version ([`FILLS`]);
 //! * in the row of the configuration, the extension compatibility mode
 //!   names the edition of the platform that staged the row instead of the
-//!   compatibility mode.
+//!   compatibility mode;
+//! * at the recognized root's unsigned footer, a native import attaches
+//!   or refreshes its volatile signed 32-bit stamp.
 //!
 //! Anything else is not proven, whichever way it decodes, and the caller
 //! refuses the row with the first place that no rule explains
@@ -34,7 +36,11 @@
 
 use std::sync::OnceLock;
 
-use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, serialize};
+use crate::metadata_model::brace::{Brace, NIL_UUID, parse_row, parse_row_strict, serialize};
+use crate::metadata_model::root::WebSocketClientLayout;
+use crate::metadata_model::root::export::{
+    UnsignedConfigurationFooter, configuration_descriptor_footer, unsigned_configuration_footer,
+};
 
 /// The most entries one list may gain.
 const MAX_INSERTS: usize = 64;
@@ -75,10 +81,9 @@ fn fillers() -> &'static [Brace] {
             // Entries of the configuration row's own counted lists.
             Brace::list(vec![Brace::atom("41"), Brace::atom("0")]),
             Brace::list(vec![
-                Brace::atom("a7641777-7813-45c6-96ef-9d51587a6ac6"),
+                Brace::atom(WebSocketClientLayout::FAMILY_UUID),
                 Brace::atom("0"),
             ]),
-            Brace::list(vec![Brace::atom("-1036481104")]),
         ]
     })
 }
@@ -100,6 +105,9 @@ pub struct Upgrade {
     pub filled: usize,
     /// Extension compatibility modes moved to the staging edition.
     pub compatibility_moves: usize,
+    /// A recognized unsigned Configuration footer acquired or refreshed a
+    /// native import stamp.
+    pub configuration_footer_refreshes: usize,
     /// The stored row is the one in the newer format (a native apply
     /// promoted it) and the staged row is the older: the same table read the
     /// other way round.
@@ -114,6 +122,8 @@ impl Upgrade {
             inserted: self.inserted + other.inserted,
             filled: self.filled + other.filled,
             compatibility_moves: self.compatibility_moves + other.compatibility_moves,
+            configuration_footer_refreshes: self.configuration_footer_refreshes
+                + other.configuration_footer_refreshes,
             reversed: self.reversed || other.reversed,
         }
     }
@@ -183,8 +193,20 @@ pub fn prove(kind: &str, old: &[u8], new: &[u8]) -> Result<Upgrade, Deviation> {
             new: format!("the {side} row is not brace text: {error:#}"),
         })
     };
-    let (old, new) = (read(old, "stored")?, read(new, "staged")?);
-    prove_trees(kind, &old, &new)
+    let (old_tree, new_tree) = (read(old, "stored")?, read(new, "staged")?);
+    let upgrade = prove_trees(kind, &old_tree, &new_tree)?;
+    if upgrade.configuration_footer_refreshes != 0 {
+        // The legacy brace parser ignores empty fields and missing commas.
+        // They must not become admitted representations of the new rule.
+        for (side, bytes) in [("stored", old), ("staged", new)] {
+            parse_row_strict(bytes).map_err(|error| Deviation {
+                path: String::new(),
+                old: String::new(),
+                new: format!("the {side} Configuration row is not complete brace text: {error:#}"),
+            })?;
+        }
+    }
+    Ok(upgrade)
 }
 
 pub(crate) fn prove_trees(kind: &str, old: &Brace, new: &Brace) -> Result<Upgrade, Deviation> {
@@ -206,7 +228,37 @@ fn prove_forward(kind: &str, old: &Brace, new: &Brace) -> Result<Upgrade, Deviat
     let rules = Rules {
         configuration: kind == "Configuration",
     };
-    match equivalent(old, new, 0, false, rules) {
+    let tally = if rules.configuration
+        && let (Some((before, old_footer)), Some((after, new_footer))) = (
+            configuration_descriptor_footer(old),
+            configuration_descriptor_footer(new),
+        )
+        && old_footer != new_footer
+    {
+        // This is a root-only exception. Both complete descriptor envelopes
+        // have been read, and every nonfooter member still goes through the
+        // ordinary format proof. A changed footer of any other shape cannot
+        // fall back to the generic filler rules.
+        let old_layout = unsigned_configuration_footer(old_footer);
+        let new_layout = unsigned_configuration_footer(new_footer);
+        if old_layout.is_some() && new_layout == Some(UnsignedConfigurationFooter::Stamped) {
+            align(before, after, rules).map(|upgrade| {
+                upgrade.plus(Upgrade {
+                    configuration_footer_refreshes: 1,
+                    ..Upgrade::default()
+                })
+            })
+        } else {
+            return Err(Deviation {
+                path: before.len().to_string(),
+                old: show(old_footer),
+                new: show(new_footer),
+            });
+        }
+    } else {
+        equivalent(old, new, 0, false, rules)
+    };
+    match tally {
         Some(tally) if tally.counter_bumps <= tally.inserted => Ok(tally),
         Some(_) => Err(Deviation {
             path: String::new(),
@@ -515,6 +567,101 @@ mod tests {
         // Read the other way round (the stored row is the newer): the same.
         assert!(prove_trees("Configuration", &new, &old).unwrap().reversed);
         assert!(prove_trees("Catalog", &new, &old).is_err());
+    }
+
+    #[test]
+    fn the_native_unsigned_configuration_footer_is_volatile_only_at_the_root() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        let compiled_root = |edition: &str, dialect: &str| {
+            let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/file-infobase")
+                .join(format!("empty-xml-{edition}"));
+            let path = directory.join("Configuration.xml");
+            let context = DescriptorContext::new(&directory, dialect).unwrap();
+            parse_row(
+                &compile_descriptor(
+                    "Configuration",
+                    &path,
+                    &std::fs::read(&path).unwrap(),
+                    &context,
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let with_footer = |root: &Brace, footer: &str| {
+            let mut root = root.clone();
+            *root.as_list_mut().unwrap().last_mut().unwrap() = tree(footer);
+            root
+        };
+        for (edition, dialect) in [("8.3.27", "2.20"), ("8.5.1", "2.21")] {
+            let bare = compiled_root(edition, dialect);
+            let first = with_footer(&bare, "{{1,\"\",\"\"},{-1984425856}}");
+            let next = with_footer(&bare, "{{1,\"\",\"\"},{1289554896}}");
+            assert!(
+                prove_trees("Configuration", &bare, &first).is_ok(),
+                "{edition}: bare native import"
+            );
+            assert!(
+                prove_trees("Configuration", &first, &next)
+                    .is_ok_and(|upgrade| upgrade.configuration_footer_refreshes == 1),
+                "{edition}: repeated import"
+            );
+            assert!(
+                prove_trees("Configuration", &first, &bare)
+                    .unwrap()
+                    .reversed
+            );
+            let extremes = with_footer(&bare, "{{1,\"\",\"\"},{2147483647}}");
+            assert!(
+                prove_trees(
+                    "Configuration",
+                    &with_footer(&bare, "{{1,\"\",\"\"},{-2147483648}}"),
+                    &extremes
+                )
+                .is_ok()
+            );
+            assert!(prove_trees("Catalog", &first, &next).is_err());
+            for malformed in [
+                "{{1,\"\",\"\"},{2147483648}}",
+                "{{1,\"\",\"\"},{\"1289554896\"}}",
+                "{{1,\"\",\"\"},{+1289554896}}",
+                "{{1,\"\",\"\"},{01289554896}}",
+                "{{1,\"\",\"\"},{1289554896,0}}",
+                "{{1,\"vendor\",\"signature\"},{1289554896}}",
+                "{{0,\"vendor\",\"signature\"}}",
+            ] {
+                assert!(
+                    prove_trees("Configuration", &first, &with_footer(&bare, malformed)).is_err(),
+                    "{edition}: accepted {malformed}"
+                );
+            }
+            let malformed_framing = serialize(&next).replace("{1289554896}", "{1289554896,}");
+            assert!(
+                prove(
+                    "Configuration",
+                    serialize(&first).as_bytes(),
+                    malformed_framing.as_bytes(),
+                )
+                .is_err(),
+                "{edition}: accepted incomplete stamp framing"
+            );
+            let mut changed_identity = next.clone();
+            changed_identity.as_list_mut().unwrap()[1] = tree(&format!(
+                "{{{}}}",
+                crate::metadata_model::root::MODULE_GROUP_CLASS_ID
+            ));
+            assert!(prove_trees("Configuration", &first, &changed_identity).is_err());
+            // This footer-like fragment is not a native Configuration root.
+            assert!(
+                prove_trees(
+                    "Configuration",
+                    &tree("{2,{{1,\"\",\"\"},{-1984425856}}}"),
+                    &tree("{2,{{1,\"\",\"\"},{1289554896}}}")
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

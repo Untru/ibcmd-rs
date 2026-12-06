@@ -1,6 +1,6 @@
 //! Profile-gated source-asset routes and standalone body codecs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
@@ -21,8 +21,9 @@ use ibcmd_core::version::PlatformBuild;
 use super::super::CompileAxes;
 use super::super::graph::{BootstrapGraph, StorageSuffix};
 use super::native::{
-    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inline_list, parse_without_bom,
-    required_list, required_text, required_token, serialize_without_bom, text, token,
+    NativeValue, deflate_bytes, exact_list, exact_token, inflate, inline_list, parse_bool_token,
+    parse_help_body, parse_optional_bom, required_list, required_text, required_token,
+    serialize_without_bom, text, token,
 };
 use ibcmd_module_blob::{pack_module_blob_bytes_base_free, unpack_module_container_text};
 
@@ -117,6 +118,7 @@ pub enum SourceAssetRole {
     Aggregates,
     Predefined,
     Flowchart,
+    Schedule,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -200,6 +202,14 @@ const ROUTES: &[SourceAssetRoute] = &[
     ),
     route!("CommonModule", Module, ".0", "Ext/Module.bsl", Module),
     route!("HTTPService", Module, ".0", "Ext/Module.bsl", Module),
+    SourceAssetRoute {
+        owner_family: ibcmd_schema::metadata_kind::SCHEDULED_JOB_KIND,
+        role: SourceAssetRole::Schedule,
+        suffix:
+            ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout::SCHEDULE_STORAGE_SUFFIX,
+        relative_path: ibcmd_schema::extension_schema::ExtensionScheduledJobsLayout::SCHEDULE_PATH,
+        codec: SourceAssetCodec::Deferred,
+    },
     SourceAssetRoute {
         owner_family: ibcmd_schema::websocket_client::WebSocketClientLayout::KIND,
         role: SourceAssetRole::Module,
@@ -1139,6 +1149,34 @@ pub fn compile_source_asset(
     axes: &CompileAxes,
     profile: &AssetCodecProfile,
 ) -> Result<StoragePatchEntry, AssetCodecError> {
+    compile_source_asset_with_policy(
+        graph,
+        owner_uuid,
+        route,
+        payload,
+        axes,
+        profile,
+        ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Compiles with an explicit source resource policy; native admission is unchanged.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "native coordinates and operation resources remain independent"
+)]
+pub fn compile_source_asset_with_policy(
+    graph: &BootstrapGraph,
+    owner_uuid: ObjectUuid,
+    route: &SourceAssetRoute,
+    payload: SourceAssetPayload<'_>,
+    axes: &CompileAxes,
+    profile: &AssetCodecProfile,
+    policy: ibcmd_core::source_policy::SourceOperationPolicy,
+    check: &mut dyn FnMut() -> std::result::Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> Result<StoragePatchEntry, AssetCodecError> {
+    check()?;
     validate_coordinates(graph, axes, profile)?;
     if route.codec != profile.codec {
         return Err(AssetCodecError::CodecMismatch {
@@ -1147,7 +1185,9 @@ pub fn compile_source_asset(
         });
     }
     let bytes = match (route.codec, payload) {
-        (SourceAssetCodec::Module, SourceAssetPayload::Module(text)) => encode_module(text)?,
+        (SourceAssetCodec::Module, SourceAssetPayload::Module(text)) => {
+            encode_source_module_with_policy(text, policy, check)?
+        }
         (SourceAssetCodec::RawBinary, SourceAssetPayload::Binary(asset)) => {
             deflate_bytes(asset.bytes()).map_err(native_error)?
         }
@@ -1173,17 +1213,21 @@ pub fn compile_source_asset(
             object: owner_uuid,
             suffix: route.suffix,
         })?;
-    let provenance = StorageProvenance::new(&format!(
-        "bootstrap:{}:asset:{}:{}",
-        profile.profile_id, route.owner_family, route.relative_path
-    ))?;
+    let provenance = StorageProvenance::new_with_policy(
+        &format!(
+            "bootstrap:{}:asset:{}:{}",
+            profile.profile_id, route.owner_family, route.relative_path
+        ),
+        policy,
+        check,
+    )?;
     Ok(StoragePatchEntry::new(
         StoragePatchTarget::new(
-            target.key().clone(),
+            target.key().try_clone_owned(check)?,
             MultipartIdentity::single(),
             provenance,
         ),
-        StoragePatchOutcome::compiled(bytes)?,
+        StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)?,
     ))
 }
 
@@ -1198,7 +1242,16 @@ pub fn decode_source_asset(
             profile: profile.codec,
         });
     }
-    match route.codec {
+    decode_source_asset_payload(blob, route.codec)
+}
+
+/// Decode an already classified stored payload without selecting writer
+/// coordinates. Publication callers still own profile and owner admission.
+pub fn decode_source_asset_payload(
+    blob: &[u8],
+    codec: SourceAssetCodec,
+) -> Result<DecodedSourceAsset, AssetCodecError> {
+    match codec {
         SourceAssetCodec::Module => decode_module(blob).map(DecodedSourceAsset::Module),
         SourceAssetCodec::RawBinary => inflate(blob)
             .map(DecodedSourceAsset::Binary)
@@ -1220,6 +1273,43 @@ pub fn encode_source_module(text: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     encode_module(text)
 }
 
+/// The same module admission and encoder with checked source-owned buffers.
+pub fn encode_source_module_with_policy(
+    text: &[u8],
+    policy: ibcmd_core::source_policy::SourceOperationPolicy,
+    check: &mut dyn FnMut() -> std::result::Result<(), StorageBuildError>,
+) -> Result<Vec<u8>, AssetCodecError> {
+    check()?;
+    if policy == ibcmd_core::source_policy::SourceOperationPolicy::Bounded {
+        return encode_module(text);
+    }
+    str::from_utf8(text)
+        .map_err(|_| AssetCodecError::InvalidModel("module is not UTF-8".into()))?;
+    ibcmd_module_blob::pack_module_blob_bytes_base_free_checked(text, None, &mut || {
+        check().map_err(anyhow::Error::new)
+    })
+    .map(|packed| packed.blob)
+    .map_err(checked_module_error)
+}
+
+fn checked_module_error(error: anyhow::Error) -> AssetCodecError {
+    let error = match error.downcast::<StorageBuildError>() {
+        Ok(storage) => return AssetCodecError::Storage(storage),
+        Err(error) => error,
+    };
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::OutOfMemory
+        {
+            return AssetCodecError::Storage(StorageBuildError::AllocationFailed {
+                resource: "source module asset",
+                reason: io.to_string(),
+            });
+        }
+    }
+    native_error(error)
+}
+
 fn encode_module(text: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     str::from_utf8(text)
         .map_err(|_| AssetCodecError::InvalidModel("module is not UTF-8".into()))?;
@@ -1235,7 +1325,8 @@ fn decode_module(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
         .map_err(|error| AssetCodecError::Module(error.to_string()))
 }
 
-fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
+#[doc(hidden)]
+pub fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
     let value = inline_list(vec![
         token("1"),
         inline_list(vec![token("0"), token("0"), token("-1"), token("-1")]),
@@ -1245,18 +1336,46 @@ fn encode_picture(asset: &Asset) -> Result<Vec<u8>, AssetCodecError> {
     deflate_bytes(&plain).map_err(native_error)
 }
 
-fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
+#[doc(hidden)]
+pub fn decode_picture(blob: &[u8]) -> Result<Vec<u8>, AssetCodecError> {
     let plain = inflate(blob).map_err(native_error)?;
-    let value = parse_without_bom(&plain).map_err(native_error)?;
+    let value = parse_optional_bom(&plain).map_err(native_error)?;
     let root = exact_list(&value, 3, "picture body").map_err(native_error)?;
     exact_token(&root[0], "1", "picture body marker").map_err(native_error)?;
-    let dimensions = exact_list(&root[1], 4, "picture dimensions").map_err(native_error)?;
-    for (value, expected) in dimensions.iter().zip(["0", "0", "-1", "-1"]) {
-        exact_token(value, expected, "picture dimension").map_err(native_error)?;
+    let header = exact_list(&root[1], 4, "picture transparency header").map_err(native_error)?;
+    let [flag, reserved, x, y] = header else {
+        return Err(AssetCodecError::InvalidModel(
+            "invalid picture header arity".into(),
+        ));
+    };
+    let transparent = parse_bool_token(flag, "picture transparency flag").map_err(native_error)?;
+    exact_token(reserved, "0", "picture reserved member").map_err(native_error)?;
+    let coordinate = |value, name| -> Result<i32, AssetCodecError> {
+        let value = required_token(value, name).map_err(native_error)?;
+        value
+            .parse()
+            .map_err(|_| AssetCodecError::InvalidModel("invalid picture pixel coordinate".into()))
+    };
+    let pixel = (
+        coordinate(x, "picture pixel x")?,
+        coordinate(y, "picture pixel y")?,
+    );
+    // Native corpus and the ExtPicture XML writer distinguish false/no
+    // pixel, true/no pixel, and true with two actual pixel coordinates.
+    // A mixed sentinel or a pixel under a false flag would lose information
+    // on the native XML export and is not a measured envelope.
+    if pixel != (-1, -1) && !(transparent && pixel.0 >= 0 && pixel.1 >= 0) {
+        return Err(AssetCodecError::InvalidModel(
+            "inconsistent picture transparency pixel".into(),
+        ));
     }
     let payload = exact_list(&root[2], 1, "picture payload wrapper").map_err(native_error)?;
     let payload = exact_list(&payload[0], 1, "picture payload").map_err(native_error)?;
-    decode_base64_token(&payload[0])
+    // Native pictures wrap base64 at 64 columns with CRCRLF. Preserve the
+    // canonical decoder's padding-bit checks after removing only line breaks.
+    let wrapped = required_token(&payload[0], "base64 token").map_err(native_error)?;
+    let unwrapped = token(wrapped.replace(['\r', '\n'], ""));
+    decode_base64_token(&unwrapped)
 }
 
 fn encode_help(help: &HelpAssets) -> Result<Vec<u8>, AssetCodecError> {
@@ -1279,7 +1398,82 @@ fn encode_help(help: &HelpAssets) -> Result<Vec<u8>, AssetCodecError> {
 
 fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
     let plain = inflate(blob).map_err(native_error)?;
-    let value = parse_without_bom(&plain).map_err(native_error)?;
+    decode_help_plaintext(&plain)
+}
+
+/// Decode a complete, previously inflated Help row. Native rows may include a
+/// BOM and wrapped base64; preserve the exact page/file bytes.
+pub fn decode_help_plaintext(plain: &[u8]) -> Result<HelpAssets, AssetCodecError> {
+    let mut pages = Vec::new();
+    let mut files = Vec::new();
+    visit_help_plaintext(plain, |is_page, name, body| {
+        let asset = NamedAsset::new(
+            name,
+            Asset::new(decode_base64_field(body)?, MediaKind::octet_stream())?,
+        )?;
+        if is_page {
+            pages.push(asset);
+        } else {
+            files.push(asset);
+        }
+        Ok(())
+    })?;
+    HelpAssets::new(pages, files)
+}
+
+/// Ordinary apply preserves the original stored row, rather than creating
+/// neutral bounded Asset objects. Validate its exact framing and base64
+/// without allocating a decoded page or attachment or applying that API's
+/// per-asset quota.
+pub fn validate_help_plaintext(plain: &[u8]) -> Result<(), AssetCodecError> {
+    visit_help_plaintext(plain, |_, _, body| {
+        let payload = base64_field_payload(body)?;
+        visit_base64(&payload, |_| {})
+    })
+}
+
+/// Inspect the declared language pages without materializing the HTML text
+/// or attachments. All native Help framing and base64 data remain checked.
+pub fn has_help_language_page(plain: &[u8], language: &str) -> Result<bool, AssetCodecError> {
+    let mut present = false;
+    visit_help_plaintext(plain, |is_page, name, body| {
+        let payload = base64_field_payload(body)?;
+        visit_base64(&payload, |_| {})?;
+        present |= is_page && name == language;
+        Ok(())
+    })?;
+    Ok(present)
+}
+
+pub use ibcmd_xml::help_search_text::{HelpSearchText, HelpSearchTextError};
+
+/// Analyze each language page without materializing or imposing the neutral
+/// Asset quota on attachments. Complete Help framing is still validated.
+pub fn analyze_help_search_plaintext(
+    plain: &[u8],
+) -> Result<BTreeMap<String, Result<HelpSearchText, HelpSearchTextError>>, AssetCodecError> {
+    let mut pages = BTreeMap::new();
+    visit_help_plaintext(plain, |is_page, name, body| {
+        if is_page {
+            let bytes = decode_base64_field(body)?;
+            pages.insert(
+                name.to_owned(),
+                ibcmd_xml::help_search_text::extract(&bytes),
+            );
+            Ok(())
+        } else {
+            let payload = base64_field_payload(body)?;
+            visit_base64(&payload, |_| {})
+        }
+    })?;
+    Ok(pages)
+}
+
+fn visit_help_plaintext(
+    plain: &[u8],
+    mut visit: impl FnMut(bool, &str, &NativeValue) -> Result<(), AssetCodecError>,
+) -> Result<(), AssetCodecError> {
+    let value = parse_help_body(plain).map_err(native_error)?;
     let fields = required_list(&value, "Help body").map_err(native_error)?;
     if fields.len() < 3 {
         return Err(AssetCodecError::InvalidModel(
@@ -1288,8 +1482,13 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
     }
     exact_token(&fields[0], "5", "Help marker").map_err(native_error)?;
     let page_count = parse_count(&fields[1], "Help page count")?;
+    if page_count == 0 {
+        return Err(AssetCodecError::InvalidModel(
+            "Help must contain at least one page".into(),
+        ));
+    }
     let mut index = 2usize;
-    let mut pages = Vec::with_capacity(page_count);
+    let mut names = BTreeSet::new();
     for _ in 0..page_count {
         let name = required_text(
             fields
@@ -1299,15 +1498,20 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
         )
         .map_err(native_error)?;
         index += 1;
-        let bytes =
-            decode_base64_field(fields.get(index).ok_or_else(|| {
-                AssetCodecError::InvalidModel("Help page body is missing".into())
-            })?)?;
-        index += 1;
-        pages.push(NamedAsset::new(
+        validate_asset_segment(name)?;
+        if !names.insert(name) {
+            return Err(AssetCodecError::InvalidModel(
+                "Help page/file name is duplicated".into(),
+            ));
+        }
+        visit(
+            true,
             name,
-            Asset::new(bytes, MediaKind::octet_stream())?,
-        )?);
+            fields
+                .get(index)
+                .ok_or_else(|| AssetCodecError::InvalidModel("Help page body is missing".into()))?,
+        )?;
+        index += 1;
     }
     let file_count = parse_count(
         fields
@@ -1316,7 +1520,6 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
         "Help file count",
     )?;
     index += 1;
-    let mut files = Vec::with_capacity(file_count);
     for _ in 0..file_count {
         let name = required_text(
             fields
@@ -1326,6 +1529,12 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
         )
         .map_err(native_error)?;
         index += 1;
+        validate_asset_segment(name)?;
+        if !names.insert(name) {
+            return Err(AssetCodecError::InvalidModel(
+                "Help page/file name is duplicated".into(),
+            ));
+        }
         exact_token(
             fields.get(index).ok_or_else(|| {
                 AssetCodecError::InvalidModel("Help file marker is missing".into())
@@ -1335,27 +1544,34 @@ fn decode_help(blob: &[u8]) -> Result<HelpAssets, AssetCodecError> {
         )
         .map_err(native_error)?;
         index += 1;
-        let bytes =
-            decode_base64_field(fields.get(index).ok_or_else(|| {
-                AssetCodecError::InvalidModel("Help file body is missing".into())
-            })?)?;
-        index += 1;
-        files.push(NamedAsset::new(
+        visit(
+            false,
             name,
-            Asset::new(bytes, MediaKind::octet_stream())?,
-        )?);
+            fields
+                .get(index)
+                .ok_or_else(|| AssetCodecError::InvalidModel("Help file body is missing".into()))?,
+        )?;
+        index += 1;
     }
     if index != fields.len() {
         return Err(AssetCodecError::InvalidModel(
             "Help body has trailing fields".into(),
         ));
     }
-    HelpAssets::new(pages, files)
+    Ok(())
+}
+
+fn base64_field_payload(value: &NativeValue) -> Result<String, AssetCodecError> {
+    let fields = exact_list(value, 1, "base64 field").map_err(native_error)?;
+    let wrapped = required_token(&fields[0], "base64 token").map_err(native_error)?;
+    let payload = wrapped
+        .strip_prefix("#base64:")
+        .ok_or_else(|| AssetCodecError::InvalidModel("base64 field has no marker".into()))?;
+    Ok(payload.replace(['\r', '\n'], ""))
 }
 
 fn decode_base64_field(value: &NativeValue) -> Result<Vec<u8>, AssetCodecError> {
-    let fields = exact_list(value, 1, "base64 field").map_err(native_error)?;
-    decode_base64_token(&fields[0])
+    decode_base64(&base64_field_payload(value)?)
 }
 
 fn base64_token(bytes: &[u8]) -> NativeValue {
@@ -1371,12 +1587,17 @@ fn decode_base64_token(value: &NativeValue) -> Result<Vec<u8>, AssetCodecError> 
 }
 
 fn decode_base64(value: &str) -> Result<Vec<u8>, AssetCodecError> {
+    let mut output = Vec::new();
+    visit_base64(value, |byte| output.push(byte))?;
+    Ok(output)
+}
+
+fn visit_base64(value: &str, mut byte: impl FnMut(u8)) -> Result<(), AssetCodecError> {
     if !value.len().is_multiple_of(4) || !value.is_ascii() {
         return Err(AssetCodecError::InvalidModel(
             "base64 length is not canonical".into(),
         ));
     }
-    let mut output = Vec::with_capacity(value.len() / 4 * 3);
     let chunks = value.as_bytes().chunks_exact(4);
     let chunk_count = chunks.len();
     for (index, chunk) in chunks.enumerate() {
@@ -1405,15 +1626,15 @@ fn decode_base64(value: &str) -> Result<Vec<u8>, AssetCodecError> {
                 "base64 padding bits are non-zero".into(),
             ));
         }
-        output.push((a << 2) | (b >> 4));
+        byte((a << 2) | (b >> 4));
         if !c_padding {
-            output.push((b << 4) | (c >> 2));
+            byte((b << 4) | (c >> 2));
         }
         if !d_padding {
-            output.push((c << 6) | d);
+            byte((c << 6) | d);
         }
     }
-    Ok(output)
+    Ok(())
 }
 
 fn base64_value(byte: u8) -> Result<u8, AssetCodecError> {
@@ -1437,12 +1658,20 @@ fn parse_count(value: &NativeValue, field: &'static str) -> Result<usize, AssetC
 }
 
 fn validate_asset_name(name: &str) -> Result<(), AssetCodecError> {
+    if name.len() > 1_024 {
+        return Err(AssetCodecError::InvalidModel(
+            "asset name is unsafe or unbounded".into(),
+        ));
+    }
+    validate_asset_segment(name)
+}
+
+fn validate_asset_segment(name: &str) -> Result<(), AssetCodecError> {
     if name.is_empty()
-        || name.len() > 1_024
         || name.chars().any(char::is_control)
         || name.contains('/')
         || name.contains('\\')
-        || matches!(name, "." | "..")
+        || matches!(name.as_bytes(), [b'.'] | [b'.', b'.'])
     {
         return Err(AssetCodecError::InvalidModel(
             "asset name is unsafe or unbounded".into(),
@@ -1819,6 +2048,56 @@ mod tests {
     }
 
     #[test]
+    fn native_common_picture_bom_and_legacy_payloads_share_exact_framing() {
+        let pixel = include_bytes!(
+            "../../../../../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/corpus-graphical-schema-image/input/bodies/pixel.png"
+        );
+        let plain = concat!(
+            "\u{feff}{1,\r\n{0,0,-1,-1},\r\n{\r\n",
+            "{#base64:iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8Dw\r\r\n",
+            "HwAFAAH/iZk9HQAAAABJRU5ErkJggg==}\r\n}\r\n}"
+        );
+        // Independent synthetic native 27/85 import/apply produced this BOM envelope.
+        let native = deflate_bytes(plain.as_bytes()).unwrap();
+        assert_eq!(decode_picture(&native).unwrap(), pixel);
+        // Existing native corpus controls and the ExtPicture XML writer
+        // preserve transparency without a pixel and with explicit x/y.
+        for header in ["{1,0,-1,-1}", "{1,0,3,4}"] {
+            let transparent = plain.replace("{0,0,-1,-1}", header);
+            assert_eq!(
+                decode_picture(&deflate_bytes(transparent.as_bytes()).unwrap()).unwrap(),
+                pixel
+            );
+        }
+        let asset = Asset::from_bytes(pixel.to_vec(), "image/png").unwrap();
+        let legacy = encode_picture(&asset).unwrap();
+        assert!(!inflate(&legacy).unwrap().starts_with(b"\xef\xbb\xbf"));
+        assert_eq!(decode_picture(&legacy).unwrap(), pixel);
+        let double_bom = format!("\u{feff}{plain}");
+        for malformed in [
+            double_bom,
+            plain.replace("{0,0,-1,-1}", "{0,0,-1}"),
+            plain.replace("{0,0,-1,-1}", "{0,0,3,4}"),
+            plain.replace("{0,0,-1,-1}", "{2,0,-1,-1}"),
+            plain.replace("{0,0,-1,-1}", "{1,1,3,4}"),
+            plain.replace("{0,0,-1,-1}", "{1,0,-1,4}"),
+            plain.replace("{0,0,-1,-1}", "{1,0,3,unknown}"),
+            plain.replace("{1,", "{999,"),
+            format!("{plain}{{0}}"),
+            plain.replace("ggg==", "ggh=="),
+            plain.replace("\r\r\n", "\t"),
+        ] {
+            assert!(decode_picture(&deflate_bytes(malformed.as_bytes()).unwrap()).is_err());
+        }
+        let mut trailing = native.clone();
+        trailing.push(42);
+        assert!(decode_picture(&trailing).is_err());
+        let mut truncated = native;
+        truncated.pop();
+        assert!(decode_picture(&truncated).is_err());
+    }
+
+    #[test]
     fn module_picture_binary_and_help_roundtrip_exact_content_hashes() {
         let module_route = SourceAssetRegistry
             .route("CommonModule", SourceAssetRole::Module)
@@ -1879,6 +2158,17 @@ mod tests {
             decoded.files[0].asset.sha256(),
             help.files[0].asset.sha256()
         );
+    }
+
+    #[test]
+    fn help_payload_counts_do_not_preallocate_from_untrusted_tokens() {
+        for plain in [
+            format!("{{5,{},0}}", usize::MAX),
+            format!("{{5,0,{}}}", usize::MAX),
+        ] {
+            let blob = deflate_bytes(plain.as_bytes()).unwrap();
+            assert!(decode_source_asset_payload(&blob, SourceAssetCodec::Help).is_err());
+        }
     }
 
     #[test]

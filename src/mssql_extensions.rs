@@ -5,19 +5,17 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, anyhow};
-use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
+use ibcmd_schema::extension_registry::{ExtensionRegistryLayout as L, SqlExtensionStorageLayout};
 use serde::Serialize;
 
 use crate::cli::MssqlExtensionListArgs;
-use crate::sql::{SqlBackend, SqlExec, SqlOptions, SqlRow};
+use crate::sql::{SqlBackend, SqlExec, SqlOptions};
 
-const EXTENSION_INFO_MAGIC_8_3_27: [u8; 4] = [0x43, 0xc2, 0x9a, 0x14];
-const SHA1_BYTES: usize = 20;
-const ENVELOPE_PREFIX_BYTES: usize = 4 + SHA1_BYTES;
-const MAX_EXTENSION_ROWS: usize = 1_024;
-const MAX_EXTENSION_NAME_BYTES: usize = 1_024;
-const MAX_EXTENSION_ZIPPED_INFO_BYTES: usize = 4_000;
-const MAX_REGISTRY_TRANSPORT_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(test)]
+const EXTENSION_INFO_MAGIC_8_3_27: [u8; 4] = L::MAGIC;
+#[cfg(test)]
+const ENVELOPE_PREFIX_BYTES: usize = L::PREFIX_BYTES;
+const MAX_EXTENSION_NAME_BYTES: usize = SqlExtensionStorageLayout::EXTENSION_NAME_UTF16_UNITS * 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MssqlExtensionListReport {
@@ -93,171 +91,10 @@ impl MssqlExtensionScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecodedExtensionZippedInfo {
-    pub active_cas_root: String,
-    pub version: String,
-    pub active: bool,
-    pub safe_mode: bool,
-    pub unsafe_action_protection: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExtensionRegistryDecodeError {
-    Truncated { actual: usize, minimum: usize },
-    UnsupportedMagic([u8; 4]),
-    UnsupportedEnvelopeHeader,
-    UnsupportedMetadataEncoding(u8),
-    InvalidMetadataLength,
-    UnsupportedBoolean { field: &'static str, value: u8 },
-    UnsupportedTrailer,
-    InvalidVersionEncoding,
-    InvalidUtf8Version,
-    UnsupportedPurpose(i64),
-    UnsupportedScope(i64),
-    InvalidHex,
-    InvalidRegistryIdLength(usize),
-}
-
-impl std::fmt::Display for ExtensionRegistryDecodeError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Truncated { actual, minimum } => write!(
-                formatter,
-                "8.3.27 _ExtensionZippedInfo is truncated: {actual} bytes, need at least {minimum}"
-            ),
-            Self::UnsupportedMagic(actual) => write!(
-                formatter,
-                "unsupported _ExtensionZippedInfo magic {:02x?}; expected 8.3.27 magic {:02x?}",
-                actual, EXTENSION_INFO_MAGIC_8_3_27
-            ),
-            Self::UnsupportedEnvelopeHeader => {
-                formatter.write_str("unsupported 8.3.27 _ExtensionZippedInfo envelope header")
-            }
-            Self::UnsupportedMetadataEncoding(value) => {
-                write!(
-                    formatter,
-                    "unsupported extension metadata encoding marker 0x{value:02x}"
-                )
-            }
-            Self::InvalidMetadataLength => {
-                formatter.write_str("extension metadata length exceeds the registry body")
-            }
-            Self::UnsupportedBoolean { field, value } => {
-                write!(formatter, "unsupported {field} marker 0x{value:02x}")
-            }
-            Self::UnsupportedTrailer => {
-                formatter.write_str("unsupported extension registry trailer")
-            }
-            Self::InvalidVersionEncoding => {
-                formatter.write_str("invalid trailing extension version encoding")
-            }
-            Self::InvalidUtf8Version => formatter.write_str("extension version is not UTF-8"),
-            Self::UnsupportedPurpose(value) => {
-                write!(formatter, "unsupported _ExtensionUsePurpose value {value}")
-            }
-            Self::UnsupportedScope(value) => {
-                write!(formatter, "unsupported _ExtensionScope value {value}")
-            }
-            Self::InvalidHex => formatter.write_str("invalid SQL binary hex value"),
-            Self::InvalidRegistryIdLength(actual) => write!(
-                formatter,
-                "invalid _ExtensionsInfo._IDRRef length {actual}; expected 16 bytes"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ExtensionRegistryDecodeError {}
-
-/// Decode the bounded 8.3.27 registry envelope.
-///
-/// The first 20 bytes after the platform marker are the active ConfigCAS SHA-1
-/// root. The parser then validates the evidenced fixed header, UTF-8/UTF-16LE
-/// metadata field, exact version position, and fixed trailer. Unknown bodies
-/// fail closed.
-pub fn decode_extension_zipped_info(
-    bytes: &[u8],
-) -> std::result::Result<DecodedExtensionZippedInfo, ExtensionRegistryDecodeError> {
-    decode_extension_envelope(bytes, RegistryEnvelope::Sql)
-}
-
-/// The separately measured file registry profile of 8.3.27.2214. The SQL
-/// profile is deliberately unchanged; unknown envelope tags still fail.
-pub(crate) fn decode_file_extension_zipped_info(
-    bytes: &[u8],
-) -> std::result::Result<DecodedExtensionZippedInfo, ExtensionRegistryDecodeError> {
-    decode_extension_envelope(bytes, RegistryEnvelope::File)
-}
-
-enum RegistryEnvelope {
-    Sql,
-    File,
-}
-
-fn decode_extension_envelope(
-    bytes: &[u8],
-    profile: RegistryEnvelope,
-) -> std::result::Result<DecodedExtensionZippedInfo, ExtensionRegistryDecodeError> {
-    const BODY_HEADER_BYTES: usize = 15;
-    const TRAILER_BYTES: usize = 3;
-    let minimum = ENVELOPE_PREFIX_BYTES + BODY_HEADER_BYTES + TRAILER_BYTES;
-    if bytes.len() < minimum {
-        return Err(ExtensionRegistryDecodeError::Truncated {
-            actual: bytes.len(),
-            minimum,
-        });
-    }
-    let magic: [u8; 4] = bytes[..4].try_into().expect("checked slice length");
-    if magic != EXTENSION_INFO_MAGIC_8_3_27 {
-        return Err(ExtensionRegistryDecodeError::UnsupportedMagic(magic));
-    }
-
-    let body = &bytes[ENVELOPE_PREFIX_BYTES..];
-    let valid_header = match profile {
-        RegistryEnvelope::Sql => L::accepts_sql_header(&body[..L::CURRENT_HEADER.len()]),
-        RegistryEnvelope::File => body[..L::CURRENT_HEADER.len()] == L::CURRENT_HEADER,
-    };
-    if !valid_header {
-        return Err(ExtensionRegistryDecodeError::UnsupportedEnvelopeHeader);
-    }
-    let safe_mode = decode_bool("safe-mode", body[11])?;
-    let unsafe_action_protection = decode_bool("unsafe-action-protection", body[12])?;
-    let metadata_units = usize::from(body[14]);
-    let metadata_bytes = match body[13] {
-        0x9a => metadata_units,
-        0x97 => metadata_units
-            .checked_mul(2)
-            .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?,
-        value => {
-            return Err(ExtensionRegistryDecodeError::UnsupportedMetadataEncoding(
-                value,
-            ));
-        }
-    };
-    let metadata_end = BODY_HEADER_BYTES
-        .checked_add(metadata_bytes)
-        .ok_or(ExtensionRegistryDecodeError::InvalidMetadataLength)?;
-    if metadata_end > body.len().saturating_sub(TRAILER_BYTES) {
-        return Err(ExtensionRegistryDecodeError::InvalidMetadataLength);
-    }
-    validate_metadata_payload(body[13], &body[BODY_HEADER_BYTES..metadata_end])?;
-    let trailer_start = body.len() - TRAILER_BYTES;
-    let version = decode_exact_version(&body[metadata_end..trailer_start])?;
-    let trailer = &body[trailer_start..];
-    if trailer[2] != 0x20 || !matches!(trailer[1], 0x81 | 0x82) {
-        return Err(ExtensionRegistryDecodeError::UnsupportedTrailer);
-    }
-    let active = decode_bool("active", trailer[0])?;
-
-    Ok(DecodedExtensionZippedInfo {
-        active_cas_root: hex_lower(&bytes[4..ENVELOPE_PREFIX_BYTES]),
-        version,
-        active,
-        safe_mode,
-        unsafe_action_protection,
-    })
-}
+pub(crate) use ibcmd_mssql_extensions::registry::decode_file_extension_zipped_info;
+pub use ibcmd_mssql_extensions::registry::{
+    DecodedExtensionZippedInfo, ExtensionRegistryDecodeError, decode_extension_zipped_info,
+};
 
 /// Rewrite only the separately encoded registry Version field. The complete
 /// envelope is decoded on both sides; names, security flags and trailer survive.
@@ -266,7 +103,7 @@ pub(crate) fn replace_extension_registry_version(bytes: &[u8], version: &str) ->
     if version.len() > u8::MAX as usize {
         anyhow::bail!("extension registry Version exceeds its native encoding");
     }
-    let range = registry_version_range(bytes);
+    let range = registry_version_range(bytes)?;
     let start = range.start;
     let end = range.end;
     let mut output = bytes[..start].to_vec();
@@ -289,8 +126,8 @@ pub(crate) fn replace_extension_registry_version(bytes: &[u8], version: &str) ->
 pub(crate) fn restore_extension_registry_version(bytes: &[u8], prior: &[u8]) -> Result<Vec<u8>> {
     decode_extension_zipped_info(bytes)?;
     let expected = decode_extension_zipped_info(prior)?;
-    let range = registry_version_range(bytes);
-    let previous = registry_version_range(prior);
+    let range = registry_version_range(bytes)?;
+    let previous = registry_version_range(prior)?;
     let mut output = bytes[..range.start].to_vec();
     output.extend_from_slice(&prior[previous]);
     output.extend_from_slice(&bytes[range.end..]);
@@ -300,63 +137,8 @@ pub(crate) fn restore_extension_registry_version(bytes: &[u8], prior: &[u8]) -> 
     Ok(output)
 }
 
-// Only called after the full envelope decoder establishes these bounds.
-fn registry_version_range(bytes: &[u8]) -> std::ops::Range<usize> {
-    let units = usize::from(bytes[ENVELOPE_PREFIX_BYTES + L::METADATA_UNITS]);
-    let width = if bytes[ENVELOPE_PREFIX_BYTES + L::METADATA_ENCODING] == L::UTF16_MARKER {
-        2
-    } else {
-        1
-    };
-    (ENVELOPE_PREFIX_BYTES + L::BODY_HEADER_BYTES + units * width)..(bytes.len() - L::TRAILER_BYTES)
-}
-
-fn decode_bool(
-    field: &'static str,
-    value: u8,
-) -> std::result::Result<bool, ExtensionRegistryDecodeError> {
-    match value {
-        0x81 => Ok(false),
-        0x82 => Ok(true),
-        value => Err(ExtensionRegistryDecodeError::UnsupportedBoolean { field, value }),
-    }
-}
-
-fn validate_metadata_payload(
-    discriminator: u8,
-    payload: &[u8],
-) -> std::result::Result<String, ExtensionRegistryDecodeError> {
-    match discriminator {
-        0x9a => std::str::from_utf8(payload)
-            .map(str::to_owned)
-            .map_err(|_| ExtensionRegistryDecodeError::InvalidUtf8Version),
-        0x97 => {
-            let units = payload
-                .chunks_exact(2)
-                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
-                .collect::<Vec<_>>();
-            String::from_utf16(&units).map_err(|_| ExtensionRegistryDecodeError::InvalidUtf8Version)
-        }
-        value => Err(ExtensionRegistryDecodeError::UnsupportedMetadataEncoding(
-            value,
-        )),
-    }
-}
-
-fn decode_exact_version(field: &[u8]) -> std::result::Result<String, ExtensionRegistryDecodeError> {
-    if field == [0x81] {
-        return Ok(String::new());
-    }
-    if field.len() < 2 || field[0] != 0x9a {
-        return Err(ExtensionRegistryDecodeError::InvalidVersionEncoding);
-    }
-    let length = usize::from(field[1]);
-    if field.len() != length + 2 {
-        return Err(ExtensionRegistryDecodeError::InvalidVersionEncoding);
-    }
-    std::str::from_utf8(&field[2..])
-        .map(str::to_owned)
-        .map_err(|_| ExtensionRegistryDecodeError::InvalidUtf8Version)
+fn registry_version_range(bytes: &[u8]) -> Result<std::ops::Range<usize>> {
+    Ok(ibcmd_mssql_extensions::registry::extension_registry_version_range(bytes)?)
 }
 
 struct RawExtensionRegistryRow {
@@ -438,28 +220,12 @@ pub(crate) fn list_extensions_on(
     let bounds = parse_preflight(&preflight)?;
     validate_preflight(bounds)?;
     let lines = registry_lines(sql, &extension_registry_rows_query(database))?;
-    let transport_bytes = lines
-        .iter()
-        .map(|fields| fields.iter().map(|field| field.len() + 1).sum::<usize>())
-        .sum::<usize>();
-    if transport_bytes > MAX_REGISTRY_TRANSPORT_BYTES {
-        return Err(ExtensionRegistryTransportError::ReportTooLarge {
-            actual: transport_bytes,
-            maximum: MAX_REGISTRY_TRANSPORT_BYTES,
-        }
-        .into());
-    }
-    let rows = lines
-        .iter()
-        .enumerate()
-        .map(|(index, fields)| registry_row_from_fields(index + 1, fields))
-        .collect::<Result<Vec<_>>>()?;
-    if rows.len() > MAX_EXTENSION_ROWS {
-        return Err(ExtensionRegistryTransportError::TooManyRows {
-            actual: rows.len(),
-            maximum: MAX_EXTENSION_ROWS,
-        }
-        .into());
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(lines.len())
+        .context("cannot allocate extension registry rows")?;
+    for (index, fields) in lines.iter().enumerate() {
+        crate::cancel::check()?;
+        rows.push(registry_row_from_fields(index + 1, fields)?);
     }
     if rows.len() != bounds.rows {
         return Err(ExtensionRegistryTransportError::InvalidPreflight.into());
@@ -510,9 +276,7 @@ fn decode_registry_row(row: RawExtensionRegistryRow) -> Result<MssqlExtensionInf
         purpose: MssqlExtensionPurpose::decode(row.purpose)?,
         scope: MssqlExtensionScope::decode(row.scope)?,
         safe_mode: MssqlExtensionField::Available(decoded.safe_mode),
-        // No non-empty security profile was evidenced in the 8.3.27 fixture.
-        // Keep absence explicit instead of guessing a field inside the envelope.
-        security_profile_name: MssqlExtensionField::Unavailable,
+        security_profile_name: MssqlExtensionField::Available(decoded.security_profile_name),
         unsafe_action_protection: MssqlExtensionField::Available(decoded.unsafe_action_protection),
         used_in_distributed_infobase: row.used_in_distributed_infobase,
         update_timestamp: row.update_timestamp,
@@ -572,18 +336,17 @@ fn extension_registry_rows_query(database: &str) -> String {
          FROM {database}.dbo._YearOffset; \
          IF @offset_count <> 1 OR @year_offset IS NULL \
              THROW 50000, 'Invalid infobase year offset', 1; \
-         SELECT TOP ({}) LOWER(CONVERT(varchar(32), _IDRRef, 2)), \
+         SELECT LOWER(CONVERT(varchar(32), _IDRRef, 2)), \
          LOWER(CONVERT(varchar(16), CONVERT(varbinary(8), _Version), 2)), \
-         CONVERT(varchar(2048), CONVERT(varbinary(1024), _ExtName), 2), \
+         CONVERT(varchar(max), CONVERT(varbinary(max), _ExtName), 2), \
          DATALENGTH(_ExtName), \
          CONVERT(bigint, _ExtensionOrder), CONVERT(bigint, _ExtensionUsePurpose), \
          CONVERT(bigint, _ExtensionScope), \
          CASE WHEN _UsedInDistributedInfoBase=0x00 THEN 0 ELSE 1 END, \
          CONVERT(varchar(33), DATEADD(year, -@year_offset, _UpdateTime), 126), \
-         CONVERT(varchar(8000), _ExtensionZippedInfo, 2), \
+         CONVERT(varchar(max), _ExtensionZippedInfo, 2), \
          DATALENGTH(_ExtensionZippedInfo) \
-         FROM {database}.dbo._ExtensionsInfo ORDER BY _ExtensionOrder, _ExtName;",
-        MAX_EXTENSION_ROWS + 1
+         FROM {database}.dbo._ExtensionsInfo ORDER BY _ExtensionOrder, _ExtName;"
     )
 }
 
@@ -621,17 +384,25 @@ fn resolve_password_with(
 /// values through the built-in client, or the `|`-separated lines of
 /// `sqlcmd -h -1 -W` with `--sqlcmd`.
 fn registry_lines(sql: &SqlExec, query: &str) -> Result<Vec<Vec<String>>> {
+    let mut lines = Vec::new();
     match sql.backend() {
-        SqlBackend::Client(client) => Ok(client
-            .query_rows(query, &[])?
-            .iter()
-            .map(|row: &SqlRow| {
-                row.values
-                    .iter()
-                    .map(|value| value.to_text().trim().to_owned())
-                    .collect()
-            })
-            .collect()),
+        SqlBackend::Client(client) => {
+            client.read_rows(query, &[], &mut |row| {
+                crate::cancel::check()?;
+                let mut fields = Vec::new();
+                fields
+                    .try_reserve_exact(row.values.len())
+                    .context("cannot allocate registry fields")?;
+                for value in row.values {
+                    fields.push(registry_text(value.to_text().trim())?);
+                }
+                lines
+                    .try_reserve(1)
+                    .context("cannot allocate registry result rows")?;
+                lines.push(fields);
+                Ok(())
+            })?;
+        }
         SqlBackend::Tools(tools) => {
             let stdout = run_sqlcmd(
                 &tools.sqlcmd,
@@ -641,24 +412,32 @@ fn registry_lines(sql: &SqlExec, query: &str) -> Result<Vec<Vec<String>>> {
                 sql.trust_server_certificate(),
                 query,
             )?;
-            if stdout.len() > MAX_REGISTRY_TRANSPORT_BYTES {
-                return Err(ExtensionRegistryTransportError::ReportTooLarge {
-                    actual: stdout.len(),
-                    maximum: MAX_REGISTRY_TRANSPORT_BYTES,
+            for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
+                crate::cancel::check()?;
+                let mut fields = Vec::new();
+                for field in line.split('|') {
+                    fields
+                        .try_reserve(1)
+                        .context("cannot allocate registry fields")?;
+                    fields.push(registry_text(field.trim())?);
                 }
-                .into());
+                lines
+                    .try_reserve(1)
+                    .context("cannot allocate registry result rows")?;
+                lines.push(fields);
             }
-            Ok(stdout
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(|line| {
-                    line.split('|')
-                        .map(|field| field.trim().to_owned())
-                        .collect()
-                })
-                .collect())
         }
     }
+    Ok(lines)
+}
+
+fn registry_text(value: &str) -> Result<String> {
+    let mut output = String::new();
+    output
+        .try_reserve_exact(value.len())
+        .context("cannot allocate registry text")?;
+    output.push_str(value);
+    Ok(output)
 }
 
 fn run_sqlcmd(
@@ -690,7 +469,10 @@ fn run_sqlcmd(
         .arg("16384")
         .arg("-h")
         .arg("-1")
-        .arg("-W")
+        .arg("-y")
+        .arg("0")
+        .arg("-Y")
+        .arg("0")
         .arg("-s")
         .arg("|")
         .arg("-Q")
@@ -728,13 +510,6 @@ fn parse_preflight(lines: &[Vec<String>]) -> Result<RegistryBounds> {
 }
 
 fn validate_preflight(bounds: RegistryBounds) -> Result<()> {
-    if bounds.rows > MAX_EXTENSION_ROWS {
-        return Err(ExtensionRegistryTransportError::TooManyRows {
-            actual: bounds.rows,
-            maximum: MAX_EXTENSION_ROWS,
-        }
-        .into());
-    }
     if bounds.max_name_bytes > MAX_EXTENSION_NAME_BYTES {
         return Err(ExtensionRegistryTransportError::NameTooLarge {
             actual: bounds.max_name_bytes,
@@ -742,27 +517,20 @@ fn validate_preflight(bounds: RegistryBounds) -> Result<()> {
         }
         .into());
     }
-    if bounds.max_blob_bytes > MAX_EXTENSION_ZIPPED_INFO_BYTES {
-        return Err(ExtensionRegistryTransportError::BlobTooLarge {
-            actual: bounds.max_blob_bytes,
-            maximum: MAX_EXTENSION_ZIPPED_INFO_BYTES,
-        }
-        .into());
-    }
-    let estimated = bounds.rows.saturating_mul(
-        bounds
-            .max_name_bytes
-            .saturating_mul(2)
-            .saturating_add(bounds.max_blob_bytes.saturating_mul(2))
-            .saturating_add(256),
-    );
-    if estimated > MAX_REGISTRY_TRANSPORT_BYTES {
-        return Err(ExtensionRegistryTransportError::ReportTooLarge {
-            actual: estimated,
-            maximum: MAX_REGISTRY_TRANSPORT_BYTES,
-        }
-        .into());
-    }
+    // These are actual native scalar/host representation bounds, not quotas
+    // on how many valid records a registry or report may contain.
+    bounds
+        .rows
+        .checked_mul(std::mem::size_of::<RawExtensionRegistryRow>())
+        .context("registry row storage size overflows usize")?;
+    bounds
+        .max_name_bytes
+        .checked_mul(2)
+        .context("registry name hex size overflows usize")?;
+    bounds
+        .max_blob_bytes
+        .checked_mul(2)
+        .context("registry binary hex size overflows usize")?;
     Ok(())
 }
 
@@ -783,17 +551,10 @@ fn registry_row_from_fields(
         }
         .into());
     }
-    if blob_bytes > MAX_EXTENSION_ZIPPED_INFO_BYTES {
-        return Err(ExtensionRegistryTransportError::BlobTooLarge {
-            actual: blob_bytes,
-            maximum: MAX_EXTENSION_ZIPPED_INFO_BYTES,
-        }
-        .into());
-    }
     if fields[0].len() != 32
         || fields[1].len() != 16
-        || fields[2].len() != name_bytes.saturating_mul(2)
-        || fields[9].len() != blob_bytes.saturating_mul(2)
+        || fields[2].len() != name_bytes.checked_mul(2).ok_or_else(invalid)?
+        || fields[9].len() != blob_bytes.checked_mul(2).ok_or_else(invalid)?
     {
         return Err(invalid().into());
     }
@@ -920,6 +681,43 @@ fn scope_name(value: MssqlExtensionScope) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normal_registry_preflight_accepts_counts_beyond_former_transport_quotas() {
+        super::validate_preflight(super::RegistryBounds {
+            rows: 1025,
+            max_name_bytes: 510,
+            max_blob_bytes: 4001,
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn normal_registry_query_does_not_truncate_rows_or_binary_hex() {
+        let sql = super::extension_registry_rows_query("lab");
+        assert!(!sql.contains("TOP ("));
+        assert!(sql.contains("CONVERT(varchar(max), _ExtensionZippedInfo, 2)"));
+        assert!(sql.contains("CONVERT(varbinary(max), _ExtName)"));
+    }
+
+    #[test]
+    fn normal_registry_preflight_preserves_the_actual_sql_extension_name_width() {
+        assert!(
+            super::validate_preflight(super::RegistryBounds {
+                rows: 1,
+                max_name_bytes: 510,
+                max_blob_bytes: 1,
+            })
+            .is_ok()
+        );
+        assert!(
+            super::validate_preflight(super::RegistryBounds {
+                rows: 1,
+                max_name_bytes: 512,
+                max_blob_bytes: 1,
+            })
+            .is_err()
+        );
+    }
     use super::*;
     use std::path::PathBuf;
 
@@ -936,7 +734,7 @@ mod tests {
             .trim(),
         )
         .unwrap();
-        let range = registry_version_range(&original);
+        let range = registry_version_range(&original).unwrap();
         let long = "Версия".repeat(25);
         let units = long.encode_utf16().collect::<Vec<_>>();
         assert!(long.len() > u8::MAX as usize);
@@ -960,7 +758,7 @@ mod tests {
             prior.extend_from_slice(&original[range.end..]);
             let mut current = replace_extension_registry_version(&prior, "2.0.0.0").unwrap();
             current[4..24].fill(0x55);
-            let current_range = registry_version_range(&current);
+            let current_range = registry_version_range(&current).unwrap();
             let expected = [
                 current[..current_range.start].to_vec(),
                 encoded,
@@ -1016,11 +814,32 @@ mod tests {
     #[test]
     fn decodes_true_security_boolean_markers() {
         let mut bytes = decode_hex(SERVICE_DESK_HEX).unwrap();
-        bytes[ENVELOPE_PREFIX_BYTES + 11] = 0x82;
-        bytes[ENVELOPE_PREFIX_BYTES + 12] = 0x82;
+        bytes[ENVELOPE_PREFIX_BYTES..ENVELOPE_PREFIX_BYTES + L::UNSAFE_ENABLED_HEADER.len()]
+            .copy_from_slice(&L::UNSAFE_ENABLED_HEADER);
+        bytes[ENVELOPE_PREFIX_BYTES + L::SAFE_MODE] = 0x82;
         let decoded = decode_extension_zipped_info(&bytes).unwrap();
         assert!(decoded.safe_mode);
         assert!(decoded.unsafe_action_protection);
+        assert!(decoded.security_profile_name.is_empty());
+    }
+
+    #[test]
+    fn version_rewrite_preserves_variable_security_profile_bytes() {
+        let mut original = decode_hex(SERVICE_DESK_HEX).unwrap();
+        let offset = ENVELOPE_PREFIX_BYTES + L::SECURITY_PROFILE;
+        let mut encoded = vec![L::UTF8_MARKER, 5];
+        encoded.extend_from_slice(b"Probe");
+        original.splice(offset..offset + 1, encoded);
+        let range = registry_version_range(&original).unwrap();
+        let changed = replace_extension_registry_version(&original, "2.0.0.0").unwrap();
+        let decoded = decode_extension_zipped_info(&changed).unwrap();
+        assert_eq!(decoded.version, "2.0.0.0");
+        assert_eq!(decoded.security_profile_name, "Probe");
+        assert_eq!(&changed[..range.start], &original[..range.start]);
+        assert_eq!(
+            restore_extension_registry_version(&changed, &original).unwrap(),
+            original
+        );
     }
 
     #[test]
@@ -1075,9 +894,9 @@ mod tests {
         let rows = extension_registry_rows_query("db]name");
         assert!(preflight.contains("FROM [db]]name].dbo._ExtensionsInfo"));
         assert!(rows.contains("FROM [db]]name].dbo._ExtensionsInfo"));
-        assert!(rows.contains("SELECT TOP (1025)"));
+        assert!(!rows.contains("SELECT TOP ("));
         assert!(rows.matches("DATALENGTH(").count() >= 2);
-        assert!(!rows.contains("varchar(max)"));
+        assert!(rows.contains("varchar(max)"));
         assert!(!rows.contains("FOR JSON"));
     }
 
@@ -1099,57 +918,38 @@ mod tests {
     }
 
     #[test]
-    fn transport_preflight_rejects_every_oversize_dimension() {
-        for (bounds, expected) in [
-            (
-                RegistryBounds {
-                    rows: MAX_EXTENSION_ROWS + 1,
-                    max_name_bytes: 1,
-                    max_blob_bytes: 1,
-                },
-                "rows",
-            ),
-            (
-                RegistryBounds {
-                    rows: 1,
-                    max_name_bytes: MAX_EXTENSION_NAME_BYTES + 1,
-                    max_blob_bytes: 1,
-                },
-                "name",
-            ),
-            (
-                RegistryBounds {
-                    rows: 1,
-                    max_name_bytes: 1,
-                    max_blob_bytes: MAX_EXTENSION_ZIPPED_INFO_BYTES + 1,
-                },
-                "blob",
-            ),
-        ] {
-            let error = validate_preflight(bounds).unwrap_err();
-            let transport = error
-                .downcast_ref::<ExtensionRegistryTransportError>()
-                .unwrap();
-            assert!(match (expected, transport) {
-                ("rows", ExtensionRegistryTransportError::TooManyRows { .. })
-                | ("name", ExtensionRegistryTransportError::NameTooLarge { .. })
-                | ("blob", ExtensionRegistryTransportError::BlobTooLarge { .. }) => true,
-                _ => false,
-            });
-        }
-        let error = validate_preflight(RegistryBounds {
-            rows: MAX_EXTENSION_ROWS,
-            max_name_bytes: MAX_EXTENSION_NAME_BYTES,
-            max_blob_bytes: MAX_EXTENSION_ZIPPED_INFO_BYTES,
-        })
-        .unwrap_err();
+    fn transport_preflight_rejects_physical_name_width_and_host_overflow() {
         assert!(
-            error
-                .downcast_ref::<ExtensionRegistryTransportError>()
-                .is_some_and(|error| matches!(
-                    error,
-                    ExtensionRegistryTransportError::ReportTooLarge { .. }
-                ))
+            validate_preflight(RegistryBounds {
+                rows: 1,
+                max_name_bytes: MAX_EXTENSION_NAME_BYTES + 2,
+                max_blob_bytes: 1
+            })
+            .is_err()
+        );
+        assert!(
+            validate_preflight(RegistryBounds {
+                rows: usize::MAX,
+                max_name_bytes: 2,
+                max_blob_bytes: 1
+            })
+            .is_err()
+        );
+        assert!(
+            validate_preflight(RegistryBounds {
+                rows: 1,
+                max_name_bytes: 2,
+                max_blob_bytes: usize::MAX
+            })
+            .is_err()
+        );
+        assert!(
+            validate_preflight(RegistryBounds {
+                rows: 1025,
+                max_name_bytes: MAX_EXTENSION_NAME_BYTES,
+                max_blob_bytes: 4001
+            })
+            .is_ok()
         );
     }
 

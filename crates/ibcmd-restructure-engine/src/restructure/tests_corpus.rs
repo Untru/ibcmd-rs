@@ -425,7 +425,11 @@ fn corpus_plan_of_full_case_h_equals_the_native_result() {
             inputs.predefined_tables.insert(name[1..].to_owned());
         }
     }
-    let plan = plan(&inputs, &PlanOptions::default()).unwrap();
+    let options = PlanOptions {
+        mssql_s1g_scope: true,
+        ..PlanOptions::default()
+    };
+    let plan = plan(&inputs, &options).unwrap();
     assert!(
         plan.new_schema == native.schema(),
         "case h DBSchema differs"

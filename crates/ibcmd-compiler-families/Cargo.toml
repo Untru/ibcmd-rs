@@ -10,7 +10,7 @@ description = "Native metadata-family compilation, bootstrap identities and prof
 anyhow = "1.0"
 flate2 = "1.1"
 ibcmd-1c-text = { path = "../ibcmd-1c-text" }
-# The standard-picture identifiers and command-icon codes.
+# Native UI vocabulary, including picture and interface codes.
 ibcmd-1c-vocab = { path = "../ibcmd-1c-vocab" }
 ibcmd-cf = { path = "../ibcmd-cf" }
 ibcmd-core = { path = "../ibcmd-core" }
@@ -24,4 +24,4 @@ sha2 = "0.10"
 test-fixtures = []
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"

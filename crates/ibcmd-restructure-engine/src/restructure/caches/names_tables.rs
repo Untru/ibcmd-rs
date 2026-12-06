@@ -12,12 +12,20 @@
 //! "Удалить..." objects, which the root lists last, come last).
 
 use anyhow::{Context, Result, bail};
+use ibcmd_restructure::service_cache::{CATALOG_KIND, DOCUMENT_KIND};
 
 use crate::metadata_model::brace::{Brace, parse_row, serialize_row};
 
 /// The SQL name of the table a row of `kind` objects lives in and the Russian name of the kind.
 /// Measured on the БСП corpus (`docs/apply/derived-caches.md`): one entry per object.
 pub fn kind_names(kind: &str) -> Option<(&'static str, &'static str)> {
+    use ibcmd_restructure::schema::business_task_layout as bt;
+    if kind == bt::BUSINESS_PROCESS {
+        return Some((bt::RUSSIAN_PROCESS, bt::PROCESS_TABLE));
+    }
+    if kind == bt::TASK {
+        return Some((bt::RUSSIAN_TASK, bt::TASK_TABLE));
+    }
     Some(match kind {
         "Catalog" => ("Справочник", "Reference"),
         "Document" => ("Документ", "Document"),
@@ -69,6 +77,38 @@ pub struct Entry {
     pub table: Option<TableRef>,
 }
 
+/// A BusinessProcess has a second NamesTables entry for route points with
+/// the same owner UUID. Its generated Ref category and table are distinct
+/// from the primary Process reference.
+pub(crate) fn business_process_point_entry(
+    name: &str,
+    owner: &str,
+    number: u64,
+    type_id: &str,
+) -> Entry {
+    use ibcmd_restructure::schema::business_task_layout as layout;
+    Entry {
+        name: format!(
+            "{}.{name}.{}",
+            layout::BUSINESS_PROCESS,
+            layout::POINTS_SUFFIX
+        ),
+        russian_name: format!(
+            "{}.{name}.{}",
+            layout::RUSSIAN_PROCESS,
+            layout::RUSSIAN_POINTS
+        ),
+        object: owner.to_ascii_lowercase(),
+        a: 2,
+        b: 0,
+        table: Some(TableRef {
+            sql: format!("{}{number}", layout::POINT_TABLE),
+            number,
+            type_id: type_id.to_ascii_lowercase(),
+        }),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamesTables {
     pub entries: Vec<Entry>,
@@ -78,6 +118,40 @@ pub struct NamesTables {
 }
 
 impl NamesTables {
+    /// The first publication's measured change-registration section. Main
+    /// entries remain separate (otherwise this relation would be mistaken
+    /// for the object's own reference type).
+    pub fn add_initial_changes(&mut self, owners: &[(&str, &str, &str, u64)]) -> Result<()> {
+        if owners.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.rest.is_empty(),
+            "initial names already contain a change-registration section"
+        );
+        let mut body = vec![Brace::atom(owners.len())];
+        for (kind, name, object, number) in owners {
+            let (russian, table_kind) =
+                kind_names(kind).context("unknown change-registration owner kind")?;
+            anyhow::ensure!(
+                *kind == CATALOG_KIND || *kind == DOCUMENT_KIND,
+                "unmeasured change-registration names family"
+            );
+            body.extend([
+                Brace::str(format!("{kind}.{name}.Changes")),
+                Brace::str(format!("{russian}.{name}.Изменения")),
+                Brace::atom(*object),
+                Brace::num(2),
+                Brace::num(0),
+                Brace::str(format!("{table_kind}ChngR{number}")),
+                Brace::atom(*number),
+                Brace::atom(crate::metadata_model::brace::NIL_UUID),
+            ]);
+        }
+        self.rest.push(Brace::List(body));
+        Ok(())
+    }
+
     /// Parses the inflated row text (BOM optional).
     pub fn parse(text: &[u8]) -> Result<Self> {
         let tree = parse_row(text).context("a07b62f0 is not brace text")?;
@@ -179,16 +253,14 @@ impl NamesTables {
     /// before it (`predecessor`), or right before the one it lists after (`successor`).
     pub fn add_object(&mut self, new: &NewTable<'_>) -> Result<()> {
         let NewTable {
-            kind,
-            name,
+            kind: _,
+            name: _,
             object,
-            table_number,
-            ref_type_id,
+            table_number: _,
+            ref_type_id: _,
             predecessor,
             successor,
         } = *new;
-        let (russian_kind, prefix) =
-            kind_names(kind).with_context(|| format!("no table names are known for {kind}"))?;
         if !self.entries.iter().all(|entry| entry.object != object) {
             bail!("a07b62f0 has an entry for {object} already");
         }
@@ -205,21 +277,35 @@ impl NamesTables {
         } else {
             bail!("a07b62f0: the new object has neither a predecessor nor a successor");
         };
-        self.entries.insert(
-            at,
-            Entry {
-                name: format!("{kind}.{name}"),
-                russian_name: format!("{russian_kind}.{name}"),
-                object: object.to_ascii_lowercase(),
-                a: 1,
-                b: 0,
-                table: Some(TableRef {
-                    sql: format!("{prefix}{table_number}"),
-                    number: table_number,
-                    type_id: ref_type_id.to_ascii_lowercase(),
-                }),
-            },
-        );
+        self.entries.insert(at, new.entry()?);
         Ok(())
+    }
+}
+
+impl NewTable<'_> {
+    /// Build one typed table entry for either an initial traversal or an insertion.
+    pub fn entry(&self) -> Result<Entry> {
+        let Self {
+            kind,
+            name,
+            object,
+            table_number,
+            ref_type_id,
+            ..
+        } = *self;
+        let (russian_kind, prefix) =
+            kind_names(kind).with_context(|| format!("no table names are known for {kind}"))?;
+        Ok(Entry {
+            name: format!("{kind}.{name}"),
+            russian_name: format!("{russian_kind}.{name}"),
+            object: object.to_ascii_lowercase(),
+            a: 1,
+            b: 0,
+            table: Some(TableRef {
+                sql: format!("{prefix}{table_number}"),
+                number: table_number,
+                type_id: ref_type_id.to_ascii_lowercase(),
+            }),
+        })
     }
 }

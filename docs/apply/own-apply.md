@@ -229,8 +229,10 @@ competed for the CPU) the database answers every `ibcmd config` command with Â«Ð
 `DBSchema` already rewritten, `*.new` rows in `Config` (and a `commit` row once the renames
 began), `ConfigSave` still full. The own apply **refuses** that state before it writes anything
 (the `*.new` and marker names, and `SchemaStorage.Status <> 100`, are checked in the plan and
-again under the locks) and points at the native `config repair`. It never produces the state
-itself: the whole move is one transaction.
+again under the locks) and points to the separate own
+`ibcmd-rs infobase config repair`, which recovers only admitted measured states
+and refuses unclassified later phases before writing. Apply never produces
+that interrupted state itself: the whole move is one transaction.
 
 ### What the importer stages (findings for the import track)
 
@@ -882,7 +884,7 @@ any other caller sort by type, not by text; `run_command` prints the same distin
 | Type | Fields | When | `refused` in the report |
 |---|---|---|---|
 | `StructuralRefusal` | the gate's verdict | the gate refuses the stage (message: the gate's own text, for the default gate `Verdict::refusal()`) | `needs_native_apply` |
-| `NeedsNativeApply` | `command` (`NativeCommand::Apply` or `Repair`), `reason` | the stage or the base needs the native tool: a `deleted` list with a name the apply cannot account for, an overlay in `Params`, a `deleted_dynupdate_*` row, a new object on an empty change register, a new object on 8.5, an unfinished operation (`Repair`) | `needs_native_apply` (with `native_command`, `reason`) |
+| `NeedsNativeApply` | `command` (`NativeCommand::Apply` or `Repair`), `reason` | apply refused for an unsupported change, or detected an unfinished operation (`Repair`) requiring the separate guarded own `ibcmd-rs infobase config repair`; unknown states refuse without writing | `needs_native_apply` (legacy fields `native_command`, `reason`; for `Repair`, also `recovery_command` and `recovery_admission`) |
 | `ExclusiveAccessRefused` | `database`, `sessions` (id, login, host, program, ...), `in_transaction` | other user sessions on the database; `in_transaction` is true when the in-transaction check (`THROW 57302`) found them after the plan had not | `exclusive_access` |
 | `ExclusiveAccessUnprovable` | `reason` | exclusivity cannot be proved: no `VIEW SERVER STATE` (57301) | `exclusive_access_unprovable` |
 | `BackupRequired` | none | a restructuring that writes, without `--recovery-backup` or `--i-have-a-backup` (Russian message naming both) | `backup_required` |

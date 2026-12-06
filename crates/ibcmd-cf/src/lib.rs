@@ -8,6 +8,7 @@
 
 pub mod archive;
 pub mod bootstrap;
+mod checked_io;
 pub mod export;
 pub mod overlay;
 pub mod payload;

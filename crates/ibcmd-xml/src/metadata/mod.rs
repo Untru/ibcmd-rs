@@ -12,10 +12,12 @@ mod defined_type;
 mod external_data_source;
 mod external_named;
 mod external_objects;
+mod external_source_graph;
 mod fallback;
 mod functional_option;
 mod functional_options_parameter;
 mod hierarchical_objects;
+pub mod identity;
 mod language;
 mod order;
 mod package;
@@ -32,7 +34,8 @@ pub use characteristics::{
     render_metadata_characteristics_xml, validate_characteristics_document,
 };
 pub use children::{
-    CctTemplateChildrenError, append_cct_template_children, order_configuration_children,
+    CctTemplateChildrenError, append_cct_template_children, append_owned_template_elements,
+    order_configuration_children,
 };
 pub use common::{
     MetadataDecodeError, MetadataEnvelope, decode_configuration_envelope, decode_metadata_envelope,
@@ -50,12 +53,21 @@ pub use configuration_mobile::{
 pub use configuration_v85_projection::validate_older_configuration_v85_defaults;
 pub use constant::{bundled_metadata_registry, register_constant_codec};
 pub use defined_type::register_defined_type_codec;
-pub use external_data_source::decode_empty_external_data_source;
+pub use external_data_source::{
+    decode_empty_external_data_source, decode_external_data_source_root,
+};
 pub use external_objects::{
     decode_external_root, encode_external_root, register_external_data_processor_codec,
     register_external_report_codec,
 };
+pub use external_source_graph::{
+    ExternalSourceDescriptor, external_source_descriptor_graph, external_source_descriptor_kind,
+};
 pub use functional_option::register_functional_option_codec;
+pub use functional_option::{
+    ConfigurationReferenceContext, configuration_reference_context,
+    normalize_functional_option_root_reference,
+};
 pub use functional_options_parameter::register_functional_options_parameter_codec;
 pub use hierarchical_objects::{
     register_business_process_codec, register_exchange_plan_codec, register_subsystem_codec,

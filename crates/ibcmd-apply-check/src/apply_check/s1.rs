@@ -32,6 +32,10 @@
 //! code (`src/restructure`): the gate there consumes [`classify`] and
 //! [`Classification`], and adds its own refusals on top.
 
+#[cfg(test)]
+use ibcmd_metadata_model::metadata_model::metadata_kind::EXCHANGE_PLAN_KIND;
+pub use ibcmd_metadata_model::metadata_model::metadata_kind::retained_own_attribute_kind;
+use ibcmd_metadata_model::metadata_model::metadata_kind::{CATALOG_KIND, DOCUMENT_KIND};
 use serde::Serialize;
 
 use super::model::{Reason, ReasonClass, Verdict};
@@ -39,7 +43,15 @@ use super::rule_id::RuleId;
 use super::tree_diff::ChangeOp;
 
 /// The kinds S1 restructures.
-const S1_KINDS: [&str; 2] = ["Catalog", "Document"];
+const S1_KINDS: [&str; 2] = [CATALOG_KIND, DOCUMENT_KIND];
+const OWN_ATTRIBUTE_PATH: [&str; 2] = ["ChildObjects", "Attribute"];
+
+fn retained_owner_attribute(reason: &Reason) -> bool {
+    retained_own_attribute_kind(&reason.kind)
+        && reason.rule == RuleId::ColumnAddedOrDropped
+        && matches!(reason.op, Some(ChangeOp::Added | ChangeOp::Removed))
+        && labelled_path(reason, &OWN_ATTRIBUTE_PATH, 1).is_some()
+}
 
 /// A top-level object: `Catalog` and `_ДемоПартнеры`, and the Config row (or
 /// the file of a tree) that holds its descriptor.
@@ -399,7 +411,7 @@ fn refuse(code: RefusalCode, reason: &Reason, detail: &str) -> Refusal {
 /// The object a reason is on, when it is a top-level catalog or document:
 /// `Catalog._ДемоПартнеры` of kind `Catalog`.
 fn top_level_object(reason: &Reason) -> Option<ObjectId> {
-    if !S1_KINDS.contains(&reason.kind.as_str()) {
+    if !S1_KINDS.contains(&reason.kind.as_str()) && !retained_owner_attribute(reason) {
         return None;
     }
     let name = reason.object.strip_prefix(&format!("{}.", reason.kind))?;
@@ -456,7 +468,7 @@ fn one(reason: &Reason) -> Taken {
     if reason.kind == "Configuration" {
         return configuration(reason);
     }
-    if !S1_KINDS.contains(&reason.kind.as_str()) {
+    if !S1_KINDS.contains(&reason.kind.as_str()) && !retained_owner_attribute(reason) {
         return Taken::Refused(refuse(
             RefusalCode::KindOutsideS1,
             reason,
@@ -472,7 +484,7 @@ fn one(reason: &Reason) -> Taken {
             _ => Taken::Refused(refuse(RefusalCode::ObjectRemoved, reason, "")),
         },
         RuleId::ColumnAddedOrDropped => {
-            let Some(attribute) = labelled_path(reason, &["ChildObjects", "Attribute"], 1) else {
+            let Some(attribute) = labelled_path(reason, &OWN_ATTRIBUTE_PATH, 1) else {
                 return Taken::Refused(refuse(
                     RefusalCode::ChildOutsideS1,
                     reason,
@@ -773,6 +785,105 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn ordinary_exchange_plan_admission_is_only_top_level_own_attribute_membership() {
+        let build = |op| {
+            reason(
+                RuleId::ColumnAddedOrDropped,
+                "ExchangePlan",
+                "ExchangePlan.X",
+                vec![seg("ChildObjects", None), seg("Attribute", Some("A"))],
+                Some(op),
+            )
+        };
+        let accepted = classify(&verdict(vec![build(ChangeOp::Added)]));
+        assert!(accepted.accepted());
+        assert!(
+            matches!(&accepted.operations[..],[S1Operation::AddAttribute{object,..}] if object.kind==EXCHANGE_PLAN_KIND)
+        );
+        let removed = classify(&verdict(vec![build(ChangeOp::Removed)]));
+        assert!(removed.accepted());
+        assert!(
+            matches!(&removed.operations[..], [S1Operation::DeleteAttribute{object,..}] if object.kind==EXCHANGE_PLAN_KIND)
+        );
+        let mut nested = build(ChangeOp::Added);
+        nested.object = "ExchangePlan.X.Form.F".into();
+        let section = reason(
+            RuleId::TabularSectionColumnAddedDroppedMoved,
+            "ExchangePlan",
+            "ExchangePlan.X",
+            vec![
+                seg("ChildObjects", None),
+                seg("TabularSection", Some("T")),
+                seg("ChildObjects", None),
+                seg("Attribute", Some("A")),
+            ],
+            Some(ChangeOp::Added),
+        );
+        for rejected in [nested, section] {
+            assert!(!classify(&verdict(vec![rejected])).accepted());
+        }
+    }
+
+    #[test]
+    fn retained_reference_owner_admission_only_allows_own_attribute_membership() {
+        for kind in [
+            "ChartOfCharacteristicTypes",
+            "ChartOfAccounts",
+            "ChartOfCalculationTypes",
+            "BusinessProcess",
+            "Task",
+            "InformationRegister",
+        ] {
+            let object = format!("{kind}.X");
+            for op in [ChangeOp::Added, ChangeOp::Removed] {
+                let own = reason(
+                    RuleId::ColumnAddedOrDropped,
+                    kind,
+                    &object,
+                    vec![seg("ChildObjects", None), seg("Attribute", Some("A"))],
+                    Some(op),
+                );
+                assert!(classify(&verdict(vec![own])).accepted(), "{kind}");
+            }
+            for child in [
+                "AccountingFlag",
+                "AddressingAttribute",
+                "TabularSection",
+                "Dimension",
+                "Resource",
+            ] {
+                let outside = reason(
+                    RuleId::ColumnAddedOrDropped,
+                    kind,
+                    &object,
+                    vec![seg("ChildObjects", None), seg(child, Some("A"))],
+                    Some(ChangeOp::Added),
+                );
+                assert!(
+                    !classify(&verdict(vec![outside])).accepted(),
+                    "{kind}/{child}"
+                );
+            }
+            let retype = reason(
+                RuleId::AttributePropertyNotCovered,
+                kind,
+                &object,
+                vec![
+                    seg("ChildObjects", None),
+                    seg("Attribute", Some("A")),
+                    seg("Properties", None),
+                    seg("Type", None),
+                ],
+                None,
+            );
+            assert!(
+                !classify(&verdict(vec![retype])).accepted(),
+                "{kind}/retype"
+            );
+        }
     }
 
     #[test]
@@ -1099,6 +1210,22 @@ mod tests {
     ) -> bool {
         let names = path.iter().map(|seg| seg.name.as_str()).collect::<Vec<_>>();
         let named = path.get(1).is_some_and(|seg| seg.label.is_some());
+        let retained_member = matches!(
+            kind,
+            "ExchangePlan"
+                | "ChartOfCharacteristicTypes"
+                | "ChartOfAccounts"
+                | "ChartOfCalculationTypes"
+                | "BusinessProcess"
+                | "Task"
+                | "InformationRegister"
+        ) && rule == RuleId::ColumnAddedOrDropped
+            && names.as_slice() == ["ChildObjects", "Attribute"]
+            && matches!(op, Some(ChangeOp::Added | ChangeOp::Removed))
+            && named;
+        if retained_member {
+            return class == ReasonClass::Structure;
+        }
         class == ReasonClass::Structure
             && ["Catalog", "Document"].contains(&kind)
             && match (rule, names.as_slice(), op) {
@@ -1212,7 +1339,12 @@ mod tests {
             "Enum",
             "InformationRegister",
             "AccumulationRegister",
+            "ExchangePlan",
+            "ChartOfCharacteristicTypes",
             "ChartOfAccounts",
+            "ChartOfCalculationTypes",
+            "BusinessProcess",
+            "Task",
             "Configuration",
             "Report",
             "Form",
@@ -1255,10 +1387,9 @@ mod tests {
             }
         }
         assert!(checked > 10_000, "{checked} combinations");
-        // Two kinds x (add and delete an attribute, widen, switch the index
-        // both ways, add a section, add an attribute to a section): the table
-        // above and nothing else.
-        assert_eq!(passed, 14, "of {checked} combinations");
+        // The established 14 Catalog/Document combinations plus two
+        // direct membership operations for each of seven retained families.
+        assert_eq!(passed, 28, "of {checked} combinations");
     }
 
     #[test]

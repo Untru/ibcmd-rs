@@ -257,6 +257,11 @@ pub fn require_supported_registry_transition(
     }
     let decoded = decode_extension_zipped_info(zipped_info)
         .map_err(|e| ExtensionActivationError::UnsupportedPlatform(e.to_string()))?;
+    if !ibcmd_mssql_extensions::registry::has_empty_security_profile_marker(zipped_info) {
+        return Err(ExtensionActivationError::UnsupportedPlatform(
+            "named security profile publication is not measured".to_owned(),
+        ));
+    }
     if zipped_info.get(30) != Some(&0) {
         return Err(ExtensionActivationError::UnsupportedPlatform(
             "only the clean published-to-published 8.3.27 transition (byte 30 = 0) is enabled"
@@ -612,6 +617,15 @@ pub fn render_extension_recovery_sql(
     }
     decode_extension_zipped_info(current_blob)
         .map_err(|e| ExtensionActivationError::Recovery(e.to_string()))?;
+    if !ibcmd_mssql_extensions::registry::has_empty_security_profile_marker(current_blob)
+        || !ibcmd_mssql_extensions::registry::has_empty_security_profile_marker(
+            &recovery.prior_registry_blob,
+        )
+    {
+        return Err(ExtensionActivationError::Recovery(
+            "named security profile recovery is not measured".to_owned(),
+        ));
+    }
     let id: [u8; 16] = recovery.extension_id.as_slice().try_into().map_err(|_| {
         ExtensionActivationError::Recovery("extension id is not 16 bytes".to_owned())
     })?;
@@ -888,6 +902,29 @@ mod tests {
         ] {
             assert!(!script.sql().contains(forbidden), "{forbidden}");
         }
+    }
+
+    #[test]
+    fn inventory_decoding_named_profile_does_not_expand_publication() {
+        use ibcmd_schema::extension_registry::ExtensionRegistryLayout as L;
+        let (mut snapshot, _) = fixture();
+        let offset = L::PREFIX_BYTES + L::SECURITY_PROFILE;
+        snapshot.zipped_info.splice(
+            offset..offset + 1,
+            [L::UTF8_MARKER, 5, b'P', b'r', b'o', b'b', b'e'],
+        );
+        assert_eq!(
+            decode_extension_zipped_info(&snapshot.zipped_info)
+                .unwrap()
+                .security_profile_name,
+            "Probe"
+        );
+        let error = require_supported_registry_transition(&snapshot.zipped_info).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("named security profile publication is not measured")
+        );
     }
 
     #[test]

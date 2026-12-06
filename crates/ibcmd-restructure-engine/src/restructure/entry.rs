@@ -22,7 +22,9 @@
 //! the object (`Description`, or `Code` when there is none, and `ID`, `Marked`; `Date_Time`, `ID`, `Marked`
 //! for a document, whose `ByDocDate` also lists the field).
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use ibcmd_restructure::service_cache::filter_service_cache::BY_FIELD_KIND;
+use std::collections::BTreeSet;
 
 use crate::brace_list;
 use crate::metadata_model::brace::Brace;
@@ -34,7 +36,7 @@ use crate::restructure::caches::names_tables::NamesTables;
 use crate::restructure::catalog::type_entries;
 use crate::restructure::common::CommonAttributes;
 use crate::restructure::names::DbNames;
-use crate::restructure::schema::{FieldEntry, TypeEntry};
+use crate::restructure::schema::{FieldEntry, SqlType, TypeEntry, field_columns};
 
 /// Catalog or document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,13 +78,25 @@ impl RefTables {
     pub fn build(names: &NamesTables) -> Self {
         let mut tables = Self::default();
         for entry in &names.entries {
-            if let Some(table) = &entry.table {
+            if let Some(table) = &entry.table
+                && table.type_id != crate::metadata_model::brace::NIL_UUID
+            {
                 tables
                     .by_type
                     .insert(table.type_id.to_ascii_lowercase(), table.sql.clone());
-                tables
-                    .by_object
-                    .insert(entry.object.to_ascii_lowercase(), table.sql.clone());
+                // The same BusinessProcess owner also has a Points
+                // reference table; only its primary relation is the
+                // main table of the object. Both type ids remain bound.
+                if entry.a == 1 && entry.b == 0 {
+                    tables
+                        .by_object
+                        .insert(entry.object.to_ascii_lowercase(), table.sql.clone());
+                } else {
+                    tables
+                        .by_object
+                        .entry(entry.object.to_ascii_lowercase())
+                        .or_insert_with(|| table.sql.clone());
+                }
             }
         }
         tables
@@ -118,24 +132,89 @@ impl RefTables {
     }
 
     /// The items of a pattern with the defined types replaced by their own items.
-    fn expand(&self, items: &[Brace], depth: usize) -> Result<Vec<Brace>> {
-        if depth > 8 {
-            bail!("defined types nest deeper than 8 levels");
+    /// Use the active path, not a global visited set: a shared descendant must
+    /// be expanded on each occurrence, in the same order as its parent pattern.
+    pub(super) fn expand<'a>(&'a self, items: &'a [Brace]) -> Result<Vec<&'a Brace>> {
+        struct Frame<'a> {
+            items: std::slice::Iter<'a, Brace>,
+            defined: Option<&'a str>,
         }
+
+        let mut stack = Vec::new();
+        stack.try_reserve(1).context("defined type work storage")?;
+        stack.push(Frame {
+            items: items.iter(),
+            defined: None,
+        });
+        let mut active = std::collections::HashSet::new();
         let mut out = Vec::new();
-        for item in items {
-            let defined = item
+        while let Some(frame) = stack.last_mut() {
+            let Some(item) = frame.items.next() else {
+                if let Some(key) = frame.defined {
+                    active.remove(key);
+                }
+                stack.pop();
+                continue;
+            };
+            let reference = item
                 .as_list()
                 .filter(|fields| fields.first().and_then(Brace::as_str) == Some("#"))
                 .and_then(|fields| fields.get(1))
-                .and_then(Brace::as_atom)
-                .and_then(|id| self.defined.get(&id.to_ascii_lowercase()));
-            match defined {
-                Some(inner) => out.extend(self.expand(inner, depth + 1)?),
-                None => out.push(item.clone()),
+                .and_then(Brace::as_atom);
+            let defined = if let Some(id) = reference {
+                if id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                    let mut key = String::new();
+                    key.try_reserve_exact(id.len())
+                        .context("defined type identity storage")?;
+                    key.push_str(id);
+                    key.make_ascii_lowercase();
+                    self.defined.get_key_value(&key)
+                } else {
+                    self.defined.get_key_value(id)
+                }
+            } else {
+                None
+            };
+            if let Some((key, inner)) = defined {
+                let key = key.as_str();
+                if active.contains(key) {
+                    bail!("cyclic defined type dependency at {key}");
+                }
+                active
+                    .try_reserve(1)
+                    .context("defined type active path storage")?;
+                stack.try_reserve(1).context("defined type work storage")?;
+                active.insert(key);
+                stack.push(Frame {
+                    items: inner.iter(),
+                    defined: Some(key),
+                });
+            } else {
+                out.try_reserve(1)
+                    .context("defined type expansion storage")?;
+                out.push(item);
             }
         }
         Ok(out)
+    }
+
+    pub(super) fn has_defined_types(&self) -> bool {
+        !self.defined.is_empty()
+    }
+
+    /// Semantic type pattern for an XDTO property: the same closed,
+    /// cycle-checked defined-type expansion used by physical field lowering.
+    pub(super) fn expanded_pattern(&self, pattern: &Brace) -> Result<Brace> {
+        let items = pattern.as_list().context("a type pattern is not a list")?;
+        ensure!(
+            items.first().and_then(Brace::as_str) == Some("Pattern"),
+            "invalid type pattern header"
+        );
+        let items = self.expand(&items[1..])?;
+        ensure!(!items.is_empty(), "empty expanded type pattern");
+        let mut result = vec![Brace::str("Pattern")];
+        result.extend(items.into_iter().cloned());
+        Ok(Brace::List(result))
     }
 
     /// Adds a table by hand (the object, its `Ref` type id and its table).
@@ -170,6 +249,27 @@ pub struct EntryInput<'a> {
 
 fn field(name: &str, nullable: bool, types: Vec<TypeEntry>) -> Brace {
     FieldEntry::new(name, nullable, types).to_brace()
+}
+
+/// A filter criterion always implies a physical index. The platform rejects
+/// unlimited strings and storage values as filter members; reject every LOB
+/// component after lowering the logical field, including composite fields.
+fn verify_filter_key(entry: &FieldEntry, name: &str) -> Result<()> {
+    verify_index_key(entry, name, "filter content")
+}
+
+pub(super) fn verify_index_key(entry: &FieldEntry, name: &str, role: &str) -> Result<()> {
+    let indexable = field_columns(entry)?.iter().all(|column| {
+        !matches!(
+            column.sql_type,
+            SqlType::VarBinaryMax | SqlType::NVarCharMax
+        )
+    });
+    ensure!(
+        indexable,
+        "{role} physical key {name} contains an unindexable unlimited field"
+    );
+    Ok(())
 }
 
 fn one(tag: &str, a: u64, b: u64, reference: &str, k: i64) -> Vec<TypeEntry> {
@@ -227,32 +327,35 @@ fn part_order(tag: &str) -> u8 {
 
 /// The type entries of an attribute: a primitive type, a value storage, a uuid, a reference type of the
 /// configuration (`R` with the table) or a composite type (`E`, the primitive parts in the fixed order
-/// `L N T S B`, and an `R` for its reference types).
+/// `L N T S B`, then a reference part. A single distinct reference-table
+/// target retains its table identity; several targets use the untyped part).
 pub fn attribute_types(member: &Member, refs: &RefTables) -> Result<Vec<TypeEntry>> {
-    pattern_types(&member.pattern, refs).with_context(|| {
-        format!(
-            "attribute {} is not covered by the entry builder",
-            member.name
-        )
-    })
+    attribute_pattern_types(&member.name, &member.pattern, refs)
 }
 
-pub(super) fn pattern_types(pattern: &Brace, refs: &RefTables) -> Result<Vec<TypeEntry>> {
-    let items = pattern.as_list().context("attribute has no type pattern")?;
+/// Lower the same typed pattern for a new or existing object's attribute.
+pub(super) fn attribute_pattern_types(
+    name: &str,
+    pattern: &Brace,
+    refs: &RefTables,
+) -> Result<Vec<TypeEntry>> {
+    let items = pattern
+        .as_list()
+        .with_context(|| format!("attribute {name} has no pattern"))?;
     if items.first().and_then(Brace::as_str) != Some("Pattern") || items.len() < 2 {
-        bail!("attribute has no type pattern items");
+        bail!("attribute {name} has no complete type pattern");
     }
-    let items = refs.expand(&items[1..], 0)?;
+    let items = refs.expand(&items[1..])?;
     let items = items.as_slice();
     if items.is_empty() {
-        bail!("attribute has no resolved type pattern items");
+        bail!("attribute {name} has no resolved type pattern items");
     }
-    let reference = |item: &Brace| -> Option<&str> {
+    let reference = |item: &Brace| -> Option<String> {
         let fields = item.as_list()?;
         if fields.first().and_then(Brace::as_str) != Some("#") {
             return None;
         }
-        refs.get(fields.get(1)?.as_atom()?)
+        refs.get(fields.get(1)?.as_atom()?).map(str::to_owned)
     };
     let single = |item: &Brace| -> Result<Vec<TypeEntry>> {
         let pattern = Brace::List(vec![Brace::str("Pattern"), item.clone()]);
@@ -260,26 +363,35 @@ pub(super) fn pattern_types(pattern: &Brace, refs: &RefTables) -> Result<Vec<Typ
     };
     if let [item] = items {
         if let Some(table) = reference(item) {
-            return Ok(one("R", 0, 0, table, 3));
+            return Ok(one("R", 0, 0, &table, 3));
         }
-        return single(item);
+        return single(item)
+            .with_context(|| format!("attribute {name} is not covered by the entry builder"));
     }
     let mut parts: Vec<TypeEntry> = Vec::new();
-    let mut references = std::collections::BTreeSet::new();
+    let mut references = BTreeSet::new();
     for item in items {
         if let Some(table) = reference(item) {
             references.insert(table);
             continue;
         }
-        parts.extend(single(item)?);
+        let mut entries = single(item)
+            .with_context(|| format!("attribute {name} is not covered by the entry builder"))?;
+        parts.append(&mut entries);
     }
     parts.sort_by_key(|part| part_order(&part.tag));
     let mut out = vec![TypeEntry::new("E", 0, 0, "", 0)];
     out.append(&mut parts);
-    match (references.len(), references.first()) {
-        (1, Some(table)) => out.push(TypeEntry::new("R", 0, 0, table, 3)),
-        (2.., _) => out.push(TypeEntry::new("R", 0, 0, "", 4)),
-        _ => {}
+    match references.len() {
+        0 => {}
+        1 => out.push(TypeEntry::new(
+            "R",
+            0,
+            0,
+            references.first().expect("one reference table"),
+            3,
+        )),
+        _ => out.push(TypeEntry::new("R", 0, 0, "", 4)),
     }
     Ok(out)
 }
@@ -300,6 +412,7 @@ impl Layout {
         name: &str,
         mode: i64,
         extras: &[String],
+        by_field_name: Option<&str>,
         out: &mut Vec<Brace>,
     ) -> Result<()> {
         let additional = match mode {
@@ -345,13 +458,23 @@ impl Layout {
         }
         let mut keys = vec![name];
         keys.extend(&tail);
-        out.push(index(&format!("ByField{name}"), true, &keys));
+        let default_index = format!("ByField{name}");
+        out.push(index(by_field_name.unwrap_or(&default_index), true, &keys));
         Ok(())
     }
 }
 
 /// The entry of the object's main table with its sub-tables.
 pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
+    main_entry_with_filter_indexes(input, &BTreeSet::new())
+}
+
+/// The initial descriptor traversal can supply additional physical indexes
+/// from bound filter-criterion content. It does not alter metadata Indexing.
+pub(crate) fn main_entry_with_filter_indexes(
+    input: &EntryInput<'_>,
+    filter_indexes: &BTreeSet<String>,
+) -> Result<Brace> {
     let kind = input.kind;
     let facts = input.facts;
     let members = input.members;
@@ -532,13 +655,35 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
             );
         let types = attribute_types(attribute, input.refs)?;
         let mode = attribute.indexing.unwrap_or(0);
-        fields.push(field(&name, nullable, types));
+        let entry = FieldEntry::new(&name, nullable, types);
+        if filter_indexes.contains(&attribute.uuid) {
+            verify_filter_key(&entry, &name)?;
+        }
+        if mode != 0 {
+            verify_index_key(&entry, &name, "indexed attribute")?;
+        }
+        fields.push(entry.to_brace());
         let others: Vec<String> = additional
             .iter()
             .filter(|other| **other != name)
             .cloned()
             .collect();
-        layout.field_indexes(&name, mode, &others, &mut declared)?;
+        layout.field_indexes(&name, mode, &others, None, &mut declared)?;
+        if mode == 0 && filter_indexes.contains(&attribute.uuid) {
+            // A criterion alone declares just the plain index, including
+            // hierarchical or subordinate catalogs. Documents use their
+            // separately allocated native ByField identity.
+            let index_name = if kind == Kind::Document {
+                let number = input
+                    .names
+                    .number_of(&attribute.uuid, BY_FIELD_KIND)
+                    .context("initial filter document index has no DBNames number")?;
+                format!("{BY_FIELD_KIND}{number}")
+            } else {
+                format!("{BY_FIELD_KIND}{name}")
+            };
+            declared.push(index(&index_name, true, &[&name, "ID"]));
+        }
         if kind == Kind::Document && mode == 2 {
             date_extra.push(name);
         }
@@ -553,9 +698,25 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
             &attribute.uuid,
             &format!("common attribute {}", attribute.name),
         )?;
-        fields.push(field(&name, false, attribute.types.clone()));
-        layout.field_indexes(&name, attribute.indexing, &additional, &mut declared)?;
-        if kind == Kind::Document && attribute.indexing == 2 {
+        let entry = FieldEntry::new(&name, false, attribute.types.clone());
+        if attribute.indexing != 0 {
+            verify_index_key(&entry, &name, "indexed common attribute")?;
+        }
+        fields.push(entry.to_brace());
+        let by_field = (kind == Kind::Document && attribute.indexing != 0)
+            .then(|| input.names.number_of(&attribute.uuid, BY_FIELD_KIND))
+            .flatten()
+            .map(|number| format!("{BY_FIELD_KIND}{number}"));
+        layout.field_indexes(
+            &name,
+            attribute.indexing,
+            &additional,
+            by_field.as_deref(),
+            &mut declared,
+        )?;
+        // Shared document indexes have their own native identity and do not
+        // become extra keys of the document's standard date index.
+        if kind == Kind::Document && attribute.indexing == 2 && by_field.is_none() {
             date_extra.push(name.clone());
         }
         if attribute.separates_data {
@@ -582,7 +743,14 @@ pub fn main_entry(input: &EntryInput<'_>) -> Result<Brace> {
     // the sub-tables
     let mut subtables: Vec<Brace> = Vec::new();
     for section in &members.sections {
-        subtables.push(subtable(input.names, input.refs, kind, &table, section)?);
+        subtables.push(subtable_with_filter_indexes(
+            input.names,
+            input.refs,
+            kind == Kind::Document,
+            &table,
+            section,
+            filter_indexes,
+        )?);
     }
 
     Ok(Brace::List(vec![
@@ -611,6 +779,24 @@ pub fn subtable(
     owner: &str,
     section: &SectionMember,
 ) -> Result<Brace> {
+    subtable_with_filter_indexes(
+        names,
+        refs,
+        kind == Kind::Document,
+        owner,
+        section,
+        &BTreeSet::new(),
+    )
+}
+
+fn subtable_with_filter_indexes(
+    names: &DbNames,
+    refs: &RefTables,
+    document_owner: bool,
+    owner: &str,
+    section: &SectionMember,
+    filter_indexes: &BTreeSet<String>,
+) -> Result<Brace> {
     let number = names
         .number_of(&section.uuid, "VT")
         .with_context(|| format!("DBNames has no VT number for section {}", section.name))?;
@@ -620,7 +806,13 @@ pub fn subtable(
     let mut fields = vec![field(
         &format!("LineNo{line}"),
         false,
-        one("N", 5, 0, "", 0),
+        one(
+            "N",
+            u64::from(section.line_number_length.digits()),
+            0,
+            "",
+            0,
+        ),
     )];
     let mut declared = Vec::new();
     for attribute in &section.attributes {
@@ -632,10 +824,12 @@ pub fn subtable(
         let types = attribute_types(attribute, refs)?;
         // The platform indexes some references to documents in a document's tabular section although the
         // flag says `DontIndex` (two attributes of the БСП demo): what decides it is not known.
+        // Explicit Index uses the same measured declared-index rule as other attributes.
         if types
             .iter()
             .any(|entry| entry.tag == "R" && entry.reference.starts_with("Document"))
-            && kind == Kind::Document
+            && document_owner
+            && attribute.indexing != Some(1)
         {
             bail!(
                 "attribute {} of section {} refers to a document: whether the platform indexes it is not known",
@@ -643,8 +837,19 @@ pub fn subtable(
                 section.name
             );
         }
-        fields.push(field(&name, false, types));
+        let entry = FieldEntry::new(&name, false, types);
+        if filter_indexes.contains(&attribute.uuid) {
+            verify_filter_key(&entry, &name)?;
+        } else if attribute.indexing.unwrap_or(0) != 0 {
+            verify_index_key(&entry, &name, "indexed section attribute")?;
+        }
+        fields.push(entry.to_brace());
         match attribute.indexing.unwrap_or(0) {
+            0 if filter_indexes.contains(&attribute.uuid) => declared.push(index(
+                &format!("{BY_FIELD_KIND}{name}"),
+                false,
+                &[&name, "ID"],
+            )),
             0 => {}
             // the index of a sub-table is not unique (its key is the row of the owner, not the field)
             1 => declared.push(index(&format!("ByField{name}"), false, &[&name, "ID"])),
@@ -677,6 +882,90 @@ pub fn subtable(
     ]))
 }
 
+/// Complete the independently measured initial exchange-node entry with
+/// its own and applying common fields, then ordinary tabular sections.
+/// The measured Node indexes share the ordinary reference-field rules; a
+/// common field uses its separately allocated ByField identity.
+pub(crate) fn node_entry(
+    base: &Brace,
+    facts: &ObjectFacts,
+    members: &Members,
+    names: &DbNames,
+    common: &CommonAttributes,
+    refs: &RefTables,
+) -> Result<Brace> {
+    use crate::restructure::schema::{
+        TableView, append_declared_indexes, insert_field, push_subtable,
+    };
+    let mut entry = base.clone();
+    let view = TableView::new(base)?;
+    let table = view.name().to_owned();
+    let mut at = view.fields()?.len();
+    let layout = Layout {
+        owner: false,
+        hierarchical: false,
+        folders: false,
+        order_field: Some("Description"),
+    };
+    let additional = members
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.indexing == Some(2))
+        .map(|attribute| fld(names, &attribute.uuid, &attribute.name))
+        .collect::<Result<Vec<_>>>()?;
+    let mut declared = Vec::new();
+    for attribute in &members.attributes {
+        let name = fld(names, &attribute.uuid, &attribute.name)?;
+        let mode = attribute.indexing.unwrap_or(0);
+        let field = FieldEntry::new(&name, false, attribute_types(attribute, refs)?);
+        if mode != 0 {
+            verify_index_key(&field, &name, "indexed exchange attribute")?;
+        }
+        let others = additional
+            .iter()
+            .filter(|other| **other != name)
+            .cloned()
+            .collect::<Vec<_>>();
+        layout.field_indexes(&name, mode, &others, None, &mut declared)?;
+        insert_field(&mut entry, at, &field)?;
+        at += 1;
+    }
+    for attribute in common.applying(&facts.uuid) {
+        ensure!(
+            !attribute.separates_data,
+            "unmeasured separating exchange plan common field"
+        );
+        let name = fld(names, &attribute.uuid, &attribute.name)?;
+        let field = FieldEntry::new(&name, false, attribute.types.clone());
+        if attribute.indexing != 0 {
+            verify_index_key(&field, &name, "indexed exchange common field")?;
+            let number = names
+                .number_of(&attribute.uuid, BY_FIELD_KIND)
+                .context("indexed exchange common field has no ByField identity")?;
+            layout.field_indexes(
+                &name,
+                attribute.indexing,
+                &additional,
+                Some(&format!("{BY_FIELD_KIND}{number}")),
+                &mut declared,
+            )?;
+        }
+        insert_field(&mut entry, at, &field)?;
+        at += 1;
+    }
+    append_declared_indexes(&mut entry, declared)?;
+    for section in &members.sections {
+        push_subtable(
+            &mut entry,
+            subtable_with_filter_indexes(names, refs, false, &table, section, &BTreeSet::new())?,
+        )?;
+    }
+    Ok(entry)
+}
+
+#[cfg(test)]
+mod defined_graph_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -688,7 +977,7 @@ mod tests {
             .with_table("b", "b_type", "Enum51");
         let pattern = |text: &[u8]| crate::metadata_model::brace::parse_row(text).unwrap();
         let one = pattern(br##"{"Pattern",{"#",a_type},{"S",15,1},{"N",10,2}}"##);
-        let types = pattern_types(&one, &refs).unwrap();
+        let types = attribute_pattern_types("Test", &one, &refs).unwrap();
         assert_eq!(
             types,
             vec![
@@ -699,7 +988,7 @@ mod tests {
             ]
         );
         let two = pattern(br##"{"Pattern",{"#",a_type},{"#",b_type},{"N",10,2}}"##);
-        let types = pattern_types(&two, &refs).unwrap();
+        let types = attribute_pattern_types("Test", &two, &refs).unwrap();
         assert_eq!(types.last(), Some(&TypeEntry::new("R", 0, 0, "", 4)));
     }
 }

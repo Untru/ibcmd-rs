@@ -22,5 +22,14 @@ recovery states; extension routes also require the external `rac` program.
 - Keep the complete backend-independent apply plan, File/PG executors and
   remaining MSSQL classes as open acceptance work. This first increment does
   not enable `config apply` for File or PostgreSQL.
+- Extend the measured native main-configuration export query contract to
+  PostgreSQL, reusing the ordinary PostgreSQL row reader, inventory writer and
+  stored-object selector rather than introducing a backend-specific format.
+- Add local read-only `config extension list` and `info --name` using the
+  existing extension registry model and protected File/SQL snapshots. These
+  commands report the active registry, not the prepared extension XML.
+- Add guarded local `config extension update` for the measured active
+  registry property transitions, keeping its CAS graph and unrelated rows
+  intact. SQL live acceptance and unclassified generation modes remain open.
 - Preserve release boundaries, baselines and all mandatory checks. A refusal
   remains a refusal, not a completed independence requirement.

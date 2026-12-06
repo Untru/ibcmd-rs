@@ -275,6 +275,68 @@ fn native_general_records_and_nonempty_indexes_decode_without_layout_guesses() {
 }
 
 #[test]
+fn case_insensitive_text_indexes_publish_and_reopen_with_empty_and_long_values() {
+    let scratch = fixture();
+    let definition = TableDefinition {
+        name: "TESTTEXT".into(),
+        fields: vec![
+            Field {
+                name: "VALUE".into(),
+                kind: FieldKind::VarString,
+                nullable: false,
+                length: 130,
+                precision: 0,
+                case_insensitive: true,
+            },
+            Field {
+                name: "ID".into(),
+                kind: FieldKind::Binary,
+                nullable: false,
+                length: 16,
+                precision: 0,
+                case_insensitive: false,
+            },
+        ],
+        indexes: vec![IndexDefinition {
+            name: "BYVALUE".into(),
+            unique: true,
+            fields: vec![
+                IndexField {
+                    name: "VALUE".into(),
+                    length: 130,
+                },
+                IndexField {
+                    name: "ID".into(),
+                    length: 16,
+                },
+            ],
+        }],
+    };
+    let rows: Vec<_> = [
+        "".to_owned(),
+        "{ABC}".to_owned(),
+        "A".repeat(65),
+        "A".repeat(130),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(n, value)| vec![Cell::String(value), Cell::Binary(vec![n as u8; 16])])
+    .collect();
+    let original = fs::read(scratch.0.join("1Cv8.1CD")).unwrap();
+    open_for_write(&scratch.0)
+        .unwrap()
+        .mutate(&[Mutation::Define {
+            definition: &definition,
+            rows: &rows,
+        }])
+        .unwrap();
+    let mut db = FileDb::open(&scratch.0).unwrap();
+    assert_eq!(db.rows("TESTTEXT").unwrap(), rows);
+    assert_eq!(db.verify_table_indexes("TESTTEXT").unwrap(), rows.len());
+    assert_eq!(fs::read(backup_file(&scratch.0)).unwrap(), original);
+}
+
+#[test]
 fn scalar_types_preserve_nulls_signed_decimals_utf16_and_row_version() {
     use ibcmd_filedb::Timestamp;
     let scratch = fixture();

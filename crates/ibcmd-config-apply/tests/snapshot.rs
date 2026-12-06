@@ -53,6 +53,51 @@ fn an_empty_active_configuration_has_no_fabricated_generation() {
 }
 
 #[test]
+fn complete_versions_have_no_arbitrary_inflated_size_limit() {
+    let mut s = snapshot();
+    let mut plain = vec![b' '; 64 * 1024 * 1024 + 1];
+    plain.extend_from_slice(b"{1,1,\"\",11111111-1111-4111-8111-111111111111}");
+    let bytes = deflate_row(&plain).unwrap();
+    *s.staged
+        .iter_mut()
+        .find(|row| row.name == "versions")
+        .unwrap() = row("versions", &bytes);
+    assert!(s.validate().is_ok());
+}
+
+#[test]
+fn corrupt_declared_versions_count_returns_error_without_allocation_panic() {
+    let mut s = snapshot();
+    let plain = format!(
+        "{{1,{},\"\",11111111-1111-4111-8111-111111111111}}",
+        usize::MAX
+    );
+    *s.staged
+        .iter_mut()
+        .find(|row| row.name == "versions")
+        .unwrap() = row("versions", &deflate_row(plain.as_bytes()).unwrap());
+    let result = std::panic::catch_unwind(|| s.validate());
+    assert!(
+        result.is_ok(),
+        "declared count must not control pre-validation allocation"
+    );
+    assert!(result.unwrap().is_err());
+}
+
+#[test]
+fn a_versions_stream_must_end_without_trailing_bytes() {
+    let mut s = snapshot();
+    let versions = s
+        .staged
+        .iter_mut()
+        .find(|row| row.name == "versions")
+        .unwrap();
+    versions.bytes.extend_from_slice(b"trailing bytes");
+    versions.data_size = versions.bytes.len() as u64;
+    assert!(s.validate().is_err());
+}
+
+#[test]
 fn nonempty_active_without_versions_is_corrupt_not_initial() {
     let mut s = snapshot();
     s.active.push(row("root", b"partial"));
@@ -150,6 +195,52 @@ fn staged_generation_cannot_reuse_active_generation() {
     assert!(matches!(state.active, ActiveConfiguration::Applied(_)));
     assert!(state.staged.is_none());
     assert!(!state.is_first_application());
+}
+
+#[test]
+fn only_a_complete_unchanged_stage_with_explicit_empty_deletions_reuses_generation() {
+    let mut s = snapshot();
+    s.active = s.staged.clone();
+    s.staged
+        .push(row("deleted", &deflate_row(b"\xef\xbb\xbf0").unwrap()));
+    assert!(s.validate().is_ok());
+
+    for edit in 0..6 {
+        let mut changed = s.clone();
+        match edit {
+            0 => changed.staged.retain(|r| r.name != "root"),
+            1 => changed.staged.push(row("surplus", b"new")),
+            2 => {
+                let descriptor = changed
+                    .staged
+                    .iter_mut()
+                    .find(|r| r.name == "22222222-2222-4222-8222-222222222222")
+                    .unwrap();
+                descriptor.bytes = deflate_row(b"{changed}").unwrap();
+                descriptor.data_size = descriptor.bytes.len() as u64;
+            }
+            3 => {
+                changed
+                    .staged
+                    .iter_mut()
+                    .find(|r| r.name == "version")
+                    .unwrap()
+                    .attributes = 1
+            }
+            4 => {
+                *changed
+                    .staged
+                    .iter_mut()
+                    .find(|r| r.name == "deleted")
+                    .unwrap() = row("deleted", &deflate_row(b"1").unwrap())
+            }
+            _ => changed.staged.retain(|r| r.name != "deleted"),
+        }
+        assert!(
+            changed.validate().is_err(),
+            "accepted same-generation mutation {edit}"
+        );
+    }
 }
 
 #[test]

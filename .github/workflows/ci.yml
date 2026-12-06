@@ -41,6 +41,10 @@ jobs:
         run: python3 -m unittest discover -s scripts/apply-lab/live -p test_repeated_session.py -v
       - name: Test standard picture audit
         run: python3 tests/scripts/test_stdpicture_tools.py -v
+      - name: Test retained SQL registry evidence
+        run: |
+          python3 -B tools/test-native-retained-registry-sql.py -v
+          python3 -B tools/test-own-retained-registry-sql.py -v
 
   fmt:
     name: Format

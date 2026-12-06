@@ -20,12 +20,12 @@ use std::{
 
 // Owns only a private directory created by this request. No Plan needs the
 // compiled scratch once its verified rows have been materialized.
-struct ImportScratch {
+pub(crate) struct ImportScratch {
     path: PathBuf,
     identity: fs::Metadata,
 }
 impl ImportScratch {
-    fn create() -> Result<Self> {
+    pub(crate) fn create() -> Result<Self> {
         let path =
             std::env::temp_dir().join(format!("ibcmd-editor-import-{}", uuid::Uuid::new_v4()));
         let mut builder = fs::DirBuilder::new();
@@ -40,7 +40,7 @@ impl ImportScratch {
             path,
         })
     }
-    fn join(&self, path: &str) -> PathBuf {
+    pub(crate) fn join(&self, path: &str) -> PathBuf {
         self.path.join(path)
     }
 }
@@ -318,6 +318,12 @@ fn prepare_locked(
     let scratch = ImportScratch::create()?;
     let base = scratch.join("base.cf");
     let tree = scratch.join("expected");
+    let retained_preimage = match effective.retained_attribute_preimage {
+        Some(preimage) => preimage,
+        None => {
+            crate::metadata_model::export::retained_attribute_source_rows(&effective.published)?
+        }
+    };
     crate::mssql_dump::config_save::write_rows_cf(effective.published, &base, false)?;
     let version = platform.xml_version();
     crate::platform::note_export_platform(platform);
@@ -410,7 +416,11 @@ fn prepare_locked(
                             .get(a)
                             .zip(now_entries.get(b))
                             .is_some_and(|(old, now)| {
-                                old.name == now.name && old.config_version == now.config_version
+                                old.name == now.name
+                                    && ibcmd_xml::config_dump_info::has_stored_version(
+                                        &old.config_version,
+                                    )
+                                    && old.config_version == now.config_version
                             })
                 });
                 if !unchanged {
@@ -485,7 +495,16 @@ fn prepare_locked(
             .filter(|name| !entries.contains_key(*name))
             .cloned()
             .collect::<Vec<_>>();
-        Some(crate::file_infobase::stage_rows(&entries, &deleted)?)
+        let metadata_deleted =
+            crate::metadata_model::export::removed_retained_direct_attribute_ids(
+                &retained_preimage,
+                &entries,
+            )?;
+        Some(crate::file_infobase::stage_rows_with_metadata(
+            &entries,
+            &deleted,
+            &metadata_deleted,
+        )?)
     } else {
         None
     };

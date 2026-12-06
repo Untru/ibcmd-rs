@@ -73,12 +73,15 @@ pub mod native_export_status;
 pub mod parallel;
 pub mod plan;
 pub mod platform;
+pub mod postgres_config_finalize;
+pub mod postgres_config_recover;
 mod postgres_infobase;
 #[cfg(feature = "platform-oracle")]
 pub mod probe;
 #[cfg(feature = "platform-oracle")]
 pub mod profile;
 pub mod profile_registry;
+mod resource_diagnostics;
 pub mod restructure;
 // The journal schema of the database calls, moved to `ibcmd-sql`; callers
 // keep `crate::runtime_evidence_schema::…`.

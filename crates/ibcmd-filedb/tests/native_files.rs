@@ -60,6 +60,7 @@ fn native_files_read_and_every_index_matches_its_records() {
         ("empty", "en_US_POSIX"),
         ("tiny", "en_US_POSIX"),
         ("ru-empty", "ru_RU"),
+        ("en-empty", "en_US"),
     ] {
         let dir = unpack(name);
         let mut db = FileDb::open(&dir.0).unwrap();
@@ -81,6 +82,40 @@ fn native_files_read_and_every_index_matches_its_records() {
         assert!(names.contains(&service), "{service} in {names:?}");
     }
     assert!(rows.iter().all(|r| r.data_size == r.binary.len() as u64));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn english_file_keeps_its_physical_locale_and_exact_ascii_keys_after_write() {
+    let dir = unpack("en-empty");
+    let original = fs::read(dir.0.join("1Cv8.1CD")).unwrap();
+    let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._/{}";
+    let rows = chars
+        .chars()
+        .enumerate()
+        .map(|(number, ch)| row(&format!("{number:03}{ch}"), 0, vec![number as u8]))
+        .collect::<Vec<_>>();
+    replace_config_table(&dir.0, "CONFIGSAVE", &rows).unwrap();
+    let mut db = FileDb::open(&dir.0).unwrap();
+    assert_eq!(db.locale(), "en_US");
+    assert_eq!(db.config_rows("CONFIGSAVE").unwrap(), rows);
+    assert_eq!(db.verify_index("CONFIGSAVE").unwrap(), rows.len());
+    assert_eq!(fs::read(backup_file(&dir.0)).unwrap(), original);
+    let mut expected = rows
+        .iter()
+        .map(|row| {
+            ibcmd_filedb::index::config_key(Collation::English, &row.file_name, row.part_no)
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    expected.sort();
+    let actual = db
+        .index_entries("CONFIGSAVE")
+        .unwrap()
+        .into_iter()
+        .map(|(_, key)| key)
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
 }
 
 #[cfg(any(unix, windows))]

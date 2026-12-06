@@ -31,7 +31,7 @@ use super::si;
 use super::sqlgen::ParamsRewrite;
 use super::versions::inflate_row;
 
-/// `(language, text)` pairs, sorted by language.
+/// `(language, text)` pairs, in native descriptor order.
 type Pairs = Vec<(String, String)>;
 
 /// An object (or child object) whose synonym the stage changes.
@@ -62,9 +62,8 @@ fn collect(node: &Brace, out: &mut BTreeMap<String, Pairs>) {
         && is_uuid(uuid)
         && items.get(2).and_then(Brace::as_str).is_some()
         && let Some(synonym) = items.get(3)
-        && let Ok(mut pairs) = localized_pairs(synonym)
+        && let Ok(pairs) = localized_pairs(synonym)
     {
-        pairs.sort();
         out.entry(uuid.to_ascii_lowercase()).or_insert(pairs);
     }
     for child in items {
@@ -161,15 +160,39 @@ pub fn plan_search_info(
         "Params holds no object registry ({REGISTRY_ROW})"
     );
     let (size, sha, plain, set_creation) = base_of(&stored, REGISTRY_ROW, &rewrites)?;
+    let (new_plain, count) = rewrite_registry(&plain, changes)?;
+    if count == 0 {
+        return Ok((rewrites, 0));
+    }
+    put(
+        &mut rewrites,
+        REGISTRY_ROW,
+        size,
+        sha,
+        &new_plain,
+        set_creation,
+    )?;
+    // siVersions: the edited row gets a new version.
+    let (size, sha, mut versions, _) = base_of(&stored, SI_VERSIONS, &rewrites)?;
+    versions = si::set_si_version(&versions, REGISTRY_ROW, Uuid::new_v4())?;
+    put(&mut rewrites, SI_VERSIONS, size, sha, &versions, false)?;
+    Ok((rewrites, count))
+}
+
+/// The shared pure registry edit, including the complete identity invariant.
+pub(crate) fn rewrite_registry(
+    plain: &[u8],
+    changes: &[SynonymChange],
+) -> Result<(Vec<u8>, usize)> {
     let pairs: Vec<(String, Pairs)> = changes
         .iter()
         .map(|change| (change.uuid.clone(), change.synonyms.clone()))
         .collect();
-    let (new_plain, count) = set_synonyms(&plain, &pairs)?;
+    let (new_plain, count) = set_synonyms(plain, &pairs)?;
     if count == 0 {
-        return Ok((rewrites, 0));
+        return Ok((new_plain, 0));
     }
-    let before = si::parse(&plain)?;
+    let before = si::parse(plain)?;
     let after = si::parse(&new_plain)?;
     ensure!(
         before.records.len() == after.records.len()
@@ -186,19 +209,7 @@ pub fn plan_search_info(
             )),
         "the edited object registry does not list the same objects"
     );
-    put(
-        &mut rewrites,
-        REGISTRY_ROW,
-        size,
-        sha,
-        &new_plain,
-        set_creation,
-    )?;
-    // siVersions: the edited row gets a new version.
-    let (size, sha, mut versions, _) = base_of(&stored, SI_VERSIONS, &rewrites)?;
-    versions = si::set_si_version(&versions, REGISTRY_ROW, Uuid::new_v4())?;
-    put(&mut rewrites, SI_VERSIONS, size, sha, &versions, false)?;
-    Ok((rewrites, count))
+    Ok((new_plain, count))
 }
 
 #[cfg(test)]

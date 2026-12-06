@@ -1070,6 +1070,13 @@ refuse unsupported storage options or dependent schema entries before creating t
 Other composite layouts and changes to predefined items remain outside S1, as do registers.
 See the [case h twin evidence](evidence/derived-caches/issue403-2342.md#through-apply-controls).
 
+In the shared native-free planner, the composite and populated `RefSInf` slice is admitted only by the verified
+MSSQL 8.3.27.2214 S1 executor; File, PostgreSQL, and other exact builds retain their previous boundaries.
+The reference still needs the complete active/staged descriptor and allocation proof, not merely the type-to-table
+cache. The standalone research command can display the guarded plan with `--dry-run`; executing this slice requires
+`--through-apply`, which verifies the exact profile. The earlier twin measurements do not establish live acceptance
+for these later integrated planner paths.
+
 ### 12.8 The first step: attributes of every primitive type on catalogs and documents
 
 The prototype of section 9 planned one `String` attribute of one catalog. The plan (`plan.rs`) now takes any number of new

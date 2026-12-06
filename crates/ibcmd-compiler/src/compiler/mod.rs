@@ -9,6 +9,7 @@ use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
 use ibcmd_core::family::FamilyId;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_core::storage::{
     MAX_STORAGE_PAYLOAD_BYTES, MultipartIdentity, StorageBuildError, StorageKey,
     StoragePatchBuildError, StoragePatchEntry, StoragePatchOutcome, StoragePatchTarget,
@@ -270,14 +271,47 @@ pub fn compile_source(
     compile_source_with_payload_limit(axes, request, MAX_STORAGE_PAYLOAD_BYTES)
 }
 
+/// Compiles with an explicitly selected operation policy and cancellation.
+pub fn compile_source_with_policy(
+    axes: &CompileAxes,
+    request: CompileRequest<'_>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> CompileResult<StoragePatchEntry> {
+    check().map_err(StoragePatchBuildError::from)?;
+    let maximum = if policy == SourceOperationPolicy::Bounded {
+        MAX_STORAGE_PAYLOAD_BYTES
+    } else {
+        usize::MAX
+    };
+    compile_source_mode(axes, request, maximum, policy, check)
+}
+
 fn compile_source_with_payload_limit(
     axes: &CompileAxes,
     request: CompileRequest<'_>,
     maximum_payload_bytes: usize,
 ) -> CompileResult<StoragePatchEntry> {
+    compile_source_mode(
+        axes,
+        request,
+        maximum_payload_bytes,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+fn compile_source_mode(
+    axes: &CompileAxes,
+    request: CompileRequest<'_>,
+    maximum_payload_bytes: usize,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> CompileResult<StoragePatchEntry> {
+    check().map_err(StoragePatchBuildError::from)?;
     let (target, source) = request.into_parts();
     if let Some(reason) = unsupported_axes_reason(axes) {
-        return unsupported_entry(target, &reason);
+        return unsupported_entry(target, &reason, policy, check);
     }
 
     match source {
@@ -292,9 +326,15 @@ fn compile_source_with_payload_limit(
                     )
                 })?;
             ensure_source_input_within_limit("module-text", source_bytes, maximum_payload_bytes)?;
-            let packed = pack_module_blob_bytes_base_free(text, info)
-                .map_err(|source| CompileError::invalid_source("module-text", source))?;
-            compiled_entry(target, packed.blob)
+            let packed = if policy == SourceOperationPolicy::Bounded {
+                pack_module_blob_bytes_base_free(text, info)
+            } else {
+                ibcmd_module_blob::pack_module_blob_bytes_base_free_checked(text, info, &mut || {
+                    check().map_err(anyhow::Error::new)
+                })
+            }
+            .map_err(|source| source_error("module-text", source))?;
+            compiled_entry(target, packed.blob, policy, check)
         }
         SourcePayload::ModuleContainer { container } => {
             ensure_source_input_within_limit(
@@ -304,19 +344,25 @@ fn compile_source_with_payload_limit(
             )?;
             let packed = pack_module_blob_container_bytes(container)
                 .map_err(|source| CompileError::invalid_source("module-container", source))?;
-            compiled_entry(target, packed.blob)
+            compiled_entry(target, packed.blob, policy, check)
         }
         SourcePayload::RawDeflated { bytes } => {
             ensure_source_input_within_limit("raw-deflated", bytes.len(), maximum_payload_bytes)?;
-            let packed = pack_raw_deflated_blob_from_bytes(bytes)
-                .map_err(|source| CompileError::invalid_source("raw-deflated", source))?;
-            compiled_entry(target, packed.blob)
+            let packed = pack_raw_with_policy(bytes, policy, check)
+                .map_err(|source| source_error("raw-deflated", source))?;
+            compiled_entry(target, packed.blob, policy, check)
         }
         SourcePayload::MetadataXml { xml } => {
             ensure_source_input_within_limit("metadata", xml.len(), maximum_payload_bytes)?;
             let blockers = metadata_xml_base_free_blockers(xml)
                 .map_err(|source| CompileError::invalid_source("metadata", source))?;
-            needs_target_base(target, "metadata XML requires a base entry", blockers)
+            needs_target_base(
+                target,
+                "metadata XML requires a base entry",
+                blockers,
+                policy,
+                check,
+            )
         }
         SourcePayload::CommonModuleMetadataXml { xml } => {
             ensure_source_input_within_limit(
@@ -330,6 +376,8 @@ fn compile_source_with_payload_limit(
                 target,
                 "CommonModule metadata XML requires a base entry",
                 blockers,
+                policy,
+                check,
             )
         }
         SourcePayload::CommandInterfaceXml { xml } => {
@@ -343,7 +391,7 @@ fn compile_source_with_payload_limit(
             {
                 let packed = pack_command_interface_blob_from_xml_base_free(xml)
                     .map_err(|source| CompileError::invalid_source("command-interface", source))?;
-                compiled_entry(target, packed.blob)
+                compiled_entry(target, packed.blob, policy, check)
             } else {
                 let blockers = command_interface_base_free_blockers(xml)
                     .map_err(|source| CompileError::invalid_source("command-interface", source))?;
@@ -351,6 +399,8 @@ fn compile_source_with_payload_limit(
                     target,
                     "CommandInterface XML requires a base entry",
                     blockers,
+                    policy,
+                    check,
                 )
             }
         }
@@ -363,9 +413,9 @@ fn compile_source_with_payload_limit(
                 bytes.len(),
                 maximum_payload_bytes,
             )?;
-            let packed = pack_raw_deflated_blob_from_bytes(bytes)
-                .map_err(|source| CompileError::invalid_source("additional-indexes", source))?;
-            compiled_entry(target, packed.blob)
+            let packed = pack_raw_with_policy(bytes, policy, check)
+                .map_err(|source| source_error("additional-indexes", source))?;
+            compiled_entry(target, packed.blob, policy, check)
         }
         SourcePayload::AdditionalIndexes {
             mapping: AdditionalIndexesMapping::Unmapped,
@@ -373,13 +423,23 @@ fn compile_source_with_payload_limit(
         } => unsupported_entry(
             target,
             "AdditionalIndexes target suffix is not mapped for this source family",
+            policy,
+            check,
         ),
         SourcePayload::Prepacked(source) => {
             if target.provenance() != source.provenance() {
                 return Err(CompileError::PrepackedProvenanceMismatch {
                     family: source.family().to_string(),
-                    target: target.provenance().to_string(),
-                    source: source.provenance().to_string(),
+                    target: target
+                        .provenance()
+                        .try_clone_owned(check)
+                        .map_err(StoragePatchBuildError::from)?
+                        .into_string(),
+                    source: source
+                        .provenance()
+                        .try_clone_owned(check)
+                        .map_err(StoragePatchBuildError::from)?
+                        .into_string(),
                 });
             }
             match source.disposition {
@@ -393,25 +453,30 @@ fn compile_source_with_payload_limit(
                             .into(),
                         ));
                     }
-                    compiled_entry(target, bytes.to_vec())
+                    compiled_entry(target, copy_prepacked(bytes, policy, check)?, policy, check)
                 }
                 PrepackedDisposition::NeedsBase { required, reason } => {
-                    let outcome = StoragePatchOutcome::needs_base(required, reason)?;
+                    let outcome = StoragePatchOutcome::needs_base_with_policy(
+                        required, reason, policy, check,
+                    )?;
                     Ok(StoragePatchEntry::new(target, outcome))
                 }
             }
         }
         SourcePayload::NeedsBase { required, reason } => {
-            let outcome = StoragePatchOutcome::needs_base(required, reason)?;
+            let outcome =
+                StoragePatchOutcome::needs_base_with_policy(required, reason, policy, check)?;
             Ok(StoragePatchEntry::new(target, outcome))
         }
-        SourcePayload::Unsupported { reason } => unsupported_entry(target, reason),
+        SourcePayload::Unsupported { reason } => unsupported_entry(target, reason, policy, check),
         SourcePayload::Unknown { family } => unsupported_entry(
             target,
             &format!(
                 "source family `{}` is not supported by the legacy storage compiler",
                 family.as_str()
             ),
+            policy,
+            check,
         ),
     }
 }
@@ -476,8 +541,69 @@ pub fn compile_prepacked(
     compile_source(axes, CompileRequest::prepacked(key, multipart, source))
 }
 
-fn compiled_entry(target: StoragePatchTarget, bytes: Vec<u8>) -> CompileResult<StoragePatchEntry> {
-    let outcome = StoragePatchOutcome::compiled(bytes)?;
+fn source_error(family: &'static str, error: anyhow::Error) -> CompileError {
+    let error = match error.downcast::<StorageBuildError>() {
+        Ok(storage) => return CompileError::Patch(storage.into()),
+        Err(error) => error,
+    };
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::OutOfMemory
+        {
+            return CompileError::Patch(
+                StorageBuildError::AllocationFailed {
+                    resource: "source writer",
+                    reason: io.to_string(),
+                }
+                .into(),
+            );
+        }
+    }
+    CompileError::invalid_source(family, error)
+}
+
+fn pack_raw_with_policy(
+    bytes: &[u8],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> anyhow::Result<ibcmd_module_blob::PackedRawDeflatedBlob> {
+    if policy == SourceOperationPolicy::Bounded {
+        return pack_raw_deflated_blob_from_bytes(bytes);
+    }
+    ibcmd_module_blob::pack_raw_deflated_blob_from_bytes_checked(bytes, &mut || {
+        check().map_err(anyhow::Error::new)
+    })
+}
+
+fn copy_prepacked(
+    bytes: &[u8],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> CompileResult<Vec<u8>> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(bytes.to_vec());
+    }
+    let mut output = Vec::new();
+    output.try_reserve_exact(bytes.len()).map_err(|error| {
+        StoragePatchBuildError::from(StorageBuildError::AllocationFailed {
+            resource: "compiled prepacked source",
+            reason: error.to_string(),
+        })
+    })?;
+    for chunk in bytes.chunks(8192) {
+        check().map_err(StoragePatchBuildError::from)?;
+        output.extend_from_slice(chunk);
+    }
+    Ok(output)
+}
+
+fn compiled_entry(
+    target: StoragePatchTarget,
+    bytes: Vec<u8>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> CompileResult<StoragePatchEntry> {
+    let outcome = StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)?;
     Ok(StoragePatchEntry::new(target, outcome))
 }
 
@@ -485,21 +611,60 @@ fn needs_target_base(
     target: StoragePatchTarget,
     summary: &str,
     blockers: Vec<String>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
 ) -> CompileResult<StoragePatchEntry> {
-    let required = target.key().clone();
-    let reason = if blockers.is_empty() {
+    let required = if policy == SourceOperationPolicy::Bounded {
+        target.key().clone()
+    } else {
+        target
+            .key()
+            .try_clone_owned(check)
+            .map_err(StoragePatchBuildError::from)?
+    };
+    let reason = if policy == SourceOperationPolicy::Source {
+        let mut bytes = summary.len();
+        for blocker in &blockers {
+            bytes = bytes
+                .checked_add(2)
+                .and_then(|sum| sum.checked_add(blocker.len()))
+                .ok_or(StoragePatchBuildError::RetainedByteCountOverflow)?;
+        }
+        let mut text = String::new();
+        text.try_reserve_exact(bytes).map_err(|error| {
+            StoragePatchBuildError::from(StorageBuildError::AllocationFailed {
+                resource: "compiler blocker summary",
+                reason: error.to_string(),
+            })
+        })?;
+        text.push_str(summary);
+        for (index, blocker) in blockers.iter().enumerate() {
+            check().map_err(StoragePatchBuildError::from)?;
+            text.push_str(if index == 0 { ": " } else { "; " });
+            text.push_str(blocker);
+        }
+        text
+    } else if blockers.is_empty() {
         summary.to_owned()
     } else {
         format!("{summary}: {}", blockers.join("; "))
     };
-    let outcome = StoragePatchOutcome::needs_base(required, &reason)?;
+    let outcome = StoragePatchOutcome::needs_base_with_policy(required, &reason, policy, check)?;
     Ok(StoragePatchEntry::new(target, outcome))
 }
 
-fn unsupported_entry(target: StoragePatchTarget, reason: &str) -> CompileResult<StoragePatchEntry> {
-    let outcome = StoragePatchOutcome::unsupported(reason)?;
+fn unsupported_entry(
+    target: StoragePatchTarget,
+    reason: &str,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> CompileResult<StoragePatchEntry> {
+    let outcome = StoragePatchOutcome::unsupported_with_policy(reason, policy, check)?;
     Ok(StoragePatchEntry::new(target, outcome))
 }
+
+#[cfg(test)]
+mod resource_policy_tests;
 
 #[cfg(test)]
 mod tests {
@@ -891,30 +1056,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn public_compiler_boundary_has_no_io_or_adapter_types() {
-        fn production(source: &str) -> &str {
-            source.split("#[cfg(test)]").next().unwrap()
+    fn compiler_boundary_violation(source: &str) -> Option<String> {
+        let mut compact = source.split_whitespace().collect::<String>();
+        // Resource checks can report cancellation/allocation failure only. They
+        // cannot supply a base, backend, bytes or another artifact to a codec.
+        for borrow in ["&mut", "&'amut"] {
+            for result in ["Result", "std::result::Result"] {
+                for error in [
+                    "StorageBuildError",
+                    "ibcmd_core::storage::StorageBuildError",
+                ] {
+                    compact = compact.replace(
+                        &format!("{borrow}dynFnMut()->{result}<(),{error}>"),
+                        "resource_check",
+                    );
+                }
+            }
         }
-
-        let source = format!(
-            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            production(include_str!("mod.rs")),
-            production(include_str!(
-                "../../../ibcmd-compiler-families/src/compiler/axes.rs"
-            )),
-            production(include_str!(
-                "../../../ibcmd-compiler-families/src/compiler/identity.rs"
-            )),
-            production(include_str!(
-                "../../../ibcmd-compiler-families/src/compiler/graph.rs"
-            )),
-            production(include_str!("overlay.rs")),
-            production(include_str!("../../../ibcmd-compiler-readiness/src/lib.rs")),
-            production(include_str!("root.rs")),
-            production(include_str!("version.rs")),
-            production(include_str!("versions.rs"))
-        );
         let forbidden = [
             ["std", "path"].join("::"),
             ["std", "fs"].join("::"),
@@ -932,14 +1090,83 @@ mod tests {
             ["pack_module_blob_bytes", ","].concat(),
             ["pack_command_interface_blob_from_xml", "("].concat(),
             ["pack_command_interface_blob_from_xml", ","].concat(),
-            ["dyn", " Fn"].concat(),
-            ["impl", " Fn"].concat(),
+            ["dyn", "Fn"].concat(),
+            ["impl", "Fn"].concat(),
+            "Fn(".to_owned(),
+            "FnMut(".to_owned(),
+            "FnOnce(".to_owned(),
         ];
-        for forbidden in forbidden {
+        forbidden.into_iter().find(|token| compact.contains(token))
+    }
+
+    #[test]
+    fn resource_boundary_allowance_rejects_io_and_data_callbacks() {
+        for allowed in [
+            "fn good(check: &mut dyn FnMut() -> Result<(), StorageBuildError>) {}",
+            "fn good(check: &mut dyn FnMut() -> std::result::Result<(), ibcmd_core::storage::StorageBuildError>) {}",
+            "struct Check<'a> { check: &'a mut dyn FnMut() -> Result<(), StorageBuildError> }",
+        ] {
+            assert_eq!(compiler_boundary_violation(allowed), None);
+        }
+        for denied in [
+            "fn bad(check: &mut dyn FnMut() -> Vec<u8>) {}",
+            "fn bad(check: &mut dyn FnMut() -> Result<Vec<u8>, StorageBuildError>) {}",
+            "fn bad(check: &mut dyn FnMut(&[u8]) -> Result<(), StorageBuildError>) {}",
+            "fn bad(check: &mut dyn FnMut() -> Result<(), OtherError>) {}",
+            "fn bad(check: impl FnMut() -> Result<(), StorageBuildError>) {}",
+            "fn bad<F: FnMut() -> Vec<u8>>(check: F) {}",
+            "fn bad(check: &mut dyn FnMut() -> SqlClient) {}",
+            "fn bad(check: &mut dyn FnMut<()> ) {}",
+            "std :: fs :: read(path)",
+            "std::process::Command",
+            "std::net::TcpStream",
+            "std::path::Path",
+            "crate::mssql::Client",
+            "MetadataSourceContext",
+            "sqlcmd",
+        ] {
             assert!(
-                !source.contains(&forbidden),
-                "pure compiler boundary contains forbidden token {forbidden:?}"
+                compiler_boundary_violation(denied).is_some(),
+                "allowed forbidden boundary {denied}"
             );
         }
+    }
+
+    #[test]
+    fn public_compiler_boundary_has_no_io_or_adapter_types() {
+        fn production(source: &str) -> String {
+            let source = source.replace("\r\n", "\n");
+            // Only the actual final test module is excluded. Earlier cfg(test)
+            // fixture items must not hide subsequent production functions.
+            let marker = ["#[cfg(test)]", "mod tests {"].join("\n");
+            source
+                .split_once(&marker)
+                .map_or(source.clone(), |(production, _)| production.to_owned())
+        }
+
+        let source = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            production(include_str!("mod.rs")),
+            production(include_str!(
+                "../../../ibcmd-compiler-families/src/compiler/axes.rs"
+            )),
+            production(include_str!(
+                "../../../ibcmd-compiler-families/src/compiler/identity.rs"
+            )),
+            production(include_str!(
+                "../../../ibcmd-compiler-families/src/compiler/graph.rs"
+            )),
+            production(include_str!("overlay.rs")),
+            production(include_str!("../../../ibcmd-compiler-readiness/src/lib.rs")),
+            production(include_str!("root.rs")),
+            production(include_str!("version.rs")),
+            production(include_str!("versions.rs")),
+            production(include_str!("bootstrap.rs"))
+        );
+        assert_eq!(
+            compiler_boundary_violation(&source),
+            None,
+            "pure compiler boundary contains an IO/adapter/data callback token"
+        );
     }
 }

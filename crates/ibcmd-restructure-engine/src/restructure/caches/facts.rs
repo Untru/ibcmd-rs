@@ -2,6 +2,7 @@
 //! few slots that end up in a cache.
 
 use anyhow::{Context, Result, bail};
+use ibcmd_restructure::service_cache::{DATA_PROCESSOR_KIND, EXCHANGE_PLAN_KIND, REPORT_KIND};
 
 use crate::metadata_model::brace::Brace;
 use crate::restructure::caches::root::is_uuid;
@@ -47,6 +48,18 @@ pub fn tabular_class(kind: &str) -> Option<&'static str> {
     match kind {
         "Catalog" => Some(TABULAR_SECTIONS),
         "Document" => Some(DOCUMENT_TABULAR_SECTIONS),
+        EXCHANGE_PLAN_KIND | REPORT_KIND | DATA_PROCESSOR_KIND => {
+            ibcmd_restructure::descriptor::layout(kind)?
+                .collections
+                .iter()
+                .find_map(|(class, collection)| {
+                    matches!(
+                        collection,
+                        ibcmd_restructure::descriptor::Coll::TabularSections { .. }
+                    )
+                    .then_some(*class)
+                })
+        }
         _ => None,
     }
 }
@@ -151,7 +164,7 @@ pub fn localized_pairs(node: &Brace) -> Result<Vec<(String, String)>> {
         .as_atom()
         .and_then(|count| count.parse().ok())
         .context("a localized string has no count")?;
-    if rest.len() != 2 * count {
+    if count.checked_mul(2) != Some(rest.len()) {
         bail!(
             "a localized string counts {count} languages but has {} items",
             rest.len()

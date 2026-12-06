@@ -8,6 +8,12 @@ use std::{
 
 use serde_json::Value;
 
+use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+use ibcmd_core::{
+    limits::ResourceLimits, source_policy::SourceOperationPolicy, storage::Sha256Digest,
+};
+use ibcmd_v8::reader::StreamingReader;
+
 struct TempDirectory(PathBuf);
 
 impl TempDirectory {
@@ -200,6 +206,151 @@ fn checked_in_source_tree_bootstraps_and_exports_without_missing_or_extra_files(
             "Configuration.BootstrapFixture",
         ],
         "{dump_info}"
+    );
+}
+
+#[test]
+fn ordinary_bootstrap_accepts_complete_large_module_without_platform_tools() {
+    use std::io::Cursor;
+
+    const MODULE_PATH: &str = "CommonModules/Portable/Ext/Module.bsl";
+    const MODULE_KEY: &str = "20000000-0000-4000-8000-000000000001.0";
+    const LARGE_LEN: usize = 32 * 1024 * 1024 + 1;
+    let temp = TempDirectory::new();
+    let source = temp.path().join("source");
+    copy_tree(&fixture_root(), &source);
+    let bootstrap = |output: &Path, revision: &str| {
+        Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap"])
+            .arg(&source)
+            .arg(output)
+            .args([
+                "--source-version",
+                "2.20",
+                "--target-profile",
+                "platform-8.3.27.1989",
+                "--revision",
+                revision,
+            ])
+            .env("PATH", "")
+            .env_remove("IBCMD_MEMORY_BUDGET_BYTES")
+            .output()
+            .unwrap()
+    };
+    let inspect = |output: &Path, expected: &[u8]| {
+        let limits = ResourceLimits::default();
+        let mut check = || Ok(());
+        let mut outer = StreamingReader::open_with_policy(
+            fs::File::open(output).unwrap(),
+            limits,
+            SourceOperationPolicy::Source,
+            &mut check,
+        )
+        .unwrap();
+        let names = outer
+            .index()
+            .entries
+            .iter()
+            .map(|e| e.name.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                "10000000-0000-4000-8000-000000000001",
+                "20000000-0000-4000-8000-000000000001",
+                MODULE_KEY,
+                "root",
+                "version",
+                "versions",
+            ]
+        );
+        let packed = outer.read_named_data(MODULE_KEY).unwrap().unwrap();
+        // Independent complete stream + inner V8 read, not a compiler report or
+        // an export of a second recompiled tree. Source bytes must match exactly.
+        let inner_bytes = PayloadDecoder::with_policy(limits, SourceOperationPolicy::Source)
+            .decode_with_check(PayloadEncoding::RawDeflate, &packed, &mut check)
+            .unwrap()
+            .into_bytes();
+        let mut inner = StreamingReader::open_with_policy(
+            Cursor::new(inner_bytes),
+            limits,
+            SourceOperationPolicy::Source,
+            &mut check,
+        )
+        .unwrap();
+        let text = inner.read_named_data("text").unwrap().unwrap();
+        assert_eq!(text.len(), expected.len());
+        assert_eq!(
+            Sha256Digest::for_bytes(&text),
+            Sha256Digest::for_bytes(expected)
+        );
+        assert_eq!(&text, expected);
+    };
+    let assert_success = |output: std::process::Output| {
+        assert!(
+            output.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["source_files"], 3);
+        assert_eq!(report["storage_entries"], 6);
+        assert_eq!(report["publication"]["entries_validated"], 6);
+    };
+
+    let small = temp.path().join("small.cf");
+    assert_success(bootstrap(&small, "format15"));
+    inspect(&small, &fs::read(source.join(MODULE_PATH)).unwrap());
+
+    // Valid UTF-8 comments only, with complete CRLF-delimited lines and a final
+    // comment without newline. No enormous checked-in file or application code.
+    let mut large = vec![b'x'; LARGE_LEN];
+    large[..3].copy_from_slice(b"\xef\xbb\xbf");
+    for line in large[3..].chunks_mut(256) {
+        line[..2].copy_from_slice(b"//");
+        if line.len() == 256 {
+            line[254..].copy_from_slice(b"\r\n");
+        }
+    }
+    let module = source.join(MODULE_PATH);
+    fs::write(&module, &large).unwrap();
+    // The old, explicitly bounded compatibility reader must still refuse it.
+    assert!(matches!(
+        ibcmd_xml::source_tree::read_source_tree(&source),
+        Err(ibcmd_xml::source_tree::SourceTreeError::AssetTooLarge {
+            actual: LARGE_LEN,
+            ..
+        })
+    ));
+
+    for revision in ["format15", "format16"] {
+        let output = temp.path().join(format!("large-{revision}.cf"));
+        assert_success(bootstrap(&output, revision));
+        inspect(&output, &large);
+    }
+    let published = temp.path().join("large-format15.cf");
+    let preserved = fs::read(&published).unwrap();
+    let existing = bootstrap(&published, "format15");
+    assert!(!existing.status.success());
+    let report: Value = serde_json::from_slice(&existing.stderr).unwrap();
+    assert_eq!(report["errors"][0]["code"], "bootstrap_publish_failed");
+    assert_eq!(fs::read(&published).unwrap(), preserved);
+    let failed = temp.path().join("failed.cf");
+    fs::write(source.join("unsupported.dat"), b"must not disappear").unwrap();
+    let failure = bootstrap(&failed, "format15");
+    assert!(!failure.status.success());
+    let report: Value = serde_json::from_slice(&failure.stderr).unwrap();
+    assert_eq!(report["errors"][1]["code"], "unconsumed_source");
+    assert!(!failed.exists());
+    assert_eq!(fs::read(&published).unwrap(), preserved);
+    assert_eq!(fs::read(&module).unwrap(), large);
+    assert_eq!(
+        relative_files(temp.path())
+            .iter()
+            .filter(|p| p.contains(".ibcmd-cf-bootstrap-"))
+            .count(),
+        0
     );
 }
 

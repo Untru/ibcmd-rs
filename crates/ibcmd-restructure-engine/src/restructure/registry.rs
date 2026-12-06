@@ -36,8 +36,17 @@ pub struct ObjectAdditions<'a> {
 /// The records for the added attributes, at their places; the count follows. Nothing else changes.
 pub fn add_attributes(text: &[u8], objects: &[ObjectAdditions<'_>]) -> Result<Vec<u8>> {
     let main = si::parse(text).context("the object registry does not parse")?;
+    let missing = objects
+        .iter()
+        .filter(|object| !object.added.is_empty())
+        .map(|object| object.kind.attribute_class())
+        .filter(|class| main.kind_of_class(class).is_none())
+        .collect::<Vec<_>>();
+    let extended = crate::si::append_classes(text, &missing)?;
+    let text = extended.as_slice();
+    let main = si::parse(text).context("the extended object registry does not parse")?;
     let mut insertions = Vec::new();
-    for object in objects {
+    for object in objects.iter().filter(|object| !object.added.is_empty()) {
         let kind = main
             .kind_of_class(object.kind.attribute_class())
             .with_context(|| {
@@ -57,12 +66,33 @@ pub fn add_attributes(text: &[u8], objects: &[ObjectAdditions<'_>]) -> Result<Ve
             if pending.is_empty() {
                 return Ok(());
             }
-            let at = main.place(
-                object.owner,
-                kind,
-                previous.map(|attribute| attribute.uuid.as_str()),
-                next.map(|attribute| attribute.uuid.as_str()),
-            )?;
+            let at = if object.kind == ObjectKind::InformationRegister
+                && previous.is_none()
+                && next.is_none()
+            {
+                // Exact order from initial register publication. Even a
+                // first Attribute in a database has a retained Dimension
+                // anchor; the register's complete census was checked by the
+                // planner before and is checked again after the splice.
+                use ibcmd_restructure::schema::information_register_layout as layout;
+                let owner = main
+                    .index_of(object.owner)
+                    .context("register registry owner absent")?;
+                let dimension = main
+                    .kind_of_class(layout::DIMENSION_CLASS)
+                    .context("register registry dimension class absent")?;
+                main.children(owner)
+                    .into_iter()
+                    .find(|&child| main.records[child].kind == dimension)
+                    .context("register registry dimension anchor absent")?
+            } else {
+                main.place(
+                    object.owner,
+                    kind,
+                    previous.map(|attribute| attribute.uuid.as_str()),
+                    next.map(|attribute| attribute.uuid.as_str()),
+                )?
+            };
             let records = pending
                 .drain(..)
                 .map(|attribute| NewRecord {
@@ -87,85 +117,15 @@ pub fn add_attributes(text: &[u8], objects: &[ObjectAdditions<'_>]) -> Result<Ve
         }
         flush(previous, None, &mut pending)?;
     }
-    si::insert_records(text, &main, &insertions)
+    let result = si::insert_records(text, &main, &insertions)?;
+    crate::si::canonical_classes(&result)
 }
 
-/// The registry text without the records of the removed attributes; the count follows. Nothing else changes.
-/// A record spans its seven members; with it goes the separator after it (before it for the last record).
+/// Retire bound attribute records and their class when its last use
+/// disappears. Surviving records keep their exact bytes except for remapped
+/// numeric class indices.
 pub fn remove_attributes(text: &[u8], removed: &BTreeSet<String>) -> Result<Vec<u8>> {
-    if removed.is_empty() {
-        return Ok(text.to_vec());
-    }
-    let main = si::parse(text).context("the object registry does not parse")?;
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    for uuid in removed {
-        let index = main
-            .index_of(uuid)
-            .with_context(|| format!("the object registry does not list {uuid}"))?;
-        anyhow::ensure!(
-            main.subtree_end(index) == index + 1,
-            "the registry record {} has descendants: it is no attribute",
-            main.records[index].name
-        );
-        let range = if index + 1 < main.records.len() {
-            (main.records[index].start, main.records[index + 1].start)
-        } else {
-            (main.records[index - 1].end, main.records[index].end)
-        };
-        ranges.push(range);
-    }
-    ranges.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if range.0 <= last.1 => last.1 = last.1.max(range.1),
-            _ => merged.push(range),
-        }
-    }
-    let mut out = Vec::with_capacity(text.len());
-    let mut from = 0;
-    for (start, end) in merged {
-        out.extend_from_slice(&text[from..start]);
-        from = end;
-    }
-    out.extend_from_slice(&text[from..]);
-
-    // The count: the number in front of the first record.
-    let count = main.records.len();
-    let first = main.records[0].start;
-    let mut end = first;
-    while end > 0 && text[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    anyhow::ensure!(
-        end > 0 && text[end - 1] == b',',
-        "the record count is not in front of the first record"
-    );
-    end -= 1;
-    let mut start = end;
-    while start > 0 && text[start - 1].is_ascii_digit() {
-        start -= 1;
-    }
-    anyhow::ensure!(
-        std::str::from_utf8(&text[start..end])
-            .ok()
-            .and_then(|digits| digits.parse::<usize>().ok())
-            == Some(count),
-        "the record count in front of the first record is not {count}"
-    );
-    // `start` is before every removed range (the first record is the front of the list), so the offsets
-    // of the count are the same in the output.
-    let updated = (count - removed.len()).to_string();
-    out.splice(start..end, updated.bytes());
-
-    let check = si::parse(&out).context("the registry without the attributes does not parse")?;
-    anyhow::ensure!(
-        check.records.len() == count - removed.len(),
-        "the registry lost {} records, expected {}",
-        count - check.records.len(),
-        removed.len()
-    );
-    Ok(out)
+    crate::si::retire_leaf_classes(text, removed)
 }
 
 /// `siVersions` with a new version for each named row.
@@ -214,7 +174,7 @@ mod tests {
             "Другой",
         ));
         format!(
-            "\u{feff}{{4,\r\n{{2,cf4abeab-37b2-11d4-940f-008048da11f9,cf4abea7-37b2-11d4-940f-008048da11f9}},\r\n{{{},{}}}\r\n}}",
+            "\u{feff}{{4,\r\n{{3,cf4abeab-37b2-11d4-940f-008048da11f9,cf4abea6-37b2-11d4-940f-008048da11f9,cf4abea7-37b2-11d4-940f-008048da11f9}},\r\n{{{},{}}}\r\n}}",
             records.len(),
             records.join(",")
         )
@@ -229,6 +189,203 @@ mod tests {
             .iter()
             .map(|record| record.name.clone())
             .collect()
+    }
+
+    fn scalar_attribute() -> AttributeFacts {
+        let pattern = "{\"Pattern\",{\"S\",20,0}}";
+        AttributeFacts {
+            uuid: attribute(1),
+            name: "FirstAttribute".into(),
+            pattern: pattern.into(),
+            indexing: Some(0),
+            usage: Some(2),
+            pattern_node: ibcmd_restructure::brace::parse_row(pattern.as_bytes()).unwrap(),
+            synonyms: vec![],
+        }
+    }
+
+    #[test]
+    fn the_first_attribute_class_remaps_later_families_without_changing_records() {
+        let document = "d2d2d2d2-0000-4000-8000-000000000001";
+        let configuration_class = "cf4abeab-37b2-11d4-940f-008048da11f9";
+        let catalog_class = "cf4abea6-37b2-11d4-940f-008048da11f9";
+        let document_class = "061d872a-5787-460e-95ac-ed74ea3a3e84";
+        let before = format!(
+            "\u{feff}{{4,\r\n{{3,{configuration_class},{catalog_class},{document_class}}},\r\n{{3,{},{},{}}}\r\n}}",
+            record(CONFIGURATION, NIL, 0, "Configuration"),
+            record(CATALOG, CONFIGURATION, 1, "Catalog"),
+            record(document, CONFIGURATION, 2, "Document"),
+        );
+        let attributes = [scalar_attribute()];
+        let output = add_attributes(
+            before.as_bytes(),
+            &[ObjectAdditions {
+                kind: ObjectKind::Catalog,
+                owner: CATALOG,
+                attributes: &attributes,
+                added: &BTreeSet::from([attribute(1)]),
+            }],
+        )
+        .unwrap();
+        let main = si::parse(&output).unwrap();
+        assert_eq!(
+            main.classes,
+            [
+                configuration_class,
+                catalog_class,
+                ObjectKind::Catalog.attribute_class(),
+                document_class
+            ]
+        );
+        assert_eq!(
+            main.records
+                .iter()
+                .map(|record| record.kind)
+                .collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(main.records[3].uuid, document);
+        let expected_document = record(document, CONFIGURATION, 3, "Document");
+        assert_eq!(
+            &output[main.records[3].start..main.records[3].end],
+            expected_document.as_bytes()
+        );
+    }
+
+    #[test]
+    fn the_first_document_attribute_is_registered_without_changing_existing_classes() {
+        let configuration_class = "cf4abeab-37b2-11d4-940f-008048da11f9";
+        let document_class = crate::restructure::caches::root::class_of_kind("Document").unwrap();
+        let before = format!(
+            "{{4,{{2,{configuration_class},{document_class}}},{{2,{},{}}}}}",
+            record(CONFIGURATION, NIL, 0, "Configuration"),
+            record(CATALOG, CONFIGURATION, 1, "Document"),
+        );
+        let mut attributes = [scalar_attribute()];
+        attributes[0].usage = None;
+        let output = add_attributes(
+            before.as_bytes(),
+            &[ObjectAdditions {
+                kind: ObjectKind::Document,
+                owner: CATALOG,
+                attributes: &attributes,
+                added: &BTreeSet::from([attribute(1)]),
+            }],
+        )
+        .unwrap();
+        let main = si::parse(&output).unwrap();
+        assert_eq!(
+            main.classes,
+            [
+                configuration_class,
+                document_class,
+                ObjectKind::Document.attribute_class()
+            ]
+        );
+        assert_eq!(main.records[2].parent, CATALOG);
+        assert_eq!(main.records[2].kind, 2);
+        assert_eq!(
+            &output[main.records[1].start..main.records[1].end],
+            record(CATALOG, CONFIGURATION, 1, "Document").as_bytes()
+        );
+    }
+
+    #[test]
+    fn retiring_the_last_class_allows_an_independent_next_first_attribute() {
+        let owners = [
+            (ObjectKind::CharacteristicChart, "Characteristic"),
+            (ObjectKind::AccountChart, "Accounts"),
+            (ObjectKind::CalculationChart, "Calculation"),
+            (ObjectKind::BusinessProcess, "Process"),
+            (ObjectKind::Task, "Task"),
+        ];
+        let owner_ids = (0..owners.len())
+            .map(|n| uuid::Uuid::from_u128(0x1720 + n as u128).to_string())
+            .collect::<Vec<_>>();
+        let configuration_class = ibcmd_restructure::service_cache::CONFIGURATION_CLASS;
+        let classes = std::iter::once(configuration_class)
+            .chain(owners.iter().map(|(kind, _)| {
+                ibcmd_metadata_model::metadata_model::export::names::root_class_kinds()
+                    .iter()
+                    .find_map(|(class, candidate)| {
+                        (*candidate == kind.metadata_kind()).then_some(*class)
+                    })
+                    .unwrap()
+            }))
+            .collect::<Vec<_>>();
+        let records = std::iter::once(record(CONFIGURATION, NIL, 0, "Configuration"))
+            .chain(
+                owners
+                    .iter()
+                    .zip(&owner_ids)
+                    .enumerate()
+                    .map(|(i, ((_, name), id))| record(id, CONFIGURATION, i + 1, name)),
+            )
+            .collect::<Vec<_>>();
+        let before = format!(
+            "{{4,{{{},{}}},{{{},{}}}}}",
+            classes.len(),
+            classes.join(","),
+            records.len(),
+            records.join(",")
+        );
+        let mut current = before.as_bytes().to_vec();
+        for (i, (kind, _)) in owners.iter().enumerate() {
+            let mut attr = scalar_attribute();
+            attr.uuid = uuid::Uuid::from_u128(0x1730 + i as u128).to_string();
+            attr.name = format!("Field{i}");
+            attr.usage = (*kind == ObjectKind::CharacteristicChart).then_some(0);
+            let added = BTreeSet::from([attr.uuid.clone()]);
+            current = add_attributes(
+                &current,
+                &[ObjectAdditions {
+                    kind: *kind,
+                    owner: &owner_ids[i],
+                    attributes: std::slice::from_ref(&attr),
+                    added: &added,
+                }],
+            )
+            .unwrap();
+            let main = si::parse(&current).unwrap();
+            assert_eq!(main.classes.len(), classes.len() + 1);
+            assert_eq!(
+                main.classes[main.records[main.index_of(&attr.uuid).unwrap()].kind],
+                kind.attribute_class()
+            );
+            current = remove_attributes(&current, &added).unwrap();
+            assert_eq!(
+                current,
+                before.as_bytes(),
+                "last member retires its class while restoring unrelated records"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_class_does_not_guess_its_order_relative_to_other_child_groups() {
+        let section = "e0000000-0000-4000-8000-000000000001";
+        let configuration_class = "cf4abeab-37b2-11d4-940f-008048da11f9";
+        let catalog_class = crate::restructure::caches::root::class_of_kind("Catalog").unwrap();
+        let section_class = crate::restructure::catalog::TABULAR_SECTIONS;
+        let before = format!(
+            "{{4,{{3,{configuration_class},{catalog_class},{section_class}}},{{3,{},{},{}}}}}",
+            record(CONFIGURATION, NIL, 0, "Configuration"),
+            record(CATALOG, CONFIGURATION, 1, "Catalog"),
+            record(section, CATALOG, 2, "Section"),
+        );
+        let attributes = [scalar_attribute()];
+        let error = add_attributes(
+            before.as_bytes(),
+            &[ObjectAdditions {
+                kind: ObjectKind::Catalog,
+                owner: CATALOG,
+                attributes: &attributes,
+                added: &BTreeSet::from([attribute(1)]),
+            }],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("order"), "{error:#}");
+        assert_eq!(si::parse(before.as_bytes()).unwrap().records.len(), 3);
     }
 
     #[test]

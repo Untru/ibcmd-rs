@@ -99,7 +99,8 @@ pub fn infobase_help(program: &str) -> String {
         Создание информационной базы (File .1CD, MSSQLServer, PostgreSQL)
 
         --locale=<name> | -l <name>
-            Имя локейла информационной базы (ru_RU по умолчанию, либо en_US)
+            Имя локейла информационной базы (ru_RU по умолчанию, либо en_US;
+            en_US_POSIX поддерживается для файловой базы)
 
         --date-offset=<years>
             Смещение дат для Microsoft SQL Server (по умолчанию 2000)
@@ -132,6 +133,44 @@ pub fn infobase_help(program: &str) -> String {
             Пароль пользователя информационной базы для проверки RAS
 
         Дополнительные команды:
+            check
+                Проверка корректности метаданных основной конфигурации на
+                File, PostgreSQL и MSSQLServer, без изменения базы и без платформы
+
+                --force | -F
+                    Не ослабляет проверку и не применяет подготовленные изменения
+
+            extension list
+                Список активного реестра расширений File, PostgreSQL и MSSQLServer.
+                Не изменяет базу; подготовленный ConfigCAS не заменяет активный хеш.
+
+            extension info --name=<name>
+                Информация об одном расширении по точному имени из того же реестра.
+
+            data-separation list
+                Имена общих реквизитов-разделителей основной конфигурации
+                (DataSeparation=Separate), File, PostgreSQL и MSSQLServer.
+                Только метаданные; по одному имени в строке, без значений
+                разделителей и пользовательских данных.
+
+            extension update --name=<name>
+                Атомарное изменение параметров активного локального расширения;
+                подготовленные и неизвестные состояния отклоняются без записи.
+                --active=<yes|no> --safe-mode=<yes|no>
+                --security-profile-name=<name> --unsafe-action-protection=<yes|no>
+                --used-in-distributed-infobase=<yes|no>
+                --scope=infobase (смена на data-separation не поддерживается)
+
+            repair
+                Восстановление измеренных состояний основной конфигурации
+                File, PostgreSQL и MSSQLServer без платформы; незавершенное первое создание поколения
+                откатывается с сохранением подготовленной конфигурации.
+                Не заменяет check и не применяет подготовленные изменения.
+
+                --commit | --rollback | --fix-metadata
+                    В измеренных состояниях результат одинаковый;
+                    неизвестные состояния отклоняются без записи.
+
             export
                 Экспорт конфигурации в XML
 
@@ -183,6 +222,11 @@ pub fn infobase_help(program: &str) -> String {
                     Выбранные объекты по полному имени. Дочерние объекты
                     включаются только с --recursive. Без ConfigDumpInfo.xml.
 
+                all-extensions [--threads=<n>] <path>
+                    Единая атомарная выгрузка локальных активных расширений
+                    в собственный каталог bundle (по каталогу на расширение).
+                    Точный штатный архивный формат пока не подтвержден.
+
                 <path>
                     путь к каталогу файлов конфигурации
 
@@ -209,6 +253,11 @@ pub fn infobase_help(program: &str) -> String {
                     путь к каталогу с файлами конфигурации
 
                 Дополнительные команды:
+                    all-extensions <path>
+                        Импорт полного каталога существующих локальных
+                        расширений: отдельный собственный компилятор для
+                        каждого дерева, одна подготовка ConfigCASSave.
+                        Примененную конфигурацию и реестр не меняет.
                     files
                         Импорт выбранных файлов конфигурации из XML: в
                         ConfigSave записываются только строки, которые
@@ -293,16 +342,32 @@ pub fn infobase_help(program: &str) -> String {
                     модуля или модуля общей формы, с неизменённым описанием и
                     изменённым текстом .0 в проверенной раскладке контейнера;
                     другие части форм и повторные поколения не поддерживаются.
-                    Другие сборки не допускаются автоматически
+                    Другие сборки не допускаются автоматически.
+                    На File и PostgreSQL точных 8.3.27.2214 и 8.5.1.1529
+                    отдельно поддержана публикация поколений существующей
+                    справки справочника или документа (пять строк стадии,
+                    включая проверенную историю). Это обновление хранилища
+                    с собственной монопольной блокировкой; работа с
+                    подключёнными сеансами не заявлена. При auto/disable
+                    непустая допустимая Help-стадия сворачивает поколения,
+                    пустая стадия ничего не меняет
 
                 --session-terminate=<disable|prompt|force>
                     Завершение активных сеансов. disable (по умолчанию);
                     при монопольном применении с подключёнными сеансами
                     prompt и force возвращают код 1. При --dynamic=force
-                    сеансы сохраняются при любом значении этого параметра
+                    на измеренном онлайн-маршруте MSSQL сеансы сохраняются
+                    при любом значении этого параметра; File/PostgreSQL
+                    используют собственную монопольную блокировку
 
                 --session-terminate-message=<message>
                     Принимается и не используется
+
+                --rehearse (ibcmd-rs)
+                    Только PostgreSQL, основная конфигурация и --dynamic=disable;
+                    выполняет и проверяет транзакцию, подтверждает ROLLBACK.
+                    Изменения не публикуются; это не предварительный dry-run.
+                    Использует собственный артефакт восстановления в --data.
 
             save
                 Выгрузка конфигурации в файл .cf: строки конфигурации
@@ -315,15 +380,29 @@ pub fn infobase_help(program: &str) -> String {
                 --db
                     Выгрузить конфигурацию базы данных
 
+                --extension=<name> | -e <name>
+                    Сохранить завершённый активный локальный образ расширения
+                    в новый .cfe, сохранив исходный CAS-манифест и все строки.
+                    Проверены File и PostgreSQL на 8.3.27 и 8.5.1.
+                    Наполненный MSSQL пока не принят. В завершённом состоянии
+                    выбор с --db или без него одинаков. Существующий файл
+                    не перезаписывается.
+
                 <path>
                     путь к файлу конфигурации
 
             load
                 Загрузка конфигурации из файла .cf: элементы файла
                 записываются как есть в подготовку загрузки (ConfigSave) вместе
-                со списком строк базы, которых в файле нет; применяет загрузку
-                штатный config apply. Файловая база (--db-path), PostgreSQL и
+                со списком строк базы, которых в файле нет; подготовка
+                применяется отдельной командой config apply. Файловая база (--db-path), PostgreSQL и
                 SQL Server
+
+                --extension=<name> | -e <name>
+                    Загрузить проверенный совместимый .cfe существующего
+                    локального расширения в ConfigCASSave без изменения
+                    активной конфигурации. Измеренные профили 27/85, пустая
+                    подготовка; структурные переходы отдельно.
 
                 <path>
                     путь к файлу конфигурации
@@ -367,7 +446,7 @@ pub fn infobase_help(program: &str) -> String {
         существовать) и назвать его в отчете. Без этого параметра или
         --i-have-a-backup такая реструктуризация не выполняется: отказ, код
         возврата 1. Изменения, которые применение не выполняет само,
-        по-прежнему отправляются на штатный config apply
+        отклоняются явно; штатный ibcmd вместо них не запускается
 
     --i-have-a-backup
         (apply) Подтвердить, что резервная копия базы у вас есть; это
@@ -393,9 +472,8 @@ pub fn infobase_help(program: &str) -> String {
 
 {unsupported}
         параметры export --file, --archive; --base и --sync с --extension
-        параметр import --out; --extension у import files и config load
+        параметр import --out; --extension у import files
         параметр apply --sqlcmd для основной конфигурации
-        параметр save --extension
         общие параметры --pid, --remote
         режимы {modes}
 
@@ -456,15 +534,24 @@ mod tests {
     #[test]
     fn the_help_names_every_refused_command_and_no_platform_path() {
         let help = infobase_help("ibcmd");
+        assert!(help.contains("Сохранить завершённый активный локальный образ расширения"));
+        assert!(!help.contains("параметр save --extension"));
+        assert!(!help.contains("по-прежнему отправляются на штатный config apply"));
         for command in [
             "ibcmd infobase dump",
-            "ibcmd infobase config check",
-            "ibcmd infobase config import all-extensions",
             "ibcmd infobase config support",
-            "ibcmd infobase config extension",
+            "ibcmd infobase config extension create",
+            "ibcmd infobase config extension delete",
         ] {
             assert!(help.contains(command), "{command}");
         }
+        assert!(help.contains("--commit | --rollback | --fix-metadata"));
+        assert!(!help.contains("ibcmd infobase config repair"));
+        assert!(help.contains("extension list"));
+        assert!(help.contains("extension info --name=<name>"));
+        assert!(!help.contains("ibcmd infobase config extension list"));
+        assert!(!help.contains("ibcmd infobase config extension info"));
+        assert!(!help.contains("ibcmd infobase config extension update"));
         // create is served: described with its options, not listed as refused
         assert!(!help.contains("ibcmd infobase create"));
         for word in [
@@ -479,6 +566,8 @@ mod tests {
         assert!(help.contains("info [--out=<directory>]"));
         assert!(help.contains("status --base=<ConfigDumpInfo.xml>"));
         assert!(help.contains("objects --out=<directory>"));
+        assert!(help.contains("all-extensions <path>"));
+        assert!(!help.contains("ibcmd infobase config import all-extensions"));
         // import files is served (#363): described, not listed as refused
         assert!(!help.contains("ibcmd infobase config import files"));
         for word in ["--base-dir=<path>", "--partial", "--no-check", "<file> ..."] {

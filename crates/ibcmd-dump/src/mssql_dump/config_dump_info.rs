@@ -171,11 +171,22 @@ pub(super) fn write_config_dump_info(
     partial_inventory_policy: ConfigDumpInfoPartialInventoryPolicy,
     inventory: ConfigDumpInfoInventory<'_>,
 ) -> Result<bool> {
-    let versions = without_unstored_nil_versions(
+    let mut versions = without_unstored_nil_versions(
         parse_versions_blob(versions_blob, versions_blob_origin)?,
         inventory.file_names,
     );
     validate_versions_inventory(&versions, inventory.file_names, versions_blob_origin)?;
+    // The inventory still contains the physical row. Only the XML attribute
+    // is absent when the native versions map has a nil UUID for it. CAS
+    // digest-based extension export has its own writer below.
+    if versions_blob_origin != VersionsBlobOrigin::ExtensionConfigInfo {
+        let nil = config_version(Uuid::nil());
+        for entry in &mut versions {
+            if entry.version == nil {
+                entry.version.clear();
+            }
+        }
+    }
     write_config_dump_info_entries(
         output,
         output_dir,
@@ -485,6 +496,24 @@ pub fn stored_config_versions(entries: &[(String, Vec<u8>)]) -> Option<BTreeMap<
     )
 }
 
+/// Version inventory of an ordinary main CF from its already checked,
+/// decoded `versions` payload and physical name census. Source callers read
+/// the selected row, not every packed body, and require parse errors to
+/// propagate. This retains the same counted/unconsumed and nil-entry rules
+/// as the compatibility archive reader.
+pub fn stored_main_config_versions_plain(
+    plain: &[u8],
+    file_names: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>> {
+    Ok(without_unstored_nil_versions(
+        parse_versions_plain(plain, VersionsBlobOrigin::CfStorageImage)?,
+        file_names,
+    )
+    .into_iter()
+    .map(|entry| (entry.id, entry.version))
+    .collect())
+}
+
 /// Row id -> the `configVersion` ConfigDumpInfo.xml gives it, for every entry
 /// of a `Config` table's `versions` row (the ones beyond its stated count
 /// included: they are rows of the configuration all the same, see
@@ -505,7 +534,14 @@ pub(super) fn current_config_versions(
 
 fn parse_versions_blob(blob: &[u8], origin: VersionsBlobOrigin) -> Result<Vec<ConfigVersionEntry>> {
     let plain = inflate_raw_deflate(blob).context("failed to inflate Config versions row")?;
-    let text = std::str::from_utf8(&plain).context("Config versions row is not valid UTF-8")?;
+    parse_versions_plain(&plain, origin)
+}
+
+fn parse_versions_plain(
+    plain: &[u8],
+    origin: VersionsBlobOrigin,
+) -> Result<Vec<ConfigVersionEntry>> {
+    let text = std::str::from_utf8(plain).context("Config versions row is not valid UTF-8")?;
     let text = text.trim_start_matches('\u{feff}');
     if origin == VersionsBlobOrigin::ExtensionConfigInfo {
         return parse_extension_config_info(text);
@@ -1129,7 +1165,7 @@ fn build_config_dump_children(
     Ok(Some(children_by_owner))
 }
 
-fn config_version(version: Uuid) -> String {
+pub(super) fn config_version(version: Uuid) -> String {
     let mut value = String::with_capacity(40);
     for byte in version.to_bytes_le() {
         value.push_str(&format!("{byte:02x}"));
@@ -1651,6 +1687,7 @@ pub fn read_config_dump_info_reusing(
             object_recursion: None,
             select_objects: None,
             native_versions: false,
+            source_policy: SourceOperationPolicy::Bounded,
         },
     )?;
     if profile_native_inventory() {

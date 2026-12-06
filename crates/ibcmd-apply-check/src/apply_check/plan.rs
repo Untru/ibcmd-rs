@@ -195,6 +195,70 @@ pub fn build(
         }
     }
 
+    // A cube's declared dimension tables are descriptor rows of their own.
+    // The generic top-level owned-object walk does not follow these edges.
+    // Bind the typed root/cube graph first, and never infer a kind from an
+    // unowned row whose bytes merely resemble a dimension table.
+    let eds_roots = owners
+        .iter()
+        .filter(|(_, kind)| {
+            *kind == crate::metadata_model::external_data_source_children::ROOT_KIND
+        })
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    use crate::metadata_model::external_data_source_children as eds;
+    match eds::bound_children(&eds_roots, |id| {
+        descriptors
+            .get(id)
+            .cloned()
+            .with_context(|| format!("missing EDS descriptor {id}"))
+    }) {
+        Ok(children) => {
+            for child in &children {
+                if let Some(kind) = plan.kinds.get(&child.id) {
+                    if *kind != child.kind
+                        || !owned.iter().any(|(parent, kind, id)| {
+                            parent == &child.parent && *kind == child.kind && id == &child.id
+                        })
+                    {
+                        errors.push(format!("EDS child {} has another declared owner", child.id));
+                    }
+                } else {
+                    plan.kinds.insert(child.id.clone(), child.kind);
+                    owned.push((child.parent.clone(), child.kind, child.id.clone()));
+                }
+            }
+            // EDS Table/Cube managed forms are separate, direct-envelope
+            // descriptors. Place their declared leaves after their owners
+            // so both sides can resolve removed and newly introduced names.
+            for child in &children {
+                if ![eds::TABLE_KIND, eds::CUBE_KIND].contains(&child.kind) {
+                    continue;
+                }
+                let result = (|| -> Result<()> {
+                    let tree = parse_row(&descriptors[&child.id])?;
+                    for id in eds::owned_form_members(child.kind, &tree)?.identities {
+                        let row =
+                            parse_row(descriptors.get(&id).context("missing declared EDS Form")?)?;
+                        let (header, _) = own_header(&row).context("missing EDS Form header")?;
+                        anyhow::ensure!(header == id, "EDS Form identity differs from row name");
+                        anyhow::ensure!(
+                            !plan.kinds.contains_key(&id),
+                            "EDS Form {id} has another declared owner"
+                        );
+                        plan.kinds.insert(id.clone(), "Form");
+                        owned.push((child.id.clone(), "Form", id));
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    errors.push(format!("the EDS Form graph under {}: {error:#}", child.id));
+                }
+            }
+        }
+        Err(error) => errors.push(format!("the EDS owner graph: {error:#}")),
+    }
+
     // The names: every top-level row through its kind, then the owned rows
     // under their owners' names.
     let named = plan

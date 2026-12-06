@@ -24,6 +24,12 @@
 //! property of another object that changes its table (a register's dimension order, ...). Run this only on
 //! an image the check has passed.
 
+mod exact_name_allocation;
+mod references;
+pub mod value;
+
+use value::{ColumnValue, FolderCondition, FolderMarker};
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -32,12 +38,9 @@ use sha2::{Digest, Sha256};
 
 use crate::metadata_model::brace::{Brace, parse_row};
 use crate::restructure::caches::change::{ChangedObject as ChangedForCaches, Staged, rewrite};
-use crate::restructure::caches::names_tables::NamesTables;
 use crate::restructure::caches::plan::rows as cache_rows;
-use crate::restructure::caches::xdto_types::{RefNames, attribute_property};
 use crate::restructure::catalog::{AttributeFacts, type_entries};
 use crate::restructure::create;
-use crate::restructure::entry::{RefTables, pattern_types};
 use crate::restructure::extensions::{ChangedObject, ExtensionInputs};
 use crate::restructure::names::{DbNames, deflate, inflate, next_number, version_row};
 use crate::restructure::object::{ObjectFacts, ObjectKind};
@@ -50,14 +53,16 @@ use crate::restructure::schema::{
 };
 use crate::restructure::storage::EMPTY_GENERATION;
 use crate::restructure::xdto;
+use exact_name_allocation::ReusableNames;
 
 const PREDEFINED_STATE_TABLE_KIND: &str = "RefSInf";
 const PREDEFINED_INITIALIZED_COLUMN: &str = "_PDInitialized";
-const COMPOSITE_DISCRIMINATOR_COLUMN_SUFFIX: &str = "_TYPE";
 const COMPOSITE_DISCRIMINATOR_TAG: &str = "E";
 const REFERENCE_TAG: &str = "R";
 const NUMBER_TAG: &str = "N";
 const STRING_TAG: &str = "S";
+const PATTERN_TAG: &str = "Pattern";
+const PATTERN_REFERENCE_TAG: &str = "#";
 
 /// The staged image against the stored one, reduced to what the plan reads.
 #[derive(Clone, Debug, Default)]
@@ -113,6 +118,21 @@ pub struct PlanOptions {
     pub skip_xdto: bool,
     /// Leave the object registry (`Params` `1a621f0f-....si`) as it is, stale.
     pub skip_registry: bool,
+    /// Native numbering policy for existing configurations. The historical
+    /// monotonically increasing policy remains the default.
+    pub name_allocation: NameAllocation,
+    /// Evidence from the MSSQL S1-G case h: only the bound native SQL
+    /// executor can rebuild populated predefined-state heaps and the
+    /// measured composite addition. Portable backends must leave this off.
+    pub mssql_s1g_scope: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NameAllocation {
+    #[default]
+    AppendOnly,
+    /// Exact 8.5.1.1529 native allocation behavior, independently measured.
+    Platform85_1529,
 }
 
 /// How the changed table gets its new column.
@@ -133,8 +153,11 @@ pub struct AlterColumn {
     pub column: Column,
     /// The value of the existing rows (a SQL literal or expression).
     pub value: String,
+    /// Backend-independent value of the existing rows.
+    pub value_model: ColumnValue,
     /// For a nullable column: the `_Folder` value of the rows that get the value (the others stay NULL).
     pub marker: Option<String>,
+    pub predicate: Option<FolderCondition>,
 }
 
 /// One new attribute and the field it becomes.
@@ -160,9 +183,13 @@ impl Addition {
     /// The `_Folder` value of the rows that get the default when the field is nullable: items for an
     /// attribute `ForItem`, folders for one `ForFolder`; the other rows get NULL.
     pub fn folder_marker(&self) -> Option<&'static str> {
+        self.folder_selector().map(FolderMarker::mssql)
+    }
+
+    pub fn folder_selector(&self) -> Option<FolderMarker> {
         match self.usage {
-            Some(0) => Some("0x01"),
-            Some(1) => Some("0x00"),
+            Some(0) => Some(FolderMarker::Item),
+            Some(1) => Some(FolderMarker::Folder),
             _ => None,
         }
     }
@@ -256,6 +283,8 @@ pub struct TablePlan {
     /// The column list and the select list of the copy.
     pub insert_columns: Vec<String>,
     pub insert_values: Vec<String>,
+    /// Typed values aligned with insert_columns; strings are the MSSQL rendering.
+    pub copy_values: Vec<ColumnValue>,
     /// The table has no old table: it is created empty in the new generation (a new sub-table, the tables of a
     /// new object), never copied and never dropped. `old_columns` and the copy lists are empty.
     pub create: bool,
@@ -269,6 +298,7 @@ impl TablePlan {
             table,
             insert_columns: Vec::new(),
             insert_values: Vec::new(),
+            copy_values: Vec::new(),
             create: true,
         }
     }
@@ -299,6 +329,10 @@ pub struct ObjectPlan {
     /// The tabular sections that are new or got new attributes, in the order of the descriptor.
     pub sections: Vec<SectionPlan>,
     pub tables: Vec<TablePlan>,
+    /// Standard companions and inverse workflow relations that are bound
+    /// to the typed logical schema but never rebuilt. Each backend must
+    /// verify their actual original physical definition under its lock.
+    pub read_only_relations: Vec<PhysicalTable>,
     /// The columns of `Method::AlterAdd`.
     pub alter: Vec<AlterColumn>,
     /// The object is new (S1-F): all its tables are created, nothing is copied or dropped, and the
@@ -335,6 +369,14 @@ pub struct Plan {
     pub old_names_size: usize,
     pub old_names_sha256: String,
     pub method: Method,
+    pub name_allocation: NameAllocation,
+    /// Newly allocated and previously historical field numbers that must be
+    /// absent from every actual physical relation before publication.
+    pub vacant_field_numbers: BTreeSet<u64>,
+    /// An actively retired field may occur only in its verified owner table
+    /// before publication. Its physical remnants must not become a future
+    /// historical allocation in an unrelated relation.
+    pub retiring_field_owners: BTreeMap<u64, String>,
     /// The derived caches rewritten with the plan.
     pub caches: Vec<CacheUpdate>,
 }
@@ -452,9 +494,144 @@ impl ObjectPlan {
 }
 
 impl Plan {
+    pub fn requires_field_column_census(&self) -> bool {
+        !self.vacant_field_numbers.is_empty() || !self.retiring_field_owners.is_empty()
+    }
+
+    /// The backend supplies its complete, held physical column inventory.
+    /// Logical DBSchema absence alone does not authorize number reuse.
+    pub fn require_vacant_field_columns<'a>(
+        &self,
+        columns: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
+        if !self.requires_field_column_census() {
+            return Ok(());
+        }
+        for (table, column) in columns {
+            if let Some(number) = exact_name_allocation::physical_field_number(column) {
+                anyhow::ensure!(
+                    !self.vacant_field_numbers.contains(&number),
+                    "physical relation {table} still contains {column} for vacant field number {number}"
+                );
+                if let Some(owner) = self.retiring_field_owners.get(&number) {
+                    anyhow::ensure!(
+                        table.eq_ignore_ascii_case(owner),
+                        "physical relation {table} contains {column} for retiring field number {number} owned by {owner}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The same vacancy check against SQL Server's actual held table catalog,
+    /// including unrelated relations. Used by both SQL renderers.
+    pub(super) fn occupied_field_condition(&self) -> Option<String> {
+        if !self.requires_field_column_census() {
+            return None;
+        }
+        let prefix = format!(
+            "_{}",
+            ibcmd_restructure::names::ATTRIBUTE_FIELD_KIND.to_ascii_lowercase()
+        );
+        let mut conflicts = Vec::new();
+        if !self.vacant_field_numbers.is_empty() {
+            let numbers = self
+                .vacant_field_numbers
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            conflicts.push(format!("g.field_number IN ({numbers})"));
+        }
+        for (number, owner) in &self.retiring_field_owners {
+            let owner = owner.to_ascii_lowercase().replace('\'', "''");
+            conflicts.push(format!(
+                "(g.field_number={number} AND LOWER(t.name)<>N'{owner}')"
+            ));
+        }
+        let conflicts = conflicts.join(" OR ");
+        Some(format!(
+            "EXISTS (SELECT 1 FROM sys.columns c JOIN sys.tables t ON t.object_id=c.object_id \
+             CROSS APPLY (VALUES (SUBSTRING(c.name,{start},LEN(c.name)))) f(tail) \
+             CROSS APPLY (VALUES (TRY_CONVERT(bigint,LEFT(f.tail,PATINDEX(N'%[^0-9]%',f.tail+N'X')-1)))) g(field_number) \
+             WHERE t.schema_id=SCHEMA_ID(N'dbo') AND LEFT(LOWER(c.name),{length})=N'{prefix}' \
+             AND ({conflicts}))",
+            start = prefix.len() + 1,
+            length = prefix.len(),
+        ))
+    }
+
     /// Every physical table of every rebuilt object.
     pub fn tables(&self) -> impl Iterator<Item = &TablePlan> {
         self.objects.iter().flat_map(|object| object.tables.iter())
+    }
+
+    pub(super) fn retirement_source_tables(&self) -> impl Iterator<Item = &TablePlan> {
+        self.objects
+            .iter()
+            .filter(|object| !object.removals.is_empty())
+            .flat_map(|object| object.tables.iter())
+            .filter(|table| !table.create)
+    }
+
+    /// A register's dimension key cannot be recreated from an altered
+    /// physical index preimage. Its old columns and unchanged target key
+    /// were both bound to complete typed schema entries by the planner.
+    pub(super) fn register_source_relations(&self) -> impl Iterator<Item = PhysicalTable> + '_ {
+        self.objects
+            .iter()
+            .filter(|object| object.kind == ObjectKind::InformationRegister)
+            .flat_map(|object| object.tables.iter())
+            .filter(|table| !table.create)
+            .map(|table| {
+                let mut before = table.table.clone();
+                before.columns = table.old_columns.clone();
+                before
+            })
+    }
+
+    /// Non-mutating application relation witnesses for retained owners.
+    pub fn read_only_relations(&self) -> impl Iterator<Item = &PhysicalTable> {
+        self.objects
+            .iter()
+            .flat_map(|object| object.read_only_relations.iter())
+    }
+
+    /// The companion witness cannot name a changed table or describe a
+    /// different relation in the old and new logical schema.
+    pub fn require_read_only_relation_models(&self, before: &DbSchema) -> Result<()> {
+        if self.read_only_relations().next().is_none() {
+            return Ok(());
+        }
+        let after = DbSchema::parse(&self.new_schema)?;
+        let changes = self
+            .tables()
+            .map(|operation| operation.table.name.to_ascii_lowercase())
+            .collect::<BTreeSet<_>>();
+        let mut seen = BTreeSet::new();
+        for relation in self.read_only_relations() {
+            let name = relation
+                .name
+                .strip_prefix('_')
+                .context("companion relation has no physical name")?;
+            let location = |schema: &DbSchema| {
+                schema
+                    .position(name)
+                    .context("read-only companion logical relation absent")
+            };
+            let old = location(before)?;
+            let new = location(&after)?;
+            anyhow::ensure!(
+                seen.insert(relation.name.to_ascii_lowercase())
+                    && !changes.contains(&relation.name.to_ascii_lowercase())
+                    && before.tables()[old] == after.tables()[new]
+                    && physical_tables(&before.view(old)?)?.as_slice()
+                        == std::slice::from_ref(relation),
+                "read-only companion changes or differs from its logical schema"
+            );
+        }
+        Ok(())
     }
 
     /// Every new attribute of every tabular section of every object.
@@ -636,30 +813,7 @@ fn check_files(image: &StagedImage) -> Result<()> {
 /// `0` for a stage that removes nothing). The platform's import writes one whenever the stage removes a
 /// metadata element that has an id -- an attribute is one -- and lists the ids with the flag 1.
 pub fn parse_deleted(stored: &[u8]) -> Result<Vec<(String, i64)>> {
-    let bytes = row_bytes(stored);
-    let text = String::from_utf8(bytes).context("the deleted row is not UTF-8")?;
-    let text = text.trim_start_matches('\u{feff}').trim();
-    let mut tokens = text.split(',').map(str::trim);
-    let count: usize = tokens
-        .next()
-        .and_then(|token| token.parse().ok())
-        .context("the deleted row has no count")?;
-    let mut list = Vec::with_capacity(count);
-    for _ in 0..count {
-        let id = tokens
-            .next()
-            .and_then(|token| token.strip_prefix('"')?.strip_suffix('"'))
-            .context("the deleted row lists fewer names than it counts")?;
-        let flag: i64 = tokens
-            .next()
-            .and_then(|token| token.parse().ok())
-            .context("the deleted row has a name without a flag")?;
-        list.push((id.to_ascii_lowercase(), flag));
-    }
-    if tokens.next().is_some() {
-        bail!("the deleted row has text after its list");
-    }
-    Ok(list)
+    ibcmd_module_blob::parse_deleted_plain(&row_bytes(stored))
 }
 
 /// A row of an online update the target has pending: `DynamicallyUpdated`, `versions_dynupdate_<g>`,
@@ -689,6 +843,34 @@ fn check_deleted(image: &StagedImage, removed: &BTreeSet<String>) -> Result<()> 
             bail!("the deleted row gives {id} the flag {flag}, the platform writes 1");
         }
     }
+    Ok(())
+}
+
+/// The exact-build and retained Document/Node membership routes require
+/// the complete inline deletion census. A matching descriptor alone cannot
+/// authorize retiring a number whose staged deletion is missing or aliased.
+fn check_complete_deleted(image: &StagedImage, removed: &BTreeSet<String>) -> Result<()> {
+    if removed.is_empty() {
+        return Ok(());
+    }
+    let row = image
+        .deleted
+        .as_ref()
+        .context("own field retirement lacks the staged deletion list")?;
+    let mut declared = BTreeSet::new();
+    for (id, flag) in parse_deleted(row)? {
+        if flag == 0 && is_pending_update_row(&id) {
+            continue;
+        }
+        anyhow::ensure!(
+            flag == 1 && declared.insert(id),
+            "own field retirement has an invalid or duplicate staged deletion"
+        );
+    }
+    anyhow::ensure!(
+        &declared == removed,
+        "own field retirement differs from the complete staged deletion census"
+    );
     Ok(())
 }
 
@@ -878,14 +1060,15 @@ fn widened_field(
 /// The select-list expression of a column of the new table: the old column of the same name (a widened
 /// string is read as it is, the new column is longer), or the default of a column the old table did not
 /// have.
-fn select_expr(
+fn select_value(
     column: &Column,
-    alias: &str,
+    table: &str,
+    owner: &str,
     old: &HashMap<&str, &Column>,
     widened: bool,
-    folder_marker: Option<&str>,
+    folder_marker: Option<FolderMarker>,
     entry: Option<&TypeEntry>,
-) -> Result<String> {
+) -> Result<ColumnValue> {
     if let Some(before) = old.get(column.name.as_str()) {
         let widening = widened
             && before.nullable == column.nullable
@@ -901,83 +1084,12 @@ fn select_expr(
                 column.sql_type
             );
         }
-        return Ok(format!("{alias}.{}", column.name));
+        return Ok(ColumnValue::Source {
+            table: table.into(),
+            column: column.name.clone(),
+        });
     }
-    default_expr(column, folder_marker, entry)
-}
-
-/// The type in a `CAST(... AS <type>)`.
-fn cast_type(sql_type: &SqlType) -> Result<String> {
-    Ok(match sql_type {
-        SqlType::Boolean => "BINARY(1)".to_owned(),
-        SqlType::Reference => "BINARY(16)".to_owned(),
-        SqlType::TableKey => "BINARY(4)".to_owned(),
-        SqlType::Binary(n) => format!("BINARY({n})"),
-        SqlType::VarBinary(n) => format!("VARBINARY({n})"),
-        SqlType::VarBinaryMax => "VARBINARY(MAX)".to_owned(),
-        SqlType::Numeric(p, s) => format!("NUMERIC({p}, {s})"),
-        SqlType::Int => "INT".to_owned(),
-        SqlType::BigInt => "BIGINT".to_owned(),
-        SqlType::DateTime2 => "DATETIME2(0)".to_owned(),
-        SqlType::NVarChar(n) => format!("NVARCHAR({n})"),
-        SqlType::NVarCharMax => "NVARCHAR(MAX)".to_owned(),
-        SqlType::NChar(n) => format!("NCHAR({n})"),
-        SqlType::Timestamp => bail!("a timestamp column has no default"),
-    })
-}
-
-/// The value of a column the old table did not have (measured in cases a2, h and the types case).
-/// `folder_marker` is the value of `_Folder` of the rows that get the default when the column is
-/// nullable (`0x01` items for an attribute `ForItem`, `0x00` folders for one `ForFolder`); the other
-/// rows get NULL.
-fn default_expr(
-    column: &Column,
-    folder_marker: Option<&str>,
-    entry: Option<&TypeEntry>,
-) -> Result<String> {
-    if column.nullable && folder_marker.is_none() {
-        bail!(
-            "no default is verified for the nullable column {}",
-            column.name
-        );
-    }
-    let value = match &column.sql_type {
-        SqlType::Binary(1)
-            if entry.is_some_and(|entry| entry.tag == COMPOSITE_DISCRIMINATOR_TAG)
-                && column.name.ends_with(COMPOSITE_DISCRIMINATOR_COLUMN_SUFFIX) =>
-        {
-            "0x01".to_owned()
-        }
-        SqlType::Boolean => "0x00".to_owned(),
-        SqlType::Reference => format!("0x{}", "00".repeat(16)),
-        SqlType::TableKey => format!("0x{}", "00".repeat(4)),
-        SqlType::Binary(1) => "0x00".to_owned(),
-        SqlType::Binary(n) => format!("0x{}", "00".repeat(*n as usize)),
-        SqlType::VarBinaryMax => match entry {
-            Some(entry) if entry.tag == "B" && entry.a == 0x8000_0000 => {
-                "0x01010800000000000000EFBBBF7B2255227D".to_owned()
-            }
-            _ => bail!(
-                "no default is verified for the binary column {}",
-                column.name
-            ),
-        },
-        SqlType::Numeric(p, s) => format!("CAST(0 AS NUMERIC({p}, {s}))"),
-        SqlType::Int | SqlType::BigInt => "0".to_owned(),
-        SqlType::DateTime2 => "CAST('2001-01-01T00:00:00' AS DATETIME2(0))".to_owned(),
-        SqlType::NVarChar(_) | SqlType::NVarCharMax => "N''".to_owned(),
-        SqlType::NChar(n) => format!("CAST(N'{}' AS NCHAR({n}))", " ".repeat(*n as usize)),
-        other => bail!("no default is known for {other:?} ({})", column.name),
-    };
-    if let (true, Some(marker)) = (column.nullable, folder_marker) {
-        // A field of a hierarchical catalog that only items (or only folders) have: the default for
-        // them, NULL for the others (`_Folder = 0x01` marks an item, `0x00` a folder).
-        return Ok(format!(
-            "CAST(CASE WHEN T1._Folder = {marker} THEN {value} END AS {})",
-            cast_type(&column.sql_type)?
-        ));
-    }
-    Ok(value)
+    ColumnValue::default_for(column, owner, folder_marker, entry)
 }
 
 /// The columns of the copy, in the order the platform lists them: the fields first, then, for a
@@ -1030,7 +1142,12 @@ fn collect_order(node: &Brace, out: &mut HashMap<String, usize>) {
     if let (Some(class), Some(count)) = (
         members.first().and_then(Brace::as_atom),
         members.get(1).and_then(Brace::as_atom),
-    ) && (class == ROOT_CATALOGS || class == ROOT_DOCUMENTS)
+    ) && (class == ROOT_CATALOGS
+        || class == ROOT_DOCUMENTS
+        || class == ibcmd_restructure::service_cache::EXCHANGE_PLAN_CLASS
+        || crate::restructure::caches::root::kind_of_class(class)
+            .and_then(ObjectKind::retained_physical)
+            .is_some())
         && let Ok(count) = count.parse::<usize>()
         && members.len() == count + 2
         && members[2..].iter().all(|member| member.as_atom().is_some())
@@ -1061,7 +1178,8 @@ struct Stored<'a> {
     schema: &'a DbSchema,
     main_names: &'a DbNames,
     predefined: &'a BTreeSet<String>,
-    reference_tables: Option<RefTables>,
+    references: &'a references::References<'a>,
+    mssql_s1g_scope: bool,
 }
 
 /// What the objects share while they are planned one after another.
@@ -1126,12 +1244,52 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             let row = rows
                 .get(&change.owner)
                 .with_context(|| format!("the {which} image has no descriptor {}", change.owner))?;
-            ObjectFacts::parse(&parse_row(&row_bytes(row))?).with_context(|| {
-                format!(
-                    "the {which} descriptor {} is not a catalog or a document this prototype reads",
-                    change.owner
-                )
-            })
+            let parsed = parse_row(&row_bytes(row))?;
+            match ObjectFacts::parse(&parsed) {
+                Ok(facts) => Ok(facts),
+                Err(original) => {
+                    // The record tag alone does not identify an arbitrary
+                    // owner family. Only a declared root ExchangePlan can
+                    // enter the retained own-attribute path.
+                    let root = configuration_uuid(&inputs.root_row)?;
+                    let descriptor = inputs
+                        .staged
+                        .old_descriptors
+                        .get(&root)
+                        .context("configuration descriptor missing")?;
+                    let root=ibcmd_metadata_model::metadata_model::root::export::configuration_service_facts(&parse_row(&row_bytes(descriptor))?)?;
+                    let owner = root
+                        .children
+                        .iter()
+                        .flat_map(|(kind, ids)| {
+                            ids.iter()
+                                .filter(|id| id.eq_ignore_ascii_case(&change.owner))
+                                .map(move |_| kind.as_str())
+                        })
+                        .collect::<Vec<_>>();
+                    if owner.as_slice() == [ibcmd_restructure::service_cache::EXCHANGE_PLAN_KIND] {
+                        crate::restructure::object::RetainedExchangePlan::parse(&parsed)
+                            .map(ObjectFacts::ExchangePlan)
+                    } else if let [family] = owner.as_slice()
+                        && let Some(kind) = ObjectKind::retained_physical(family)
+                    {
+                        if kind == ObjectKind::InformationRegister {
+                            crate::restructure::object::RetainedInformationRegister::parse(&parsed)
+                                .map(ObjectFacts::RetainedInformationRegister)
+                        } else {
+                            crate::restructure::object::RetainedPhysicalOwner::parse(kind, &parsed)
+                                .map(ObjectFacts::RetainedPhysical)
+                        }
+                    } else {
+                        Err(original).with_context(|| {
+                            format!(
+                                "the {which} descriptor {} is not a represented structural owner",
+                                change.owner
+                            )
+                        })
+                    }
+                }
+            }
         };
         let old = read(&inputs.staged.old_descriptors, "stored")?;
         let new = read(&inputs.staged.new_descriptors, "staged")?;
@@ -1147,6 +1305,37 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             new,
             number,
         });
+    }
+    let has_retained_physical = prepared.iter().any(|item| {
+        matches!(
+            item.old,
+            ObjectFacts::RetainedPhysical(_) | ObjectFacts::RetainedInformationRegister(_)
+        )
+    });
+    let has_register = prepared
+        .iter()
+        .any(|item| item.old.kind() == ObjectKind::InformationRegister);
+    anyhow::ensure!(
+        !has_register
+            || (!options.skip_registry && !options.skip_xdto && options.method == Method::Rebuild),
+        "register own attribute publication requires complete typed rebuild and cache updates"
+    );
+    anyhow::ensure!(
+        created.is_empty() || !has_retained_physical,
+        "mixed creation and retained physical-family allocation order has not been established"
+    );
+    if has_register
+        || options.name_allocation == NameAllocation::Platform85_1529
+        || prepared.iter().any(|item| {
+            matches!(
+                item.old,
+                ObjectFacts::Document(_)
+                    | ObjectFacts::ExchangePlan(_)
+                    | ObjectFacts::RetainedPhysical(_)
+            ) && !item.change.removed.is_empty()
+        })
+    {
+        check_complete_deleted(&inputs.staged, &removed_everywhere)?;
     }
     // An object an extension adopts is the platform's to change (S1-I).
     let tables: Vec<String> = prepared
@@ -1167,6 +1356,17 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     // The platform walks the kinds in the configuration's order and the objects of a kind in the order
     // the configuration's descriptor lists them (traced: the types case; not by table number, not by name).
     if prepared.len() > 1 {
+        // The measured cross-family incremental walk is established for
+        // Catalog/Document/ExchangePlan only. Initial physical allocation
+        // phases cannot establish the order of a retained mixed-family
+        // stage: never publish guesses for the shared field counter.
+        anyhow::ensure!(
+            !has_retained_physical
+                || prepared
+                    .iter()
+                    .all(|item| item.old.kind() == prepared[0].old.kind()),
+            "mixed retained physical-family allocation order has not been established"
+        );
         let order = configuration_order(inputs)?;
         let mut keyed = Vec::new();
         for item in prepared {
@@ -1186,21 +1386,29 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     // Numbers come from the counter shared with the extensions.
     let mut counter_sources: Vec<&DbNames> = extension_names.iter().collect();
     counter_sources.push(&main_names);
+    let references = references::References::new(inputs, &schema, &main_names);
+    let mut reusable = match options.name_allocation {
+        NameAllocation::AppendOnly => None,
+        NameAllocation::Platform85_1529 => Some(ReusableNames::measured_owner_scope(
+            inputs,
+            &schema,
+            &main_names,
+            &prepared,
+            !created.is_empty(),
+            &references,
+        )?),
+    };
     let mut running = Running {
         next: next_number(counter_sources.iter().copied()),
         names_after: main_names.clone(),
     };
-    let names_tables = inputs
-        .cache_rows
-        .iter()
-        .find(|(name, _)| name == cache_rows::NAMES_TABLES)
-        .and_then(|(_, row)| inflate(row).ok())
-        .and_then(|row| NamesTables::parse(&row).ok());
     let stored = Stored {
         schema: &schema,
         main_names: &main_names,
         predefined: &inputs.predefined_tables,
-        reference_tables: names_tables.as_ref().map(RefTables::build),
+        references: &references,
+        mssql_s1g_scope: options.mssql_s1g_scope
+            && options.name_allocation == NameAllocation::AppendOnly,
     };
 
     // The created objects take their numbers first, all of them (`create::allocate`: the main tables, then the
@@ -1253,7 +1461,8 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             reserves.remove(0);
             running.reserve();
         }
-        let (object, entry, companion) = plan_object(&stored, &mut running, item, options.method)?;
+        let (object, entry, companion) =
+            plan_object(&stored, &mut running, &mut reusable, item, options.method)?;
         entries.push((object.object.clone(), entry));
         if let Some(companion) = companion {
             let name = TableView::new(&companion)?.name().to_owned();
@@ -1284,6 +1493,33 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
     for (object, entry) in entries {
         new_schema.remove(&object)?;
         new_schema.insert_rebuilt(entry);
+    }
+    let vacant_field_numbers = if let Some(reusable) = &reusable {
+        let mut numbers = reusable.finish(&mut running)?;
+        numbers.extend(
+            objects
+                .iter()
+                .flat_map(|object| object.additions.iter().map(|addition| addition.number)),
+        );
+        numbers
+    } else {
+        objects
+            .iter()
+            .filter(|object| object.kind == ObjectKind::InformationRegister)
+            .flat_map(|object| object.additions.iter().map(|addition| addition.number))
+            .collect()
+    };
+    let mut retiring_field_owners = BTreeMap::new();
+    for object in &objects {
+        for removal in &object.removals {
+            anyhow::ensure!(
+                retiring_field_owners
+                    .insert(removal.number, format!("_{}", object.object))
+                    .is_none(),
+                "duplicate physical retirement allocation {}",
+                removal.number
+            );
+        }
     }
     let new_names_text = running.names_after.to_text();
     let new_names_row = deflate(&new_names_text)?;
@@ -1353,7 +1589,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
             .map(|&index| &objects[index])
             .collect();
         if !options.skip_xdto {
-            let row = xdto_update(inputs, &subset, &planned, &rows, names_tables.as_ref())?;
+            let row = xdto_update(inputs, &subset, &planned, &rows, &references)?;
             put_row(&mut rows, row);
         }
         if !options.skip_registry {
@@ -1386,7 +1622,7 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         let names: Vec<&str> = caches.iter().map(|cache| cache.row_name.as_str()).collect();
         caches.push(versions_update(inputs, &names)?);
     }
-    Ok(Plan {
+    let result = Plan {
         objects,
         new_schema: new_schema.to_text(),
         new_names_text,
@@ -1396,20 +1632,96 @@ pub fn plan(inputs: &Inputs, options: &PlanOptions) -> Result<Plan> {
         old_names_size: inputs.main_names.len(),
         old_names_sha256: sha256_hex(&inputs.main_names),
         method: options.method,
+        name_allocation: options.name_allocation,
+        vacant_field_numbers,
+        retiring_field_owners,
         caches,
-    })
+    };
+    result.require_read_only_relation_models(&schema)?;
+    Ok(result)
 }
 
 /// Plans one object: the fields, the tables and the copy.
 fn plan_object(
     stored: &Stored<'_>,
     running: &mut Running,
+    reusable: &mut Option<ReusableNames>,
     item: &Prepared,
     method: Method,
 ) -> Result<(ObjectPlan, Brace, Option<Brace>)> {
     let new_facts = &item.new;
     let kind = new_facts.kind();
     let object = format!("{}{}", kind.table_kind(), item.number);
+    // Construct the full own-field preimage, including the standard
+    // companion relations, from the same projection as initial publication.
+    let mut typed_companions = BTreeSet::new();
+    let mut read_only_relations = BTreeMap::new();
+    if let ObjectFacts::RetainedPhysical(owner) = &item.old {
+        stored.references.require_owner(
+            &owner.uuid,
+            &owner.ref_type,
+            item.number,
+            kind.table_kind(),
+        )?;
+        let workflow = if matches!(kind, ObjectKind::BusinessProcess | ObjectKind::Task) {
+            stored.references.workflow_shape(&owner.uuid)?
+        } else {
+            Default::default()
+        };
+        for relation in &workflow.read_only_relations {
+            anyhow::ensure!(
+                read_only_relations
+                    .insert(relation.name.clone(), relation.clone())
+                    .is_none(),
+                "duplicate inverse route-point relation"
+            );
+        }
+        let fields = owner
+            .attributes
+            .iter()
+            .map(|attribute| {
+                let number = stored
+                    .main_names
+                    .number_of(
+                        &attribute.uuid,
+                        ibcmd_restructure::names::ATTRIBUTE_FIELD_KIND,
+                    )
+                    .context("retained physical attribute allocation absent")?;
+                Ok(FieldEntry::new(
+                    &format!("Fld{number}"),
+                    owner.nullable(attribute, owner.has_folder()),
+                    stored.references.types(attribute)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (index, expected) in owner
+            .entries(item.number, stored.main_names, &workflow, fields)?
+            .into_iter()
+            .enumerate()
+        {
+            let view = TableView::new(&expected)?;
+            let position = stored
+                .schema
+                .position(view.name())
+                .context("retained typed owner relation is absent")?;
+            anyhow::ensure!(
+                expected == stored.schema.tables()[position],
+                "retained physical owner schema differs from initial typed projection: {}",
+                view.name()
+            );
+            if index != 0 {
+                typed_companions.insert(view.name().to_owned());
+                for relation in physical_tables(&view)? {
+                    anyhow::ensure!(
+                        read_only_relations
+                            .insert(relation.name.clone(), relation)
+                            .is_none(),
+                        "duplicate retained physical companion relation"
+                    );
+                }
+            }
+        }
+    }
     // The tables the object's other names stand for. The change-registration table of an exchange
     // plan (`ReferenceChngR`, `DocumentChngR`) is not rebuilt with the object (cases a2, b); the
     // predefined-data table (`RefSInf`) stays put when empty. In case h the platform rebuilt the
@@ -1427,11 +1739,15 @@ fn plan_object(
         if entry.kind == change_registration {
             continue;
         }
+        if typed_companions.contains(&table) {
+            continue;
+        }
         if entry.kind == PREDEFINED_STATE_TABLE_KIND {
             if !stored.predefined.contains(&table) {
                 continue;
             }
-            if kind == ObjectKind::Catalog
+            if stored.mssql_s1g_scope
+                && kind == ObjectKind::Catalog
                 && method == Method::Rebuild
                 && companion.is_none()
                 && item.change.removed.is_empty()
@@ -1459,6 +1775,46 @@ fn plan_object(
         .with_context(|| format!("the stored DBSchema has no table {object}"))?;
     let old_view = stored.schema.view(old_position)?;
     let old_fields = old_view.fields()?;
+    if let ObjectFacts::RetainedInformationRegister(register) = &item.old {
+        stored.references.require_information_register(register)?;
+        let expected =
+            register.entry(stored.main_names, |member| stored.references.types(member))?;
+        anyhow::ensure!(
+            expected == stored.schema.tables()[old_position],
+            "register logical table differs from the complete typed preimage"
+        );
+    }
+    if let ObjectFacts::ExchangePlan(node) = &item.old {
+        stored.references.require_owner(
+            &node.uuid,
+            &node.ref_type,
+            item.number,
+            kind.table_kind(),
+        )?;
+        let mut expected = node.base_entry(item.number)?;
+        let at = crate::restructure::schema::TableView::new(&expected)?
+            .fields()?
+            .len();
+        for (at, attribute) in (at..).zip(&node.attributes) {
+            let number = stored
+                .main_names
+                .number_of(
+                    &attribute.uuid,
+                    ibcmd_restructure::names::ATTRIBUTE_FIELD_KIND,
+                )
+                .context("retained node attribute has no allocation")?;
+            let field = FieldEntry::new(
+                &format!("Fld{number}"),
+                false,
+                stored.references.types(attribute)?,
+            );
+            insert_field(&mut expected, at, &field)?;
+        }
+        anyhow::ensure!(
+            expected == stored.schema.tables()[old_position],
+            "retained ExchangePlan main schema differs from initial typed owner projection"
+        );
+    }
     check_stored_fields(&item.old, &old_view, &old_fields, stored.main_names)?;
     check_stored_sections(&item.old, &old_view, stored.main_names)?;
     let has_folder = old_fields.iter().any(|field| field.name == "Folder");
@@ -1482,6 +1838,30 @@ fn plan_object(
             .position(|field| field.name == field_name)
             .with_context(|| format!("the stored table has no field {field_name}"))?;
         let field = fields_now.remove(position);
+        // A retired reference column must be the physical field described
+        // by the stored metadata, not merely a field with the same number.
+        let typed = stored.references.types(attribute);
+        let types = if reusable.is_some()
+            || matches!(
+                item.old,
+                ObjectFacts::Document(_)
+                    | ObjectFacts::ExchangePlan(_)
+                    | ObjectFacts::RetainedPhysical(_)
+                    | ObjectFacts::RetainedInformationRegister(_)
+            ) {
+            Some(typed?)
+        } else {
+            typed.ok()
+        };
+        if let Some(types) = types {
+            let expected =
+                FieldEntry::new(&field_name, item.old.nullable(attribute, has_folder), types);
+            anyhow::ensure!(
+                field == expected,
+                "retired attribute {} has a different stored field type",
+                attribute.name
+            );
+        }
         let taken = remove_field(&mut entry, &field_name)?;
         if taken != field {
             bail!("the field {field_name} of the entry is not the field of the table view");
@@ -1573,32 +1953,29 @@ fn plan_object(
         if indexing != 0 && method == Method::AlterAdd {
             bail!("the alter method adds columns without indexes");
         }
-        let entries = type_entries(&attribute.pattern_node)
-            .or_else(|primitive_error| {
-                let Some(refs) = &stored.reference_tables else {
-                    return Err(primitive_error);
-                };
-                let types = pattern_types(&attribute.pattern_node, refs)?;
-                let tags = || types.iter().map(|part| part.tag.as_str());
-                if indexing == 0
+        let entries = stored
+            .references
+            .types(attribute)
+            .or_else(|original| {
+                if stored.mssql_s1g_scope
+                    && indexing == 0
                     && method == Method::Rebuild
-                    && (tags().eq([REFERENCE_TAG])
-                        || tags().eq([
-                            COMPOSITE_DISCRIMINATOR_TAG,
-                            NUMBER_TAG,
-                            STRING_TAG,
-                            REFERENCE_TAG,
-                        ]))
-                    && types.last().is_some_and(|part| !part.reference.is_empty())
+                    && matches!(kind, ObjectKind::Catalog | ObjectKind::Document)
                 {
-                    Ok(types)
+                    stored
+                        .references
+                        .mssql_s1g_types(attribute)
+                        .with_context(|| original.to_string())
                 } else {
-                    Err(primitive_error)
+                    Err(original)
                 }
             })
             .with_context(|| format!("attribute {}", attribute.name))?;
         let nullable = new_facts.nullable(attribute, has_folder);
-        let number = running.allocate(&attribute.uuid, "Fld")?;
+        let number = match reusable {
+            Some(reusable) => reusable.allocate(running, &attribute.uuid)?,
+            None => running.allocate(&attribute.uuid, "Fld")?,
+        };
         let field = FieldEntry::new(&format!("Fld{number}"), nullable, entries);
         // After the field of the attribute before it; the first attribute goes after the
         // standard fields.
@@ -1616,10 +1993,17 @@ fn plan_object(
                     })?
                     + 1
             }
-            None => fields_now
-                .iter()
-                .rposition(|candidate| kind.standard_fields().contains(&candidate.name.as_str()))
-                .map_or(0, |last| last + 1),
+            None => match new_facts {
+                ObjectFacts::RetainedInformationRegister(register) => {
+                    register.dimensions.len() + register.resources.len()
+                }
+                _ => fields_now
+                    .iter()
+                    .rposition(|candidate| {
+                        kind.standard_fields().contains(&candidate.name.as_str())
+                    })
+                    .map_or(0, |last| last + 1),
+            },
         };
         fields_now.insert(position, field.clone());
         additions.push(Addition {
@@ -1736,8 +2120,21 @@ fn plan_object(
     }
 
     let new_view = TableView::new(&entry)?;
+    if let ObjectFacts::RetainedInformationRegister(register) = new_facts {
+        let expected = register.entry(&running.names_after, |member| {
+            stored.references.types(member)
+        })?;
+        anyhow::ensure!(
+            expected == entry,
+            "register logical table differs from the complete typed target"
+        );
+    }
     let old_tables = physical_tables(&old_view)?;
     let new_tables = physical_tables(&new_view)?;
+    let sources: Vec<_> = old_tables.iter().map(|table| table.name.as_str()).collect();
+    let owner = sources
+        .first()
+        .context("an object has no physical source table")?;
     let created: Vec<String> = sections
         .iter()
         .filter(|section| section.created.is_some())
@@ -1771,7 +2168,6 @@ fn plan_object(
         if before.name != after.name {
             bail!("table {} became {}", before.name, after.name);
         }
-        let alias = format!("T{}", index + 1);
         let old_columns: HashMap<&str, &Column> = before
             .columns
             .iter()
@@ -1779,6 +2175,7 @@ fn plan_object(
             .collect();
         let mut insert_columns = Vec::new();
         let mut insert_values = Vec::new();
+        let mut copy_values = Vec::new();
         for column in insert_order(&after) {
             if column.sql_type == SqlType::Timestamp {
                 continue;
@@ -1796,20 +2193,24 @@ fn plan_object(
                 .iter()
                 .any(|widening| column.name == format!("_{}", widening.after.name));
             insert_columns.push(column.name.clone());
-            insert_values.push(select_expr(
+            let value = select_value(
                 column,
-                &alias,
+                &before.name,
+                owner,
                 &old_columns,
                 widened,
-                new_field.and_then(|addition| addition.folder_marker()),
+                new_field.and_then(|addition| addition.folder_selector()),
                 new_field.and_then(|addition| addition.field.types.first()),
-            )?);
+            )?;
+            insert_values.push(value.mssql(&sources)?);
+            copy_values.push(value);
         }
         tables.push(TablePlan {
             old_columns: before.columns.clone(),
             table: after,
             insert_columns,
             insert_values,
+            copy_values,
             create: false,
         });
     }
@@ -1836,7 +2237,21 @@ fn plan_object(
             "unsupported predefined-data companion table {}",
             view.name()
         );
-        let alias = tables.len() + 1;
+        let copy_values = table
+            .columns
+            .iter()
+            .map(|column| ColumnValue::Source {
+                table: table.name.clone(),
+                column: column.name.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut companion_sources: Vec<_> =
+            tables.iter().map(|plan| plan.table.name.as_str()).collect();
+        companion_sources.push(&table.name);
+        let insert_values = copy_values
+            .iter()
+            .map(|value| value.mssql(&companion_sources))
+            .collect::<Result<Vec<_>>>()?;
         tables.push(TablePlan {
             old_columns: table.columns.clone(),
             insert_columns: table
@@ -1844,11 +2259,8 @@ fn plan_object(
                 .iter()
                 .map(|column| column.name.clone())
                 .collect(),
-            insert_values: table
-                .columns
-                .iter()
-                .map(|column| format!("T{alias}.{}", column.name))
-                .collect(),
+            insert_values,
+            copy_values,
             table,
             create: false,
         });
@@ -1867,10 +2279,20 @@ fn plan_object(
             };
             let mut plain = column.clone();
             plain.nullable = false;
+            let value_model =
+                ColumnValue::default_for(&plain, owner, None, addition.field.types.first())?;
+            let predicate = addition.folder_selector().map(|marker| FolderCondition {
+                table: (*owner).into(),
+                marker,
+            });
             alter.push(AlterColumn {
                 table: format!("_{object}"),
-                value: default_expr(&plain, None, addition.field.types.first())?,
-                marker: addition.folder_marker().map(str::to_owned),
+                value: value_model.mssql(&sources)?,
+                value_model,
+                marker: predicate
+                    .as_ref()
+                    .map(|predicate| predicate.marker.mssql().to_owned()),
+                predicate,
                 column: column.clone(),
             });
         }
@@ -1887,6 +2309,7 @@ fn plan_object(
             switches,
             sections,
             tables,
+            read_only_relations: read_only_relations.into_values().collect(),
             alter,
             created: false,
         },
@@ -2102,10 +2525,7 @@ fn section_cache_rows(inputs: &Inputs, prepared: &[&Prepared]) -> Result<Vec<Row
     let changed: Vec<ChangedForCaches> = prepared
         .iter()
         .map(|item| ChangedForCaches {
-            kind: match item.new.kind() {
-                ObjectKind::Catalog => "Catalog",
-                ObjectKind::Document => "Document",
-            },
+            kind: item.new.kind().metadata_kind(),
             uuid: item.new.uuid().to_owned(),
             table_number: None,
             has_help: false,
@@ -2185,9 +2605,8 @@ fn xdto_update(
     prepared: &[&Prepared],
     objects: &[&ObjectPlan],
     earlier: &[RowText],
-    names_tables: Option<&NamesTables>,
+    references: &references::References<'_>,
 ) -> Result<RowText> {
-    let ref_names = names_tables.map(RefNames::build);
     let first = prepared
         .iter()
         .zip(objects)
@@ -2210,6 +2629,28 @@ fn xdto_update(
         let mut count = 0usize;
         for (item, object) in prepared.iter().zip(objects) {
             let kind = item.new.kind();
+            if let (
+                ObjectFacts::RetainedInformationRegister(before),
+                ObjectFacts::RetainedInformationRegister(after),
+            ) = (&item.old, &item.new)
+            {
+                use crate::restructure::caches::xdto_types::XdtoModel;
+                use ibcmd_restructure::schema::information_register_layout as layout;
+                let block = |register: &crate::restructure::object::RetainedInformationRegister| -> Result<String> {
+                    let properties = register.members().map(|(_, member)| references.information_register_xdto_property(member, false)).collect::<Result<Vec<_>>>()?;
+                    let keys = register.dimensions.iter().map(|member| references.information_register_xdto_property(member, true)).collect::<Result<Vec<_>>>()?;
+                    XdtoModel::information_register_block(&register.name, false, None, &properties, &keys)
+                };
+                let types = [
+                    layout::RECORD_XDTO,
+                    layout::RECORD_SET_XDTO,
+                    layout::RECORD_KEY_XDTO,
+                ]
+                .map(|kind| format!("{kind}.{}", before.name));
+                model.replace_exact_type_block(&block(before)?, &block(after)?, &types)?;
+                count += object.additions.len() + object.removals.len();
+                continue;
+            }
             let type_name = format!("{}.{}", kind.xdto_object(), item.new.name());
             let attributes = item.new.attributes();
             for removal in &object.removals {
@@ -2226,21 +2667,8 @@ fn xdto_update(
                     .types
                     .first()
                     .context("a new field has no type")?;
-                let line = if matches!(
-                    entry.tag.as_str(),
-                    REFERENCE_TAG | COMPOSITE_DISCRIMINATOR_TAG
-                ) {
-                    attribute_property(
-                        &addition.name,
-                        &attributes[index].pattern_node,
-                        addition.field.nullable,
-                        ref_names.as_ref().context("missing XDTO reference names")?,
-                    )?
-                    .trim()
-                    .to_owned()
-                } else {
-                    xdto::property_line(entry, &addition.name, addition.field.nullable)?
-                };
+                let line =
+                    references.property(&attributes[index], entry, addition.field.nullable)?;
                 let after = index
                     .checked_sub(1)
                     .map(|before| attributes[before].name.as_str());
@@ -2308,10 +2736,45 @@ fn registry_update(
         .iter()
         .flat_map(|object| object.removals.iter().map(|removal| removal.uuid.clone()))
         .collect();
+    for item in prepared {
+        if let ObjectFacts::RetainedInformationRegister(register) = &item.old {
+            register.require_registry(&text, &configuration_uuid(&inputs.root_row)?)?;
+        }
+    }
+    if !removed.is_empty() {
+        let main = crate::si::parse(&text)
+            .context("the object registry does not parse before retirement")?;
+        for (item, object) in prepared.iter().zip(objects) {
+            if object.removals.is_empty() {
+                continue;
+            }
+            let kind = main
+                .kind_of_class(item.old.kind().attribute_class())
+                .context("retired attribute class is absent from the registry")?;
+            for removal in &object.removals {
+                let index = main
+                    .index_of(&removal.uuid)
+                    .context("retired attribute identity is absent from the registry")?;
+                let record = &main.records[index];
+                anyhow::ensure!(
+                    record.kind == kind
+                        && record.parent.eq_ignore_ascii_case(item.old.uuid())
+                        && record.name == removal.name,
+                    "retired attribute {} has a different registry owner, class or name",
+                    removal.name
+                );
+            }
+        }
+    }
     let mut updated = registry::remove_attributes(&text, &removed)?;
     let count: usize = added.iter().map(BTreeSet::len).sum();
     if count > 0 {
         updated = registry::add_attributes(&updated, &additions)?;
+    }
+    for item in prepared {
+        if let ObjectFacts::RetainedInformationRegister(register) = &item.new {
+            register.require_registry(&updated, &configuration_uuid(&inputs.root_row)?)?;
+        }
     }
     Ok(RowText {
         name: name.clone(),
@@ -2351,6 +2814,43 @@ fn versions_update(inputs: &Inputs, rows: &[&str]) -> Result<CacheUpdate> {
 fn check_object(old: &ObjectFacts, new: &ObjectFacts, change: &Change) -> Result<()> {
     if old.kind() != new.kind() || old.uuid() != new.uuid() || old.uuid() != change.owner {
         bail!("the changed descriptor is not the object the attributes sit in");
+    }
+    let exact_membership = match (old, new) {
+        (ObjectFacts::ExchangePlan(before), ObjectFacts::ExchangePlan(after)) => {
+            before.check_attribute_membership(after)?;
+            true
+        }
+        (ObjectFacts::RetainedPhysical(before), ObjectFacts::RetainedPhysical(after)) => {
+            before.check_attribute_membership(after)?;
+            true
+        }
+        (
+            ObjectFacts::RetainedInformationRegister(before),
+            ObjectFacts::RetainedInformationRegister(after),
+        ) => {
+            before.check_attribute_membership(after)?;
+            true
+        }
+        _ => false,
+    };
+    if exact_membership {
+        let old_ids = old
+            .attributes()
+            .iter()
+            .map(|attribute| attribute.uuid.clone())
+            .collect::<BTreeSet<_>>();
+        let new_ids = new
+            .attributes()
+            .iter()
+            .map(|attribute| attribute.uuid.clone())
+            .collect::<BTreeSet<_>>();
+        anyhow::ensure!(
+            change.retyped.is_empty()
+                && change.reindexed.is_empty()
+                && change.added.iter().eq(new_ids.difference(&old_ids))
+                && change.removed.iter().eq(old_ids.difference(&new_ids)),
+            "retained physical owner requires only own direct attribute membership changes"
+        );
     }
     let (before, after) = (old.shape(), new.shape());
     if before != after {
@@ -2675,6 +3175,49 @@ impl Plan {
             Vec::new(),
             None,
         );
+        if let Some(condition) = self.occupied_field_condition() {
+            push(
+                Phase::Guard,
+                "vacant and retiring field numbers agree with SQL Server's physical catalog"
+                    .to_owned(),
+                format!(
+                    "IF {condition} THROW 51000, 'A proposed vacant field number exists or a retiring field number has an unrelated physical owner', 1;"
+                ),
+                Vec::new(),
+                None,
+            );
+        }
+        for table in self.retirement_source_tables() {
+            let name = &table.table.name;
+            let condition = super::script::source_columns_drift_condition(name, &table.old_columns);
+            push(
+                Phase::Guard,
+                format!("source columns of retiring owner {name}"),
+                format!(
+                    "IF {condition} THROW 51000, 'Source columns of retiring owner differ from the model', 1;"
+                ),
+                Vec::new(),
+                None,
+            );
+        }
+        for relation in self.read_only_relations() {
+            push(
+                Phase::Guard,
+                format!("verify the retained companion {}", relation.name),
+                crate::restructure::script::read_only_relation_guard(relation),
+                Vec::new(),
+                None,
+            );
+        }
+        for relation in self.register_source_relations() {
+            push(
+                Phase::Guard,
+                format!("verify source register key and fields {}", relation.name),
+                crate::restructure::script::read_only_relation_guard(&relation),
+                Vec::new(),
+                None,
+            );
+        }
         for table in self
             .tables()
             .filter(|table| table.copies_predefined_state())

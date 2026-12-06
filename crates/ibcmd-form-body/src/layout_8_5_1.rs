@@ -229,7 +229,7 @@ fn classify_root_member(fields: &[&str], index: usize) -> FormRootV85TrailerMemb
     }
 }
 
-fn root_trailer_schema(layout: &str) -> Option<FormRootV85TrailerSchema> {
+pub(crate) fn root_trailer_schema(layout: &str) -> Option<FormRootV85TrailerSchema> {
     let fields = ibcmd_1c_text::split_1c_braced_fields(layout, 0)?;
     FormRootV85TrailerSchema::from_raw_layout(fields.first().copied(), fields.len(), |index| {
         classify_root_member(&fields, index)

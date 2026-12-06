@@ -19,7 +19,7 @@ use crate::restructure::caches::root::{
 use crate::restructure::caches::synonyms::{PROPERTY_SECTIONS, Synonyms, insertion_order};
 use crate::restructure::caches::tests_corpus::{ROOT_ROW, Snap, lab_snap, row_name};
 use crate::restructure::caches::type_index::TypeIndex;
-use crate::restructure::caches::type_sets::{FAMILIES, TypeSets, member_id};
+use crate::restructure::caches::type_sets::{TypeSets, families, member_id};
 use crate::restructure::caches::xdto_types::{
     XdtoModel, document_standard_properties, standard_properties,
 };
@@ -285,7 +285,7 @@ fn the_families_of_the_type_sets_are_the_sets_of_the_corpus() {
         let snap = lab_snap!(name);
         let index = TypeIndex::parse(&snap.params(row_name("2203278d")).unwrap()).unwrap();
         let sets = TypeSets::parse(&snap.params(row_name("fe8acd6a")).unwrap()).unwrap();
-        for (set, families) in FAMILIES {
+        for (set, families) in families() {
             let mut expected = BTreeSet::new();
             for section in &index.sections {
                 let Some(kind) = kind_of_class(&section.class) else {

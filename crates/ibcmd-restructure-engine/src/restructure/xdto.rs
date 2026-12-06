@@ -112,8 +112,17 @@ impl Model {
 
     /// Whether the model has `<objectType name="<object_type>">` (`CatalogObject.X`).
     pub fn has_object_type(&self, object_type: &str) -> bool {
+        self.object_type_positions(object_type).next().is_some()
+    }
+
+    fn object_type_positions(&self, object_type: &str) -> impl Iterator<Item = usize> + '_ {
         let tag = format!("<objectType name=\"{object_type}\">");
-        find(&self.parts.xml, tag.as_bytes(), 0).is_some()
+        let mut from = 0;
+        std::iter::from_fn(move || {
+            let at = find(&self.parts.xml, tag.as_bytes(), from)?;
+            from = at + tag.len();
+            Some(at)
+        })
     }
 
     /// The row text again (inflated), as the platform writes it.
@@ -159,6 +168,36 @@ impl Model {
     /// Removes the property line of the attribute `name` from the object type `object_type`.
     pub fn remove_property(&mut self, object_type: &str, name: &str) -> Result<()> {
         delete_property(&mut self.parts, object_type, name)
+    }
+
+    /// Replace exactly one typed family block after attesting every one of
+    /// its old object types. In particular, a register RecordKey or RecordSet
+    /// drift cannot masquerade as an ordinary Record attribute addition.
+    pub(crate) fn replace_exact_type_block(
+        &mut self,
+        before: &str,
+        after: &str,
+        types: &[String],
+    ) -> Result<()> {
+        let xml = std::str::from_utf8(&self.parts.xml).context("XDTO model XML is not UTF-8")?;
+        for kind in types {
+            anyhow::ensure!(
+                self.object_type_positions(kind).take(2).count() == 1,
+                "XDTO type {kind} is missing or ambiguous"
+            );
+        }
+        let mut matches = xml.match_indices(before);
+        let (at, _) = matches
+            .next()
+            .context("retained XDTO family preimage differs")?;
+        anyhow::ensure!(
+            matches.next().is_none(),
+            "retained XDTO family preimage is ambiguous"
+        );
+        self.parts
+            .xml
+            .splice(at..at + before.len(), after.as_bytes().iter().copied());
+        Ok(())
     }
 }
 
@@ -262,6 +301,34 @@ mod tests {
     }
 
     const MODEL: &str = "\u{feff}<model xmlns=\"http://v8.1c.ru/8.1/xdto\">\r\n\t<package>\r\n\t\t<objectType name=\"CatalogObject.X\">\r\n\t\t\t<property name=\"Code\" type=\"xs:string\"/>\r\n\t\t\t<property name=\"Кл\" type=\"xs:boolean\" lowerBound=\"0\"/>\r\n\t\t\t<property name=\"Таб\" type=\"d4p1:Row\" lowerBound=\"0\" upperBound=\"99999\"/>\r\n\t\t</objectType>\r\n\t</package>\r\n</model>";
+
+    #[test]
+    fn exact_type_block_rejects_duplicate_or_missing_type_without_mutation() {
+        let start = MODEL.find("\t\t<objectType ").unwrap();
+        let end = MODEL.find("\t</package>").unwrap();
+        let before = &MODEL[start..end];
+        let after = before.replace("name=\"Code\"", "name=\"ChangedCode\"");
+        let types = ["CatalogObject.X".to_owned()];
+        let mut model = Model::open(&row(MODEL)).unwrap();
+        assert!(model.has_object_type(&types[0]));
+        model
+            .replace_exact_type_block(before, &after, &types)
+            .unwrap();
+        assert_eq!(model.xml(), MODEL.replace(before, &after).as_bytes());
+        for malformed in [
+            MODEL.replace(before, ""),
+            MODEL.replace(before, &format!("{before}{before}")),
+        ] {
+            let mut model = Model::open(&row(&malformed)).unwrap();
+            let original = model.to_text();
+            assert!(
+                model
+                    .replace_exact_type_block(before, &after, &types)
+                    .is_err()
+            );
+            assert_eq!(model.to_text(), original);
+        }
+    }
 
     #[test]
     fn a_row_is_wrapped_like_the_platforms() {

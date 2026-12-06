@@ -25,14 +25,18 @@
 //! rewrites it; a tree still marked mixes two files and is refused.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    io::Read,
+    io::{Read, Seek},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
+use ibcmd_core::{
+    limits::ResourceLimits, source_policy::SourceOperationPolicy, storage::StorageBuildError,
+};
+use ibcmd_v8::reader::StreamingReader;
 use sha2::{Digest, Sha256};
 
 use super::{TreeDiff, keys_by_output, relative_files};
@@ -79,6 +83,13 @@ impl TreeIndex {
     /// The exported files' paths.
     pub fn paths(&self) -> impl Iterator<Item = &String> {
         self.files.keys()
+    }
+
+    pub(super) fn source_digest(&self, path: &str) -> Result<String> {
+        self.files
+            .get(path)
+            .map(|file| file.digest.clone())
+            .with_context(|| format!("base index has no source digest for {path}"))
     }
 
     /// Path → (digest, stamp).
@@ -176,6 +187,92 @@ pub fn file_versions(file: &Path) -> BTreeMap<String, String> {
     archive_versions(&archive)
 }
 
+/// Source refresh cannot turn a resource/read/parse abort into an empty
+/// version inventory. Read only the selected physical versions row and bind
+/// its canonical versions to the indexed archive's complete name census.
+pub(super) fn file_versions_with_policy(
+    file: &Path,
+    policy: SourceOperationPolicy,
+) -> Result<BTreeMap<String, String>> {
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(file_versions(file));
+    }
+    let source = fs::File::open(file)?;
+    let limits = ResourceLimits::for_input_bytes(source.metadata()?.len());
+    source_versions_checked(source, limits, &mut super::source_policy_check).with_context(|| {
+        format!(
+            "failed to read the version inventory of `{}`",
+            file.display()
+        )
+    })
+}
+
+fn source_versions_checked<R: Read + Seek>(
+    source: R,
+    limits: ResourceLimits,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<BTreeMap<String, String>> {
+    use ibcmd_restructure::{
+        configuration_service::validate_cf_versions_plain,
+        service_cache::configuration_rows::VERSIONS,
+    };
+    let mut reader =
+        StreamingReader::open_with_policy(source, limits, SourceOperationPolicy::Source, check)?;
+    let configinfo = ibcmd_schema::extension_registry::CONFIGINFO_STORAGE_NAME;
+    if let Some(selected) = super::base_kind::unique_entry(reader.index(), configinfo, check)? {
+        use ibcmd_mssql_extensions::cas::{CasGraphError, CasManifest};
+        let packed = reader
+            .read_entry_data_checked(selected, check)?
+            .context("contextual CFE configinfo has absent data")?;
+        let manifest = CasManifest::decode_for_admission(&packed, &mut || {
+            check().map_err(|error| CasGraphError::Interrupted(error.to_string()))
+        })?;
+        let names = reader
+            .index()
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .filter(|name| *name != configinfo)
+            .collect::<BTreeSet<_>>();
+        anyhow::ensure!(
+            reader.index().entries.len() == names.len() + 1
+                && names.iter().copied().eq(manifest
+                    .entries()
+                    .iter()
+                    .map(|entry| entry.logical_name.as_str())),
+            "contextual CFE configinfo does not cover the exact archive inventory"
+        );
+        let mut versions = BTreeMap::new();
+        for entry in manifest.entries() {
+            check()?;
+            versions.insert(entry.logical_name.clone(), entry.content_hash.to_hex());
+        }
+        return Ok(versions);
+    }
+    let selected = super::base_kind::unique_entry(reader.index(), VERSIONS, check)?
+        .context("ordinary Source CF has no versions row")?;
+    let packed = reader
+        .read_entry_data_checked(selected, check)?
+        .context("ordinary Source CF versions row has absent data")?;
+    let plain = super::source_overlay::unpack(&packed, check)?;
+    validate_cf_versions_plain(
+        &plain,
+        reader
+            .index()
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str()),
+    )?;
+    let mut names = BTreeSet::new();
+    for entry in &reader.index().entries {
+        check()?;
+        names.insert(entry.name.clone());
+    }
+    let versions = crate::mssql_dump::stored_main_config_versions_plain(&plain, &names)?;
+    check()?;
+    Ok(versions)
+}
+
 /// The versions an open archive records; only the version entries' payloads
 /// are copied.
 pub fn archive_versions(archive: &ibcmd_cf::archive::PackedCfArchive) -> BTreeMap<String, String> {
@@ -232,6 +329,7 @@ pub fn refresh_tree_index(
     applied: &[String],
     removed: &[String],
     fresh_keys: Option<&BTreeMap<String, String>>,
+    policy: SourceOperationPolicy,
 ) -> Result<()> {
     let written = now_ns();
     let mut digests = index.digests();
@@ -248,7 +346,7 @@ pub fn refresh_tree_index(
         &file_sha256(base)?,
         &index.dialect,
         written,
-        &file_versions(base),
+        &file_versions_with_policy(base, policy)?,
         &digests,
         &keys,
     )
@@ -390,4 +488,115 @@ pub fn diff_against_index(tree: &Path, index: &TreeIndex) -> Result<TreeDiff> {
         }
     }
     Ok(diff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ibcmd_v8::writer::{Format15Document, Format15Element, write_format15_to_vec};
+    use std::io::{self, Cursor, SeekFrom};
+
+    const VALID: &str = r#"{1,2,"",01234567-89ab-cdef-0123-456789abcdef,"body",abcdef01-2345-6789-abcd-ef0123456789}"#;
+
+    fn archive(versions: Option<&str>, duplicate: bool) -> Vec<u8> {
+        let mut elements = vec![
+            Format15Element::named("root", Some(vec![0xff])),
+            Format15Element::named("version", Some(vec![0xff])),
+            Format15Element::named("body", Some(vec![0xff; 11])),
+        ];
+        if let Some(versions) = versions {
+            elements.push(Format15Element::named(
+                "versions",
+                Some(ibcmd_module_blob::deflate_raw(versions.as_bytes()).unwrap()),
+            ));
+        }
+        if duplicate {
+            elements.push(Format15Element::named("VERSIONS", None));
+        }
+        write_format15_to_vec(&Format15Document::new(5, elements)).unwrap()
+    }
+
+    struct ProtectedBody {
+        cursor: Cursor<Vec<u8>>,
+        denied: std::ops::Range<u64>,
+    }
+
+    impl Seek for ProtectedBody {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.cursor.seek(position)
+        }
+    }
+
+    impl Read for ProtectedBody {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            let start = self.cursor.position();
+            let end = start.saturating_add(output.len() as u64);
+            if start < self.denied.end && end > self.denied.start {
+                return Err(io::Error::other("unselected body must not be read"));
+            }
+            self.cursor.read(output)
+        }
+    }
+
+    #[test]
+    fn source_index_version_refresh_does_not_read_unselected_payloads() {
+        let bytes = archive(Some(VALID), false);
+        let reader = StreamingReader::open_default(Cursor::new(&bytes)).unwrap();
+        let page = &reader
+            .index()
+            .entry("body")
+            .unwrap()
+            .1
+            .data
+            .as_ref()
+            .unwrap()
+            .pages[0];
+        let denied = page.payload_offset..page.payload_offset + 11;
+        let make_source = || ProtectedBody {
+            cursor: Cursor::new(bytes.clone()),
+            denied: denied.clone(),
+        };
+        let limit = ResourceLimits::for_input_bytes(bytes.len() as u64);
+        assert!(
+            ibcmd_cf::archive::decode_packed_archive(
+                make_source(),
+                limit,
+                ibcmd_core::artifact::StorageProfileId::parse("storage:cf-cli").unwrap()
+            )
+            .is_err(),
+            "old whole-archive refresh reads unrelated packed payloads"
+        );
+        let source = source_versions_checked(make_source(), limit, &mut || Ok(())).unwrap();
+        assert_eq!(
+            source.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["body"]
+        );
+        assert_eq!(source["body"], "01efcdab45238967abcdef012345678900000000");
+    }
+
+    #[test]
+    fn source_index_version_refresh_refuses_missing_malformed_duplicate_and_interrupted_rows() {
+        for bytes in [
+            archive(None, false),
+            archive(Some("not a version map"), false),
+            archive(Some(VALID), true),
+            archive(Some(&VALID.replace("{1,2,", "{1,99,")), false),
+        ] {
+            let limit = ResourceLimits::for_input_bytes(bytes.len() as u64);
+            assert!(source_versions_checked(Cursor::new(bytes), limit, &mut || Ok(())).is_err());
+        }
+        let bytes = archive(Some(VALID), false);
+        let limit = ResourceLimits::for_input_bytes(bytes.len() as u64);
+        let error = source_versions_checked(Cursor::new(bytes), limit, &mut || {
+            Err(StorageBuildError::Interrupted("test".into()))
+        })
+        .unwrap_err();
+        assert_eq!(
+            crate::resource_diagnostics::source_resource_failure(error.as_ref())
+                .unwrap()
+                .0
+                .diagnostic_code(),
+            "operation_interrupted"
+        );
+    }
 }

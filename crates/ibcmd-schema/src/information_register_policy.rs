@@ -1,5 +1,11 @@
 //! Information-register enum values and native effective-property rules.
 
+/// Owner record slots shared by the register XML writer and the strict
+/// first-publication native projection comparison.
+pub const PERIODICITY_SLOT: usize = 18;
+pub const WRITE_MODE_SLOT: usize = 19;
+pub const MAIN_FILTER_ON_PERIOD_SLOT: usize = 23;
+
 pub const PERIODICITY: &[(&str, i64)] = &[
     ("Nonperiodical", 0),
     ("Year", 1),

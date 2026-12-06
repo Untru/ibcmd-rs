@@ -47,3 +47,39 @@ pub fn style_color(code: i32) -> Option<String> {
 pub fn style_font(code: i32) -> Option<String> {
     style_item::font_by_code(code).map(|item| format!("style:{}", item.name))
 }
+
+/// System font references: the same ordinals in MXL and managed-form font
+/// tuples. All three are witnessed in the native generated fixtures.
+const SYSTEM_FONTS: &[(&str, &str)] = &[
+    ("0", "sys:DefaultGUIFont"),
+    ("1", "sys:OEMFixedFont"),
+    ("2", "sys:ANSIFixedFont"),
+];
+
+pub fn system_font(code: &str) -> Option<&'static str> {
+    SYSTEM_FONTS
+        .iter()
+        .find_map(|(ordinal, name)| (*ordinal == code).then_some(*name))
+}
+
+pub fn system_font_code(name: &str) -> Option<&'static str> {
+    SYSTEM_FONTS
+        .iter()
+        .find_map(|(ordinal, known)| (*known == name).then_some(*ordinal))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_system_font_spellings_are_reversible() {
+        for (code, name) in SYSTEM_FONTS {
+            assert_eq!(system_font(code), Some(*name));
+            assert_eq!(system_font_code(name), Some(*code));
+        }
+        assert_eq!(system_font("01"), None);
+        assert_eq!(system_font("999"), None);
+        assert_eq!(system_font_code("sys:Unknown"), None);
+    }
+}

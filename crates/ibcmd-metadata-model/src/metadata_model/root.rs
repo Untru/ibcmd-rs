@@ -20,11 +20,17 @@
 
 #[path = "root_export.rs"]
 pub mod export;
+pub use ibcmd_schema::configuration_root::PALETTE_COLOR_KIND;
+pub const DEFAULT_ROLES_PROPERTY_PATH: &[&str] = &[
+    ibcmd_schema::configuration_root::ConfigurationTextPropertiesLayout::SOURCE_PROPERTIES,
+    ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout::SOURCE_PROPERTY,
+];
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use ibcmd_schema::configuration_mobile::FUNCTIONALITIES;
+pub use ibcmd_schema::websocket_client::WebSocketClientLayout;
 
 use super::brace::{Brace, serialize_row};
 use super::xml::{Element, MetadataXml};
@@ -134,7 +140,9 @@ pub fn configuration_facts(xml: &[u8]) -> Result<ConfigurationFacts> {
 /// unsigned root is what every 8.3.27 and 8.5 row of ERP УХ carries.
 pub fn root_row(facts: &ConfigurationFacts) -> Vec<u8> {
     serialize_row(&brace_list![
-        Brace::num(2),
+        Brace::num(i64::from(
+            ibcmd_restructure::configuration_service::CONFIGURATION_ROOT_FORMAT
+        )),
         Brace::uuid(&facts.uuid),
         Brace::atom(""),
     ])
@@ -154,29 +162,151 @@ pub fn version_row(facts: &ConfigurationFacts) -> Result<Vec<u8>> {
     // The format follows the compatibility, not the tuple: the configuration
     // 8.5.1.1529 saved in the `{76,...}` tuple at compatibility 8.3.27 stores
     // `{216,0,{80327,0}}` (`home_page/one_column_v85/input.cf`).
-    let format = match facts.compatibility {
-        compatibility if compatibility < 80500 => 216,
-        80501 => 217,
-        _ => bail!(
-            "no stored `version` row of compatibility {} is measured (only 8.5.1, БСП 8.5): its format number and feature list are unknown",
-            facts.compatibility
-        ),
+    let version = ibcmd_restructure::configuration_service::ConfigurationVersion {
+        format: version_storage_format(facts.compatibility)?,
+        compatibility: facts.compatibility,
+        features: facts
+            .features
+            .iter()
+            .map(|feature| (*feature).to_owned())
+            .collect(),
     };
+    Ok(render_version_row(&version))
+}
+
+pub fn render_version_row(
+    version: &ibcmd_restructure::configuration_service::ConfigurationVersion,
+) -> Vec<u8> {
     let mut record = vec![
-        Brace::num(facts.compatibility as i64),
-        Brace::num(facts.features.len() as i64),
+        Brace::num(version.compatibility as i64),
+        Brace::num(version.features.len() as i64),
     ];
     record.extend(
-        facts
+        version
             .features
             .iter()
             .map(|uuid| brace_list![Brace::uuid(uuid)]),
     );
-    Ok(serialize_row(&brace_list![brace_list![
-        Brace::num(format),
+    serialize_row(&brace_list![brace_list![
+        Brace::num(i64::from(version.format.code())),
         Brace::num(0),
         Brace::List(record),
-    ]]))
+    ]])
+}
+
+/// The first and last PaletteColor affect the independently stored
+/// restricted-compatibility feature list. Derive the transition from the
+/// exact old/new root membership, retaining every unrelated feature.
+pub fn project_palette_version(
+    before: &Brace,
+    after: &Brace,
+    old_version: &[u8],
+) -> Result<Option<ibcmd_restructure::configuration_service::ConfigurationVersion>> {
+    use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
+    use ibcmd_schema::configuration_root::PALETTE_COLOR_KIND;
+    let old = export::configuration_service_facts(before)?;
+    let new = export::configuration_service_facts(after)?;
+    let present = |facts: &export::ConfigurationServiceFacts| {
+        facts
+            .children
+            .iter()
+            .any(|(kind, ids)| kind == PALETTE_COLOR_KIND && !ids.is_empty())
+    };
+    let before_present = present(&old);
+    let after_present = present(&new);
+    if !before_present && !after_present {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        export::stored_shape(before)? == ConfigurationShape::V76
+            && export::stored_shape(after)? == ConfigurationShape::V76
+            && old.uuid == new.uuid
+            && old.compatibility == new.compatibility,
+        "palette feature transition changed Configuration identity, compatibility or layout"
+    );
+    let mut version = validate_service_version_plain(old_version, old.compatibility, "2.21")?;
+    let palette = ibcmd_platform::feature_uuid(ibcmd_platform::FEATURE_PALETTE_COLORS)?;
+    anyhow::ensure!(
+        version.features.iter().any(|id| id == palette) == before_present,
+        "active palette feature and Configuration membership disagree"
+    );
+    if before_present == after_present {
+        return Ok(None);
+    }
+    if after_present {
+        version.features.push(palette.to_owned());
+    } else {
+        version.features.retain(|id| id != palette);
+    }
+    version.format = if version.features.is_empty() {
+        ConfigurationVersionFormat::V216
+    } else {
+        version_storage_format(version.compatibility)?
+    };
+    Ok(Some(version))
+}
+
+/// The measured native service format follows compatibility, independently
+/// of the properties tuple shape. Shared by the writer and admission checks.
+pub fn version_storage_format(
+    compatibility: u32,
+) -> Result<ibcmd_restructure::configuration_service::ConfigurationVersionFormat> {
+    use ibcmd_restructure::configuration_service::ConfigurationVersionFormat;
+    match compatibility {
+        compatibility if compatibility < 80500 => Ok(ConfigurationVersionFormat::V216),
+        80501 => Ok(ConfigurationVersionFormat::V217),
+        _ => bail!(
+            "no stored `version` row of compatibility {} is measured (only 8.5.1, БСП 8.5): its format number and feature list are unknown",
+            compatibility
+        ),
+    }
+}
+
+/// Check the native service record against the same rule as its writer and
+/// the selected platform's feature registry.
+pub fn validate_service_version_plain(
+    bytes: &[u8],
+    compatibility: u32,
+    xml_version: &str,
+) -> Result<ibcmd_restructure::configuration_service::ConfigurationVersion> {
+    use ibcmd_restructure::configuration_service::parse_version_plain;
+    let version = parse_version_plain(bytes)?;
+    anyhow::ensure!(
+        version.compatibility == compatibility,
+        "configuration version compatibility differs from its descriptor"
+    );
+    let written_format = version_storage_format(compatibility)?;
+    // The native Linux 8.5.1.1150 tiny.1CD fixture writes 216/80501 with
+    // no features. The writer's 217 choice is not an exclusive reader rule.
+    let native_legacy_85 = written_format
+        == ibcmd_restructure::configuration_service::ConfigurationVersionFormat::V217
+        && version.format
+            == ibcmd_restructure::configuration_service::ConfigurationVersionFormat::V216
+        && version.features.is_empty();
+    anyhow::ensure!(
+        version.format == written_format || native_legacy_85,
+        "configuration version format differs from its compatibility"
+    );
+    let format = match xml_version {
+        "2.20" => ibcmd_platform::XmlFormat::V2_20,
+        "2.21" => ibcmd_platform::XmlFormat::V2_21,
+        other => bail!("unsupported configuration service XML profile {other}"),
+    };
+    let platform = ibcmd_platform::for_xml_format(format)?;
+    anyhow::ensure!(
+        compatibility <= platform.compatibility_packed(),
+        "configuration version requires a newer platform"
+    );
+    for feature in &version.features {
+        anyhow::ensure!(
+            platform
+                .features()
+                .iter()
+                .any(|known| known.uuid().eq_ignore_ascii_case(feature)),
+            "configuration version has an unknown platform feature {feature}"
+        );
+    }
+    Ok(version)
 }
 
 /// `versions`: `{1,<count>,"",<uuid>,"<file>",<uuid>,...}` -- one generation
@@ -290,8 +420,8 @@ const SECTION_1: &[Slot] = &[
     slot("8657032e-7740-4e1d-a3ba-5dd6e8afb78f", "WebService"),
     slot("9cd510ce-abfc-11d4-9434-004095e12fc7", "Language"),
     Slot {
-        class_id: ibcmd_schema::websocket_client::WebSocketClientLayout::FAMILY_UUID,
-        kind: Some(ibcmd_schema::websocket_client::WebSocketClientLayout::KIND),
+        class_id: WebSocketClientLayout::FAMILY_UUID,
+        kind: Some(WebSocketClientLayout::KIND),
         since: SlotSince::V68,
     },
     slot("af547940-3268-434f-a3e7-e47d6d2638c3", "FunctionalOption"),
@@ -402,7 +532,29 @@ const SECTIONS: [Section; 7] = [
 /// under.
 pub const MODULE_GROUP_CLASS_ID: &str = "9cd510cd-abfc-11d4-9434-004095e12fc7";
 
-const DESIGN_TIME_REFERENCE_CLASS_ID: &str = "157fa490-4ce9-11d4-9415-008048da11f9";
+pub(super) fn contained_class_ids() -> [&'static str; 7] {
+    SECTIONS.map(|section| section.class_id)
+}
+
+pub(super) fn configuration_class_ids() -> impl Iterator<Item = &'static str> {
+    SECTIONS.iter().flat_map(|section| {
+        std::iter::once(section.class_id).chain(section.slots.iter().map(|slot| slot.class_id))
+    })
+}
+
+/// Resolve a configuration root membership slot from the shared model
+/// layout. This includes V76-only families; writers still validate the
+/// slot's actual presence in the stored shape.
+pub fn configuration_family_kind(class_id: &str) -> Option<&'static str> {
+    SECTIONS
+        .iter()
+        .flat_map(|section| section.slots)
+        .find(|slot| slot.class_id.eq_ignore_ascii_case(class_id))
+        .and_then(|slot| slot.kind)
+}
+
+const DESIGN_TIME_REFERENCE_CLASS_ID: &str =
+    ibcmd_schema::configuration_root::ConfigurationDefaultRolesLayout::REFERENCE_CLASS_ID;
 const USE_PURPOSE_CLASS_ID: &str = "1708fdaa-cbce-4289-b373-07a5a74bee91";
 const PERMISSION_CLASS_ID: &str = "e4c53f94-e5f7-4a34-8c10-218bd811cae1";
 const SHARE_REQUEST_TYPE_CLASS_ID: &str = "f251d17e-94e0-4f9b-974e-d642cf9cb6e4";
@@ -490,11 +642,10 @@ fn configuration(object: &ObjectXml<'_>, context: &DescriptorContext) -> Result<
         };
         row.push(brace_list![Brace::atom(section.class_id), body]);
     }
-    // Every Config-stored 8.3 row ends with the bare footer; a CF-built one
-    // and БСП 8.5's carry `{1,"",""},{<n>}` instead, a counter no source
-    // holds.
+    // XML has no native import stamp. Compile the shared bare unsigned
+    // descriptor footer; the native importer may attach a volatile stamp.
     row.push(brace_list![brace_list![
-        Brace::num(0),
+        Brace::atom(ibcmd_schema::configuration_root::UnsignedConfigurationFooter::BARE_TAG),
         Brace::str(""),
         Brace::str(""),
     ]]);
@@ -1484,6 +1635,58 @@ mod tests {
         assert_eq!(
             String::from_utf8(versions).unwrap(),
             "\u{feff}{1,6,\"\",00000000-0000-0000-0000-000000000001,\"a.0\",00000000-0000-0000-0000-000000000002,\"b\",00000000-0000-0000-0000-000000000003,\"root\",00000000-0000-0000-0000-000000000004,\"version\",00000000-0000-0000-0000-000000000005,\"versions\",00000000-0000-0000-0000-000000000006}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod service_version_tests {
+    use super::*;
+    #[test]
+    fn service_reader_and_writer_share_compatibility_and_feature_rules() {
+        for (compatibility, xml) in [
+            (80324, "2.20"),
+            (80327, "2.20"),
+            (80327, "2.21"),
+            (80501, "2.21"),
+        ] {
+            let facts = ConfigurationFacts {
+                uuid: String::new(),
+                compatibility,
+                shape: ConfigurationShape::V76,
+                features: vec![],
+            };
+            let bytes = version_row(&facts).unwrap();
+            assert!(validate_service_version_plain(&bytes, compatibility, xml).is_ok());
+            assert!(validate_service_version_plain(&bytes, compatibility + 1, xml).is_err());
+            assert!(validate_service_version_plain(&bytes, compatibility, "unknown").is_err());
+        }
+        let palette = ibcmd_platform::feature_uuid(ibcmd_platform::FEATURE_PALETTE_COLORS).unwrap();
+        let facts = ConfigurationFacts {
+            uuid: String::new(),
+            compatibility: 80501,
+            shape: ConfigurationShape::V76,
+            features: vec![palette],
+        };
+        let bytes = version_row(&facts).unwrap();
+        assert!(validate_service_version_plain(&bytes, 80501, "2.21").is_ok());
+        assert!(validate_service_version_plain(&bytes, 80501, "2.20").is_err());
+        let wrong_feature = String::from_utf8(bytes)
+            .unwrap()
+            .replace(palette, super::super::brace::NIL_UUID);
+        assert!(validate_service_version_plain(wrong_feature.as_bytes(), 80501, "2.21").is_err());
+        assert!(validate_service_version_plain(b"{{216,0,{80501,0}}}", 80501, "2.21").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod native_legacy_version_tests {
+    /// Native Linux 8.5.1.1150, tracked file-infobase/tiny.1CD.gz. Its
+    /// descriptor compatibility is 80501 but its no-feature version is 216.
+    #[test]
+    fn native_linux_tiny_85_accepts_216_at_80501_without_features() {
+        assert!(
+            super::validate_service_version_plain(b"{{216,0,{80501,0}}}", 80501, "2.21").is_ok()
         );
     }
 }

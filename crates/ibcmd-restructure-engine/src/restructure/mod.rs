@@ -25,6 +25,7 @@
 //! The brace text is `metadata_model::brace`, shared with the model export. Findings and measurements:
 //! `docs/apply/restructuring.md`.
 
+pub mod bootstrap;
 pub mod caches;
 pub mod catalog;
 pub mod common;
@@ -32,6 +33,7 @@ pub mod create;
 pub mod entry;
 pub mod exec;
 pub mod extensions;
+pub mod external_source_vector;
 pub mod names;
 pub mod object;
 pub mod plan;

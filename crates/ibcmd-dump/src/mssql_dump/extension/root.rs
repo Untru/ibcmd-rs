@@ -217,7 +217,7 @@ pub(crate) fn extension_root_xml(
             continue;
         }
         let id = field(index)?;
-        let reference = if id == super::NIL_UUID {
+        let reference = if id == ibcmd_schema::metadata_storage_facts::NIL_UUID {
             ""
         } else {
             let base = context.base_indexes();

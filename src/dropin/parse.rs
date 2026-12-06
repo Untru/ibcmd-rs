@@ -67,6 +67,14 @@ pub enum Opt {
     Base,
     File,
     Extension,
+    // `config extension info`
+    ExtensionName,
+    ExtensionActive,
+    ExtensionSafeMode,
+    ExtensionSecurityProfile,
+    ExtensionUnsafeActionProtection,
+    ExtensionDistributedUse,
+    ExtensionScope,
     Sync,
     Force,
     Threads,
@@ -86,6 +94,10 @@ pub enum Opt {
     Dynamic,
     SessionTerminate,
     SessionTerminateMessage,
+    // `config repair`
+    Commit,
+    Rollback,
+    FixMetadata,
     // ibcmd-rs's own (no native spelling)
     Report,
     Platform,
@@ -101,6 +113,7 @@ pub enum Opt {
     Exclusivity,
     RecoveryBackup,
     IHaveABackup,
+    Rehearse,
     Verify,
     NoVerify,
     Rac,
@@ -255,15 +268,49 @@ const IMPORT_FILES_OPTIONS: &[OptSpec] = &[
 ];
 
 /// `config save [--db] [--extension=<name>] <path>`: the native options (the
-/// issue's syntax, Untru/ibcmd-rs#352); `--extension` is refused by name.
+/// issue's syntax, Untru/ibcmd-rs#352); settled local extensions use CFE.
 const SAVE_OPTIONS: &[OptSpec] = &[
     flag(Opt::Db, &["db"], None),
     valued(Opt::Extension, &["extension"], Some('e')),
 ];
 
-/// `config load`: the main configuration replaced by a `.cf`; an
-/// extension's is refused.
+/// `config load`: the main `.cf` or a checked existing local extension `.cfe`.
 const LOAD_OPTIONS: &[OptSpec] = &[valued(Opt::Extension, &["extension"], Some('e'))];
+
+const CHECK_OPTIONS: &[OptSpec] = &[
+    valued(Opt::Extension, &["extension"], Some('e')),
+    flag(Opt::Force, &["force"], Some('F')),
+];
+
+const REPAIR_OPTIONS: &[OptSpec] = &[
+    valued(Opt::Extension, &["extension"], Some('e')),
+    flag(Opt::Commit, &["commit"], None),
+    flag(Opt::Rollback, &["rollback"], None),
+    flag(Opt::FixMetadata, &["fix-metadata"], None),
+];
+
+const EXTENSION_INFO_OPTIONS: &[OptSpec] = &[valued(Opt::ExtensionName, &["name"], None)];
+const EXTENSION_UPDATE_OPTIONS: &[OptSpec] = &[
+    valued(Opt::ExtensionName, &["name"], None),
+    valued(Opt::ExtensionActive, &["active"], None),
+    valued(Opt::ExtensionSafeMode, &["safe-mode"], None),
+    valued(
+        Opt::ExtensionSecurityProfile,
+        &["security-profile-name"],
+        None,
+    ),
+    valued(
+        Opt::ExtensionUnsafeActionProtection,
+        &["unsafe-action-protection"],
+        None,
+    ),
+    valued(
+        Opt::ExtensionDistributedUse,
+        &["used-in-distributed-infobase"],
+        None,
+    ),
+    valued(Opt::ExtensionScope, &["scope"], None),
+];
 
 const APPLY_OPTIONS: &[OptSpec] = &[
     valued(Opt::Extension, &["extension"], Some('e')),
@@ -278,6 +325,7 @@ const APPLY_OPTIONS: &[OptSpec] = &[
     valued(Opt::Exclusivity, &["exclusivity"], None),
     valued(Opt::RecoveryBackup, &["recovery-backup"], None),
     flag(Opt::IHaveABackup, &["i-have-a-backup"], None),
+    flag(Opt::Rehearse, &["rehearse"], None),
 ];
 
 /// What a command word leads to.
@@ -292,8 +340,12 @@ pub enum NodeKind {
     ExportInfo,
     ExportStatus,
     ExportObjects,
+    /// Export one complete directory bundle of all registered local extensions.
+    ExportAllExtensions,
     /// `infobase config import`.
     Import,
+    /// Import all existing local extension directories as one proposal.
+    ImportAllExtensions,
     /// `infobase config import files`.
     ImportFiles,
     /// `infobase config apply`.
@@ -302,6 +354,20 @@ pub enum NodeKind {
     Save,
     /// `infobase config load`.
     Load,
+    /// `infobase config generation-id`.
+    GenerationId,
+    /// `infobase config check`.
+    Check,
+    /// List declared separating common attributes, not tenant values.
+    DataSeparationList,
+    /// `infobase config reset`.
+    Reset,
+    /// `infobase config repair`.
+    Repair,
+    /// Read the active registry (no CAS overlay or publication).
+    ExtensionList,
+    ExtensionInfo,
+    ExtensionUpdate,
     /// A native command ibcmd-rs does not implement yet.
     Unsupported,
 }
@@ -365,7 +431,13 @@ pub static INFOBASE: Node = Node {
                     options: SAVE_OPTIONS,
                     children: &[],
                 },
-                unsupported("check", "Проверка конфигурации"),
+                Node {
+                    name: "check",
+                    summary: "Проверка конфигурации",
+                    kind: NodeKind::Check,
+                    options: CHECK_OPTIONS,
+                    children: &[],
+                },
                 Node {
                     name: "apply",
                     summary: "Обновление конфигурации базы данных",
@@ -373,11 +445,20 @@ pub static INFOBASE: Node = Node {
                     options: APPLY_OPTIONS,
                     children: &[],
                 },
-                unsupported("reset", "Возврат к конфигурации базы данных"),
-                unsupported(
-                    "repair",
-                    "Восстановление конфигурации после незавершенной операции",
-                ),
+                Node {
+                    name: "reset",
+                    summary: "Возврат к конфигурации базы данных",
+                    kind: NodeKind::Reset,
+                    options: LOAD_OPTIONS,
+                    children: &[],
+                },
+                Node {
+                    name: "repair",
+                    summary: "Восстановление конфигурации после незавершенной операции",
+                    kind: NodeKind::Repair,
+                    options: REPAIR_OPTIONS,
+                    children: &[],
+                },
                 Node {
                     name: "export",
                     summary: "Экспорт конфигурации в XML",
@@ -405,10 +486,13 @@ pub static INFOBASE: Node = Node {
                             options: EXPORT_OBJECTS_OPTIONS,
                             children: &[],
                         },
-                        unsupported(
-                            "all-extensions",
-                            "Экспорт всех расширений конфигурации в XML",
-                        ),
+                        Node {
+                            name: "all-extensions",
+                            summary: "Экспорт всех расширений конфигурации в XML",
+                            kind: NodeKind::ExportAllExtensions,
+                            options: &[],
+                            children: &[],
+                        },
                     ],
                 },
                 Node {
@@ -424,10 +508,13 @@ pub static INFOBASE: Node = Node {
                             options: IMPORT_FILES_OPTIONS,
                             children: &[],
                         },
-                        unsupported(
-                            "all-extensions",
-                            "Импорт всех расширений конфигурации из XML",
-                        ),
+                        Node {
+                            name: "all-extensions",
+                            summary: "Импорт всех расширений конфигурации из XML",
+                            kind: NodeKind::ImportAllExtensions,
+                            options: &[],
+                            children: &[],
+                        },
                     ],
                 },
                 Node {
@@ -440,30 +527,54 @@ pub static INFOBASE: Node = Node {
                 Node {
                     name: "data-separation",
                     summary: "Получение информации о разделителях информационной базы",
-                    kind: NodeKind::Unsupported,
+                    kind: NodeKind::Group,
                     options: &[],
-                    children: &[unsupported(
-                        "list",
-                        "Вывод списка разделителей информационной базы",
-                    )],
+                    children: &[Node {
+                        name: "list",
+                        summary: "Вывод списка имён разделителей информационной базы",
+                        kind: NodeKind::DataSeparationList,
+                        options: &[],
+                        children: &[],
+                    }],
                 },
                 Node {
                     name: "extension",
                     summary: "Управление расширениями конфигурации",
-                    kind: NodeKind::Unsupported,
+                    kind: NodeKind::Group,
                     options: &[],
                     children: &[
                         unsupported("create", "Создание расширения"),
-                        unsupported("info", "Получить информацию о расширении"),
-                        unsupported("list", "Получить список расширений"),
-                        unsupported("update", "Установить указанные значения свойств расширения"),
+                        Node {
+                            name: "info",
+                            summary: "Получить информацию о расширении",
+                            kind: NodeKind::ExtensionInfo,
+                            options: EXTENSION_INFO_OPTIONS,
+                            children: &[],
+                        },
+                        Node {
+                            name: "list",
+                            summary: "Получить список расширений",
+                            kind: NodeKind::ExtensionList,
+                            options: &[],
+                            children: &[],
+                        },
+                        Node {
+                            name: "update",
+                            summary: "Установить указанные значения свойств расширения",
+                            kind: NodeKind::ExtensionUpdate,
+                            options: EXTENSION_UPDATE_OPTIONS,
+                            children: &[],
+                        },
                         unsupported("delete", "Удаление расширения"),
                     ],
                 },
-                unsupported(
-                    "generation-id",
-                    "Получить идентификатор поколения конфигурации",
-                ),
+                Node {
+                    name: "generation-id",
+                    summary: "Получить идентификатор поколения конфигурации",
+                    kind: NodeKind::GenerationId,
+                    options: LOAD_OPTIONS,
+                    children: &[],
+                },
                 unsupported("sign", "Цифровая подпись конфигурации/расширения"),
             ],
         },
@@ -588,6 +699,19 @@ pub struct ExportRequest {
     pub path: OsString,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportAllExtensionsRequest {
+    pub common: Common,
+    pub threads: Option<usize>,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportAllExtensionsRequest {
+    pub common: Common,
+    pub path: PathBuf,
+}
+
 /// Native export queries share connection resolution and the export pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportQueryRequest {
@@ -694,6 +818,8 @@ pub struct ApplyRequest {
     /// platform has no such thing; it matters only for a stage the own apply
     /// restructures.
     pub backup: BackupPolicy,
+    /// Own PostgreSQL only: execute and verify, then acknowledge rollback.
+    pub rehearse: bool,
 }
 
 /// `infobase config import files --base-dir=<dir> [--partial] [--no-check]
@@ -742,9 +868,32 @@ pub struct CreateRequest {
     pub source_format: ImportSourceFormat,
     pub source_profile: Option<String>,
     pub load_cf: Option<PathBuf>,
+    pub apply: bool,
     pub force: bool,
     pub verify: bool,
     pub no_verify: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairRequest {
+    pub common: Common,
+    pub commit: bool,
+    pub rollback: bool,
+    pub fix_metadata: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionScopeRequest {
+    Infobase,
+    DataSeparation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionUpdateRequest {
+    pub common: Common,
+    pub name: String,
+    pub properties: ibcmd_mssql_extensions::registry::RegistryPropertyUpdate,
+    pub scope: Option<ExtensionScopeRequest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -753,12 +902,21 @@ pub enum Invocation {
     Version,
     Create(CreateRequest),
     Export(ExportRequest),
+    ExportAllExtensions(ExportAllExtensionsRequest),
     ExportQuery(ExportQueryRequest),
     Import(ImportRequest),
+    ImportAllExtensions(ImportAllExtensionsRequest),
     ImportFiles(ImportFilesRequest),
     Apply(ApplyRequest),
     Save(SaveRequest),
     Load(LoadRequest),
+    GenerationId(Common),
+    Check(Common),
+    DataSeparationList(Common),
+    Reset(Common),
+    Repair(RepairRequest),
+    ExtensionQuery(Common, Option<String>),
+    ExtensionUpdate(ExtensionUpdateRequest),
 }
 
 /// The tokens of one command line, resolved against the tree.
@@ -1006,6 +1164,7 @@ pub(super) fn is_pid_apply(args: &[OsString]) -> bool {
         && !scan.has(Opt::Help)
         && !scan.has(Opt::Version)
         && !scan.has(Opt::Remote)
+        && !scan.has(Opt::Rehearse)
         && scan
             .value(Opt::Pid)
             .is_some_and(|value| value.parse::<u32>().is_ok_and(|pid| pid != 0))
@@ -1036,11 +1195,21 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         | NodeKind::ExportInfo
         | NodeKind::ExportStatus
         | NodeKind::ExportObjects
+        | NodeKind::ExportAllExtensions
         | NodeKind::Import
+        | NodeKind::ImportAllExtensions
         | NodeKind::ImportFiles
         | NodeKind::Apply
         | NodeKind::Save
-        | NodeKind::Load => {}
+        | NodeKind::Load
+        | NodeKind::GenerationId
+        | NodeKind::Check
+        | NodeKind::DataSeparationList
+        | NodeKind::Repair
+        | NodeKind::ExtensionList
+        | NodeKind::ExtensionInfo
+        | NodeKind::ExtensionUpdate
+        | NodeKind::Reset => {}
     }
     if node.kind == NodeKind::Create {
         return parse_create(&scan);
@@ -1050,6 +1219,12 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
         NodeKind::ExportInfo | NodeKind::ExportStatus | NodeKind::ExportObjects
     ) {
         return parse_export_query(&scan);
+    }
+    if node.kind == NodeKind::ExportAllExtensions {
+        return parse_all_extension_export(&scan);
+    }
+    if node.kind == NodeKind::ImportAllExtensions {
+        return parse_all_extension_import(&scan);
     }
     if node.kind == NodeKind::Apply {
         return parse_apply(&scan);
@@ -1062,6 +1237,50 @@ pub fn parse_infobase(args: &[OsString]) -> Result<Invocation, Refusal> {
     }
     if node.kind == NodeKind::Load {
         return parse_load(&scan);
+    }
+    if node.kind == NodeKind::GenerationId {
+        return parse_generation_id(&scan);
+    }
+    if node.kind == NodeKind::Check {
+        return local_main_read(&scan).map(Invocation::Check);
+    }
+    if node.kind == NodeKind::DataSeparationList {
+        return local_main_read(&scan).map(Invocation::DataSeparationList);
+    }
+    if matches!(node.kind, NodeKind::ExtensionList | NodeKind::ExtensionInfo) {
+        let common = local_main_read(&scan)?;
+        let name = if node.kind == NodeKind::ExtensionInfo {
+            Some(
+                scan.value(Opt::ExtensionName)
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| Refusal::MissingValue("name".into()))?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        return Ok(Invocation::ExtensionQuery(common, name));
+    }
+    if node.kind == NodeKind::ExtensionUpdate {
+        return parse_extension_update(&scan);
+    }
+    if node.kind == NodeKind::Repair {
+        let common = local_main_read(&scan)?;
+        if scan.has(Opt::Commit) && scan.has(Opt::Rollback) {
+            return Err(Refusal::Conflict {
+                first: "commit".into(),
+                second: "rollback".into(),
+            });
+        }
+        return Ok(Invocation::Repair(RepairRequest {
+            common,
+            commit: scan.has(Opt::Commit),
+            rollback: scan.has(Opt::Rollback),
+            fix_metadata: scan.has(Opt::FixMetadata),
+        }));
+    }
+    if node.kind == NodeKind::Reset {
+        return parse_reset(&scan);
     }
     let postgres_cli = scan
         .value(Opt::Dbms)
@@ -1342,6 +1561,7 @@ fn parse_apply(scan: &Scan) -> Result<Invocation, Refusal> {
         session_terminate_message: scan.value(Opt::SessionTerminateMessage).map(str::to_string),
         exclusivity,
         backup,
+        rehearse: scan.has(Opt::Rehearse),
     }))
 }
 
@@ -1417,6 +1637,263 @@ fn parse_import_files(scan: &Scan) -> Result<Invocation, Refusal> {
     }))
 }
 
+/// Main configuration generation identity only. Extension and server-session
+/// variants have independent state and cannot use this local read route.
+fn parse_generation_id(scan: &Scan) -> Result<Invocation, Refusal> {
+    local_main_read(scan).map(Invocation::GenerationId)
+}
+
+fn local_main_read(scan: &Scan) -> Result<Common, Refusal> {
+    local_read(scan, false, false)
+}
+
+fn local_read(scan: &Scan, takes_path: bool, named_extension: bool) -> Result<Common, Refusal> {
+    if let Some(error) = scan.error.clone() {
+        return Err(error);
+    }
+    for opt in [
+        Opt::Pid,
+        Opt::Remote,
+        Opt::Rac,
+        Opt::RasEndpoint,
+        Opt::ClusterId,
+        Opt::InfobaseId,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedServer(spelled.to_string()));
+        }
+    }
+    for opt in [
+        Opt::Extension,
+        Opt::Sqlcmd,
+        Opt::User,
+        Opt::Password,
+        Opt::Report,
+        Opt::System,
+        Opt::Lock,
+        Opt::UsersData,
+        Opt::SessionData,
+        Opt::SttData,
+        Opt::LogData,
+        Opt::FtextData,
+        Opt::Ftext2Data,
+        Opt::OpenidData,
+        Opt::BinDataStrg,
+        Opt::ClntNotifData,
+        Opt::WebsocketData,
+    ] {
+        if named_extension && opt == Opt::Extension {
+            continue;
+        }
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    if !takes_path && let Some(extra) = scan.arguments.first() {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    common(scan)
+}
+
+fn parse_all_extension_export(scan: &Scan) -> Result<Invocation, Refusal> {
+    let common = local_read(scan, true, false)?;
+    for opt in [
+        Opt::Base,
+        Opt::File,
+        Opt::Sync,
+        Opt::Force,
+        Opt::Archive,
+        Opt::IgnoreUnresolvedRefs,
+        Opt::ChartSeriesNames,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    let path = scan
+        .arguments
+        .first()
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| Refusal::MissingValue("каталог выгрузки".into()))?;
+    if let Some(extra) = scan.arguments.get(1) {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    let threads = scan
+        .value(Opt::Threads)
+        .map(|value| {
+            value
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|count| *count > 0)
+                .ok_or_else(|| Refusal::InvalidValue {
+                    option: "--threads".into(),
+                    value: value.into(),
+                })
+        })
+        .transpose()?;
+    Ok(Invocation::ExportAllExtensions(
+        ExportAllExtensionsRequest {
+            common,
+            threads,
+            path,
+        },
+    ))
+}
+
+fn parse_all_extension_import(scan: &Scan) -> Result<Invocation, Refusal> {
+    let common = local_read(scan, true, false)?;
+    // Reject parent import options rather than silently losing their meaning.
+    for opt in [
+        Opt::Threads,
+        Opt::Out,
+        Opt::Base,
+        Opt::Force,
+        Opt::Verify,
+        Opt::NoVerify,
+        Opt::SourceFormat,
+        Opt::SourceProfile,
+        Opt::IgnoreUnresolvedRefs,
+        Opt::BaseFree,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    let path = match scan.arguments.as_slice() {
+        [path] if !path.is_empty() => PathBuf::from(path),
+        [] | [_] => return Err(Refusal::MissingValue("каталог расширений".into())),
+        [_, extra, ..] => return Err(Refusal::Parse(extra.to_string_lossy().into_owned())),
+    };
+    Ok(Invocation::ImportAllExtensions(
+        ImportAllExtensionsRequest { common, path },
+    ))
+}
+
+fn parse_extension_update(scan: &Scan) -> Result<Invocation, Refusal> {
+    let common = local_main_read(scan)?;
+    let name = scan
+        .value(Opt::ExtensionName)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| Refusal::MissingValue("name".into()))?
+        .to_owned();
+    for opt in [
+        Opt::ExtensionName,
+        Opt::ExtensionActive,
+        Opt::ExtensionSafeMode,
+        Opt::ExtensionSecurityProfile,
+        Opt::ExtensionUnsafeActionProtection,
+        Opt::ExtensionDistributedUse,
+        Opt::ExtensionScope,
+    ] {
+        if scan
+            .options
+            .iter()
+            .filter(|(found, _, _)| *found == opt)
+            .count()
+            > 1
+        {
+            return Err(Refusal::NativeMalformed(format!(
+                "Повторный параметр: {}",
+                scan.spelled(opt).unwrap_or("extension update")
+            )));
+        }
+    }
+    let flag = |opt, option: &str| match scan.value(opt) {
+        None => Ok(None),
+        Some("yes") => Ok(Some(true)),
+        Some("no") => Ok(Some(false)),
+        Some(_) => Err(Refusal::BadValue(option.into())),
+    };
+    let properties = ibcmd_mssql_extensions::registry::RegistryPropertyUpdate {
+        active: flag(Opt::ExtensionActive, "active")?,
+        safe_mode: flag(Opt::ExtensionSafeMode, "safe-mode")?,
+        unsafe_action_protection: flag(
+            Opt::ExtensionUnsafeActionProtection,
+            "unsafe-action-protection",
+        )?,
+        security_profile_name: scan.value(Opt::ExtensionSecurityProfile).map(str::to_owned),
+        used_in_distributed_infobase: flag(
+            Opt::ExtensionDistributedUse,
+            "used-in-distributed-infobase",
+        )?,
+    };
+    let scope = match scan.value(Opt::ExtensionScope) {
+        None => None,
+        Some("infobase") => Some(ExtensionScopeRequest::Infobase),
+        Some("data-separation") => Some(ExtensionScopeRequest::DataSeparation),
+        Some(_) => return Err(Refusal::BadValue("scope".into())),
+    };
+    if properties.is_empty() && scope.is_none() {
+        return Err(Refusal::NativeMalformed(
+            "Не указаны свойства расширения для изменения".into(),
+        ));
+    }
+    Ok(Invocation::ExtensionUpdate(ExtensionUpdateRequest {
+        common,
+        name,
+        properties,
+        scope,
+    }))
+}
+
+/// Local main configuration stage only; a remote target or authentication
+/// option must never be silently replaced with a different local target.
+fn parse_reset(scan: &Scan) -> Result<Invocation, Refusal> {
+    if let Some(error) = scan.error.clone() {
+        return Err(error);
+    }
+    for opt in [Opt::Pid, Opt::Remote] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedServer(spelled.to_string()));
+        }
+    }
+    for opt in [
+        Opt::Extension,
+        Opt::Sqlcmd,
+        Opt::User,
+        Opt::Password,
+        Opt::Report,
+        Opt::Rac,
+        Opt::RasEndpoint,
+        Opt::ClusterId,
+        Opt::InfobaseId,
+        Opt::System,
+        Opt::Lock,
+        Opt::UsersData,
+        Opt::SessionData,
+        Opt::SttData,
+        Opt::LogData,
+        Opt::FtextData,
+        Opt::Ftext2Data,
+        Opt::OpenidData,
+        Opt::BinDataStrg,
+        Opt::ClntNotifData,
+        Opt::WebsocketData,
+    ] {
+        if let Some(spelled) = scan.spelled(opt) {
+            return Err(Refusal::UnsupportedOption {
+                option: spelled.to_string(),
+                command: scan.command(),
+            });
+        }
+    }
+    if let Some(extra) = scan.arguments.first() {
+        return Err(Refusal::Parse(extra.to_string_lossy().into_owned()));
+    }
+    Ok(Invocation::Reset(common(scan)?))
+}
+
 /// `infobase config save`: one file argument, `--db`, and the connection.
 /// The words of a missing path are this program's (the platform's own for
 /// `config save` are not measured).
@@ -1429,13 +1906,11 @@ fn parse_save(scan: &Scan) -> Result<Invocation, Refusal> {
             return Err(Refusal::UnsupportedServer(spelled.to_string()));
         }
     }
-    if let Some(spelled) = scan.spelled(Opt::Extension) {
-        return Err(Refusal::UnsupportedOption {
-            option: spelled.to_string(),
-            command: scan.command(),
-        });
-    }
-    let common = common(scan)?;
+    let common = if scan.has(Opt::Extension) {
+        local_read(scan, true, true)?
+    } else {
+        common(scan)?
+    };
     let path = match scan.arguments.as_slice() {
         [] => {
             return Err(Refusal::MissingValue(
@@ -1469,10 +1944,10 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
             command,
         });
     }
-    if scan.has(Opt::Apply) {
+    if scan.has(Opt::Apply) && scan.has(Opt::Sqlcmd) {
         return Err(Refusal::Unsupported(
-            "Параметр `--apply` команды `infobase create` пока не поддерживается: \
-             создайте базу с `--import`/`--load`, затем выполните `config apply`"
+            "Параметр `--sqlcmd` не поддерживается с `infobase create --apply`: \
+             применение выполняется собственным клиентом"
                 .to_string(),
         ));
     }
@@ -1520,6 +1995,7 @@ fn parse_create(scan: &Scan) -> Result<Invocation, Refusal> {
         source_format,
         source_profile,
         load_cf: scan.value(Opt::Load).map(PathBuf::from),
+        apply: scan.has(Opt::Apply),
         force: scan.has(Opt::Force),
         verify: scan.has(Opt::Verify),
         no_verify: scan.has(Opt::NoVerify),
@@ -1536,13 +2012,11 @@ fn parse_load(scan: &Scan) -> Result<Invocation, Refusal> {
             return Err(Refusal::UnsupportedServer(spelled.to_string()));
         }
     }
-    if let Some(spelled) = scan.spelled(Opt::Extension) {
-        return Err(Refusal::UnsupportedOption {
-            option: spelled.to_string(),
-            command: scan.command(),
-        });
-    }
-    let common = common(scan)?;
+    let common = if scan.has(Opt::Extension) {
+        local_read(scan, true, true)?
+    } else {
+        common(scan)?
+    };
     let path = match scan.arguments.as_slice() {
         [] => {
             return Err(Refusal::MissingValue(
@@ -1721,6 +2195,20 @@ pub fn node_at(path: &[&str]) -> Option<&'static Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "platform-oracle")]
+    fn pid_oracle_does_not_select_own_rehearsal() {
+        let pid = ["config", "apply", "--pid=12345"];
+        assert!(is_pid_apply(&args(&pid)));
+        let mut rehearsal = pid.to_vec();
+        rehearsal.extend(["--dynamic=disable", "--rehearse"]);
+        assert!(!is_pid_apply(&args(&rehearsal)));
+        assert!(matches!(
+            parse(&rehearsal),
+            Err(Refusal::UnsupportedServer(_))
+        ));
+    }
 
     #[test]
     fn chart_series_names_default_values_forward_and_refuse_unknown() {
@@ -2353,8 +2841,25 @@ mod tests {
                     assert!(matches!(result, Ok(Invocation::ExportQuery(_))))
                 }
                 NodeKind::ExportStatus | NodeKind::ExportObjects => assert!(result.is_err()),
+                NodeKind::GenerationId => {
+                    assert!(matches!(result, Ok(Invocation::GenerationId(_))))
+                }
+                NodeKind::ExtensionList => {
+                    assert!(matches!(result, Ok(Invocation::ExtensionQuery(_, None))))
+                }
+                NodeKind::ExtensionInfo | NodeKind::ExtensionUpdate => {
+                    assert_eq!(result, Err(Refusal::MissingValue("name".into())))
+                }
+                NodeKind::Check => assert!(matches!(result, Ok(Invocation::Check(_)))),
+                NodeKind::DataSeparationList => {
+                    assert!(matches!(result, Ok(Invocation::DataSeparationList(_))))
+                }
+                NodeKind::Repair => assert!(matches!(result, Ok(Invocation::Repair(_)))),
+                NodeKind::Reset => assert!(matches!(result, Ok(Invocation::Reset(_)))),
                 NodeKind::Export
+                | NodeKind::ExportAllExtensions
                 | NodeKind::Import
+                | NodeKind::ImportAllExtensions
                 | NodeKind::ImportFiles
                 | NodeKind::Save
                 | NodeKind::Load => {
@@ -2414,22 +2919,249 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_commands_are_refused_whatever_their_options() {
+    fn all_extension_export_accepts_a_local_directory_bundle_on_each_backend() {
+        for target in [
+            vec!["--db-path=local"],
+            vec![
+                "--dbms=PostgreSQL",
+                "--db-server=localhost",
+                "--db-name=local",
+            ],
+            vec![
+                "--dbms=MSSQLServer",
+                "--db-server=localhost",
+                "--db-name=local",
+            ],
+        ] {
+            let mut args = vec!["config", "export", "all-extensions"];
+            args.extend(target);
+            args.push("bundle");
+            let result = parse(&args);
+            assert!(
+                matches!(result, Ok(Invocation::ExportAllExtensions(_))),
+                "local batch route not admitted: {result:?}"
+            );
+        }
+        for option in [
+            "--archive",
+            "--ignore-unresolved-refs",
+            "--extension=One",
+            "--remote=localhost",
+            "--user=someone",
+            "--sqlcmd=unused",
+        ] {
+            assert!(
+                parse(&[
+                    "config",
+                    "export",
+                    "all-extensions",
+                    "--db-path=local",
+                    option,
+                    "bundle"
+                ])
+                .is_err(),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn generation_id_never_ignores_a_remote_target_selector() {
+        for option in [
+            "--pid=123",
+            "--remote=http://localhost",
+            "--rac=unused-rac",
+            "--ras-endpoint=localhost:1545",
+            "--cluster-id=00000000-0000-4000-8000-000000000001",
+            "--infobase-id=00000000-0000-4000-8000-000000000002",
+        ] {
+            assert!(
+                matches!(
+                    parse(&["config", "generation-id", "--db-path=local", option]),
+                    Err(Refusal::UnsupportedServer(_))
+                ),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn extension_inventory_requires_exact_name_and_never_ignores_another_target() {
+        let result = parse(&[
+            "config",
+            "extension",
+            "info",
+            "--db-path=local",
+            "--name=Тест ",
+        ]);
+        assert!(matches!(result, Ok(Invocation::ExtensionQuery(_,Some(name))) if name == "Тест "));
+        for args in [
+            vec!["config", "extension", "info", "--name="],
+            vec!["config", "extension", "list", "--name=E"],
+            vec!["config", "extension", "list", "extra"],
+        ] {
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        for option in [
+            "--pid=12",
+            "--remote=http://localhost",
+            "--rac=unused",
+            "--ras-endpoint=localhost:1545",
+            "--user=example",
+            "--password=example",
+            "--sqlcmd=unused",
+            "--report=unused.json",
+        ] {
+            assert!(
+                parse(&["config", "extension", "list", "--db-path=local", option]).is_err(),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn extension_update_parses_explicit_properties_and_refuses_ambiguous_targets() {
+        let parsed = parse(&[
+            "config",
+            "extension",
+            "update",
+            "--db-path=local",
+            "--name=Тест",
+            "--active=no",
+            "--safe-mode=yes",
+            "--unsafe-action-protection=no",
+            "--used-in-distributed-infobase=yes",
+            "--security-profile-name=ТестПрофиль",
+            "--scope=infobase",
+        ])
+        .unwrap();
+        let Invocation::ExtensionUpdate(request) = parsed else {
+            panic!("expected extension property update")
+        };
+        assert_eq!(request.name, "Тест");
+        assert_eq!(request.properties.active, Some(false));
+        assert_eq!(request.properties.safe_mode, Some(true));
+        assert_eq!(request.properties.unsafe_action_protection, Some(false));
+        assert_eq!(request.properties.used_in_distributed_infobase, Some(true));
         assert_eq!(
+            request.properties.security_profile_name.as_deref(),
+            Some("ТестПрофиль")
+        );
+        assert_eq!(request.scope, Some(ExtensionScopeRequest::Infobase));
+        for option in [
+            "--pid=12",
+            "--remote=http://localhost",
+            "--rac=unused",
+            "--user=admin",
+            "--password=unused",
+            "--active=maybe",
+            "--scope=other",
+            "--name=another",
+        ] {
+            assert!(
+                parse(&[
+                    "config",
+                    "extension",
+                    "update",
+                    "--name=Тест",
+                    "--active=yes",
+                    "--db-path=local",
+                    option
+                ])
+                .is_err(),
+                "{option}"
+            );
+        }
+        assert!(
+            parse(&[
+                "config",
+                "extension",
+                "update",
+                "--name=Тест",
+                "--db-path=local"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn config_check_never_ignores_another_target_or_unverified_output() {
+        for option in [
+            "--extension=E",
+            "--user=admin",
+            "--sqlcmd=other",
+            "--report=report.json",
+        ] {
+            assert!(
+                matches!(
+                    parse(&["config", "check", "--db-path=local", option]),
+                    Err(Refusal::UnsupportedOption { .. })
+                ),
+                "{option}"
+            );
+        }
+        assert!(matches!(
             parse(&[
                 "config",
                 "check",
+                "--db-path=local",
+                "--remote=http://localhost"
+            ]),
+            Err(Refusal::UnsupportedServer(_))
+        ));
+        assert!(matches!(
+            parse(&["config", "check", "--db-path=local", "--force"]),
+            Ok(Invocation::Check(_))
+        ));
+    }
+
+    #[test]
+    fn repair_preserves_native_mode_selection_and_refuses_unimplemented_targets() {
+        assert!(matches!(
+            parse(&[
+                "config",
+                "repair",
                 "--dbms=MSSQLServer",
                 "--db-server=localhost",
                 "--db-name=b",
-                "--force",
                 "--extension=E",
             ]),
-            Err(Refusal::UnsupportedCommand(
-                "infobase config check".to_string()
-            ))
-        );
-        assert_eq!(
+            Err(Refusal::UnsupportedOption { .. })
+        ));
+        assert!(matches!(
+            parse(&[
+                "config",
+                "repair",
+                "--db-path=local",
+                "--commit",
+                "--fix-metadata"
+            ]),
+            Ok(Invocation::Repair(RepairRequest {
+                commit: true,
+                rollback: false,
+                fix_metadata: true,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            parse(&[
+                "config",
+                "repair",
+                "--db-path=local",
+                "--commit",
+                "--rollback"
+            ]),
+            Err(Refusal::Conflict { .. })
+        ));
+        assert!(matches!(
+            parse(&["config", "repair", "--db-path=local", "--force"]),
+            Err(Refusal::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn unsupported_commands_are_refused_whatever_their_options() {
+        assert!(matches!(
             parse(&[
                 "create",
                 "--dbms=MSSQLServer",
@@ -2440,12 +3172,12 @@ mod tests {
                 "--apply",
                 "--force",
             ]),
-            Err(Refusal::Unsupported(
-                "Параметр `--apply` команды `infobase create` пока не поддерживается: \
-                 создайте базу с `--import`/`--load`, затем выполните `config apply`"
-                    .to_string()
-            ))
-        );
+            Ok(Invocation::Create(CreateRequest { apply: true, .. }))
+        ));
+        assert!(matches!(
+            parse(&["create", "--db-name=b", "--apply", "--sqlcmd=external-tool"]),
+            Err(Refusal::Unsupported(_))
+        ));
         assert!(matches!(
             parse(&[
                 "create",
@@ -2601,6 +3333,10 @@ mod tests {
         assert_eq!(request.session_terminate_message, None);
         assert_eq!(request.exclusivity, ExclusivityMode::Sql);
         assert_eq!(request.backup, BackupPolicy::None);
+        assert!(!request.rehearse);
+        let rehearsal = apply(&["config", "apply", "--dynamic=disable", "--rehearse"]);
+        assert!(rehearsal.rehearse);
+        assert_eq!(rehearsal.dynamic, DynamicMode::Disable);
         for (word, mode) in [
             ("auto", DynamicMode::Auto),
             ("disable", DynamicMode::Disable),
@@ -2793,6 +3529,67 @@ mod tests {
     }
 
     #[test]
+    fn import_all_extensions_admits_only_the_complete_local_directory() {
+        for target in ["--db-path=local", "--dbms=PostgreSQL", "--dbms=MSSQLServer"] {
+            assert!(matches!(
+                parse(&["config", "import", "all-extensions", target, "bundle"]),
+                Ok(Invocation::ImportAllExtensions(_))
+            ));
+        }
+        for option in [
+            "--extension=E",
+            "--user=U",
+            "--remote=http://localhost",
+            "--sqlcmd=x",
+            "--no-verify",
+            "--out=other",
+        ] {
+            assert!(
+                parse(&[
+                    "config",
+                    "import",
+                    "all-extensions",
+                    "--db-path=local",
+                    option,
+                    "bundle"
+                ])
+                .is_err(),
+                "{option}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_accepts_local_named_cfe_only() {
+        for dbms in [
+            "--db-path=fixture",
+            "--dbms=PostgreSQL",
+            "--dbms=MSSQLServer",
+        ] {
+            match parse(&["config", "load", dbms, "--extension=E", "in.cfe"]) {
+                Ok(Invocation::Load(request)) => {
+                    assert_eq!(request.common.extension.as_deref(), Some("E"));
+                    assert_eq!(request.path, OsString::from("in.cfe"));
+                }
+                other => panic!("{dbms}: {other:?}"),
+            }
+        }
+        for option in ["--user=U", "--sqlcmd=x", "--ras-endpoint=x"] {
+            assert!(
+                parse(&[
+                    "config",
+                    "load",
+                    "--db-name=b",
+                    "--extension=E",
+                    option,
+                    "in.cfe"
+                ])
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn save_takes_one_file_and_db() {
         match parse(&[
             "config",
@@ -2833,14 +3630,26 @@ mod tests {
         for option in [vec!["--extension=E"], vec!["-e", "E"]] {
             let mut list = vec!["config", "save", "--db-name=b"];
             list.extend(option.iter().copied());
-            list.push("out.cf");
-            assert_eq!(
-                parse(&list),
-                Err(Refusal::UnsupportedOption {
-                    option: option[0].split('=').next().unwrap().to_string(),
-                    command: "infobase config save".to_string(),
-                }),
-                "{option:?}"
+            list.push("out.cfe");
+            match parse(&list) {
+                Ok(Invocation::Save(request)) => {
+                    assert_eq!(request.common.extension.as_deref(), Some("E"));
+                    assert_eq!(request.path, OsString::from("out.cfe"));
+                }
+                other => panic!("{option:?}: {other:?}"),
+            }
+        }
+        for option in ["--user=admin", "--remote=localhost", "--sqlcmd=unused"] {
+            assert!(
+                parse(&[
+                    "config",
+                    "save",
+                    "--db-name=b",
+                    "--extension=E",
+                    option,
+                    "out.cfe"
+                ])
+                .is_err()
             );
         }
         assert_eq!(

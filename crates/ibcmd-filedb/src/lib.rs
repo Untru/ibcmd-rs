@@ -25,11 +25,14 @@ mod error;
 mod extensions;
 mod general;
 pub mod index;
+mod local_clock;
 mod lock;
 mod object;
 mod pager;
 mod read_limits;
 mod record;
+#[cfg(all(test, any(unix, windows)))]
+mod snapshot_guard_tests;
 #[cfg(test)]
 mod test_scratch;
 #[cfg(windows)]
@@ -45,8 +48,10 @@ use std::path::{Path, PathBuf};
 pub use config::ConfigRow;
 pub use descr::{Field, FieldKind, IndexDefinition, IndexField, Table, TableDefinition};
 pub use error::{Error, Result};
-pub use extensions::ExtensionRegistryRow;
-pub use general::{Cell, Row};
+pub use extensions::{
+    ExtensionRegistryRow, ExtensionRegistryWriteEntry, ExtensionRegistryWriteSnapshot,
+};
+pub use general::{Cell, Row, regenerated_row_version};
 pub use index::Collation;
 pub use read_limits::ReadLimits;
 pub use record::Timestamp;
@@ -82,6 +87,22 @@ pub fn data_file(db_path: &Path) -> PathBuf {
     } else {
         db_path.join(DATA_FILE)
     }
+}
+
+/// Read only the physical table definitions from a complete in-memory File
+/// image, for comparison with an independently retained clean-room seed.
+/// Page addresses, records and the image itself cannot be mutated by callers.
+pub fn catalog_from_image(image: Vec<u8>) -> Result<Vec<TableDefinition>> {
+    let mut pager = Pager::new(std::io::Cursor::new(image))?;
+    let (_, tables) = descr::read_tables(&mut pager)?;
+    Ok(tables
+        .into_values()
+        .map(|table| TableDefinition {
+            name: table.name,
+            fields: table.fields,
+            indexes: table.indexes,
+        })
+        .collect())
 }
 
 /// `<data file><suffix>` beside the data file.
@@ -121,6 +142,19 @@ impl FileDb {
         let path = existing_data_file(db_path)?;
         let file = lock::open_locked(&path, Mode::Read)?;
         Self::from_locked_file(file)
+    }
+
+    /// Own, complete source operation on one locked File descriptor. The
+    /// callback is checked throughout the existing physical reader, with
+    /// representable cumulative counts rather than compatibility quotas.
+    pub fn open_source(
+        db_path: &Path,
+        check: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Result<FileDb> {
+        check()?;
+        let path = existing_data_file(db_path)?;
+        let file = lock::open_locked(&path, Mode::Read)?;
+        Self::from_locked_file_budget(file, Some(read_limits::ReadBudget::source(check)))
     }
 
     /// Reads the caller's exact descriptor, without reopening its pathname.
@@ -196,7 +230,20 @@ impl FileDb {
     /// The measured 8.3.27 extension registry, with next-generation states
     /// rejected before any image is selected.
     pub fn extension_registry(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
-        extensions::read_registry(&mut self.pager, &self.tables)
+        extensions::read_registry(&mut self.pager, &self.tables, false)
+    }
+
+    /// A read-only inventory also reports the native distributed-use flag on
+    /// a local master. It does not admit a distributed export/apply transition.
+    pub fn extension_registry_inventory(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
+        extensions::read_registry(&mut self.pager, &self.tables, true)
+    }
+
+    /// Complete Source registry with the same measured File grammar and
+    /// next-generation refusal. Only the old registry compatibility quotas
+    /// are omitted; the caller still admits each typed local envelope.
+    pub fn extension_registry_inventory_source(&mut self) -> Result<Vec<ExtensionRegistryRow>> {
+        extensions::read_registry_source(&mut self.pager, &self.tables)
     }
 
     pub fn table(&self, name: &str) -> Option<&Table> {
@@ -258,6 +305,20 @@ impl FileDb {
     /// Row headers without the binary data.
     pub fn config_headers(&mut self, table: &str) -> Result<Vec<ConfigRow>> {
         read_rows(&mut self.pager, &self.tables, table, false)
+    }
+
+    /// Read only exact named configuration blobs from this same locked file.
+    /// A caller needing a complete census obtains it with `config_headers`.
+    pub fn config_rows_named(
+        &mut self,
+        table: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<Vec<ConfigRow>> {
+        let table = config_table(&self.tables, table)?;
+        Ok(config::read_records_named(&mut self.pager, &table, names)?
+            .into_iter()
+            .map(|record| record.row)
+            .collect())
     }
 
     /// `(record number, key)` of every index entry, in key order.
@@ -352,7 +413,7 @@ fn known_collation(locale: &str) -> Result<Collation> {
     Collation::for_locale(locale).ok_or_else(|| {
         Error::Refused(format!(
             "Коллация «{locale}» информационной базы не измерена: ibcmd-rs пишет только базы с \
-             локалью en_US_POSIX или ru_RU (выгрузка работает с любой)"
+             локалью en_US_POSIX, en_US или ru_RU (выгрузка работает с любой)"
         ))
     })
 }
@@ -418,6 +479,20 @@ pub struct WriteSession {
 /// keys this crate would write.
 pub fn open_for_write(db_path: &Path) -> Result<WriteSession> {
     open_for_write_budget(db_path, None, &mut |_| Ok(()))
+}
+
+/// Owned source operation, retaining the same write lock, index and recovery
+/// guards with checked representable read accounting instead of fixed quotas.
+pub fn open_for_write_source(
+    db_path: &Path,
+    check: impl Fn() -> Result<()> + Send + Sync + 'static,
+) -> Result<WriteSession> {
+    check()?;
+    open_for_write_budget(
+        db_path,
+        Some(read_limits::ReadBudget::source(check)),
+        &mut |_| Ok(()),
+    )
 }
 
 /// Bounded write-session preflight. The identity guard receives the actual
@@ -522,10 +597,33 @@ impl WriteSession {
         self.collation
     }
 
+    /// Physical descriptions captured under this session's unchanged writer lock.
+    pub fn table(&self, name: &str) -> Option<&Table> {
+        self.tables.get(name)
+    }
+
+    pub fn tables(&self) -> impl Iterator<Item = &Table> {
+        self.tables.values()
+    }
+
     /// Rows of a configuration table, read through the locked descriptor.
     pub fn config_rows(&mut self, table: &str) -> Result<Vec<ConfigRow>> {
         let mut pager = self.pager(&self.file)?;
         read_rows(&mut pager, &self.tables, table, true)
+    }
+
+    /// Exact named row payloads through the same locked writer descriptor.
+    pub fn config_rows_named(
+        &mut self,
+        table: &str,
+        names: &BTreeSet<String>,
+    ) -> Result<Vec<ConfigRow>> {
+        let table = config_table(&self.tables, table)?;
+        let mut pager = self.pager(&self.file)?;
+        Ok(config::read_records_named(&mut pager, &table, names)?
+            .into_iter()
+            .map(|record| record.row)
+            .collect())
     }
 
     /// General records read through the same descriptor that owns the write lock.
@@ -535,6 +633,31 @@ impl WriteSession {
             .get(table)
             .ok_or_else(|| Error::Refused(format!("В базе нет таблицы {table}")))?;
         general::read(&mut self.pager(&self.file)?, table)
+    }
+
+    /// Exact active registry with native record generation and complete
+    /// physical row preimage, through this unchanged writer lock.
+    pub fn extension_registry_write_snapshot(&mut self) -> Result<ExtensionRegistryWriteSnapshot> {
+        extensions::read_write_snapshot(&mut self.pager(&self.file)?, &self.tables, self.collation)
+    }
+
+    /// Complete registry capture for an owned source staging operation; the
+    /// ordinary typed physical layout and index guards still apply.
+    pub fn extension_registry_stage_snapshot(&mut self) -> Result<ExtensionRegistryWriteSnapshot> {
+        extensions::read_write_snapshot_source(
+            &mut self.pager(&self.file)?,
+            &self.tables,
+            self.collation,
+        )
+    }
+
+    /// Validate existing general indexes through the descriptor holding the lock.
+    pub fn verify_table_indexes(&mut self, table: &str) -> Result<usize> {
+        let table = self
+            .tables
+            .get(table)
+            .ok_or_else(|| Error::Refused(format!("В базе нет таблицы {table}")))?;
+        general::verify(&mut self.pager(&self.file)?, table, self.collation)
     }
 
     /// Row headers of a configuration table, without the binary data.
@@ -669,10 +792,49 @@ impl WriteSession {
     pub fn mutate_guarded(
         self,
         mutations: &[Mutation<'_>],
+        check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<Vec<ReplaceReport>> {
+        self.mutate_with_snapshot(None, mutations, check)
+    }
+
+    /// Publish only if the same complete physical source still owns this session.
+    pub fn mutate_at_snapshot(
+        self,
+        source_identity: &str,
+        mutations: &[Mutation<'_>],
+    ) -> Result<Vec<ReplaceReport>> {
+        self.mutate_at_snapshot_guarded(source_identity, mutations, |_| Ok(()))
+    }
+
+    /// Check the descriptor's whole-file identity before work and after the final
+    /// caller check, retaining all normal binding, permission and recovery gates.
+    pub fn mutate_at_snapshot_guarded(
+        self,
+        source_identity: &str,
+        mutations: &[Mutation<'_>],
+        check: impl FnMut(&fs::Metadata) -> Result<()>,
+    ) -> Result<Vec<ReplaceReport>> {
+        self.mutate_with_snapshot(Some(source_identity), mutations, check)
+    }
+
+    fn require_snapshot(&self, expected: Option<&str>) -> Result<()> {
+        if let Some(expected) = expected
+            && self.snapshot()? != expected
+        {
+            return Err(Error::Refused("File source snapshot changed".into()));
+        }
+        Ok(())
+    }
+
+    fn mutate_with_snapshot(
+        self,
+        source_identity: Option<&str>,
+        mutations: &[Mutation<'_>],
         mut check: impl FnMut(&fs::Metadata) -> Result<()>,
     ) -> Result<Vec<ReplaceReport>> {
         check(&self.file.metadata()?)?;
         self.check_binding()?;
+        self.require_snapshot(source_identity)?;
         if mutations.is_empty() {
             return Err(Error::Refused("Набор заменяемых таблиц пуст".into()));
         }
@@ -787,6 +949,7 @@ impl WriteSession {
         };
         if let Err(error) = check(&self.file.metadata()?).and_then(|()| {
             self.check_binding()?;
+            self.require_snapshot(source_identity)?;
             #[cfg(any(unix, windows))]
             self.paths.require_leaf(&work, &copy)?;
             require_owner_and_mode(&self.file, &copy)?;

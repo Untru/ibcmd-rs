@@ -88,6 +88,7 @@ mod old_roots;
 mod platform_oracle_boundary;
 mod platform_probes;
 mod portable_root_smoke;
+mod postgres_config_recover_cli;
 mod postgres_export;
 mod postgres_import;
 mod record_upgrade;

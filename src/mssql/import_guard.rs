@@ -74,6 +74,30 @@ pub(super) fn prepare(
     prepare_with_sql(sql, &args.database, configuration_uuid)
 }
 
+/// A live diagnostic/CF stage which discovers a metadata deletion needs the
+/// same held Config preimage as the public XML import. Preserve its already
+/// selected transport (the public XML entry still requires built-in TDS).
+pub(super) fn capture_snapshot(sql: &SqlExec, database: &str) -> Result<ImportSnapshot> {
+    let query = mssql_import::snapshot_query(database, None);
+    let reply = match sql.backend() {
+        SqlBackend::Client(_) => text_reply(sql, &query, "IBCMD_IMPORT|")?,
+        SqlBackend::Tools(tools) => {
+            super::ensure_online("read import preparation")?;
+            let output = super::sqlcmd_capture(sql, tools, &query)?;
+            // All protocol fields are whitespace-free. Do not depend on
+            // sqlcmd column padding, localized banners or header widths.
+            let mut rows = output.lines().filter_map(|line| {
+                let fields = line.split_whitespace().collect::<Vec<_>>();
+                (fields.first() == Some(&"IBCMD_IMPORT")).then(|| fields.join("|"))
+            });
+            let row = rows.next().context("missing import preparation reply")?;
+            ensure!(rows.next().is_none(), "ambiguous import preparation reply");
+            row
+        }
+    };
+    ImportSnapshot::parse(&reply)
+}
+
 fn prepare_with_sql(
     sql: SqlExec,
     database: &str,

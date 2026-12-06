@@ -11,6 +11,8 @@
 //!   of `native/` into the empty file infobase the platform made
 //!   (`tests/fixtures/file-infobase/empty.1CD.gz`), then
 //!   `infobase config export --db-path` (configurations only).
+//!   Both commands use the set's platform; the empty file alone cannot
+//!   distinguish builds that render the same stored values differently.
 //!
 //! It starts from the corpus's all-in-one sets: each build's `combined`
 //! configuration, the `combined` extension and the `combined-epf` and
@@ -18,7 +20,8 @@
 //! configuration as a whole is then, through `cf bootstrap`, run on the class
 //! sets it was built from, so that the writers' output is still compared
 //! wherever they can write it; a class set that a written combined
-//! configuration holds is not run again.
+//! configuration holds is not run again unless its own expected gap is still
+//! listed. Each such baseline entry gets its own measurement.
 //!
 //! Every variant must come back byte for byte, except the known gaps listed
 //! with their issue in `tests/fixtures/coverage/round-trip.json`. A set the
@@ -400,6 +403,7 @@ fn empty_infobase(dir: &Path) -> PathBuf {
 fn through_file_infobase(
     source: &Path,
     work: &Path,
+    platform: &str,
 ) -> Result<BTreeMap<String, Vec<u8>>, BTreeMap<String, String>> {
     let db = empty_infobase(&work.join("db"));
     let mut db_path = std::ffi::OsString::from("--db-path=");
@@ -413,6 +417,8 @@ fn through_file_infobase(
         // variant, rather than refusing the whole set.
         "--no-verify".as_ref(),
         &db_path,
+        "--platform".as_ref(),
+        platform.as_ref(),
         source.as_os_str(),
     ]);
     if !imported.status.success() {
@@ -424,6 +430,8 @@ fn through_file_infobase(
         "config".as_ref(),
         "export".as_ref(),
         &db_path,
+        "--platform".as_ref(),
+        platform.as_ref(),
         tree.as_os_str(),
     ]);
     if !exported.status.success() {
@@ -535,7 +543,7 @@ fn measure(set: &Path, manifest: &Value, route: Route, work: &Path) -> Option<Ou
             source_version,
             None,
         ),
-        Route::FileInfobase => through_file_infobase(&native_root, work),
+        Route::FileInfobase => through_file_infobase(&native_root, work, &platform),
     };
     let ours = match ours {
         Ok(ours) => ours,
@@ -623,10 +631,14 @@ fn sources(set: &Path, manifest: &Value) -> Vec<PathBuf> {
 /// same rows with the same base-free compiler: measured on the corpus, its
 /// class sets would bring 7 more lines under comparison for 67 s more
 /// processor time (`docs/test-audit.md`). A set that is also part of a combined
-/// configuration the route writes is compared there already.
+/// configuration the route writes is compared there already, except for
+/// explicitly listed baseline cases. They must still be measured independently
+/// to establish whether a previously listed gap actually disappeared when the
+/// combined configuration first becomes writable.
 fn fallback_jobs(
     measured: &BTreeMap<(Route, String), Outcome>,
     jobs: &[(Route, PathBuf, Value)],
+    expected: &Value,
 ) -> Vec<(Route, PathBuf, Value)> {
     let combined = |refused: bool| {
         jobs.iter()
@@ -646,9 +658,22 @@ fn fallback_jobs(
             .collect::<std::collections::BTreeSet<_>>()
     };
     let written = combined(false);
-    combined(true)
+    let refused = combined(true);
+    let cases = refused
+        .iter()
+        .filter(|job| !written.contains(*job))
+        .cloned()
+        .chain(
+            written
+                .iter()
+                .chain(&refused)
+                .filter(|(route, set)| expected[route.key()].get(set_key(set)).is_some())
+                .cloned(),
+        )
+        .collect::<std::collections::BTreeSet<_>>();
+    cases
         .into_iter()
-        .filter(|job| !written.contains(job))
+        .filter(|(route, set)| !measured.contains_key(&(*route, set_key(set))))
         .map(|(route, set)| job(route, set))
         .collect()
 }
@@ -877,9 +902,10 @@ fn coverage_sets_round_trip_through_ibcmd_rs_writers() {
         .flat_map(|set| Route::ALL.map(|route| job(route, set.clone())))
         .filter(|(_, set, manifest)| is_combined(set, manifest))
         .collect();
+    let expected = expectations();
     let mut measured = measure_all(&jobs);
-    measured.extend(measure_all(&fallback_jobs(&measured, &jobs)));
-    let mut report = check(&measured, &expectations());
+    measured.extend(measure_all(&fallback_jobs(&measured, &jobs, &expected)));
+    let mut report = check(&measured, &expected);
     let measured_combined = jobs.iter().filter_map(|(route, set, manifest)| {
         measured
             .get(&(*route, set_key(set)))
@@ -1192,7 +1218,7 @@ fn modern_chart_and_spreadsheet_sets_round_trip_through_file_infobase() {
     for set in ["corpus-chart-settings", "corpus-modern-spreadsheet"] {
         let source = coverage_root().join("8.5.1.1529").join(set).join("native");
         let work = TempDirectory::new();
-        let actual = through_file_infobase(&source, &work.0)
+        let actual = through_file_infobase(&source, &work.0, "8.5.1.1529")
             .unwrap_or_else(|errors| panic!("{set}: {errors:?}"));
         let expected = read_tree(&source);
         assert_eq!(
@@ -1202,6 +1228,51 @@ fn modern_chart_and_spreadsheet_sets_round_trip_through_file_infobase() {
         );
         for (path, bytes) in expected {
             assert!(actual[&path] == bytes, "{set}/{path} differs");
+        }
+    }
+}
+
+#[test]
+fn successful_combined_does_not_skip_individual_listed_baseline_sets() {
+    let combined = coverage_root().join("8.5.1.1529").join("combined");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(combined.join("manifest.json")).unwrap()).unwrap();
+    let class_sets = sources(&combined, &manifest);
+    assert!(class_sets.len() > 1);
+    let listed = class_sets[0].clone();
+    let jobs = vec![(Route::CfBootstrap, combined.clone(), manifest)];
+    let measured = BTreeMap::from([(
+        (Route::CfBootstrap, set_key(&combined)),
+        Outcome::Compared(BTreeMap::new()),
+    )]);
+    let expected =
+        serde_json::json!({"xml-cf-xml":{(set_key(&listed)):{"gaps":{"Test":"#817: before"}}}});
+    let additional = fallback_jobs(&measured, &jobs, &expected);
+    assert_eq!(additional.len(), 1);
+    assert_eq!(additional[0].1, listed);
+}
+
+#[test]
+fn composition_picture_round_trips_through_file_infobase_by_build() {
+    // The old and current native builds use distinct namespace spellings
+    // for empty DCS picture values. A release-only profile does not select
+    // the current build's XML, even though the stored value is the same.
+    for (build, set) in [
+        ("8.5.1.1150", "corpus-nested-composition-contexts"),
+        ("8.5.1.1529", "combined"),
+    ] {
+        let source = coverage_root().join(build).join(set).join("native");
+        let work = TempDirectory::new();
+        let actual = through_file_infobase(&source, &work.0, build)
+            .unwrap_or_else(|errors| panic!("{build}/{set}: {errors:?}"));
+        let expected = read_tree(&source);
+        assert_eq!(
+            actual.keys().collect::<Vec<_>>(),
+            expected.keys().collect::<Vec<_>>(),
+            "{build}/{set}"
+        );
+        for (path, bytes) in expected {
+            assert!(actual[&path] == bytes, "{build}/{set}/{path} differs");
         }
     }
 }

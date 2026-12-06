@@ -23,6 +23,13 @@ pub struct PackedModuleBlob {
     pub output_sha256: String,
 }
 
+/// The verified native info element carries its raw header and data. Its
+/// format-owned element name is supplied by the module codec itself.
+pub struct ModuleInfoFrame {
+    pub header: Vec<u8>,
+    pub data: Vec<u8>,
+}
+
 pub fn pack_module_blob_bytes(
     text: &[u8],
     base_blob: Option<&[u8]>,
@@ -90,6 +97,82 @@ pub fn pack_module_blob_bytes_base_free(
     info: Option<&[u8]>,
 ) -> Result<PackedModuleBlob> {
     pack_module_blob_bytes(text, None, info)
+}
+
+/// Source-owned base-free packing through the same headers and Format15 writer.
+pub fn pack_module_blob_bytes_base_free_checked(
+    text: &[u8],
+    info: Option<&[u8]>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<PackedModuleBlob> {
+    check()?;
+    let info = info.unwrap_or(DEFAULT_INFO);
+    pack_module_blob_from_frame_checked(
+        copy_source_bytes(text, check)?,
+        Some(ModuleInfoFrame {
+            header: make_v8_element_header("info"),
+            data: copy_source_bytes(info, check)?,
+        }),
+        None,
+        check,
+    )
+}
+
+/// The caller decoded the complete native module frame with the source
+/// container reader. Retain its existing info and raw element headers; an
+/// absent info/text header has the same defaults as the legacy packer.
+pub fn pack_module_blob_from_frame_checked(
+    text: Vec<u8>,
+    info: Option<ModuleInfoFrame>,
+    text_header: Option<Vec<u8>>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<PackedModuleBlob> {
+    check()?;
+    let info = match info {
+        Some(info) => V8Element {
+            name: "info".to_owned(),
+            header: info.header,
+            data: info.data,
+        },
+        None => V8Element {
+            name: "info".to_owned(),
+            header: make_v8_element_header("info"),
+            data: copy_source_bytes(DEFAULT_INFO, check)?,
+        },
+    };
+    let info_bytes = info.data.len();
+    let text_bytes = text.len();
+    let elements = vec![
+        info,
+        V8Element {
+            name: "text".to_owned(),
+            header: text_header.unwrap_or_else(|| make_v8_element_header("text")),
+            data: text,
+        },
+    ];
+    let inner = crate::v8_container::build_v8_container_owned_checked(elements, check)?;
+    let blob = crate::raw::deflate_raw_checked(&inner, check)?;
+    let output_sha256 = crate::raw::hex_sha256_checked(&blob, check)?;
+    Ok(PackedModuleBlob {
+        blob,
+        info_bytes,
+        text_bytes,
+        inner_bytes: inner.len(),
+        output_sha256,
+    })
+}
+
+fn copy_source_bytes(bytes: &[u8], check: &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>> {
+    check()?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(bytes.len())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::OutOfMemory, error))?;
+    for chunk in bytes.chunks(8192) {
+        check()?;
+        result.extend_from_slice(chunk);
+    }
+    Ok(result)
 }
 
 pub fn pack_module_blob_container_bytes(container: &[u8]) -> Result<PackedModuleBlob> {
@@ -203,6 +286,28 @@ fn build_module_inner(elements: &[V8Element; 2]) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checked_base_free_module_preserves_old_bytes_headers_and_cancellation() {
+        for info in [None, Some(&b"explicit info"[..])] {
+            let text = vec![b'x'; 131073];
+            let old = super::pack_module_blob_bytes_base_free(&text, info).unwrap();
+            let new = super::pack_module_blob_bytes_base_free_checked(&text, info, &mut || Ok(()))
+                .unwrap();
+            assert_eq!(old.blob, new.blob);
+            assert_eq!(old.output_sha256, new.output_sha256);
+            assert_eq!(old.inner_bytes, new.inner_bytes);
+            let mut calls = 0;
+            let error = super::pack_module_blob_bytes_base_free_checked(&text, info, &mut || {
+                calls += 1;
+                if calls == 8 {
+                    anyhow::bail!("controlled cancellation");
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "controlled cancellation");
+        }
+    }
     use super::{DEFAULT_INFO, build_module_inner, deflate_raw, inflate_raw};
     use crate::v8_container::{V8Element, make_v8_element_header, parse_v8_container};
 

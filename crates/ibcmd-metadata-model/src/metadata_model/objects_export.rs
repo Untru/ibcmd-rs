@@ -760,8 +760,26 @@ pub(crate) fn decode(kind: &str, row: &Brace, context: &ExportContext) -> Result
         .child(children))
 }
 
+/// Semantic child traversal, using the same order and collection mapping as
+/// XML export; this is independent of the binary storage collection order.
+pub(crate) fn child_object_order(kind: &str) -> Result<Vec<(&'static str, Coll)>> {
+    let layout = layout(kind).ok_or_else(|| anyhow!("{kind} has no layout"))?;
+    let spec = spec(kind)?;
+    Ok(spec
+        .children
+        .iter()
+        .flat_map(|tag| {
+            layout
+                .collections
+                .iter()
+                .filter(move |(_, content)| collection_tag(content) == Some(*tag))
+                .copied()
+        })
+        .collect())
+}
+
 /// The XML element kind a collection holds.
-fn collection_tag(content: &Coll) -> Option<&'static str> {
+pub(crate) fn collection_tag(content: &Coll) -> Option<&'static str> {
     Some(match content {
         Coll::Templates => "Template",
         Coll::Forms => "Form",
@@ -1298,12 +1316,8 @@ fn tabular_section(
     )? {
         properties.children.push(block);
     }
-    let (usage, length) = match wrapper {
-        TsWrapper::Bare(_) => (None, None),
-        TsWrapper::Use(_) => (Some(item(wrapped, 2)?), None),
-        TsWrapper::Length(_) => (None, Some(item(wrapped, 2)?)),
-        TsWrapper::UseAndLength(_) => (Some(item(wrapped, 2)?), Some(item(wrapped, 3)?)),
-    };
+    let usage = wrapper.usage_value(wrapped)?;
+    let length = wrapper.line_number_length(wrapped)?;
     for property in spec.section_tail {
         match *property {
             "Use" => {
@@ -1313,11 +1327,7 @@ fn tabular_section(
                     .push(leaf("Use", code_text(usage, ATTRIBUTE_USE)?));
             }
             "LineNumberLength" => {
-                let length = match length {
-                    Some(length) => atom(length)?.to_string(),
-                    // Rows before 8.3.27 do not store it; the XML writes the default.
-                    None => "5".to_string(),
-                };
+                let length = length.digits().to_string();
                 properties.children.push(leaf("LineNumberLength", length));
             }
             other => bail!("unknown tabular section property {other}"),
@@ -1550,6 +1560,7 @@ pub(crate) fn names(kind: &str, row: &Brace) -> Result<ObjectNames> {
     let full_name = format!("{kind}.{object_name}");
     let mut out = ObjectNames {
         type_definition: None,
+        root_reference_name: None,
         uuid: head.uuid.clone(),
         full_name: full_name.clone(),
         children: Vec::new(),

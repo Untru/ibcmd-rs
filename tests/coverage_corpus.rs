@@ -30,6 +30,146 @@ use coverage_compare::{
 pub(crate) use coverage_compare::{TempDirectory, cf_export, decode_base64, read_tree};
 
 #[test]
+fn combined_managed_forms_match_native_both_profiles() {
+    for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("combined");
+        let expected: BTreeMap<_, _> = read_tree(&set.join("native"))
+            .into_iter()
+            .filter(|(name, _)| name.ends_with("/Ext/Form.xml"))
+            .collect();
+        assert!(!expected.is_empty());
+        let temp = TempDirectory::new();
+        let cf = temp.0.join("input.cf");
+        fs::write(
+            &cf,
+            decode_base64(&fs::read(set.join("configuration.cf.b64")).unwrap()),
+        )
+        .unwrap();
+        let assert_forms = |actual: Exported, route: &str| {
+            assert!(
+                actual.refusal.is_none(),
+                "{build} {route}: {:?}",
+                actual.refusal
+            );
+            let actual: BTreeMap<_, _> = actual
+                .files
+                .into_iter()
+                .filter(|(name, _)| name.ends_with("/Ext/Form.xml"))
+                .collect();
+            let differences: Vec<_> = expected
+                .iter()
+                .filter(|(name, bytes)| actual.get(*name) != Some(*bytes))
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(actual.len(), expected.len(), "{build} {route}");
+            assert!(differences.is_empty(), "{build} {route}: {differences:#?}");
+        };
+        assert_forms(
+            cf_export(&cf, &temp.0.join("export"), version).unwrap(),
+            "native CF export",
+        );
+        let built = temp.0.join("built.cf");
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", build])
+            .arg(set.join("native"))
+            .arg(&built)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{build} XML compiler: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_forms(
+            cf_export(&built, &temp.0.join("xml-export"), version).unwrap(),
+            "XML compiler readback",
+        );
+    }
+}
+
+#[test]
+fn combined_functional_option_preserves_qualified_form_references_both_profiles() {
+    // The native mixed Enum/Constant control refers to Configuration and to
+    // two owned forms of the same name. Reproduce that reference graph with
+    // the public combined corpus, without retaining another whole CF.
+    const OPTION: &str = "FunctionalOptions/CovTemplate_FO.xml";
+    for (build, version) in [("8.3.27.2214", "2.20"), ("8.5.1.1529", "2.21")] {
+        let set = coverage_paths::root()
+            .join("coverage")
+            .join(build)
+            .join("combined/native");
+        let mut tree = read_tree(&set);
+        let references = [
+            "Configuration",
+            "Catalog.CovErpParityCustomQuery.Form.ListForm",
+            "Catalog.CovErpParityZeroCode.Form.ListForm",
+        ];
+        assert!(tree.contains_key("Catalogs/CovErpParityCustomQuery/Forms/ListForm.xml"));
+        assert!(tree.contains_key("Catalogs/CovErpParityZeroCode/Forms/ListForm.xml"));
+        let original = String::from_utf8(tree[OPTION].clone()).unwrap();
+        let ending = if original.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        assert_eq!(original.matches("<Content/>").count(), 1);
+        let mut content = format!("<Content>{ending}");
+        for reference in references {
+            write!(
+                content,
+                "\t\t\t\t<xr:Object>{reference}</xr:Object>{ending}"
+            )
+            .unwrap();
+        }
+        content.push_str("\t\t\t</Content>");
+        let authored = original.replace("<Content/>", &content);
+        // The source deliberately uses the legacy bare root reference. The
+        // native readback spells the actual declared Configuration name;
+        // only that bound identity is canonicalized, not owned Form names.
+        let root =
+            ibcmd_metadata_blob::parse_simple_metadata_xml_properties(&tree["Configuration.xml"])
+                .unwrap();
+        let expected = authored
+            .replace(
+                "<xr:Object>Configuration</xr:Object>",
+                &format!("<xr:Object>Configuration.{}</xr:Object>", root.name),
+            )
+            .into_bytes();
+        tree.insert(OPTION.to_owned(), authored.into_bytes());
+        tree.remove(DUMP_INFO);
+        let temp = TempDirectory::new();
+        let source = temp.0.join("source");
+        for (relative, bytes) in tree {
+            let file = source.join(relative);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        let cf = temp.0.join("built.cf");
+        let result = Command::new(env!("CARGO_BIN_EXE_ibcmd-rs"))
+            .args(["cf", "bootstrap", "--base-free", "--platform", build])
+            .arg(&source)
+            .arg(&cf)
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{build} XML compiler: {}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let actual = cf_export(&cf, &temp.0.join("readback"), version).unwrap();
+        assert!(actual.refusal.is_none(), "{build}: {:?}", actual.refusal);
+        assert_eq!(actual.files.get(OPTION), Some(&expected), "{build}");
+    }
+}
+
+#[test]
 fn stored_role_right_order_matches_complete_native_rights() {
     use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
 

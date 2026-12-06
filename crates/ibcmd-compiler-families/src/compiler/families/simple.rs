@@ -997,6 +997,28 @@ pub fn compile_simple_metadata(
     axes: &CompileAxes,
     profile: &SimpleMetadataProfile,
 ) -> Result<StoragePatchEntry, SimpleMetadataBuildError> {
+    compile_simple_metadata_with_policy(
+        validated,
+        graph,
+        object_uuid,
+        axes,
+        profile,
+        ibcmd_core::source_policy::SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+/// Compiles with an explicit source resource policy; native admission is unchanged.
+pub fn compile_simple_metadata_with_policy(
+    validated: &ValidatedConfiguration<'_>,
+    graph: &BootstrapGraph,
+    object_uuid: ObjectUuid,
+    axes: &CompileAxes,
+    profile: &SimpleMetadataProfile,
+    policy: ibcmd_core::source_policy::SourceOperationPolicy,
+    check: &mut dyn FnMut() -> std::result::Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> Result<StoragePatchEntry, SimpleMetadataBuildError> {
+    check()?;
     validate_coordinates(graph, axes, profile)?;
     let object_index = validated
         .graph()
@@ -1056,14 +1078,22 @@ pub fn compile_simple_metadata(
         (family, _) => return Err(SimpleMetadataBuildError::UnsupportedFamily(family)),
     };
     let bytes = raw_deflate(&plaintext)?;
-    let provenance = StorageProvenance::new(&format!(
-        "bootstrap:{}:metadata:{}",
-        profile.profile_id,
-        family.as_str()
-    ))?;
+    let provenance = StorageProvenance::new_with_policy(
+        &format!(
+            "bootstrap:{}:metadata:{}",
+            profile.profile_id,
+            family.as_str()
+        ),
+        policy,
+        check,
+    )?;
     Ok(StoragePatchEntry::new(
-        StoragePatchTarget::new(route.key().clone(), MultipartIdentity::single(), provenance),
-        StoragePatchOutcome::compiled(bytes)?,
+        StoragePatchTarget::new(
+            route.key().try_clone_owned(check)?,
+            MultipartIdentity::single(),
+            provenance,
+        ),
+        StoragePatchOutcome::compiled_with_source_policy(bytes, policy, check)?,
     ))
 }
 

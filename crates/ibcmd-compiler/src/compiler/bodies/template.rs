@@ -1,5 +1,8 @@
 //! Typed dispatch for base-free template bodies.
 
+#[cfg(test)]
+mod scalar_contract;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use ibcmd_core::artifact::ProfileId;
@@ -11,15 +14,14 @@ use super::dcs::{
     decode_compatible_dcs, validate_raw_xml_root,
 };
 use super::mxl::{
-    MxlBody, MxlCodecError, MxlCodecProfile, compile_evidenced_mxl, decode_compatible_mxl,
-    decode_evidenced_mxl,
+    MxlBody, MxlCodecProfile, compile_evidenced_mxl, decode_compatible_mxl, decode_evidenced_mxl,
 };
 use super::{BodyProfileError, SelectedBodyProfile};
 use crate::compiler::families::native::{
-    deflate_bytes, exact_list, exact_token, inflate, parse_optional_bom, required_list,
-    required_text, required_token,
+    deflate_bytes, exact_token, inflate, parse_optional_bom, required_list, required_text,
+    required_token,
 };
-use ibcmd_1c_text::decode_base64_mime_lenient as decode_base64_mime;
+use crate::compiler::families::template_payload;
 use ibcmd_metadata_blob::{
     MetadataSourceContext, SpreadsheetNumberFormatHint, pack_help_blob_from_parts,
 };
@@ -192,6 +194,24 @@ pub fn compile_evidenced_template(
     compile_evidenced_template_with_references(kind, source, &BTreeMap::new())
 }
 
+/// The scalar TextDocument uses plain raw DEFLATE, with no semantic text
+/// transformation. Keep the same encoder and complete inverse verification,
+/// selecting authored-source accounting for both halves of the codec.
+pub fn compile_text_template_with_policy(
+    bytes: &[u8],
+    policy: ibcmd_core::source_policy::SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), ibcmd_core::storage::StorageBuildError>,
+) -> anyhow::Result<Vec<u8>> {
+    use ibcmd_core::source_policy::SourceOperationPolicy;
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(compile_evidenced_template(
+            TemplateKind::TextDocument,
+            TemplateSource::Bytes(bytes),
+        )?);
+    }
+    template_payload::encode_text_source(bytes, check)
+}
+
 pub(crate) fn compile_evidenced_template_with_references(
     kind: TemplateKind,
     source: TemplateSource<'_>,
@@ -267,9 +287,11 @@ pub fn compile_evidenced_template_with_picture_policy(
                 .map_err(|error| TemplateCodecError::InvalidSource(error.to_string()))?;
             deflate_bytes(xml)?
         }
-        (TemplateKind::TextDocument, TemplateSource::Bytes(bytes)) => deflate_bytes(bytes)?,
+        (TemplateKind::TextDocument, TemplateSource::Bytes(bytes)) => {
+            template_payload::encode_text(bytes)?
+        }
         (TemplateKind::AddIn | TemplateKind::BinaryData, TemplateSource::Bytes(bytes)) => {
-            compile_binary_template(bytes)?
+            template_payload::encode_binary(bytes)?
         }
         (TemplateKind::HtmlDocument, TemplateSource::Html { pages, files }) => {
             validate_html_parts(pages, files)?;
@@ -358,36 +380,17 @@ fn decode_evidenced_template(
         }
         TemplateKind::TextDocument => Ok(TemplateBody::Raw {
             kind,
-            bytes: inflate(blob)?,
+            bytes: template_payload::decode_text(blob)?,
         }),
         TemplateKind::AddIn | TemplateKind::BinaryData => Ok(TemplateBody::Binary {
             kind,
-            bytes: decode_binary_template(blob)?,
+            bytes: template_payload::decode_binary(blob)?,
         }),
         TemplateKind::HtmlDocument => decode_html_template(blob).map(TemplateBody::Html),
         TemplateKind::SpreadsheetDocument => decode_evidenced_mxl(blob)
             .map(TemplateBody::Spreadsheet)
             .map_err(|error| TemplateCodecError::Mxl(error.to_string())),
     }
-}
-
-/// `{1,<payload>}` in the platform's own layout: the BOM, the payload on its
-/// own line wrapped at 64 characters, the closing brace on its own line --
-/// every stored binary and add-in template of БСП reads this way.
-fn compile_binary_template(bytes: &[u8]) -> Result<Vec<u8>, TemplateCodecError> {
-    let plain = format!(
-        "\u{feff}{{1,\r\n{}\r\n}}",
-        ibcmd_1c_text::platform_base64_token(bytes)
-    );
-    deflate_bytes(plain.as_bytes()).map_err(Into::into)
-}
-
-fn decode_binary_template(blob: &[u8]) -> Result<Vec<u8>, TemplateCodecError> {
-    let plain = inflate(blob)?;
-    let native = parse_optional_bom(&plain)?;
-    let fields = exact_list(&native, 2, "binary Template root")?;
-    exact_token(&fields[0], "1", "binary Template marker")?;
-    decode_base64_value(&fields[1], "binary Template payload")
 }
 
 fn decode_html_template(blob: &[u8]) -> Result<HtmlTemplateBody, TemplateCodecError> {
@@ -413,7 +416,7 @@ fn decode_html_template(blob: &[u8]) -> Result<HtmlTemplateBody, TemplateCodecEr
         )?
         .to_owned();
         index += 1;
-        let content = decode_base64_value(
+        let content = template_payload::decode_base64_wrapper(
             fields.get(index).ok_or_else(|| {
                 TemplateCodecError::InvalidShape("missing HTML page payload".to_string())
             })?,
@@ -442,7 +445,7 @@ fn decode_html_template(blob: &[u8]) -> Result<HtmlTemplateBody, TemplateCodecEr
             "HTML file marker",
         )?;
         index += 1;
-        let content = decode_base64_value(
+        let content = template_payload::decode_base64_wrapper(
             fields.get(index).ok_or_else(|| {
                 TemplateCodecError::InvalidShape("missing HTML file payload".to_string())
             })?,
@@ -484,19 +487,6 @@ fn parse_count(
     Ok(count)
 }
 
-fn decode_base64_value(
-    value: &crate::compiler::families::native::NativeValue,
-    field: &'static str,
-) -> Result<Vec<u8>, TemplateCodecError> {
-    let wrapper = exact_list(value, 1, field)?;
-    let token = required_token(&wrapper[0], field)?;
-    let payload = token
-        .strip_prefix("#base64:")
-        .ok_or_else(|| TemplateCodecError::InvalidShape(format!("{field} wrapper is invalid")))?;
-    decode_base64_mime(payload)
-        .ok_or_else(|| TemplateCodecError::InvalidShape(format!("{field} is invalid base64")))
-}
-
 fn validate_html_parts(
     pages: &[(String, Vec<u8>)],
     files: &[(String, Vec<u8>)],
@@ -534,12 +524,6 @@ fn validate_html_parts(
 impl From<DcsCodecError> for TemplateCodecError {
     fn from(source: DcsCodecError) -> Self {
         Self::Dcs(source.to_string())
-    }
-}
-
-impl From<MxlCodecError> for TemplateCodecError {
-    fn from(source: MxlCodecError) -> Self {
-        Self::Mxl(source.to_string())
     }
 }
 

@@ -7,12 +7,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_restructure::configuration_service::inflate_complete_row;
 use ibcmd_restructure_engine::restructure::{plan::configuration_uuid, storage};
 use sha2::{Digest, Sha256};
 
-use crate::mssql_config_apply::versions::{VersionsRow, parse_dynamic_history, parse_versions};
+use crate::mssql_config_apply::versions::{
+    VersionsRow, parse_dynamic_history, parse_versions_plain,
+};
 
+pub mod file;
 pub mod mssql;
+pub mod postgres;
+pub(crate) mod repair;
 
 /// Preserve the physical representation, including the backend that owns it.
 /// Converting a File BCD value into SQL text is an executor decision, not a
@@ -135,10 +141,27 @@ fn logical_row(groups: &RowGroups<'_>, name: &str) -> Option<Vec<u8>> {
     })
 }
 
+/// Assemble one stored logical row through the same complete-part checks as
+/// configuration validation. Backend fact readers retain its packed bytes.
+pub(crate) fn logical_stored_row(
+    table: &str,
+    rows: &[StoredRow],
+    name: &str,
+) -> Result<Option<Vec<u8>>> {
+    Ok(logical_row(&group_rows(table, rows)?, &name.to_lowercase()))
+}
+
+/// Selected backend fact readers must still prove every physical group
+/// before interpreting its logical payload, even outside a full snapshot.
+pub(crate) fn require_complete_rows(table: &str, rows: &[StoredRow]) -> Result<()> {
+    group_rows(table, rows).map(|_| ())
+}
+
 fn read_versions(groups: &RowGroups<'_>, table: &str) -> Result<VersionsRow> {
     let bytes = logical_row(groups, "versions")
         .with_context(|| format!("{table} holds no versions row"))?;
-    let versions = parse_versions(&bytes).with_context(|| format!("{table}.versions"))?;
+    let plain = inflate_complete_row(&bytes).with_context(|| format!("{table}.versions stream"))?;
+    let versions = parse_versions_plain(&plain).with_context(|| format!("{table}.versions"))?;
     let mut names = BTreeSet::new();
     for (name, _) in &versions.entries {
         ensure!(
@@ -147,6 +170,44 @@ fn read_versions(groups: &RowGroups<'_>, table: &str) -> Result<VersionsRow> {
         );
     }
     Ok(versions)
+}
+
+/// A full import of precisely the active configuration may carry the same
+/// versions map and complete ordinary rows with freshly prepared timestamps.
+/// Native applies those headers and consumes the explicit empty deletion
+/// list. A sparse, changed, or extra row carrying a reused generation is not
+/// such a stage, even if its versions map alone claims to be unchanged.
+fn prove_identical_ordinary_stage(active: &RowGroups<'_>, staged: &RowGroups<'_>) -> Result<()> {
+    let deleted = ibcmd_restructure::service_cache::configuration_rows::DELETED;
+    ensure!(
+        !active.contains_key(deleted) && active.len().checked_add(1) == Some(staged.len()),
+        "staged generation reuses an active generation without a complete identical inventory"
+    );
+    let removal = logical_row(staged, deleted)
+        .context("same-generation stage has no explicit deletion list")?;
+    let removal = inflate_complete_row(&removal).context("same-generation deletion list")?;
+    ensure!(
+        ibcmd_module_blob::parse_deleted_plain(&removal)?.is_empty(),
+        "same-generation stage has a nonempty deletion list"
+    );
+    for (name, before) in active {
+        let after = staged
+            .get(name)
+            .context("same-generation stage omitted an active row")?;
+        ensure!(
+            before.len() == after.len()
+                && before.iter().all(|(part, previous)| {
+                    after.get(part).is_some_and(|next| {
+                        previous.name == next.name
+                            && previous.attributes == next.attributes
+                            && previous.data_size == next.data_size
+                            && previous.bytes == next.bytes
+                    })
+                }),
+            "same-generation stage changed stored data or non-clock headers for {name}"
+        );
+    }
+    Ok(())
 }
 
 impl ConfigurationSnapshot {
@@ -184,10 +245,16 @@ impl ConfigurationSnapshot {
             let versions = read_versions(&staged, "ConfigSave")?;
             if let ActiveConfiguration::Applied(ordinary) = &active {
                 ensure!(
-                    ordinary.generation != versions.generation
-                        && !history.generations.contains(&versions.generation),
+                    !history.generations.contains(&versions.generation),
                     "staged generation reuses an active generation"
                 );
+                if ordinary.generation == versions.generation {
+                    ensure!(
+                        config_marker.is_none() && params_marker.is_none() && ordinary == &versions,
+                        "staged generation reuses an active generation with a changed history or versions map"
+                    );
+                    prove_identical_ordinary_stage(&config, &staged)?;
+                }
             } else {
                 let root = logical_row(&staged, "root")
                     .context("first application needs ConfigSave.root")?;

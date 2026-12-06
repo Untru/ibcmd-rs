@@ -1,0 +1,58 @@
+//! Initial relations owned by a native IntegrationService without channels.
+//! Complete layouts measured on generated 27/85 Coverage in both locales.
+
+pub const KIND: &str = "IntegrationService";
+pub const MANAGER_CATEGORY: &str = "Manager";
+
+/// Stored field: name, database tag, length, precision, nullable.
+pub type Field = (&'static str, &'static str, u64, u64, bool);
+/// Stored index: name, unique, clustered, ordered key components.
+pub type Index = (&'static str, bool, bool, &'static [&'static str]);
+
+pub struct Relation {
+    pub kind: &'static str,
+    pub fields: &'static [Field],
+    pub indexes: &'static [Index],
+}
+
+// Native allocation/schema order within each service owner. These are
+// ordinary numbered system relations, not global shared singleton rows.
+pub const RELATIONS: [Relation; 3] = [
+    Relation {
+        kind: "IntegServiceSettings",
+        fields: &[
+            ("Active", "L", 0, 0, false),
+            ("Content", "B", 0x8000_0000, 0, true),
+        ],
+        indexes: &[],
+    },
+    Relation {
+        kind: "IntegServiceMsgBody",
+        fields: &[
+            ("MessageBodyId", "B", 16, 0, false),
+            ("MessageBodyPartPosition", "N", 10, 0, false),
+            ("MessageBodyPart", "B", 0x8000_0000, 0, false),
+            ("ExpirationDate", "T", 0, 0, false),
+        ],
+        indexes: &[
+            (
+                "MessageBodyIdMessageBodyPartPosition",
+                true,
+                true,
+                &["MessageBodyId", "MessageBodyPartPosition"],
+            ),
+            ("ExpirationDate", false, false, &["ExpirationDate"]),
+        ],
+    },
+    Relation {
+        kind: "IntegServiceExtMsgBody",
+        fields: &[
+            ("MessageBodyKey", "S", 0x8000_0200, 0, false),
+            ("ExpirationDate", "T", 0, 0, false),
+        ],
+        indexes: &[
+            ("MessageBodyKey", true, true, &["MessageBodyKey"]),
+            ("ExpirationDate", false, false, &["ExpirationDate"]),
+        ],
+    },
+];

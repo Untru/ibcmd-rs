@@ -428,6 +428,7 @@ def main():
     parser.add_argument('--timeout', type=int, default=21600)
     parser.add_argument('--heap-gib', type=int, default=8)
     args = parser.parse_args()
+    parser.error('Installed EDT/native source capture is disabled. Use ibcmd-rs and frozen historical sources only.')
     if not re.fullmatch(r'\d+\.\d+\.\d+\.\d+', args.edt_build) or args.timeout < 1 or args.heap_gib < 1:
         parser.error('Exact numeric CLI build and positive resource settings required')
     release = '.'.join(args.edt_build.split('.')[:3])

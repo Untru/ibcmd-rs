@@ -13,28 +13,40 @@ use std::{
 
 use anyhow::{Context, Result};
 use ibcmd_cf::{
-    archive::{decode_archive_uniform, decode_packed_archive},
-    overlay::{OverlayCodec, publish_overlay_new},
+    archive::{decode_archive_uniform, decode_packed_archive_with_policy},
+    overlay::{
+        OverlayCodec, OverlayCodecError, publish_overlay_new, publish_overlay_new_with_policy,
+    },
     payload::PayloadEncoding,
 };
 use ibcmd_core::{
     artifact::StorageProfileId,
     limits::ResourceLimits,
-    storage::{MultipartIdentity, StorageEntry, StorageKey, StoragePatchTarget, StorageProvenance},
+    source_policy::SourceOperationPolicy,
+    storage::{
+        MultipartIdentity, StorageBuildError, StorageEntry, StorageKey, StoragePatchTarget,
+        StorageProvenance,
+    },
     version::XmlDialect,
 };
 
+mod base_kind;
+pub(crate) mod cfe_worker;
 pub(crate) mod compiled;
 mod external;
+mod identity_moves;
 pub(crate) mod index;
+pub(crate) mod reference_index_wire;
 mod seed;
+mod source_overlay;
 pub use seed::build_external;
 
 pub use index::{archive_versions, write_tree_index};
 
 use crate::{
     compiler::{
-        CompileAxes, CompileRequest, SourcePayload, overlay::compile_overlay_with_retained_budget,
+        CompileAxes, CompileRequest, SourcePayload,
+        overlay::{compile_overlay_with_policy, compile_overlay_with_retained_budget},
     },
     external::export::export_if_external,
     legacy_version::InfobaseConfigSourceVersion,
@@ -321,6 +333,9 @@ struct LoadCodec<'a> {
     modules: BTreeMap<String, String>,
     /// Form body key → the edited form module.
     forms: BTreeMap<String, String>,
+    /// The Source operation binds the checked text once, before overlay
+    /// compilation; no second read of a mutable source directory.
+    source_text: BTreeMap<String, Vec<u8>>,
     /// The base has a `versions` entry (configurations, external objects);
     /// an extension (.cfe) has none and keeps none.
     base_has_versions: bool,
@@ -365,6 +380,49 @@ impl OverlayCodec for LoadCodec<'_> {
             .map_err(|error| format!("{error:#}"))
     }
 
+    fn resolve_needs_base_with_policy(
+        &mut self,
+        target: &StoragePatchTarget,
+        required: &StorageKey,
+        base: &StorageEntry,
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Vec<u8>, OverlayCodecError> {
+        check()?;
+        if policy == SourceOperationPolicy::Bounded {
+            return self
+                .resolve_needs_base(target, required, base)
+                .map_err(Into::into);
+        }
+        let key = target.key().as_str();
+        let text = self.source_text.remove(key).ok_or_else(|| {
+            OverlayCodecError::Message(format!("no checked module edit retained for `{key}`"))
+        })?;
+        let result = if self.modules.contains_key(key) {
+            source_overlay::pack_module_plain(base.unpacked_payload(), text, check)
+        } else if self.forms.contains_key(key) {
+            source_overlay::pack_form_plain(base.unpacked_payload(), &text, check)
+        } else {
+            Err(anyhow::anyhow!("source module edit has no declared owner"))
+        };
+        result.map_err(source_overlay::codec_error)
+    }
+
+    fn update_versions_with_policy(
+        &mut self,
+        base: &StorageEntry,
+        changed_keys: &[String],
+        policy: SourceOperationPolicy,
+        check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+    ) -> Result<Vec<u8>, OverlayCodecError> {
+        check()?;
+        if policy == SourceOperationPolicy::Bounded {
+            return self.update_versions(base, changed_keys).map_err(Into::into);
+        }
+        source_overlay::patch_versions(base.unpacked_payload(), changed_keys, check)
+            .map_err(source_overlay::codec_error)
+    }
+
     fn requires_versions(&self) -> bool {
         self.base_has_versions
     }
@@ -377,32 +435,59 @@ pub(crate) fn export_base(
     output_dir: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
-    export_base_with_reference_index(base, output_dir, source_version, None)
+    export_base_with_policy(
+        base,
+        output_dir,
+        source_version,
+        SourceOperationPolicy::Bounded,
+        None,
+    )
 }
 
-fn export_base_with_reference_index(
+fn source_policy_check() -> std::result::Result<(), StorageBuildError> {
+    crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+}
+
+fn export_base_with_policy(
     base: &Path,
     output_dir: &Path,
     source_version: InfobaseConfigSourceVersion,
+    policy: SourceOperationPolicy,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
 ) -> Result<StorageImageSourceExportReport> {
     let limits = ResourceLimits::for_input_bytes(fs::metadata(base)?.len());
     let profile = StorageProfileId::parse("storage:cf-cli").expect("static profile id is valid");
-    let archive = decode_packed_archive(fs::File::open(base)?, limits, profile)
-        .map_err(|error| anyhow::anyhow!("failed to read base `{}`: {error}", base.display()))?;
+    let archive = decode_packed_archive_with_policy(
+        fs::File::open(base)?,
+        limits,
+        profile,
+        policy,
+        &mut source_policy_check,
+    )
+    .with_context(|| format!("failed to read base `{}`", base.display()))?;
     if main.is_some() {
-        return crate::extension::export_packed_cf_archive_with_reference_index(
+        return crate::extension::export_packed_cf_archive_with_reference_index_policy(
             archive,
             output_dir,
             true,
             source_version,
             main,
+            policy,
         );
     }
     if let Some(report) =
         export_if_external(&archive, output_dir, true, source_version).context("external base")?
     {
         return Ok(report);
+    }
+    if policy == SourceOperationPolicy::Source && !crate::extension::is_extension(&archive) {
+        return crate::mssql_dump::export_packed_cf_archive_to_source_with_policy(
+            archive,
+            output_dir,
+            true,
+            source_version,
+            policy,
+        );
     }
     crate::extension::export_packed_cf_archive_to_source(archive, output_dir, true, source_version)
 }
@@ -416,6 +501,40 @@ fn edited_source_matches_export(path: &str, edited: &[u8], exported: &[u8]) -> b
             && ibcmd_xml::equal_ignoring_structural_line_endings(edited, exported)
 }
 
+fn native_dcs_import_matches_export(
+    path: &str,
+    edited: &[u8],
+    exported: &[u8],
+    context: ibcmd_xml::dcs_parameters::ImportSourceContext,
+) -> bool {
+    path.to_ascii_lowercase().ends_with("/ext/template.xml")
+        && ibcmd_xml::dcs_parameters::normalize_native_schema_import(
+            edited,
+            context,
+            ibcmd_platform_spec::platform::export_writes_readable_empty_dcs_picture(),
+        )
+        .is_ok_and(|expected| edited_source_matches_export(path, &expected, exported))
+}
+
+fn matching_fo_configuration_context(
+    source_root: &[u8],
+    exported_root: &[u8],
+) -> Option<ibcmd_xml::metadata::ConfigurationReferenceContext> {
+    use ibcmd_xml::metadata::configuration_reference_context;
+    let source = configuration_reference_context(source_root)?;
+    (configuration_reference_context(exported_root).as_ref() == Some(&source)).then_some(source)
+}
+
+fn native_fo_import_matches_export(
+    path: &str,
+    edited: &[u8],
+    exported: &[u8],
+    context: &ibcmd_xml::metadata::ConfigurationReferenceContext,
+) -> bool {
+    ibcmd_xml::metadata::normalize_functional_option_root_reference(path, edited, context)
+        .is_some_and(|expected| edited_source_matches_export(path, &expected, exported))
+}
+
 /// The loaded file exported back: the files of every object the load
 /// compiled (all of them for an external object) must be the tree's.
 fn verify_loaded(
@@ -425,17 +544,12 @@ fn verify_loaded(
     diff: &TreeDiff,
     report: &LoadReport,
     external: bool,
+    policy: SourceOperationPolicy,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    scratch_parent: Option<&Path>,
 ) -> std::result::Result<BTreeMap<String, String>, LoadError> {
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "ibcmd-load-verify-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    )));
-    let exported = export_base_with_reference_index(output, &scratch.0, source_version, main)
+    let scratch = Scratch::new(scratch_parent, "ibcmd-load-verify")?;
+    let exported = export_base_with_policy(output, &scratch.0, source_version, policy, main)
         .context("failed to export the loaded file")?;
     if main.is_some() && (exported.storage.failed != 0 || exported.storage.opaque != 0) {
         return Err(anyhow::anyhow!(
@@ -451,6 +565,7 @@ fn verify_loaded(
                     .changed
                     .iter()
                     .chain(&diff.added)
+                    .chain(&diff.removed)
                     .any(|edited| edited == path)
                 || report.compiled_objects.iter().any(|prefix| {
                     if prefix == "Configuration.xml" {
@@ -460,7 +575,29 @@ fn verify_loaded(
                     }
                 }))
     };
-    let (tree, back) = (relative_files(edited)?, relative_files(&scratch.0)?);
+    let contextual_source = main.is_some() && policy == SourceOperationPolicy::Source;
+    let file_paths = |root: &Path| {
+        if contextual_source {
+            cfe_worker::checked_file_paths(root)
+        } else {
+            relative_files(root)
+        }
+    };
+    let (tree, back) = (file_paths(edited)?, file_paths(&scratch.0)?);
+    let role_source =
+        ibcmd_metadata_blob::role_rights_writer::SourceTreeRoleRightsSource::new(edited);
+    let read = |path: &Path| -> Result<Vec<u8>> {
+        if policy == SourceOperationPolicy::Source {
+            Ok(ibcmd_xml::source_tree::read_regular_source_bytes_checked(
+                path,
+                &mut source_policy_check,
+            )?)
+        } else {
+            Ok(fs::read(path)?)
+        }
+    };
+    let dcs_context = std::sync::OnceLock::new();
+    let fo_context = std::sync::OnceLock::new();
     let source_context = main
         .map(|_| crate::metadata_model::DescriptorContext::new(edited, source_version.as_str()))
         .transpose()?;
@@ -469,10 +606,42 @@ fn verify_loaded(
         let same = match (tree.contains(path), back.contains(path)) {
             (true, true) => {
                 let (mine, theirs) = (
-                    fs::read(edited.join(path)).context("tree file")?,
-                    fs::read(scratch.0.join(path)).context("exported file")?,
+                    read(&edited.join(path)).context("tree file")?,
+                    read(&scratch.0.join(path)).context("exported file")?,
                 );
                 edited_source_matches_export(path, &mine, &theirs)
+                    || (path.to_ascii_lowercase().ends_with("/ext/template.xml")
+                        && dcs_context
+                            .get_or_init(|| {
+                                use ibcmd_xml::dcs_parameters::configuration_import_context;
+                                let source_root = read(&edited.join("Configuration.xml")).ok()?;
+                                let exported_root =
+                                    read(&scratch.0.join("Configuration.xml")).ok()?;
+                                let context = configuration_import_context(&source_root)?;
+                                (configuration_import_context(&exported_root) == Some(context))
+                                    .then_some(context)
+                            })
+                            .is_some_and(|context| {
+                                native_dcs_import_matches_export(path, &mine, &theirs, context)
+                            }))
+                    || (path.split('/').next().is_some_and(|collection| {
+                        collection.eq_ignore_ascii_case("FunctionalOptions")
+                    }) && fo_context
+                        .get_or_init(|| {
+                            let source_root = read(&edited.join("Configuration.xml")).ok()?;
+                            let exported_root = read(&scratch.0.join("Configuration.xml")).ok()?;
+                            matching_fo_configuration_context(&source_root, &exported_root)
+                        })
+                        .as_ref()
+                        .is_some_and(|context| {
+                            native_fo_import_matches_export(path, &mine, &theirs, context)
+                        }))
+                    || matches!(path.split('/').collect::<Vec<_>>().as_slice(), ["Roles", owner, "Ext", "Rights.xml"] if !owner.is_empty())
+                        && ibcmd_metadata_blob::role_rights_writer::role_source_matches_export(
+                            &mine,
+                            &theirs,
+                            &role_source,
+                        )
                     || (path.ends_with(".xml")
                         && source_context.as_ref().is_some_and(|context| {
                             crate::extension::build::source_equivalence::native_normalization(
@@ -503,7 +672,26 @@ fn verify_loaded(
 
 /// The base's scratch export, removed when dropped -- on a panic too (it
 /// used to stay in %TEMP% whenever the load did not return).
-struct Scratch(std::path::PathBuf);
+struct Scratch(
+    std::path::PathBuf,
+    Option<crate::source_oracle::FileIdentity>,
+);
+
+impl Scratch {
+    fn new(parent: Option<&Path>, prefix: &str) -> Result<Self> {
+        let root = parent
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = root.join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
+        if parent.is_some() {
+            fs::create_dir(&path)?;
+            let identity = cfe_worker::directory_identity(&path)?;
+            Ok(Self(path, Some(identity)))
+        } else {
+            Ok(Self(path, None))
+        }
+    }
+}
 
 impl std::ops::Deref for Scratch {
     type Target = Path;
@@ -515,7 +703,13 @@ impl std::ops::Deref for Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(identity) = &self.1 {
+            // The private CFE worker stage will account for any retained
+            // path and refuse publication/cleanup on an unbound descendant.
+            let _ = cfe_worker::remove_owned_export_dir(&self.0, identity);
+        } else {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 
@@ -576,29 +770,107 @@ pub fn load_onto_base(
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
 ) -> std::result::Result<LoadReport, LoadError> {
-    load_onto_base_with_main_source(edited, base, output, source_version, None)
+    load_onto_base_inner(
+        edited,
+        base,
+        output,
+        source_version,
+        SourceOperationPolicy::Bounded,
+        false,
+        None,
+        None,
+    )
 }
 
-/// Context-aware extension load. The base reference index is read once and
-/// reused for both exports and descriptor compilation, so the comparison
-/// cannot silently switch its names between the input and output files.
-pub(crate) fn load_onto_base_with_main_source(
+/// The public command accepts heterogeneous archive kinds. Only a positively
+/// identified main Configuration can use unrestricted normal Source accounting;
+/// external/extension and research compatibility retain their existing path.
+pub(crate) fn load_public_onto_base(
     edited: &Path,
     base: &Path,
     output: &Path,
     source_version: InfobaseConfigSourceVersion,
     main_source: Option<&Path>,
 ) -> std::result::Result<LoadReport, LoadError> {
-    let main = if let Some(source) = main_source {
+    if let Some(source) = main_source {
+        let policy = base_kind::contextual_cfe_policy(base, source_version)?;
+        if policy == SourceOperationPolicy::Source {
+            return cfe_worker::load(edited, base, output, source_version, source);
+        }
+        // Read the main reference index once for both exports and compilation.
         crate::extension::base_context::require_separate_destination(source, output)?;
-        Some(crate::extension::base_context::read(
-            source,
+        let main = crate::extension::base_context::read(source, source_version)?;
+        return load_onto_base_inner(
+            edited,
+            base,
+            output,
             source_version,
-        )?)
+            policy,
+            false,
+            Some(&main),
+            None,
+        );
+    }
+    if base_kind::is_main(base)? {
+        load_main_onto_base(
+            edited,
+            base,
+            output,
+            source_version,
+            SourceOperationPolicy::Source,
+        )
     } else {
-        None
-    };
-    let main = main.as_ref();
+        load_onto_base(edited, base, output, source_version)
+    }
+}
+
+/// Compile one exact modern contextual CFE with a caller-owned immutable
+/// main reference projection. The offline compiler retains process-local
+/// state: call in an isolated process per genuinely changed peer, not in a
+/// loop over independent graphs. `verify_context` must recheck the captured
+/// main preimage before any candidate can be published.
+pub(crate) fn load_cfe_source_with_reference_index(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    version: InfobaseConfigSourceVersion,
+    main: &crate::mssql_dump::extension::ResolvedIndexes,
+    verify_context: impl FnOnce() -> Result<()>,
+) -> std::result::Result<LoadReport, LoadError> {
+    cfe_worker::load_with_index(edited, base, output, version, main, false, verify_context)
+}
+
+/// The normal database adapter already bound the main configuration identity
+/// to its CONFIG rows. Do not reclassify those rows as an external EPF/ERF.
+pub(crate) fn load_main_onto_base(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    policy: SourceOperationPolicy,
+) -> std::result::Result<LoadReport, LoadError> {
+    load_onto_base_inner(
+        edited,
+        base,
+        output,
+        source_version,
+        policy,
+        true,
+        None,
+        None,
+    )
+}
+
+fn load_onto_base_inner(
+    edited: &Path,
+    base: &Path,
+    output: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    policy: SourceOperationPolicy,
+    main_only: bool,
+    main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
+    scratch_parent: Option<&Path>,
+) -> std::result::Result<LoadReport, LoadError> {
     if index::update_interrupted(edited) {
         return Err(LoadError::Failed(anyhow::anyhow!(
             "an update of `{}` was interrupted: the tree mixes two files; export it again with \
@@ -630,17 +902,35 @@ pub(crate) fn load_onto_base_with_main_source(
         .then(|| index::read_tree_index(edited))
         .flatten()
         .filter(|found| found.base == base_sha256 && found.dialect == source_version.as_str());
-    let (diff, keys, base_versions, base_export) = if let Some(found) = &tree_index {
+    let (comparison, base_export) = if let Some(found) = &tree_index {
+        let diff = index::diff_against_index(edited, found)?;
+        let keys = found.keys();
+        let moved = if policy == SourceOperationPolicy::Source {
+            identity_moves::reconcile(edited, &diff, &keys, |path| found.source_digest(path))?
+        } else {
+            None
+        };
         (
-            index::diff_against_index(edited, found)?,
-            found.keys(),
-            BTreeMap::new(),
+            BaseTreeComparison {
+                diff,
+                keys,
+                base_versions: BTreeMap::new(),
+                moved,
+            },
             "index",
         )
     } else {
-        let (diff, keys, base_versions) = export_and_diff(base, edited, source_version, main)?;
-        (diff, keys, base_versions, "full")
+        (
+            export_and_diff(base, edited, source_version, policy, main, scratch_parent)?,
+            "full",
+        )
     };
+    let BaseTreeComparison {
+        diff,
+        keys,
+        base_versions,
+        moved,
+    } = comparison;
     let plan = classify(&diff, &keys);
     let mut report = LoadReport {
         base_export,
@@ -660,28 +950,39 @@ pub(crate) fn load_onto_base_with_main_source(
             plan,
             &base_versions,
             &mut report,
+            policy,
         )?;
         if main.is_some()
-            && let Err(error) =
-                verify_loaded(edited, output, source_version, &diff, &report, false, main)
+            && let Err(error) = verify_loaded(
+                edited,
+                output,
+                source_version,
+                &diff,
+                &report,
+                false,
+                policy,
+                main,
+                scratch_parent,
+            )
         {
-            let _ = fs::remove_file(output);
+            if scratch_parent.is_none() {
+                let _ = fs::remove_file(output);
+            }
             return Err(error);
         }
     } else {
         // Validate the compiled candidate on the destination filesystem before
         // exposing it. Keep the original filename suffix for the exporter.
-        // IBCMD_RS_LOAD_NO_VERIFY=1 still allows offline compiler diagnostics.
-        let verify = main.is_some() || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
+        // Only the bounded standalone diagnostic route may skip verification.
+        let verify = policy == SourceOperationPolicy::Source
+            || main.is_some()
+            || std::env::var_os("IBCMD_RS_LOAD_NO_VERIFY").is_none();
         let staging = if verify {
-            let directory = output.with_file_name(format!(".ibcmd-load-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&directory).with_context(|| {
-                format!(
-                    "failed to create staging directory for `{}`",
-                    output.display()
-                )
-            })?;
-            Some(Scratch(directory))
+            let parent = output
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Some(Scratch::new(Some(parent), ".ibcmd-load")?)
         } else {
             None
         };
@@ -692,11 +993,28 @@ pub(crate) fn load_onto_base_with_main_source(
             None => output.to_path_buf(),
         };
 
-        let external =
-            external::load_external(edited, base, &candidate, source_version, &diff, &mut report)?
-                .is_some();
+        let external = !main_only
+            && external::load_external(
+                edited,
+                base,
+                &candidate,
+                source_version,
+                &diff,
+                &mut report,
+            )?
+            .is_some();
         if !external {
-            compiled::load_compiled(edited, base, &candidate, &diff, &keys, &mut report, main)?;
+            compiled::load_compiled(
+                edited,
+                base,
+                &candidate,
+                &diff,
+                &keys,
+                &mut report,
+                policy,
+                moved.as_ref(),
+                main,
+            )?;
         }
         if verify {
             compiled_keys = Some(verify_loaded(
@@ -706,8 +1024,13 @@ pub(crate) fn load_onto_base_with_main_source(
                 &diff,
                 &report,
                 external,
+                policy,
                 main,
+                scratch_parent,
             )?);
+            if policy == SourceOperationPolicy::Source {
+                source_policy_check().map_err(anyhow::Error::new)?;
+            }
             fs::hard_link(&candidate, output).with_context(|| {
                 format!("failed to publish verified file `{}`", output.display())
             })?;
@@ -721,14 +1044,31 @@ pub(crate) fn load_onto_base_with_main_source(
         if compiled_load && compiled_keys.is_none() {
             let _ = fs::remove_file(index::index_path(edited));
         } else {
-            index::refresh_tree_index(
+            if let Err(error) = index::refresh_tree_index(
                 edited,
                 output,
                 found,
                 &report.applied,
                 &diff.removed,
                 compiled_keys.as_ref(),
-            )?;
+                policy,
+            ) {
+                // Index replacement is written aside and atomically renamed;
+                // on failure the original sidecar still binds the old base.
+                // Source must not report a refusal while keeping its new CF.
+                // The newly published, own output is safe to remove here.
+                let error = if policy == SourceOperationPolicy::Source {
+                    match fs::remove_file(output) {
+                        Ok(()) => error,
+                        Err(cleanup) => error.context(format!(
+                            "could not remove the new CF after index refresh failed: {cleanup}"
+                        )),
+                    }
+                } else {
+                    error
+                };
+                return Err(error.into());
+            }
         }
     }
     Ok(report)
@@ -736,36 +1076,83 @@ pub(crate) fn load_onto_base_with_main_source(
 
 /// The base exported to scratch and the tree compared with it: the diff, the
 /// export's file -> entry keys, and the base's configVersions.
+struct BaseTreeComparison {
+    diff: TreeDiff,
+    keys: BTreeMap<String, String>,
+    base_versions: BTreeMap<String, String>,
+    moved: Option<identity_moves::IdentityMoves>,
+}
+
 fn export_and_diff(
     base: &Path,
     edited: &Path,
     source_version: InfobaseConfigSourceVersion,
+    policy: SourceOperationPolicy,
     main: Option<&crate::mssql_dump::extension::ResolvedIndexes>,
-) -> std::result::Result<(TreeDiff, BTreeMap<String, String>, BTreeMap<String, String>), LoadError>
-{
-    let scratch = Scratch(std::env::temp_dir().join(format!(
-        "ibcmd-load-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default()
-    )));
+    scratch_parent: Option<&Path>,
+) -> std::result::Result<BaseTreeComparison, LoadError> {
+    let scratch = Scratch::new(scratch_parent, "ibcmd-load")?;
     let result = (|| {
-        let report = export_base_with_reference_index(base, &scratch, source_version, main)?;
+        let report = export_base_with_policy(base, &scratch, source_version, policy, main)?;
         if main.is_some() && (report.storage.failed != 0 || report.storage.opaque != 0) {
             anyhow::bail!(
                 "the supplied CFE cannot be exported completely with its main-configuration reference context"
             );
         }
-        let diff = diff_trees(&scratch, edited)?;
+        let diff = if main.is_some() && policy == SourceOperationPolicy::Source {
+            let old = cfe_worker::checked_file_paths(&scratch)?;
+            let new = cfe_worker::checked_file_paths(edited)?;
+            let mut diff = TreeDiff::default();
+            for path in old
+                .intersection(&new)
+                .filter(|path| *path != CONFIG_DUMP_INFO)
+            {
+                let read = |root: &Path| {
+                    ibcmd_xml::source_tree::read_regular_source_bytes_checked(
+                        &root.join(path),
+                        &mut source_policy_check,
+                    )
+                };
+                if read(&scratch)? != read(edited)? {
+                    diff.changed.push(path.clone());
+                }
+            }
+            // A database XML export can carry derived dump info; standalone
+            // CFE export deliberately does not. It is not an authored edit.
+            diff.added = new
+                .difference(&old)
+                .filter(|path| *path != CONFIG_DUMP_INFO)
+                .cloned()
+                .collect();
+            diff.removed = old
+                .difference(&new)
+                .filter(|path| *path != CONFIG_DUMP_INFO)
+                .cloned()
+                .collect();
+            diff
+        } else {
+            diff_trees(&scratch, edited)?
+        };
         let mut base_versions = config_versions(&scratch.join(CONFIG_DUMP_INFO));
         // Native CFE file export has no ConfigDumpInfo. The archive still
         // records the same entry versions in its configinfo manifest.
         if base_versions.is_empty() {
-            base_versions = index::file_versions(base);
+            base_versions = index::file_versions_with_policy(base, policy)?;
         }
-        Ok::<_, anyhow::Error>((diff, keys_by_output(&report), base_versions))
+        let keys = keys_by_output(&report);
+        let moved = if policy == SourceOperationPolicy::Source {
+            identity_moves::reconcile(edited, &diff, &keys, |path| {
+                index::file_sha256(&scratch.join(path))
+            })?
+        } else {
+            None
+        };
+        Ok::<_, anyhow::Error>(BaseTreeComparison {
+            diff,
+            keys,
+            base_versions,
+            moved,
+        })
     })();
     drop(scratch);
     Ok(result?)
@@ -779,6 +1166,7 @@ fn load_plan(
     plan: Plan,
     base_versions: &BTreeMap<String, String>,
     report: &mut LoadReport,
+    policy: SourceOperationPolicy,
 ) -> std::result::Result<(), LoadError> {
     let mut tree_versions = config_versions(&edited.join(CONFIG_DUMP_INFO));
     // For CFE, provenance is explicit (--index), rather than an extra XML
@@ -803,21 +1191,40 @@ fn load_plan(
         edited,
         modules: BTreeMap::new(),
         forms: BTreeMap::new(),
+        source_text: BTreeMap::new(),
         base_has_versions: true,
     };
     for edit in &plan.edits {
         match edit {
             Edit::Module { key, text_path } => {
                 codec.modules.insert(key.clone(), text_path.clone());
-                texts.insert(
-                    key.clone(),
-                    module_text(edited, text_path).map_err(|error| anyhow::anyhow!(error))?,
-                );
+                if policy == SourceOperationPolicy::Source {
+                    codec.source_text.insert(
+                        key.clone(),
+                        source_overlay::read_module_text(
+                            edited,
+                            text_path,
+                            &mut source_policy_check,
+                        )?,
+                    );
+                } else {
+                    texts.insert(
+                        key.clone(),
+                        module_text(edited, text_path).map_err(|error| anyhow::anyhow!(error))?,
+                    );
+                }
                 report.modules += 1;
             }
             Edit::FormBody { key, module } => {
                 // Refused here, before the overlay starts, not mid-write.
-                module_text(edited, module).map_err(|error| anyhow::anyhow!(error))?;
+                if policy == SourceOperationPolicy::Source {
+                    codec.source_text.insert(
+                        key.clone(),
+                        source_overlay::read_module_text(edited, module, &mut source_policy_check)?,
+                    );
+                } else {
+                    module_text(edited, module).map_err(|error| anyhow::anyhow!(error))?;
+                }
                 codec.forms.insert(key.clone(), module.clone());
                 report.forms += 1;
             }
@@ -836,25 +1243,42 @@ fn load_plan(
         }
     }
     report.applied.sort();
-    let provenance =
-        |key: &str| StorageProvenance::new(&format!("cf-load:{key}")).context("load provenance");
+    let provenance = |key: &str| {
+        StorageProvenance::new_with_policy(
+            &format!("cf-load:{key}"),
+            policy,
+            &mut source_policy_check,
+        )
+        .context("load provenance")
+    };
     let mut requests = Vec::new();
-    for key in texts.keys() {
+    requests
+        .try_reserve_exact(plan.edits.len())
+        .map_err(|error| {
+            anyhow::Error::new(StorageBuildError::AllocationFailed {
+                resource: "module overlay requests",
+                reason: error.to_string(),
+            })
+        })?;
+    for key in codec.modules.keys() {
         let target = StoragePatchTarget::new(
-            StorageKey::new(key).context("module storage key")?,
+            StorageKey::new_with_policy(key, policy, &mut source_policy_check)
+                .context("module storage key")?,
             MultipartIdentity::single(),
             provenance(key)?,
         );
         requests.push(CompileRequest::new(
             target,
             SourcePayload::NeedsBase {
-                required: StorageKey::new(key).context("module storage key")?,
+                required: StorageKey::new_with_policy(key, policy, &mut source_policy_check)
+                    .context("module storage key")?,
                 reason: "module text is replaced inside its native frame",
             },
         ));
     }
     for key in codec.forms.keys() {
-        let storage_key = StorageKey::new(key).context("form storage key")?;
+        let storage_key = StorageKey::new_with_policy(key, policy, &mut source_policy_check)
+            .context("form storage key")?;
         let target = StoragePatchTarget::new(
             storage_key.clone(),
             MultipartIdentity::single(),
@@ -875,23 +1299,20 @@ fn load_plan(
         StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid"),
         None,
     );
-    let retained = texts.values().map(Vec::len).sum::<usize>();
-    let patch = compile_overlay_with_retained_budget(
-        &axes,
-        requests,
-        ResourceLimits::for_input_bytes(retained as u64).max_retained_bytes_usize(),
-    )
-    .map_err(|error| anyhow::anyhow!("failed to compile load patch: {error}"))?;
+    let patch = if policy == SourceOperationPolicy::Source {
+        compile_overlay_with_policy(&axes, requests, policy, &mut source_policy_check)
+            .context("failed to compile source load patch")?
+    } else {
+        let retained = texts.values().map(Vec::len).sum::<usize>();
+        compile_overlay_with_retained_budget(
+            &axes,
+            requests,
+            ResourceLimits::for_input_bytes(retained as u64).max_retained_bytes_usize(),
+        )
+        .map_err(|error| anyhow::anyhow!("failed to compile load patch: {error}"))?
+    };
 
-    let limits = ResourceLimits::for_input_bytes(fs::metadata(base).context("base")?.len());
-    let archive = decode_archive_uniform(
-        fs::File::open(base).context("base")?,
-        limits,
-        StorageProfileId::parse(OVERLAY_PROFILE).expect("static profile id is valid"),
-        StorageProvenance::new("cf load base").expect("static provenance is valid"),
-        PayloadEncoding::RawDeflate,
-    )
-    .map_err(|error| anyhow::anyhow!("failed to decode base `{}`: {error}", base.display()))?;
+    let (archive, limits) = compiled::decode_base_with_policy(base, policy)?;
     let has = |key: &str| {
         archive
             .image()
@@ -900,6 +1321,73 @@ fn load_plan(
             .any(|entry| entry.logical_key().as_str() == key)
     };
     codec.base_has_versions = has("versions");
+    if policy == SourceOperationPolicy::Source {
+        if compiled::source_cfe_inventory(
+            archive
+                .image()
+                .entries()
+                .iter()
+                .map(|entry| entry.logical_key().as_str()),
+        )? {
+            // Source CFE has no versions service row. Compile every selected
+            // frame directly against the checked original packed storage and
+            // update its complete configinfo mapping in one final archive.
+            // Never publish a temporary archive with stale digests.
+            if codec.source_text.len() != plan.edits.len() {
+                return Err(anyhow::anyhow!("ambiguous module/form storage edit").into());
+            }
+            let mut rows = BTreeMap::new();
+            for entry in archive.image().entries() {
+                source_policy_check().map_err(anyhow::Error::from)?;
+                let key = entry.logical_key().as_str();
+                let Some(text) = codec.source_text.remove(key) else {
+                    continue;
+                };
+                let packed = if codec.modules.contains_key(key) && !codec.forms.contains_key(key) {
+                    source_overlay::pack_module_plain(
+                        entry.unpacked_payload(),
+                        text,
+                        &mut source_policy_check,
+                    )?
+                } else if codec.forms.contains_key(key) && !codec.modules.contains_key(key) {
+                    source_overlay::pack_form_plain(
+                        entry.unpacked_payload(),
+                        &text,
+                        &mut source_policy_check,
+                    )?
+                } else {
+                    return Err(anyhow::anyhow!("ambiguous Source CFE frame owner {key}").into());
+                };
+                rows.insert(key.to_owned(), packed);
+            }
+            if !codec.source_text.is_empty() {
+                return Err(anyhow::anyhow!("Source CFE edit lacks its active base row").into());
+            }
+            compiled::write_edit_with_policy(
+                &archive,
+                rows,
+                &BTreeSet::new(),
+                output,
+                limits,
+                policy,
+            )?;
+            return Ok(());
+        }
+        if !codec.base_has_versions {
+            return Err(anyhow::anyhow!("main source overlay has no versions row").into());
+        }
+        publish_overlay_new_with_policy(
+            &archive,
+            &patch,
+            &mut codec,
+            output,
+            limits,
+            policy,
+            &mut source_policy_check,
+        )
+        .with_context(|| format!("failed to write source overlay `{}`", output.display()))?;
+        return Ok(());
+    }
     if codec.base_has_versions || !has("configinfo") {
         publish(&archive, &patch, &mut codec, output, limits)?;
         return Ok(());
@@ -1016,6 +1504,7 @@ fn refresh_configinfo(
         edited,
         modules: BTreeMap::new(),
         forms: BTreeMap::new(),
+        source_text: BTreeMap::new(),
         base_has_versions: false,
     };
     publish(&archive, &patch, &mut codec, output, limits)
@@ -1090,6 +1579,100 @@ mod tests {
             raw,
             b"\xef\xbb\xbfProcedure Changed() Export\r\nEndProcedure\r\n",
         ));
+    }
+
+    #[test]
+    fn filesystem_dcs_verification_accepts_only_the_native_script_variant_spelling() {
+        let root =
+            include_bytes!("../tests/fixtures/file-infobase/empty-xml-8.3.27/Configuration.xml");
+        let context = ibcmd_xml::dcs_parameters::configuration_import_context(root).unwrap();
+        let source = include_bytes!(
+            "../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/combined/native/CommonTemplates/CovEnglishComposition/Ext/Template.xml"
+        );
+        let original = std::str::from_utf8(source).unwrap();
+        assert_eq!(original.matches(">Title</dcscor:parameter>").count(), 1);
+        let native = original.replace(">Title</dcscor:parameter>", ">Заголовок</dcscor:parameter>");
+        let path = "CommonTemplates/CovEnglishComposition/Ext/Template.xml";
+        assert!(super::native_dcs_import_matches_export(
+            path,
+            source,
+            native.as_bytes(),
+            context
+        ));
+        assert!(!super::native_dcs_import_matches_export(
+            "Ext/Form.xml",
+            source,
+            native.as_bytes(),
+            context
+        ));
+        assert!(!super::native_dcs_import_matches_export(
+            path,
+            source,
+            native.replace(">Coverage<", ">Different<").as_bytes(),
+            context
+        ));
+        assert!(!super::native_dcs_import_matches_export(
+            path,
+            source,
+            native.replace(">Заголовок<", ">Custom<").as_bytes(),
+            context
+        ));
+    }
+
+    #[test]
+    fn filesystem_fo_verification_binds_the_same_declared_root_identity() {
+        const PATH: &str = "FunctionalOptions/CovTemplate_FO.xml";
+        let source = std::str::from_utf8(include_bytes!(
+            "../tests/fixtures/1c-fixtures/coverage/8.3.27.2214/combined/native/FunctionalOptions/CovTemplate_FO.xml"
+        )).unwrap().replace("<Content/>", "<Content><xr:Object>Configuration</xr:Object></Content>");
+        let root = std::str::from_utf8(include_bytes!(
+            "../tests/fixtures/file-infobase/empty-xml-8.3.27/Configuration.xml"
+        ))
+        .unwrap();
+        let ctx =
+            super::matching_fo_configuration_context(root.as_bytes(), root.as_bytes()).unwrap();
+        let expected = source.replace(
+            "<xr:Object>Configuration</xr:Object>",
+            "<xr:Object>Configuration.Конфигурация</xr:Object>",
+        );
+        assert!(super::native_fo_import_matches_export(
+            PATH,
+            source.as_bytes(),
+            expected.as_bytes(),
+            &ctx
+        ));
+        assert!(!super::native_fo_import_matches_export(
+            "CommonForms/CovTemplate_FO.xml",
+            source.as_bytes(),
+            expected.as_bytes(),
+            &ctx
+        ));
+        assert!(!super::native_fo_import_matches_export(
+            PATH,
+            source.as_bytes(),
+            expected.replace(".Конфигурация", ".Other").as_bytes(),
+            &ctx
+        ));
+        assert!(!super::native_fo_import_matches_export(
+            PATH,
+            expected.replace(".Конфигурация", ".Other").as_bytes(),
+            expected.as_bytes(),
+            &ctx
+        ));
+        let different_name = root.replace("<Name>Конфигурация</Name>", "<Name>Other</Name>");
+        assert!(
+            super::matching_fo_configuration_context(root.as_bytes(), different_name.as_bytes())
+                .is_none()
+        );
+        let uuid = ibcmd_metadata_model::metadata_model::root::configuration_facts(root.as_bytes())
+            .unwrap()
+            .uuid;
+        let different_uuid = root.replace(&uuid, "b472c1e8-4aab-4ce5-89cf-5b8d15b73dfa");
+        assert_ne!(root, different_uuid);
+        assert!(
+            super::matching_fo_configuration_context(root.as_bytes(), different_uuid.as_bytes())
+                .is_none()
+        );
     }
 
     use super::*;
@@ -1194,6 +1777,7 @@ mod tests {
             edited: &root,
             modules: [(key.to_owned(), path.to_owned())].into_iter().collect(),
             forms: BTreeMap::new(),
+            source_text: BTreeMap::new(),
             base_has_versions: false,
         };
         let packed = codec
@@ -1334,7 +1918,7 @@ mod tests {
         fs::create_dir_all(dir.join("a")).unwrap();
         let guarded = dir.clone();
         let outcome = std::panic::catch_unwind(move || {
-            let _scratch = Scratch(guarded);
+            let _scratch = Scratch(guarded, None);
             panic!("mid-load");
         });
         assert!(outcome.is_err());

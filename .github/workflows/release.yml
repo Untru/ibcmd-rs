@@ -154,6 +154,12 @@ jobs:
           "RELEASE_VERSION=$manifest" >> $env:GITHUB_ENV
           $epoch = git log -1 --format=%ct
           "SOURCE_DATE_EPOCH=$epoch" >> $env:GITHUB_ENV
+          $commit = git rev-parse --verify HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[0-9a-f]{40}$') { throw "Cannot identify release source" }
+          $dirty = git status --porcelain --untracked-files=normal
+          if ($LASTEXITCODE -ne 0 -or $dirty) { throw "Release source is not clean" }
+          "IBCMD_BUILD_COMMIT=$commit" >> $env:GITHUB_ENV
+          "IBCMD_BUILD_DIRTY=false" >> $env:GITHUB_ENV
 
       - name: Fetch locked target dependencies
         run: cargo fetch --locked --target ${{ matrix.target }}

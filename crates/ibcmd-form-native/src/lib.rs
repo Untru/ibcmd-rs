@@ -1417,8 +1417,10 @@ pub fn format_native_font(
     let reference = attributes.get("ref").map(String::as_str);
     let slot = match (kind, reference) {
         ("3", None) => None,
-        ("1", Some("sys:DefaultGUIFont")) => Some("{0}".to_string()),
-        ("1", Some("sys:ANSIFixedFont")) => Some("{2}".to_string()),
+        ("1", Some(reference)) => Some(format!(
+            "{{{}}}",
+            ibcmd_1c_vocab::spellings::system_font_code(reference)?
+        )),
         // The reader writes the bare `{0}`, which names no style item, as
         // `ref="0"`.
         ("2", Some(reference)) if reference.parse::<i32>().ok() == Some(0) => {
@@ -5598,6 +5600,9 @@ pub fn item_standard_command_uuid(
     dynamic_list: bool,
     name: &str,
 ) -> Option<&'static str> {
+    // 8.5.1.1529 Coverage stores the same SelectAll command UUID on plain
+    // and dynamic-list tables. Both use the original table mapping.
+    let dynamic_list = dynamic_list && !(tag == "Table" && name == "SelectAll");
     ITEM_STANDARD_COMMAND_UUIDS
         .iter()
         .find_map(|(candidate, dynamic, command, uuid)| {
@@ -8869,6 +8874,20 @@ pub fn format_root_layout(root: &NativeRootLayout<'_>) -> String {
     )
 }
 
+/// A measured sparse root has no AutoCommandBar, no child items and no own
+/// property overrides. Its physical layout is the same default head and tail
+/// as a regular root, with an absent command-bar flag instead of a dummy bar.
+pub fn format_sparse_empty_form_body(empty_settings: &str) -> Option<String> {
+    let head = format_root_head(&NativeRootHead::default())?;
+    let tail = format_root_tail(&NativeRootTail::default())?;
+    // No keyed properties, handlers, excluded commands, root bar, children,
+    // attributes, sub-tables, parameters, commands or command interfaces.
+    let root = format!("{{{head},0,{{0,1,0}},{{0}},0,0,{tail}}}");
+    Some(format!(
+        "{{4,{root},\"\",{{4,0,0,0,{empty_settings}}},{{0,0}},{{0,0}},{{0,0}},{{0,0}},0,0}}"
+    ))
+}
+
 /// The `{5,…}` record of a table's search string, view status or search
 /// control addition.
 ///
@@ -10229,6 +10248,10 @@ mod tests {
         assert_eq!(
             table_item_standard_command_uuid("Table", true, Some("Rows"), "DeselectAll"),
             Some(TABLE_DESELECT_ALL_UUID)
+        );
+        assert_eq!(
+            table_item_standard_command_uuid("Table", true, Some("Rows"), "SelectAll"),
+            table_item_standard_command_uuid("Table", false, Some("Rows"), "SelectAll")
         );
         assert_eq!(
             table_item_standard_command_uuid("Table", false, Some("Rows"), "AddAutoSelectedField"),
@@ -12405,6 +12428,19 @@ mod tests {
             )
             .as_deref(),
             Some("{7,1,11,{0},80,0,\"Arial\",1,100}")
+        );
+        assert_eq!(
+            format_native_font(
+                &font(&[
+                    ("kind", "WindowsFont"),
+                    ("ref", "sys:OEMFixedFont"),
+                    ("faceName", "Arial"),
+                    ("height", "12")
+                ]),
+                none
+            )
+            .as_deref(),
+            Some("{7,1,3,{1},120,\"Arial\",1,100}")
         );
         assert_eq!(
             format_native_font(&font(&[("kind", "AutoFont"), ("scale", "120")]), none).as_deref(),

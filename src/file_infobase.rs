@@ -17,21 +17,25 @@
 //! written (unless `--no-verify`), and `ibcmd-filedb` writes `CONFIGSAVE` in a
 //! locked copy of the data file, keeping the original as a backup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
+use ibcmd_core::source_policy::SourceOperationPolicy;
+use ibcmd_core::storage::StorageBuildError;
 use ibcmd_filedb::{ConfigRow, Timestamp};
 
 use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImportVerify};
 use crate::infobase::{ConnectionConfig, InfobaseConfigImportReport, absolute_path};
 use crate::legacy_version::InfobaseConfigSourceVersion;
 
+pub(crate) mod native_files;
+
 /// A stored row longer than this is written as several parts, each carrying
 /// the whole row's size, as the platform splits it (10 000 000 bytes,
 /// measured on 8.5.1.1150 file infobases).
-const PART_BYTES: usize = 10_000_000;
+const PART_BYTES: usize = ibcmd_config_apply::portable::CONFIG_ROW_PART_BYTES;
 
 pub(crate) fn import(
     config: &ConnectionConfig,
@@ -46,6 +50,34 @@ pub(crate) fn import(
     // is written: an open infobase is refused at once, and nothing changes
     // CONFIG between the read the stage is built on and the write.
     let mut session = ibcmd_filedb::open_for_write(data_file).map_err(|err| anyhow!("{err}"))?;
+    if !args.files.is_empty() {
+        let saved = session.config_rows("CONFIGSAVE")?;
+        let before = saved.len();
+        let plan = native_files::plan(
+            session.config_rows("CONFIG")?,
+            saved,
+            &source_root,
+            source_version,
+            config.xml_version_given,
+            args,
+        )?;
+        let (after, backup) = if plan.write {
+            let written = session.replace_checked("CONFIGSAVE", &plan.stage.rows, || {
+                plan.require_unchanged()
+                    .map_err(|error| ibcmd_filedb::Error::Refused(format!("{error:#}")))
+            })?;
+            (written.rows_after, Some(written.backup))
+        } else {
+            (before, None)
+        };
+        return Ok(plan.report(
+            config,
+            source_root,
+            "file-infobase-configsave-stage",
+            (before, after),
+            backup,
+        ));
+    }
     let stage = plan_stage(
         session
             .config_rows("CONFIG")
@@ -54,8 +86,17 @@ pub(crate) fn import(
         source_version,
         args,
     )?;
-    let written = session
-        .replace("CONFIGSAVE", &stage.rows)
+    let mut cancelled = None;
+    let written = session.replace_checked("CONFIGSAVE", &stage.rows, || {
+        crate::cancel::check().map_err(|error| {
+            cancelled = Some(error);
+            ibcmd_filedb::Error::Refused(error.to_string())
+        })
+    });
+    if let Some(error) = cancelled {
+        return Err(error.into());
+    }
+    let written = written
         .map_err(|err| anyhow!("{err}"))
         .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
     Ok(stage.report(
@@ -78,9 +119,6 @@ pub(crate) fn import_source(
             "path-prefix is not supported by whole-tree file import; use the verified editor partial import API"
         );
     }
-    if !args.files.is_empty() {
-        bail!("Частичная загрузка файлов в эту информационную базу пока не поддерживается");
-    }
     let source_root = absolute_path(&args.source_dir)?;
     if !source_root.is_dir() {
         bail!(
@@ -91,8 +129,11 @@ pub(crate) fn import_source(
     let source_version = if config.xml_version_given {
         config.legacy_source_version()?
     } else {
-        let found = crate::metadata_model::export::tree_version(&source_root)
-            .unwrap_or_else(|| InfobaseConfigSourceVersion::V2_20.as_str().to_string());
+        let found = match crate::metadata_model::export::tree_version(&source_root) {
+            Some(version) => version,
+            None if !args.files.is_empty() => config.legacy_source_version()?.as_str().to_string(),
+            None => InfobaseConfigSourceVersion::V2_20.as_str().to_string(),
+        };
         <InfobaseConfigSourceVersion as clap::ValueEnum>::from_str(&found, true).map_err(|_| {
             anyhow!(
                 "версия XML {found} дерева {} не поддерживается",
@@ -124,6 +165,15 @@ pub(crate) fn plan_stage(
     args: &InfobaseConfigImportArgs,
 ) -> Result<Stage> {
     let target = crate::mssql_dump::file_infobase_config(config_rows)?;
+    plan_stage_on_target(target, source_root, source_version, args)
+}
+
+fn plan_stage_on_target(
+    target: crate::mssql_dump::FileInfobaseConfig,
+    source_root: &Path,
+    source_version: InfobaseConfigSourceVersion,
+    args: &InfobaseConfigImportArgs,
+) -> Result<Stage> {
     let configuration = tree_configuration_uuid(source_root)?;
     let (base_free, reason) = match args.stage_mode {
         InfobaseImportStageMode::BaseFree => (true, "asked for (--base-free)".to_string()),
@@ -158,10 +208,36 @@ pub(crate) fn plan_stage(
     let crate::mssql_dump::FileInfobaseConfig {
         published,
         stored_names,
+        retained_attribute_preimage,
     } = target;
 
+    // Preserve only the descriptor preimage, not a second complete copy of
+    // the configuration's potentially large source and asset bodies.
+    let retained_preimage = if let Some(preimage) = retained_attribute_preimage {
+        preimage
+    } else if published.contains_key(&configuration) {
+        crate::metadata_model::export::retained_attribute_source_rows(&published)?
+    } else {
+        BTreeMap::new()
+    };
+
     let entries = if base_free {
-        crate::mssql::base_free_cf::base_free_entries(source_root, source_version)?
+        #[cfg(feature = "platform-oracle")]
+        {
+            crate::mssql::base_free_cf::base_free_entries(source_root, source_version)?
+        }
+        #[cfg(not(feature = "platform-oracle"))]
+        {
+            crate::mssql::base_free_cf::base_free_source_entries(
+                source_root,
+                source_version,
+                &|| {
+                    crate::cancel::check().map_err(|error| {
+                        ibcmd_core::storage::StorageBuildError::Interrupted(error.to_string())
+                    })
+                },
+            )?
+        }
     } else {
         load_onto_target(source_root, published, source_version, args)?
     };
@@ -178,6 +254,10 @@ pub(crate) fn plan_stage(
         .filter(|name| !entries.contains_key(*name))
         .cloned()
         .collect::<Vec<_>>();
+    let metadata_deleted = crate::metadata_model::export::removed_retained_direct_attribute_ids(
+        &retained_preimage,
+        &entries,
+    )?;
 
     let verification =
         if crate::mssql::stage_guard_wanted(!matches!(args.verify, InfobaseImportVerify::Off)) {
@@ -208,8 +288,10 @@ pub(crate) fn plan_stage(
             None
         };
 
+    let rows = stage_rows_with_metadata(&entries, &deleted, &metadata_deleted)?;
+    crate::cancel::check()?;
     Ok(Stage {
-        rows: stage_rows(&entries, &deleted)?,
+        rows,
         base_free,
         reason,
         target_rows: stored_names.len(),
@@ -247,10 +329,10 @@ pub(crate) fn load_cf(
 }
 
 /// The stage of a `.cf` over the target's `CONFIG` rows: every element of
-/// the file as it is (the platform's own load keeps them byte for byte:
-/// 8.5.1.1529 into an empty PostgreSQL infobase staged `tiny`'s elements
-/// unchanged), then `deleted` naming what the target stores and the file
-/// does not. The file replaces the whole main configuration.
+/// the file as it is (native 8.5.1.1529 File and PostgreSQL controls retain
+/// every non-`versions` packed row), with the ordinary archive `versions` conversion,
+/// then `deleted` naming what the target stores and the file does not. The
+/// file replaces the whole main configuration.
 pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result<Stage> {
     let target = crate::mssql_dump::file_infobase_config(config_rows)?;
     let entries = crate::mssql::cf_load_stage::cf_load_rows(input)?
@@ -263,8 +345,12 @@ pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result
         .filter(|name| !entries.contains_key(*name))
         .cloned()
         .collect::<Vec<_>>();
+    let metadata_deleted = crate::metadata_model::export::removed_retained_direct_attribute_ids(
+        &target.published,
+        &entries,
+    )?;
     Ok(Stage {
-        rows: stage_rows(&entries, &deleted)?,
+        rows: stage_rows_with_metadata(&entries, &deleted, &metadata_deleted)?,
         base_free: true,
         reason: format!(
             "the .cf replaces the main configuration ({} elements)",
@@ -341,18 +427,76 @@ fn load_onto_target(
     let result = (|| {
         let base = scratch.join("target.cf");
         let output = scratch.join("staged.cf");
-        crate::mssql_dump::config_save::write_rows_cf(published, &base, false)
-            .context("не удалось собрать .cf из CONFIG файловой базы")?;
-        match crate::load::load_onto_base(source_root, &base, &output, source_version) {
-            Ok(_) => read_cf_entries(&output),
+        let policy = if cfg!(feature = "platform-oracle") {
+            SourceOperationPolicy::Bounded
+        } else {
+            SourceOperationPolicy::Source
+        };
+        crate::mssql_dump::config_save::write_rows_cf_with_policy(
+            published,
+            &base,
+            false,
+            policy,
+            &mut source_policy_check,
+        )
+        .context("не удалось собрать .cf из CONFIG файловой базы")?;
+        match crate::load::load_main_onto_base(source_root, &base, &output, source_version, policy)
+        {
+            Ok(_) => read_cf_entries_with_policy(&output, policy),
             // The tree is the target's configuration: the stage is its rows.
-            Err(crate::load::LoadError::NoChanges) => read_cf_entries(&base),
+            Err(crate::load::LoadError::NoChanges) => read_cf_entries_with_policy(&base, policy),
+            Err(crate::load::LoadError::Failed(error)) => {
+                Err(error).context("не удалось загрузить дерево поверх конфигурации файловой базы")
+            }
             Err(error) => Err(anyhow!("{error}"))
                 .context("не удалось загрузить дерево поверх конфигурации файловой базы"),
         }
     })();
     let _ = fs::remove_dir_all(&scratch);
     result
+}
+
+fn source_policy_check() -> Result<(), StorageBuildError> {
+    crate::cancel::check().map_err(|error| StorageBuildError::Interrupted(error.to_string()))
+}
+
+fn read_cf_entries_with_policy(
+    path: &Path,
+    policy: SourceOperationPolicy,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    if policy == SourceOperationPolicy::Bounded {
+        return read_cf_entries(path);
+    }
+    use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding};
+    use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
+    let file =
+        fs::File::open(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let limits = ResourceLimits::for_input_bytes(file.metadata()?.len());
+    let archive = ibcmd_cf::archive::decode_packed_archive_with_policy(
+        file,
+        limits,
+        StorageProfileId::parse("storage:cf-cli")?,
+        policy,
+        &mut source_policy_check,
+    )
+    .with_context(|| format!("failed to decode {}", path.display()))?;
+    let mut decoder = PayloadDecoder::with_policy(limits, policy);
+    let (_, _, packed) = archive.into_parts();
+    let mut entries = BTreeMap::new();
+    for entry in packed {
+        let (name, payload) = entry.into_parts();
+        decoder
+            .verify_with_check(
+                PayloadEncoding::RawDeflate,
+                &payload,
+                &mut source_policy_check,
+            )
+            .with_context(|| format!("invalid complete stored row {name}"))?;
+        if entries.insert(name, payload).is_some() {
+            bail!("{}: duplicate entry", path.display());
+        }
+    }
+    Ok(entries)
 }
 
 fn scratch_dir(args: &InfobaseConfigImportArgs) -> Result<PathBuf> {
@@ -396,35 +540,61 @@ pub(crate) fn read_cf_entries(path: &Path) -> Result<BTreeMap<String, Vec<u8>>> 
 /// `CONFIGSAVE` rows: every entry split into parts, then the `deleted` row,
 /// stamped with the current time and no attributes, as the platform's import
 /// writes them.
-pub(crate) fn stage_rows(
+pub(crate) fn stage_rows_with_metadata(
     entries: &BTreeMap<String, Vec<u8>>,
     deleted: &[String],
+    metadata_deleted: &BTreeSet<String>,
 ) -> Result<Vec<ConfigRow>> {
     let now = Timestamp::now_utc();
-    let deleted_row = crate::mssql::stage_deleted_row(deleted)?;
-    let mut rows = Vec::with_capacity(entries.len() + 1);
+    let deleted_row = ibcmd_module_blob::deleted_row_with_metadata(deleted, metadata_deleted)?;
+    let allocation =
+        |resource, error: std::collections::TryReserveError| StorageBuildError::AllocationFailed {
+            resource,
+            reason: error.to_string(),
+        };
+    let mut rows = Vec::new();
+    rows.try_reserve(
+        entries
+            .len()
+            .checked_add(1)
+            .context("stage row count overflow")?,
+    )
+    .map_err(|error| allocation("database stage rows", error))?;
     let all = entries
         .iter()
         .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
         .chain(std::iter::once(("deleted", deleted_row.as_slice())));
     for (name, bytes) in all {
-        let parts: Vec<&[u8]> = if bytes.is_empty() {
-            vec![bytes]
-        } else {
-            bytes.chunks(PART_BYTES).collect()
-        };
-        for (part_no, part) in parts.into_iter().enumerate() {
+        let data_size = u64::try_from(bytes.len())?;
+        let parts = bytes
+            .chunks(PART_BYTES)
+            .chain(bytes.is_empty().then_some(bytes));
+        for (part_no, part) in parts.enumerate() {
+            crate::cancel::check()?;
+            let mut file_name = String::new();
+            file_name
+                .try_reserve_exact(name.len())
+                .map_err(|error| allocation("database stage name", error))?;
+            file_name.push_str(name);
+            let mut binary = Vec::new();
+            binary
+                .try_reserve_exact(part.len())
+                .map_err(|error| allocation("database stage part", error))?;
+            binary.extend_from_slice(part);
+            rows.try_reserve(1)
+                .map_err(|error| allocation("database stage rows", error))?;
             rows.push(ConfigRow {
-                file_name: name.to_string(),
-                part_no: part_no as u32,
+                file_name,
+                part_no: u32::try_from(part_no)?,
                 creation: now,
                 modified: now,
                 attributes: 0,
-                data_size: bytes.len() as u64,
-                binary: part.to_vec(),
+                data_size,
+                binary,
             });
         }
     }
+    crate::cancel::check()?;
     Ok(rows)
 }
 
@@ -446,7 +616,7 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert("big".to_string(), vec![7u8; PART_BYTES * 2 + 5]);
         entries.insert("small".to_string(), vec![1u8; 3]);
-        let rows = stage_rows(&entries, &[]).unwrap();
+        let rows = stage_rows_with_metadata(&entries, &[], &BTreeSet::new()).unwrap();
         let big: Vec<_> = rows.iter().filter(|r| r.file_name == "big").collect();
         assert_eq!(big.len(), 3);
         assert!(

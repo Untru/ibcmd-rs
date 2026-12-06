@@ -8,7 +8,11 @@
 //! an unknown shape is refused instead of silently rewritten.
 
 use anyhow::{Result, anyhow, bail};
+pub use ibcmd_schema::external_data_source::KIND as ROOT_KIND;
 use ibcmd_schema::external_data_source_children as schema;
+pub use ibcmd_schema::external_data_source_children::{
+    CUBE_KIND, DIMENSION_TABLE_KIND, TABLE_KIND,
+};
 
 use super::attribute::{CHOICE_HISTORY_ON_INPUT, CREATE_ON_INPUT, FILL_CHECKING, QUICK_CHOICE};
 use super::brace::{Brace, parse_row};
@@ -63,7 +67,7 @@ impl<'a> Row<'a> {
         let mut seen = std::collections::BTreeSet::new();
         for node in &self.root[schema::ROW_COLLECTIONS_START..] {
             let fields = list(node)?;
-            let id = atom(item(fields, 0)?)?;
+            let id = atom(item(fields, schema::COLLECTION_CLASS_SLOT)?)?;
             if !seen.insert(id) {
                 bail!("duplicate {id} collection");
             }
@@ -293,7 +297,7 @@ fn table_properties(
     // corpus and the branch row carry it the same way).
     let table_data_type = code_text(
         item(p, schema::TABLE_TABLE_DATA_TYPE_SLOT)?,
-        &[("NonobjectData", 1), ("ObjectData", 0)],
+        schema::TABLE_DATA_TYPE_CODES,
     )?;
     let (key_fields, input_by_string) = table_ref_lists(row)?;
     let modes = list(item(p, schema::TABLE_SEARCH_MODES_SLOT)?)?;
@@ -1168,6 +1172,49 @@ pub fn owned_source_members(kind: &str, text: &str) -> Result<Vec<(&'static str,
     Ok(members)
 }
 
+/// Exact file-owned Form cohort of a child descriptor, with the collection
+/// class selected by its actual owner family.
+pub fn owned_form_members(
+    kind: &str,
+    row: &Brace,
+) -> Result<ibcmd_restructure::descriptor::OwnedForms> {
+    let class = schema::forms_collection(kind);
+    anyhow::ensure!(!class.is_empty(), "unknown EDS Form collection");
+    let parsed = Row::parse(row, kind)?;
+    let mut identities = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for member in parsed.optional_items(class)?.unwrap_or_default() {
+        let identity = uuid::Uuid::parse_str(atom(member)?)?;
+        anyhow::ensure!(
+            !identity.is_nil() && seen.insert(identity),
+            "nil or duplicate EDS Form member"
+        );
+        identities.push(identity.to_string());
+    }
+    Ok(ibcmd_restructure::descriptor::OwnedForms { class, identities })
+}
+
+/// Remove only the already checked separate Form collection for comparison
+/// of two retained EDS owner descriptors. The complete payload and all
+/// other collection records (including their order) remain exact.
+pub fn without_owned_forms(kind: &str, row: &Brace) -> Result<Brace> {
+    let forms = owned_form_members(kind, row)?;
+    let mut projected = row.clone();
+    let fields = projected
+        .as_list_mut()
+        .ok_or_else(|| anyhow!("EDS owner envelope"))?;
+    let groups = fields.split_off(schema::ROW_COLLECTIONS_START);
+    for group in groups {
+        let id = atom(item(list(&group)?, schema::COLLECTION_CLASS_SLOT)?)?;
+        if id != forms.class {
+            fields.push(group);
+        }
+    }
+    fields[schema::ROW_COLLECTION_COUNT_SLOT] =
+        Brace::atom(fields.len() - schema::ROW_COLLECTIONS_START);
+    Ok(projected)
+}
+
 /// The name index contribution of an owned child row.
 #[doc(hidden)]
 pub fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> {
@@ -1192,6 +1239,7 @@ pub fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> 
     let children = inline_children(kind, &parsed, &full_name)?;
     Ok(ObjectNames {
         type_definition: None,
+        root_reference_name: None,
         uuid: head.uuid,
         full_name,
         children,
@@ -1204,7 +1252,11 @@ pub fn owned_names(kind: &str, row: &Brace, owner: &str) -> Result<ObjectNames> 
 #[doc(hidden)]
 pub fn dimension_table_builtin_field_ids(text: &str) -> Result<[String; 2]> {
     let tree = parse_row(text.as_bytes())?;
-    let row = Row::parse(&tree, schema::DIMENSION_TABLE_KIND)?;
+    dimension_table_builtin_field_ids_from_row(&tree)
+}
+
+fn dimension_table_builtin_field_ids_from_row(tree: &Brace) -> Result<[String; 2]> {
+    let row = Row::parse(tree, schema::DIMENSION_TABLE_KIND)?;
     let field_id = |slot| -> Result<String> {
         let wrapper = list(item(row.payload, slot)?)?;
         let field = list(item(wrapper, 0)?)?;
@@ -1216,6 +1268,199 @@ pub fn dimension_table_builtin_field_ids(text: &str) -> Result<[String; 2]> {
         field_id(schema::DIMENSION_MEMBER_FIELD_SLOT)?,
         field_id(schema::DIMENSION_PARENT_FIELD_SLOT)?,
     ])
+}
+
+/// Native XML import reissues the two hidden DimensionTable field identities.
+/// Admit only the exact, coherent replacement of both referenced identities;
+/// all other stored tokens (including the field bodies) must remain equal.
+/// This does not normalize the data published to Config.
+pub fn dimension_builtin_regeneration(before: &Brace, after: &Brace, owner: &str) -> Result<bool> {
+    use ibcmd_schema::extension_adoption::ExtensionHeaderLayout as HeaderLayout;
+
+    fn normalize(tree: &Brace, owner: &str) -> Result<(Brace, [uuid::Uuid; 2])> {
+        let row = Row::parse(tree, schema::DIMENSION_TABLE_KIND)?;
+        anyhow::ensure!(
+            row.header(schema::DIMENSION_TABLE_KIND)?.uuid == owner,
+            "DimensionTable identity differs from its bound row"
+        );
+        // Also validate the complete declared collection envelope.
+        row.items(schema::FIELDS_COLLECTION)?;
+        let identities = dimension_table_builtin_field_ids_from_row(tree)?;
+        let [member, parent] = identities.each_ref().map(|id| uuid::Uuid::parse_str(id));
+        let (member, parent) = (member?, parent?);
+        anyhow::ensure!(
+            member.get_version_num() == 4 && parent.get_version_num() == 4 && member != parent,
+            "invalid DimensionTable generated field identities"
+        );
+        let fields = &row.payload;
+        let member_ref = crate::brace_list![
+            Brace::num(0),
+            Brace::num(1),
+            super::types::metadata_ref_uuid(&identities[0])
+        ];
+        anyhow::ensure!(
+            fields.get(schema::DIMENSION_MEMBER_TYPED_REF_SLOT) == Some(&member_ref)
+                && fields.get(schema::DIMENSION_PARENT_FIELD_REF_SLOT)
+                    == Some(&Brace::uuid(&identities[1])),
+            "DimensionTable hidden field reference does not bind its field"
+        );
+        let mut normalized = tree.clone();
+        let payload = normalized.as_list_mut().unwrap()[1].as_list_mut().unwrap();
+        // Normalize only these four measured positions, not every matching UUID
+        // in the descriptor: an unexpected extra reference is a difference.
+        payload[schema::DIMENSION_MEMBER_TYPED_REF_SLOT] = crate::brace_list![
+            Brace::num(0),
+            Brace::num(1),
+            super::types::metadata_ref_uuid(&uuid::Uuid::nil().to_string())
+        ];
+        payload[schema::DIMENSION_PARENT_FIELD_REF_SLOT] = Brace::nil_uuid();
+        for (slot, name) in [
+            (
+                schema::DIMENSION_MEMBER_FIELD_SLOT,
+                schema::DIMENSION_MEMBER_BUILTIN_NAME,
+            ),
+            (
+                schema::DIMENSION_PARENT_FIELD_SLOT,
+                schema::DIMENSION_PARENT_BUILTIN_NAME,
+            ),
+        ] {
+            // This is the same typed field wrapper traversed by
+            // dimension_table_builtin_field_ids_from_row above.
+            let wrapper = payload[slot].as_list_mut().unwrap();
+            let field = wrapper[0].as_list_mut().unwrap();
+            let record = field[1].as_list_mut().unwrap();
+            let typed = record[1].as_list_mut().unwrap();
+            let header = typed[1].as_list_mut().unwrap();
+            anyhow::ensure!(
+                header[HeaderLayout::NAME].as_str() == Some(name),
+                "DimensionTable built-in field has wrong identity role"
+            );
+            let identity = header[HeaderLayout::IDENTITY].as_list_mut().unwrap();
+            anyhow::ensure!(
+                identity.len() == HeaderLayout::IDENTITY_FIELDS
+                    && identity[HeaderLayout::IDENTITY_VERSION].as_atom() == Some("1")
+                    && identity[HeaderLayout::IDENTITY_RESERVED].as_atom() == Some("0"),
+                "DimensionTable built-in identity envelope differs"
+            );
+            identity[HeaderLayout::IDENTITY_UUID] = Brace::nil_uuid();
+        }
+        Ok((normalized, [member, parent]))
+    }
+
+    let (first, old_ids) = normalize(before, owner)?;
+    let (second, new_ids) = normalize(after, owner)?;
+    Ok(first == second && old_ids.iter().all(|old| !new_ids.contains(old)))
+}
+
+/// Classify the exact stored EDS Table append-only Field transition. The
+/// table is virtual: application schema is unchanged, but applying it still
+/// requires a complete typed EDB/Registry/XDTO service plan. Every existing
+/// descriptor token and member must match; no tolerant XML projection grants
+/// this classification.
+pub fn appended_table_fields(
+    before: &Brace,
+    after: &Brace,
+    owner: &str,
+) -> Result<Option<Vec<String>>> {
+    let old = Row::parse(before, schema::TABLE_KIND)?;
+    let new = Row::parse(after, schema::TABLE_KIND)?;
+    anyhow::ensure!(
+        old.header(schema::TABLE_KIND)?.uuid == owner
+            && new.header(schema::TABLE_KIND)?.uuid == owner,
+        "EDS Table identity differs from declared row"
+    );
+    let Some(prior) = old.optional_items(schema::FIELDS_COLLECTION)? else {
+        return Ok(None);
+    };
+    let Some(next) = new.optional_items(schema::FIELDS_COLLECTION)? else {
+        return Ok(None);
+    };
+    if next.len() <= prior.len() || !next.starts_with(prior) {
+        return Ok(None);
+    }
+    let field_collection = |row: &Row<'_>| -> Result<usize> {
+        for (at, member) in row
+            .root
+            .iter()
+            .enumerate()
+            .skip(schema::ROW_COLLECTIONS_START)
+        {
+            if atom(item(list(member)?, 0)?)? == schema::FIELDS_COLLECTION {
+                return Ok(at);
+            }
+        }
+        bail!("bound EDS Table field collection is absent")
+    };
+    let old_at = field_collection(&old)?;
+    let new_at = field_collection(&new)?;
+    let mut normalized = after.clone();
+    normalized.as_list_mut().unwrap()[new_at] = old.root[old_at].clone();
+    if &normalized != before {
+        return Ok(None);
+    }
+    let members = inline_children(schema::TABLE_KIND, &new, owner)?;
+    anyhow::ensure!(
+        members.len() == next.len(),
+        "EDS Table field inventory differs"
+    );
+    let mut names = std::collections::BTreeSet::new();
+    let mut identities = std::collections::BTreeSet::new();
+    let owner_id = uuid::Uuid::parse_str(owner)?;
+    for (name, id) in &members {
+        let id = uuid::Uuid::parse_str(id)?;
+        anyhow::ensure!(
+            !id.is_nil()
+                && id != owner_id
+                && identities.insert(id)
+                && names.insert(name.to_lowercase()),
+            "duplicate or invalid EDS Table field identity/name"
+        );
+    }
+    Ok(Some(
+        members[prior.len()..]
+            .iter()
+            .map(|(_, id)| id.clone())
+            .collect(),
+    ))
+}
+
+/// Classify the exact inverse of the stored trailing Field append; all
+/// surviving records and every non-membership token must remain identical.
+/// Publication still has to prove that no retained references or cache
+/// records depend on the removed Field identities.
+pub fn removed_table_fields(
+    before: &Brace,
+    after: &Brace,
+    owner: &str,
+) -> Result<Option<Vec<String>>> {
+    appended_table_fields(after, before, owner)
+}
+
+/// Verify a stored DimensionTable against its exact projected Designer XML.
+/// Native XML import generates a new pair of hidden field UUIDs on each
+/// compilation. Reconstruct using only the two identities actually found in
+/// the bound stored record and require the complete reconstructed tree to
+/// equal that record. This is a validation route, not a source import writer.
+#[doc(hidden)]
+pub fn verify_dimension_table_native_projection(
+    path: &std::path::Path,
+    xml: &[u8],
+    context: &super::DescriptorContext,
+    stored: &Brace,
+) -> Result<()> {
+    let ids = dimension_table_builtin_field_ids_from_row(stored)?;
+    let rebuilt = super::compile_descriptor_with_dimension_ids(
+        schema::DIMENSION_TABLE_KIND,
+        path,
+        xml,
+        context,
+        Some(ids),
+    )?;
+    anyhow::ensure!(
+        parse_row(&rebuilt)? == *stored,
+        "stored EDS DimensionTable differs from its complete native projection"
+    );
+    Ok(())
 }
 
 fn inline_children(kind: &str, row: &Row<'_>, full_name: &str) -> Result<Vec<(String, String)>> {
@@ -1297,6 +1542,84 @@ pub fn dimension_table_refs(text: &str) -> Result<Vec<String>> {
         .collect()
 }
 
+/// One descriptor edge of the declared EDS graph. Inline fields are not
+/// independent rows. The root identity is carried through cube ownership so
+/// service publication cannot confuse a dimension table with another source.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoundChild {
+    pub root: String,
+    pub parent: String,
+    pub id: String,
+    pub kind: &'static str,
+}
+
+/// Bind the graph from declared roots rather than probing arbitrary UUID rows
+/// for coincidental body shapes. Every declared child must have its exact
+/// identity and kind, and nobody may share a descriptor between roots.
+pub fn bound_children(
+    roots: &[String],
+    read: impl Fn(&str) -> Result<Vec<u8>>,
+) -> Result<Vec<BoundChild>> {
+    use std::collections::BTreeSet;
+
+    let mut seen = BTreeSet::new();
+    for root in roots {
+        let id = uuid::Uuid::parse_str(root)?;
+        anyhow::ensure!(
+            !id.is_nil() && seen.insert(id),
+            "duplicate or nil EDS root identity"
+        );
+    }
+    let mut result = Vec::new();
+    for root in roots {
+        let bytes = read(root)?;
+        let tree = super::brace::parse_row_strict(&bytes)?;
+        let names = super::external_data_source::names(&tree)?;
+        anyhow::ensure!(
+            names.uuid == *root,
+            "EDS root UUID differs from declared owner"
+        );
+        // Strict ownership census also checks the collection count before
+        // the dedicated root reader selects the table and cube collections.
+        super::export::names::owned_objects_strict(&tree)?;
+        let (cubes, tables) = root_children(std::str::from_utf8(&bytes)?)?;
+        let mut bind = |id: &str, kind: &'static str, parent: &str| -> Result<Vec<u8>> {
+            let uuid = uuid::Uuid::parse_str(id)?;
+            anyhow::ensure!(
+                !uuid.is_nil() && seen.insert(uuid),
+                "duplicate or nil EDS child identity"
+            );
+            let bytes = read(id)?;
+            let tree = super::brace::parse_row_strict(&bytes)?;
+            let row = Row::parse(&tree, kind)?;
+            anyhow::ensure!(
+                row.header(kind)?.uuid == id,
+                "EDS child UUID differs from declared owner"
+            );
+            // Force the complete strict collection parser even when an
+            // object has no dimensions or inline fields.
+            row.optional_items(schema::forms_collection(kind))?;
+            result.push(BoundChild {
+                root: root.clone(),
+                parent: parent.to_owned(),
+                id: id.to_owned(),
+                kind,
+            });
+            Ok(bytes)
+        };
+        for table in tables {
+            bind(&table, schema::TABLE_KIND, root)?;
+        }
+        for cube in cubes {
+            let bytes = bind(&cube, schema::CUBE_KIND, root)?;
+            for dimension in dimension_table_refs(std::str::from_utf8(&bytes)?)? {
+                bind(&dimension, schema::DIMENSION_TABLE_KIND, &cube)?;
+            }
+        }
+    }
+    Ok(result)
+}
+
 /// Recognise a child descriptor by its measured body layout. `None` is not an
 /// error: the caller keeps its previous fallbacks.
 #[doc(hidden)]
@@ -1349,6 +1672,485 @@ pub fn looks_like_eds_child(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_field_append_preserves_every_existing_descriptor_token() {
+        use ibcmd_schema::extension_adoption::ExtensionHeaderLayout as HeaderLayout;
+        let before = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/table.txt"
+        ))
+        .unwrap();
+        let owner = Row::parse(&before, schema::TABLE_KIND)
+            .unwrap()
+            .header(schema::TABLE_KIND)
+            .unwrap()
+            .uuid;
+        let at = before
+            .as_list()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .skip(schema::ROW_COLLECTIONS_START)
+            .find(|(_, node)| {
+                node.as_list().is_some_and(|list| {
+                    list.first().and_then(Brace::as_atom) == Some(schema::FIELDS_COLLECTION)
+                })
+            })
+            .unwrap()
+            .0;
+        let mut after = before.clone();
+        let fields = after.as_list_mut().unwrap()[at].as_list_mut().unwrap();
+        assert!(!fields[schema::COLLECTION_ITEMS_START..].is_empty());
+        let mut added = fields[schema::COLLECTION_ITEMS_START].clone();
+        let mut node = &mut added;
+        for slot in [0, 1, 1, 1] {
+            node = &mut node.as_list_mut().unwrap()[slot];
+        }
+        let header = node.as_list_mut().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        header[HeaderLayout::IDENTITY].as_list_mut().unwrap()[HeaderLayout::IDENTITY_UUID] =
+            Brace::uuid(&id);
+        header[HeaderLayout::NAME] = Brace::str("FreshAppendedField");
+        fields.push(added);
+        fields[schema::COLLECTION_COUNT_SLOT] =
+            Brace::atom(fields.len() - schema::COLLECTION_ITEMS_START);
+        assert_eq!(
+            appended_table_fields(&before, &after, &owner).unwrap(),
+            Some(vec![id.clone()])
+        );
+        assert_eq!(
+            removed_table_fields(&after, &before, &owner).unwrap(),
+            Some(vec![id])
+        );
+        assert!(
+            removed_table_fields(&before, &after, &owner)
+                .unwrap()
+                .is_none()
+        );
+        // A changed existing member is not an append-only transition.
+        let mut changed = after.clone();
+        let fields = changed.as_list_mut().unwrap()[at].as_list_mut().unwrap();
+        let mut node = &mut fields[schema::COLLECTION_ITEMS_START];
+        for slot in [0, 1, 1, 1] {
+            node = &mut node.as_list_mut().unwrap()[slot];
+        }
+        node.as_list_mut().unwrap()[HeaderLayout::COMMENT] = Brace::str("unrelated edit");
+        assert!(
+            appended_table_fields(&before, &changed, &owner)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            removed_table_fields(&changed, &before, &owner)
+                .unwrap()
+                .is_none()
+        );
+        // The raw collection may be well framed while sharing an identity.
+        let mut duplicate = after;
+        let fields = duplicate.as_list_mut().unwrap()[at].as_list_mut().unwrap();
+        *fields.last_mut().unwrap() = fields[schema::COLLECTION_ITEMS_START].clone();
+        assert!(appended_table_fields(&before, &duplicate, &owner).is_err());
+    }
+
+    #[test]
+    fn cube_source_recompiles_the_existing_native_fixture_on_both_dialects() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+
+        let root = PathBuf::from("eds-cube-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let cube = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1.xml");
+        let dimension = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1/DimensionTables/ТаблицаИзмерения1.xml");
+        let root_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let cube_xml = include_str!("../../../../tests/fixtures/eds-matrix/cube.xml");
+        let dimension_xml = include_str!("../../../../tests/fixtures/eds-matrix/dimension.xml");
+        let expected = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/cube.txt"
+        ))
+        .unwrap();
+        for version in ["2.20", "2.21"] {
+            let files = [
+                (owner.clone(), root_xml),
+                (cube.clone(), cube_xml),
+                (dimension.clone(), dimension_xml),
+            ]
+            .map(|(path, source)| {
+                (
+                    path,
+                    Arc::new(
+                        source
+                            .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                            .into_bytes(),
+                    ),
+                )
+            });
+            let context = DescriptorContext::with_files(&root, version, &files).unwrap();
+            let compiled =
+                compile_descriptor(schema::CUBE_KIND, &cube, &files[1].1, &context).unwrap();
+            assert_eq!(parse_row(&compiled).unwrap(), expected, "{version}");
+        }
+    }
+
+    #[test]
+    fn dimension_table_source_creates_fresh_coherent_hidden_field_pairs() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+        let root = PathBuf::from("eds-dimension-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let cube = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1.xml");
+        let dimension = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Cubes/Куб1/DimensionTables/ТаблицаИзмерения1.xml");
+        let root_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let cube_xml = include_str!("../../../../tests/fixtures/eds-matrix/cube.xml");
+        let dimension_xml = include_str!("../../../../tests/fixtures/eds-matrix/dimension.xml");
+        for version in ["2.20", "2.21"] {
+            let files = [
+                (owner.clone(), root_xml),
+                (cube.clone(), cube_xml),
+                (dimension.clone(), dimension_xml),
+            ]
+            .map(|(path, source)| {
+                (
+                    path,
+                    Arc::new(
+                        source
+                            .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                            .into_bytes(),
+                    ),
+                )
+            });
+            let context = DescriptorContext::with_files(&root, version, &files).unwrap();
+            let first = compile_descriptor(
+                schema::DIMENSION_TABLE_KIND,
+                &dimension,
+                &files[2].1,
+                &context,
+            )
+            .unwrap();
+            let second = compile_descriptor(
+                schema::DIMENSION_TABLE_KIND,
+                &dimension,
+                &files[2].1,
+                &context,
+            )
+            .unwrap();
+            let first_ids =
+                dimension_table_builtin_field_ids(std::str::from_utf8(&first).unwrap()).unwrap();
+            let second_ids =
+                dimension_table_builtin_field_ids(std::str::from_utf8(&second).unwrap()).unwrap();
+            let all = first_ids
+                .iter()
+                .chain(second_ids.iter())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                all.len(),
+                4,
+                "fresh native import must not retain hidden field IDs"
+            );
+            assert!(
+                all.iter()
+                    .all(|id| uuid::Uuid::parse_str(id).unwrap().get_version_num() == 4)
+            );
+            let stored = parse_row(include_bytes!(
+                "../../../../tests/fixtures/eds-matrix/dimension.txt"
+            ))
+            .unwrap();
+            let owner = Row::parse(&stored, schema::DIMENSION_TABLE_KIND)
+                .unwrap()
+                .header(schema::DIMENSION_TABLE_KIND)
+                .unwrap()
+                .uuid;
+            let first_tree = parse_row(&first).unwrap();
+            let second_tree = parse_row(&second).unwrap();
+            assert!(dimension_builtin_regeneration(&first_tree, &second_tree, &owner).unwrap());
+            assert!(!dimension_builtin_regeneration(&first_tree, &first_tree, &owner).unwrap());
+            let mut changed_property = second_tree.clone();
+            changed_property.as_list_mut().unwrap()[1]
+                .as_list_mut()
+                .unwrap()[schema::DIMENSION_HIERARCHY_NAME_IN_DATA_SOURCE_SLOT] =
+                Brace::str("different source");
+            assert!(
+                !dimension_builtin_regeneration(&first_tree, &changed_property, &owner).unwrap()
+            );
+            verify_dimension_table_native_projection(&dimension, &files[2].1, &context, &stored)
+                .unwrap();
+            verify_dimension_table_native_projection(
+                &dimension,
+                &files[2].1,
+                &context,
+                &parse_row(&first).unwrap(),
+            )
+            .unwrap();
+            let mut corrupt = stored.clone();
+            corrupt.as_list_mut().unwrap()[1].as_list_mut().unwrap()
+                [schema::DIMENSION_PARENT_FIELD_REF_SLOT] = Brace::nil_uuid();
+            assert!(dimension_builtin_regeneration(&first_tree, &corrupt, &owner).is_err());
+            assert!(
+                verify_dimension_table_native_projection(
+                    &dimension,
+                    &files[2].1,
+                    &context,
+                    &corrupt
+                )
+                .is_err(),
+                "parent identity binding must be exact"
+            );
+        }
+    }
+
+    #[test]
+    fn table_source_recompiles_the_existing_native_fixture_on_both_dialects() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+
+        let root = PathBuf::from("eds-child-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let table = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml");
+        let root_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let table_xml = include_str!("../../../../tests/fixtures/eds-matrix/table.xml");
+        let expected = parse_row(include_bytes!(
+            "../../../../tests/fixtures/eds-matrix/table.txt"
+        ))
+        .unwrap();
+        for version in ["2.20", "2.21"] {
+            let files = [
+                (
+                    owner.clone(),
+                    Arc::new(
+                        root_xml
+                            .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                            .into_bytes(),
+                    ),
+                ),
+                (
+                    table.clone(),
+                    Arc::new(
+                        table_xml
+                            .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                            .into_bytes(),
+                    ),
+                ),
+            ];
+            let context = DescriptorContext::with_files(&root, version, &files).unwrap();
+            let encoded =
+                compile_descriptor(schema::TABLE_KIND, &table, &files[1].1, &context).unwrap();
+            assert_eq!(parse_row(&encoded).unwrap(), expected, "{version}");
+        }
+    }
+
+    #[test]
+    fn table_source_encodes_measured_expression_and_owned_field_lists() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+        let root = PathBuf::from("eds-child-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let table = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml");
+        let root_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let table_xml = include_str!("../../../../tests/fixtures/eds-matrix/table.xml");
+        let reference = "ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1.Field.Поле1";
+        let expression = "SELECT fixture_column FROM fixture_table";
+        let changed = table_xml
+            .replace(
+                "<TableType>Table</TableType>",
+                "<TableType>Expression</TableType>",
+            )
+            .replace(
+                "<ExpressionInDataSource/>",
+                &format!("<ExpressionInDataSource>{expression}</ExpressionInDataSource>"),
+            )
+            .replace(
+                "<TableDataType>NonobjectData</TableDataType>",
+                "<TableDataType>ObjectData</TableDataType>",
+            )
+            .replace(
+                "<KeyFields/>",
+                &format!("<KeyFields><xr:Field>{reference}</xr:Field></KeyFields>"),
+            )
+            .replace(
+                "<InputByString/>",
+                &format!("<InputByString><xr:Field>{reference}</xr:Field></InputByString>"),
+            )
+            .replace(
+                "<DataLockFields/>",
+                &format!("<DataLockFields><xr:Field>{reference}</xr:Field></DataLockFields>"),
+            );
+        let files = [
+            (owner, Arc::new(root_xml.as_bytes().to_vec())),
+            (table.clone(), Arc::new(changed.as_bytes().to_vec())),
+        ];
+        let context = DescriptorContext::with_files(&root, "2.20", &files).unwrap();
+        let encoded =
+            compile_descriptor(schema::TABLE_KIND, &table, changed.as_bytes(), &context).unwrap();
+        let row = parse_row(&encoded).unwrap();
+        let parsed = Row::parse(&row, schema::TABLE_KIND).unwrap();
+        let expression_bag =
+            list(&parsed.payload[schema::TABLE_EXPRESSION_IN_DATA_SOURCE_SLOT]).unwrap();
+        assert_eq!(expression_bag[1], Brace::str(expression));
+        assert_eq!(expression_bag[2], Brace::str(expression));
+        assert_eq!(
+            table_ref_lists(&parsed).unwrap(),
+            (vec!["Поле1".to_owned()], vec!["Поле1".to_owned()])
+        );
+        assert_eq!(
+            field_list_names(&parsed, schema::TABLE_DATA_LOCK_FIELDS_SLOT).unwrap(),
+            ["Поле1"]
+        );
+
+        for invalid in [
+            changed.replace(
+                reference,
+                "ExternalDataSource.Unrelated.Table.Other.Field.Поле1",
+            ),
+            changed.replace("<Comment/>", "<Comment/><UnknownProperty/>"),
+            changed.replace("<xr:Field>", "<xr:Field xmlns:xr=\"urn:foreign\">"),
+        ] {
+            assert!(
+                compile_descriptor(schema::TABLE_KIND, &table, invalid.as_bytes(), &context)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn native_table_import_canonicalizes_zero_and_multiple_object_keys_to_record_data() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+        let root = PathBuf::from("eds-multi-key-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let table = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml");
+        let root_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let table_xml = include_str!("../../../../tests/fixtures/eds-matrix/table.xml");
+        let field_start = table_xml.find("<Field uuid=").unwrap();
+        let field_end =
+            table_xml[field_start..].find("</Field>").unwrap() + field_start + "</Field>".len();
+        let second = table_xml[field_start..field_end]
+            .replace(
+                "63ec6041-a6b3-40b5-88d9-ba4a95747bbb",
+                "27c39344-e0e3-4ad1-92d7-c8f7e1f0c265",
+            )
+            .replace("<Name>Поле1</Name>", "<Name>SecondField</Name>");
+        let original=table_xml.replace("</ChildObjects>",&format!("{second}</ChildObjects>"))
+            .replace("<TableDataType>NonobjectData</TableDataType>","<TableDataType>ObjectData</TableDataType>")
+            .replace("<KeyFields/>","<KeyFields><xr:Field>ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1.Field.Поле1</xr:Field><xr:Field>ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1.Field.SecondField</xr:Field></KeyFields>");
+        for version in ["2.20", "2.21"] {
+            let files = [
+                (owner.clone(), root_xml),
+                (table.clone(), original.as_str()),
+            ]
+            .map(|(path, source)| {
+                (
+                    path,
+                    Arc::new(
+                        source
+                            .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                            .into_bytes(),
+                    ),
+                )
+            });
+            let cx = DescriptorContext::with_files(&root, version, &files).unwrap();
+            let encoded = compile_descriptor(schema::TABLE_KIND, &table, &files[1].1, &cx).unwrap();
+            let row = parse_row(&encoded).unwrap();
+            let parsed = Row::parse(&row, schema::TABLE_KIND).unwrap();
+            assert_eq!(
+                parsed.payload[schema::TABLE_TABLE_DATA_TYPE_SLOT],
+                Brace::num(1),
+                "native import normalizes multi-key ObjectData to NonobjectData"
+            );
+            assert_eq!(
+                table_ref_lists(&parsed).unwrap().0,
+                ["Поле1", "SecondField"]
+            );
+            let zero = table_xml.replace(
+                "<TableDataType>NonobjectData</TableDataType>",
+                "<TableDataType>ObjectData</TableDataType>",
+            );
+            let zero_files = [(owner.clone(), root_xml), (table.clone(), zero.as_str())].map(
+                |(path, source)| {
+                    (
+                        path,
+                        Arc::new(
+                            source
+                                .replace("version=\"2.20\"", &format!("version=\"{version}\""))
+                                .into_bytes(),
+                        ),
+                    )
+                },
+            );
+            let zero_cx = DescriptorContext::with_files(&root, version, &zero_files).unwrap();
+            let zero_encoded =
+                compile_descriptor(schema::TABLE_KIND, &table, &zero_files[1].1, &zero_cx).unwrap();
+            let zero_row = parse_row(&zero_encoded).unwrap();
+            let zero_parsed = Row::parse(&zero_row, schema::TABLE_KIND).unwrap();
+            assert_eq!(
+                zero_parsed.payload[schema::TABLE_TABLE_DATA_TYPE_SLOT],
+                Brace::num(1),
+                "zero-key ObjectData also normalizes"
+            );
+            assert!(table_ref_lists(&zero_parsed).unwrap().0.is_empty());
+        }
+    }
+
+    #[test]
+    fn table_source_rejects_unbound_form_and_duplicate_or_stale_identities() {
+        use crate::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+        let root = PathBuf::from("eds-child-identity-source");
+        let owner = root.join("ExternalDataSources/ВнешнийИсточникДанных1.xml");
+        let table = root.join("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1.xml");
+        let form = root
+            .join("ExternalDataSources/ВнешнийИсточникДанных1/Tables/Таблица1/Forms/OwnedForm.xml");
+        let owner_xml = include_str!("../../../../tests/fixtures/eds-matrix/root.xml");
+        let table_xml = include_str!("../../../../tests/fixtures/eds-matrix/table.xml");
+        let form_xml = r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Form uuid="f8375bc3-7a38-4250-a337-6418dcb4a983"><Properties><Name>OwnedForm</Name></Properties></Form></MetaDataObject>"#;
+        let context_for = |xml: &str| {
+            DescriptorContext::with_files(
+                &root,
+                "2.20",
+                &[
+                    (owner.clone(), Arc::new(owner_xml.as_bytes().to_vec())),
+                    (table.clone(), Arc::new(xml.as_bytes().to_vec())),
+                    (form.clone(), Arc::new(form_xml.as_bytes().to_vec())),
+                ],
+            )
+            .unwrap()
+        };
+        let good=table_xml.replace("</ChildObjects>","<Form>OwnedForm</Form></ChildObjects>")
+            .replace("<DefaultObjectForm/>","<DefaultObjectForm>ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1.Form.OwnedForm</DefaultObjectForm>");
+        let context = context_for(&good);
+        assert!(compile_descriptor(schema::TABLE_KIND, &table, good.as_bytes(), &context).is_ok());
+        let root_ref = table_xml.replace(
+            "<DefaultObjectForm/>",
+            "<DefaultObjectForm>ExternalDataSource.ВнешнийИсточникДанных1</DefaultObjectForm>",
+        );
+        let field_ref=table_xml.replace("<DefaultObjectForm/>","<DefaultObjectForm>ExternalDataSource.ВнешнийИсточникДанных1.Table.Таблица1.Field.Поле1</DefaultObjectForm>");
+        let duplicate = good.replace(
+            "<Form>OwnedForm</Form>",
+            "<Form>OwnedForm</Form><Form>OwnedForm</Form>",
+        );
+        let collision = table_xml.replace(
+            "63ec6041-a6b3-40b5-88d9-ba4a95747bbb",
+            "a5101839-f42e-472f-bfaa-f352e521d568",
+        );
+        for (label, xml) in [
+            ("wrong kind root", root_ref),
+            ("wrong kind field", field_ref),
+            ("duplicate sidecar", duplicate),
+            ("field/generated collision", collision),
+        ] {
+            let cx = context_for(&xml);
+            assert!(
+                compile_descriptor(schema::TABLE_KIND, &table, xml.as_bytes(), &cx).is_err(),
+                "{label}"
+            );
+        }
+        let stale = good.replace(
+            "a5101839-f42e-472f-bfaa-f352e521d568",
+            "36e6c80f-1ca0-46ec-bee4-669aaea68868",
+        );
+        assert!(
+            compile_descriptor(schema::TABLE_KIND, &table, stale.as_bytes(), &context).is_err(),
+            "stale captured generated identity"
+        );
+    }
 
     // ServiceDesk 3.10.28 / 8.5.1.1529 row, independently documented by
     // `feat/rea-form-property-inventory-20261022`

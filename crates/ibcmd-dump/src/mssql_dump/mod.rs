@@ -63,6 +63,7 @@ use ibcmd_core::artifact::ProfileId;
 use ibcmd_core::characteristics::Characteristics;
 use ibcmd_core::diagnostic::{MetadataSourceFailureClass, ObjectPath};
 use ibcmd_core::family::FamilyId;
+use ibcmd_core::source_policy::SourceOperationPolicy;
 use ibcmd_core::storage::StorageImage;
 // The indexes a form is parsed against (`FormParseContext`'s fields) are the
 // `ibcmd-form-body` crate's; `mssql_dump`'s modules reach them by their old
@@ -1049,9 +1050,11 @@ pub use config_dump_info::{
     NativeInventoryAttempt, NativeInventoryReuse, read_config_dump_info_reusing,
     read_config_dump_info_with_sql,
 };
+pub mod config_check;
 mod config_dump_info;
 mod config_rows;
 pub mod config_save;
+pub mod data_separation;
 use ibcmd_dump_readers::configuration_properties_evidence;
 mod dcs;
 // The 8.5 picture-value rewrite of a schema template: `ibcmd-compiler`'s,
@@ -1068,9 +1071,11 @@ mod file_infobase;
 mod postgres_infobase;
 #[doc(hidden)]
 pub use file_infobase::{
-    FileInfobaseConfig, file_extension_base_provider, file_infobase_config, file_infobase_effective,
+    FileInfobaseConfig, file_extension_active_base_provider,
+    file_extension_active_base_provider_for_write, file_extension_base_provider,
+    file_infobase_config, file_infobase_effective, file_infobase_effective_selected,
 };
-pub use postgres_infobase::PostgresExportSnapshot;
+pub use postgres_infobase::{PostgresExportSnapshot, postgres_extension_base_provider};
 mod form;
 mod form_body;
 pub use form_body::{
@@ -1151,30 +1156,59 @@ pub fn fetch_extension_activation_rows(
     max_rows: usize,
     max_total_bytes: u64,
 ) -> Result<Vec<ibcmd_mssql_live::mssql_main_activation::MainStorageRow>> {
-    fetch::fetch_exact_prefix_rows(sql, database, table, prefix, max_rows, max_total_bytes)?
-        .into_iter()
-        .map(|row| {
-            let data_size = u64::try_from(row.data_size)
-                .with_context(|| format!("negative DataSize for {table}.{}", row.file_name))?;
-            Ok(ibcmd_mssql_live::mssql_main_activation::MainStorageRow {
-                file_name: row.file_name,
-                part_no: row.part_no,
-                creation: row.creation,
-                modified: row.modified,
-                attributes: row.attributes,
-                data_size,
-                binary_data: row.binary,
-            })
-        })
-        .collect()
+    activation_storage_rows(fetch::fetch_exact_prefix_rows(
+        sql,
+        database,
+        table,
+        prefix,
+        max_rows,
+        max_total_bytes,
+    )?)
+}
+
+/// Complete selected-prefix capture without an implicit caller resource quota.
+/// The same header/binary/header binding and checked physical facts are used.
+#[doc(hidden)]
+pub fn fetch_extension_activation_rows_unbounded(
+    sql: &crate::sql::SqlExec,
+    database: &str,
+    table: &str,
+    prefix: &str,
+) -> Result<Vec<ibcmd_mssql_live::mssql_main_activation::MainStorageRow>> {
+    activation_storage_rows(fetch::fetch_exact_prefix_rows_unbounded(
+        sql, database, table, prefix,
+    )?)
+}
+
+fn activation_storage_rows(
+    rows: Vec<fetch::ExactStorageRow>,
+) -> Result<Vec<ibcmd_mssql_live::mssql_main_activation::MainStorageRow>> {
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(rows.len())
+        .context("cannot allocate exact extension capture")?;
+    for row in rows {
+        let data_size = u64::try_from(row.data_size)
+            .with_context(|| format!("negative DataSize for {}", row.file_name))?;
+        output.push(ibcmd_mssql_live::mssql_main_activation::MainStorageRow {
+            file_name: row.file_name,
+            part_no: row.part_no,
+            creation: row.creation,
+            modified: row.modified,
+            attributes: row.attributes,
+            data_size,
+            binary_data: row.binary,
+        });
+    }
+    Ok(output)
 }
 
 #[doc(hidden)]
 pub use fetch::fetch_config_part0_rows;
 
 use command_interface::*;
-pub use config_dump_info::stored_config_versions;
 use config_dump_info::*;
+pub use config_dump_info::{stored_config_versions, stored_main_config_versions_plain};
 use config_rows::*;
 pub(crate) use dcs::*;
 use fetch::*;
@@ -2033,6 +2067,8 @@ struct MssqlDumpRowManifest {
     metadata_xml_path: Option<String>,
     source_asset_path: Option<String>,
     #[serde(skip)]
+    source_asset_extra_paths: Vec<String>,
+    #[serde(skip)]
     emitted_help: bool,
     #[serde(skip)]
     native_source_asset_omitted: bool,
@@ -2058,6 +2094,7 @@ pub fn dump_config_with_sql(
             object_recursion: None,
             select_objects: None,
             native_versions: false,
+            source_policy: SourceOperationPolicy::Bounded,
             sink: None,
         },
     )
@@ -2069,6 +2106,10 @@ pub fn dump_config_with_sql(
 #[derive(Default)]
 #[doc(hidden)]
 pub struct DumpHooks {
+    /// Only an ordinary, explicitly selected source export/verification
+    /// opts into the source resource policy at the MOXCEL asset boundary.
+    /// Research and diagnostic callers retain the bounded default.
+    pub source_policy: SourceOperationPolicy,
     /// Capability-checked immutable Config rows, through the existing offline reader.
     pub rows_snapshot: Option<Arc<BTreeMap<String, Arc<Vec<u8>>>>>,
     /// The database handle to read with, whose connections the caller keeps
@@ -2201,8 +2242,37 @@ impl<'a> ConfigTable<'a> {
     /// Published names and whether their inventory was read without a generation marker.
     #[doc(hidden)]
     pub fn names_with_storage_view(&self) -> Result<(BTreeSet<String>, bool)> {
+        self.read_names(false)
+            .map(|(names, plain_active, _)| (names, plain_active))
+    }
+
+    /// Native selected-export names and an affirmative physical-empty proof.
+    /// An empty published view alone does not prove the absence of rows.
+    pub fn names_for_native_selection(&self) -> Result<(BTreeSet<String>, bool)> {
+        self.read_names(true)
+            .map(|(names, _, genuinely_empty)| (names, genuinely_empty))
+    }
+
+    fn read_names(&self, prove_empty: bool) -> Result<(BTreeSet<String>, bool, bool)> {
         let table = MssqlConfigurationTableRole::Current.sql_name();
         let headers = fetch_row_headers(self.sql, self.database, table, &BTreeSet::new())?;
+        let genuinely_empty = if prove_empty && self.main_configuration && headers.is_empty() {
+            if let Some(offline) = offline_rows::active() {
+                offline.genuinely_empty_main()
+            } else {
+                // The current census precedes installing any storage overlay.
+                // A malformed or unfinished nonempty stage is not empty.
+                fetch_row_headers(
+                    self.sql,
+                    self.database,
+                    MssqlConfigurationTableRole::Saved.sql_name(),
+                    &BTreeSet::new(),
+                )?
+                .is_empty()
+            }
+        } else {
+            false
+        };
         let plain_active = !self.main_configuration
             && !headers
                 .iter()
@@ -2218,6 +2288,7 @@ impl<'a> ConfigTable<'a> {
         Ok((
             headers.into_iter().map(|header| header.file_name).collect(),
             plain_active,
+            genuinely_empty,
         ))
     }
 
@@ -2899,6 +2970,7 @@ fn dump_config_inner(
             args.extract_metadata_xml,
             source_version,
             args.chart_series_names,
+            hooks.source_policy,
             args.collect_all_source_asset_diagnostics,
             model_export::requested(args.model_export, args.legacy_export),
             hooks.sink.clone(),
@@ -3158,6 +3230,7 @@ pub fn export_staged_state(
             true,
             source_version,
             MoxelChartSeriesAutomaticName::Stored,
+            SourceOperationPolicy::Source,
             false,
             model_export::requested(false, false),
             Some(sink),
@@ -3513,6 +3586,7 @@ pub fn export_storage_image_to_source(
         source_version,
         None,
         true,
+        SourceOperationPolicy::Bounded,
     )
 }
 
@@ -3525,18 +3599,38 @@ pub fn export_packed_cf_archive_to_source(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
 ) -> Result<StorageImageSourceExportReport> {
+    export_packed_cf_archive_to_source_with_policy(
+        archive,
+        output_dir,
+        overwrite,
+        source_version,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+/// Export a packed main CF archive under the caller's already selected
+/// source-operation resource policy. Explicit bounded callers are unchanged.
+#[doc(hidden)]
+pub fn export_packed_cf_archive_to_source_with_policy(
+    archive: PackedCfArchive,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    policy: SourceOperationPolicy,
+) -> Result<StorageImageSourceExportReport> {
     let (_, source_profile, entries) = archive.into_parts();
     let entries = entries
         .into_iter()
         .map(|entry| entry.into_parts())
         .collect();
-    export_packed_entries_to_source(
+    export_packed_entries_to_source_with_policy(
         source_profile.as_str(),
         entries,
         output_dir,
         overwrite,
         source_version,
         None,
+        policy,
     )
 }
 
@@ -3565,6 +3659,26 @@ pub fn export_packed_entries_to_source(
     overwrite: bool,
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
+) -> Result<StorageImageSourceExportReport> {
+    export_packed_entries_to_source_with_policy(
+        source_profile,
+        entries,
+        output_dir,
+        overwrite,
+        source_version,
+        foreign,
+        SourceOperationPolicy::Bounded,
+    )
+}
+
+fn export_packed_entries_to_source_with_policy(
+    source_profile: &str,
+    entries: Vec<(String, Vec<u8>)>,
+    output_dir: &Path,
+    overwrite: bool,
+    source_version: InfobaseConfigSourceVersion,
+    foreign: Option<&ForeignReferences>,
+    policy: SourceOperationPolicy,
 ) -> Result<StorageImageSourceExportReport> {
     let physical_entries = entries.len();
     let mut rows = Vec::with_capacity(physical_entries);
@@ -3597,6 +3711,7 @@ pub fn export_packed_entries_to_source(
         source_version,
         foreign,
         true,
+        policy,
     )
 }
 
@@ -3614,6 +3729,7 @@ fn export_direct_storage_rows_to_source(
     source_version: InfobaseConfigSourceVersion,
     foreign: Option<&ForeignReferences>,
     write_dump_info: bool,
+    source_policy: SourceOperationPolicy,
 ) -> Result<StorageImageSourceExportReport> {
     prepare_output_dir(output_dir, overwrite)?;
     // Reuses the same eligibility rule the streamed MSSQL pipeline uses
@@ -3649,6 +3765,7 @@ fn export_direct_storage_rows_to_source(
         false,
         write_dump_info && config_dump_info_plan.config_dump_info_eligible(),
         foreign,
+        source_policy,
     )?;
     let successful = dumped
         .rows
@@ -3684,8 +3801,10 @@ fn export_direct_storage_rows_to_source(
                     manifest.module_text_path.as_ref(),
                     manifest.source_asset_path.as_ref(),
                 ]
+                .into_iter()
+                .flatten()
+                .chain(&manifest.source_asset_extra_paths)
             })
-            .flatten()
             .cloned()
             .collect::<Vec<_>>();
         let note = export_entry_note(notes.get(&record.logical_name), &outputs);
@@ -3851,6 +3970,7 @@ fn dump_table_rows_eager(
         false,
         inventory_plan.config_dump_info_eligible(),
         None,
+        SourceOperationPolicy::Bounded,
     )
 }
 
@@ -3909,6 +4029,7 @@ struct DumpRowContext<'a> {
     table: &'a str,
     source_version: InfobaseConfigSourceVersion,
     chart_series_names: MoxelChartSeriesAutomaticName,
+    moxel_source_policy: SourceOperationPolicy,
     empty_dcs_picture: ibcmd_schema::dcs_picture_values::EmptyPictureSpelling,
     write_binary_rows: bool,
     inflate: bool,
@@ -4059,6 +4180,7 @@ fn dump_table_rows_with_options(
         false,
         false,
         None,
+        SourceOperationPolicy::Bounded,
     )
 }
 
@@ -4084,6 +4206,7 @@ fn dump_table_rows_with_collect_all_source_asset_diagnostics(
         true,
         false,
         None,
+        SourceOperationPolicy::Bounded,
     )
 }
 
@@ -4103,6 +4226,7 @@ fn dump_table_rows_with_options_mode(
     collect_all_source_asset_diagnostics: bool,
     generate_config_dump_info: bool,
     foreign: Option<&ForeignReferences>,
+    moxel_source_policy: SourceOperationPolicy,
 ) -> Result<DumpedTable> {
     let table_dir = output_dir.join(table);
     if write_binary_rows {
@@ -4658,6 +4782,7 @@ fn dump_table_rows_with_options_mode(
         table,
         source_version,
         chart_series_names: MoxelChartSeriesAutomaticName::Stored,
+        moxel_source_policy,
         empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,
@@ -5013,6 +5138,7 @@ fn dump_table_rows_streamed(
     extract_metadata_xml: bool,
     source_version: InfobaseConfigSourceVersion,
     chart_series_names: MoxelChartSeriesAutomaticName,
+    moxel_source_policy: SourceOperationPolicy,
     collect_all_source_asset_diagnostics: bool,
     model_export: bool,
     sink: Option<Arc<dyn FileSink>>,
@@ -5645,7 +5771,10 @@ fn dump_table_rows_streamed(
         .iter()
         .map(|row| (row.file_name.as_str(), row))
         .collect::<BTreeMap<_, _>>();
-    let eds_export = (extract_metadata_xml && !inventory_only)
+    // ConfigDumpInfo also needs the typed EDS owner's inline names (Function,
+    // Field, Resource, Dimension). Its inventory-only view already fetched
+    // every descriptor, so build the same name index without fetching bodies.
+    let eds_export = extract_metadata_xml
         .then(|| eds_export::build(&index_metadata_texts, source_version.as_str()))
         .flatten();
     let index_part_started = Instant::now();
@@ -6520,6 +6649,7 @@ fn dump_table_rows_streamed(
         table,
         source_version,
         chart_series_names,
+        moxel_source_policy,
         empty_dcs_picture: export_empty_dcs_picture_spelling(),
         write_binary_rows,
         inflate,
@@ -6721,6 +6851,7 @@ fn dump_table_rows_streamed(
             ]
             .into_iter()
             .flatten()
+            .chain(row.source_asset_extra_paths.iter().map(String::as_str))
         }))?;
         for row in &manifests {
             additional_help_assets +=
@@ -7158,7 +7289,7 @@ fn collect_root_family_kinds(text: &str, kinds: &mut BTreeMap<String, &'static s
     };
     if fields.len() >= 2
         && let Some(kind) =
-            ibcmd_compiler::compiler::root::configuration_family_kind(fields[0].trim())
+            ibcmd_metadata_model::metadata_model::root::configuration_family_kind(fields[0].trim())
         && fields[1].trim().parse::<usize>().ok() == Some(fields.len() - 2)
     {
         for child in &fields[2..] {
@@ -7314,6 +7445,7 @@ fn build_direct_code14_form_source_reference_index(
         return BTreeMap::new();
     }
 
+    let eds_dirs = eds_export::owner_dirs(rows);
     let mut owner_paths_by_ref = BTreeMap::<String, BTreeSet<PathBuf>>::new();
     for row in rows {
         if is_form_metadata_text(&row.text, &row.file_name)
@@ -7332,7 +7464,9 @@ fn build_direct_code14_form_source_reference_index(
         let Some(references) = owned_form_uuid_values_matching(&row.text, &form_uuids) else {
             continue;
         };
-        let owner_path = PathBuf::from(folder).join(sanitize_source_path_segment(&header.name));
+        let owner_path = eds_dirs.get(&header.uuid).cloned().unwrap_or_else(|| {
+            PathBuf::from(folder).join(sanitize_source_path_segment(&header.name))
+        });
         for reference in references {
             owner_paths_by_ref
                 .entry(reference)
@@ -7833,6 +7967,7 @@ fn dump_table_row_bytes(
 
     let mut source_asset_rows = 0;
     let mut emitted_help = false;
+    let mut source_asset_extra_paths = Vec::new();
     let mut source_assets = SourceAssetCompletenessReport::default();
     let source_asset_relative = if metadata_xml_relative.is_none() {
         let started = Instant::now();
@@ -7865,8 +8000,15 @@ fn dump_table_row_bytes(
                     }
                     WrittenSourceAsset::Emitted {
                         primary_path,
+                        additional_paths,
                         diagnostics,
-                    } => (Some(true), primary_path, diagnostics, None),
+                    } => {
+                        source_asset_extra_paths = additional_paths
+                            .into_iter()
+                            .map(|path| path.to_string_lossy().replace('\\', "/"))
+                            .collect();
+                        (Some(true), primary_path, diagnostics, None)
+                    }
                     WrittenSourceAsset::OpaqueNotEmitted {
                         primary_path,
                         diagnostics,
@@ -8057,6 +8199,7 @@ fn dump_table_row_bytes(
             module_text_path: module_text_relative,
             metadata_xml_path: metadata_xml_relative,
             source_asset_path: source_asset_relative,
+            source_asset_extra_paths,
             emitted_help,
             native_source_asset_omitted: source_assets.native_omitted != 0,
         },
@@ -11174,6 +11317,7 @@ struct ChartOfCalculationTypesProperties {
     execute_after_write_data_history_version_processing: bool,
     child_objects: Vec<MetadataChildObject>,
     child_forms: Vec<String>,
+    child_templates: Vec<String>,
 }
 
 struct ChartOfCharacteristicTypesProperties {
@@ -11957,6 +12101,7 @@ struct TaskProperties {
     child_tabular_sections: Vec<MetadataChildObject>,
     child_forms: Vec<String>,
     addressing_attributes: Vec<TaskAddressingAttribute>,
+    child_templates: Vec<String>,
     child_commands: Vec<MetadataChildCommand>,
 }
 
@@ -14528,7 +14673,7 @@ fn extract_metadata_source_xml_from_text_row_with_owner_graph_diagnostic(
             type_index,
             object_refs,
             metadata_object_refs,
-            form_refs,
+            (form_refs, template_refs),
             owner_graph_diagnostic,
         )?;
         format_task_source_xml(header, &task, source_version, type_set_leaves)?.into_bytes()
@@ -14714,7 +14859,7 @@ fn extract_metadata_source_xml_from_text_row_with_owner_graph_diagnostic(
             type_index,
             object_refs,
             metadata_object_refs,
-            form_refs,
+            (form_refs, template_refs),
         ) {
             StrictMetadataRoot::Parsed(chart) => {
                 strict_chart_root_formatted = true;
@@ -26377,8 +26522,9 @@ fn parse_chart_of_calculation_types_properties_from_text(
     type_index: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
     metadata_object_refs: &BTreeMap<String, String>,
-    form_refs: &BTreeMap<String, FormSourceReference>,
+    owned_refs: OwnedResourceRefs<'_>,
 ) -> StrictMetadataRoot<ChartOfCalculationTypesProperties> {
+    let (form_refs, template_refs) = owned_refs;
     let Some(root) = split_information_register_braced_fields(text.trim_start_matches('\u{feff}'))
     else {
         return StrictMetadataRoot::Unsupported;
@@ -26422,15 +26568,45 @@ fn parse_chart_of_calculation_types_properties_from_text(
     // Collection 0 holds the chart's tabular sections and collection 1 its own
     // attributes; both used to be required empty, which sent every chart that
     // declares either to the property-less default-list-form fallback.
-    // Collections 2 and 3 (the reserved family and the templates) stay
-    // required-empty: they are empty on all three charts of the stand and no
-    // observation names them.
-    if collections[2..4]
+    // An unrepresented command collection is still refused. Template
+    // membership is bound through the same typed schema and canonical paths
+    // used for the other reference owners.
+    let Some(schema) =
+        ibcmd_restructure::descriptor::layout(OwnedFormFamily::ChartOfCalculationTypes.as_str())
+    else {
+        return StrictMetadataRoot::Invalid;
+    };
+    if expected_collections
         .iter()
-        .any(|collection| !collection.is_empty())
+        .zip(&collections)
+        .any(|(class, members)| {
+            !members.is_empty()
+                && schema.collections.iter().any(|(id, role)| {
+                    id == class && matches!(role, ibcmd_restructure::descriptor::Coll::Commands(_))
+                })
+        })
     {
         return StrictMetadataRoot::Invalid;
     }
+    let has_templates = expected_collections
+        .iter()
+        .zip(&collections)
+        .any(|(class, values)| {
+            *class == ibcmd_restructure::descriptor::TEMPLATES && !values.is_empty()
+        });
+    let child_templates = if has_templates {
+        let Some(names) = strict_reference_owner_templates(
+            OwnedFormFamily::ChartOfCalculationTypes.as_str(),
+            text,
+            &header.name,
+            template_refs,
+        ) else {
+            return StrictMetadataRoot::Invalid;
+        };
+        names
+    } else {
+        Vec::new()
+    };
 
     // A known full record requires complete properties and child ownership.
     parse_chart_of_calculation_types_properties(
@@ -26443,7 +26619,10 @@ fn parse_chart_of_calculation_types_properties_from_text(
         metadata_object_refs,
         form_refs,
     )
-    .map(StrictMetadataRoot::Parsed)
+    .map(|mut chart| {
+        chart.child_templates = child_templates;
+        StrictMetadataRoot::Parsed(chart)
+    })
     .unwrap_or(StrictMetadataRoot::Invalid)
 }
 
@@ -26727,6 +26906,7 @@ fn parse_chart_of_calculation_types_properties(
         ))?,
         child_objects,
         child_forms,
+        child_templates: Vec::new(),
     })
 }
 
@@ -32079,9 +32259,10 @@ fn parse_task_properties_from_text(
     type_index: &BTreeMap<String, String>,
     object_refs: &BTreeMap<String, String>,
     metadata_object_refs: &BTreeMap<String, String>,
-    form_refs: &BTreeMap<String, FormSourceReference>,
+    owned_refs: OwnedResourceRefs<'_>,
     owner_graph_diagnostic: &mut Option<MetadataSourceExtractionDiagnostic>,
 ) -> Option<TaskProperties> {
+    let (form_refs, template_refs) = owned_refs;
     let header = parse_metadata_header_from_text(text, uuid)?;
     let root = split_information_register_braced_fields(text.trim_start_matches('\u{feff}'))?;
     if root.len() != 9 || root.first()?.trim() != "1" || root.get(2)?.trim() != "6" {
@@ -32108,9 +32289,27 @@ fn parse_task_properties_from_text(
         .iter()
         .map(|collection| collection.marker.clone())
         .collect::<BTreeSet<_>>();
-    if collection_markers.len() != collections.len() || !collections.first()?.items.is_empty() {
+    if collection_markers.len() != collections.len() {
         return None;
     }
+    let child_templates = if collections.first()?.items.is_empty() {
+        Vec::new()
+    } else {
+        let schema = ibcmd_restructure::descriptor::layout(OwnedFormFamily::Task.as_str())?;
+        if !collections
+            .iter()
+            .map(|collection| collection.marker.as_str())
+            .eq(schema.collections.iter().map(|(class, _)| *class))
+        {
+            return None;
+        }
+        strict_reference_owner_templates(
+            OwnedFormFamily::Task.as_str(),
+            text,
+            &header.name,
+            template_refs,
+        )?
+    };
 
     let generated_types = parse_task_generated_types(&fields, &header.name)?;
     let form_uuids = parse_task_form_uuids(&collections.get(1)?.items)?;
@@ -32392,6 +32591,7 @@ fn parse_task_properties_from_text(
         child_tabular_sections,
         child_forms,
         addressing_attributes,
+        child_templates,
         child_commands,
     })
 }
@@ -34550,26 +34750,11 @@ fn parse_constant_properties_from_text(
 ) -> Option<ConstantProperties> {
     let marker = format!("{{1,0,{uuid}}}");
     let marker_start = text.find(&marker)?;
-    // A constant may declare more than one type: `do`
-    // `Constants/ОтветственныйЗаУдалениеНеактивныхВерсий` and
-    // `СотрудникДляЗаданияРаспознавания` each name two catalogs and the
-    // platform writes both inside one `<Type>` element. Of the 3 378
-    // constants on the stand those two are the only ones with more than one,
-    // and both name references only. A set that mixes in a qualifier-bearing
-    // primitive would also have to place its `<v8:StringQualifiers>` and
-    // friends somewhere inside that one element; nothing on the stand shows
-    // where, so such a set still fails closed rather than guessing.
+    // A Constant uses the same complete type pattern as other metadata
+    // fields. The typed source compiler and model writer support unions;
+    // the container export must not omit these valid descriptors.
     let value_types = parse_typed_metadata_value_types_before(text, marker_start, type_index)?;
-    if value_types.is_empty()
-        || (value_types.len() > 1
-            && !value_types.iter().all(|value_type| {
-                matches!(
-                    value_type,
-                    ConstantValueType::Reference { .. }
-                        | ConstantValueType::ReferenceTypeSet { .. }
-                )
-            }))
-    {
+    if value_types.is_empty() {
         return None;
     }
 
@@ -39715,6 +39900,7 @@ fn format_chart_of_calculation_types_source_xml(
             escape_xml_element_text(form)
         ));
     }
+    ibcmd_xml::append_owned_template_elements(&mut children, &chart.child_templates).ok()?;
     insert_metadata_child_objects_or_empty_xml(&mut xml, "ChartOfCalculationTypes", &children);
     Some(xml)
 }
@@ -40949,6 +41135,7 @@ fn format_task_source_xml(
             && task.child_tabular_sections.is_empty()
             && task.child_forms.is_empty()
             && task.addressing_attributes.is_empty()
+            && task.child_templates.is_empty()
             && task.child_commands.is_empty()
         {
             xml.insert_str(index, "\t\t<ChildObjects/>\r\n");
@@ -40969,6 +41156,8 @@ fn format_task_source_xml(
             for attribute in &task.addressing_attributes {
                 push_task_addressing_attribute_xml(&mut child_objects, attribute, type_set_leaves);
             }
+            ibcmd_xml::append_owned_template_elements(&mut child_objects, &task.child_templates)
+                .ok()?;
             for command in &task.child_commands {
                 push_metadata_child_command_xml(&mut child_objects, command);
             }
@@ -45582,12 +45771,9 @@ fn format_constant_types_xml(value_types: &[ConstantValueType]) -> String {
     if let [value_type] = value_types {
         return format_constant_type_xml(value_type);
     }
-    let mut xml = "\t\t\t<Type>\r\n".to_string();
-    for value_type in value_types {
-        xml.push_str(&format_constant_type_member_xml(value_type));
-    }
-    xml.push_str("\t\t\t</Type>\r\n");
-    xml
+    // The shared type-description writer emits all type names first and
+    // then the qualifiers, matching the typed model's union representation.
+    format_metadata_types_xml(value_types)
 }
 
 fn format_constant_type_xml(value_type: &ConstantValueType) -> String {

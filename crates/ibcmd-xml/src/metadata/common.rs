@@ -340,6 +340,12 @@ impl MetadataEnvelope {
     pub const fn external_source_binding(&self) -> Option<super::package::ExternalSourceBinding> {
         self.external_binding
     }
+    /// Moves the already validated model out without cloning its owned fields.
+    /// The source preservation envelope is consumed; this does not re-decode it.
+    pub fn into_model_parts(self) -> (CanonicalObject, Vec<CanonicalObject>) {
+        (self.root, self.descendants)
+    }
+
     pub fn root(&self) -> &CanonicalObject {
         &self.root
     }
@@ -535,7 +541,10 @@ pub fn decode_source_metadata_envelope_with_policy(
     }
     let references: &[&str] = match family.as_str() {
         "Subsystem" => &["Subsystem"],
-        "ExternalDataSource" => &["Table"],
+        ibcmd_schema::external_data_source::KIND
+        | ibcmd_schema::external_data_source_children::CUBE_KIND => {
+            ibcmd_schema::external_data_source_children::standalone_child_kinds(family.as_str())
+        }
         "FilterCriterion" => &["Form"],
         "CalculationRegister" => &["Form", "Template", "Recalculation"],
         "Catalog"
@@ -1746,7 +1755,7 @@ pub(super) fn uuid_attr(e: &XmlElement) -> Result<ObjectUuid, MetadataDecodeErro
 pub(super) fn element_text(e: &XmlElement) -> Result<Option<String>, MetadataDecodeError> {
     element_text_with_policy(e, SourceOperationPolicy::Bounded)
 }
-fn element_text_with_policy(
+pub(super) fn element_text_with_policy(
     e: &XmlElement,
     policy: SourceOperationPolicy,
 ) -> Result<Option<String>, MetadataDecodeError> {
@@ -3148,6 +3157,8 @@ mod tests {
             ("Subsystem", "Subsystem"),
             ("CalculationRegister", "Recalculation"),
             ("ExternalDataSource", "Table"),
+            ("ExternalDataSource", "Cube"),
+            ("Cube", "DimensionTable"),
             ("FilterCriterion", "Form"),
         ] {
             let source = format!(

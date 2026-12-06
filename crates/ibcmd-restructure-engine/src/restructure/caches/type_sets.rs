@@ -73,6 +73,70 @@ pub const FAMILIES: &[(&str, &[(&str, u32)])] = &[
     ),
 ];
 
+const SEQUENCE_FAMILIES: &[(&str, &[(&str, u32)])] = &[(
+    ibcmd_restructure::schema::sequence_layout::RECORD_SET_TYPE_SET,
+    &[(
+        ibcmd_restructure::schema::sequence_layout::KIND,
+        ibcmd_restructure::schema::sequence_layout::RECORD_SET_SLOT,
+    )],
+)];
+
+type Family = (&'static str, &'static [(&'static str, u32)]);
+
+const INFORMATION_REGISTER_FAMILIES: &[Family] = &[(
+    ibcmd_restructure::schema::information_register_layout::RECORD_SET_TYPE_SET,
+    &[(
+        ibcmd_restructure::schema::information_register_layout::KIND,
+        ibcmd_restructure::schema::information_register_layout::RECORD_SET_SLOT,
+    )],
+)];
+const ACCUMULATION_REGISTER_FAMILIES: &[Family] = &[(
+    ibcmd_restructure::schema::accumulation_register_layout::RECORD_SET_TYPE_SET,
+    &[(
+        ibcmd_restructure::schema::accumulation_register_layout::KIND,
+        ibcmd_restructure::schema::accumulation_register_layout::RECORD_SET_SLOT,
+    )],
+)];
+const CALCULATION_REGISTER_FAMILIES: &[Family] = &[(
+    ibcmd_restructure::schema::calculation_layout::REGISTER_SET,
+    &[(
+        ibcmd_restructure::schema::calculation_layout::REGISTER_KIND,
+        ibcmd_restructure::schema::calculation_layout::REGISTER_SET_SLOT,
+    )],
+)];
+use ibcmd_restructure::schema::business_task_layout as bt;
+const PROCESS_TASK_FAMILIES: &[Family] = &[
+    (bt::PROCESS_REF_SET, &[(bt::BUSINESS_PROCESS, bt::REF_SLOT)]),
+    (
+        bt::POINT_REF_SET,
+        &[(bt::BUSINESS_PROCESS, bt::POINT_REF_SLOT)],
+    ),
+    (
+        bt::PROCESS_OBJECT_SET,
+        &[(bt::BUSINESS_PROCESS, bt::OBJECT_SLOT)],
+    ),
+    (bt::TASK_REF_SET, &[(bt::TASK, bt::REF_SLOT)]),
+    (bt::TASK_OBJECT_SET, &[(bt::TASK, bt::OBJECT_SLOT)]),
+];
+const ACCOUNTING_REGISTER_FAMILIES: &[Family] = &[(
+    ibcmd_restructure::schema::accounting_register_layout::RECORD_SET_TYPE_SET,
+    &[(
+        ibcmd_restructure::schema::accounting_register_layout::KIND,
+        ibcmd_restructure::schema::accounting_register_layout::RECORD_SET_SLOT,
+    )],
+)];
+
+pub(crate) fn families() -> impl Iterator<Item = &'static Family> {
+    FAMILIES
+        .iter()
+        .chain(SEQUENCE_FAMILIES)
+        .chain(INFORMATION_REGISTER_FAMILIES)
+        .chain(ACCUMULATION_REGISTER_FAMILIES)
+        .chain(CALCULATION_REGISTER_FAMILIES)
+        .chain(PROCESS_TASK_FAMILIES)
+        .chain(ACCOUNTING_REGISTER_FAMILIES)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeSets {
     /// `(set uuid, members)` in row order. A member is `{"#",<type id>}`, or a primitive type
@@ -139,7 +203,7 @@ impl TypeSets {
     /// Adds the generated types of a new object of `kind`. `types` are `(index, TypeId)`.
     /// A set that is not sorted is refused (only sorted sets are understood).
     pub fn add_object(&mut self, kind: &str, types: &[(u32, String)]) -> Result<()> {
-        for (set, families) in FAMILIES {
+        for (set, families) in families() {
             for (family_kind, index) in *families {
                 if *family_kind != kind {
                     continue;

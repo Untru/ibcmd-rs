@@ -36,9 +36,18 @@ use quick_xml::Reader;
 use quick_xml::escape::{resolve_xml_entity, unescape};
 use quick_xml::events::{BytesStart, Event};
 
+use ibcmd_compiler_families::compiler::{
+    bodies::mxl::{
+        MOXCEL_HEADER, verify_compatible_mxl_plain_with_policy,
+        verify_evidenced_mxl_plain_with_policy,
+    },
+    families::template_payload,
+};
+use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
 use ibcmd_metadata_blob::{MetadataSourceContext, SpreadsheetNumberFormatHint};
 use ibcmd_metadata_source::MetadataSource;
 use ibcmd_module_blob::{PackedRawDeflatedBlob, deflate_raw, hex_sha256};
+use ibcmd_schema::spreadsheet_language::MoxelLanguageWriteProfile;
 
 const NIL_UUID: &str = "00000000-0000-0000-0000-000000000000";
 const CELL_LINE_KIND: &str = "f527dc88-1d39-40b3-bcbb-d98b690ead68";
@@ -54,11 +63,24 @@ const WINDOWS_COLORS_NS: &str = "http://v8.1c.ru/8.1/data/ui/colors/windows";
 const CURRENT_CONFIG_NS: &str = "http://v8.1c.ru/8.1/data/enterprise/current-config";
 const SYSTEM_FONTS_NS: &str = "http://v8.1c.ru/8.1/data/ui/fonts/system";
 
-/// The stored body of a `Template.xml`, from `{8,` to the closing brace, with
-/// the platform's line layout (CRLF before every `{` but the first and before
-/// a `}` that closes right behind another).
+/// Historical stored-row compatibility representation, from `{8,` to the
+/// closing brace, with the platform's line layout. This preserves the
+/// separately observed nonzero-language-flag profile for raw body research;
+/// the public XML-to-blob packer instead uses fresh configuration import.
 #[doc(hidden)]
 pub fn write_native_moxel_body(xml: &[u8], source: Option<&dyn MetadataSource>) -> Result<String> {
+    write_native_moxel_body_with_language_profile(
+        xml,
+        source,
+        MoxelLanguageWriteProfile::HistoricalStoredBody,
+    )
+}
+
+fn write_native_moxel_body_with_language_profile(
+    xml: &[u8],
+    source: Option<&dyn MetadataSource>,
+    language_profile: MoxelLanguageWriteProfile,
+) -> Result<String> {
     // Element spans index the text behind the byte-order mark.
     let xml = xml.strip_prefix(b"\xef\xbb\xbf").unwrap_or(xml);
     let root = parse_dom(xml)?;
@@ -70,7 +92,7 @@ pub fn write_native_moxel_body(xml: &[u8], source: Option<&dyn MetadataSource>) 
     }
     let source_text = std::str::from_utf8(xml).context("SpreadsheetDocument XML is not UTF-8")?;
     let document = Document::collect(&root, source_text)?;
-    let mut writer = BodyWriter::new(&document, source);
+    let mut writer = BodyWriter::new(&document, source, language_profile);
     let body = writer.write()?;
     Ok(layout(&body).replace('\n', "\r\n"))
 }
@@ -92,10 +114,26 @@ pub fn pack_moxel_spreadsheet_blob_from_xml_with_source(
 pub fn pack_moxel_spreadsheet_blob_from_xml_with_source_and_hint(
     xml: &[u8],
     source: Option<&MetadataSourceContext>,
+    number_format_hint: Option<&SpreadsheetNumberFormatHint>,
+) -> Result<PackedRawDeflatedBlob> {
+    pack_moxel_spreadsheet_blob_for_configuration_xml_import(xml, source, number_format_hint)
+}
+
+/// Fresh configuration XML import, including CF bootstrap. Unlike the
+/// historical stored-row writer, this route has its own native language
+/// envelope evidence. Partial import can separately preserve an unchanged
+/// existing language record after compilation.
+pub(crate) fn pack_moxel_spreadsheet_blob_for_configuration_xml_import(
+    xml: &[u8],
+    source: Option<&MetadataSourceContext>,
     _number_format_hint: Option<&SpreadsheetNumberFormatHint>,
 ) -> Result<PackedRawDeflatedBlob> {
     let source = source.map(|source| source as &dyn MetadataSource);
-    let body = crate::compiler::bodies::mxl_native::write_native_moxel_body(xml, source)?;
+    let body = write_native_moxel_body_with_language_profile(
+        xml,
+        source,
+        MoxelLanguageWriteProfile::ConfigurationXmlImport,
+    )?;
     let plain = format!("MOXCEL\0\u{8}\0\u{1}\0\u{c}\0\u{feff}{body}");
     let blob = deflate_raw(plain.as_bytes())?;
     let output_sha256 = hex_sha256(&blob);
@@ -104,6 +142,75 @@ pub fn pack_moxel_spreadsheet_blob_from_xml_with_source_and_hint(
         plain_bytes: plain.len(),
         output_sha256,
     })
+}
+
+fn source_parts(
+    parts: &[&[u8]],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>> {
+    check()?;
+    let length = parts.iter().try_fold(0usize, |total, part| {
+        total
+            .checked_add(part.len())
+            .ok_or(StorageBuildError::RetainedByteCountOverflow)
+    })?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(length)
+        .map_err(|error| StorageBuildError::AllocationFailed {
+            resource: "spreadsheet template bytes",
+            reason: error.to_string(),
+        })?;
+    for part in parts {
+        for chunk in part.chunks(8192) {
+            check()?;
+            result.extend_from_slice(chunk);
+        }
+    }
+    check()?;
+    Ok(result)
+}
+
+fn pack_source_plain(
+    plain: &[u8],
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>> {
+    let packed =
+        ibcmd_module_blob::deflate_raw_checked(plain, &mut || check().map_err(anyhow::Error::new))?;
+    template_payload::verify_exact_text_source(&packed, plain, check)?;
+    Ok(packed)
+}
+
+/// Ordinary main-source staging uses the same spreadsheet writer and exact
+/// grammar, but not the standalone DEFLATE expansion budget. Only the
+/// explicit Source adapter selects this path.
+pub fn compile_spreadsheet_template_with_policy(
+    xml: &[u8],
+    source: Option<&MetadataSourceContext>,
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>> {
+    check()?;
+    if policy == SourceOperationPolicy::Bounded {
+        return Ok(super::template::compile_evidenced_template(
+            super::template::TemplateKind::SpreadsheetDocument,
+            super::template::TemplateSource::Spreadsheet {
+                xml,
+                source,
+                number_format_hint: None,
+            },
+        )?);
+    }
+    let body = write_native_moxel_body_with_language_profile(
+        xml,
+        source.map(|source| source as &dyn MetadataSource),
+        MoxelLanguageWriteProfile::ConfigurationXmlImport,
+    )?;
+    check()?;
+    let plain = source_parts(&[MOXCEL_HEADER, b"\xef\xbb\xbf", body.as_bytes()], check)?;
+    verify_evidenced_mxl_plain_with_policy(&plain, policy)?;
+    check()?;
+    pack_source_plain(&plain, check)
 }
 
 /// A target-aware template patch must validate the complete compressed row,
@@ -142,15 +249,48 @@ pub fn inflate_template_patch(blob: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[doc(hidden)]
+pub fn inflate_template_patch_with_policy(
+    blob: &[u8],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>> {
+    check()?;
+    if policy == SourceOperationPolicy::Bounded {
+        inflate_template_patch(blob)
+    } else {
+        Ok(template_payload::decode_text_source(blob, check)?)
+    }
+}
+
+#[doc(hidden)]
 pub fn preserve_identical_template_blob(base: &[u8], compiled: &[u8]) -> Result<Vec<u8>> {
-    let base_plain = inflate_template_patch(base)?;
-    let compiled_plain = inflate_template_patch(compiled)?;
-    Ok(if base_plain == compiled_plain {
+    preserve_identical_template_blob_with_policy(
+        base,
+        compiled,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+#[doc(hidden)]
+pub fn preserve_identical_template_blob_with_policy(
+    base: &[u8],
+    compiled: &[u8],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>> {
+    let base_plain = inflate_template_patch_with_policy(base, policy, check)?;
+    let compiled_plain = inflate_template_patch_with_policy(compiled, policy, check)?;
+    let selected = if base_plain == compiled_plain {
         base
     } else {
         compiled
+    };
+    if policy == SourceOperationPolicy::Source {
+        source_parts(&[selected], check)
+    } else {
+        Ok(selected.to_vec())
     }
-    .to_vec())
 }
 
 /// Native partial spreadsheet imports retain the stored language flags, which
@@ -159,18 +299,34 @@ pub fn preserve_identical_template_blob(base: &[u8], compiled: &[u8]) -> Result<
 /// inherit the old record; an intentional language edit keeps the new record.
 #[doc(hidden)]
 pub fn preserve_spreadsheet_language(base: &[u8], compiled: &[u8]) -> Result<Vec<u8>> {
-    use crate::compiler::families::native::{outline, required_list, required_token};
+    preserve_spreadsheet_language_with_policy(
+        base,
+        compiled,
+        SourceOperationPolicy::Bounded,
+        &mut || Ok(()),
+    )
+}
+
+#[doc(hidden)]
+pub fn preserve_spreadsheet_language_with_policy(
+    base: &[u8],
+    compiled: &[u8],
+    policy: SourceOperationPolicy,
+    check: &mut dyn FnMut() -> Result<(), StorageBuildError>,
+) -> Result<Vec<u8>> {
+    use crate::compiler::families::native::{outline_with_policy, required_list, required_token};
     use ibcmd_form_body::record_text::scan_braced_fields;
     const HEADER: &[u8] = b"MOXCEL\0\x08\0\x01\0\x0c\0";
     const BOM: &[u8] = b"\xef\xbb\xbf";
     fn language(
         plain: &[u8],
+        policy: SourceOperationPolicy,
     ) -> Result<(
         &str,
         std::ops::Range<usize>,
         Vec<crate::compiler::families::native::NativeValue>,
     )> {
-        super::mxl::decode_inflated_compatible_mxl(plain)?;
+        verify_compatible_mxl_plain_with_policy(plain, policy)?;
         ensure!(
             plain.starts_with(HEADER),
             "template language patch requires the native MOXCEL header"
@@ -180,7 +336,7 @@ pub fn preserve_spreadsheet_language(base: &[u8], compiled: &[u8]) -> Result<Vec
             body.starts_with(BOM),
             "template language patch requires UTF-8 BOM"
         );
-        let parsed = outline(body, 4, 0)?;
+        let parsed = outline_with_policy(body, 4, 0, policy)?;
         ensure!(
             parsed.head[0].as_token() == Some("8")
                 && parsed.head[1].as_token() == Some("1")
@@ -216,14 +372,34 @@ pub fn preserve_spreadsheet_language(base: &[u8], compiled: &[u8]) -> Result<Vec
         let spans = scan_braced_fields(text, 0)?;
         Ok((text, spans[3].clone(), settings))
     }
-    let base_plain = inflate_template_patch(base)?;
-    let compiled_plain = inflate_template_patch(compiled)?;
-    let (base_text, base_range, base_settings) = language(&base_plain)?;
-    let (compiled_text, compiled_range, compiled_settings) = language(&compiled_plain)?;
+    let base_plain = inflate_template_patch_with_policy(base, policy, check)?;
+    let compiled_plain = inflate_template_patch_with_policy(compiled, policy, check)?;
+    let (base_text, base_range, base_settings) = language(&base_plain, policy)?;
+    check()?;
+    let (compiled_text, compiled_range, compiled_settings) = language(&compiled_plain, policy)?;
+    check()?;
     if base_settings != compiled_settings
         || base_text[base_range.clone()] == compiled_text[compiled_range.clone()]
     {
-        return Ok(compiled.to_vec());
+        return if policy == SourceOperationPolicy::Source {
+            source_parts(&[compiled], check)
+        } else {
+            Ok(compiled.to_vec())
+        };
+    }
+    if policy == SourceOperationPolicy::Source {
+        let patched = source_parts(
+            &[
+                &compiled_plain[..HEADER.len() + BOM.len()],
+                &compiled_text.as_bytes()[..compiled_range.start],
+                &base_text.as_bytes()[base_range],
+                &compiled_text.as_bytes()[compiled_range.end..],
+            ],
+            check,
+        )?;
+        verify_compatible_mxl_plain_with_policy(&patched, policy)?;
+        check()?;
+        return pack_source_plain(&patched, check);
     }
     let mut text = compiled_text.to_owned();
     text.replace_range(compiled_range, &base_text[base_range]);
@@ -777,6 +953,7 @@ impl ContentPool {
 struct BodyWriter<'a, 'd> {
     document: &'a Document<'d>,
     source: Option<&'a dyn MetadataSource>,
+    language_profile: MoxelLanguageWriteProfile,
     formats: IdentityPool,
     fonts: IdentityPool,
     lines: IdentityPool,
@@ -793,10 +970,15 @@ struct BodyWriter<'a, 'd> {
 }
 
 impl<'a, 'd> BodyWriter<'a, 'd> {
-    fn new(document: &'a Document<'d>, source: Option<&'a dyn MetadataSource>) -> Self {
+    fn new(
+        document: &'a Document<'d>,
+        source: Option<&'a dyn MetadataSource>,
+        language_profile: MoxelLanguageWriteProfile,
+    ) -> Self {
         Self {
             document,
             source,
+            language_profile,
             formats: IdentityPool::default(),
             fonts: IdentityPool::default(),
             lines: IdentityPool::default(),
@@ -1002,7 +1184,11 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
 
     fn language(&self, out: &mut Out) -> Result<()> {
         let Some(settings) = self.document.language else {
-            out.record("{\"#\",\"\",1,1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",0}");
+            let flags = self.language_profile.flags(1);
+            out.record(&format!(
+                "{{\"#\",\"\",{},1,\"#\",\"Язык по умолчанию\",\"Язык по умолчанию\",{}}}",
+                flags.leading, flags.trailing,
+            ));
             return Ok(());
         };
         settings.only_children(
@@ -1012,7 +1198,14 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
         let current = settings.text_of("currentLanguage").unwrap_or_default();
         let default = settings.text_of("defaultLanguage").unwrap_or_default();
         let infos = settings.children_named("languageInfo").collect::<Vec<_>>();
-        let mut record = format!("{{{},{},1,{}", quote(current), quote(default), infos.len());
+        let flags = self.language_profile.flags(infos.len());
+        let mut record = format!(
+            "{{{},{},{},{}",
+            quote(current),
+            quote(default),
+            flags.leading,
+            infos.len()
+        );
         for info in &infos {
             info.only_children(&["id", "code", "description"], "languageInfo")?;
             record.push_str(&format!(
@@ -1022,10 +1215,7 @@ impl<'a, 'd> BodyWriter<'a, 'd> {
                 quote(info.text_of("description").unwrap_or_default())
             ));
         }
-        // What a load from XML stores behind the descriptors: 0 for a
-        // single language and 1 for several, over every БСП row and every ERP
-        // УХ row that carries the load's own leading 1.
-        record.push_str(if infos.len() > 1 { ",1}" } else { ",0}" });
+        record.push_str(&format!(",{}}}", flags.trailing));
         out.record(&record);
         Ok(())
     }
@@ -3403,8 +3593,14 @@ mod tests {
         let compiled =
             super::super::mxl::compile_evidenced_mxl(&patch_fixture("spreadsheet.xml"), None, None)
                 .unwrap();
-        assert_eq!(inflate_template_patch(&compiled).unwrap(), own_plain);
         assert_ne!(own_plain, native_plain); // actual pre-fix compiler output
+        // The original partial-update regression still has its real
+        // pre-fix payload; its language-preservation contract is unchanged.
+        let old_result = preserve_spreadsheet_language(&base, &old_own).unwrap();
+        assert_eq!(inflate_template_patch(&old_result).unwrap(), native_plain);
+        // Fresh XML compilation now has the separately measured native
+        // import flags before the target-aware partial preservation step.
+        assert_eq!(inflate_template_patch(&compiled).unwrap(), native_plain);
         let result = preserve_spreadsheet_language(&base, &compiled).unwrap();
         assert_eq!(inflate_template_patch(&result).unwrap(), native_plain);
         assert_ne!(
@@ -3416,6 +3612,10 @@ mod tests {
             preserve_spreadsheet_language(&base, &native).unwrap(),
             native
         );
+        // Historical nonzero flags are still retained when their public
+        // language settings have not changed. Only the tuple is restored.
+        let historical = preserve_spreadsheet_language(&old_own, &compiled).unwrap();
+        assert_eq!(inflate_template_patch(&historical).unwrap(), own_plain);
     }
 
     #[test]
@@ -3434,6 +3634,180 @@ mod tests {
         let malformed = ibcmd_module_blob::deflate_raw(malformed.as_bytes()).unwrap();
         assert!(preserve_spreadsheet_language(&base, &malformed).is_err());
         assert!(preserve_spreadsheet_language(&malformed, &own).is_err());
+    }
+
+    #[test]
+    fn authored_spreadsheet_patch_crosses_legacy_eight_mib_limit() {
+        // Repeat ordinary rows, not a single oversized cell or a fabricated
+        // compressed stream. Every row is generated by the existing writer.
+        let mut xml = String::from(
+            r#"<document xmlns="http://v8.1c.ru/8.2/data/spreadsheet" xmlns:v8="http://v8.1c.ru/8.1/data/core"><languageSettings><currentLanguage>ru</currentLanguage><defaultLanguage>ru</defaultLanguage><languageInfo><id>ru</id><code>Russian</code><description>Russian</description></languageInfo></languageSettings><columns><size>1</size></columns>"#,
+        );
+        let cell = "x".repeat(2048);
+        for index in 0..4500 {
+            use std::fmt::Write as _;
+            write!(xml, "<rowsItem><index>{index}</index><row><c><c><f>0</f><tl><v8:item><v8:lang>ru</v8:lang><v8:content>{cell}</v8:content></v8:item></tl></c></c></row></rowsItem>").unwrap();
+        }
+        xml.push_str("<defaultFormatIndex>1</defaultFormatIndex><format><width>72</width></format></document>");
+        let packed = pack_moxel_spreadsheet_blob_from_xml(xml.as_bytes()).unwrap();
+        assert!(packed.plain_bytes > 8 * 1024 * 1024);
+        let plain = ibcmd_module_blob::inflate_raw(&packed.blob).unwrap();
+        assert_eq!(plain.len(), packed.plain_bytes);
+        let text = String::from_utf8(plain).unwrap();
+        let historical = text.replacen("{\"ru\",\"ru\",0,1,", "{\"ru\",\"ru\",1,1,", 1);
+        assert_ne!(historical, text);
+        // A genuine changed body retains only the old language flag tuple,
+        // not the old cell. A legal uncompressed DEFLATE stream also crosses
+        // the separate eight-MiB compressed quota.
+        let prior = historical.replacen(&cell, "Previous cell", 1);
+        assert_ne!(prior, historical);
+        use std::io::Write as _;
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::none());
+        encoder.write_all(prior.as_bytes()).unwrap();
+        let base = encoder.finish().unwrap();
+        let before = hex_sha256(&base);
+        assert!(base.len() > 8 * 1024 * 1024);
+        assert!(preserve_spreadsheet_language(&base, &packed.blob).is_err());
+        let bounded = compile_spreadsheet_template_with_policy(
+            xml.as_bytes(),
+            None,
+            SourceOperationPolicy::Bounded,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            bounded.downcast_ref::<crate::compiler::bodies::template::TemplateCodecError>(),
+            Some(crate::compiler::bodies::template::TemplateCodecError::Mxl(
+                _
+            ))
+        ));
+        let compiled = compile_spreadsheet_template_with_policy(
+            xml.as_bytes(),
+            None,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            inflate_template_patch_with_policy(
+                &compiled,
+                SourceOperationPolicy::Source,
+                &mut || Ok(())
+            )
+            .unwrap(),
+            text.as_bytes()
+        );
+        // Public stage verification/export consumes the same packed row.
+        // Source admission must not change the compatible reader's grammar,
+        // complete-stream validation or its explicitly bounded contract.
+        use ibcmd_compiler_families::compiler::bodies::mxl::{
+            MxlCodecError, decode_compatible_mxl, decode_compatible_mxl_with_policy,
+            decode_evidenced_mxl, decode_evidenced_mxl_with_policy,
+        };
+        assert!(decode_compatible_mxl(&compiled).is_err());
+        assert!(decode_evidenced_mxl(&compiled).is_err());
+        let strict = |bytes: &[u8]| {
+            decode_evidenced_mxl_with_policy(bytes, SourceOperationPolicy::Source, &mut || Ok(()))
+        };
+        assert_eq!(strict(&compiled).unwrap().plaintext(), text.as_bytes());
+        let decode = |bytes: &[u8]| {
+            decode_compatible_mxl_with_policy(bytes, SourceOperationPolicy::Source, &mut || Ok(()))
+        };
+        assert_eq!(decode(&compiled).unwrap().plaintext(), text.as_bytes());
+        assert!(decode(&compiled[..compiled.len() - 1]).is_err());
+        assert!(strict(&compiled[..compiled.len() - 1]).is_err());
+        let mut trailing = compiled.clone();
+        trailing.push(0);
+        assert!(decode(&trailing).is_err());
+        assert!(strict(&trailing).is_err());
+        let invalid_shape = text.replacen("{8,1,12,", "{8,2,12,", 1);
+        assert_ne!(invalid_shape, text);
+        let invalid_shape = pack_source_plain(invalid_shape.as_bytes(), &mut || Ok(())).unwrap();
+        assert!(decode(&invalid_shape).is_err());
+        assert!(strict(&invalid_shape).is_err());
+        let mut checks = 0;
+        let cancelled = decode_compatible_mxl_with_policy(
+            &compiled,
+            SourceOperationPolicy::Source,
+            &mut || {
+                checks += 1;
+                if checks >= 4 {
+                    Err(StorageBuildError::Interrupted("source MXL test".to_owned()))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            cancelled,
+            MxlCodecError::Storage(StorageBuildError::Interrupted("source MXL test".to_owned()))
+        );
+        let restored = preserve_spreadsheet_language_with_policy(
+            &base,
+            &compiled,
+            SourceOperationPolicy::Source,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(
+            inflate_template_patch_with_policy(
+                &restored,
+                SourceOperationPolicy::Source,
+                &mut || Ok(())
+            )
+            .unwrap(),
+            historical.as_bytes()
+        );
+        assert_eq!(hex_sha256(&base), before);
+        assert_eq!(
+            preserve_identical_template_blob_with_policy(
+                &packed.blob,
+                &compiled,
+                SourceOperationPolicy::Source,
+                &mut || Ok(())
+            )
+            .unwrap(),
+            packed.blob
+        );
+        let other = text.replacen("{\"ru\",\"ru\",0,1,", "{\"en\",\"ru\",0,1,", 1);
+        let changed_settings = deflate_raw(other.as_bytes()).unwrap();
+        assert_eq!(
+            preserve_spreadsheet_language_with_policy(
+                &base,
+                &changed_settings,
+                SourceOperationPolicy::Source,
+                &mut || Ok(())
+            )
+            .unwrap(),
+            changed_settings
+        );
+        let mut trailing = compiled.clone();
+        trailing.push(0);
+        for damaged in [&compiled[..compiled.len() - 1], trailing.as_slice()] {
+            assert!(
+                preserve_identical_template_blob_with_policy(
+                    damaged,
+                    damaged,
+                    SourceOperationPolicy::Source,
+                    &mut || Ok(())
+                )
+                .is_err()
+            );
+        }
+        let mut checks = 0usize;
+        let interrupted =
+            inflate_template_patch_with_policy(&base, SourceOperationPolicy::Source, &mut || {
+                checks += 1;
+                if checks > 4 {
+                    Err(StorageBuildError::Interrupted("test cancelled".into()))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert!(interrupted.chain().any(|cause| matches!(cause.downcast_ref::<StorageBuildError>(), Some(StorageBuildError::Interrupted(message)) if message == "test cancelled")));
     }
 
     #[test]
