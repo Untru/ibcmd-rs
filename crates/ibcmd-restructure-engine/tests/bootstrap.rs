@@ -10,6 +10,10 @@ use ibcmd_restructure_engine::restructure::names::{deflate, inflate};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[path = "../../../tests/support/defined_type_source.rs"]
+mod defined_type_source;
+#[path = "bootstrap/defined_types.rs"]
+mod defined_types;
 #[path = "../../../tests/common/initial_enums.rs"]
 mod initial_enums;
 #[path = "../../../tests/common/owner_members.rs"]
@@ -135,6 +139,58 @@ fn source_with_combined_features(
     members: Option<MemberSource>,
     static_registry: bool,
     enums: bool,
+) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
+    source_with_additions(
+        profile,
+        nondefault,
+        catalogs,
+        document,
+        members,
+        SourceAdditions {
+            static_registry,
+            enums,
+            defined: None,
+        },
+    )
+}
+
+fn source_with_cohort(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    members: Option<MemberSource>,
+    static_registry: bool,
+    defined: Option<defined_type_source::Case>,
+) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
+    source_with_additions(
+        profile,
+        nondefault,
+        catalogs,
+        document,
+        members,
+        SourceAdditions {
+            static_registry,
+            enums: false,
+            defined,
+        },
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+struct SourceAdditions {
+    static_registry: bool,
+    enums: bool,
+    defined: Option<defined_type_source::Case>,
+}
+
+fn source_with_additions(
+    profile: BootstrapProfile,
+    nondefault: bool,
+    catalogs: Option<usize>,
+    document: bool,
+    members: Option<MemberSource>,
+    additions: SourceAdditions,
 ) -> (BootstrapInput, Vec<static_registry_source::StaticOwner>) {
     let fixtures =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/file-infobase");
@@ -267,7 +323,7 @@ fn source_with_combined_features(
             files.push((source.join(format!("{kind}/{name}.xml")), Arc::new(xml)));
         }
     }
-    let owners = if static_registry {
+    let owners = if additions.static_registry {
         let result = static_registry_source::append(
             &source,
             &fixtures.join("../1c-fixtures/coverage"),
@@ -280,13 +336,24 @@ fn source_with_combined_features(
     } else {
         Vec::new()
     };
-    if enums {
+    if additions.enums {
         initial_enums::append(
             &fixtures,
             &source,
             profile == BootstrapProfile::Platform85,
             &mut configuration,
             &mut files,
+        );
+        files[0].1 = Arc::new(configuration.clone());
+    }
+    if let Some(case) = additions.defined {
+        defined_type_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut configuration,
+            &mut files,
+            case,
         );
         files[0].1 = Arc::new(configuration.clone());
     }
@@ -498,6 +565,75 @@ fn static_registry_and_physical_owner_members_compose_in_one_native_preorder() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn initial_typed_enumerations_and_generated_definitions_compose_without_seed_drift() {
+    use ibcmd_restructure::service_cache::rows;
+    use ibcmd_restructure_engine::restructure::caches::type_index::TypeIndex;
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let options = BootstrapOptions {
+            profile,
+            ..options()
+        };
+        let build = |enums, defined| {
+            source_with_additions(
+                profile,
+                false,
+                None,
+                false,
+                None,
+                SourceAdditions {
+                    enums,
+                    defined,
+                    ..Default::default()
+                },
+            )
+            .0
+        };
+        let control = plan(&build(true, None), &options).unwrap();
+        let definitions = plan(
+            &build(false, Some(defined_type_source::Case::Standalone)),
+            &options,
+        )
+        .unwrap();
+        let mixed = plan(
+            &build(true, Some(defined_type_source::Case::Standalone)),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(mixed.initial_rows, control.initial_rows);
+        assert_eq!(mixed.created_tables, control.created_tables);
+        assert_eq!(mixed.schema.to_text(), control.schema.to_text());
+        assert_eq!(mixed.names.to_text(), control.names.to_text());
+        let sections = |plan: &ibcmd_restructure_engine::restructure::bootstrap::BootstrapPlan| {
+            let row = plan
+                .params
+                .iter()
+                .find(|row| row.name == rows::TYPE_INDEX)
+                .unwrap();
+            TypeIndex::parse(&inflate(&row.bytes).unwrap())
+                .unwrap()
+                .sections
+        };
+        let mut expected = sections(&control);
+        expected.extend(sections(&definitions));
+        let order = ibcmd_restructure_engine::restructure::caches::order::iteration_order(
+            expected.iter().map(|section| section.class.as_str()),
+        )
+        .unwrap();
+        let expected = order
+            .into_iter()
+            .map(|class| {
+                expected
+                    .iter()
+                    .find(|section| section.class == class)
+                    .unwrap()
+                    .clone()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sections(&mixed), expected);
     }
 }
 
@@ -1782,7 +1918,7 @@ fn catalog_and_document_declared_script_assets_preserve_their_payloads() {
 
 fn descriptor_names(input: &BootstrapInput, kind: &str) -> Vec<String> {
     use ibcmd_restructure_engine::restructure::{
-        caches::root::{class_of_kind, collections},
+        caches::root::{collections, kind_of_class},
         plan::configuration_uuid,
     };
     let root = configuration_uuid(&input.staged_rows["root"]).unwrap();
@@ -1792,7 +1928,7 @@ fn descriptor_names(input: &BootstrapInput, kind: &str) -> Vec<String> {
     .unwrap();
     collections(&tree)
         .into_iter()
-        .find(|collection| Some(collection.class.as_str()) == class_of_kind(kind))
+        .find(|collection| kind_of_class(&collection.class) == Some(kind))
         .unwrap()
         .objects
 }

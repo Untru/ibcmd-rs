@@ -9,6 +9,8 @@ use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor
 use ibcmd_restructure_engine::restructure::{names::deflate, storage};
 use uuid::Uuid;
 
+#[path = "../../../tests/support/defined_type_source.rs"]
+mod defined_type_source;
 #[path = "../../../tests/common/owner_members.rs"]
 mod owner_members;
 #[path = "../../../tests/support/static_registry_source.rs"]
@@ -65,6 +67,20 @@ fn staged_configuration_features(
     physical: bool,
     members: bool,
     static_registry: bool,
+) -> (
+    ConfigurationSnapshot,
+    Vec<static_registry_source::StaticOwner>,
+) {
+    staged_configuration_cohort(profile, clock, physical, members, static_registry, None)
+}
+
+fn staged_configuration_cohort(
+    profile: BootstrapProfile,
+    clock: &StoredTimestamp,
+    physical: bool,
+    members: bool,
+    static_registry: bool,
+    defined: Option<defined_type_source::Case>,
 ) -> (
     ConfigurationSnapshot,
     Vec<static_registry_source::StaticOwner>,
@@ -148,6 +164,17 @@ fn staged_configuration_features(
     } else {
         Vec::new()
     };
+    if let Some(case) = defined {
+        defined_type_source::append(
+            &source,
+            &fixtures.join("../1c-fixtures/coverage"),
+            profile == BootstrapProfile::Platform85,
+            &mut config,
+            &mut files,
+            case,
+        );
+        files[0].1 = Arc::new(config.clone());
+    }
     let context = DescriptorContext::with_files(&source, version, &files).unwrap();
     let facts = root::configuration_facts(&config).unwrap();
     let mut staged = vec![
@@ -208,6 +235,133 @@ fn staged_configuration_features(
         },
         owners,
     )
+}
+
+#[test]
+fn first_publication_defined_type_domains_share_identical_backend_semantics() {
+    use defined_type_source::Case;
+    use ibcmd_restructure::{
+        brace::NIL_UUID, configuration_service::inflate_complete_row, names::DbNames,
+        service_cache::rows,
+    };
+    for profile in [BootstrapProfile::Platform83, BootstrapProfile::Platform85] {
+        let mut all_models = std::collections::BTreeMap::new();
+        for clock in [
+            StoredTimestamp::File([1, 2, 3, 4, 5, 6, 7]),
+            StoredTimestamp::PostgreSql("2026-12-01T22:30:00".into()),
+            StoredTimestamp::SqlServer("4026-12-01T22:30:00".into()),
+        ] {
+            let options = BootstrapOptions {
+                profile,
+                ..Default::default()
+            };
+            let mut direct_model = None;
+            let mut mixed_control = None;
+            for case in [
+                Case::Standalone,
+                Case::MixedControl,
+                Case::MixedDefined,
+                Case::DirectConsumers,
+                Case::AliasConsumers,
+            ] {
+                let physical = case != Case::Standalone;
+                let (source, _) = staged_configuration_cohort(
+                    profile,
+                    &clock,
+                    physical,
+                    false,
+                    false,
+                    Some(case),
+                );
+                let old = source.clone();
+                let after = plan_first(&source, &options, &clock).unwrap();
+                after.require_source(&source).unwrap();
+                assert_eq!(source, old);
+                assert_eq!(after.output().active, source.staged);
+                assert!(after.output().staged.is_empty());
+                assert_eq!(
+                    after.output().schema_storage[0].current_schema,
+                    after.output().published_schema
+                );
+                assert_eq!(
+                    after
+                        .output()
+                        .params
+                        .iter()
+                        .find(|r| r.name == "unrelated-params"),
+                    source.params.last()
+                );
+                assert_eq!(
+                    after
+                        .output()
+                        .files
+                        .iter()
+                        .find(|r| r.name == "unrelated-file"),
+                    source.files.first()
+                );
+                let payloads = after
+                    .output()
+                    .params
+                    .iter()
+                    .filter(|r| r.name.ends_with(".si") || r.name == "DBNames")
+                    .map(|r| (r.name.clone(), inflate_complete_row(&r.bytes).unwrap()))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                assert_eq!(payloads.len(), 17);
+                let names = DbNames::parse(&payloads["DBNames"]).unwrap();
+                let tables = after.created_tables().to_vec();
+                if case == Case::Standalone {
+                    assert!(tables.is_empty());
+                    assert_eq!(names.max, 53);
+                    assert_eq!(names.number_of(NIL_UUID, "Consts"), Some(53));
+                    assert_eq!(after.output().published_schema, source.published_schema);
+                    assert!(
+                        after
+                            .output()
+                            .params
+                            .iter()
+                            .any(|row| row.name == "DBNamesVersion-DBNames")
+                    );
+                }
+                let model = (tables, after.output().published_schema.clone(), payloads);
+                match case {
+                    Case::MixedControl => mixed_control = Some(model.clone()),
+                    Case::MixedDefined => {
+                        let before = mixed_control.as_ref().unwrap();
+                        assert_eq!(before.0, model.0);
+                        assert_eq!(before.1, model.1);
+                        for (name, bytes) in &before.2 {
+                            if ![rows::REGISTRY, rows::TYPE_INDEX, rows::TYPE_SETS]
+                                .contains(&name.as_str())
+                            {
+                                assert_eq!(&model.2[name], bytes, "{name}");
+                            }
+                        }
+                    }
+                    Case::DirectConsumers => direct_model = Some(model.clone()),
+                    Case::AliasConsumers => {
+                        let direct = direct_model.as_ref().unwrap();
+                        assert_eq!(model.0, direct.0);
+                        assert_eq!(model.1, direct.1);
+                        assert_ne!(model.2[rows::HELP_PROPS], direct.2[rows::HELP_PROPS]);
+                        for (name, bytes) in &direct.2 {
+                            if name != rows::HELP_PROPS {
+                                assert_eq!(&model.2[name], bytes, "{name}");
+                            }
+                        }
+                    }
+                    Case::Standalone => {}
+                }
+                if let Some(expected) = all_models.get(&format!("{case:?}")) {
+                    assert_eq!(&model, expected);
+                } else {
+                    all_models.insert(format!("{case:?}"), model);
+                }
+                let mut drift = source;
+                drift.staged[0].attributes += 1;
+                assert!(after.require_source(&drift).is_err());
+            }
+        }
+    }
 }
 
 #[test]

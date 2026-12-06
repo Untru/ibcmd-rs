@@ -10,8 +10,8 @@
 //! metadata-object slots or per-application identities.
 
 pub use ibcmd_schema::metadata_kind::{
-    CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND,
-    StaticRegistryKind,
+    CATALOG_KIND, COMMON_MODULE_KIND, DEFINED_TYPE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND,
+    LANGUAGE_KIND, StaticRegistryKind,
 };
 
 pub mod configuration_rows {
@@ -101,7 +101,9 @@ pub const CACHE_FD1B2A86: &str = "fd1b2a86-b7df-4f32-84e2-befd4f3a2331.si";
 
 pub const CONFIGURATION_CLASS: &str = "cf4abeab-37b2-11d4-940f-008048da11f9";
 pub const TYPE_PATTERN_CLASS: &str = "9cd510d6-abfc-11d4-9434-004095e12fc7";
-pub const GLOBAL_PROPERTY_IDS: &[&str] = &["23", "24"];
+pub const TYPE_DEPENDANTS_PROPERTY: &str = "23";
+pub const TYPE_DEPENDENCIES_PROPERTY: &str = "24";
+pub const GLOBAL_PROPERTY_IDS: &[&str] = &[TYPE_DEPENDANTS_PROPERTY, TYPE_DEPENDENCIES_PROPERTY];
 
 /// Native siVersions order, independent of registry or hash-map order.
 pub const CACHE_ORDER: &[&str] = &[
@@ -188,6 +190,9 @@ pub const EMPTY_CACHE_LAYOUTS: &[EmptyCacheLayout] = &[
     },
 ];
 
+/// The global reference set; declared DefinedType patterns follow it during first apply.
+pub const ALL_REFERENCE_TYPE_SET: &str = "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63";
+
 /// The initial platform type sets. Each starts as an empty Pattern; families
 /// populate the corresponding sets when their generated types are admitted.
 pub const TYPE_SET_ORDER: &[&str] = &[
@@ -212,7 +217,7 @@ pub const TYPE_SET_ORDER: &[&str] = &[
     "725c537f-a2e4-4714-85c4-77a4e36fb9eb",
     "0a52f9de-73ea-4507-81e8-66217bead73a",
     "b07cb0a1-1ca9-4efd-8824-140e7c7fe683",
-    "280f5f0e-9c8a-49cc-bf6d-4d296cc17a63",
+    ALL_REFERENCE_TYPE_SET,
     "593cd424-0877-470d-91f9-b90a982059b4",
     "58624d2c-d2af-4161-bd55-e2c2e2f2c0e6",
     "7d1d8e6f-ac14-4591-9de5-ac13d7220fa9",

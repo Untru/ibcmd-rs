@@ -23,6 +23,7 @@ use crate::restructure::caches::{
 };
 use crate::restructure::{
     create,
+    entry::RefTables,
     names::DbNames,
     object::ObjectKind,
     plan::{Inputs, Running, StagedImage},
@@ -30,6 +31,8 @@ use crate::restructure::{
 };
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeMap;
+
+use super::{generated_types, type_dependencies::Dependencies};
 
 pub(super) struct PhysicalBootstrap {
     pub schema: DbSchema,
@@ -47,9 +50,10 @@ pub(super) struct PhysicalInput<'a, 'b> {
 
 pub(super) fn build(
     input: PhysicalInput<'_, '_>,
-    names: DbNames,
+    mut names: DbNames,
     mut schema: DbSchema,
     service: &mut BTreeMap<&'static str, Vec<u8>>,
+    generated_owners: Vec<generated_types::Generated>,
 ) -> Result<PhysicalBootstrap> {
     let PhysicalInput {
         staged,
@@ -67,7 +71,31 @@ pub(super) fn build(
         ..Default::default()
     };
     let created = create::find_created(&image)?;
+    let all = collections(root);
     if created.is_empty() && enumerations.is_empty() {
+        if !generated_owners.is_empty() {
+            let next = names
+                .max
+                .checked_add(1)
+                .context("DBNames counter exhausted")?;
+            next.checked_add(1)
+                .filter(|end| *end <= i64::MAX as u64)
+                .context("initial DBNames counter overflow")?;
+            let mut running = Running {
+                next,
+                names_after: names,
+            };
+            allocate_constants_name(&mut running)?;
+            names = running.names_after;
+            for owner in &generated_owners {
+                owner.validate_direct_domain(&RefTables::default())?;
+            }
+            let mut sections = Vec::new();
+            let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
+            generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+            service.insert(rows::TYPE_INDEX, ordered_type_index(sections)?.render());
+            service.insert(rows::TYPE_SETS, sets.render());
+        }
         return Ok(PhysicalBootstrap {
             schema,
             names,
@@ -76,7 +104,6 @@ pub(super) fn build(
         });
     }
     // The complete first traversal is known. No one-per-kind incremental limitation applies.
-    let all = collections(root);
     let mut keyed = Vec::new();
     for item in created {
         let class = class_of_kind(&item.facts.kind).context("unknown initial physical kind")?;
@@ -93,6 +120,7 @@ pub(super) fn build(
     }
     keyed.sort_by_key(|(key, _)| *key);
     let created = keyed.into_iter().map(|(_, item)| item).collect::<Vec<_>>();
+    let type_dependencies = Dependencies::build(&created, &generated_owners)?;
     let allocation_count = created
         .iter()
         .try_fold(1usize, |count, item| {
@@ -153,7 +181,7 @@ pub(super) fn build(
     }
     // A first physical metadata traversal reserves the constants singleton name,
     // even with an empty Constants collection (four independent native probes).
-    running.allocate(NIL_UUID, "Consts")?;
+    allocate_constants_name(&mut running)?;
     let mut table_names = NamesTables::parse(&service[rows::NAMES_TABLES])?;
     for item in &created {
         let number = running
@@ -192,6 +220,15 @@ pub(super) fn build(
         );
     }
     service.insert(rows::NAMES_TABLES, table_names.render());
+    // Validate every definition even when it has no consumer. Reference-only
+    // tables deliberately contain no alias graph, so an initial nested alias
+    // cannot silently become a valid domain by being expanded here.
+    if !generated_owners.is_empty() {
+        let reference_tables = RefTables::build(&table_names);
+        for owner in &generated_owners {
+            owner.validate_direct_domain(&reference_tables)?;
+        }
+    }
     let inputs = Inputs {
         root_row: root_row.to_vec(),
         staged: image,
@@ -228,7 +265,7 @@ pub(super) fn build(
     let mut sets = TypeSets::parse(&service[rows::TYPE_SETS])?;
     let mut synonyms = Synonyms::parse(&service[rows::SYNONYMS])?;
     let mut xdto = Vec::new();
-    let refs = RefNames::build(&table_names);
+    let refs = RefNames::build(&table_names).with_defined_types(&context.refs);
     for object_kind in [ObjectKind::Catalog, ObjectKind::Document] {
         let kind = object_kind.metadata_kind();
         let items = created
@@ -426,21 +463,12 @@ pub(super) fn build(
             }
         }
     }
-    let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
-    let index = TypeIndex {
-        sections: section_order
-            .into_iter()
-            .map(|class| {
-                sections
-                    .iter()
-                    .find(|section| section.class == class)
-                    .expect("input section")
-                    .clone()
-            })
-            .collect(),
-    };
-    // Native inserts global type-pattern properties after the metadata walk.
-    help.entries.extend(global_help);
+    generated_types::append(generated_owners, &all, &mut sections, &mut sets)?;
+    let index = ordered_type_index(sections)?;
+    // Native inserts the declared-use dependency tail after the metadata walk.
+    let [global] = <[_; 1]>::try_from(global_help)
+        .map_err(|_| anyhow::anyhow!("unrepresented initial global property seed"))?;
+    type_dependencies.append(&mut help.entries, global)?;
     let help_order = iteration_order(help.entries.iter().map(|entry| entry.key.as_str()))?;
     let help = HelpProps {
         entries: help_order
@@ -489,4 +517,25 @@ pub(super) fn build(
         tables,
         initial_rows,
     })
+}
+
+fn ordered_type_index(sections: Vec<Section>) -> Result<TypeIndex> {
+    let section_order = iteration_order(sections.iter().map(|section| section.class.as_str()))?;
+    let mut ordered = Vec::new();
+    ordered.try_reserve(section_order.len())?;
+    for class in section_order {
+        ordered.push(
+            sections
+                .iter()
+                .find(|section| section.class == class)
+                .context("missing initial type index section")?
+                .clone(),
+        );
+    }
+    Ok(TypeIndex { sections: ordered })
+}
+
+fn allocate_constants_name(running: &mut Running) -> Result<()> {
+    running.allocate(NIL_UUID, "Consts")?;
+    Ok(())
 }

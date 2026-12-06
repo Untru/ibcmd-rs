@@ -1,5 +1,5 @@
-//! The measured descriptor-only static root cohort contributes only an
-//! ordinary metadata-registry record, never application or service rows.
+//! Closed descriptor-only roots. Static owners contribute only a registry
+//! row; DefinedType contributes its separately verified generated slot.
 use anyhow::{Context, Result, ensure};
 use ibcmd_metadata_model::metadata_model::{
     DescriptorContext,
@@ -12,7 +12,7 @@ use ibcmd_metadata_model::metadata_model::{
 };
 use ibcmd_restructure::{
     configuration_service::inflate_complete_row,
-    service_cache::{DOCUMENT_KIND, StaticRegistryKind},
+    service_cache::{DEFINED_TYPE_KIND, DOCUMENT_KIND, StaticRegistryKind},
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -20,8 +20,10 @@ use std::{
     sync::Arc,
 };
 
+use super::generated_types::Generated;
+
 pub(super) fn admitted(kind: &str) -> bool {
-    StaticRegistryKind::from_kind(kind).is_some()
+    StaticRegistryKind::from_kind(kind).is_some() || kind == DEFINED_TYPE_KIND
 }
 
 struct Candidate {
@@ -33,6 +35,12 @@ struct Candidate {
     /// The measured FunctionalOptionsParameter has a single ordinary
     /// Document owner in this same closed graph.
     reference: Option<String>,
+    generated: Option<Generated>,
+}
+
+pub(super) struct VerifiedDescriptor {
+    pub header: Header,
+    pub generated: Option<Generated>,
 }
 
 /// Require complete stored AST identity after a typed roundtrip in the
@@ -43,7 +51,7 @@ pub(super) fn verify(
     children: &[(String, Vec<String>)],
     staged: &BTreeMap<String, &Vec<u8>>,
     context: &ExportContext,
-) -> Result<HashMap<String, Header>> {
+) -> Result<HashMap<String, VerifiedDescriptor>> {
     let mut total = 0usize;
     let mut candidate_count = 0usize;
     for (kind, objects) in children {
@@ -117,16 +125,18 @@ pub(super) fn verify(
             );
             let path = anchor.join(folder).join(format!("{}.xml", header.name));
             files.push((path.clone(), xml.clone()));
-            let Some(family) = StaticRegistryKind::from_kind(kind) else {
+            if !admitted(kind) {
                 continue;
-            };
-            if family == StaticRegistryKind::PaletteColor {
+            }
+            let family = StaticRegistryKind::from_kind(kind);
+            if family == Some(StaticRegistryKind::PaletteColor) {
                 ensure!(
                     context.compat.since_8_5_1(),
                     "PaletteColor requires its measured 8.5 descriptor profile"
                 );
             }
-            if family == StaticRegistryKind::StyleItem && style_item_uses_modern_palette(properties)
+            if family == Some(StaticRegistryKind::StyleItem)
+                && style_item_uses_modern_palette(properties)
             {
                 ensure!(
                     shape == ibcmd_metadata_model::metadata_model::root::ConfigurationShape::V76,
@@ -136,19 +146,27 @@ pub(super) fn verify(
             let identities = object_names(kind, &tree)?;
             ensure!(
                 identities.uuid == *object
-                    && identities.full_name == format!("{kind}.{}", header.name)
-                    && identities.children.is_empty()
-                    && identities.types.is_empty()
-                    && identities.type_definition.is_none(),
-                "registry-only descriptor has unrepresented identity, children or generated types"
+                    && identities.full_name == format!("{kind}.{}", header.name),
+                "verified descriptor identity differs from its owner"
             );
+            let generated = if kind == DEFINED_TYPE_KIND {
+                Some(Generated::decode(identities)?)
+            } else {
+                ensure!(
+                    identities.children.is_empty()
+                        && identities.types.is_empty()
+                        && identities.type_definition.is_none(),
+                    "registry-only descriptor has unrepresented children or generated types"
+                );
+                None
+            };
             ensure!(
                 element
                     .child("ChildObjects")
                     .is_none_or(|node| node.children.is_empty()),
                 "registry-only descriptor has unrepresented child objects"
             );
-            let reference = if family == StaticRegistryKind::FunctionalOptionsParameter {
+            let reference = if family == Some(StaticRegistryKind::FunctionalOptionsParameter) {
                 let uses = properties
                     .child("Use")
                     .context("functional options parameter has no measured Use")?;
@@ -176,6 +194,7 @@ pub(super) fn verify(
                 path,
                 xml,
                 reference,
+                generated,
             });
         }
     }
@@ -207,7 +226,15 @@ pub(super) fn verify(
         );
         let header = candidate.header;
         ensure!(
-            headers.insert(header.uuid.clone(), header).is_none(),
+            headers
+                .insert(
+                    header.uuid.clone(),
+                    VerifiedDescriptor {
+                        header,
+                        generated: candidate.generated
+                    }
+                )
+                .is_none(),
             "duplicate registry-only owner"
         );
     }
