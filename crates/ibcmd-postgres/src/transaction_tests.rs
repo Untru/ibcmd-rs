@@ -33,7 +33,108 @@ fn connection(messages: Vec<Vec<u8>>) -> PgConnection {
             input: Cursor::new(messages.concat()),
         }))),
         transaction_status: Some(TransactionStatus::Idle),
+        open_transaction_marker: None,
     }
+}
+
+#[test]
+fn lifecycle_marker_retains_normal_statements_and_failed_block_until_rollback() {
+    let mut connection = connection(vec![
+        frame(b'C', b"BEGIN\0"),
+        frame(b'Z', b"T"),
+        frame(b'C', b"SELECT 0\0"),
+        frame(b'Z', b"T"),
+        frame(b'C', b"UPDATE 1\0"),
+        frame(b'Z', b"T"),
+        frame(b'E', b"SERROR\0C22012\0Mdivision by zero\0\0"),
+        frame(b'Z', b"E"),
+        frame(b'C', b"ROLLBACK\0"),
+        frame(b'Z', b"I"),
+        frame(b'C', b"START TRANSACTION\0"),
+        frame(b'Z', b"T"),
+        frame(b'C', b"COMMIT\0"),
+        frame(b'Z', b"I"),
+    ]);
+    assert_eq!(connection.transaction_marker(), None);
+    connection.query("BEGIN", &mut |_| Ok(())).unwrap();
+    let first = connection.transaction_marker().unwrap();
+    connection
+        .query("SELECT value FROM synthetic", &mut |_| Ok(()))
+        .unwrap();
+    assert_eq!(connection.transaction_marker(), Some(first));
+    assert_eq!(
+        connection
+            .query_params("UPDATE synthetic SET value=1", &[], |_, _| Ok(()))
+            .unwrap(),
+        1
+    );
+    assert_eq!(connection.transaction_marker(), Some(first));
+    assert!(connection.query("SELECT 1 / 0", &mut |_| Ok(())).is_err());
+    assert_eq!(
+        connection.transaction_status(),
+        Some(TransactionStatus::FailedTransaction)
+    );
+    assert_eq!(connection.transaction_marker(), Some(first));
+    connection.query("ROLLBACK", &mut |_| Ok(())).unwrap();
+    assert_eq!(connection.transaction_marker(), None);
+    connection
+        .query("START TRANSACTION", &mut |_| Ok(()))
+        .unwrap();
+    assert_ne!(connection.transaction_marker(), Some(first));
+    connection.query("COMMIT", &mut |_| Ok(())).unwrap();
+    assert_eq!(connection.transaction_marker(), None);
+}
+
+#[test]
+fn every_lifecycle_receipt_changes_marker_even_when_ready_stays_active() {
+    let mut session = connection(vec![
+        frame(b'C', b"BEGIN\0"),
+        frame(b'Z', b"T"),
+        frame(b'C', b"COMMIT\0"),
+        frame(b'Z', b"T"),
+        frame(b'C', b"ROLLBACK\0"),
+        frame(b'C', b"BEGIN\0"),
+        frame(b'Z', b"T"),
+        frame(b'C', b"SAVEPOINT\0"),
+        frame(b'Z', b"T"),
+        frame(b'C', b"ROLLBACK\0"),
+        frame(b'Z', b"T"),
+    ]);
+    session.query("BEGIN", &mut |_| Ok(())).unwrap();
+    let first = session.transaction_marker().unwrap();
+    session
+        .query_params("COMMIT AND CHAIN", &[], |_, _| Ok(()))
+        .unwrap();
+    let second = session.transaction_marker().unwrap();
+    assert_ne!(first, second);
+    session.query("ROLLBACK; BEGIN", &mut |_| Ok(())).unwrap();
+    let third = session.transaction_marker().unwrap();
+    assert_ne!(second, third);
+    session
+        .query("SAVEPOINT before_read", &mut |_| Ok(()))
+        .unwrap();
+    assert_eq!(session.transaction_marker(), Some(third));
+    // PostgreSQL uses the same ROLLBACK tag for a savepoint rollback. The
+    // generic query still succeeds, but an owned apply cannot certify the
+    // ambiguous receipt as continued ownership.
+    session
+        .query("ROLLBACK TO SAVEPOINT before_read", &mut |_| Ok(()))
+        .unwrap();
+    let fourth = session.transaction_marker().unwrap();
+    assert_ne!(third, fourth);
+    assert_eq!(
+        session.transaction_status(),
+        Some(TransactionStatus::InTransaction)
+    );
+
+    let mut other_session = connection(vec![frame(b'C', b"BEGIN\0"), frame(b'Z', b"T")]);
+    other_session.query("BEGIN", &mut |_| Ok(())).unwrap();
+    assert_ne!(
+        session.transaction_marker(),
+        other_session.transaction_marker()
+    );
+    session.disconnect();
+    assert_eq!(session.transaction_marker(), None);
 }
 
 #[test]
@@ -110,9 +211,14 @@ fn undrained_messages_disconnect_and_invalid_ready_never_look_ready() {
         vec![frame(b'Z', b"II")],
         vec![frame(b'Z', b"X")],
     ] {
-        let mut connection = connection(messages);
+        let mut transcript = vec![frame(b'C', b"BEGIN\0"), frame(b'Z', b"T")];
+        transcript.extend(messages);
+        let mut connection = connection(transcript);
+        connection.query("BEGIN", &mut |_| Ok(())).unwrap();
+        assert!(connection.transaction_marker().is_some());
         assert!(connection.query("SELECT 1", &mut |_| Ok(())).is_err());
         assert_eq!(connection.transaction_status(), None);
+        assert_eq!(connection.transaction_marker(), None);
         connection.disconnect();
         assert!(connection.stream.is_none());
         assert!(connection.query("ROLLBACK", &mut |_| Ok(())).is_err());
@@ -195,6 +301,8 @@ fn invalid_extended_completion_cannot_leave_a_ready_session() {
 #[test]
 fn both_copy_protocols_consume_their_ready_transaction_state() {
     let mut connection = connection(vec![
+        frame(b'C', b"BEGIN\0"),
+        frame(b'Z', b"T"),
         frame(b'G', &[0, 0, 1, 0, 0]),
         frame(b'C', b"COPY 2\0"),
         frame(b'Z', b"T"),
@@ -202,6 +310,8 @@ fn both_copy_protocols_consume_their_ready_transaction_state() {
         frame(b'E', b"SERROR\0C57014\0Mcopy cancelled\0\0"),
         frame(b'Z', b"E"),
     ]);
+    connection.query("BEGIN", &mut |_| Ok(())).unwrap();
+    let marker = connection.transaction_marker().unwrap();
     connection
         .copy_in(
             "COPY x FROM STDIN",
@@ -212,6 +322,7 @@ fn both_copy_protocols_consume_their_ready_transaction_state() {
         connection.transaction_status(),
         Some(TransactionStatus::InTransaction)
     );
+    assert_eq!(connection.transaction_marker(), Some(marker));
     let error = connection
         .copy_binary("COPY x FROM STDIN BINARY", |_| bail!("producer stopped"))
         .unwrap_err();
@@ -220,6 +331,7 @@ fn both_copy_protocols_consume_their_ready_transaction_state() {
         connection.transaction_status(),
         Some(TransactionStatus::FailedTransaction)
     );
+    assert_eq!(connection.transaction_marker(), Some(marker));
 }
 
 #[test]

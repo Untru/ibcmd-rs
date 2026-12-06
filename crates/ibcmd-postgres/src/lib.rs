@@ -9,6 +9,7 @@
 
 use std::io::{BufReader, Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -70,6 +71,7 @@ impl PgTarget {
 pub struct PgConnection {
     stream: Option<BufReader<Box<dyn Transport>>>,
     transaction_status: Option<TransactionStatus>,
+    open_transaction_marker: Option<TransactionMarker>,
 }
 
 #[cfg(test)]
@@ -81,6 +83,22 @@ pub enum TransactionStatus {
     Idle,
     InTransaction,
     FailedTransaction,
+}
+
+/// Opaque client observation of transaction lifecycle, not a server XID or
+/// an authorization token. Only equality is meaningful to a transaction owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransactionMarker(u64);
+
+fn next_transaction_marker() -> Result<TransactionMarker> {
+    // Unique across connections: replacing a connection must not accidentally
+    // match the marker of the original owner's transaction.
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    })
+    .map(TransactionMarker)
+    .map_err(|_| anyhow!("PostgreSQL transaction marker exhausted"))
 }
 
 trait Transport: Read + Write + Send + Sync {}
@@ -136,6 +154,7 @@ impl PgConnection {
         let mut connection = Self {
             stream: Some(BufReader::with_capacity(1 << 20, stream)),
             transaction_status: None,
+            open_transaction_marker: None,
         };
         connection.startup(target)?;
         Ok(connection)
@@ -147,10 +166,24 @@ impl PgConnection {
         self.transaction_status
     }
 
+    /// Observed identity of the current drained transaction block. Ordinary
+    /// statements retain it, even when that block has failed. A completed
+    /// lifecycle command invalidates it, including ROLLBACK TO SAVEPOINT
+    /// whose completion tag is indistinguishable from full ROLLBACK.
+    pub fn transaction_marker(&self) -> Option<TransactionMarker> {
+        match self.transaction_status {
+            Some(TransactionStatus::InTransaction | TransactionStatus::FailedTransaction) => {
+                self.open_transaction_marker
+            }
+            _ => None,
+        }
+    }
+
     /// Close an unusable or undrained session immediately. Closing its socket
     /// makes PostgreSQL roll back an open transaction; it cannot be reused.
     pub fn disconnect(&mut self) {
         self.transaction_status = None;
+        self.open_transaction_marker = None;
         self.stream = None;
     }
 
@@ -599,13 +632,34 @@ impl PgConnection {
         }
         let mut body = vec![0u8; length - 4];
         self.stream_mut()?.read_exact(&mut body)?;
+        // A simple query may contain several commands including transaction
+        // boundaries while the final ReadyForQuery status is still T. Observe
+        // every backend receipt, not merely the transition to or from Idle.
+        if head[0] == b'C'
+            && matches!(
+                body.as_slice(),
+                b"BEGIN\0"
+                    | b"START TRANSACTION\0"
+                    | b"COMMIT\0"
+                    | b"ROLLBACK\0"
+                    | b"PREPARE TRANSACTION\0"
+            )
+        {
+            self.open_transaction_marker = None;
+        }
         if head[0] == b'Z' {
-            self.transaction_status = Some(match body.as_slice() {
+            let status = match body.as_slice() {
                 [b'I'] => TransactionStatus::Idle,
                 [b'T'] => TransactionStatus::InTransaction,
                 [b'E'] => TransactionStatus::FailedTransaction,
                 _ => bail!("invalid PostgreSQL ReadyForQuery transaction status"),
-            });
+            };
+            if status == TransactionStatus::Idle {
+                self.open_transaction_marker = None;
+            } else if self.open_transaction_marker.is_none() {
+                self.open_transaction_marker = Some(next_transaction_marker()?);
+            }
+            self.transaction_status = Some(status);
         }
         Ok(Message { tag: head[0], body })
     }

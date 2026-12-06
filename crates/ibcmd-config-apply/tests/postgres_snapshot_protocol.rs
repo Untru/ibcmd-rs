@@ -131,6 +131,12 @@ fn serve(mut socket: TcpStream, case: Case) -> Vec<String> {
                     Case::WrongLock => Some("SET"),
                     _ => Some("LOCK TABLE"),
                 }
+            } else if sql == "COMMIT AND CHAIN" {
+                state = b'T';
+                Some("COMMIT")
+            } else if sql == "ROLLBACK AND CHAIN" {
+                state = b'T';
+                Some("ROLLBACK")
             } else if sql == "COMMIT" {
                 state = b'I';
                 Some(if case == Case::CommitRolledBack {
@@ -413,6 +419,80 @@ fn nested_owner_leaves_callers_transaction_untouched() {
     });
     result.unwrap();
     assert_eq!(log, ["BEGIN", "ROLLBACK"]);
+}
+
+#[test]
+fn owner_continuity_refuses_a_restarted_transaction_after_verification() {
+    // A normal caller error can finish its original transaction and start
+    // another. Active status alone must not renew the original snapshot.
+    let ((refused, status), log) = session(Case::Complete, |connection| {
+        let transaction = LockedSnapshot::begin(connection).unwrap();
+        let refused = transaction
+            .commit(|connection, _| {
+                connection.query("ROLLBACK", &mut |_| Ok(()))?;
+                connection.query("BEGIN", &mut |_| Ok(()))
+            })
+            .is_err();
+        (refused, connection.transaction_status())
+    });
+    assert!(refused);
+    assert_eq!(status, None);
+    assert_eq!(&log[log.len() - 2..], ["ROLLBACK", "BEGIN"]);
+}
+
+#[test]
+fn owner_continuity_refuses_a_restarted_transaction_before_preimage() {
+    let ((locked_refused, preimage_refused, commit_refused), log) =
+        session(Case::Complete, |connection| {
+            let mut transaction = LockedSnapshot::begin(connection).unwrap();
+            let original = transaction.snapshot().clone();
+            transaction
+                .connection()
+                .query("ROLLBACK", &mut |_| Ok(()))
+                .unwrap();
+            transaction
+                .connection()
+                .query("BEGIN", &mut |_| Ok(()))
+                .unwrap();
+            let locked_refused = transaction.require_locked("config").is_err();
+            let preimage_refused = transaction.require_preimage(&original).is_err();
+            let commit_refused = transaction.commit(|_, _| Ok(())).is_err();
+            (locked_refused, preimage_refused, commit_refused)
+        });
+    assert!(locked_refused && preimage_refused && commit_refused);
+    assert_eq!(&log[log.len() - 2..], ["ROLLBACK", "BEGIN"]);
+}
+
+#[test]
+fn owner_continuity_refuses_chained_transaction_completion() {
+    for boundary in ["COMMIT AND CHAIN", "ROLLBACK AND CHAIN"] {
+        let ((refused, status), log) = session(Case::Complete, |connection| {
+            let transaction = LockedSnapshot::begin(connection).unwrap();
+            let refused = transaction
+                .commit(|connection, _| connection.query(boundary, &mut |_| Ok(())))
+                .is_err();
+            (refused, connection.transaction_status())
+        });
+        assert!(refused, "the chained transaction is not the original owner");
+        assert_eq!(status, None);
+        assert_eq!(log.last().unwrap(), boundary);
+    }
+}
+
+#[test]
+fn owner_continuity_allows_normal_preimage_and_verification_reads() {
+    let (result, log) = session(Case::Complete, |connection| {
+        let mut transaction = LockedSnapshot::begin(connection)?;
+        let original = transaction.snapshot().clone();
+        transaction.require_preimage(&original)?;
+        transaction.commit(|connection, expected| {
+            let current = ibcmd_config_apply::snapshot::postgres::read(connection)?;
+            anyhow::ensure!(current.fingerprint()? == expected.fingerprint()?);
+            Ok(())
+        })
+    });
+    result.unwrap();
+    assert_eq!(log.last().unwrap(), "COMMIT");
 }
 
 #[test]

@@ -5,7 +5,9 @@ use anyhow::{Context, Result, bail, ensure};
 
 use super::{Dbms, ScriptVariables, SqlClient, SqlParam, SqlRow, SqlValue};
 
-pub use ibcmd_postgres::{PgConnection, PgTarget, TransactionStatus, decode_bytea};
+pub use ibcmd_postgres::{
+    PgConnection, PgTarget, TransactionMarker, TransactionStatus, decode_bytea,
+};
 
 /// Built-in PostgreSQL backend for the shared SQL interface.
 pub struct PgClient {

@@ -65,6 +65,24 @@ BEGIN, LOCK TABLE and ROLLBACK SHALL require one exact completion tag and
 the expected ReadyForQuery state, with no unexpected command rows. Cleanup
 ownership SHALL be established before BEGIN is sent.
 
+The owner SHALL bind its verified BEGIN to a private observed transaction
+lifecycle identity and SHALL check that identity alongside active status
+before admitting later preimages or completing verification. Ordinary query,
+data and COPY receipts SHALL retain the identity. Direct transaction control
+belongs to the owner, not to its trusted executor callbacks. An ambiguous
+transaction-control receipt (including ROLLBACK TO, which shares the
+ROLLBACK tag) SHALL invalidate ownership rather than certify continuity.
+This is an ownership contract, not a restriction on the generic SQL client.
+
+#### Scenario: A caller completes and starts a new transaction before publication
+
+- **GIVEN** an owner bound to a verified BEGIN and its original lock set
+- **WHEN** a normal caller lifecycle operation ends or restarts the transaction
+  and the resulting ReadyForQuery is still or again active
+- **THEN** the owner SHALL refuse further preimage certification or commit
+- **AND** it SHALL close the unbound session rather than report that the new
+  transaction retained the original locks.
+
 #### Scenario: A command or read has an incomplete receipt
 
 - **GIVEN** an incomplete or nonmatching command tag, inconsistent SELECT

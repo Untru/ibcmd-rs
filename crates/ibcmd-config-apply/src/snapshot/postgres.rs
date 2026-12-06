@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use super::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp};
 use crate::sql::{
     SqlRow,
-    postgres::{PgConnection, TransactionStatus, query_on_with_tag},
+    postgres::{PgConnection, TransactionMarker, TransactionStatus, query_on_with_tag},
 };
 
 fn select_on(
@@ -20,6 +20,7 @@ fn select_on(
         connection.transaction_status() == Some(state),
         "PostgreSQL snapshot read is outside its expected transaction state"
     );
+    let marker = connection.transaction_marker();
     let mut delivered = 0u64;
     let (_, tag) = query_on_with_tag(connection, statement, &[], &mut |row| {
         delivered = delivered
@@ -29,7 +30,8 @@ fn select_on(
     })?;
     ensure!(
         tag.as_deref() == Some(format!("SELECT {delivered}").as_str())
-            && connection.transaction_status() == Some(state),
+            && connection.transaction_status() == Some(state)
+            && connection.transaction_marker() == marker,
         "PostgreSQL snapshot SELECT completion or transaction state was not confirmed"
     );
     Ok(())
@@ -154,6 +156,13 @@ pub fn read(connection: &mut PgConnection) -> Result<ConfigurationSnapshot> {
 struct Rollback<'c> {
     connection: &'c mut PgConnection,
     active: bool,
+    marker: Option<TransactionMarker>,
+}
+
+impl Rollback<'_> {
+    fn owns_current(&self) -> bool {
+        self.marker.is_some() && self.connection.transaction_marker() == self.marker
+    }
 }
 
 impl Drop for Rollback<'_> {
@@ -163,11 +172,12 @@ impl Drop for Rollback<'_> {
         }
         // An undrained protocol (including a panic inside a row/COPY callback)
         // cannot safely accept another command. Close it to abort on the server.
-        let open_transaction = matches!(
-            self.connection.transaction_status(),
-            Some(TransactionStatus::InTransaction | TransactionStatus::FailedTransaction)
-        );
-        let rolled_back = open_transaction
+        // Before BEGIN is confirmed, a newly opened block still belongs to
+        // the attempted acquisition from our previously verified idle session.
+        // Afterwards never send ROLLBACK to a different transaction owner.
+        let owned_open = self.connection.transaction_marker().is_some()
+            && (self.marker.is_none() || self.owns_current());
+        let rolled_back = owned_open
             && command(
                 self.connection,
                 "ROLLBACK",
@@ -184,8 +194,10 @@ impl Drop for Rollback<'_> {
 /// Locks and preimages on one connection. Dropping without successful explicit
 /// commit rolls back, including after a callback error, cancellation or panic.
 /// The executor may use the connection for data/DDL but must leave transaction
-/// control to this owner. Application tables read by a plan need its own locks
-/// and preimages in addition to these six configuration/service tables.
+/// control (including savepoint rollback) to this owner. A lifecycle marker
+/// detects lost continuity; it cannot undo a transaction already completed
+/// by a caller that violated this contract. Application tables read by a plan
+/// need their own locks and preimages in addition to these six tables.
 pub struct LockedSnapshot<'c> {
     rollback: Rollback<'c>,
     snapshot: ConfigurationSnapshot,
@@ -285,9 +297,10 @@ impl<'c> LockedSnapshot<'c> {
         crate::cancel::check()?;
         // Own cleanup before sending BEGIN: a partial receipt may already
         // have started a transaction on the server.
-        let rollback = Rollback {
+        let mut rollback = Rollback {
             connection,
             active: true,
+            marker: None,
         };
         command(
             rollback.connection,
@@ -295,6 +308,12 @@ impl<'c> LockedSnapshot<'c> {
             "BEGIN",
             TransactionStatus::InTransaction,
         )?;
+        rollback.marker = Some(
+            rollback
+                .connection
+                .transaction_marker()
+                .context("PostgreSQL BEGIN has no transaction identity")?,
+        );
         // Lock before the first SELECT, so the serializable MVCC snapshot is
         // taken only after all input tables are protected. NOWAIT reports a
         // conflicting session instead of blocking cancellation behind its lock.
@@ -312,6 +331,10 @@ impl<'c> LockedSnapshot<'c> {
             "LOCK TABLE",
             TransactionStatus::InTransaction,
         )?;
+        ensure!(
+            rollback.owns_current(),
+            "PostgreSQL apply lock ownership changed"
+        );
         let mut seen = BTreeSet::new();
         let mut current_inventory = BTreeSet::new();
         select_on(
@@ -361,7 +384,8 @@ impl<'c> LockedSnapshot<'c> {
         let snapshot = read(rollback.connection)?;
         snapshot.fingerprint()?;
         ensure!(
-            rollback.connection.transaction_status() == Some(TransactionStatus::InTransaction),
+            rollback.connection.transaction_status() == Some(TransactionStatus::InTransaction)
+                && rollback.owns_current(),
             "PostgreSQL snapshot is outside the apply transaction"
         );
         Ok(Self {
@@ -422,6 +446,10 @@ impl<'c> LockedSnapshot<'c> {
         ensure!(
             self.rollback.connection.transaction_status() == Some(TransactionStatus::InTransaction),
             "PostgreSQL apply transaction is failed, ended or undrained"
+        );
+        ensure!(
+            self.rollback.owns_current(),
+            "PostgreSQL apply transaction ownership changed"
         );
         Ok(())
     }

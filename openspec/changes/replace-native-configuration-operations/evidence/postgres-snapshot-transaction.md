@@ -206,3 +206,57 @@ Reproduced independently on the exact base `b36b0ac9` with
 `cargo clippy --locked --offline -p ibcmd-xml --lib -- -D warnings`.
 No unrelated XML source or lint policy was changed. The inherited blocker
 still needs resolution in integrated CI.
+
+## Independent review: continuity of transaction ownership (#865)
+
+Base `a7f675b0e0f2e077215c79c3f977024c95f0806d`. A ReadyForQuery `T`
+receipt establishes an active block, not that the block still belongs to
+the owner of the original snapshot. The client now retains an opaque,
+process-unique lifecycle marker in a drained active or failed block. It is
+unchanged by ordinary reads, DML, COPY and a failure within that block;
+every observed transaction lifecycle completion invalidates it, even if
+the final ready state remains active. Idle or undrained/disconnected state
+does not expose a marker. The marker is not a database XID, credential,
+server-side lock or externally supplied token; no wire command or
+authentication change is needed.
+
+The snapshot owner binds the marker immediately after confirmed BEGIN,
+rechecks it with its lock and SELECT receipts and precondition/postcondition
+checks, and refuses certification if continuity is lost. A known open
+original transaction can still be rolled back; on a marker mismatch the
+session closes instead of using its lock assertions in a different
+transaction. Generic queries preserve their prior behavior. PostgreSQL's
+[command-tag implementation](https://doxygen.postgresql.org/utility_8c_source.html)
+maps ROLLBACK and ROLLBACK TO SAVEPOINT to the same completion tag. An
+owned apply therefore treats that receipt conservatively as a lost trust
+in continuity. The executor remains a trusted caller that must leave
+transaction control to its owner; this check cannot undo an earlier
+direct commit by a caller that violates the contract.
+
+RED on exact base plus the four new integration tests:
+
+```text
+cargo test --locked --offline -p ibcmd-config-apply --test postgres_snapshot_protocol owner_continuity_ -- --test-threads=1
+```
+
+1 passed, 3 failed: normal preimage and verification reads worked, but
+the owner accepted a new transaction after a normal rollback/begin
+sequence inside verification, before a preimage check, and after a chained
+completion. All cases are isolated ordinary lifecycle receipts in a
+synthetic loopback test, with no database or actual data writes. The
+transport tests separately cover new markers across sessions, simple and
+extended completions, failed blocks, both COPY streams, undrained state
+and generic savepoint rollback behavior.
+
+| Scoped gate after correction | Result |
+| --- | --- |
+| `cargo test --locked --offline -p ibcmd-config-apply --test postgres_snapshot_protocol -- --test-threads=1` | 19 passed, 0 failed. |
+| `cargo test --locked --offline -p ibcmd-postgres -p ibcmd-sql --lib -- --test-threads=1` | 19 transport, 41 SQL tests passed; no failures or ignored cases. |
+| `cargo test --locked --offline -p ibcmd-config-apply --lib snapshot:: -- --test-threads=1` | 5 passed, 0 failed. |
+| `cargo test --locked --offline -p ibcmd-config-apply --test snapshot -- --test-threads=1` | 12 passed, 0 failed. |
+| `cargo fmt --all --check`, physical-adapter policy, strict OpenSpec 1.6.0, `git diff --check` | All pass, unchanged policy baseline. |
+| `cargo clippy --locked --offline -p ibcmd-postgres -p ibcmd-sql -p ibcmd-config-apply --all-targets --no-deps -- -D warnings` | Pass. |
+
+No live clone or platform tool was used. The inherited dependency-inclusive
+XML lint blocker established in the previous section is unchanged; full
+integrated CI and the remaining PostgreSQL apply executor are separate.
