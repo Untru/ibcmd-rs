@@ -23,6 +23,7 @@ pub enum Case {
     Complete,
     UncountedNativeTail,
     InvalidInventory,
+    ZeroVersionsCount,
     NilGeneration,
     SignedRoot,
     DynamicParamsAlias,
@@ -43,7 +44,10 @@ pub fn start(
     case: Case,
 ) -> (String, std::thread::JoinHandle<Receipt>) {
     assert!(snapshot.staged.is_empty());
-    if matches!(case, Case::UncountedNativeTail | Case::InvalidInventory) {
+    if matches!(
+        case,
+        Case::UncountedNativeTail | Case::InvalidInventory | Case::ZeroVersionsCount
+    ) {
         let row = snapshot
             .active
             .iter_mut()
@@ -53,10 +57,10 @@ pub fn start(
         let mut text = String::from_utf8(plain).unwrap();
         let (start, end) = count_range(&text);
         let count: usize = text[start..end].parse().unwrap();
-        let changed = if case == Case::UncountedNativeTail {
-            count - 1
-        } else {
-            count + 1
+        let changed = match case {
+            Case::UncountedNativeTail => count - 1,
+            Case::ZeroVersionsCount => 0,
+            _ => count + 1,
         };
         text.replace_range(start..end, &changed.to_string());
         row.bytes = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();

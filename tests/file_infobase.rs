@@ -325,6 +325,41 @@ fn own_portable_import_files_stages_only_existing_module_on_both_profiles() {
             fs::read(ibcmd_filedb::backup_file(&dynamic)).unwrap(),
             dynamic_backup
         );
+        let malformed = dir.join("zero-versions-count");
+        fs::create_dir(&malformed).unwrap();
+        fs::write(malformed.join("1Cv8.1CD"), &before).unwrap();
+        let mut rows = before_rows.clone();
+        let versions = rows
+            .iter_mut()
+            .find(|row| row.file_name == "versions")
+            .unwrap();
+        let plain = ibcmd_module_blob::inflate_raw(&versions.binary).unwrap();
+        let mut text = String::from_utf8(plain).unwrap();
+        let start = text.find("{1,").unwrap() + 3;
+        let end = start + text[start..].find(',').unwrap();
+        text.replace_range(start..end, "0");
+        versions.binary = ibcmd_module_blob::deflate_raw(text.as_bytes()).unwrap();
+        versions.data_size = versions.binary.len() as u64;
+        ibcmd_filedb::open_for_write(&malformed)
+            .unwrap()
+            .replace("CONFIG", &rows)
+            .unwrap();
+        let malformed_before = fs::read(malformed.join("1Cv8.1CD")).unwrap();
+        let malformed_backup = fs::read(ibcmd_filedb::backup_file(&malformed)).unwrap();
+        let mut malformed_args = args.clone();
+        malformed_args[4] = db_path(&malformed);
+        assert!(
+            !run_without_platform(&malformed_args).status.success(),
+            "zero versions count admitted"
+        );
+        assert_eq!(
+            fs::read(malformed.join("1Cv8.1CD")).unwrap(),
+            malformed_before
+        );
+        assert_eq!(
+            fs::read(ibcmd_filedb::backup_file(&malformed)).unwrap(),
+            malformed_backup
+        );
         ok(&run_without_platform(&args));
         let mut stored = ibcmd_filedb::FileDb::open(&db).unwrap();
         assert_eq!(stored.config_rows("CONFIG").unwrap(), before_rows);
@@ -455,6 +490,7 @@ fn exercise_postgres_selected(
         Case::Complete,
         Case::UncountedNativeTail,
         Case::InvalidInventory,
+        Case::ZeroVersionsCount,
         Case::NilGeneration,
         Case::SignedRoot,
         Case::DynamicParamsAlias,
@@ -510,7 +546,8 @@ fn exercise_postgres_selected(
             | Case::InvalidInventory
             | Case::NilGeneration
             | Case::SignedRoot
-            | Case::DynamicParamsAlias => {
+            | Case::DynamicParamsAlias
+            | Case::ZeroVersionsCount => {
                 assert!(receipt.copied.is_empty());
                 assert_eq!(receipt.queries.last().map(String::as_str), Some("ROLLBACK"));
             }
