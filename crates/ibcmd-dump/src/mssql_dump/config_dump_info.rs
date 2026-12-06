@@ -742,8 +742,10 @@ pub(super) fn read_effective_generation(blob: &[u8], names: &BTreeSet<String>) -
 pub fn validate_ordinary_inventory(blob: &[u8], names: &BTreeSet<String>) -> Result<()> {
     super::config_save::refuse_unfinished_operation(names.iter().map(String::as_str))?;
     anyhow::ensure!(
-        names.iter().all(|name| !is_dynamic_update_entry(name)
-            && !name.eq_ignore_ascii_case(DYNAMIC_UPDATE_SERVICE_NAME)),
+        names
+            .iter()
+            .all(|name| !is_dynamic_update_entry(&name.to_ascii_lowercase())
+                && !name.eq_ignore_ascii_case(DYNAMIC_UPDATE_SERVICE_NAME)),
         "selected import needs the complete ordinary Config inventory"
     );
     validate_effective_inventory(blob, names)
@@ -1203,6 +1205,18 @@ fn format_config_dump_info_xml(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_selected_inventory_rejects_dynamic_alias_before_decoding_payload() {
+        let names = BTreeSet::from(["root".to_owned(), "body_DYNUPDATE_unclassified".to_owned()]);
+        let error = validate_ordinary_inventory(b"not a compressed row", &names).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("complete ordinary Config inventory"),
+            "{error:#}"
+        );
+    }
 
     #[test]
     fn inventory_attempts_commit_their_own_input_and_xml_pair() {
@@ -1714,15 +1728,4 @@ pub fn read_config_dump_info_reusing(
         reuse.finish(&bytes);
     }
     Ok(bytes)
-}
-#[test]
-fn ordinary_selected_inventory_rejects_dynamic_alias_before_decoding_payload() {
-    let names = BTreeSet::from(["root".to_owned(), "body_DYNUPDATE_unclassified".to_owned()]);
-    let error = validate_ordinary_inventory(b"not a compressed row", &names).unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("complete ordinary Config inventory"),
-        "{error:#}"
-    );
 }

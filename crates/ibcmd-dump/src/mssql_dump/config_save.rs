@@ -1511,8 +1511,10 @@ pub(super) fn refuse_unfinished_operation<'a>(
     let unfinished = stored
         .into_iter()
         .filter(|name| {
-            ibcmd_config_apply::mssql_config_apply::sqlgen::UNFINISHED_NAMES.contains(name)
-                || name.ends_with(STAGE_NEW_SUFFIX)
+            ibcmd_config_apply::mssql_config_apply::sqlgen::UNFINISHED_NAMES
+                .iter()
+                .any(|marker| name.eq_ignore_ascii_case(marker))
+                || name.to_ascii_lowercase().ends_with(STAGE_NEW_SUFFIX)
         })
         .collect::<BTreeSet<_>>();
     if unfinished.is_empty() {
