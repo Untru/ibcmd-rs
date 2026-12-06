@@ -1254,7 +1254,7 @@ fn apply_words_and_refusals_are_the_platforms_before_anything_runs() {
         (
             "--extension=E",
             FAILED,
-            "extension writes require --cluster-id",
+            "ordinary extension apply requires the exact measured platform build",
         ),
         ("--remote=http://h:1545", UNSUPPORTED, "Параметр `--remote`"),
         ("--pid=1", UNSUPPORTED, "Параметр `--pid`"),
@@ -1277,6 +1277,21 @@ fn apply_words_and_refusals_are_the_platforms_before_anything_runs() {
             assert!(text(&output.stderr).contains(refused), "{option}");
         }
     }
+    // Explicit managed selection is different from the new direct, measured
+    // extension route. Its original verified-target guard still applies.
+    assert_exit(
+        &[
+            "infobase",
+            "config",
+            "apply",
+            "--dbms=MSSQLServer",
+            "--db-name=b",
+            "--extension=E",
+            "--infobase-id=00000000-0000-0000-0000-000000000002",
+        ],
+        FAILED,
+        "extension writes require --cluster-id",
+    );
     for dbms in ["IBMDB2", "OracleDatabase"] {
         assert_refused(
             &["infobase", "config", "apply", &format!("--dbms={dbms}")],
