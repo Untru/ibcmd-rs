@@ -553,6 +553,14 @@ fn postgres_active_graph_is_one_held_snapshot_on_both_profiles() {
 }
 
 fn named_export_fixture(format: u32, fault: Fault) -> Fixture {
+    named_export_fixture_with(format, fault, |_, _| {})
+}
+
+fn named_export_fixture_with(
+    format: u32,
+    fault: Fault,
+    modify: impl FnOnce(&str, &mut BTreeMap<String, Vec<u8>>),
+) -> Fixture {
     use ibcmd_core::{artifact::StorageProfileId, limits::ResourceLimits};
     use ibcmd_mssql_extensions::mssql_extension_stage::{
         ConfigInfoIdentity, ExtensionStageRow, generate_container_configinfo_manifest,
@@ -578,6 +586,7 @@ fn named_export_fixture(format: u32, fault: Fault) -> Fixture {
         configuration_id: manifest.identity().configuration_id,
         descriptor: manifest.identity().descriptor.clone(),
     };
+    modify(&identity.configuration_id.to_string(), &mut logical);
     let rows = logical
         .iter()
         .map(|(name, bytes)| ExtensionStageRow::new(name, bytes.clone()))
@@ -708,8 +717,165 @@ fn named_export_args(
     }
 }
 
+fn add_root_child(
+    logical: &mut BTreeMap<String, Vec<u8>>,
+    root: &str,
+    collection: &str,
+    uuid: &str,
+) {
+    let packed = logical.get_mut(root).unwrap();
+    let plain = String::from_utf8(crate::module_blob::inflate_raw(packed).unwrap()).unwrap();
+    let empty = format!("{{{collection},0}}");
+    assert_eq!(plain.matches(&empty).count(), 1);
+    let with_child = format!("{{{collection},1,{uuid}}}");
+    *packed =
+        crate::module_blob::deflate_raw(plain.replace(&empty, &with_child).as_bytes()).unwrap();
+}
+
+#[test]
+fn postgres_named_extension_exports_complete_multifile_picture() {
+    let _export = crate::test_scratch::extension_export_lock();
+    let _engine = ibcmd_cancel::engine();
+    const PICTURE: &str = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa";
+    let pack = |plain: &[u8]| crate::module_blob::deflate_raw(plain).unwrap();
+    for (format, version) in [(80327, Version::V2_20), (80501, Version::V2_21)] {
+        // Existing clean-room CFE root, the ordinary CommonPicture descriptor
+        // and measured two-output body form used by the dump regression.
+        let fixture = named_export_fixture_with(format, Fault::None, |root, logical| {
+            add_root_child(
+                logical,
+                root,
+                "7dcd43d9-aca5-4926-b549-1842e6a4e8cf",
+                PICTURE,
+            );
+            let metadata = format!(
+                "{{1,\r\n{{4,\r\n{{3,\r\n{{1,0,{PICTURE}}},\"Logo\",{{1,\"en\",\"Logo\"}},\"\",0,0,00000000-0000-0000-0000-000000000000,0}},0,0}},0}}"
+            );
+            logical.insert(PICTURE.into(), pack(metadata.as_bytes()));
+            logical.insert(
+                format!("{PICTURE}.0"),
+                pack(b"{1,{1,0,10,7},{{#base64:iVBORw0KGgo=}}}"),
+            );
+        });
+        let scratch = crate::test_scratch::TestScratch::new("pg-named-multifile-picture");
+        let output = scratch.join("nested/out");
+        let (result, calls) = with_pg_wire(fixture, |target| {
+            let settings = scratch.join("settings.json");
+            std::fs::write(&settings, "{}").unwrap();
+            let mut args = named_export_args(target, &output, Some(version));
+            args.settings = Some(settings);
+            crate::infobase::export_config(&args)
+        });
+        let report = result.unwrap();
+        assert_eq!(report.source_version, version.as_str());
+        assert_eq!(calls.last().unwrap(), "COMMIT");
+        assert_eq!(calls.iter().filter(|q| q.starts_with("BEGIN")).count(), 1);
+        let paths = walkdir::WalkDir::new(&output)
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| entry.path().strip_prefix(&output).unwrap().to_owned())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(paths.len(), 8);
+        for path in [
+            "CommonPictures/Logo.xml",
+            "CommonPictures/Logo/Ext/Picture.xml",
+            "CommonPictures/Logo/Ext/Picture/Picture.png",
+            "Configuration.xml",
+            "ConfigDumpInfo.xml",
+        ] {
+            assert!(paths.contains(std::path::Path::new(path)), "{path}");
+        }
+        assert_eq!(
+            std::fs::read(output.join("CommonPictures/Logo/Ext/Picture/Picture.png")).unwrap(),
+            b"\x89PNG\r\n\x1a\n"
+        );
+        let xml =
+            std::fs::read_to_string(output.join("CommonPictures/Logo/Ext/Picture.xml")).unwrap();
+        assert!(xml.contains("<xr:LoadTransparent>true</xr:LoadTransparent>"));
+        assert!(xml.contains(r#"<xr:TransparentPixel x="10" y="7"/>"#));
+    }
+}
+
+#[test]
+fn postgres_named_extension_refuses_withheld_form_asset() {
+    let _export = crate::test_scratch::extension_export_lock();
+    let _engine = ibcmd_cancel::engine();
+    const CATALOG: &str = "a4d6ccbb-a666-4217-ad1a-174221faba2b";
+    const FORM: &str = "c099c30b-8a08-45b0-be7d-9594366e78a5";
+    let pack = |plain: &[u8]| crate::module_blob::deflate_raw(plain).unwrap();
+    for (format, version) in [(80327, Version::V2_20), (80501, Version::V2_21)] {
+        use ibcmd_metadata_model::metadata_model::{DescriptorContext, compile_descriptor};
+        use std::{path::PathBuf, sync::Arc};
+        let owner_root = PathBuf::from(format!("clean-room-opaque-owner-{format}"));
+        let owner_path = owner_root.join("Catalogs/CorpusList.xml");
+        let form_path = owner_root.join("Catalogs/CorpusList/Forms/ListForm.xml");
+        // Use the independently retained clean-room, complete Catalog owner
+        // rather than the abbreviated owner from the old form-body unit test.
+        let seed = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+            "tests/fixtures/native-evidence/8.3.27.2214/dcs-form-dynamic-list-server-state/seed",
+        );
+        let xml = |name: &str| {
+            Arc::new(
+                std::fs::read_to_string(seed.join(name))
+                    .unwrap()
+                    .replace(
+                        "version=\"2.20\"",
+                        &format!("version=\"{}\"", version.as_str()),
+                    )
+                    .into_bytes(),
+            )
+        };
+        let owner = xml("Catalogs/CorpusList.xml");
+        let form_xml = xml("Catalogs/CorpusList/Forms/ListForm.xml");
+        let context = DescriptorContext::with_files(
+            &owner_root,
+            version.as_str(),
+            &[
+                (owner_path.clone(), owner.clone()),
+                (form_path.clone(), form_xml.clone()),
+            ],
+        )
+        .unwrap();
+        let metadata = compile_descriptor("Catalog", &owner_path, &owner, &context).unwrap();
+        let form_metadata = compile_descriptor("Form", &form_path, &form_xml, &context).unwrap();
+        let fixture = named_export_fixture_with(format, Fault::None, |root, logical| {
+            add_root_child(
+                logical,
+                root,
+                "cf4abea6-37b2-11d4-940f-008048da11f9",
+                CATALOG,
+            );
+            let opaque_radio = r#"{37,{38,02023637-7868-4a5f-8576-835a76e0c9ba},0,0,0,5,"OpaqueRadio",1,0,{1,0},{1,0},{0},{0},1,0,2,0,2,{1,0},{1,0},1,1,0,3,0,3,1,3,0,{4,0,{0},"",-1,-1,1,0,""},{4,0,{0},"",-1,-1,1,0,""},{3,4,{0}},{7,3,0,1,100},{3,4,{0}},{3,4,{0}},{3,4,{0}},{7,3,0,1,100},{0,0,0},1,{8,{9,2}}}"#;
+            let body = format!(
+                "{{4,{{50,1,cccccccc-cccc-4ccc-8ccc-cccccccccccc,{opaque_radio}}},\"Procedure KeepMe()\r\nEndProcedure\r\n\",{{0}}}}"
+            );
+            logical.insert(CATALOG.into(), pack(&metadata));
+            logical.insert(FORM.into(), pack(&form_metadata));
+            logical.insert(format!("{FORM}.0"), pack(body.as_bytes()));
+        });
+        let scratch = crate::test_scratch::TestScratch::new("pg-named-withheld-form");
+        let output = scratch.join("nested/out");
+        let (result, _) = with_pg_wire(fixture, |target| {
+            let settings = scratch.join("settings.json");
+            std::fs::write(&settings, "{}").unwrap();
+            let mut args = named_export_args(target, &output, Some(version));
+            args.settings = Some(settings);
+            crate::infobase::export_config(&args)
+        });
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("source asset extraction is partial: 1 opaque properties")
+                && error.contains("Form.xml"),
+            "{error}"
+        );
+        assert!(!output.exists());
+    }
+}
+
 #[test]
 fn postgres_named_extension_exports_complete_saved_cfe_tree() {
+    let _export = crate::test_scratch::extension_export_lock();
     let _engine = ibcmd_cancel::engine();
     for (format, version, expected) in [
         (80327, Version::V2_20, "external/test_extension/expected"),
@@ -779,6 +945,7 @@ fn postgres_named_extension_exports_complete_saved_cfe_tree() {
 
 #[test]
 fn postgres_named_extension_refuses_incomplete_capture_before_publication() {
+    let _export = crate::test_scratch::extension_export_lock();
     let _engine = ibcmd_cancel::engine();
     for format in [80327, 80501] {
         for fault in [

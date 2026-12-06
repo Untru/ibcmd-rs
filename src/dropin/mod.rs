@@ -46,6 +46,7 @@ pub mod help;
 pub mod parse;
 mod postgres_apply;
 mod postgres_extension_export;
+mod protected_report;
 mod repair;
 mod reset;
 
@@ -687,6 +688,71 @@ fn run_create(mut request: CreateRequest) -> i32 {
     }
 }
 
+enum OutputReport {
+    None,
+    Ordinary(PathBuf),
+    Protected(protected_report::ProtectedReport),
+}
+
+impl OutputReport {
+    fn prepare(output: &Path, path: Option<&Path>, protected: bool) -> anyhow::Result<Self> {
+        match path {
+            None => Ok(Self::None),
+            Some(path) if protected => Ok(Self::Protected(
+                protected_report::ProtectedReport::prepare(output, path)?,
+            )),
+            Some(path) => Ok(Self::Ordinary(path.to_owned())),
+        }
+    }
+
+    fn write(&self, value: &impl Serialize) -> anyhow::Result<()> {
+        match self {
+            Self::None => Ok(()),
+            Self::Ordinary(path) => write_json(path, value),
+            Self::Protected(report) => report.write_json(value),
+        }
+    }
+
+    fn succeed(&self, operation: Operation, value: &impl Serialize) -> i32 {
+        self.succeed_with_suffix(operation, value, "")
+    }
+
+    fn succeed_with_suffix(
+        &self,
+        operation: Operation,
+        value: &impl Serialize,
+        suffix: impl std::fmt::Display,
+    ) -> i32 {
+        if let Err(error) = self.write(value) {
+            return operation.fail_with(&format!("{error:#}"), None);
+        }
+        operation.succeed_with_suffix(None, value, suffix)
+    }
+
+    fn record_failure(&self, operation: Operation, message: &str) {
+        let failure = FailureReport {
+            operation: operation.command,
+            ok: false,
+            error: message.to_owned(),
+        };
+        if let Err(error) = self.write(&failure) {
+            eprintln!("[ERROR] {error:#}");
+        }
+    }
+
+    fn fail(&self, operation: Operation, message: &str) -> i32 {
+        let code = operation.fail_with(message, None);
+        self.record_failure(operation, message);
+        code
+    }
+
+    fn refuse(&self, operation: Operation, message: &str) -> i32 {
+        let code = operation.refuse_with(message, None);
+        self.record_failure(operation, message);
+        code
+    }
+}
+
 fn run_export(mut request: ExportRequest) -> i32 {
     let operation = if request.sync {
         Operation {
@@ -703,10 +769,19 @@ fn run_export(mut request: ExportRequest) -> i32 {
     } else {
         EXPORT
     };
-    let report = request.common.report.clone();
+    // Report custody is admitted before password handling, DB access or any
+    // failure report can materialize/overwrite an extension source tree.
+    let report = match OutputReport::prepare(
+        Path::new(&request.path),
+        request.common.report.as_deref(),
+        request.extension.is_some(),
+    ) {
+        Ok(report) => report,
+        Err(error) => return operation.fail_with(&format!("{error:#}"), None),
+    };
     if let Err(message) = read_requested_password(&mut request.common) {
         operation.start();
-        return operation.fail_with(&message, report.as_deref());
+        return report.fail(operation, &message);
     }
     if let Some(threads) = request.threads {
         crate::parallel::request_workers(threads);
@@ -738,19 +813,18 @@ fn run_export(mut request: ExportRequest) -> i32 {
             Ok(changes) if changes == "modified: all\n" => {
                 let message = full_export_required_message(request.sync);
                 eprintln!("[ERROR] {message}");
-                operation.record_failure(&message, report.as_deref());
+                report.record_failure(operation, &message);
                 return EXIT_FAILED;
             }
             Ok(changes) if changes.is_empty() => {
-                return operation
-                    .succeed(report.as_deref(), &serde_json::json!({ "unchanged": true }));
+                return report.succeed(operation, &serde_json::json!({ "unchanged": true }));
             }
             Ok(_) => {}
-            Err(error) => return operation.fail_with(&format!("{error:#}"), report.as_deref()),
+            Err(error) => return report.fail(operation, &format!("{error:#}")),
         }
     }
     match crate::infobase::export_config_native(&args) {
-        Ok(value) => operation.succeed(report.as_deref(), &value),
+        Ok(value) => report.succeed(operation, &value),
         Err(error)
             if error
                 .downcast_ref::<crate::mssql_dump::incremental::NativeFullExportRequired>()
@@ -758,7 +832,7 @@ fn run_export(mut request: ExportRequest) -> i32 {
         {
             let message = full_export_required_message(request.sync);
             eprintln!("[ERROR] {message}");
-            operation.record_failure(&message, report.as_deref());
+            report.record_failure(operation, &message);
             EXIT_FAILED
         }
         Err(error)
@@ -766,7 +840,7 @@ fn run_export(mut request: ExportRequest) -> i32 {
                 .downcast_ref::<crate::file_extension_export::MissingExtension>()
                 .is_some() =>
         {
-            operation.refuse_with(&format!("{error:#}"), report.as_deref())
+            report.refuse(operation, &format!("{error:#}"))
         }
         Err(error) if error.downcast_ref::<OutputDirectoryNotEmpty>().is_some() => {
             let message = format!(
@@ -774,10 +848,10 @@ fn run_export(mut request: ExportRequest) -> i32 {
                 Path::new(&request.path).display()
             );
             eprintln!("[ERROR] {message}");
-            operation.record_failure(&message, report.as_deref());
+            report.record_failure(operation, &message);
             EXIT_FAILED
         }
-        Err(error) => operation.fail_with(&format!("{error:#}"), report.as_deref()),
+        Err(error) => report.fail(operation, &format!("{error:#}")),
     }
 }
 
@@ -905,10 +979,17 @@ fn run_load(mut request: LoadRequest) -> i32 {
 }
 
 fn run_save(mut request: SaveRequest) -> i32 {
-    let report = request.common.report.clone();
+    let report = match OutputReport::prepare(
+        Path::new(&request.path),
+        request.common.report.as_deref(),
+        request.common.extension.is_some(),
+    ) {
+        Ok(report) => report,
+        Err(error) => return SAVE.fail_with(&format!("{error:#}"), None),
+    };
     if let Err(message) = read_requested_password(&mut request.common) {
         SAVE.start();
-        return SAVE.fail_with(&message, report.as_deref());
+        return report.fail(SAVE, &message);
     }
     SAVE.start();
     if request.common.extension.is_some() {
@@ -917,9 +998,9 @@ fn run_save(mut request: SaveRequest) -> i32 {
                 let path = request.path.to_string_lossy();
                 #[cfg(windows)]
                 let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
-                SAVE.succeed_with_suffix(report.as_deref(), &value, format_args!(": {path}"))
+                report.succeed_with_suffix(SAVE, &value, format_args!(": {path}"))
             }
-            Err(error) => SAVE.fail_with(&format!("{error:#}"), report.as_deref()),
+            Err(error) => report.fail(SAVE, &format!("{error:#}")),
         };
     }
     let args = save_args(&request);
@@ -928,9 +1009,9 @@ fn run_save(mut request: SaveRequest) -> i32 {
             let path = request.path.to_string_lossy();
             #[cfg(windows)]
             let path = path.replace('/', std::path::MAIN_SEPARATOR_STR);
-            SAVE.succeed_with_suffix(report.as_deref(), &value, format_args!(": {path}"))
+            report.succeed_with_suffix(SAVE, &value, format_args!(": {path}"))
         }
-        Err(error) => SAVE.fail_with(&format!("{error:#}"), report.as_deref()),
+        Err(error) => report.fail(SAVE, &format!("{error:#}")),
     }
 }
 
