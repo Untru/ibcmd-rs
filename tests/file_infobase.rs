@@ -1779,6 +1779,7 @@ fn ordinary_cf_load_consumes_only_measured_native_archive_counter_and_rejects_un
         "non-main",
         "wrong-owner",
         "unknown-version",
+        "version-owner-mismatch",
     ] {
         let mut corrupted = entries.clone();
         match fault {
@@ -1809,6 +1810,20 @@ fn ordinary_cf_load_consumes_only_measured_native_archive_counter_and_rejects_un
             }
             "unknown-version" => {
                 corrupted.insert("version".into(), pack(b"{{999,0,{80327,0}}}"));
+            }
+            "version-owner-mismatch" => {
+                let mut version =
+                    parse_row_strict(&inflate_complete_row(&entries["version"]).unwrap()).unwrap();
+                let compatibility = &mut version.as_list_mut().unwrap()[0].as_list_mut().unwrap()
+                    [2]
+                .as_list_mut()
+                .unwrap()[0];
+                *compatibility = Brace::atom(if compatibility.as_atom() == Some("80327") {
+                    80501
+                } else {
+                    80327
+                });
+                corrupted.insert("version".into(), pack(&serialize_row(&version)));
             }
             _ => unreachable!(),
         }

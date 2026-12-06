@@ -87,3 +87,16 @@ In particular the historical native HelpSearch evidence requires subsequent
 apply/index publication to omit an asset with a nil version assigned by the
 two-tail archive conversion. This load increment retains the asset's payload
 and the measured nil version but does not modify the apply planner or caches.
+# Integration review follow-up
+
+An additional actual File CLI control mutates only the valid `version` row's
+compatibility, leaving the root and configuration descriptor intact. On the
+first integration run the mismatched archive was incorrectly staged (exit 0).
+The ordinary shared load now binds the version compatibility to the validated
+configuration descriptor before conversion or publication. Repeating
+`cargo test --locked --offline -p ibcmd-rs --test integration file_infobase::ordinary_cf_load --no-default-features`
+passed all four cases, including refusal preserving the complete database and
+backup bytes, high-compression Source, and both-profile retained archives.
+The exclusive test temporary directory was checked after each run; no test
+database or archive was retained.
+

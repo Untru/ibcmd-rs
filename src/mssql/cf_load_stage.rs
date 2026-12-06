@@ -229,7 +229,11 @@ fn cf_load_rows_with_check(
     );
     let version =
         decoder.decode_with_check(PayloadEncoding::RawDeflate, &find(VERSION)?.blob, check)?;
-    parse_version_plain(version.bytes())?;
+    let version = parse_version_plain(version.bytes())?;
+    ensure!(
+        facts.compatibility == version.compatibility,
+        "CF version and configuration descriptor compatibility differ"
+    );
     // All non-service names must bind to their physical archive rows. Only the
     // archived removal marker is omitted and replaced for the destination.
     let names = rows.iter().map(|row| row.file_name.clone()).collect();
