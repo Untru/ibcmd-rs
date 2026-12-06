@@ -24,8 +24,10 @@ use std::path::{Path, PathBuf};
 use std::{collections::BTreeSet, fs};
 
 use anyhow::{Context, Result, bail, ensure};
+use ibcmd_apply_check::apply_check::roles::{DYNAMIC_MARKER, DYNAMIC_UPDATE_INFIX};
 use ibcmd_cf::archive::decode_packed_archive_with_policy;
 use ibcmd_cf::payload::{PayloadDecoder, PayloadEncoding, encode_payload_with_policy};
+use ibcmd_config_apply::mssql_config_apply::sqlgen::UNFINISHED_NAMES;
 use ibcmd_core::artifact::StorageProfileId;
 use ibcmd_core::limits::ResourceLimits;
 use ibcmd_core::{source_policy::SourceOperationPolicy, storage::StorageBuildError};
@@ -34,7 +36,7 @@ use ibcmd_restructure::{
     configuration_service::{
         convert_cf_versions_for_database_with_check, parse_root_plain, parse_version_plain,
     },
-    service_cache::configuration_rows::{ROOT, VERSION, VERSIONS},
+    service_cache::configuration_rows::{DELETED, ROOT, STAGE_NEW_SUFFIX, VERSION, VERSIONS},
 };
 use serde::Serialize;
 
@@ -189,8 +191,9 @@ fn cf_load_rows_with_check(
     let mut physical = BTreeSet::new();
     for row in &rows {
         check()?;
+        require_ordinary_archive_row(&row.file_name)?;
         ensure!(
-            physical.insert(row.file_name.to_ascii_lowercase()),
+            physical.insert(row.file_name.to_lowercase()),
             "CF contains case-colliding row names"
         );
     }
@@ -198,7 +201,7 @@ fn cf_load_rows_with_check(
         !physical.contains("configinfo") && !physical.contains("copyinfo"),
         "ordinary CF load requires a main configuration archive"
     );
-    rows.retain(|row| row.file_name != super::override_stage::DELETED_ROW);
+    rows.retain(|row| row.file_name != DELETED);
     // Root, descriptor and version bind the load to an ordinary measured
     // main configuration, not an unrelated archive with three service names.
     let find = |name: &str| {
@@ -260,6 +263,30 @@ fn cf_load_rows_with_check(
     )?;
     check()?;
     Ok(rows)
+}
+
+fn require_ordinary_archive_row(name: &str) -> Result<()> {
+    // Only the exact measured archived removal marker is consumed. Its
+    // case aliases would collide with the target-generated marker, not
+    // become ordinary named metadata.
+    if name.eq_ignore_ascii_case(DELETED) {
+        ensure!(
+            name == DELETED,
+            "noncanonical archived removal marker {name}"
+        );
+        return Ok(());
+    }
+    let lower = name.to_ascii_lowercase();
+    ensure!(
+        !UNFINISHED_NAMES
+            .iter()
+            .any(|marker| name.eq_ignore_ascii_case(marker))
+            && !lower.ends_with(STAGE_NEW_SUFFIX)
+            && !name.eq_ignore_ascii_case(DYNAMIC_MARKER)
+            && !lower.contains(DYNAMIC_UPDATE_INFIX),
+        "ordinary CF contains unfinished or dynamic operation row {name}"
+    );
+    Ok(())
 }
 
 /// Writes `rows` as the bulk stage of `database`: the rows file and the two
@@ -326,73 +353,108 @@ pub struct DatabaseLoadReport {
     pub config_save_rows_after: i64,
 }
 
-/// `infobase config load <file.cf>` into SQL Server (#353): the file's
-/// packed elements with the ordinary archive versions conversion, and `deleted` naming the rows `Config` stores and
-/// the file does not, moved into `ConfigSave` by the base-free stage's
-/// scripts (it empties `ConfigSave` and inserts every row) through `sql`.
+/// Ordinary load holds an exact core preimage and writes only ConfigSave.
+/// The research `--script-only` renderer remains separate.
 pub fn load_into_database(
     sql: &SqlExec,
     database: &str,
     input: &Path,
 ) -> Result<DatabaseLoadReport> {
     let rows = cf_load_rows(input)?;
-    let staged = rows
-        .iter()
-        .map(|row| row.file_name.as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    let stored = super::config_row_digests(sql, database, "Config")?
-        .into_iter()
-        .map(|digest| digest.file_name)
-        .collect::<std::collections::BTreeSet<_>>();
-    let deleted = stored
-        .into_iter()
-        .filter(|name| !staged.contains(name.as_str()))
-        .collect::<Vec<_>>();
-    let deleted_blob = super::stage_deleted_row(&deleted)?;
-    crate::cancel::check()?;
-    let mut bulk = rows
-        .iter()
-        .map(|row| BulkStageRow {
-            file_name: &row.file_name,
-            requires_config_row: false,
-            blob: &row.blob,
-        })
-        .collect::<Vec<_>>();
-    bulk.push(BulkStageRow {
-        file_name: super::override_stage::DELETED_ROW,
-        requires_config_row: false,
-        blob: &deleted_blob,
-    });
-    let (rows_path, prepare_path, apply_path) = bulk_stage_paths(None, database);
-    if let Some(parent) = rows_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    if super::bulk_stage_rows_file_needed(sql, false) {
-        write_bulk_stage_rows(&rows_path, &bulk)?;
-    }
-    let table = bulk_stage_table_name(database);
-    fs::write(&prepare_path, build_bulk_stage_prepare_sql(&table))
-        .with_context(|| format!("failed to write {}", prepare_path.display()))?;
-    fs::write(
-        &apply_path,
-        build_base_free_bulk_stage_apply_sql(database, &table, bulk_stage_part_count(&bulk)),
-    )
-    .with_context(|| format!("failed to write {}", apply_path.display()))?;
-    let before = super::storage_table_stats(sql, database, "ConfigSave")?;
-    crate::cancel::check()?;
-    super::run_bulk_stage(sql, &table, &bulk, &rows_path, &prepare_path, &apply_path)?;
-    let after = super::storage_table_stats(sql, database, "ConfigSave")?;
-    Ok(DatabaseLoadReport {
-        rows: rows.len(),
-        deleted: deleted.len(),
-        config_save_rows_before: before.row_count,
-        config_save_rows_after: after.row_count,
+    let client = sql
+        .client()
+        .context("ordinary CF load requires the built-in dedicated SQL Server client")?;
+    load_with_client(client, database, rows, &mut || {
+        crate::cancel::check().map_err(Into::into)
     })
 }
+
+fn load_with_client(
+    client: &dyn crate::sql::SqlClient,
+    database: &str,
+    rows: Vec<CfStageRow>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<DatabaseLoadReport> {
+    use crate::sql::{Dbms, LocalStage, ScriptVariables, SqlParam};
+    use ibcmd_config_apply::mssql_config_apply::model::{quote_ident, quote_string};
+    use ibcmd_config_apply::snapshot::mssql as snapshot;
+
+    ensure!(
+        client.dbms() == Dbms::SqlServer,
+        "ordinary CF load requires SQL Server"
+    );
+    let database_ident = quote_ident(database)?;
+    let source = snapshot::read(client, database)?;
+    source.fingerprint()?;
+    let row_count = rows.len();
+    let entries = rows
+        .into_iter()
+        .map(|row| (row.file_name, row.blob))
+        .collect();
+    let (stage, deleted) = crate::file_infobase::plan_cf_stage_entries(
+        crate::file_infobase::planning_config_rows(&source.active)?,
+        entries,
+    )?;
+    let before = source.staged.len();
+    let after = stage.rows.len();
+    let mut params = Vec::new();
+    params.try_reserve_exact(after)?;
+    for row in &stage.rows {
+        check()?;
+        params.push(vec![
+            SqlParam::Text(&row.file_name),
+            SqlParam::I64(i64::try_from(row.data_size)?),
+            SqlParam::I32(i32::try_from(row.part_no)?),
+            SqlParam::Binary(&row.binary),
+        ]);
+    }
+    let stage_upload = LocalStage {
+        create: "CREATE TABLE #ibcmd_cf_load (FileName nvarchar(128) COLLATE Latin1_General_100_BIN2 NOT NULL, DataSize bigint NOT NULL, PartNo int NOT NULL, BinaryData varbinary(max) NOT NULL, PRIMARY KEY(FileName,PartNo));",
+        table: "#ibcmd_cf_load",
+        columns: &["FileName", "DataSize", "PartNo", "BinaryData"],
+        rows: &params,
+    };
+    let scoped =
+        |statement: &str| format!("EXEC sys.sp_executesql N'{}';\n", quote_string(statement));
+    let mut work = format!(
+        "USE {database_ident};\nSET NOCOUNT ON; SET XACT_ABORT ON; SET LOCK_TIMEOUT 0;\nSET TRANSACTION ISOLATION LEVEL SERIALIZABLE;\nBEGIN TRANSACTION;\nDECLARE @cf_lock int;\nEXEC @cf_lock=sys.sp_getapplock @Resource=N'ibcmd-rs:config-apply',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=0;\nIF @cf_lock<0 THROW 57340,'configuration publication lock is busy',1;\n"
+    );
+    let layout = format!(
+        "{}\nIF EXISTS(SELECT 1 FROM sys.check_constraints WHERE parent_object_id=OBJECT_ID(N'dbo.ConfigSave',N'U') AND is_disabled=0) THROW 57341,'CF stage refuses unclassified INSERT constraints',1;\n",
+        snapshot::CONFIGSAVE_LAYOUT_GUARD_SQL
+    );
+    work.push_str(&scoped(&snapshot::guard_sql(&source)?));
+    work.push_str(&scoped(&layout));
+    work.push_str(&format!(
+        "IF (SELECT COUNT_BIG(*) FROM #ibcmd_cf_load)<>{after} THROW 57340,'CF upload row count differs',1;\nDELETE FROM dbo.ConfigSave;\nIF ROWCOUNT_BIG()<>{before} THROW 57340,'CF stage deletion count differs',1;\nDECLARE @cf_stamp datetime2(0)=DATEADD(year,2000,SYSUTCDATETIME());\nINSERT INTO dbo.ConfigSave (FileName,Creation,Modified,Attributes,DataSize,BinaryData,PartNo) SELECT FileName,@cf_stamp,@cf_stamp,0,DataSize,BinaryData,PartNo FROM #ibcmd_cf_load;\nIF ROWCOUNT_BIG()<>{after} THROW 57340,'CF stage insert count differs',1;\nIF EXISTS(SELECT 1 FROM dbo.ConfigSave WHERE Creation<>@cf_stamp OR Modified<>@cf_stamp) THROW 57340,'CF stage clock differs',1;\n"
+    ));
+    work.push_str(&scoped(&layout));
+    client.run_local_stage_with_precommit(
+        &stage_upload,
+        &work,
+        ScriptVariables::Refuse,
+        check,
+        &mut |session| {
+            let actual = snapshot::read_session(session, database)?;
+            let clock = &actual
+                .staged
+                .first()
+                .context("CF stage postimage is empty")?
+                .creation;
+            crate::file_infobase::verify_cf_stage_postimage(&source, &actual, &stage.rows, clock)
+        },
+    )?;
+    Ok(DatabaseLoadReport {
+        rows: row_count,
+        deleted,
+        config_save_rows_before: i64::try_from(before)?,
+        config_save_rows_after: i64::try_from(after)?,
+    })
+}
+
+#[cfg(test)]
+#[path = "cf_load_stage/session_tests.rs"]
+mod session_tests;
 
 #[cfg(test)]
 mod tests {

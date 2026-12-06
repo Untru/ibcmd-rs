@@ -7,9 +7,65 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::mssql_config_apply::model::{hex_upper, quote_ident, quote_string};
-use crate::sql::{Dbms, SqlClient, SqlRow};
+use crate::sql::{Dbms, SqlClient, SqlRow, SqlSession};
 
 use super::{ConfigurationSnapshot, SchemaState, StoredRow, StoredTimestamp};
+
+/// Exact ordinary ConfigSave DDL independently retained in
+/// docs/apply/evidence/native-create-8.3.27/ddl-ru_RU.sql. Used under a whole
+/// held physical preimage guard before deletion/replacement.
+/// No view/permission changes or persistent callbacks are admitted.
+pub const CONFIGSAVE_LAYOUT_GUARD_SQL: &str = r#"
+IF ISNULL(HAS_PERMS_BY_NAME(DB_NAME(),N'DATABASE',N'VIEW DEFINITION'),0)<>1
+  THROW 57340,'reset requires visible storage definitions',1;
+DECLARE @core TABLE(Id int PRIMARY KEY);
+INSERT INTO @core SELECT t.object_id FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id
+  WHERE s.name=N'dbo' AND t.name IN(N'Config',N'ConfigSave',N'Params',N'Files',N'DBSchema',N'SchemaStorage')
+    AND t.is_ms_shipped=0 AND t.is_memory_optimized=0 AND t.is_external=0 AND t.is_remote_data_archive_enabled=0;
+IF (SELECT COUNT_BIG(*) FROM @core)<>6
+  THROW 57340,'reset requires ordinary core storage tables',1;
+IF EXISTS(SELECT 1 FROM sys.security_predicates WHERE target_object_id IN(SELECT Id FROM @core))
+ OR EXISTS(SELECT 1 FROM sys.masked_columns WHERE object_id IN(SELECT Id FROM @core) AND is_masked=1)
+  THROW 57340,'reset requires complete unfiltered storage visibility',1;
+DECLARE @saved int=OBJECT_ID(N'dbo.ConfigSave',N'U');
+IF @saved IS NULL THROW 57340,'reset lacks ConfigSave',1;
+DECLARE @expected TABLE(Line nvarchar(256) COLLATE Latin1_General_100_BIN2 NOT NULL);
+INSERT INTO @expected VALUES
+ (N'1|FileName|nvarchar|256|0|0'),
+ (N'2|Creation|datetime2|6|19|0'),
+ (N'3|Modified|datetime2|6|19|0'),
+ (N'4|Attributes|smallint|2|5|0'),
+ (N'5|DataSize|bigint|8|19|0'),
+ (N'6|BinaryData|varbinary|-1|0|0'),
+ (N'7|PartNo|int|4|10|0');
+DECLARE @actual TABLE(Line nvarchar(256) COLLATE Latin1_General_100_BIN2 NOT NULL);
+INSERT INTO @actual
+ SELECT CONCAT(c.column_id,N'|',c.name,N'|',TYPE_NAME(c.user_type_id),N'|',c.max_length,N'|',c.precision,N'|',c.scale)
+ FROM sys.columns c WHERE c.object_id=@saved AND c.is_nullable=0 AND c.is_identity=0 AND c.is_computed=0
+   AND c.is_sparse=0 AND c.is_column_set=0 AND c.is_filestream=0 AND c.is_hidden=0
+   AND c.is_rowguidcol=0 AND c.generated_always_type=0 AND c.default_object_id=0 AND c.system_type_id=c.user_type_id;
+IF (SELECT COUNT_BIG(*) FROM sys.columns WHERE object_id=@saved)<>7
+ OR (SELECT COUNT_BIG(*) FROM @actual)<>7
+ OR EXISTS(SELECT Line FROM @actual EXCEPT SELECT Line FROM @expected)
+ OR EXISTS(SELECT Line FROM @expected EXCEPT SELECT Line FROM @actual)
+ THROW 57340,'reset requires the measured ConfigSave column layout',1;
+DECLARE @index int;
+SELECT @index=index_id FROM sys.indexes WHERE object_id=@saved AND type=1 AND is_unique=1 AND is_primary_key=1
+   AND is_disabled=0 AND is_hypothetical=0 AND has_filter=0;
+IF @index IS NULL OR (SELECT COUNT_BIG(*) FROM sys.indexes WHERE object_id=@saved AND index_id>0)<>1
+ OR (SELECT COUNT_BIG(*) FROM sys.index_columns WHERE object_id=@saved AND index_id=@index)<>2
+ OR NOT EXISTS(SELECT 1 FROM sys.index_columns k JOIN sys.columns c ON c.object_id=k.object_id AND c.column_id=k.column_id
+   WHERE k.object_id=@saved AND k.index_id=@index AND k.key_ordinal=1 AND c.name=N'FileName' AND k.is_descending_key=0 AND k.is_included_column=0)
+ OR NOT EXISTS(SELECT 1 FROM sys.index_columns k JOIN sys.columns c ON c.object_id=k.object_id AND c.column_id=k.column_id
+   WHERE k.object_id=@saved AND k.index_id=@index AND k.key_ordinal=2 AND c.name=N'PartNo' AND k.is_descending_key=0 AND k.is_included_column=0)
+ THROW 57340,'reset requires the measured ConfigSave key layout',1;
+IF EXISTS(SELECT 1 FROM sys.triggers WHERE parent_id=@saved AND is_disabled=0)
+ OR EXISTS(SELECT 1 FROM sys.foreign_keys WHERE is_disabled=0 AND (referenced_object_id=@saved OR parent_object_id=@saved))
+ OR EXISTS(SELECT 1 FROM sys.tables WHERE object_id=@saved AND (temporal_type<>0 OR is_tracked_by_cdc=1
+   OR is_memory_optimized=1 OR is_filetable=1 OR is_replicated=1 OR is_merge_published=1 OR is_sync_tran_subscribed=1))
+ OR EXISTS(SELECT 1 FROM sys.change_tracking_tables WHERE object_id=@saved)
+ THROW 57341,'reset refuses unclassified ConfigSave deletion side effects',1;
+"#;
 
 fn decode_row(mut row: SqlRow) -> Result<StoredRow> {
     ensure!(
@@ -39,12 +95,27 @@ pub fn read(client: &dyn SqlClient, database: &str) -> Result<ConfigurationSnaps
         client.dbms() == Dbms::SqlServer,
         "SQL Server snapshot needs a SQL Server client"
     );
+    read_with(database, &mut |query, each| {
+        client.read_rows(query, &[], each)
+    })
+}
+
+/// The identical physical reader on an already held dedicated session.
+/// A precommit observer never reopens a pool or acquires new state.
+pub fn read_session(session: &mut dyn SqlSession, database: &str) -> Result<ConfigurationSnapshot> {
+    read_with(database, &mut |query, each| {
+        session.read_rows(query, &[], each)
+    })
+}
+
+type ReadRows<'a> = dyn FnMut(&str, &mut dyn FnMut(SqlRow) -> Result<()>) -> Result<()> + 'a;
+
+fn read_with(database: &str, read: &mut ReadRows<'_>) -> Result<ConfigurationSnapshot> {
     let db = quote_ident(database)?;
-    let rows = |table: &str| -> Result<Vec<StoredRow>> {
+    let mut rows = |table: &str| -> Result<Vec<StoredRow>> {
         let mut out = Vec::new();
-        client.read_rows(
+        read(
             &format!("SELECT FileName, PartNo, CONVERT(varchar(33), Creation, 126), CONVERT(varchar(33), Modified, 126), Attributes, DataSize, BinaryData, DATALENGTH(BinaryData) FROM {db}.dbo.{table} ORDER BY FileName, PartNo"),
-            &[],
             &mut |row| {
                 let length = usize::try_from(row.i64(7)?)?;
                 let row = decode_row(row)?;
@@ -60,9 +131,8 @@ pub fn read(client: &dyn SqlClient, database: &str) -> Result<ConfigurationSnaps
     let params = rows("Params")?;
     let files = rows("Files")?;
     let mut schemas = Vec::new();
-    client.read_rows(
+    read(
         &format!("SELECT SerializedData FROM {db}.dbo.DBSchema"),
-        &[],
         &mut |mut row| {
             schemas.push(row.take_binary(0)?);
             Ok(())
@@ -70,15 +140,21 @@ pub fn read(client: &dyn SqlClient, database: &str) -> Result<ConfigurationSnaps
     )?;
     ensure!(schemas.len() == 1, "DBSchema must contain exactly one row");
     let mut schema_storage = Vec::new();
-    client.read_rows(&format!("SELECT SchemaID, Status, CurrentSchema, NewGenCreated, NewGenDropped FROM {db}.dbo.SchemaStorage ORDER BY SchemaID"), &[], &mut |mut row| {
-        schema_storage.push(SchemaState {
-            id: row.i64(0)?, status: row.i64(1)?,
-            current_schema: row.take_binary(2)?,
-            new_generation_created: row.take_binary(3)?,
-            new_generation_dropped: row.take_binary(4)?,
-        });
-        Ok(())
-    })?;
+    read(
+        &format!(
+            "SELECT SchemaID, Status, CurrentSchema, NewGenCreated, NewGenDropped FROM {db}.dbo.SchemaStorage ORDER BY SchemaID"
+        ),
+        &mut |mut row| {
+            schema_storage.push(SchemaState {
+                id: row.i64(0)?,
+                status: row.i64(1)?,
+                current_schema: row.take_binary(2)?,
+                new_generation_created: row.take_binary(3)?,
+                new_generation_dropped: row.take_binary(4)?,
+            });
+            Ok(())
+        },
+    )?;
     Ok(ConfigurationSnapshot {
         active,
         staged,

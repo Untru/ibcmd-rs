@@ -19,6 +19,8 @@ pub mod configuration_rows {
     pub const ROOT: &str = "root";
     pub const VERSION: &str = "version";
     pub const VERSIONS: &str = "versions";
+    /// Incomplete import rows are not ordinary prepared module bodies.
+    pub const STAGE_NEW_SUFFIX: &str = ".new";
 }
 
 pub const DB_NAMES: &str = "DBNames";

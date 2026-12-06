@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use ibcmd_filedb::{ConfigRow, Timestamp};
 
 use crate::cli::{InfobaseConfigImportArgs, InfobaseImportStageMode, InfobaseImportVerify};
@@ -244,8 +244,21 @@ fn load_cf_with_check(
         input,
     )?;
     check()?;
-    let written = session
-        .replace("CONFIGSAVE", &stage.rows)
+    // The writer checks once before work and once after the verified
+    // private generation, before it publishes either image or backup.
+    let mut rejected = None;
+    let result = session.replace_checked("CONFIGSAVE", &stage.rows, || match check() {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let message = error.to_string();
+            rejected = Some(error);
+            Err(ibcmd_filedb::Error::Refused(message))
+        }
+    });
+    if let Some(error) = rejected {
+        return Err(error.context("CF File publication refused"));
+    }
+    let written = result
         .map_err(|err| anyhow!("{err}"))
         .with_context(|| format!("не удалось записать CONFIGSAVE в {}", data_file.display()))?;
     Ok(stage.load_report(
@@ -262,29 +275,108 @@ fn load_cf_with_check(
 /// then `deleted` naming what the target stores and the file
 /// does not. The file replaces the whole main configuration.
 pub(crate) fn plan_cf_stage(config_rows: Vec<ConfigRow>, input: &Path) -> Result<Stage> {
-    let target = crate::mssql_dump::file_infobase_config(config_rows)?;
     let entries = crate::mssql::cf_load_stage::cf_load_rows(input)?
         .into_iter()
         .map(|row| (row.file_name, row.blob))
         .collect::<BTreeMap<_, _>>();
+    Ok(plan_cf_stage_entries(config_rows, entries)?.0)
+}
+
+pub(crate) fn plan_cf_stage_entries(
+    config_rows: Vec<ConfigRow>,
+    entries: BTreeMap<String, Vec<u8>>,
+) -> Result<(Stage, usize)> {
+    let target = crate::mssql_dump::file_infobase_config(config_rows)?;
     let deleted = target
         .stored_names
         .iter()
         .filter(|name| !entries.contains_key(*name))
         .cloned()
         .collect::<Vec<_>>();
-    Ok(Stage {
-        rows: stage_rows_with_check(&entries, &deleted, &mut || {
-            crate::cancel::check().map_err(Into::into)
-        })?,
-        base_free: true,
-        reason: format!(
-            "the .cf replaces the main configuration ({} elements)",
-            entries.len()
-        ),
-        target_rows: target.stored_names.len(),
-        verification: None,
-    })
+    Ok((
+        Stage {
+            rows: stage_rows_with_check(&entries, &deleted, &mut || {
+                crate::cancel::check().map_err(Into::into)
+            })?,
+            base_free: true,
+            reason: format!(
+                "the .cf replaces the main configuration ({} elements)",
+                entries.len()
+            ),
+            target_rows: target.stored_names.len(),
+            verification: None,
+        },
+        deleted.len(),
+    ))
+}
+
+/// SQL snapshot rows are already bound to their exact physical fingerprint;
+/// the common stage planner reads only names and logical content.
+pub(crate) fn planning_config_rows(
+    rows: &[ibcmd_config_apply::snapshot::StoredRow],
+) -> Result<Vec<ConfigRow>> {
+    let now = Timestamp::now_utc();
+    let mut output = Vec::new();
+    output.try_reserve_exact(rows.len())?;
+    for row in rows {
+        crate::cancel::check()?;
+        let mut binary = Vec::new();
+        binary.try_reserve_exact(row.bytes.len())?;
+        binary.extend_from_slice(&row.bytes);
+        output.push(ConfigRow {
+            file_name: row.name.clone(),
+            part_no: row.part,
+            creation: now,
+            modified: now,
+            attributes: row.attributes,
+            data_size: row.data_size,
+            binary,
+        });
+    }
+    Ok(output)
+}
+
+/// Verify only the planned CONFIGSAVE mutation on the held SQL connection;
+/// all other represented core bytes and timestamps must be unchanged.
+pub(crate) fn verify_cf_stage_postimage(
+    before: &ibcmd_config_apply::snapshot::ConfigurationSnapshot,
+    after: &ibcmd_config_apply::snapshot::ConfigurationSnapshot,
+    expected: &[ConfigRow],
+    timestamp: &ibcmd_config_apply::snapshot::StoredTimestamp,
+) -> Result<()> {
+    after.fingerprint()?;
+    ensure!(
+        before.active == after.active
+            && before.params == after.params
+            && before.files == after.files
+            && before.published_schema == after.published_schema
+            && before.schema_storage == after.schema_storage,
+        "CF stage changed retained core rows"
+    );
+    ensure!(
+        after.staged.len() == expected.len(),
+        "CF stage postimage part count differs"
+    );
+    let actual: BTreeMap<_, _> = after
+        .staged
+        .iter()
+        .map(|row| ((row.name.as_str(), row.part), row))
+        .collect();
+    for row in expected {
+        crate::cancel::check()?;
+        let stored = actual
+            .get(&(row.file_name.as_str(), row.part_no))
+            .context("CF stage postimage lacks a planned part")?;
+        ensure!(
+            stored.attributes == row.attributes
+                && stored.data_size == row.data_size
+                && stored.bytes == row.binary
+                && &stored.creation == timestamp
+                && &stored.modified == timestamp,
+            "CF stage postimage differs from a planned part"
+        );
+    }
+    Ok(())
 }
 
 impl Stage {
