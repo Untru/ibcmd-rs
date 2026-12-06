@@ -41,6 +41,17 @@ fn help_reference(uuid: &str) -> Brace {
     ])
 }
 
+fn ref_type_property(facts: &ObjectFacts) -> Result<(String, Brace)> {
+    Ok((
+        "3".to_owned(),
+        Brace::List(vec![
+            Brace::str("#"),
+            Brace::atom(TYPE_REF_CLASS),
+            Brace::atom(&facts.generated_type("Ref")?.type_id),
+        ]),
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub key: String,
@@ -138,14 +149,31 @@ impl HelpProps {
         if has_help {
             props.push(("0".to_owned(), help_reference(&facts.uuid)));
         }
-        props.push((
-            "3".to_owned(),
-            Brace::List(vec![
-                Brace::str("#"),
-                Brace::atom(TYPE_REF_CLASS),
-                Brace::atom(&facts.generated_type("Ref")?.type_id),
-            ]),
-        ));
+        props.push(ref_type_property(facts)?);
+        Ok(Entry {
+            key: facts.uuid.clone(),
+            props,
+        })
+    }
+
+    /// Native enum entries without an owned help body: the QuickChoice
+    /// flag contributes property 10 only when enabled, followed by Ref.
+    /// Measured on the complete public Coverage enum family on both profiles.
+    pub fn enum_entry(facts: &ObjectFacts) -> Result<Entry> {
+        anyhow::ensure!(
+            facts.kind == ibcmd_restructure::service_cache::ENUM_KIND,
+            "not an enum descriptor"
+        );
+        let mut props = Vec::new();
+        match facts.number("QuickChoice")? {
+            0 => {}
+            1 => props.push((
+                "10".into(),
+                Brace::List(vec![Brace::str("B"), Brace::num(1)]),
+            )),
+            _ => bail!("invalid enum QuickChoice flag"),
+        }
+        props.push(ref_type_property(facts)?);
         Ok(Entry {
             key: facts.uuid.clone(),
             props,
@@ -167,14 +195,7 @@ impl HelpProps {
         if has_help {
             props.push(("0".to_owned(), help_reference(&facts.uuid)));
         }
-        props.push((
-            "3".to_owned(),
-            Brace::List(vec![
-                Brace::str("#"),
-                Brace::atom(TYPE_REF_CLASS),
-                Brace::atom(&facts.generated_type("Ref")?.type_id),
-            ]),
-        ));
+        props.push(ref_type_property(facts)?);
         Ok(Entry {
             key: facts.uuid.clone(),
             props,

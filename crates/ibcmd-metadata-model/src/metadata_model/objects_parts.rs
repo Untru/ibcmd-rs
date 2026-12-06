@@ -50,6 +50,12 @@ const LOCALIZED_STRING: &str = "87024738-fc2a-4436-ada1-df79d395c424";
 pub struct Compat(pub u32, pub u32, pub u32);
 
 impl Compat {
+    /// The shared descriptor revision boundary used by the writer and reader.
+    #[doc(hidden)]
+    pub fn since_8_5_1(self) -> bool {
+        self >= Self(8, 5, 1)
+    }
+
     /// `Version8_3_24` -> `Compat(8, 3, 24)`.
     #[doc(hidden)]
     pub fn parse(text: &str) -> Option<Self> {
@@ -150,7 +156,7 @@ impl<'a> Obj<'a> {
 
     /// Compatibility 8.5.1 or later.
     pub fn since_8_5_1(&self) -> bool {
-        self.compat >= Compat(8, 5, 1)
+        self.compat.since_8_5_1()
     }
 
     pub fn kind(&self) -> &str {
@@ -1431,6 +1437,10 @@ mod tests {
     fn enum_value_colours_are_auto_or_palette() {
         assert_eq!(text(&enum_value_color("auto").unwrap()), "{4,4,{0},4}");
         assert_eq!(text(&enum_value_color("pal:Red").unwrap()), "{4,4,{2},5}");
+        assert_eq!(
+            text(&enum_value_color("pal:Violet").unwrap()),
+            "{4,4,{8},5}"
+        );
         assert!(enum_value_color("web:Red").is_err());
     }
 

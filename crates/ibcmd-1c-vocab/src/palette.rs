@@ -14,6 +14,7 @@ pub const PALETTE_COLORS: &[(&str, u8)] = &[
     ("Green", 5),
     ("LightBlue", 6),
     ("Blue", 7),
+    ("Violet", 8),
     ("Gray", 15),
 ];
 
@@ -42,13 +43,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_violet_index_has_a_bidirectional_palette_identity() {
+        assert_eq!(index_of("Violet"), Some(8));
+        assert_eq!(by_index(8), Some("Violet"));
+        assert_eq!(
+            encode_native_record("Violet").as_deref(),
+            Some("{4,4,{8},5}")
+        );
+    }
+
+    #[test]
     fn every_row_answers_in_both_directions() {
         for (name, index) in PALETTE_COLORS {
             assert_eq!(by_index(*index), Some(*name));
             assert_eq!(index_of(name), Some(*index));
         }
         assert_eq!(index_of("Gray"), Some(15));
-        assert_eq!(by_index(8), None);
+        assert_eq!(by_index(9), None);
         assert_eq!(by_index(16), None);
         assert_eq!(
             encode_native_record("Gray").as_deref(),

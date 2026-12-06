@@ -824,7 +824,7 @@ fn own_file_first_enum_seeds_exact_descriptor_order_on_both_profiles() {
                 } else {
                     assert_eq!(rows, expected);
                 }
-                assert_eq!(stored.verify_table_indexes(&name).unwrap(), rows.len());
+                assert_eq!(stored.verify_table_indexes(&name).unwrap(), 2 * rows.len());
             }
             params
         };

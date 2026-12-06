@@ -70,7 +70,7 @@ struct Schema {
 
 #[derive(Serialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+struct Manifest<'a> {
     format: String,
     source_fingerprint: [u8; 32],
     output_fingerprint: [u8; 32],
@@ -83,6 +83,8 @@ struct Manifest {
     output_schema: Blob,
     schema_storage: Vec<Schema>,
     created: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    initial_rows: Option<&'a [ibcmd_restructure::initial::InitialTableRows]>,
     preserved: Vec<TableState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     physical_binding: Option<String>,
@@ -222,6 +224,8 @@ pub(super) fn save(
     let manifest = Manifest {
         format: if existing {
             "ibcmd-postgres-existing-module-preimages-v1"
+        } else if !plan.initial_rows().is_empty() {
+            "ibcmd-postgres-seeded-first-preimages-v1"
         } else {
             "ibcmd-postgres-first-preimages-v1"
         }
@@ -241,6 +245,7 @@ pub(super) fn save(
             .iter()
             .map(|t| t.name.to_ascii_lowercase())
             .collect(),
+        initial_rows: (!plan.initial_rows().is_empty()).then_some(plan.initial_rows()),
         preserved: preserved.to_vec(),
         physical_binding: plan.context_binding().map(str::to_owned),
     };

@@ -1,7 +1,10 @@
 //! File descriptions rendered from typed columns and the lossless schema model.
 
+use std::fmt::Write as _;
+
 use anyhow::{Context, Result, ensure};
-use ibcmd_filedb::{Field, FieldKind, IndexDefinition, IndexField, TableDefinition};
+use ibcmd_filedb::{Cell, Field, FieldKind, IndexDefinition, IndexField, Row, TableDefinition};
+use ibcmd_restructure::initial::{InitialTableRows, InitialValue};
 
 use crate::restructure::schema::{
     Column, DbSchema, FieldEntry, IndexDef, PhysicalTable, SqlType, TableView,
@@ -14,6 +17,85 @@ pub(super) fn definitions(schema: &[u8], tables: &[PhysicalTable]) -> Result<Vec
         .iter()
         .map(|table| definition(&schema, table))
         .collect()
+}
+
+/// File definitions preserve physical column order. Bind the typed seed to
+/// the actual rendered definition before any private-generation mutation.
+pub(super) fn initial_records(
+    definition: &TableDefinition,
+    group: Option<&InitialTableRows>,
+) -> Result<Vec<Row>> {
+    let Some(group) = group else {
+        return Ok(Vec::new());
+    };
+    group.validate(group.definition())?;
+    ensure!(
+        group.table() == definition.name && group.columns().len() == definition.fields.len(),
+        "File initial record relation differs from its definition"
+    );
+    for (column, field) in group.columns().iter().zip(&definition.fields) {
+        let shape = match &column.sql_type {
+            SqlType::Reference => field.kind == FieldKind::Binary && field.length == 16,
+            SqlType::Numeric(width, 0) => {
+                field.kind == FieldKind::Numeric && field.length == *width && field.precision == 0
+            }
+            _ => false,
+        };
+        ensure!(
+            column.name.eq_ignore_ascii_case(&field.name)
+                && field.nullable == column.nullable
+                && shape,
+            "File initial record column {} differs from its definition",
+            column.name
+        );
+    }
+    let mut indexes = Vec::new();
+    if let Some(primary) = &group.definition().inline_pk {
+        indexes.push(IndexDefinition {
+            name: format!("{}IDX", primary.to_uppercase()),
+            unique: true,
+            fields: index_fields(&definition.fields, std::slice::from_ref(primary))?,
+        });
+    }
+    for index in &group.definition().indexes {
+        ensure!(!index.name.is_empty(), "unbound File initial record index");
+        indexes.push(IndexDefinition {
+            name: index.name.to_uppercase(),
+            unique: index.unique,
+            fields: index_fields(&definition.fields, &index.columns)?,
+        });
+    }
+    ensure!(
+        definition.indexes == indexes,
+        "File initial record indexes differ from the bound typed definition"
+    );
+    let mut records = Vec::new();
+    records.try_reserve_exact(group.rows().len())?;
+    for row in group.rows() {
+        crate::cancel::check()?;
+        let mut record = Vec::new();
+        record.try_reserve_exact(row.len())?;
+        for cell in row {
+            record.push(match cell {
+                InitialValue::Reference(bytes) => {
+                    let mut binary = Vec::new();
+                    binary.try_reserve_exact(bytes.len())?;
+                    binary.extend_from_slice(bytes);
+                    Cell::Binary(binary)
+                }
+                InitialValue::UnsignedDecimal(value) => {
+                    let mut number = String::new();
+                    number.try_reserve_exact(
+                        value.checked_ilog10().map_or(1, |digits| digits + 1) as usize,
+                    )?;
+                    write!(number, "{value}")?;
+                    Cell::Number(number)
+                }
+            });
+        }
+        records.push(record);
+    }
+    Ok(records)
 }
 
 fn source_fields(schema: &DbSchema, table: &str) -> Result<Vec<FieldEntry>> {
@@ -171,6 +253,35 @@ fn definition(schema: &DbSchema, table: &PhysicalTable) -> Result<TableDefinitio
 mod tests {
     use super::*;
     use crate::restructure::schema::TypeEntry;
+
+    #[test]
+    fn initial_records_bind_native_definition_and_preserve_descriptor_order() {
+        let value_ids = [[0x22; 16], [0x11; 16]];
+        let generated = ibcmd_restructure::initial::enumeration(53, &value_ids).unwrap();
+        let schema = DbSchema::from_tables(vec![generated.schema_entry]);
+        let definition = definition(&schema, generated.records.definition()).unwrap();
+        let records = initial_records(&definition, Some(&generated.records)).unwrap();
+        assert_eq!(
+            records,
+            vec![
+                vec![Cell::Binary(vec![0x22; 16]), Cell::Number("0".into())],
+                vec![Cell::Binary(vec![0x11; 16]), Cell::Number("1".into())],
+            ]
+        );
+        assert!(initial_records(&definition, None).unwrap().is_empty());
+        let mut drift = definition.clone();
+        drift.fields.swap(0, 1);
+        assert!(initial_records(&drift, Some(&generated.records)).is_err());
+        let mut drift = definition.clone();
+        drift.fields[1].length += 1;
+        assert!(initial_records(&drift, Some(&generated.records)).is_err());
+        let mut drift = definition.clone();
+        drift.indexes[1].fields.reverse();
+        assert!(initial_records(&drift, Some(&generated.records)).is_err());
+        let mut drift = definition;
+        drift.name.push_str("_other");
+        assert!(initial_records(&drift, Some(&generated.records)).is_err());
+    }
 
     #[test]
     fn integer_and_logical_roles_keep_native_file_widths() {

@@ -10,7 +10,7 @@
 //! metadata-object slots or per-application identities.
 
 pub use ibcmd_schema::metadata_kind::{
-    CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, LANGUAGE_KIND,
+    CATALOG_KIND, COMMON_MODULE_KIND, DOCUMENT_KIND, ENUM_KIND, ENUM_VALUE_KIND, LANGUAGE_KIND,
 };
 
 pub mod configuration_rows {
@@ -40,6 +40,32 @@ pub const EMPTY_XDTO_XML: &str = concat!(
     "\t\t<import namespace=\"http://v8.1c.ru/8.1/data/enterprise\"/>\r\n",
     "\t</package>\r\n</model>"
 );
+
+/// Native XDTO value-type envelope for a first Enumeration. The empty
+/// enumeration member is a protocol element, followed by named values in
+/// descriptor order; both exact profiles use this same service format.
+pub fn enumeration_xdto_type(name: &str, values: &[String]) -> anyhow::Result<String> {
+    use ibcmd_1c_text::{escape_xml_character_data, escape_xml_text};
+
+    anyhow::ensure!(!name.is_empty(), "empty initial XDTO enumeration name");
+    let mut block = format!(
+        "\t\t<valueType xmlns:d3p1=\"http://v8.1c.ru/8.1/data/enterprise\" name=\"EnumRef.{}\" base=\"d3p1:AnyMDEnum\">\r\n\t\t\t<enumeration/>\r\n",
+        escape_xml_text(name)
+    );
+    let mut seen = std::collections::BTreeSet::new();
+    for value in values {
+        anyhow::ensure!(
+            !value.is_empty() && seen.insert(value.to_lowercase()),
+            "empty or duplicate initial enumeration value name"
+        );
+        block.push_str(&format!(
+            "\t\t\t<enumeration>{}</enumeration>\r\n",
+            escape_xml_character_data(value)
+        ));
+    }
+    block.push_str("\t\t</valueType>\r\n");
+    Ok(block)
+}
 
 pub mod rows {
     pub const TYPE_INDEX: &str = "2203278d-ef4f-4f68-98f1-feb257d53ecc.si";

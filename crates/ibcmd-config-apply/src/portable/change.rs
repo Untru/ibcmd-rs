@@ -154,6 +154,7 @@ pub fn plan_change(
         source: context.source,
         output,
         created_tables: Vec::new(),
+        initial_rows: Vec::new(),
         preserved_platform_state: vec!["application and extension records"],
         generation: staged,
         context: Some(context.publication_binding.clone()),
